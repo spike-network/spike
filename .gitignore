@@ -1,4 +1,23 @@
 /target/
 **/*.rs.bk
 .DS_Store
+
+# Real profiles / subscription material — never commit
 *.conf
+*.spp
+*.dconf
+*.sgmodule
+!testdata/**/*.conf
+!testdata/**/*.list
+!testdata/**/*.dconf
+!testdata/**/*.sgmodule
+
+# Local debug scratch with real nodes/credentials
+/scratch/
+/secrets/
+.env
+.env.*
+
+# Runtime caches of remote policy-path / rulesets
+**/.cache/
+**/policy-path-cache/
