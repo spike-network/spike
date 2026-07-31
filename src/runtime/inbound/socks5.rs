@@ -1,10 +1,9 @@
 //! SOCKS5 inbound (no-auth CONNECT).
 
+use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::http::relay;
-use crate::runtime::outbound::{self, Outbound};
 use crate::runtime::router::{RequestMeta, Router};
 use anyhow::{bail, Result};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -14,10 +13,9 @@ pub async fn handle_socks5(
     mut client: TcpStream,
     first: &[u8],
     router: Arc<Router>,
-    policies: Arc<HashMap<String, Outbound>>,
+    engine: Arc<PolicyEngine>,
 ) -> Result<()> {
     let mut buf = first.to_vec();
-    // Need at least 2 bytes for ver/nmethods
     while buf.len() < 2 {
         let mut t = [0u8; 32];
         let n = client.read(&mut t).await?;
@@ -38,14 +36,11 @@ pub async fn handle_socks5(
         }
         buf.extend_from_slice(&t[..n]);
     }
-    // no-auth only
     client.write_all(&[0x05, 0x00]).await?;
 
-    // request
     let mut req = [0u8; 4];
     client.read_exact(&mut req).await?;
     if req[0] != 0x05 || req[1] != 0x01 {
-        // only CONNECT
         let _ = client
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
@@ -59,31 +54,8 @@ pub async fn handle_socks5(
         port,
         ip: host.parse().ok(),
     });
-    let outbound = policies
-        .get(&policy_name)
-        .cloned()
-        .or_else(|| {
-            policies
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&policy_name))
-                .map(|(_, v)| v.clone())
-        })
-        .or_else(|| {
-            if policy_name.eq_ignore_ascii_case("DIRECT") {
-                Some(Outbound::Direct)
-            } else if policy_name.to_ascii_uppercase().starts_with("REJECT") {
-                Some(Outbound::Reject)
-            } else {
-                None
-            }
-        });
 
-    let Some(ob) = outbound else {
-        socks_reply(&mut client, 0x01).await?;
-        bail!("unknown policy {policy_name}");
-    };
-
-    match outbound::dial(&ob, &host, port).await {
+    match engine.dial(&policy_name, &host, port).await {
         Ok(remote) => {
             socks_reply(&mut client, 0x00).await?;
             relay(client, remote).await?;
@@ -104,8 +76,7 @@ async fn read_socks_addr(client: &mut TcpStream, atyp: u8) -> Result<(String, u1
             let mut p = [0u8; 2];
             client.read_exact(&mut p).await?;
             let host = format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
-            let port = u16::from_be_bytes(p);
-            Ok((host, port))
+            Ok((host, u16::from_be_bytes(p)))
         }
         0x03 => {
             let mut len = [0u8; 1];
@@ -124,15 +95,13 @@ async fn read_socks_addr(client: &mut TcpStream, atyp: u8) -> Result<(String, u1
             client.read_exact(&mut b).await?;
             let mut p = [0u8; 2];
             client.read_exact(&mut p).await?;
-            let ip = std::net::Ipv6Addr::from(b);
-            Ok((ip.to_string(), u16::from_be_bytes(p)))
+            Ok((std::net::Ipv6Addr::from(b).to_string(), u16::from_be_bytes(p)))
         }
         _ => bail!("unsupported SOCKS atyp {atyp}"),
     }
 }
 
 async fn socks_reply(client: &mut TcpStream, rep: u8) -> Result<()> {
-    // ver rep rsv atyp bnd.addr bnd.port
     client
         .write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;

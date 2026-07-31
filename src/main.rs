@@ -66,6 +66,23 @@ enum Commands {
         /// Mixed port for HTTP + SOCKS5 (default 6152)
         #[arg(long, default_value_t = 6152)]
         mixed_port: u16,
+        /// Select group member at start: `--select PROXY=HK` (repeatable)
+        #[arg(long = "select", value_name = "GROUP=MEMBER")]
+        selects: Vec<String>,
+    },
+    /// List proxy groups from a profile
+    Group {
+        #[command(subcommand)]
+        command: GroupCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum GroupCmd {
+    /// List groups and members
+    List {
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
     },
 }
 
@@ -177,6 +194,7 @@ fn run() -> Result<ExitCode> {
             file,
             listen,
             mixed_port,
+            selects,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
@@ -186,12 +204,48 @@ fn run() -> Result<ExitCode> {
                 .with_target(false)
                 .init();
 
+            let mut parsed_selects = Vec::new();
+            for s in selects {
+                let (g, m) = s
+                    .split_once('=')
+                    .with_context(|| format!("--select expects GROUP=MEMBER, got `{s}`"))?;
+                parsed_selects.push((g.trim().to_string(), m.trim().to_string()));
+            }
+
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(runtime_run(RunOptions {
                 profile: file,
                 listen,
                 mixed_port,
+                selects: parsed_selects,
             }))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Group {
+            command: GroupCmd::List { file },
+        } => {
+            let profile = parse_file(
+                &file,
+                &ParseOptions {
+                    expand_includes: true,
+                    ..Default::default()
+                },
+            )?;
+            let table = spike::runtime::PolicyTable::from_profile(&profile)?;
+            for (name, g) in &table.groups {
+                println!(
+                    "{name}  type={}  members=[{}]{}",
+                    format!("{:?}", g.kind).to_ascii_lowercase(),
+                    g.members.join(", "),
+                    g.default_member
+                        .as_ref()
+                        .map(|d| format!("  default={d}"))
+                        .unwrap_or_default()
+                );
+            }
+            if table.groups.is_empty() {
+                eprintln!("(no proxy groups)");
+            }
             Ok(ExitCode::SUCCESS)
         }
     }

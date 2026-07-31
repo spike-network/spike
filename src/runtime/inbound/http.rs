@@ -1,9 +1,8 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
-use crate::runtime::outbound::{self, Outbound};
+use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::{RequestMeta, Router};
 use anyhow::{bail, Context, Result};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -13,10 +12,9 @@ pub async fn handle_http(
     mut client: TcpStream,
     first: &[u8],
     router: Arc<Router>,
-    policies: Arc<HashMap<String, Outbound>>,
+    engine: Arc<PolicyEngine>,
 ) -> Result<()> {
     let mut buf = first.to_vec();
-    // Read until headers end if needed
     while find_header_end(&buf).is_none() {
         let mut tmp = [0u8; 4096];
         let n = client.read(&mut tmp).await?;
@@ -41,7 +39,6 @@ pub async fn handle_http(
     let version = parts.next().unwrap_or("HTTP/1.1");
 
     if method == "CONNECT" {
-        // CONNECT host:port
         let (host, port) = split_host_port(&target, 443)?;
         let policy_name = router.match_policy(&RequestMeta {
             host: host.clone(),
@@ -49,19 +46,16 @@ pub async fn handle_http(
             ip: host.parse().ok(),
         });
         debug!(%host, port, %policy_name, "HTTP CONNECT");
-        let outbound = resolve_policy(&policies, &policy_name)?;
-        match outbound::dial(&outbound, &host, port).await {
+        match engine.dial(&policy_name, &host, port).await {
             Ok(remote) => {
                 client
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await?;
-                if !rest.is_empty() {
-                    // unusual for CONNECT
-                }
+                let _ = rest;
                 relay(client, remote).await?;
             }
             Err(e) => {
-                warn!(error = %e, "CONNECT dial failed");
+                warn!(error = %e, %policy_name, "CONNECT dial failed");
                 let _ = client
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                     .await;
@@ -70,7 +64,6 @@ pub async fn handle_http(
         return Ok(());
     }
 
-    // absolute-form: GET http://host/path HTTP/1.1
     let (host, port, path) = parse_absolute_url(&target)?;
     let policy_name = router.match_policy(&RequestMeta {
         host: host.clone(),
@@ -78,10 +71,8 @@ pub async fn handle_http(
         ip: host.parse().ok(),
     });
     debug!(%method, %host, port, %policy_name, "HTTP request");
-    let outbound = resolve_policy(&policies, &policy_name)?;
-    let mut remote = outbound::dial(&outbound, &host, port).await?;
+    let mut remote = engine.dial(&policy_name, &host, port).await?;
 
-    // Rebuild request as origin-form
     let mut out = format!("{method} {path} {version}\r\n");
     let mut has_host = false;
     for line in lines {
@@ -114,26 +105,6 @@ pub async fn handle_http(
     Ok(())
 }
 
-fn resolve_policy<'a>(
-    policies: &'a HashMap<String, Outbound>,
-    name: &str,
-) -> Result<Outbound> {
-    if let Some(p) = policies.get(name) {
-        return Ok(p.clone());
-    }
-    // case-insensitive
-    if let Some((_, p)) = policies.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
-        return Ok(p.clone());
-    }
-    if name.eq_ignore_ascii_case("DIRECT") {
-        return Ok(Outbound::Direct);
-    }
-    if name.to_ascii_uppercase().starts_with("REJECT") {
-        return Ok(Outbound::Reject);
-    }
-    bail!("unknown policy `{name}`");
-}
-
 pub async fn relay<A, B>(mut a: A, mut b: B) -> Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -152,7 +123,6 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 fn split_host_port(target: &str, default_port: u16) -> Result<(String, u16)> {
     if let Some(rest) = target.strip_prefix('[') {
-        // [ipv6]:port
         if let Some(end) = rest.find(']') {
             let host = rest[..end].to_string();
             let port = if rest[end + 1..].starts_with(':') {
@@ -178,7 +148,6 @@ fn parse_absolute_url(url: &str) -> Result<(String, u16, String)> {
     } else if let Some(r) = url.strip_prefix("https://") {
         ("https", r)
     } else {
-        // already origin-form path — cannot route without Host
         bail!("non-absolute HTTP URL not supported without Host parsing: {url}");
     };
     let (hostport, path) = match rest.find('/') {
