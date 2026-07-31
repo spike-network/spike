@@ -56,7 +56,7 @@ impl ListenPlan {
                             http = Some(p);
                         }
                     }
-                    "http-listen" => {
+                    "http-listen" | "http-listen-port" => {
                         if let Some((h, p)) = split_listen(v) {
                             host = h;
                             http = Some(p);
@@ -64,7 +64,7 @@ impl ListenPlan {
                             http = Some(p);
                         }
                     }
-                    "socks-port" | "socks5-port" => {
+                    "socks-port" | "socks5-port" | "socks-listen-port" => {
                         if let Ok(p) = v.parse() {
                             socks = Some(p);
                         }
@@ -216,5 +216,20 @@ mod tests {
         .unwrap();
         let plan = ListenPlan::from_profile_and_cli(&p, "127.0.0.1", None, None, None, None);
         assert_eq!(plan.api_port, None);
+    }
+
+    #[test]
+    fn listen_port_aliases() {
+        let p = parse_str(
+            "[General]\nhttp-listen-port = 2080\nsocks-listen-port = 1080\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = ListenPlan::from_profile_and_cli(&p, "127.0.0.1", None, None, None, None);
+        assert_eq!(plan.http_port, Some(2080));
+        assert_eq!(plan.socks_port, Some(1080));
     }
 }
