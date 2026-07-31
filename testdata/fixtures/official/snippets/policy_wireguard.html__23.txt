@@ -1,0 +1,11 @@
+[Proxy]
+WG Dual Stack = wireguard, section-name=wg-dual, ecn=true
+
+[WireGuard wg-dual]
+private-key = <client-private-key>
+self-ip = 10.40.0.2
+self-ip-v6 = fd00:40::2
+dns-server = 10.40.0.1, fd00:40::1
+prefer-ipv6 = true
+mtu = 1280
+peer = (public-key = <server-public-key>, allowed-ips = "0.0.0.0/0, ::/0", endpoint = gateway.example.com:51820, keepalive = 25)

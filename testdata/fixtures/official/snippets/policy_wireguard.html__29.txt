@@ -1,0 +1,2 @@
+[Proxy]
+<name> = wireguard, section-name=<section>[, underlying-proxy=<policy>][, test-url=http://...][, test-timeout=<seconds>][, ecn=true][, no-error-alert=true]

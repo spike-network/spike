@@ -1,0 +1,3 @@
+# Source: https://manual.nssurge.com/overview/configuration.html
+[Proxy]
+ProxyA = http, 1.2.3.4, 80

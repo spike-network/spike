@@ -1,0 +1,3 @@
+[Header Rewrite]
+^http://example.com header-del DNT
+^http://example.com header-add DNT 1

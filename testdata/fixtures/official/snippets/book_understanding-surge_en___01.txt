@@ -1,0 +1,5 @@
+[Proxy]
+CorpVPN = direct, interface=utun1, allow-other-interface=true
+
+[Rule]
+DOMAIN-SUFFIX,internal.corp.com,CorpVPN

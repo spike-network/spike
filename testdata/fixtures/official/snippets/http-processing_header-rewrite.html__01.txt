@@ -1,0 +1,2 @@
+ [Header Rewrite]
+ ^http://example.com header-add DNT 1

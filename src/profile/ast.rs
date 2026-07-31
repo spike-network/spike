@@ -1,0 +1,280 @@
+//! Abstract syntax tree for a Surge profile.
+
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+/// How a section's lines should be interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SectionKind {
+    /// Unordered `key = value` (e.g. `[General]`, `[MITM]`).
+    KeyValue,
+    /// Named definitions `name = body` (e.g. `[Proxy]`, `[Script]`).
+    Named,
+    /// Ordered list lines (e.g. `[Rule]`, `[URL Rewrite]`).
+    Ordered,
+    /// Unknown section; entries kept as best-effort named/list.
+    Unknown,
+}
+
+/// Parsed Surge profile (or `.sgmodule`).
+#[derive(Debug, Clone, Serialize)]
+pub struct Profile {
+    /// Primary source path, if loaded from disk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// Module metadata such as `#!name=` / `#!desc=`.
+    pub meta: Vec<Meta>,
+    /// Sections in document order.
+    pub sections: Vec<Section>,
+    /// Include paths that were expanded during parse.
+    pub expanded_includes: Vec<PathBuf>,
+}
+
+/// Module-style metadata directive.
+#[derive(Debug, Clone, Serialize)]
+pub struct Meta {
+    pub key: String,
+    pub value: String,
+    pub line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
+}
+
+/// One `[Section]` or `[Section arg]` block.
+#[derive(Debug, Clone, Serialize)]
+pub struct Section {
+    /// Full text inside brackets, e.g. `WireGuard office-wg`.
+    pub raw_name: String,
+    /// Section type, canonical casing when known (`Proxy`, `WireGuard`, …).
+    pub name: String,
+    /// Optional argument (`office-wg` for `[WireGuard office-wg]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arg: Option<String>,
+    pub kind: SectionKind,
+    pub entries: Vec<Entry>,
+    /// 1-based line of the header in its source file.
+    pub line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
+}
+
+/// A single logical line inside a section.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum Entry {
+    KeyValue {
+        key: String,
+        value: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        requirement: Option<String>,
+        line: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file: Option<PathBuf>,
+        raw: String,
+    },
+    Named {
+        name: String,
+        body: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        requirement: Option<String>,
+        line: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file: Option<PathBuf>,
+        raw: String,
+    },
+    List {
+        value: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        requirement: Option<String>,
+        line: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file: Option<PathBuf>,
+        raw: String,
+    },
+    Include {
+        paths: Vec<String>,
+        line: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file: Option<PathBuf>,
+        raw: String,
+    },
+    /// Only present when `ParseOptions.keep_comments` is true.
+    Comment {
+        text: String,
+        line: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file: Option<PathBuf>,
+    },
+}
+
+impl Entry {
+    pub fn line(&self) -> usize {
+        match self {
+            Entry::KeyValue { line, .. }
+            | Entry::Named { line, .. }
+            | Entry::List { line, .. }
+            | Entry::Include { line, .. }
+            | Entry::Comment { line, .. } => *line,
+        }
+    }
+
+    pub fn file(&self) -> Option<&PathBuf> {
+        match self {
+            Entry::KeyValue { file, .. }
+            | Entry::Named { file, .. }
+            | Entry::List { file, .. }
+            | Entry::Include { file, .. }
+            | Entry::Comment { file, .. } => file.as_ref(),
+        }
+    }
+
+    pub fn requirement(&self) -> Option<&str> {
+        match self {
+            Entry::KeyValue { requirement, .. }
+            | Entry::Named { requirement, .. }
+            | Entry::List { requirement, .. } => requirement.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Built-in policy names that are always valid rule/group targets.
+pub const BUILTIN_POLICIES: &[&str] = &[
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "REJECT-TINYGIF",
+    "REJECT-IMG",
+    "REJECT-DICT",
+    "REJECT-ARRAY",
+    "REJECT-VIDEO",
+    "REJECT-NOVIDEO",
+];
+
+impl Profile {
+    pub fn sections_named(&self, name: &str) -> impl Iterator<Item = &Section> {
+        let want = name.to_ascii_lowercase();
+        self.sections
+            .iter()
+            .filter(move |s| s.name.eq_ignore_ascii_case(&want))
+    }
+
+    pub fn first_section(&self, name: &str) -> Option<&Section> {
+        self.sections_named(name).next()
+    }
+
+    /// Proxy policy names from all `[Proxy]` sections.
+    pub fn proxy_names(&self) -> BTreeMap<String, &Entry> {
+        let mut out = BTreeMap::new();
+        for section in self.sections_named("Proxy") {
+            for entry in &section.entries {
+                if let Entry::Named { name, .. } = entry {
+                    out.insert(name.clone(), entry);
+                }
+            }
+        }
+        out
+    }
+
+    /// Proxy group names from all `[Proxy Group]` sections.
+    pub fn group_names(&self) -> BTreeMap<String, &Entry> {
+        let mut out = BTreeMap::new();
+        for section in self.sections_named("Proxy Group") {
+            for entry in &section.entries {
+                if let Entry::Named { name, .. } = entry {
+                    out.insert(name.clone(), entry);
+                }
+            }
+        }
+        out
+    }
+
+    /// Builtin + proxy + group policy names.
+    pub fn all_policy_names(&self) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = BUILTIN_POLICIES.iter().map(|s| (*s).to_string()).collect();
+        out.extend(self.proxy_names().into_keys());
+        out.extend(self.group_names().into_keys());
+        out
+    }
+}
+
+/// Classify a section name (case-insensitive).
+pub fn classify_section(name: &str) -> SectionKind {
+    match name.to_ascii_lowercase().as_str() {
+        "general" | "replica" | "mitm" => SectionKind::KeyValue,
+        "proxy" | "proxy group" | "host" | "script" | "panel" | "keystore" => SectionKind::Named,
+        "rule"
+        | "url rewrite"
+        | "header rewrite"
+        | "body rewrite"
+        | "map local"
+        | "ssid setting"
+        | "ruleset" => SectionKind::Ordered,
+        "wireguard" => SectionKind::KeyValue,
+        _ => SectionKind::Unknown,
+    }
+}
+
+/// Canonical display casing for known sections.
+pub fn normalize_section_name(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "general" => "General".into(),
+        "replica" => "Replica".into(),
+        "panel" => "Panel".into(),
+        "proxy" => "Proxy".into(),
+        "proxy group" => "Proxy Group".into(),
+        "rule" => "Rule".into(),
+        "host" => "Host".into(),
+        "ssid setting" => "SSID Setting".into(),
+        "url rewrite" => "URL Rewrite".into(),
+        "header rewrite" => "Header Rewrite".into(),
+        "body rewrite" => "Body Rewrite".into(),
+        "map local" => "Map Local".into(),
+        "mitm" => "MITM".into(),
+        "script" => "Script".into(),
+        "keystore" => "Keystore".into(),
+        "wireguard" => "WireGuard".into(),
+        "ruleset" => "Ruleset".into(),
+        _ => name.trim().to_string(),
+    }
+}
+
+/// Split `[WireGuard office-wg]` style headers into (name, arg).
+pub fn split_section_header(raw: &str) -> (String, Option<String>) {
+    let raw = raw.trim();
+    // Known multi-word section names first.
+    let multi = ["Proxy Group", "URL Rewrite", "Header Rewrite", "Body Rewrite", "Map Local", "SSID Setting"];
+    for m in multi {
+        if raw.eq_ignore_ascii_case(m) {
+            return (normalize_section_name(m), None);
+        }
+        let prefix = format!("{m} ");
+        if raw.len() > prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+            let arg = raw[prefix.len()..].trim();
+            return (
+                normalize_section_name(m),
+                if arg.is_empty() {
+                    None
+                } else {
+                    Some(arg.to_string())
+                },
+            );
+        }
+    }
+
+    if let Some((name, arg)) = raw.split_once(char::is_whitespace) {
+        let arg = arg.trim();
+        (
+            normalize_section_name(name),
+            if arg.is_empty() {
+                None
+            } else {
+                Some(arg.to_string())
+            },
+        )
+    } else {
+        (normalize_section_name(raw), None)
+    }
+}

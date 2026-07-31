@@ -1,0 +1,2 @@
+[Proxy]
+Office WG = wireguard, section-name=office, test-timeout=8, ecn=true

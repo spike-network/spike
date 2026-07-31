@@ -1,0 +1,3 @@
+           TYPE,         VALUE,         POLICY
+Example:   DOMAIN-SUFFIX,apple.com,     DIRECT
+           IP-CIDR,      192.168.0.0/16,ProxyA

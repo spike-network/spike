@@ -1,0 +1,541 @@
+[
+  {
+    "file": "book_understanding-surge_cn___01.txt",
+    "source": "https://manual.nssurge.com/book/understanding-surge/cn/",
+    "bytes": 118,
+    "sha256": "13926f9ffa8ef248",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "book_understanding-surge_en___01.txt",
+    "source": "https://manual.nssurge.com/book/understanding-surge/en/",
+    "bytes": 118,
+    "sha256": "13926f9ffa8ef248",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "dns_dns-override.html__00.txt",
+    "source": "https://manual.nssurge.com/dns/dns-override.html",
+    "bytes": 40,
+    "sha256": "7a6d05bf0b88a797",
+    "preview": "[General]"
+  },
+  {
+    "file": "dns_dns-override.html__01.txt",
+    "source": "https://manual.nssurge.com/dns/dns-override.html",
+    "bytes": 48,
+    "sha256": "9be61c20edadf3ad",
+    "preview": "[General]"
+  },
+  {
+    "file": "http-processing_header-rewrite.html__00.txt",
+    "source": "https://manual.nssurge.com/http-processing/header-rewrite.html",
+    "bytes": 255,
+    "sha256": "b81e99c3a1d81c92",
+    "preview": "[Header Rewrite]"
+  },
+  {
+    "file": "http-processing_header-rewrite.html__01.txt",
+    "source": "https://manual.nssurge.com/http-processing/header-rewrite.html",
+    "bytes": 56,
+    "sha256": "528e33ce0fdcbd07",
+    "preview": "[Header Rewrite]"
+  },
+  {
+    "file": "http-processing_header-rewrite.html__02.txt",
+    "source": "https://manual.nssurge.com/http-processing/header-rewrite.html",
+    "bytes": 591,
+    "sha256": "327ad24b07d5fe46",
+    "preview": "[Header Rewrite]"
+  },
+  {
+    "file": "http-processing_header-rewrite.html__03.txt",
+    "source": "https://manual.nssurge.com/http-processing/header-rewrite.html",
+    "bytes": 589,
+    "sha256": "b7405fe16ed51bd5",
+    "preview": "[Header Rewrite]"
+  },
+  {
+    "file": "http-processing_header-rewrite.html__04.txt",
+    "source": "https://manual.nssurge.com/http-processing/header-rewrite.html",
+    "bytes": 602,
+    "sha256": "a4ef78decefc8892",
+    "preview": "[Header Rewrite]"
+  },
+  {
+    "file": "http-processing_header-rewrite.html__05.txt",
+    "source": "https://manual.nssurge.com/http-processing/header-rewrite.html",
+    "bytes": 89,
+    "sha256": "694f2116d820501b",
+    "preview": "[Header Rewrite]"
+  },
+  {
+    "file": "http-processing_header-rewrite.html__06.txt",
+    "source": "https://manual.nssurge.com/http-processing/header-rewrite.html",
+    "bytes": 627,
+    "sha256": "b5a0e62e40710f98",
+    "preview": "[Header Rewrite]"
+  },
+  {
+    "file": "http-processing_mitm.html__00.txt",
+    "source": "https://manual.nssurge.com/http-processing/mitm.html",
+    "bytes": 90,
+    "sha256": "3825960fc27ab7ad",
+    "preview": "[MITM]"
+  },
+  {
+    "file": "http-processing_url-rewrite.html__00.txt",
+    "source": "https://manual.nssurge.com/http-processing/url-rewrite.html",
+    "bytes": 140,
+    "sha256": "338eb10a49fbcf41",
+    "preview": "[URL Rewrite]"
+  },
+  {
+    "file": "http-processing_url-rewrite.html__01.txt",
+    "source": "https://manual.nssurge.com/http-processing/url-rewrite.html",
+    "bytes": 67,
+    "sha256": "e4710ef62a328d9c",
+    "preview": "[URL Rewrite]"
+  },
+  {
+    "file": "http-processing_url-rewrite.html__02.txt",
+    "source": "https://manual.nssurge.com/http-processing/url-rewrite.html",
+    "bytes": 54,
+    "sha256": "78acb68fea7254f8",
+    "preview": "[URL Rewrite]"
+  },
+  {
+    "file": "http-processing_url-rewrite.html__03.txt",
+    "source": "https://manual.nssurge.com/http-processing/url-rewrite.html",
+    "bytes": 47,
+    "sha256": "bdb50dc2ac528fe0",
+    "preview": "[URL Rewrite]"
+  },
+  {
+    "file": "others_host-list.html__00.txt",
+    "source": "https://manual.nssurge.com/others/host-list.html",
+    "bytes": 154,
+    "sha256": "7426859ae4469521",
+    "preview": "[MITM]"
+  },
+  {
+    "file": "others_module.html__00.txt",
+    "source": "https://manual.nssurge.com/others/module.html",
+    "bytes": 45,
+    "sha256": "0b75d03be8a0e443",
+    "preview": "#!name=Name Here"
+  },
+  {
+    "file": "others_module.html__02.txt",
+    "source": "https://manual.nssurge.com/others/module.html",
+    "bytes": 352,
+    "sha256": "8f942a969a817ca4",
+    "preview": "#!name=MitM All Hostnames"
+  },
+  {
+    "file": "others_module.html__03.txt",
+    "source": "https://manual.nssurge.com/others/module.html",
+    "bytes": 310,
+    "sha256": "b965efe141c0265d",
+    "preview": "#!name=Game Console SNAT"
+  },
+  {
+    "file": "others_panel.html__00.txt",
+    "source": "https://manual.nssurge.com/others/panel.html",
+    "bytes": 84,
+    "sha256": "6904a1b1dab296c5",
+    "preview": "[Panel]"
+  },
+  {
+    "file": "others_panel.html__01.txt",
+    "source": "https://manual.nssurge.com/others/panel.html",
+    "bytes": 154,
+    "sha256": "409c1744544eb913",
+    "preview": "[Panel]"
+  },
+  {
+    "file": "others_panel.html__03.txt",
+    "source": "https://manual.nssurge.com/others/panel.html",
+    "bytes": 121,
+    "sha256": "368aac188ad7a6db",
+    "preview": "[Panel]"
+  },
+  {
+    "file": "overview_configuration.html__00.txt",
+    "source": "https://manual.nssurge.com/overview/configuration.html",
+    "bytes": 22,
+    "sha256": "0ce075fdaee15e47",
+    "preview": "[General]"
+  },
+  {
+    "file": "overview_configuration.html__01.txt",
+    "source": "https://manual.nssurge.com/overview/configuration.html",
+    "bytes": 30,
+    "sha256": "287c30042ba5db2d",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "overview_configuration.html__02.txt",
+    "source": "https://manual.nssurge.com/overview/configuration.html",
+    "bytes": 35,
+    "sha256": "5eecebd996336844",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "overview_configuration.html__03.txt",
+    "source": "https://manual.nssurge.com/overview/configuration.html",
+    "bytes": 112,
+    "sha256": "fe2e674e977128cc",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "overview_configuration.html__04.txt",
+    "source": "https://manual.nssurge.com/overview/configuration.html",
+    "bytes": 39,
+    "sha256": "64b4c48c7847a2b4",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "overview_configuration.html__05.txt",
+    "source": "https://manual.nssurge.com/overview/configuration.html",
+    "bytes": 50,
+    "sha256": "7d9a097ee87ec931",
+    "preview": "[Rule]"
+  },
+  {
+    "file": "overview_configuration.html__07.txt",
+    "source": "https://manual.nssurge.com/overview/configuration.html",
+    "bytes": 151,
+    "sha256": "c0b5d0abc67169c5",
+    "preview": "dns-server = 8.8.8.8 // This is an inline comment."
+  },
+  {
+    "file": "overview_configuration.html__09.txt",
+    "source": "https://manual.nssurge.com/overview/configuration.html",
+    "bytes": 124,
+    "sha256": "4dde07b89b361af3",
+    "preview": "#!REQUIREMENT CORE_VERSION>=22 Group = smart, policyA, policyB"
+  },
+  {
+    "file": "overview_configuration.html__11.txt",
+    "source": "https://manual.nssurge.com/overview/configuration.html",
+    "bytes": 38,
+    "sha256": "2f57850dbf27df38",
+    "preview": "DOMAIN,reject.com,REJECT #!MACOS-ONLY"
+  },
+  {
+    "file": "overview_quick-start.html__00.txt",
+    "source": "https://manual.nssurge.com/overview/quick-start.html",
+    "bytes": 230,
+    "sha256": "f32948baf96ad421",
+    "preview": "[General]"
+  },
+  {
+    "file": "policy-group_group.html__00.txt",
+    "source": "https://manual.nssurge.com/policy-group/group.html",
+    "bytes": 85,
+    "sha256": "2f92638c8f1886fe",
+    "preview": "[Proxy Group]"
+  },
+  {
+    "file": "policy_built-in.html__00.txt",
+    "source": "https://manual.nssurge.com/policy/built-in.html",
+    "bytes": 33,
+    "sha256": "8b42faa5f3e27999",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_parameters.html__01.txt",
+    "source": "https://manual.nssurge.com/policy/parameters.html",
+    "bytes": 104,
+    "sha256": "35ee7546eb8c8f60",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_proxy.html__00.txt",
+    "source": "https://manual.nssurge.com/policy/proxy.html",
+    "bytes": 298,
+    "sha256": "14848cf87de07f4a",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_proxy.html__01.txt",
+    "source": "https://manual.nssurge.com/policy/proxy.html",
+    "bytes": 151,
+    "sha256": "656e1e0399c12d67",
+    "preview": "Proxy = http, example.com, 8080, headers=X-Client:Surge;X-Token:abc"
+  },
+  {
+    "file": "policy_proxy.html__02.txt",
+    "source": "https://manual.nssurge.com/policy/proxy.html",
+    "bytes": 63,
+    "sha256": "166ba54510b72d7a",
+    "preview": "Proxy-Snell-v6 = snell, 1.2.3.4, 8000, psk=password, version=6"
+  },
+  {
+    "file": "policy_proxy.html__03.txt",
+    "source": "https://manual.nssurge.com/policy/proxy.html",
+    "bytes": 128,
+    "sha256": "0eb551d080a3866a",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_proxy.html__04.txt",
+    "source": "https://manual.nssurge.com/policy/proxy.html",
+    "bytes": 100,
+    "sha256": "edceb4adfb2e03a7",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_proxy.html__05.txt",
+    "source": "https://manual.nssurge.com/policy/proxy.html",
+    "bytes": 114,
+    "sha256": "b4c2484b02277a4f",
+    "preview": "STLS-SNELL = snell, 1.2.3.4, 443, psk=pwd1, version=4, reuse=true, shadow-tls-password=pwd2, shadow-"
+  },
+  {
+    "file": "policy_ssh.html__00.txt",
+    "source": "https://manual.nssurge.com/policy/ssh.html",
+    "bytes": 61,
+    "sha256": "601918c8e248699c",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_ssh.html__01.txt",
+    "source": "https://manual.nssurge.com/policy/ssh.html",
+    "bytes": 171,
+    "sha256": "fb884848a221f533",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_ssh.html__02.txt",
+    "source": "https://manual.nssurge.com/policy/ssh.html",
+    "bytes": 79,
+    "sha256": "23f39d9f862f4c4c",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_ssh.html__03.txt",
+    "source": "https://manual.nssurge.com/policy/ssh.html",
+    "bytes": 184,
+    "sha256": "b2a2fa3440ff3b54",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__00.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 266,
+    "sha256": "7c952251fc137322",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__01.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 52,
+    "sha256": "ab312428d1eab7a2",
+    "preview": "[Rule]"
+  },
+  {
+    "file": "policy_wireguard.html__02.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 290,
+    "sha256": "8c7430cc4b5f612e",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__03.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 93,
+    "sha256": "57003d96032f4b03",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__04.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 77,
+    "sha256": "8a1739a0afe13edd",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__05.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 176,
+    "sha256": "d59886ac0680029a",
+    "preview": "[WireGuard office]"
+  },
+  {
+    "file": "policy_wireguard.html__06.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 88,
+    "sha256": "1024110c36eec1b5",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__10.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 23,
+    "sha256": "dc3589e45008ad4e",
+    "preview": "dns-server = 10.20.0.1"
+  },
+  {
+    "file": "policy_wireguard.html__11.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 35,
+    "sha256": "8ffc4bdeefd03cd9",
+    "preview": "dns-server = 10.20.0.1, fd00:20::1"
+  },
+  {
+    "file": "policy_wireguard.html__22.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 243,
+    "sha256": "6211fa1c0b7176cb",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__23.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 360,
+    "sha256": "dff12fd27e4659eb",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__24.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 335,
+    "sha256": "b51c01581a8bfbda",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__25.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 301,
+    "sha256": "9b74102496733804",
+    "preview": "[WireGuard wg-routes]"
+  },
+  {
+    "file": "policy_wireguard.html__26.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 279,
+    "sha256": "33407420f4dcb47c",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__27.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 292,
+    "sha256": "dd81cab2f7612534",
+    "preview": "[WireGuard warp]"
+  },
+  {
+    "file": "policy_wireguard.html__28.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 66,
+    "sha256": "9e4dc5490b3e3aea",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__29.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 164,
+    "sha256": "c6d8012190e54118",
+    "preview": "[Proxy]"
+  },
+  {
+    "file": "policy_wireguard.html__30.txt",
+    "source": "https://manual.nssurge.com/policy/wireguard.html",
+    "bytes": 230,
+    "sha256": "9c91f76e7e50e983",
+    "preview": "[WireGuard <section>]"
+  },
+  {
+    "file": "rule.html__00.txt",
+    "source": "https://manual.nssurge.com/rule.html",
+    "bytes": 141,
+    "sha256": "406a7d3cf6c47c17",
+    "preview": "TYPE,         VALUE,         POLICY"
+  },
+  {
+    "file": "rule.html__01.txt",
+    "source": "https://manual.nssurge.com/rule.html",
+    "bytes": 128,
+    "sha256": "244bc7ea51f84db6",
+    "preview": "[Rule]"
+  },
+  {
+    "file": "rule_final.html__00.txt",
+    "source": "https://manual.nssurge.com/rule/final.html",
+    "bytes": 128,
+    "sha256": "244bc7ea51f84db6",
+    "preview": "[Rule]"
+  },
+  {
+    "file": "rule_ip-based.html__00.txt",
+    "source": "https://manual.nssurge.com/rule/ip-based.html",
+    "bytes": 112,
+    "sha256": "6f5ff0b283948773",
+    "preview": "IP-CIDR,192.168.0.0/16,DIRECT"
+  },
+  {
+    "file": "rule_ip-based.html__01.txt",
+    "source": "https://manual.nssurge.com/rule/ip-based.html",
+    "bytes": 40,
+    "sha256": "ea04f0559c2fc622",
+    "preview": "IP-CIDR6,2001:db8:abcd:8000::/50,DIRECT"
+  },
+  {
+    "file": "rule_ip-based.html__02.txt",
+    "source": "https://manual.nssurge.com/rule/ip-based.html",
+    "bytes": 67,
+    "sha256": "a9c8f387f0cb0056",
+    "preview": "GEOIP,US,DIRECT,no-resolve"
+  },
+  {
+    "file": "rule_logical-rule.html__01.txt",
+    "source": "https://manual.nssurge.com/rule/logical-rule.html",
+    "bytes": 59,
+    "sha256": "6b968fd3703c757a",
+    "preview": "AND,((SRC-IP,192.168.1.110), (DOMAIN, example.com)),DIRECT"
+  },
+  {
+    "file": "rule_logical-rule.html__04.txt",
+    "source": "https://manual.nssurge.com/rule/logical-rule.html",
+    "bytes": 66,
+    "sha256": "1dc5d18cee9c885a",
+    "preview": "AND,((NOT,((SRC-IP,192.168.1.110))),(DOMAIN, example.com)),DIRECT"
+  },
+  {
+    "file": "rule_ruleset.html__00.txt",
+    "source": "https://manual.nssurge.com/rule/ruleset.html",
+    "bytes": 908,
+    "sha256": "f8272c687d3b81a4",
+    "preview": "USER-AGENT,*com.apple.mobileme.fmip1"
+  },
+  {
+    "file": "rule_ruleset.html__01.txt",
+    "source": "https://manual.nssurge.com/rule/ruleset.html",
+    "bytes": 145,
+    "sha256": "6ad12e81f05ba45e",
+    "preview": "DOMAIN-SUFFIX,local"
+  },
+  {
+    "file": "rule_ruleset.html__02.txt",
+    "source": "https://manual.nssurge.com/rule/ruleset.html",
+    "bytes": 40,
+    "sha256": "46e98aa70dd5111d",
+    "preview": "DOMAIN,exampleA.com"
+  },
+  {
+    "file": "rule_ruleset.html__04.txt",
+    "source": "https://manual.nssurge.com/rule/ruleset.html",
+    "bytes": 141,
+    "sha256": "269f4701c654fb20",
+    "preview": "[Ruleset Streaming]"
+  },
+  {
+    "file": "scripting_common.html__00.txt",
+    "source": "https://manual.nssurge.com/scripting/common.html",
+    "bytes": 360,
+    "sha256": "b5bdb37ad44f7a53",
+    "preview": "[Script]"
+  }
+]

@@ -1,0 +1,2 @@
+GEOIP,US,DIRECT,no-resolve
+IP-CIDR,172.16.0.0/12,DIRECT,no-resolve

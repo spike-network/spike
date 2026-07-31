@@ -1,0 +1,7 @@
+[Proxy]
+WG IPv6 Lab = wireguard, section-name=wg-v6-lab
+
+[WireGuard wg-v6-lab]
+private-key = <client-private-key>
+self-ip-v6 = fd00:100::2
+peer = (public-key = <server-public-key>, allowed-ips = fd00:100::/64, endpoint = [2001:db8::10]:51820)

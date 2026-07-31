@@ -1,0 +1,2 @@
+[Proxy]
+WG Gateway = wireguard, section-name=wg-gateway, ecn=true

@@ -1,0 +1,5 @@
+[Proxy]
+Proxy = https, example.com, 443, client-cert=cert1
+
+[Keystore]
+cert1 = base64=<P12 base64 string here>, password=123456

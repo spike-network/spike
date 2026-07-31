@@ -1,0 +1,7 @@
+[Proxy]
+WG Private Networks = wireguard, section-name=wg-split
+
+[WireGuard wg-split]
+private-key = <client-private-key>
+self-ip = 10.255.0.2
+peer = (public-key = <site-a-key>, allowed-ips = 10.10.0.0/16, endpoint = site-a.example.com:51820), (public-key = <site-b-key>, allowed-ips = 10.20.0.0/16, endpoint = site-b.example.com:51820)

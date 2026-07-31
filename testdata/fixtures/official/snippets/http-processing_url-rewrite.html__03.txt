@@ -1,0 +1,2 @@
+[URL Rewrite]
+^http://ad\.com/ad\.png _ reject

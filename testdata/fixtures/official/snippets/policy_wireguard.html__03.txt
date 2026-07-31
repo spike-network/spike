@@ -1,0 +1,2 @@
+[Proxy]
+<Policy Name> = wireguard, section-name=<WireGuard Section Name>[, option=value ...]

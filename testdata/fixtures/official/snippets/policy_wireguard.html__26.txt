@@ -1,0 +1,7 @@
+[Proxy]
+WG via Upstream = wireguard, section-name=wg-upstream, underlying-proxy=Upstream Proxy
+
+[WireGuard wg-upstream]
+private-key = <client-private-key>
+self-ip = 10.70.0.2
+peer = (public-key = <server-public-key>, allowed-ips = 10.70.0.0/24, endpoint = vpn.example.com:51820)

@@ -1,0 +1,2 @@
+#!REQUIREMENT CORE_VERSION>=22 Group = smart, policyA, policyB
+Group = url, policyA, policyB //!REQUIREMENT CORE_VERSION<22

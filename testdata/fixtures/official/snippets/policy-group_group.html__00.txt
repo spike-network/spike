@@ -1,0 +1,3 @@
+[Proxy Group]
+Proxy = select, ProxyA, ProxyB, DIRECT
+Auto = url-test, ProxyA, ProxyB

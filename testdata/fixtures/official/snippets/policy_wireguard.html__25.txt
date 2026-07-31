@@ -1,0 +1,5 @@
+[WireGuard wg-routes]
+private-key = <client-private-key>
+self-ip = 10.60.0.2
+dns-server = 10.60.0.1
+peer = (public-key = <default-peer-key>, allowed-ips = 0.0.0.0/0, endpoint = default.example.com:51820), (public-key = <office-peer-key>, allowed-ips = 10.0.0.0/8, endpoint = office.example.com:51820)

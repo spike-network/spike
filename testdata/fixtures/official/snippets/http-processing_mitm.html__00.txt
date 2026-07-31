@@ -1,0 +1,5 @@
+[MITM]
+ca-p12 = MIIJtQ.........
+ca-passphrase = password
+hostname = *google.com
+h2 = true

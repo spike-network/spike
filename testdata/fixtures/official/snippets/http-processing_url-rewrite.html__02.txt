@@ -1,0 +1,2 @@
+[URL Rewrite]
+^http://yachen\.com https://yach.me 302

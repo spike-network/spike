@@ -1,0 +1,5 @@
+[Header Rewrite]
+http-request ^http://example.com header-add DNT 1
+http-request ^http://example.com header-del Cookie
+http-request ^http://example.com header-replace User-Agent Unknown
+http-response ^http://example.com header-replace-regex Date 2022 2023

@@ -1,0 +1,2 @@
+[Proxy]
+Office WG via Proxy = wireguard, section-name=office, underlying-proxy=Upstream

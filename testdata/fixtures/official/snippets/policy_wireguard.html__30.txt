@@ -1,0 +1,8 @@
+[WireGuard <section>]
+private-key = <base64-or-hex-key>
+self-ip = <client-ipv4>
+self-ip-v6 = <client-ipv6>
+dns-server = <resolver>[, <resolver> ...]
+prefer-ipv6 = true|false
+mtu = 576..1420
+peer = (<peer-fields>), (<peer-fields>)

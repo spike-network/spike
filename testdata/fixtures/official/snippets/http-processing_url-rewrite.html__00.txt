@@ -1,0 +1,4 @@
+[URL Rewrite]
+^http://www\.google\.cn http://www.google.com header
+^http://yachen\.com https://yach.me 302
+^http://ad\.com/ad\.png _ reject

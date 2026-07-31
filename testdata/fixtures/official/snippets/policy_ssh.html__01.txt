@@ -1,0 +1,5 @@
+[Proxy]
+proxy = ssh, 1.2.3.4, 22, username=root, private-key=key1
+
+[Keystore]
+key1 = type=openssh-private-key, base64=[The base64 encoded content of the private key file]

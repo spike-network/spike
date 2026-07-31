@@ -1,0 +1,3 @@
+dns-server = 8.8.8.8 // This is an inline comment.
+dns-server = 8.8.8.8 # This is an inline comment.
+dns-server = 8.8.8.8 ; This is an inline comment.

@@ -1,0 +1,5 @@
+[Script]
+script1 = type=http-response,pattern=^http://www.example.com/test,script-path=test.js,max-size=16384,debug=true
+script2 = type=cron,cronexp="* * * * *",script-path=fired.js
+script3 = type=http-request,pattern=^http://httpbin.org,script-path=http-request.js,max-size=16384,debug=true,requires-body=true
+script4 = type=dns,script-path=dns.js,debug=true

@@ -1,0 +1,6 @@
+[Proxy]
+ProxyHTTP = http, 1.2.3.4, 443, username, password
+ProxyHTTPS = https, 1.2.3.4, 443, username, password
+ProxySOCKS5 = socks5, 1.2.3.4, 443, username, password
+ProxySOCKS5TLS = socks5-tls, 1.2.3.4, 443, username, password, skip-common-name-verify=true
+ProxyH2 = h2-connect, example.com, 443

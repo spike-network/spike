@@ -1,0 +1,7 @@
+[Ruleset Streaming]
+DOMAIN-SUFFIX,netflix.com
+DOMAIN-SUFFIX,netflix.net
+DOMAIN,netflixdnstest0.com
+
+[Rule]
+RULE-SET,Streaming,StreamingProxy

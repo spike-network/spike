@@ -1,0 +1,3 @@
+[Proxy]
+Corp-VPN = direct, interface = utun0
+WiFi = direct, interface = en2, allow-other-interface=true

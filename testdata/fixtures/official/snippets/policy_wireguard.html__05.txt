@@ -1,0 +1,4 @@
+[WireGuard office]
+private-key = <client-private-key>
+self-ip = 10.20.0.2
+peer = (public-key = <peer-public-key>, allowed-ips = 10.20.0.0/24, endpoint = vpn.example.com:51820)

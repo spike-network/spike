@@ -1,0 +1,1 @@
+Proxy-Snell-v6 = snell, 1.2.3.4, 8000, psk=password, version=6

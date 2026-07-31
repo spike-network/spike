@@ -1,0 +1,2 @@
+  Proxy = http, example.com, 8080, headers=X-Client:Surge;X-Token:abc
+  Proxy = h2-connect, example.com, 443, headers=X-Padding:<random-string(16-32)>
