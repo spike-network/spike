@@ -6,7 +6,7 @@ use crate::runtime::stream::AnyStream;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 use tokio::time::timeout;
@@ -151,13 +151,46 @@ impl PolicyEngine {
 
         match group.kind {
             GroupKind::Select | GroupKind::Other => {
-                let member = self.pick_select_or_heuristic(&group).await;
-                debug!(group = %group.name, %member, "group select/other");
-                self.dial_inner(&member, target_host, target_port, depth + 1)
-                    .await
+                // Prefer manual/default selection, then fall through other members on
+                // failure. (Strict Surge select never auto-falls through; MVP does so
+                // a dead first url-test child does not black-hole the whole select.)
+                let primary = self.pick_select_or_heuristic(&group).await;
+                let mut order = vec![primary.clone()];
+                for m in &group.members {
+                    if !m.eq_ignore_ascii_case(&primary) {
+                        order.push(m.clone());
+                    }
+                }
+                if let Some(d) = &group.default_member {
+                    if !order.iter().any(|m| m.eq_ignore_ascii_case(d)) {
+                        order.push(d.clone());
+                    }
+                }
+                debug!(group = %group.name, ?order, "group select/other try order");
+                let mut last_err = None;
+                for member in order {
+                    match self
+                        .dial_inner(&member, target_host, target_port, depth + 1)
+                        .await
+                    {
+                        Ok(s) => return Ok(s),
+                        Err(e) => {
+                            debug!(
+                                group = %group.name,
+                                %member,
+                                error = %e,
+                                "select member failed; trying next"
+                            );
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| anyhow::anyhow!("select group empty")))
+                    .with_context(|| format!("select group `{}`", group.name))
             }
             GroupKind::Fallback => {
-                self.ensure_probed(&group).await;
+                // Do not block on health probes — try members immediately.
+                self.kick_background_probes(&group);
                 let order = self.fallback_order(&group).await;
                 let mut last_err = None;
                 for member in order {
@@ -180,8 +213,11 @@ impl PolicyEngine {
                     .with_context(|| format!("fallback group `{}`", group.name))
             }
             GroupKind::UrlTest => {
-                self.maybe_eval_url_test(&group).await;
-                let order = self.url_test_order(&group).await;
+                // Critical: do NOT await full probe suite before dialing.
+                // Surge uses the first available / last winner while testing in background.
+                self.kick_background_probes(&group);
+                let order = self.url_test_dial_order(&group).await;
+                debug!(group = %group.name, ?order, "url-test dial order");
                 let mut last_err = None;
                 for member in order {
                     match self
@@ -194,9 +230,11 @@ impl PolicyEngine {
                                 st.url_test_winner
                                     .insert(group.name.clone(), member.clone());
                             }
+                            self.mark_alive(&group.name, &member, None).await;
                             return Ok(s);
                         }
                         Err(e) => {
+                            debug!(group = %group.name, %member, error = %e, "url-test try failed");
                             self.mark_dead(&group.name, &member).await;
                             last_err = Some(e);
                         }
@@ -206,7 +244,7 @@ impl PolicyEngine {
                     .with_context(|| format!("url-test group `{}`", group.name))
             }
             GroupKind::LoadBalance => {
-                self.ensure_probed(&group).await;
+                self.kick_background_probes(&group);
                 let member = self.pick_load_balance(&group, target_host).await;
                 debug!(group = %group.name, %member, host = %target_host, "load-balance");
                 match self
@@ -216,11 +254,10 @@ impl PolicyEngine {
                     Ok(s) => Ok(s),
                     Err(e) => {
                         self.mark_dead(&group.name, &member).await;
-                        let alts = self.alive_members(&group).await;
-                        for alt in alts {
-                            if alt.eq_ignore_ascii_case(&member) {
-                                continue;
-                            }
+                        // Try remaining members (alive first, then others)
+                        let mut rest = self.url_test_dial_order(&group).await;
+                        rest.retain(|m| !m.eq_ignore_ascii_case(&member));
+                        for alt in rest {
                             if let Ok(s) = self
                                 .dial_inner(&alt, target_host, target_port, depth + 1)
                                 .await
@@ -274,40 +311,51 @@ impl PolicyEngine {
         alive
     }
 
-    async fn url_test_order(&self, group: &GroupDef) -> Vec<String> {
+    /// Order for url-test **dialing**: known-good by RTT, then unprobed, then dead last.
+    /// Never returns empty if the group has members.
+    async fn url_test_dial_order(&self, group: &GroupDef) -> Vec<String> {
         let st = self.state.read().await;
-        let mut scored: Vec<(String, u64)> = Vec::new();
+        let mut good: Vec<(String, u64)> = Vec::new();
+        let mut unknown: Vec<String> = Vec::new();
+        let mut dead: Vec<String> = Vec::new();
         for m in &group.members {
             let key = health_key(&group.name, m);
-            let h = st.health.get(&key);
-            let alive = h.map(|x| x.alive).unwrap_or(true);
-            if !alive {
-                continue;
+            match st.health.get(&key) {
+                Some(h) if h.alive && h.rtt_ms.is_some() => {
+                    good.push((m.clone(), h.rtt_ms.unwrap()));
+                }
+                Some(h) if !h.alive => dead.push(m.clone()),
+                _ => unknown.push(m.clone()),
             }
-            let rtt = h.and_then(|x| x.rtt_ms).unwrap_or(u64::MAX / 4);
-            scored.push((m.clone(), rtt));
         }
-        drop(st);
-        scored.sort_by_key(|(_, rtt)| *rtt);
-        // Apply tolerance relative to best: keep best first, then others
-        if let Some((_, best)) = scored.first().cloned() {
-            // stable order already by rtt; winner sticky if within tolerance
-            let st = self.state.read().await;
+        // sticky winner within tolerance
+        if let Some((_, best)) = good.iter().min_by_key(|(_, r)| *r).cloned() {
             if let Some(cur) = st.url_test_winner.get(&group.name) {
-                if let Some((_, cur_rtt)) = scored.iter().find(|(m, _)| m == cur) {
+                if let Some((_, cur_rtt)) = good.iter().find(|(m, _)| m == cur) {
                     if *cur_rtt <= best.saturating_add(group.tolerance_ms) {
                         let mut out = vec![cur.clone()];
-                        for (m, _) in &scored {
+                        good.sort_by_key(|(_, r)| *r);
+                        for (m, _) in &good {
                             if m != cur {
                                 out.push(m.clone());
                             }
                         }
+                        out.extend(unknown);
+                        out.extend(dead);
                         return out;
                     }
                 }
             }
         }
-        scored.into_iter().map(|(m, _)| m).collect()
+        drop(st);
+        good.sort_by_key(|(_, r)| *r);
+        let mut out: Vec<String> = good.into_iter().map(|(m, _)| m).collect();
+        out.extend(unknown);
+        out.extend(dead);
+        if out.is_empty() {
+            out = group.members.clone();
+        }
+        out
     }
 
     async fn pick_load_balance(&self, group: &GroupDef, host: &str) -> String {
@@ -357,66 +405,59 @@ impl PolicyEngine {
             .collect()
     }
 
-    async fn ensure_probed(&self, group: &GroupDef) {
-        // lightweight: probe members that never checked or expired interval
-        let need: Vec<String> = {
-            let st = self.state.read().await;
-            group
-                .members
-                .iter()
-                .filter(|m| {
-                    let key = health_key(&group.name, m);
-                    match st.health.get(&key) {
-                        None => true,
-                        Some(h) => h
-                            .checked_at
-                            .map(|t| t.elapsed() >= group.interval)
-                            .unwrap_or(true),
-                    }
-                })
-                .cloned()
-                .collect()
+    /// Fire-and-forget health probes (parallel, capped). Never blocks dial path.
+    fn kick_background_probes(self: &Arc<Self>, group: &GroupDef) {
+        let should = {
+            // best-effort non-async check via try_read
+            if let Ok(st) = self.state.try_read() {
+                match st.last_eval.get(&group.name) {
+                    None => true,
+                    Some(t) => t.elapsed() >= group.interval,
+                }
+            } else {
+                false
+            }
         };
-        for m in need {
-            let _ = self.probe_member(group, &m).await;
+        if !should {
+            return;
         }
+        let engine = Arc::clone(self);
+        let group = group.clone();
+        tokio::spawn(async move {
+            engine.run_probes_parallel(&group).await;
+        });
     }
 
-    async fn maybe_eval_url_test(&self, group: &GroupDef) {
-        let should = {
-            let st = self.state.read().await;
-            match st.last_eval.get(&group.name) {
-                None => true,
-                Some(t) => t.elapsed() >= group.interval,
-            }
-        };
-        if !should && !group.evaluate_before_use {
-            // still ensure we have at least one rtt
-            let st = self.state.read().await;
-            let any = group.members.iter().any(|m| {
-                st.health
-                    .get(&health_key(&group.name, m))
-                    .and_then(|h| h.rtt_ms)
-                    .is_some()
-            });
-            if any {
-                return;
+    async fn run_probes_parallel(self: &Arc<Self>, group: &GroupDef) {
+        use tokio::task::JoinSet;
+        let mut set = JoinSet::new();
+        const MAX_INFLIGHT: usize = 4;
+        let mut iter = group.members.iter().cloned();
+        // seed
+        for _ in 0..MAX_INFLIGHT {
+            if let Some(m) = iter.next() {
+                let eng = Arc::clone(self);
+                let g = group.clone();
+                set.spawn(async move {
+                    let _ = eng.probe_member(&g, &m).await;
+                });
             }
         }
-        if group.evaluate_before_use || should {
-            for m in &group.members {
-                let _ = self.probe_member(group, m).await;
+        while set.join_next().await.is_some() {
+            if let Some(m) = iter.next() {
+                let eng = Arc::clone(self);
+                let g = group.clone();
+                set.spawn(async move {
+                    let _ = eng.probe_member(&g, &m).await;
+                });
             }
+        }
+        let mut st = self.state.write().await;
+        st.last_eval.insert(group.name.clone(), Instant::now());
+        drop(st);
+        if let Some(w) = self.url_test_dial_order(group).await.first().cloned() {
             let mut st = self.state.write().await;
-            st.last_eval.insert(group.name.clone(), Instant::now());
-            // set winner
-            drop(st);
-            let order = self.url_test_order(group).await;
-            if let Some(w) = order.first() {
-                let mut st = self.state.write().await;
-                st.url_test_winner
-                    .insert(group.name.clone(), w.clone());
-            }
+            st.url_test_winner.insert(group.name.clone(), w);
         }
     }
 
@@ -428,14 +469,17 @@ impl PolicyEngine {
                 return Err(e);
             }
         };
-        // REJECT never alive for auto groups
         if matches!(leaf, Outbound::Reject) {
             self.mark_dead(&group.name, member).await;
             bail!("reject");
         }
 
         let test_url = group_test_url(group, &self.table.proxy_test_url);
-        let to = group.timeout.max(self.table.test_timeout);
+        // Keep probes snappy so background work does not thrash.
+        let to = group
+            .timeout
+            .min(self.table.test_timeout)
+            .max(Duration::from_secs(2));
         let start = Instant::now();
         let result = timeout(to, probe_outbound(&leaf, &test_url)).await;
         match result {

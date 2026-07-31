@@ -306,3 +306,32 @@ fn base64_encode(input: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    #[test]
+    fn parse_https_positional_auth() {
+        use crate::runtime::policy::outbound_from_proxy_body;
+        let ob = outbound_from_proxy_body(
+            "https,proxy.example.test,8443,mock-user,mock-pass,tfo=true,skip-cert-verify=true",
+        )
+        .unwrap();
+        match ob {
+            Outbound::Http {
+                username,
+                password,
+                tls,
+                skip_cert_verify,
+                ..
+            } => {
+                assert_eq!(username.as_deref(), Some("mock-user"));
+                assert_eq!(password.as_deref(), Some("mock-pass"));
+                assert!(tls);
+                assert!(skip_cert_verify);
+            }
+            _ => panic!("expected Http"),
+        }
+    }
+}
