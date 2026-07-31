@@ -88,7 +88,9 @@ impl PolicyTable {
             }
         }
 
-        let (proxy_test_url, test_timeout) = general_test_settings(profile);
+        let general = crate::runtime::general::GeneralSettings::from_profile(profile);
+        let proxy_test_url = general.effective_proxy_test_url().to_string();
+        let test_timeout = general.test_timeout;
 
         Ok(Self {
             leaves,
@@ -429,31 +431,6 @@ fn group_def_from_parsed(
         external_policy_name_prefix,
         external_policy_modifier,
     })
-}
-
-fn general_test_settings(profile: &Profile) -> (String, Duration) {
-    let mut proxy_test_url = "http://www.gstatic.com/generate_204".to_string();
-    let mut test_timeout = Duration::from_secs(5);
-    if let Some(section) = profile.first_section("General") {
-        for entry in &section.entries {
-            if let Entry::KeyValue { key, value, .. } = entry {
-                if key.eq_ignore_ascii_case("proxy-test-url")
-                    || key.eq_ignore_ascii_case("internet-test-url")
-                {
-                    if key.eq_ignore_ascii_case("proxy-test-url") || proxy_test_url.contains("gstatic")
-                    {
-                        proxy_test_url = value.trim().to_string();
-                    }
-                }
-                if key.eq_ignore_ascii_case("test-timeout") {
-                    if let Ok(s) = value.trim().parse::<u64>() {
-                        test_timeout = Duration::from_secs(s);
-                    }
-                }
-            }
-        }
-    }
-    (proxy_test_url, test_timeout)
 }
 
 fn param<'a>(params: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {

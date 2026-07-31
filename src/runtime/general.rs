@@ -201,6 +201,12 @@ pub struct GeneralSettings {
     pub show_error_page_for_reject: bool,
     /// When false, outbound connects prefer/only use IPv4 addresses.
     pub ipv6: bool,
+    /// Default URL for url-test / fallback probes.
+    pub proxy_test_url: String,
+    /// Fallback internet test URL (used when `proxy-test-url` unset).
+    pub internet_test_url: Option<String>,
+    /// Probe timeout (supports fractional seconds).
+    pub test_timeout: Duration,
 }
 
 impl Default for GeneralSettings {
@@ -214,6 +220,9 @@ impl Default for GeneralSettings {
             proxy_restricted_to_lan: false,
             show_error_page_for_reject: false,
             ipv6: false, // Surge default is off
+            proxy_test_url: "http://www.gstatic.com/generate_204".into(),
+            internet_test_url: None,
+            test_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -275,10 +284,36 @@ impl GeneralSettings {
                         s.ipv6 = b;
                     }
                 }
+                "proxy-test-url" => {
+                    if !v.is_empty() {
+                        s.proxy_test_url = v.to_string();
+                    }
+                }
+                "internet-test-url" => {
+                    if !v.is_empty() {
+                        s.internet_test_url = Some(v.to_string());
+                    }
+                }
+                "test-timeout" => {
+                    if let Some(d) = parse_duration_secs(v) {
+                        s.test_timeout = d;
+                    }
+                }
                 _ => {}
             }
         }
+        // If only internet-test-url is set, use it as proxy_test_url.
+        if s.proxy_test_url.contains("gstatic") {
+            if let Some(ref u) = s.internet_test_url {
+                s.proxy_test_url = u.clone();
+            }
+        }
         s
+    }
+
+    /// Effective probe URL for group health checks.
+    pub fn effective_proxy_test_url(&self) -> &str {
+        &self.proxy_test_url
     }
 
     pub fn is_reject_policy(name: &str) -> bool {
@@ -356,7 +391,6 @@ pub(crate) fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn parse_duration_secs(v: &str) -> Option<Duration> {
     let t = v.trim();
     if let Ok(secs) = t.parse::<u64>() {
@@ -475,6 +509,21 @@ FINAL,DIRECT
         assert_eq!(b.password, None);
         assert_eq!(b.port, 8080);
         assert_eq!(b.host, "127.0.0.1");
+    }
+
+    #[test]
+    fn probe_urls_and_fractional_timeout() {
+        let p = parse_str(
+            "[General]\nproxy-test-url = http://probe.example.test/204\ntest-timeout = 0.5\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g = GeneralSettings::from_profile(&p);
+        assert_eq!(g.proxy_test_url, "http://probe.example.test/204");
+        assert_eq!(g.test_timeout, Duration::from_millis(500));
     }
 
     #[test]
