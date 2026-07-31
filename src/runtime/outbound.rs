@@ -1,0 +1,227 @@
+//! Outbound connectors: DIRECT, REJECT, HTTP proxy, SOCKS5.
+
+use anyhow::{bail, Context, Result};
+use std::net::SocketAddr;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Debug, Clone)]
+pub enum Outbound {
+    Direct,
+    Reject,
+    Http {
+        server: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    },
+    Socks5 {
+        server: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    },
+}
+
+/// Connect to `target_host:target_port` via the outbound policy.
+pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> Result<TcpStream> {
+    match outbound {
+        Outbound::Reject => bail!("rejected by policy"),
+        Outbound::Direct => {
+            let addr = format!("{target_host}:{target_port}");
+            TcpStream::connect(&addr)
+                .await
+                .with_context(|| format!("DIRECT connect {addr}"))
+        }
+        Outbound::Http {
+            server,
+            port,
+            username,
+            password,
+        } => {
+            let mut stream = TcpStream::connect((server.as_str(), *port))
+                .await
+                .with_context(|| format!("HTTP proxy connect {server}:{port}"))?;
+            let mut req = format!(
+                "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
+            );
+            if let (Some(u), Some(p)) = (username, password) {
+                let token = base64_encode(&format!("{u}:{p}"));
+                req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+            }
+            req.push_str("\r\n");
+            stream.write_all(req.as_bytes()).await?;
+
+            let mut buf = [0u8; 8192];
+            let mut n = 0usize;
+            loop {
+                let read = stream.read(&mut buf[n..]).await?;
+                if read == 0 {
+                    bail!("HTTP proxy closed during CONNECT");
+                }
+                n += read;
+                if let Some(pos) = find_double_crlf(&buf[..n]) {
+                    let head = std::str::from_utf8(&buf[..pos]).unwrap_or("");
+                    let status = head.lines().next().unwrap_or("");
+                    if !status.contains(" 200") {
+                        bail!("HTTP proxy CONNECT failed: {status}");
+                    }
+                    break;
+                }
+                if n == buf.len() {
+                    bail!("HTTP proxy CONNECT response too large");
+                }
+            }
+            Ok(stream)
+        }
+        Outbound::Socks5 {
+            server,
+            port,
+            username,
+            password,
+        } => {
+            let mut stream = TcpStream::connect((server.as_str(), *port))
+                .await
+                .with_context(|| format!("SOCKS5 connect {server}:{port}"))?;
+            socks5_handshake(&mut stream, username.as_deref(), password.as_deref()).await?;
+            socks5_connect(&mut stream, target_host, target_port).await?;
+            Ok(stream)
+        }
+    }
+}
+
+async fn socks5_handshake(
+    stream: &mut TcpStream,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    if username.is_some() {
+        stream.write_all(&[0x05, 0x01, 0x02]).await?; // username/password
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00]).await?; // no auth
+    }
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await?;
+    if resp[0] != 0x05 {
+        bail!("invalid SOCKS version from server");
+    }
+    match resp[1] {
+        0x00 => Ok(()),
+        0x02 => {
+            let u = username.unwrap_or("");
+            let p = password.unwrap_or("");
+            if u.len() > 255 || p.len() > 255 {
+                bail!("SOCKS5 credentials too long");
+            }
+            let mut req = Vec::with_capacity(3 + u.len() + p.len());
+            req.push(0x01);
+            req.push(u.len() as u8);
+            req.extend_from_slice(u.as_bytes());
+            req.push(p.len() as u8);
+            req.extend_from_slice(p.as_bytes());
+            stream.write_all(&req).await?;
+            let mut auth = [0u8; 2];
+            stream.read_exact(&mut auth).await?;
+            if auth[1] != 0x00 {
+                bail!("SOCKS5 auth failed");
+            }
+            Ok(())
+        }
+        0xFF => bail!("SOCKS5 no acceptable auth"),
+        o => bail!("SOCKS5 unexpected auth method {o}"),
+    }
+}
+
+async fn socks5_connect(stream: &mut TcpStream, host: &str, port: u16) -> Result<()> {
+    let mut req = vec![0x05, 0x01, 0x00];
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        req.push(0x04);
+        req.extend_from_slice(&ip.octets());
+    } else {
+        let hb = host.as_bytes();
+        if hb.len() > 255 {
+            bail!("hostname too long for SOCKS5");
+        }
+        req.push(0x03);
+        req.push(hb.len() as u8);
+        req.extend_from_slice(hb);
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&req).await?;
+
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).await?;
+    if hdr[0] != 0x05 {
+        bail!("bad SOCKS5 connect response");
+    }
+    if hdr[1] != 0x00 {
+        bail!("SOCKS5 connect failed with code {}", hdr[1]);
+    }
+    // bind addr
+    match hdr[3] {
+        0x01 => {
+            let mut skip = [0u8; 4 + 2];
+            stream.read_exact(&mut skip).await?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            let mut skip = vec![0u8; len[0] as usize + 2];
+            stream.read_exact(&mut skip).await?;
+        }
+        0x04 => {
+            let mut skip = [0u8; 16 + 2];
+            stream.read_exact(&mut skip).await?;
+        }
+        _ => bail!("unknown SOCKS5 atyp"),
+    }
+    Ok(())
+}
+
+fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn base64_encode(input: &str) -> String {
+    // minimal base64 (std has no base64 until later; implement tiny encoder)
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i] as u32;
+        let b1 = if i + 1 < bytes.len() {
+            bytes[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < bytes.len() {
+            bytes[i + 2] as u32
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((triple >> 18) & 63) as usize] as char);
+        out.push(T[((triple >> 12) & 63) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(T[((triple >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(T[(triple & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn parse_listen_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    Ok(format!("{host}:{port}").parse()?)
+}

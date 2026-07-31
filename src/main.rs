@@ -1,10 +1,11 @@
-//! Spike CLI — phase 0: profile parse & check.
+//! Spike CLI.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use spike::profile::{
     parse_file, validate, ParseOptions, Severity, ValidateOptions,
 };
+use spike::runtime::{run as runtime_run, RunOptions};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,7 +13,7 @@ use std::process::ExitCode;
 #[command(
     name = "spike",
     version,
-    about = "Cross-platform Surge-compatible proxy engine (phase 0: profile check)"
+    about = "Cross-platform Surge-compatible proxy engine"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -23,51 +24,48 @@ struct Cli {
 enum Commands {
     /// Parse a profile and print the AST as JSON
     Parse {
-        /// Profile path (.conf / .sgmodule / .dconf)
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
-        /// Do not expand local #!include
         #[arg(long)]
         no_includes: bool,
-        /// Keep full-line comments in the AST
         #[arg(long)]
         keep_comments: bool,
     },
-    /// Parse and validate a profile (syntax + structural checks)
+    /// Parse and validate a profile
     Check {
-        /// Profile path
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
-        /// Do not expand local #!include
         #[arg(long)]
         no_includes: bool,
-        /// Treat missing FINAL as error
         #[arg(long)]
         require_final: bool,
-        /// Treat unknown sections as errors
         #[arg(long)]
         strict: bool,
-        /// Treat unknown [General] keys as errors
         #[arg(long)]
         strict_general: bool,
-        /// Treat invalid [General] values as errors
         #[arg(long)]
         strict_general_values: bool,
-        /// Skip [General] key whitelist checks
         #[arg(long)]
         no_general_check: bool,
-        /// Skip [Proxy] protocol schema checks
         #[arg(long)]
         no_proxy_schema: bool,
-        /// Treat unknown proxy types as errors
         #[arg(long)]
         strict_proxy_types: bool,
-        /// Treat proxy schema issues as warnings (default: errors for required/params)
         #[arg(long)]
         soft_proxy_schema: bool,
-        /// Print AST JSON after a successful check
         #[arg(long)]
         dump: bool,
+    },
+    /// Run mixed HTTP/SOCKS5 proxy using a profile
+    Run {
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Listen address (default 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        listen: String,
+        /// Mixed port for HTTP + SOCKS5 (default 6152)
+        #[arg(long, default_value_t = 6152)]
+        mixed_port: u16,
     },
 }
 
@@ -170,12 +168,31 @@ fn run() -> Result<ExitCode> {
                     report.warning_count
                 );
                 if dump {
-                    // still allow inspecting AST
                     println!("{}", serde_json::to_string_pretty(&profile)?);
                 }
                 Ok(ExitCode::from(1))
             }
         }
+        Commands::Run {
+            file,
+            listen,
+            mixed_port,
+        } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "info".into()),
+                )
+                .with_target(false)
+                .init();
+
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(runtime_run(RunOptions {
+                profile: file,
+                listen,
+                mixed_port,
+            }))?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
-

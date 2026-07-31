@@ -1,7 +1,10 @@
 //! Spike library crate.
 //!
-//! Phase 0 focuses on Surge-compatible **profile parsing and validation**.
+//! Profile parsing/validation plus a minimal mixed-port data plane.
 
 pub mod profile;
+pub mod runtime;
 
-pub use profile::{parse_file, parse_str, validate, ParseOptions, Profile, Severity, ValidationReport};
+pub use profile::{
+    parse_file, parse_str, validate, ParseOptions, Profile, Severity, ValidationReport,
+};
