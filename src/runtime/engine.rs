@@ -76,7 +76,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         "policy-path load finished"
     );
 
-    let engine = PolicyEngine::new(table);
+    let engine = PolicyEngine::with_dial_opts(
+        table,
+        crate::runtime::outbound::DialOptions {
+            ipv6: general.ipv6,
+        },
+    );
     for (g, m) in &opts.selects {
         engine
             .select_member(g, m)

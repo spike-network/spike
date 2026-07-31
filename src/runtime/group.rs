@@ -69,13 +69,19 @@ struct GroupRuntimeState {
 pub struct PolicyEngine {
     table: PolicyTable,
     state: RwLock<GroupRuntimeState>,
+    dial_opts: outbound::DialOptions,
 }
 
 impl PolicyEngine {
     pub fn new(table: PolicyTable) -> Arc<Self> {
+        Self::with_dial_opts(table, outbound::DialOptions::default())
+    }
+
+    pub fn with_dial_opts(table: PolicyTable, dial_opts: outbound::DialOptions) -> Arc<Self> {
         Arc::new(Self {
             table,
             state: RwLock::new(GroupRuntimeState::default()),
+            dial_opts,
         })
     }
 
@@ -159,7 +165,7 @@ impl PolicyEngine {
         }
 
         if let Some(leaf) = self.table.find_leaf(policy) {
-            return outbound::dial(leaf, target_host, target_port)
+            return outbound::dial(leaf, target_host, target_port, self.dial_opts)
                 .await
                 .with_context(|| format!("dial leaf `{policy}` -> {target_host}:{target_port}"));
         }
@@ -627,7 +633,7 @@ async fn probe_outbound(ob: &Outbound, test_url: &str) -> Result<()> {
             .await;
         }
     }
-    let mut stream = outbound::dial(ob, &host, port).await?;
+    let mut stream = outbound::dial(ob, &host, port, outbound::DialOptions::default()).await?;
     let req = format!(
         "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spike-probe\r\nConnection: close\r\n\r\n"
     );
@@ -648,8 +654,7 @@ async fn probe_http_proxy_absolute(
     host: &str,
     _path: &str,
 ) -> Result<()> {
-    use tokio::net::TcpStream;
-    let tcp = TcpStream::connect((server, port))
+    let tcp = outbound::tcp_connect(server, port, outbound::DialOptions::default())
         .await
         .with_context(|| format!("probe connect {server}:{port}"))?;
     let mut req = format!(

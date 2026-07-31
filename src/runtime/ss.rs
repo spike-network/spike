@@ -52,9 +52,10 @@ pub async fn dial_ss(
     password: &str,
     target_host: &str,
     target_port: u16,
+    opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
     let master = evp_bytes_to_key(password.as_bytes(), method.key_len());
-    let mut stream = TcpStream::connect((server, port))
+    let mut stream = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("ss connect {server}:{port}"))?;
 

@@ -199,6 +199,8 @@ pub struct GeneralSettings {
     pub proxy_restricted_to_lan: bool,
     /// When true, HTTP (non-CONNECT) REJECT responses include a small HTML body.
     pub show_error_page_for_reject: bool,
+    /// When false, outbound connects prefer/only use IPv4 addresses.
+    pub ipv6: bool,
 }
 
 impl Default for GeneralSettings {
@@ -211,6 +213,7 @@ impl Default for GeneralSettings {
             external_controller: None,
             proxy_restricted_to_lan: false,
             show_error_page_for_reject: false,
+            ipv6: false, // Surge default is off
         }
     }
 }
@@ -265,6 +268,11 @@ impl GeneralSettings {
                 "show-error-page-for-reject" => {
                     if let Some(b) = parse_bool(v) {
                         s.show_error_page_for_reject = b;
+                    }
+                }
+                "ipv6" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.ipv6 = b;
                     }
                 }
                 _ => {}

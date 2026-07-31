@@ -4,8 +4,59 @@ use crate::runtime::ss::{self, SsMethod};
 use crate::runtime::stream::AnyStream;
 use crate::runtime::trojan;
 use anyhow::{bail, Context, Result};
+use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{lookup_host, TcpStream};
+
+/// Shared dial options from `[General]`.
+#[derive(Debug, Clone, Copy)]
+pub struct DialOptions {
+    /// When false, only connect to IPv4 addresses for hostname targets.
+    pub ipv6: bool,
+}
+
+impl Default for DialOptions {
+    fn default() -> Self {
+        Self { ipv6: false }
+    }
+}
+
+/// Connect to `host:port`, optionally filtering out IPv6 results.
+pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<TcpStream> {
+    // Literal IPs: respect address family as written.
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !opts.ipv6 && ip.is_ipv6() {
+            bail!("IPv6 address {host} blocked (ipv6=false)");
+        }
+        let addr = SocketAddr::new(ip, port);
+        return TcpStream::connect(addr)
+            .await
+            .with_context(|| format!("connect {addr}"));
+    }
+
+    let addrs: Vec<SocketAddr> = lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolve {host}:{port}"))?
+        .collect();
+    let filtered: Vec<SocketAddr> = if opts.ipv6 {
+        addrs
+    } else {
+        addrs.into_iter().filter(|a| a.is_ipv4()).collect()
+    };
+    if filtered.is_empty() {
+        bail!("no usable addresses for {host}:{port} (ipv6={})", opts.ipv6);
+    }
+    let mut last_err = None;
+    for addr in filtered {
+        match TcpStream::connect(addr).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .map(|e| e.into())
+        .unwrap_or_else(|| anyhow::anyhow!("connect {host}:{port} failed")))
+}
 
 #[derive(Debug, Clone)]
 pub enum Outbound {
@@ -47,14 +98,18 @@ pub enum Outbound {
 }
 
 /// Connect to `target_host:target_port` via the outbound policy.
-pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> Result<AnyStream> {
+pub async fn dial(
+    outbound: &Outbound,
+    target_host: &str,
+    target_port: u16,
+    opts: DialOptions,
+) -> Result<AnyStream> {
     match outbound {
         Outbound::Reject => bail!("rejected by policy"),
         Outbound::Direct => {
-            let addr = format!("{target_host}:{target_port}");
-            let s = TcpStream::connect(&addr)
+            let s = tcp_connect(target_host, target_port, opts)
                 .await
-                .with_context(|| format!("DIRECT connect {addr}"))?;
+                .with_context(|| format!("DIRECT connect {target_host}:{target_port}"))?;
             Ok(AnyStream::new(s))
         }
         Outbound::Http {
@@ -66,7 +121,7 @@ pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> R
             sni,
             skip_cert_verify,
         } => {
-            let tcp = TcpStream::connect((server.as_str(), *port))
+            let tcp = tcp_connect(server, *port, opts)
                 .await
                 .with_context(|| format!("HTTP(S) proxy connect {server}:{port}"))?;
             if *tls {
@@ -108,7 +163,7 @@ pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> R
             sni,
             skip_cert_verify,
         } => {
-            let tcp = TcpStream::connect((server.as_str(), *port))
+            let tcp = tcp_connect(server, *port, opts)
                 .await
                 .with_context(|| format!("SOCKS5 connect {server}:{port}"))?;
             if *tls {
@@ -134,7 +189,18 @@ pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> R
             port,
             method,
             password,
-        } => ss::dial_ss(server, *port, *method, password, target_host, target_port).await,
+        } => {
+            ss::dial_ss(
+                server,
+                *port,
+                *method,
+                password,
+                target_host,
+                target_port,
+                opts,
+            )
+            .await
+        }
         Outbound::Trojan {
             server,
             port,
@@ -150,6 +216,7 @@ pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> R
                 *skip_cert_verify,
                 target_host,
                 target_port,
+                opts,
             )
             .await
         }

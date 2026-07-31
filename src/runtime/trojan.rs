@@ -41,8 +41,9 @@ pub async fn dial_trojan(
     skip_cert_verify: bool,
     target_host: &str,
     target_port: u16,
+    opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let tcp = TcpStream::connect((server, port))
+    let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("trojan connect {server}:{port}"))?;
 
