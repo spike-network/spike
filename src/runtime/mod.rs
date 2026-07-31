@@ -6,5 +6,6 @@ mod outbound;
 mod router;
 mod ss;
 mod stream;
+mod trojan;
 
 pub use engine::{run, RunOptions};

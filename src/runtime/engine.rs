@@ -166,6 +166,42 @@ fn outbound_from_proxy_body(body: &str) -> Result<Outbound> {
                 password,
             })
         }
+        "trojan" => {
+            let password = p
+                .params
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("password"))
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| anyhow::anyhow!("trojan missing password"))?;
+            let sni = p
+                .params
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("sni"))
+                .map(|(_, v)| v.clone());
+            let skip_cert_verify = p
+                .params
+                .iter()
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case("skip-cert-verify")
+                        || k.eq_ignore_ascii_case("skip-server-cert-verify")
+                })
+                .map(|(_, v)| {
+                    matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false);
+            Ok(Outbound::Trojan {
+                server: p
+                    .server
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                password,
+                sni,
+                skip_cert_verify,
+            })
+        }
         other => bail!("runtime does not support proxy type `{other}` yet"),
     }
 }

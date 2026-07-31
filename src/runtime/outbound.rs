@@ -2,6 +2,7 @@
 
 use crate::runtime::ss::{self, SsMethod};
 use crate::runtime::stream::AnyStream;
+use crate::runtime::trojan;
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -27,6 +28,13 @@ pub enum Outbound {
         port: u16,
         method: SsMethod,
         password: String,
+    },
+    Trojan {
+        server: String,
+        port: u16,
+        password: String,
+        sni: Option<String>,
+        skip_cert_verify: bool,
     },
 }
 
@@ -101,6 +109,24 @@ pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> R
             method,
             password,
         } => ss::dial_ss(server, *port, *method, password, target_host, target_port).await,
+        Outbound::Trojan {
+            server,
+            port,
+            password,
+            sni,
+            skip_cert_verify,
+        } => {
+            trojan::dial_trojan(
+                server,
+                *port,
+                password,
+                sni.as_deref(),
+                *skip_cert_verify,
+                target_host,
+                target_port,
+            )
+            .await
+        }
     }
 }
 
