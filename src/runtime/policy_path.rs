@@ -308,17 +308,19 @@ mod tests {
 
     #[test]
     fn parse_spp_style_lines() {
+        // Synthetic list only — no real hosts/credentials.
         let text = "\
-🇩🇪 柏林 #2=https,proxy.example.test,7443,adam,pass,tfo=true,skip-cert-verify=true
+Mock Region #2=https,proxy.example.test,8443,mock-user,mock-pass,tfo=true,skip-cert-verify=true
 # comment
-HK Node = ss, 1.2.3.4, 8388, encrypt-method=aes-128-gcm, password=x
+HK Node = ss, 203.0.113.10, 8388, encrypt-method=aes-128-gcm, password=mock-secret
 ";
         let list = parse_policy_list(text);
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0].name, "🇩🇪 柏林 #2");
-        assert!(list[0].body.starts_with("https,"));
+        assert_eq!(list[0].name, "Mock Region #2");
+        assert!(list[0].body.starts_with("https,proxy.example.test,"));
         assert_eq!(list[1].name, "HK Node");
         assert!(list[1].body.starts_with("ss,"));
+        assert!(list[1].body.contains("password=mock-secret"));
     }
 
     #[test]

@@ -314,18 +314,23 @@ mod parse_tests {
     #[test]
     fn parse_https_positional_auth() {
         use crate::runtime::policy::outbound_from_proxy_body;
+        // Mock credentials/host only — never put real subscription nodes in tests.
         let ob = outbound_from_proxy_body(
             "https,proxy.example.test,8443,mock-user,mock-pass,tfo=true,skip-cert-verify=true",
         )
         .unwrap();
         match ob {
             Outbound::Http {
+                server,
+                port,
                 username,
                 password,
                 tls,
                 skip_cert_verify,
                 ..
             } => {
+                assert_eq!(server, "proxy.example.test");
+                assert_eq!(port, 8443);
                 assert_eq!(username.as_deref(), Some("mock-user"));
                 assert_eq!(password.as_deref(), Some("mock-pass"));
                 assert!(tls);

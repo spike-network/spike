@@ -535,7 +535,7 @@ mod tests {
     #[test]
     fn parse_quoted_include_other_group() {
         let g = parse_group_body(
-            r#"url-test, include-other-group="A 组,B 组,C 组 ", url = http://cp.cloudflare.com/"#,
+            r#"url-test, include-other-group="A 组,B 组,C 组 ", url = http://probe.example.test/generate_204"#,
         )
         .unwrap();
         assert_eq!(g.type_name, "url-test");
@@ -546,7 +546,7 @@ mod tests {
         );
         assert_eq!(
             g.params.get("url").map(String::as_str),
-            Some("http://cp.cloudflare.com/")
+            Some("http://probe.example.test/generate_204")
         );
     }
 
