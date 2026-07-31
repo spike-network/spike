@@ -197,6 +197,8 @@ pub struct GeneralSettings {
     pub external_controller: Option<ControllerAccess>,
     /// When true, only accept clients from loopback / private LAN ranges.
     pub proxy_restricted_to_lan: bool,
+    /// Same LAN restriction for gateway-style access (TUN deferred; applies to all inbounds).
+    pub gateway_restricted_to_lan: bool,
     /// When true, HTTP (non-CONNECT) REJECT responses include a small HTML body.
     pub show_error_page_for_reject: bool,
     /// When true, HTTP dial failures (502) include a small HTML body.
@@ -220,6 +222,7 @@ impl Default for GeneralSettings {
             http_api: None,
             external_controller: None,
             proxy_restricted_to_lan: false,
+            gateway_restricted_to_lan: false,
             show_error_page_for_reject: false,
             show_error_page: false,
             ipv6: false, // Surge default is off
@@ -275,6 +278,11 @@ impl GeneralSettings {
                 "proxy-restricted-to-lan" => {
                     if let Some(b) = parse_bool(v) {
                         s.proxy_restricted_to_lan = b;
+                    }
+                }
+                "gateway-restricted-to-lan" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.gateway_restricted_to_lan = b;
                     }
                 }
                 "show-error-page-for-reject" => {
@@ -345,9 +353,9 @@ impl GeneralSettings {
         self.skip_proxy.iter().any(|p| p.matches(host))
     }
 
-    /// Whether an inbound client peer is allowed under `proxy-restricted-to-lan`.
+    /// Whether an inbound client peer is allowed under LAN restriction flags.
     pub fn allow_client(&self, peer: std::net::SocketAddr) -> bool {
-        if !self.proxy_restricted_to_lan {
+        if !(self.proxy_restricted_to_lan || self.gateway_restricted_to_lan) {
             return true;
         }
         is_lan_or_loopback(peer.ip())
