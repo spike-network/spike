@@ -138,6 +138,45 @@ impl PolicyEngine {
         self.dial_inner(policy, target_host, target_port, 0).await
     }
 
+    async fn dial_leaf(
+        self: &Arc<Self>,
+        leaf: &crate::runtime::policy::LeafPolicy,
+        target_host: &str,
+        target_port: u16,
+        depth: u8,
+    ) -> Result<AnyStream> {
+        // underlying-proxy: first reach the proxy server via another policy.
+        let transport = if let Some(und) = &leaf.underlying {
+            let (srv, port) = leaf
+                .outbound
+                .proxy_endpoint()
+                .with_context(|| {
+                    format!("underlying-proxy set but outbound has no remote endpoint")
+                })?;
+            debug!(
+                underlying = %und,
+                proxy = %srv,
+                port,
+                "dial via underlying-proxy"
+            );
+            Some(
+                self.dial_inner(und, srv, port, depth + 1)
+                    .await
+                    .with_context(|| format!("underlying-proxy `{und}` to {srv}:{port}"))?,
+            )
+        } else {
+            None
+        };
+        outbound::dial_with_transport(
+            &leaf.outbound,
+            transport,
+            target_host,
+            target_port,
+            self.dial_opts,
+        )
+        .await
+    }
+
     fn dial_inner<'a>(
         self: &'a Arc<Self>,
         policy: &'a str,
@@ -165,7 +204,9 @@ impl PolicyEngine {
         }
 
         if let Some(leaf) = self.table.find_leaf(policy) {
-            return outbound::dial(leaf, target_host, target_port, self.dial_opts)
+            let leaf = leaf.clone();
+            return self
+                .dial_leaf(&leaf, target_host, target_port, depth)
                 .await
                 .with_context(|| format!("dial leaf `{policy}` -> {target_host}:{target_port}"));
         }
@@ -511,7 +552,7 @@ impl PolicyEngine {
                 return Err(e);
             }
         };
-        if matches!(leaf, Outbound::Reject) {
+        if leaf.is_reject() {
             self.mark_dead(&group.name, member).await;
             bail!("reject");
         }
@@ -549,7 +590,7 @@ impl PolicyEngine {
             bail!("too deep resolving `{policy}`");
         }
         if let Some(l) = self.table.find_leaf(policy) {
-            return Ok(l.clone());
+            return Ok(l.outbound.clone());
         }
         if let Some(g) = self.table.find_group(policy) {
             let m = g

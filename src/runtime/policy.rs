@@ -40,10 +40,27 @@ pub struct GroupDef {
     pub external_policy_modifier: Option<String>,
 }
 
+/// A leaf policy: concrete outbound plus optional chain (`underlying-proxy`).
+#[derive(Debug, Clone)]
+pub struct LeafPolicy {
+    pub outbound: Outbound,
+    /// Dial the proxy server via this policy name first (Surge `underlying-proxy`).
+    pub underlying: Option<String>,
+}
+
+impl From<Outbound> for LeafPolicy {
+    fn from(outbound: Outbound) -> Self {
+        Self {
+            outbound,
+            underlying: None,
+        }
+    }
+}
+
 /// Compiled policy universe for the data plane.
 #[derive(Debug, Clone)]
 pub struct PolicyTable {
-    pub leaves: HashMap<String, Outbound>,
+    pub leaves: HashMap<String, LeafPolicy>,
     pub groups: HashMap<String, GroupDef>,
     /// From `[General] proxy-test-url` / `internet-test-url`.
     pub proxy_test_url: String,
@@ -52,18 +69,18 @@ pub struct PolicyTable {
 
 impl PolicyTable {
     pub fn from_profile(profile: &Profile) -> Result<Self> {
-        let mut leaves: HashMap<String, Outbound> = HashMap::new();
-        leaves.insert("DIRECT".into(), Outbound::Direct);
-        leaves.insert("REJECT".into(), Outbound::Reject);
-        leaves.insert("REJECT-DROP".into(), Outbound::Reject);
-        leaves.insert("REJECT-TINYGIF".into(), Outbound::Reject);
+        let mut leaves: HashMap<String, LeafPolicy> = HashMap::new();
+        leaves.insert("DIRECT".into(), Outbound::Direct.into());
+        leaves.insert("REJECT".into(), Outbound::Reject.into());
+        leaves.insert("REJECT-DROP".into(), Outbound::Reject.into());
+        leaves.insert("REJECT-TINYGIF".into(), Outbound::Reject.into());
 
         for section in profile.sections_named("Proxy") {
             for entry in &section.entries {
                 if let Entry::Named { name, body, .. } = entry {
-                    let ob = outbound_from_proxy_body(body)
+                    let leaf = leaf_from_proxy_body(body)
                         .with_context(|| format!("proxy `{name}`"))?;
-                    leaves.insert(name.clone(), ob);
+                    leaves.insert(name.clone(), leaf);
                 }
             }
         }
@@ -104,15 +121,13 @@ impl PolicyTable {
         self.find_leaf(name).is_some() || self.find_group(name).is_some()
     }
 
-    pub fn find_leaf(&self, name: &str) -> Option<&Outbound> {
-        self.leaves
-            .get(name)
-            .or_else(|| {
-                self.leaves
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v)
-            })
+    pub fn find_leaf(&self, name: &str) -> Option<&LeafPolicy> {
+        self.leaves.get(name).or_else(|| {
+            self.leaves
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        })
     }
 
     pub fn find_group(&self, name: &str) -> Option<&GroupDef> {
@@ -187,7 +202,7 @@ impl PolicyTable {
                                 scoped
                             };
                         }
-                        match outbound_from_proxy_body(&body) {
+                        match leaf_from_proxy_body(&body) {
                             Ok(ob) => {
                                 self.leaves.insert(name.clone(), ob);
                                 if let Some(g) = self.groups.get_mut(&group_name) {
@@ -469,149 +484,117 @@ fn simple_regex_match(pattern: &str, text: &str) -> bool {
         .contains(&p.to_ascii_lowercase())
 }
 
-pub fn outbound_from_proxy_body(body: &str) -> Result<Outbound> {
+/// Parse proxy body into leaf (outbound + optional underlying-proxy).
+pub fn leaf_from_proxy_body(body: &str) -> Result<LeafPolicy> {
     let p = parse_proxy_body(body).map_err(|e| anyhow::anyhow!(e))?;
+    let underlying = p
+        .params
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("underlying-proxy"))
+        .map(|(_, v)| v.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty());
+    let outbound = outbound_from_parsed(&p)?;
+    Ok(LeafPolicy {
+        outbound,
+        underlying,
+    })
+}
+
+/// Back-compat helper used by tests.
+pub fn outbound_from_proxy_body(body: &str) -> Result<Outbound> {
+    Ok(leaf_from_proxy_body(body)?.outbound)
+}
+
+fn param_bool(p: &crate::profile::ParsedProxy, keys: &[&str]) -> bool {
+    p.params
+        .iter()
+        .find(|(k, _)| keys.iter().any(|x| k.eq_ignore_ascii_case(x)))
+        .map(|(_, v)| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn param_str(p: &crate::profile::ParsedProxy, key: &str) -> Option<String> {
+    p.params
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.clone())
+}
+
+fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
     let t = p.type_name.to_ascii_lowercase();
     match t.as_str() {
         "direct" => Ok(Outbound::Direct),
         "http" | "https" => {
             let tls = t == "https";
-            let skip_cert_verify = p
-                .params
-                .iter()
-                .find(|(k, _)| {
-                    k.eq_ignore_ascii_case("skip-cert-verify")
-                        || k.eq_ignore_ascii_case("skip-server-cert-verify")
-                })
-                .map(|(_, v)| {
-                    matches!(
-                        v.to_ascii_lowercase().as_str(),
-                        "true" | "1" | "yes" | "on"
-                    )
-                })
-                .unwrap_or(false);
-            let sni = p
-                .params
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("sni"))
-                .map(|(_, v)| v.clone());
             Ok(Outbound::Http {
                 server: p
                     .server
+                    .clone()
                     .ok_or_else(|| anyhow::anyhow!("missing server"))?,
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
-                username: p
-                    .params
-                    .get("username")
-                    .cloned()
-                    .or_else(|| p.positional.first().cloned()),
-                password: p
-                    .params
-                    .get("password")
-                    .cloned()
-                    .or_else(|| p.positional.get(1).cloned()),
+                username: param_str(p, "username").or_else(|| p.positional.first().cloned()),
+                password: param_str(p, "password").or_else(|| p.positional.get(1).cloned()),
                 tls,
-                sni,
-                skip_cert_verify,
+                sni: param_str(p, "sni"),
+                skip_cert_verify: param_bool(
+                    p,
+                    &["skip-cert-verify", "skip-server-cert-verify"],
+                ),
             })
         }
         "socks5" | "socks5-tls" => {
             let tls = t == "socks5-tls";
-            let skip_cert_verify = p
-                .params
-                .iter()
-                .find(|(k, _)| {
-                    k.eq_ignore_ascii_case("skip-cert-verify")
-                        || k.eq_ignore_ascii_case("skip-common-name-verify")
-                })
-                .map(|(_, v)| {
-                    matches!(
-                        v.to_ascii_lowercase().as_str(),
-                        "true" | "1" | "yes" | "on"
-                    )
-                })
-                .unwrap_or(false);
-            let sni = p
-                .params
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("sni"))
-                .map(|(_, v)| v.clone());
             Ok(Outbound::Socks5 {
                 server: p
                     .server
+                    .clone()
                     .ok_or_else(|| anyhow::anyhow!("missing server"))?,
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
-                username: p
-                    .params
-                    .get("username")
-                    .cloned()
-                    .or_else(|| p.positional.first().cloned()),
-                password: p
-                    .params
-                    .get("password")
-                    .cloned()
-                    .or_else(|| p.positional.get(1).cloned()),
+                username: param_str(p, "username").or_else(|| p.positional.first().cloned()),
+                password: param_str(p, "password").or_else(|| p.positional.get(1).cloned()),
                 tls,
-                sni,
-                skip_cert_verify,
+                sni: param_str(p, "sni"),
+                skip_cert_verify: param_bool(
+                    p,
+                    &["skip-cert-verify", "skip-common-name-verify"],
+                ),
             })
         }
         "ss" => {
-            let method = p
-                .params
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("encrypt-method"))
-                .map(|(_, v)| v.as_str())
+            let method = param_str(p, "encrypt-method")
                 .ok_or_else(|| anyhow::anyhow!("ss missing encrypt-method"))?;
-            let password = p
-                .params
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("password"))
-                .map(|(_, v)| v.clone())
+            let password = param_str(p, "password")
                 .ok_or_else(|| anyhow::anyhow!("ss missing password"))?;
             Ok(Outbound::Shadowsocks {
                 server: p
                     .server
+                    .clone()
                     .ok_or_else(|| anyhow::anyhow!("missing server"))?,
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
-                method: SsMethod::parse(method)?,
+                method: SsMethod::parse(&method)?,
                 password,
             })
         }
         "trojan" => {
-            let password = p
-                .params
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("password"))
-                .map(|(_, v)| v.clone())
+            let password = param_str(p, "password")
                 .ok_or_else(|| anyhow::anyhow!("trojan missing password"))?;
-            let sni = p
-                .params
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("sni"))
-                .map(|(_, v)| v.clone());
-            let skip_cert_verify = p
-                .params
-                .iter()
-                .find(|(k, _)| {
-                    k.eq_ignore_ascii_case("skip-cert-verify")
-                        || k.eq_ignore_ascii_case("skip-server-cert-verify")
-                })
-                .map(|(_, v)| {
-                    matches!(
-                        v.to_ascii_lowercase().as_str(),
-                        "true" | "1" | "yes" | "on"
-                    )
-                })
-                .unwrap_or(false);
             Ok(Outbound::Trojan {
                 server: p
                     .server
+                    .clone()
                     .ok_or_else(|| anyhow::anyhow!("missing server"))?,
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
                 password,
-                sni,
-                skip_cert_verify,
+                sni: param_str(p, "sni"),
+                skip_cert_verify: param_bool(
+                    p,
+                    &["skip-cert-verify", "skip-server-cert-verify"],
+                ),
             })
         }
         other => bail!("runtime does not support proxy type `{other}` yet"),
@@ -635,6 +618,22 @@ pub fn unique_members(members: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::profile::{parse_str, ParseOptions};
+
+    #[test]
+    fn underlying_proxy_parsed() {
+        let leaf = leaf_from_proxy_body(
+            "ss, 1.2.3.4, 8388, encrypt-method=aes-128-gcm, password=x, underlying-proxy=Relay",
+        )
+        .unwrap();
+        assert_eq!(leaf.underlying.as_deref(), Some("Relay"));
+        match leaf.outbound {
+            Outbound::Shadowsocks { server, port, .. } => {
+                assert_eq!(server, "1.2.3.4");
+                assert_eq!(port, 8388);
+            }
+            _ => panic!("expected ss"),
+        }
+    }
 
     #[test]
     fn compile_select_group() {

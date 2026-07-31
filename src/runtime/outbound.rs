@@ -160,6 +160,23 @@ pub enum Outbound {
     },
 }
 
+impl Outbound {
+    /// Remote proxy endpoint (for `underlying-proxy` chaining). None for DIRECT/REJECT.
+    pub fn proxy_endpoint(&self) -> Option<(&str, u16)> {
+        match self {
+            Outbound::Http { server, port, .. }
+            | Outbound::Socks5 { server, port, .. }
+            | Outbound::Shadowsocks { server, port, .. }
+            | Outbound::Trojan { server, port, .. } => Some((server.as_str(), *port)),
+            Outbound::Direct | Outbound::Reject => None,
+        }
+    }
+
+    pub fn is_reject(&self) -> bool {
+        matches!(self, Outbound::Reject)
+    }
+}
+
 /// Connect to `target_host:target_port` via the outbound policy.
 pub async fn dial(
     outbound: &Outbound,
@@ -167,9 +184,25 @@ pub async fn dial(
     target_port: u16,
     opts: DialOptions,
 ) -> Result<AnyStream> {
+    dial_with_transport(outbound, None, target_host, target_port, opts).await
+}
+
+/// Like [`dial`], but use a pre-connected transport to the **proxy server**
+/// (used for `underlying-proxy` chaining). `None` means dial the proxy directly.
+pub async fn dial_with_transport(
+    outbound: &Outbound,
+    transport: Option<AnyStream>,
+    target_host: &str,
+    target_port: u16,
+    opts: DialOptions,
+) -> Result<AnyStream> {
     match outbound {
         Outbound::Reject => bail!("rejected by policy"),
         Outbound::Direct => {
+            if transport.is_some() {
+                // underlying on DIRECT is unusual; treat transport as already the target.
+                return Ok(transport.unwrap());
+            }
             let s = tcp_connect(target_host, target_port, opts)
                 .await
                 .with_context(|| format!("DIRECT connect {target_host}:{target_port}"))?;
@@ -184,6 +217,25 @@ pub async fn dial(
             sni,
             skip_cert_verify,
         } => {
+            // Direct path: own TCP (+ optional TLS to proxy).
+            // Chained path: CONNECT over the tunnel (TLS to https proxy skipped when
+            // already reached via underlying-proxy — typical chain is plain CONNECT).
+            if let Some(mut stream) = transport {
+                if *tls {
+                    tracing::debug!(
+                        "https proxy over underlying-proxy: plain CONNECT on tunnel"
+                    );
+                }
+                http_connect_handshake(
+                    &mut stream,
+                    target_host,
+                    target_port,
+                    username.as_deref(),
+                    password.as_deref(),
+                )
+                .await?;
+                return Ok(stream);
+            }
             let tcp = tcp_connect(server, *port, opts)
                 .await
                 .with_context(|| format!("HTTP(S) proxy connect {server}:{port}"))?;
@@ -226,26 +278,29 @@ pub async fn dial(
             sni,
             skip_cert_verify,
         } => {
-            let tcp = tcp_connect(server, *port, opts)
-                .await
-                .with_context(|| format!("SOCKS5 connect {server}:{port}"))?;
-            if *tls {
-                let mut stream = crate::runtime::trojan::wrap_tls(
-                    tcp,
-                    sni.as_deref().unwrap_or(server),
-                    *skip_cert_verify,
-                )
-                .await
-                .with_context(|| format!("TLS to socks5-tls {server}"))?;
-                socks5_handshake(&mut stream, username.as_deref(), password.as_deref()).await?;
-                socks5_connect(&mut stream, target_host, target_port).await?;
-                Ok(AnyStream::new(stream))
-            } else {
-                let mut stream = tcp;
-                socks5_handshake(&mut stream, username.as_deref(), password.as_deref()).await?;
-                socks5_connect(&mut stream, target_host, target_port).await?;
-                Ok(AnyStream::new(stream))
-            }
+            let mut stream = match transport {
+                Some(t) => t,
+                None => {
+                    let tcp = tcp_connect(server, *port, opts)
+                        .await
+                        .with_context(|| format!("SOCKS5 connect {server}:{port}"))?;
+                    if *tls {
+                        let tls_stream = crate::runtime::trojan::wrap_tls(
+                            tcp,
+                            sni.as_deref().unwrap_or(server),
+                            *skip_cert_verify,
+                        )
+                        .await
+                        .with_context(|| format!("TLS to socks5-tls {server}"))?;
+                        AnyStream::new(tls_stream)
+                    } else {
+                        AnyStream::new(tcp)
+                    }
+                }
+            };
+            socks5_handshake(&mut stream, username.as_deref(), password.as_deref()).await?;
+            socks5_connect(&mut stream, target_host, target_port).await?;
+            Ok(stream)
         }
         Outbound::Shadowsocks {
             server,
@@ -253,16 +308,20 @@ pub async fn dial(
             method,
             password,
         } => {
-            ss::dial_ss(
-                server,
-                *port,
-                *method,
-                password,
-                target_host,
-                target_port,
-                opts,
-            )
-            .await
+            if let Some(t) = transport {
+                ss::dial_ss_over(t, *method, password, target_host, target_port).await
+            } else {
+                ss::dial_ss(
+                    server,
+                    *port,
+                    *method,
+                    password,
+                    target_host,
+                    target_port,
+                    opts,
+                )
+                .await
+            }
         }
         Outbound::Trojan {
             server,
@@ -271,17 +330,29 @@ pub async fn dial(
             sni,
             skip_cert_verify,
         } => {
-            trojan::dial_trojan(
-                server,
-                *port,
-                password,
-                sni.as_deref(),
-                *skip_cert_verify,
-                target_host,
-                target_port,
-                opts,
-            )
-            .await
+            if let Some(t) = transport {
+                // Trojan needs TLS; over underlying use plain trojan header if tunnel already secure,
+                // or require direct dial. Prefer writing trojan over tunnel without re-TLS when chained.
+                trojan::dial_trojan_over(
+                    t,
+                    password,
+                    target_host,
+                    target_port,
+                )
+                .await
+            } else {
+                trojan::dial_trojan(
+                    server,
+                    *port,
+                    password,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                    target_host,
+                    target_port,
+                    opts,
+                )
+                .await
+            }
         }
     }
 }

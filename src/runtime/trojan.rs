@@ -48,8 +48,17 @@ pub async fn dial_trojan(
         .with_context(|| format!("trojan connect {server}:{port}"))?;
 
     let server_name = sni.unwrap_or(server);
-    let mut tls = wrap_tls(tcp, server_name, skip_cert_verify).await?;
+    let tls = wrap_tls(tcp, server_name, skip_cert_verify).await?;
+    dial_trojan_over(AnyStream::new(tls), password, target_host, target_port).await
+}
 
+/// Write Trojan CONNECT header over an already TLS (or tunnel) stream.
+pub async fn dial_trojan_over(
+    mut stream: AnyStream,
+    password: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<AnyStream> {
     let mut header = Vec::with_capacity(128);
     let hash = Sha224::digest(password.as_bytes());
     header.extend_from_slice(hex::encode(hash).as_bytes());
@@ -58,8 +67,8 @@ pub async fn dial_trojan(
     append_socks_addr(&mut header, target_host, target_port)?;
     header.extend_from_slice(b"\r\n");
 
-    tls.write_all(&header).await?;
-    Ok(AnyStream::new(tls))
+    stream.write_all(&header).await?;
+    Ok(stream)
 }
 
 fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {

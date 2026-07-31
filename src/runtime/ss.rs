@@ -9,7 +9,6 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 
 const MAX_PAYLOAD: usize = 0x3FFF;
 const TAG_LEN: usize = 16;
@@ -54,10 +53,21 @@ pub async fn dial_ss(
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let master = evp_bytes_to_key(password.as_bytes(), method.key_len());
-    let mut stream = crate::runtime::outbound::tcp_connect(server, port, opts)
+    let stream = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("ss connect {server}:{port}"))?;
+    dial_ss_over(AnyStream::new(stream), method, password, target_host, target_port).await
+}
+
+/// Shadowsocks handshake over an already-connected transport.
+pub async fn dial_ss_over(
+    mut stream: AnyStream,
+    method: SsMethod,
+    password: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<AnyStream> {
+    let master = evp_bytes_to_key(password.as_bytes(), method.key_len());
 
     let mut salt = vec![0u8; method.salt_len()];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
@@ -84,7 +94,7 @@ pub async fn dial_ss(
 }
 
 struct SsStream {
-    stream: TcpStream,
+    stream: AnyStream,
     enc: AeadCipher,
     dec: AeadCipher,
     /// Undecrypted bytes from TCP.
