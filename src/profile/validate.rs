@@ -44,6 +44,10 @@ pub struct ValidateOptions {
     pub strict_rule_types: bool,
     /// Rule schema violations (missing value/policy) are errors.
     pub strict_rule_schema: bool,
+    /// Expand and validate local RULE-SET / DOMAIN-SET (default: true).
+    pub check_rulesets: bool,
+    /// Base directory for ruleset relative paths (optional).
+    pub ruleset_base_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for ValidateOptions {
@@ -67,6 +71,8 @@ impl Default for ValidateOptions {
             check_rule_schema: true,
             strict_rule_types: false,
             strict_rule_schema: true,
+            check_rulesets: true,
+            ruleset_base_dir: None,
         }
     }
 }
@@ -162,6 +168,29 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
             profile,
             options.strict_proxy_types,
             options.strict_proxy_schema,
+        ));
+    }
+
+    // Local RULE-SET / DOMAIN-SET expansion
+    if options.check_rulesets {
+        let base = options
+            .ruleset_base_dir
+            .clone()
+            .or_else(|| {
+                profile
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let expand_opts = crate::profile::ruleset::ExpandOptions {
+            base_dir: base,
+            expand_local: true,
+            max_depth: 16,
+        };
+        diags.extend(crate::profile::ruleset::validate_rulesets(
+            profile,
+            &expand_opts,
         ));
     }
 

@@ -8,6 +8,7 @@ mod group_schema;
 mod parse;
 mod proxy_schema;
 mod rule_schema;
+mod ruleset;
 mod validate;
 
 pub use ast::{
@@ -31,5 +32,9 @@ pub use proxy_schema::{
 pub use rule_schema::{
     collect_rules, lookup_rule_type, parse_rule_line, split_rule_csv, validate_rules, ParsedRule,
     RuleArity, RuleTypeSchema, FLAG_MODIFIERS, RULE_TYPES,
+};
+pub use ruleset::{
+    expand_profile_rules, validate_rulesets, ExpandOptions, ExpandReport, ExpandedRule,
+    BUILTIN_RULESETS,
 };
 pub use validate::{validate, ValidateOptions};

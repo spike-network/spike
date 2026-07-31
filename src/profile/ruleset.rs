@@ -1,0 +1,585 @@
+//! Local RULE-SET / DOMAIN-SET loading and expansion.
+//!
+//! - RULE-SET file: one rule per line **without** policy (`DOMAIN,example.com`)
+//! - DOMAIN-SET file: one domain/IP per line; leading `.` ⇒ suffix match
+//! - Inline: `[Ruleset Name]` referenced as `RULE-SET,Name,POLICY`
+//! - Built-ins: `SYSTEM`, `LAN` (not expanded from disk)
+//! - Remote `http(s)://` URLs: recorded, not fetched in this phase
+
+use crate::profile::ast::{Entry, Profile};
+use crate::profile::diag::{Diagnostic, Severity};
+use crate::profile::rule_schema::{parse_rule_line, ParsedRule};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Built-in ruleset names that do not map to files.
+pub const BUILTIN_RULESETS: &[&str] = &["SYSTEM", "LAN"];
+
+#[derive(Debug, Clone)]
+pub struct ExpandOptions {
+    /// Base directory for relative paths (profile parent by default).
+    pub base_dir: PathBuf,
+    /// Expand local files (default true).
+    pub expand_local: bool,
+    /// Max nesting depth for RULE-SET including RULE-SET.
+    pub max_depth: usize,
+}
+
+impl Default for ExpandOptions {
+    fn default() -> Self {
+        Self {
+            base_dir: PathBuf::from("."),
+            expand_local: true,
+            max_depth: 16,
+        }
+    }
+}
+
+/// One fully-resolved rule ready for matching/validation.
+#[derive(Debug, Clone)]
+pub struct ExpandedRule {
+    pub rule: ParsedRule,
+    /// Origin description for diagnostics.
+    pub origin: String,
+    pub line: Option<usize>,
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExpandReport {
+    pub rules: Vec<ExpandedRule>,
+    pub diagnostics: Vec<Diagnostic>,
+    /// Remote set refs not fetched.
+    pub remote_refs: Vec<String>,
+    /// Local files successfully loaded.
+    pub loaded_files: Vec<PathBuf>,
+}
+
+/// Expand all `[Rule]` lines, inlining local RULE-SET / DOMAIN-SET content.
+pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> ExpandReport {
+    let mut report = ExpandReport::default();
+    let mut stack: HashSet<String> = HashSet::new();
+
+    for section in profile.sections_named("Rule") {
+        for entry in &section.entries {
+            let Entry::List {
+                value,
+                line,
+                file,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let parsed = match parse_rule_line(value) {
+                Ok(r) => r,
+                Err(msg) => {
+                    report.diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        message: format!("invalid rule: {msg}"),
+                        line: Some(*line),
+                        file: file.clone(),
+                        section: Some("Rule".into()),
+                    });
+                    continue;
+                }
+            };
+
+            expand_one(
+                profile,
+                &parsed,
+                *line,
+                file.as_deref(),
+                options,
+                0,
+                &mut stack,
+                &mut report,
+                /*parent_policy*/ None,
+                /*parent_flags*/ &[],
+            );
+        }
+    }
+
+    report
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_one(
+    profile: &Profile,
+    rule: &ParsedRule,
+    line: usize,
+    file: Option<&Path>,
+    options: &ExpandOptions,
+    depth: usize,
+    stack: &mut HashSet<String>,
+    report: &mut ExpandReport,
+    parent_policy: Option<&str>,
+    parent_flags: &[String],
+) {
+    let mut rule = rule.clone();
+    // Inherit policy when expanding set body lines
+    if rule.policy.is_none() {
+        if let Some(p) = parent_policy {
+            rule.policy = Some(p.to_string());
+        }
+    }
+    // Merge flags from parent RULE-SET line
+    for f in parent_flags {
+        if !rule.flags.iter().any(|x| x.eq_ignore_ascii_case(f)) {
+            rule.flags.push(f.clone());
+        }
+    }
+
+    let is_set = rule.rtype.eq_ignore_ascii_case("RULE-SET")
+        || rule.rtype.eq_ignore_ascii_case("DOMAIN-SET");
+
+    if !is_set {
+        report.rules.push(ExpandedRule {
+            rule,
+            origin: file
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<profile>".into()),
+            line: Some(line),
+            file: file.map(|p| p.to_path_buf()),
+        });
+        return;
+    }
+
+    // Set reference
+    let Some(ref_name) = rule.value.clone() else {
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!("{} missing path/name", rule.rtype),
+            line: Some(line),
+            file: file.map(|p| p.to_path_buf()),
+            section: Some("Rule".into()),
+        });
+        return;
+    };
+
+    let policy = rule.policy.clone();
+    if policy.is_none() {
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!("{} `{}` missing policy", rule.rtype, ref_name),
+            line: Some(line),
+            file: file.map(|p| p.to_path_buf()),
+            section: Some("Rule".into()),
+        });
+        return;
+    }
+    let policy = policy.unwrap();
+
+    // Built-ins
+    if BUILTIN_RULESETS
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(&ref_name))
+    {
+        report.rules.push(ExpandedRule {
+            rule: rule.clone(),
+            origin: format!("builtin:{ref_name}"),
+            line: Some(line),
+            file: file.map(|p| p.to_path_buf()),
+        });
+        return;
+    }
+
+    // Remote
+    if looks_like_url(&ref_name) {
+        report.remote_refs.push(ref_name.clone());
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Info,
+            message: format!(
+                "{} remote ref not fetched: {ref_name}",
+                rule.rtype
+            ),
+            line: Some(line),
+            file: file.map(|p| p.to_path_buf()),
+            section: Some("Rule".into()),
+        });
+        // Keep the RULE-SET node itself for visibility
+        report.rules.push(ExpandedRule {
+            rule,
+            origin: format!("remote:{ref_name}"),
+            line: Some(line),
+            file: file.map(|p| p.to_path_buf()),
+        });
+        return;
+    }
+
+    if !options.expand_local {
+        report.rules.push(ExpandedRule {
+            rule,
+            origin: ref_name,
+            line: Some(line),
+            file: file.map(|p| p.to_path_buf()),
+        });
+        return;
+    }
+
+    if depth >= options.max_depth {
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!(
+                "{} expansion depth exceeded for `{ref_name}`",
+                rule.rtype
+            ),
+            line: Some(line),
+            file: file.map(|p| p.to_path_buf()),
+            section: Some("Rule".into()),
+        });
+        return;
+    }
+
+    // Inline [Ruleset Name]
+    if let Some(inline) = find_inline_ruleset(profile, &ref_name) {
+        let key = format!("inline:{}", ref_name.to_ascii_lowercase());
+        if !stack.insert(key.clone()) {
+            report.diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                message: format!("cyclic RULE-SET include: {ref_name}"),
+                line: Some(line),
+                file: file.map(|p| p.to_path_buf()),
+                section: Some("Rule".into()),
+            });
+            return;
+        }
+        for (sub_line, text) in inline {
+            if is_comment_or_empty(&text) {
+                continue;
+            }
+            let body_line = if rule.rtype.eq_ignore_ascii_case("DOMAIN-SET") {
+                domain_set_line_to_rule(&text)
+            } else {
+                text.clone()
+            };
+            expand_set_body_line(
+                profile,
+                &body_line,
+                &policy,
+                &rule.flags,
+                sub_line,
+                file,
+                options,
+                depth,
+                stack,
+                report,
+                &rule.rtype,
+            );
+        }
+        stack.remove(&key);
+        return;
+    }
+
+    // Local file
+    let path = resolve_path(&options.base_dir, file, &ref_name);
+    let canon_key = path.to_string_lossy().to_string();
+    if !stack.insert(canon_key.clone()) {
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!("cyclic ruleset include: {}", path.display()),
+            line: Some(line),
+            file: file.map(|p| p.to_path_buf()),
+            section: Some("Rule".into()),
+        });
+        return;
+    }
+
+    if !path.is_file() {
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!(
+                "{} local path not found: {ref_name} (resolved {})",
+                rule.rtype,
+                path.display()
+            ),
+            line: Some(line),
+            file: file.map(|p| p.to_path_buf()),
+            section: Some("Rule".into()),
+        });
+        stack.remove(&canon_key);
+        return;
+    }
+
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            report.diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                message: format!("failed to read {}: {e}", path.display()),
+                line: Some(line),
+                file: file.map(|p| p.to_path_buf()),
+                section: Some("Rule".into()),
+            });
+            stack.remove(&canon_key);
+            return;
+        }
+    };
+    report.loaded_files.push(path.clone());
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        if is_comment_or_empty(raw_line) {
+            continue;
+        }
+        let body = if rule.rtype.eq_ignore_ascii_case("DOMAIN-SET") {
+            domain_set_line_to_rule(raw_line.trim())
+        } else {
+            raw_line.trim().to_string()
+        };
+        expand_set_body_line(
+            profile,
+            &body,
+            &policy,
+            &rule.flags,
+            line_no,
+            Some(path.as_path()),
+            options,
+            depth,
+            stack,
+            report,
+            &rule.rtype,
+        );
+    }
+
+    stack.remove(&canon_key);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_set_body_line(
+    profile: &Profile,
+    body: &str,
+    policy: &str,
+    flags: &[String],
+    line: usize,
+    file: Option<&Path>,
+    options: &ExpandOptions,
+    depth: usize,
+    stack: &mut HashSet<String>,
+    report: &mut ExpandReport,
+    set_type: &str,
+) {
+    // Body for RULE-SET is TYPE,VALUE — attach policy
+    let full = format_set_body_line(body, policy);
+    match parse_rule_line(&full) {
+        Ok(sub) => {
+            expand_one(
+                profile,
+                &sub,
+                line,
+                file,
+                options,
+                depth + 1,
+                stack,
+                report,
+                Some(policy),
+                flags,
+            );
+        }
+        Err(msg) => {
+            report.diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                message: format!("invalid {set_type} body line: {msg} ({body})"),
+                line: Some(line),
+                file: file.map(|p| p.to_path_buf()),
+                section: Some("Rule".into()),
+            });
+        }
+    }
+}
+
+fn format_set_body_line(body: &str, policy: &str) -> String {
+    let body = body.trim();
+    // If the body already looks like it has a policy (3+ CSV parts for simple rules),
+    // still append only when it's clearly TYPE,VALUE form.
+    // Heuristic: if parse succeeds with policy missing, we already attach.
+    // Always append policy as last segment if not present.
+    if body.to_ascii_uppercase().starts_with("FINAL") {
+        return body.to_string();
+    }
+    // Don't double-append if body already ends with same policy — rare in set files.
+    format!("{body},{policy}")
+}
+
+/// DOMAIN-SET line → rule TYPE,VALUE (without policy).
+fn domain_set_line_to_rule(line: &str) -> String {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix('.') {
+        format!("DOMAIN-SUFFIX,{rest}")
+    } else if line.contains('/') {
+        // IP CIDR
+        if line.contains(':') {
+            format!("IP-CIDR6,{line}")
+        } else {
+            format!("IP-CIDR,{line}")
+        }
+    } else {
+        format!("DOMAIN,{line}")
+    }
+}
+
+fn find_inline_ruleset(profile: &Profile, name: &str) -> Option<Vec<(usize, String)>> {
+    for section in profile.sections_named("Ruleset") {
+        let arg = section.arg.as_deref().unwrap_or("");
+        if arg.eq_ignore_ascii_case(name) {
+            let mut lines = Vec::new();
+            for entry in &section.entries {
+                match entry {
+                    Entry::List {
+                        value, line, ..
+                    } => lines.push((*line, value.clone())),
+                    Entry::KeyValue {
+                        key,
+                        value,
+                        line,
+                        ..
+                    } => lines.push((*line, format!("{key} = {value}"))),
+                    Entry::Named {
+                        name,
+                        body,
+                        line,
+                        ..
+                    } => lines.push((*line, format!("{name} = {body}"))),
+                    _ => {}
+                }
+            }
+            return Some(lines);
+        }
+    }
+    None
+}
+
+fn resolve_path(base_dir: &Path, parent_file: Option<&Path>, ref_name: &str) -> PathBuf {
+    let p = Path::new(ref_name);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    if let Some(parent) = parent_file.and_then(|f| f.parent()) {
+        let c = parent.join(p);
+        if c.exists() {
+            return c;
+        }
+    }
+    base_dir.join(p)
+}
+
+fn looks_like_url(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    l.starts_with("http://") || l.starts_with("https://")
+}
+
+fn is_comment_or_empty(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.starts_with('#') || t.starts_with(';') || t.starts_with("//")
+}
+
+/// Validate rulesets: expand and surface load errors.
+pub fn validate_rulesets(profile: &Profile, options: &ExpandOptions) -> Vec<Diagnostic> {
+    let report = expand_profile_rules(profile, options);
+    report.diagnostics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::parse::{parse_file, ParseOptions};
+    use std::io::Write;
+
+    #[test]
+    fn expand_local_ruleset() {
+        let dir = tempfile_dir();
+        let set_path = dir.join("ads.list");
+        fs::write(&set_path, "DOMAIN-SUFFIX,ads.example\nDOMAIN,tracker.test\n").unwrap();
+
+        let conf = dir.join("main.conf");
+        let mut f = fs::File::create(&conf).unwrap();
+        writeln!(
+            f,
+            "[Proxy]\nA = http, 1.1.1.1, 80\n[Rule]\nRULE-SET,ads.list,REJECT\nFINAL,A\n"
+        )
+        .unwrap();
+
+        let profile = parse_file(
+            &conf,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                base_dir: dir.clone(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            report.diagnostics.iter().all(|d| d.severity != Severity::Error),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(report.rules.iter().any(|r| {
+            r.rule.rtype == "DOMAIN-SUFFIX"
+                && r.rule.value.as_deref() == Some("ads.example")
+                && r.rule.policy.as_deref() == Some("REJECT")
+        }));
+        assert!(report.rules.iter().any(|r| r.rule.rtype == "FINAL"));
+    }
+
+    #[test]
+    fn expand_domain_set_dot_suffix() {
+        let dir = tempfile_dir();
+        let set_path = dir.join("dom.txt");
+        fs::write(&set_path, ".google.com\nexample.com\n").unwrap();
+        let conf = dir.join("main.conf");
+        fs::write(
+            &conf,
+            "[Rule]\nDOMAIN-SET,dom.txt,DIRECT\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let profile = parse_file(&conf, &ParseOptions::default()).unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                base_dir: dir,
+                ..Default::default()
+            },
+        );
+        assert!(report.rules.iter().any(|r| {
+            r.rule.rtype == "DOMAIN-SUFFIX" && r.rule.value.as_deref() == Some("google.com")
+        }));
+        assert!(report.rules.iter().any(|r| {
+            r.rule.rtype == "DOMAIN" && r.rule.value.as_deref() == Some("example.com")
+        }));
+    }
+
+    #[test]
+    fn missing_file_errors() {
+        let profile = crate::profile::parse_str(
+            "[Rule]\nRULE-SET,nope.list,DIRECT\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let diags = validate_rulesets(&profile, &ExpandOptions::default());
+        assert!(diags.iter().any(|d| d.message.contains("not found")));
+    }
+
+    fn tempfile_dir() -> PathBuf {
+        let mut d = std::env::temp_dir();
+        d.push(format!(
+            "spike-ruleset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+}

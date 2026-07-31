@@ -387,6 +387,38 @@ fn proxy_schema_bad_fixture() {
 }
 
 #[test]
+fn ruleset_local_expand_ok() {
+    let path = fixtures_root().join("synthetic/ruleset-main.conf");
+    let profile = parse_file(&path, &parse_opts()).unwrap();
+    let report = validate(&profile, &ValidateOptions::default());
+    assert!(
+        report.ok(),
+        "ruleset-main should validate: {:?}",
+        report.diagnostics
+    );
+
+    let expand = spike::profile::expand_profile_rules(
+        &profile,
+        &spike::profile::ExpandOptions {
+            base_dir: path.parent().unwrap().to_path_buf(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        expand.rules.iter().any(|r| {
+            r.rule.rtype == "DOMAIN-SUFFIX"
+                && r.rule.value.as_deref() == Some("doubleclick.net")
+                && r.rule.policy.as_deref() == Some("REJECT")
+        }),
+        "expanded ads rules: {:?}",
+        expand.rules.iter().map(|r| &r.rule.raw).collect::<Vec<_>>()
+    );
+    assert!(expand.rules.iter().any(|r| {
+        r.rule.rtype == "DOMAIN-SUFFIX" && r.rule.value.as_deref() == Some("google.com")
+    }));
+}
+
+#[test]
 fn official_composed_proxy_schema_ok() {
     let dir = fixtures_root().join("official/composed");
     for entry in std::fs::read_dir(&dir).unwrap() {
