@@ -2,7 +2,9 @@
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::Router;
+use crate::runtime::stats::ConnectionLog;
 use anyhow::Result;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -13,8 +15,11 @@ use super::socks5;
 
 pub async fn handle_connection(
     mut client: TcpStream,
+    peer: SocketAddr,
     router: Arc<Router>,
     engine: Arc<PolicyEngine>,
+    conn_log: Arc<ConnectionLog>,
+    listener_kind: &str,
 ) -> Result<()> {
     let mut first = [0u8; 1];
     let n = client.read(&mut first).await?;
@@ -23,10 +28,10 @@ pub async fn handle_connection(
     }
 
     if first[0] == 0x05 {
-        debug!("mixed: SOCKS5");
-        socks5::handle_socks5(client, &first[..n], router, engine).await
+        debug!(listener = listener_kind, "mixed: SOCKS5");
+        socks5::handle_socks5(client, peer, &first[..n], router, engine, conn_log).await
     } else {
-        debug!("mixed: HTTP");
-        http::handle_http(client, &first[..n], router, engine).await
+        debug!(listener = listener_kind, "mixed: HTTP");
+        http::handle_http(client, peer, &first[..n], router, engine, conn_log).await
     }
 }

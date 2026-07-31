@@ -538,22 +538,47 @@ pub fn outbound_from_proxy_body(body: &str) -> Result<Outbound> {
                 skip_cert_verify,
             })
         }
-        "socks5" | "socks5-tls" => Ok(Outbound::Socks5 {
-            server: p
-                .server
-                .ok_or_else(|| anyhow::anyhow!("missing server"))?,
-            port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
-            username: p
+        "socks5" | "socks5-tls" => {
+            let tls = t == "socks5-tls";
+            let skip_cert_verify = p
                 .params
-                .get("username")
-                .cloned()
-                .or_else(|| p.positional.first().cloned()),
-            password: p
+                .iter()
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case("skip-cert-verify")
+                        || k.eq_ignore_ascii_case("skip-common-name-verify")
+                })
+                .map(|(_, v)| {
+                    matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false);
+            let sni = p
                 .params
-                .get("password")
-                .cloned()
-                .or_else(|| p.positional.get(1).cloned()),
-        }),
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("sni"))
+                .map(|(_, v)| v.clone());
+            Ok(Outbound::Socks5 {
+                server: p
+                    .server
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                username: p
+                    .params
+                    .get("username")
+                    .cloned()
+                    .or_else(|| p.positional.first().cloned()),
+                password: p
+                    .params
+                    .get("password")
+                    .cloned()
+                    .or_else(|| p.positional.get(1).cloned()),
+                tls,
+                sni,
+                skip_cert_verify,
+            })
+        }
         "ss" => {
             let method = p
                 .params

@@ -102,6 +102,7 @@ pub struct RequestMeta {
 
 impl Router {
     /// Expand local rules only (no network).
+    #[allow(dead_code)]
     pub fn from_profile(profile: &Profile, base_dir: PathBuf) -> Self {
         Self::from_expand_report(expand_profile_rules(
             profile,

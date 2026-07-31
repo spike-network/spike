@@ -3,17 +3,21 @@
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::http::relay;
 use crate::runtime::router::{RequestMeta, Router};
+use crate::runtime::stats::ConnectionLog;
 use anyhow::{bail, Result};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 pub async fn handle_socks5(
     mut client: TcpStream,
+    peer: SocketAddr,
     first: &[u8],
     router: Arc<Router>,
     engine: Arc<PolicyEngine>,
+    conn_log: Arc<ConnectionLog>,
 ) -> Result<()> {
     let mut buf = first.to_vec();
     while buf.len() < 2 {
@@ -47,22 +51,39 @@ pub async fn handle_socks5(
         bail!("SOCKS5 command not supported");
     }
     let (host, port) = read_socks_addr(&mut client, req[3]).await?;
-    debug!(%host, port, "SOCKS5 CONNECT");
-
     let policy_name = router.match_policy(&RequestMeta {
         host: host.clone(),
         port,
         ip: host.parse().ok(),
     });
+    let cid = conn_log
+        .start(
+            peer.to_string(),
+            host.clone(),
+            port,
+            policy_name.clone(),
+            "socks5",
+        )
+        .await;
+    info!(%peer, %host, port, %policy_name, id = cid, "SOCKS5 CONNECT");
 
     match engine.dial(&policy_name, &host, port).await {
         Ok(remote) => {
             socks_reply(&mut client, 0x00).await?;
-            relay(client, remote).await?;
+            let r = relay(client, remote).await;
+            conn_log
+                .finish(
+                    cid,
+                    r.is_ok(),
+                    r.as_ref().err().map(|e| e.to_string()),
+                )
+                .await;
+            r?;
         }
         Err(e) => {
-            warn!(error = %e, %policy_name, "SOCKS5 dial failed");
+            warn!(error = %e, %policy_name, id = cid, "SOCKS5 dial failed");
             socks_reply(&mut client, 0x05).await?;
+            conn_log.finish(cid, false, Some(e.to_string())).await;
         }
     }
     Ok(())
@@ -95,7 +116,10 @@ async fn read_socks_addr(client: &mut TcpStream, atyp: u8) -> Result<(String, u1
             client.read_exact(&mut b).await?;
             let mut p = [0u8; 2];
             client.read_exact(&mut p).await?;
-            Ok((std::net::Ipv6Addr::from(b).to_string(), u16::from_be_bytes(p)))
+            Ok((
+                std::net::Ipv6Addr::from(b).to_string(),
+                u16::from_be_bytes(p),
+            ))
         }
         _ => bail!("unsupported SOCKS atyp {atyp}"),
     }

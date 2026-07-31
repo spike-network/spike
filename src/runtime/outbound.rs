@@ -26,6 +26,10 @@ pub enum Outbound {
         port: u16,
         username: Option<String>,
         password: Option<String>,
+        /// SOCKS5 over TLS (Surge `socks5-tls`).
+        tls: bool,
+        sni: Option<String>,
+        skip_cert_verify: bool,
     },
     Shadowsocks {
         server: String,
@@ -100,13 +104,30 @@ pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> R
             port,
             username,
             password,
+            tls,
+            sni,
+            skip_cert_verify,
         } => {
-            let mut stream = TcpStream::connect((server.as_str(), *port))
+            let tcp = TcpStream::connect((server.as_str(), *port))
                 .await
                 .with_context(|| format!("SOCKS5 connect {server}:{port}"))?;
-            socks5_handshake(&mut stream, username.as_deref(), password.as_deref()).await?;
-            socks5_connect(&mut stream, target_host, target_port).await?;
-            Ok(AnyStream::new(stream))
+            if *tls {
+                let mut stream = crate::runtime::trojan::wrap_tls(
+                    tcp,
+                    sni.as_deref().unwrap_or(server),
+                    *skip_cert_verify,
+                )
+                .await
+                .with_context(|| format!("TLS to socks5-tls {server}"))?;
+                socks5_handshake(&mut stream, username.as_deref(), password.as_deref()).await?;
+                socks5_connect(&mut stream, target_host, target_port).await?;
+                Ok(AnyStream::new(stream))
+            } else {
+                let mut stream = tcp;
+                socks5_handshake(&mut stream, username.as_deref(), password.as_deref()).await?;
+                socks5_connect(&mut stream, target_host, target_port).await?;
+                Ok(AnyStream::new(stream))
+            }
         }
         Outbound::Shadowsocks {
             server,
@@ -178,11 +199,14 @@ where
     Ok(())
 }
 
-async fn socks5_handshake(
-    stream: &mut TcpStream,
+async fn socks5_handshake<S>(
+    stream: &mut S,
     username: Option<&str>,
     password: Option<&str>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
     if username.is_some() {
         stream.write_all(&[0x05, 0x01, 0x02]).await?;
     } else {
@@ -220,7 +244,10 @@ async fn socks5_handshake(
     }
 }
 
-async fn socks5_connect(stream: &mut TcpStream, host: &str, port: u16) -> Result<()> {
+async fn socks5_connect<S>(stream: &mut S, host: &str, port: u16) -> Result<()>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
     let mut req = vec![0x05, 0x01, 0x00];
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         req.push(0x01);

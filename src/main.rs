@@ -63,9 +63,18 @@ enum Commands {
         /// Listen address (default 127.0.0.1)
         #[arg(long, default_value = "127.0.0.1")]
         listen: String,
-        /// Mixed port for HTTP + SOCKS5 (default 6152)
-        #[arg(long, default_value_t = 6152)]
-        mixed_port: u16,
+        /// Mixed port override (default: conf mixed-port / 6152)
+        #[arg(long)]
+        mixed_port: Option<u16>,
+        /// HTTP proxy port override (also reads conf `port` / `http-port`)
+        #[arg(long)]
+        http_port: Option<u16>,
+        /// SOCKS5 port override (also reads conf `socks-port`)
+        #[arg(long)]
+        socks_port: Option<u16>,
+        /// Control API port for /connections (default: data_port+1)
+        #[arg(long)]
+        api_port: Option<u16>,
         /// Select group member at start: `--select PROXY=HK` (repeatable)
         #[arg(long = "select", value_name = "GROUP=MEMBER")]
         selects: Vec<String>,
@@ -74,6 +83,12 @@ enum Commands {
     Group {
         #[command(subcommand)]
         command: GroupCmd,
+    },
+    /// Fetch live/recent connections from a running spike API
+    Connections {
+        /// API base URL (default http://127.0.0.1:6153)
+        #[arg(long, default_value = "http://127.0.0.1:6153")]
+        url: String,
     },
 }
 
@@ -197,6 +212,9 @@ fn run() -> Result<ExitCode> {
             file,
             listen,
             mixed_port,
+            http_port,
+            socks_port,
+            api_port,
             selects,
         } => {
             tracing_subscriber::fmt()
@@ -220,8 +238,28 @@ fn run() -> Result<ExitCode> {
                 profile: file,
                 listen,
                 mixed_port,
+                http_port,
+                socks_port,
+                api_port,
                 selects: parsed_selects,
             }))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Connections { url } => {
+            let endpoint = if url.contains("/connections") {
+                url
+            } else {
+                format!("{}/connections", url.trim_end_matches('/'))
+            };
+            let body = reqwest::blocking::get(&endpoint)
+                .with_context(|| format!("GET {endpoint}"))?
+                .error_for_status()?
+                .text()?;
+            // pretty-print if JSON
+            match serde_json::from_str::<serde_json::Value>(&body) {
+                Ok(v) => println!("{}", serde_json::to_string_pretty(&v)?),
+                Err(_) => println!("{body}"),
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Group {

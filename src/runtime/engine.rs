@@ -1,12 +1,13 @@
-//! Compile a profile into a runnable proxy engine and serve mixed port.
+//! Compile a profile into a runnable proxy engine and serve listeners.
 
 use crate::profile::{parse_file, ParseOptions};
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound;
+use crate::runtime::listen::ListenPlan;
 use crate::runtime::policy::PolicyTable;
 use crate::runtime::router::Router;
+use crate::runtime::stats::{self, ConnectionLog};
 use anyhow::{Context, Result};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -16,7 +17,11 @@ use tracing::{error, info};
 pub struct RunOptions {
     pub profile: PathBuf,
     pub listen: String,
-    pub mixed_port: u16,
+    /// CLI mixed port override; `None` = use conf / default.
+    pub mixed_port: Option<u16>,
+    pub http_port: Option<u16>,
+    pub socks_port: Option<u16>,
+    pub api_port: Option<u16>,
     /// Initial select overrides: `GroupName=MemberName`
     pub selects: Vec<(String, String)>,
 }
@@ -82,28 +87,88 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     .context("load rulesets")?;
     info!(rulesets_loaded, "remote ruleset load finished");
 
-    let addr: SocketAddr = format!("{}:{}", opts.listen, opts.mixed_port)
-        .parse()
-        .context("invalid listen address")?;
-    let listener = TcpListener::bind(addr).await?;
-    info!(
-        %addr,
-        profile = %opts.profile.display(),
-        groups = engine.table().groups.len(),
-        leaves = engine.table().leaves.len(),
-        "spike mixed proxy listening"
+    let plan = ListenPlan::from_profile_and_cli(
+        &profile,
+        &opts.listen,
+        opts.mixed_port,
+        opts.http_port,
+        opts.socks_port,
+        opts.api_port,
     );
 
-    let router = Arc::new(router);
-
-    loop {
-        let (socket, peer) = listener.accept().await?;
-        let engine = Arc::clone(&engine);
-        let router = Arc::clone(&router);
+    let conn_log = ConnectionLog::new(200);
+    if let Some(api) = plan.api_port {
+        let addr = format!("{}:{}", plan.host, api)
+            .parse()
+            .context("api listen addr")?;
+        let log = Arc::clone(&conn_log);
         tokio::spawn(async move {
-            if let Err(e) = inbound::handle_connection(socket, router, engine).await {
-                error!(%peer, error = %e, "connection error");
+            if let Err(e) = stats::serve_api(log, addr).await {
+                error!(error = %e, "api server exited");
             }
         });
     }
+
+    let router = Arc::new(router);
+    let addrs = plan.data_addrs();
+    if addrs.is_empty() {
+        anyhow::bail!("no listen ports configured");
+    }
+
+    // Bind all listeners first
+    let mut listeners = Vec::new();
+    for (addr, kind) in addrs {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind {addr} ({kind})"))?;
+        info!(
+            %addr,
+            kind,
+            profile = %opts.profile.display(),
+            groups = engine.table().groups.len(),
+            leaves = engine.table().leaves.len(),
+            "spike proxy listening"
+        );
+        listeners.push((listener, kind));
+    }
+
+    // Accept loop: join all listeners
+    let mut set = tokio::task::JoinSet::new();
+    for (listener, kind) in listeners {
+        let engine = Arc::clone(&engine);
+        let router = Arc::clone(&router);
+        let conn_log = Arc::clone(&conn_log);
+        set.spawn(async move {
+            loop {
+                let (socket, peer) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error!(error = %e, "accept failed");
+                        continue;
+                    }
+                };
+                let engine = Arc::clone(&engine);
+                let router = Arc::clone(&router);
+                let conn_log = Arc::clone(&conn_log);
+                let kind = kind.to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = inbound::handle_connection(
+                        socket,
+                        peer,
+                        router,
+                        engine,
+                        conn_log,
+                        &kind,
+                    )
+                    .await
+                    {
+                        error!(%peer, error = %e, "connection error");
+                    }
+                });
+            }
+        });
+    }
+    // run forever
+    while set.join_next().await.is_some() {}
+    Ok(())
 }

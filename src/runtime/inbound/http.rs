@@ -2,17 +2,21 @@
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::{RequestMeta, Router};
+use crate::runtime::stats::ConnectionLog;
 use anyhow::{bail, Context, Result};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub async fn handle_http(
     mut client: TcpStream,
+    peer: SocketAddr,
     first: &[u8],
     router: Arc<Router>,
     engine: Arc<PolicyEngine>,
+    conn_log: Arc<ConnectionLog>,
 ) -> Result<()> {
     let mut buf = first.to_vec();
     while find_header_end(&buf).is_none() {
@@ -45,20 +49,38 @@ pub async fn handle_http(
             port,
             ip: host.parse().ok(),
         });
-        debug!(%host, port, %policy_name, "HTTP CONNECT");
+        let cid = conn_log
+            .start(
+                peer.to_string(),
+                host.clone(),
+                port,
+                policy_name.clone(),
+                "connect",
+            )
+            .await;
+        info!(%peer, %host, port, %policy_name, id = cid, "HTTP CONNECT");
         match engine.dial(&policy_name, &host, port).await {
             Ok(remote) => {
                 client
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await?;
                 let _ = rest;
-                relay(client, remote).await?;
+                let r = relay(client, remote).await;
+                conn_log
+                    .finish(
+                        cid,
+                        r.is_ok(),
+                        r.as_ref().err().map(|e| e.to_string()),
+                    )
+                    .await;
+                r?;
             }
             Err(e) => {
-                warn!(error = %e, %policy_name, "CONNECT dial failed");
+                warn!(error = %e, %policy_name, id = cid, "CONNECT dial failed");
                 let _ = client
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                     .await;
+                conn_log.finish(cid, false, Some(e.to_string())).await;
             }
         }
         return Ok(());
@@ -70,38 +92,67 @@ pub async fn handle_http(
         port,
         ip: host.parse().ok(),
     });
-    debug!(%method, %host, port, %policy_name, "HTTP request");
-    let mut remote = engine.dial(&policy_name, &host, port).await?;
-
-    let mut out = format!("{method} {path} {version}\r\n");
-    let mut has_host = false;
-    for line in lines {
-        if line.is_empty() {
-            continue;
+    let cid = conn_log
+        .start(
+            peer.to_string(),
+            host.clone(),
+            port,
+            policy_name.clone(),
+            "http",
+        )
+        .await;
+    info!(%peer, %method, %host, port, %policy_name, id = cid, "HTTP request");
+    match engine.dial(&policy_name, &host, port).await {
+        Ok(mut remote) => {
+            let mut out = format!("{method} {path} {version}\r\n");
+            let mut has_host = false;
+            for line in lines {
+                if line.is_empty() {
+                    continue;
+                }
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("proxy-connection:") {
+                    continue;
+                }
+                if lower.starts_with("host:") {
+                    has_host = true;
+                }
+                out.push_str(line);
+                out.push_str("\r\n");
+            }
+            if !has_host {
+                if port == 80 {
+                    out.push_str(&format!("Host: {host}\r\n"));
+                } else {
+                    out.push_str(&format!("Host: {host}:{port}\r\n"));
+                }
+            }
+            out.push_str("\r\n");
+            if let Err(e) = remote.write_all(out.as_bytes()).await {
+                conn_log.finish(cid, false, Some(e.to_string())).await;
+                return Err(e.into());
+            }
+            if !rest.is_empty() {
+                let _ = remote.write_all(&rest).await;
+            }
+            let r = relay(client, remote).await;
+            conn_log
+                .finish(
+                    cid,
+                    r.is_ok(),
+                    r.as_ref().err().map(|e| e.to_string()),
+                )
+                .await;
+            r?;
         }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("proxy-connection:") {
-            continue;
+        Err(e) => {
+            warn!(error = %e, %policy_name, id = cid, "HTTP dial failed");
+            let _ = client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            conn_log.finish(cid, false, Some(e.to_string())).await;
         }
-        if lower.starts_with("host:") {
-            has_host = true;
-        }
-        out.push_str(line);
-        out.push_str("\r\n");
     }
-    if !has_host {
-        if port == 80 {
-            out.push_str(&format!("Host: {host}\r\n"));
-        } else {
-            out.push_str(&format!("Host: {host}:{port}\r\n"));
-        }
-    }
-    out.push_str("\r\n");
-    remote.write_all(out.as_bytes()).await?;
-    if !rest.is_empty() {
-        remote.write_all(&rest).await?;
-    }
-    relay(client, remote).await?;
     Ok(())
 }
 
