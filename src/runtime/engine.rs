@@ -47,6 +47,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         .with_target(false)
         .try_init();
     info!(loglevel = ?general.loglevel, "general settings loaded");
+    general.log_deferred();
 
     let base_dir = opts
         .profile

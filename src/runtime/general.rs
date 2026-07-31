@@ -341,6 +341,23 @@ pub struct GeneralSettings {
     pub always_raw_tcp_keywords: Vec<String>,
     /// Force HTTP engine for matching hosts (host list).
     pub force_http_engine_hosts: HostList,
+    // --- Parsed for future data-plane work; see docs/notes/018-general-decisions.md ---
+    pub block_quic: Option<String>,
+    pub udp_policy_not_supported_behaviour: Option<String>,
+    pub proxy_test_udp: Option<String>,
+    pub geoip_maxmind_url: Option<String>,
+    pub disable_geoip_db_auto_update: bool,
+    pub always_real_ip: HostList,
+    pub dns_server: Option<String>,
+    pub encrypted_dns_server: Option<String>,
+    pub encrypted_dns_follow_outbound_mode: bool,
+    pub hijack_dns: Option<String>,
+    pub bypass_tun: Option<String>,
+    pub tun_excluded_routes: Option<String>,
+    pub tun_included_routes: Option<String>,
+    pub replica: bool,
+    /// Keys present in conf that are platform UI / intentionally no-op for CLI.
+    pub platform_noop_keys: Vec<String>,
 }
 
 impl Default for GeneralSettings {
@@ -369,6 +386,21 @@ impl Default for GeneralSettings {
             always_raw_tcp_hosts: HostList::default(),
             always_raw_tcp_keywords: Vec::new(),
             force_http_engine_hosts: HostList::default(),
+            block_quic: None,
+            udp_policy_not_supported_behaviour: None,
+            proxy_test_udp: None,
+            geoip_maxmind_url: None,
+            disable_geoip_db_auto_update: false,
+            always_real_ip: HostList::default(),
+            dns_server: None,
+            encrypted_dns_server: None,
+            encrypted_dns_follow_outbound_mode: false,
+            hijack_dns: None,
+            bypass_tun: None,
+            tun_excluded_routes: None,
+            tun_included_routes: None,
+            replica: false,
+            platform_noop_keys: Vec::new(),
         }
     }
 }
@@ -503,6 +535,81 @@ impl GeneralSettings {
                 "force-http-engine-hosts" => {
                     s.force_http_engine_hosts = HostList::parse(v);
                 }
+                "block-quic" => {
+                    s.block_quic = Some(v.to_string());
+                }
+                "udp-policy-not-supported-behaviour" => {
+                    s.udp_policy_not_supported_behaviour = Some(v.to_string());
+                }
+                "proxy-test-udp" => {
+                    s.proxy_test_udp = Some(v.to_string());
+                }
+                "geoip-maxmind-url" => {
+                    s.geoip_maxmind_url = Some(v.to_string());
+                }
+                "disable-geoip-db-auto-update" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.disable_geoip_db_auto_update = b;
+                    }
+                }
+                "always-real-ip" => {
+                    s.always_real_ip = HostList::parse(v);
+                }
+                "dns-server" => {
+                    s.dns_server = Some(v.to_string());
+                }
+                "encrypted-dns-server" | "doh-server" => {
+                    s.encrypted_dns_server = Some(v.to_string());
+                }
+                "encrypted-dns-follow-outbound-mode" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.encrypted_dns_follow_outbound_mode = b;
+                    }
+                }
+                "hijack-dns" => {
+                    s.hijack_dns = Some(v.to_string());
+                }
+                "bypass-tun" => {
+                    s.bypass_tun = Some(v.to_string());
+                }
+                "tun-excluded-routes" => {
+                    s.tun_excluded_routes = Some(v.to_string());
+                }
+                "tun-included-routes" => {
+                    s.tun_included_routes = Some(v.to_string());
+                }
+                "replica" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.replica = b;
+                    }
+                }
+                // Platform UI / OS-integration keys: accepted, no CLI behaviour yet.
+                "bypass-system"
+                | "proxy-settings-interface"
+                | "show-primary-interface-changed-notification"
+                | "network-framework"
+                | "use-default-policy-if-wifi-not-primary"
+                | "wifi-assist"
+                | "all-networks"
+                | "compatibility-mode"
+                | "auto-suspend"
+                | "include-all-networks"
+                | "include-local-networks"
+                | "include-apns"
+                | "include-cellular-services"
+                | "hide-vpn-icon"
+                | "debug-cpu-usage"
+                | "debug-memory-usage"
+                | "ipv6-vif"
+                | "allow-dns-svcb"
+                | "use-local-host-item-for-proxy"
+                | "encrypted-dns-skip-cert-verification"
+                | "dns-failed-server"
+                | "icmp-forwarding"
+                | "udp-priority"
+                | "http-api-tls" => {
+                    s.platform_noop_keys.push(key.to_ascii_lowercase());
+                }
                 _ => {}
             }
         }
@@ -518,6 +625,50 @@ impl GeneralSettings {
     /// Effective probe URL for group health checks.
     pub fn effective_proxy_test_url(&self) -> &str {
         &self.proxy_test_url
+    }
+
+    /// Log which deferred / platform-noop options were seen (startup).
+    pub fn log_deferred(&self) {
+        if !self.platform_noop_keys.is_empty() {
+            tracing::info!(
+                keys = ?self.platform_noop_keys,
+                "general: platform/UI keys accepted as no-op on CLI"
+            );
+        }
+        let mut deferred = Vec::new();
+        if self.block_quic.is_some() {
+            deferred.push("block-quic");
+        }
+        if self.udp_policy_not_supported_behaviour.is_some() {
+            deferred.push("udp-policy-not-supported-behaviour");
+        }
+        if self.proxy_test_udp.is_some() {
+            deferred.push("proxy-test-udp");
+        }
+        if self.geoip_maxmind_url.is_some() {
+            deferred.push("geoip-maxmind-url");
+        }
+        if self.dns_server.is_some() || self.encrypted_dns_server.is_some() {
+            deferred.push("dns-server/encrypted-dns");
+        }
+        if self.bypass_tun.is_some()
+            || self.tun_excluded_routes.is_some()
+            || self.tun_included_routes.is_some()
+        {
+            deferred.push("tun-routes");
+        }
+        if self.replica {
+            deferred.push("replica");
+        }
+        if !self.always_real_ip.is_empty() {
+            deferred.push("always-real-ip");
+        }
+        if !deferred.is_empty() {
+            tracing::info!(
+                keys = ?deferred,
+                "general: options parsed but deferred (need design or missing data-plane)"
+            );
+        }
     }
 
     pub fn is_reject_policy(name: &str) -> bool {
