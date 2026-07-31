@@ -30,7 +30,16 @@ pub async fn handle_connection(
         return Ok(());
     }
 
-    let ctx = InboundCtx { router, general };
+    let http_proxy_auth = if listener_kind == "wifi-http" {
+        general.wifi_access_http_auth.clone()
+    } else {
+        None
+    };
+    let ctx = InboundCtx {
+        router,
+        general,
+        http_proxy_auth,
+    };
 
     if first[0] == 0x05 {
         debug!(listener = listener_kind, "mixed: SOCKS5");

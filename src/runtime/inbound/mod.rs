@@ -30,4 +30,6 @@ pub(crate) fn resolve_policy(
 pub(crate) struct InboundCtx {
     pub router: Arc<Router>,
     pub general: Arc<GeneralSettings>,
+    /// When set (wifi-http listener), require HTTP proxy basic auth.
+    pub http_proxy_auth: Option<(String, String)>,
 }

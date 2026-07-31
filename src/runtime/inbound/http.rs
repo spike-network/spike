@@ -42,6 +42,22 @@ pub async fn handle_http(
     let target = parts.next().unwrap_or("").to_string();
     let version = parts.next().unwrap_or("HTTP/1.1");
 
+    // Collect remaining header lines (need auth check before consuming).
+    let header_lines: Vec<&str> = lines.collect();
+    if let Some((user, pass)) = &ctx.http_proxy_auth {
+        if !proxy_basic_ok(&header_lines, user, pass) {
+            client
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+Proxy-Authenticate: Basic realm=\"spike\"\r\n\
+Content-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            return Ok(());
+        }
+    }
+    let lines = header_lines.into_iter();
+
     if method == "CONNECT" {
         let (host, port) = split_host_port(&target, 443)?;
         let policy_name = resolve_policy(&ctx.general, &ctx.router, &host, port);
@@ -201,6 +217,53 @@ async fn write_reject_response(
         "rejected by policy",
     )
     .await
+}
+
+fn proxy_basic_ok(headers: &[&str], user: &str, pass: &str) -> bool {
+    for line in headers {
+        let lower = line.to_ascii_lowercase();
+        if !lower.starts_with("proxy-authorization:") {
+            continue;
+        }
+        let Some((_, orig)) = line.split_once(':') else {
+            continue;
+        };
+        let orig = orig.trim();
+        let Some(b64) = orig
+            .strip_prefix("Basic ")
+            .or_else(|| orig.strip_prefix("basic "))
+        else {
+            continue;
+        };
+        if let Ok(decoded) = b64_decode_std(b64.trim()) {
+            if let Some((u, p)) = decoded.split_once(':') {
+                return u == user && p == pass;
+            }
+        }
+    }
+    false
+}
+
+fn b64_decode_std(input: &str) -> Result<String, ()> {
+    const T: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for c in input.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = T.iter().position(|&x| x == c).ok_or(())? as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| ())
 }
 
 async fn write_error_response(
