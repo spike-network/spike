@@ -219,6 +219,10 @@ pub struct GeneralSettings {
     pub wifi_access_socks5_port: Option<u16>,
     /// Optional `user:password` for Wi‑Fi HTTP proxy basic auth.
     pub wifi_access_http_auth: Option<(String, String)>,
+    /// Prefer `/etc/hosts` (or Windows hosts) mappings before system DNS.
+    pub read_etc_hosts: bool,
+    /// When true, keep hop-by-hop headers on absolute-form HTTP forwards.
+    pub full_header_mode: bool,
 }
 
 impl Default for GeneralSettings {
@@ -242,6 +246,8 @@ impl Default for GeneralSettings {
             wifi_access_http_port: None,
             wifi_access_socks5_port: None,
             wifi_access_http_auth: None,
+            read_etc_hosts: true, // Surge Mac default is true
+            full_header_mode: false,
         }
     }
 }
@@ -351,6 +357,16 @@ impl GeneralSettings {
                 "wifi-access-http-auth" => {
                     if let Some((u, p)) = v.split_once(':') {
                         s.wifi_access_http_auth = Some((u.to_string(), p.to_string()));
+                    }
+                }
+                "read-etc-hosts" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.read_etc_hosts = b;
+                    }
+                }
+                "full-header-mode" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.full_header_mode = b;
                     }
                 }
                 _ => {}

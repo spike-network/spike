@@ -13,11 +13,16 @@ use tokio::net::{lookup_host, TcpStream};
 pub struct DialOptions {
     /// When false, only connect to IPv4 addresses for hostname targets.
     pub ipv6: bool,
+    /// Prefer OS hosts file mappings before DNS when true.
+    pub read_etc_hosts: bool,
 }
 
 impl Default for DialOptions {
     fn default() -> Self {
-        Self { ipv6: false }
+        Self {
+            ipv6: false,
+            read_etc_hosts: true,
+        }
     }
 }
 
@@ -34,20 +39,31 @@ pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<Tcp
             .with_context(|| format!("connect {addr}"));
     }
 
-    let addrs: Vec<SocketAddr> = lookup_host((host, port))
-        .await
-        .with_context(|| format!("resolve {host}:{port}"))?
-        .collect();
-    let filtered: Vec<SocketAddr> = if opts.ipv6 {
-        addrs
-    } else {
-        addrs.into_iter().filter(|a| a.is_ipv4()).collect()
-    };
-    if filtered.is_empty() {
+    let mut candidates: Vec<SocketAddr> = Vec::new();
+    if opts.read_etc_hosts {
+        for ip in lookup_etc_hosts(host) {
+            if !opts.ipv6 && ip.is_ipv6() {
+                continue;
+            }
+            candidates.push(SocketAddr::new(ip, port));
+        }
+    }
+    if candidates.is_empty() {
+        let addrs: Vec<SocketAddr> = lookup_host((host, port))
+            .await
+            .with_context(|| format!("resolve {host}:{port}"))?
+            .collect();
+        candidates = if opts.ipv6 {
+            addrs
+        } else {
+            addrs.into_iter().filter(|a| a.is_ipv4()).collect()
+        };
+    }
+    if candidates.is_empty() {
         bail!("no usable addresses for {host}:{port} (ipv6={})", opts.ipv6);
     }
     let mut last_err = None;
-    for addr in filtered {
+    for addr in candidates {
         match TcpStream::connect(addr).await {
             Ok(s) => return Ok(s),
             Err(e) => last_err = Some(e),
@@ -56,6 +72,53 @@ pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<Tcp
     Err(last_err
         .map(|e| e.into())
         .unwrap_or_else(|| anyhow::anyhow!("connect {host}:{port} failed")))
+}
+
+/// Best-effort parse of the system hosts file.
+fn lookup_etc_hosts(host: &str) -> Vec<std::net::IpAddr> {
+    let path = if cfg!(windows) {
+        r"C:\Windows\System32\drivers\etc\hosts"
+    } else {
+        "/etc/hosts"
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let want = host.trim_end_matches('.').to_ascii_lowercase();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(ip_s) = parts.next() else {
+            continue;
+        };
+        let Ok(ip) = ip_s.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        for name in parts {
+            if name.trim_end_matches('.').eq_ignore_ascii_case(&want) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod hosts_tests {
+    use super::*;
+
+    #[test]
+    fn etc_hosts_parses_localhost_if_present() {
+        // Most systems map localhost; if file missing, empty is ok.
+        let ips = lookup_etc_hosts("localhost");
+        if !ips.is_empty() {
+            assert!(ips.iter().any(|i| i.is_loopback()));
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
