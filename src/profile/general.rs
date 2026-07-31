@@ -299,6 +299,27 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
         kind: GeneralValueKind::String,
         platform: GeneralPlatform::Mac,
     },
+    // Common listen ports (widely used in real profiles / older docs)
+    GeneralKeySpec {
+        name: "port",
+        kind: GeneralValueKind::Integer,
+        platform: GeneralPlatform::All,
+    },
+    GeneralKeySpec {
+        name: "socks-port",
+        kind: GeneralValueKind::Integer,
+        platform: GeneralPlatform::All,
+    },
+    GeneralKeySpec {
+        name: "http-port",
+        kind: GeneralValueKind::Integer,
+        platform: GeneralPlatform::All,
+    },
+    GeneralKeySpec {
+        name: "socks5-port",
+        kind: GeneralValueKind::Integer,
+        platform: GeneralPlatform::All,
+    },
     GeneralKeySpec {
         name: "debug-cpu-usage",
         kind: GeneralValueKind::Bool,

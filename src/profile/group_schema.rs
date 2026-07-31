@@ -27,6 +27,8 @@ pub const COMMON_GROUP_PARAMS: &[&str] = &[
     "include-other-group",
     "policy-regex-filter",
     "policy-path",
+    "policy-path-regex-filter",
+    "update-interval",
     "hidden",
     "no-alert",
     "icon-url",
@@ -96,11 +98,7 @@ pub fn lookup_group_type(name: &str) -> Option<&'static GroupTypeSchema> {
 }
 
 pub fn parse_group_body(body: &str) -> Result<ParsedGroup, String> {
-    let parts: Vec<String> = body
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts = split_group_csv(body);
     if parts.is_empty() {
         return Err("empty proxy group definition".into());
     }
@@ -111,12 +109,10 @@ pub fn parse_group_body(body: &str) -> Result<ParsedGroup, String> {
     for part in parts.into_iter().skip(1) {
         if let Some((k, v)) = part.split_once('=') {
             let key = k.trim().to_string();
-            let val = v.trim().to_string();
+            let val = v.trim().trim_matches('"').trim().to_string();
             if key.is_empty() {
                 return Err(format!("empty parameter name in `{part}`"));
             }
-            // include-other-group="a,b" may already be split poorly if quoted with commas;
-            // best-effort: store as-is for this part only.
             params.insert(key, val);
         } else {
             members.push(part);
@@ -128,6 +124,36 @@ pub fn parse_group_body(body: &str) -> Result<ParsedGroup, String> {
         members,
         params,
     })
+}
+
+/// Split group body on commas, respecting double-quoted segments.
+///
+/// Needed for `include-other-group="A, B, C"` and `url = http://…` style values.
+pub fn split_group_csv(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in body.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+            }
+            ',' if !in_quotes => {
+                let t = cur.trim().to_string();
+                if !t.is_empty() {
+                    out.push(t);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim().to_string();
+    if !t.is_empty() {
+        out.push(t);
+    }
+    out
 }
 
 fn allowed_params(schema: &GroupTypeSchema) -> BTreeSet<String> {
@@ -344,10 +370,9 @@ fn validate_one_group(
                 }
             }
             "include-other-group" => {
-                // may be quoted list "A,B"
                 let raw = val.trim().trim_matches('"');
                 for g in raw.split(',') {
-                    let g = g.trim();
+                    let g = g.trim().trim_matches('"').trim();
                     if g.is_empty() {
                         continue;
                     }
@@ -363,6 +388,18 @@ fn validate_one_group(
                         });
                     }
                 }
+            }
+            "policy-path" => {
+                // Remote external proxy list — not expanded in MVP.
+                diags.push(Diagnostic {
+                    severity: Severity::Info,
+                    message: format!(
+                        "proxy group `{name}` uses policy-path (not loaded in MVP): {val}"
+                    ),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Proxy Group".into()),
+                });
             }
             _ => {}
         }
@@ -440,6 +477,19 @@ fn validate_one_group(
                 section: Some("Proxy Group".into()),
             });
         }
+        // policy-path-only groups are valid in Surge (external node list); warn only.
+        if parsed.members.is_empty()
+            && parsed
+                .params
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("policy-path"))
+            && !parsed.params.keys().any(|k| {
+                k.eq_ignore_ascii_case("include-all-proxies")
+                    || k.eq_ignore_ascii_case("include-other-group")
+            })
+        {
+            // already emitted policy-path info above
+        }
     }
 
     // subnet needs default=
@@ -480,6 +530,24 @@ mod tests {
         assert_eq!(g.type_name, "url-test");
         assert_eq!(g.members, vec!["ProxyA", "ProxyB"]);
         assert_eq!(g.params.get("tolerance").map(String::as_str), Some("100"));
+    }
+
+    #[test]
+    fn parse_quoted_include_other_group() {
+        let g = parse_group_body(
+            r#"url-test, include-other-group="A 组,B 组,C 组 ", url = http://cp.cloudflare.com/"#,
+        )
+        .unwrap();
+        assert_eq!(g.type_name, "url-test");
+        assert!(g.members.is_empty());
+        assert_eq!(
+            g.params.get("include-other-group").map(String::as_str),
+            Some("A 组,B 组,C 组")
+        );
+        assert_eq!(
+            g.params.get("url").map(String::as_str),
+            Some("http://cp.cloudflare.com/")
+        );
     }
 
     #[test]

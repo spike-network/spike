@@ -35,6 +35,8 @@ pub const FLAG_MODIFIERS: &[&str] = &[
     "no-resolve",
     "extended-matching",
     "force-remote-dns", // community / occasional
+    "dns-failed",       // FINAL,POLICY,dns-failed — only match when DNS failed
+    "extended-routing", // occasional
 ];
 
 pub static RULE_TYPES: &[RuleTypeSchema] = &[
@@ -151,7 +153,7 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
     RuleTypeSchema {
         name: "FINAL",
         arity: RuleArity::Final,
-        modifiers: &[],
+        modifiers: &["dns-failed"],
     },
 ];
 
@@ -230,12 +232,27 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
 
     let (value, policy) = match schema.map(|s| s.arity).unwrap_or(RuleArity::ValuePolicy) {
         RuleArity::Final => {
-            // FINAL or FINAL,POLICY
+            // FINAL[,POLICY][,dns-failed|flags…]
+            // Flags already stripped into `flags`; only policy remains in core.
             let policy = core.first().map(|s| (*s).to_string());
             if core.len() > 1 {
-                return Err(format!("FINAL accepts at most one policy, got {}", core.len()));
+                // Extra non-flag tokens: treat trailing flags we missed as flags
+                let mut policy = None;
+                for (i, tok) in core.iter().enumerate() {
+                    if i == 0 {
+                        policy = Some((*tok).to_string());
+                    } else if is_flag_modifier(tok) {
+                        flags.push((*tok).to_string());
+                    } else {
+                        return Err(format!(
+                            "FINAL accepts at most one policy, got extra `{tok}`"
+                        ));
+                    }
+                }
+                (None, policy)
+            } else {
+                (None, policy)
             }
-            (None, policy)
         }
         RuleArity::ValuePolicy | RuleArity::SetRef => {
             if core.is_empty() {
@@ -594,6 +611,13 @@ mod tests {
         let r = parse_rule_line("FINAL,Proxy").unwrap();
         assert_eq!(r.rtype, "FINAL");
         assert_eq!(r.policy.as_deref(), Some("Proxy"));
+    }
+
+    #[test]
+    fn parse_final_dns_failed() {
+        let r = parse_rule_line("FINAL,Proxy,dns-failed").unwrap();
+        assert_eq!(r.policy.as_deref(), Some("Proxy"));
+        assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("dns-failed")));
     }
 
     #[test]

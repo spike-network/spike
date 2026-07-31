@@ -162,7 +162,7 @@ fn group_def_from_parsed(
     if let Some(raw) = param(&g.params, "include-other-group") {
         let raw = raw.trim().trim_matches('"');
         for gname in raw.split(',') {
-            let gname = gname.trim();
+            let gname = gname.trim().trim_matches('"').trim();
             if gname.is_empty() {
                 continue;
             }
@@ -171,9 +171,16 @@ fn group_def_from_parsed(
                 .find(|(k, _)| k.eq_ignore_ascii_case(gname))
                 .map(|(_, v)| v)
             {
-                for m in &other.members {
-                    if !members.iter().any(|x| x.eq_ignore_ascii_case(m)) {
-                        members.push(m.clone());
+                if other.members.is_empty() {
+                    // Nested group with remote policy-path only: keep group name
+                    if !members.iter().any(|x| x.eq_ignore_ascii_case(gname)) {
+                        members.push(other.name.clone());
+                    }
+                } else {
+                    for m in &other.members {
+                        if !members.iter().any(|x| x.eq_ignore_ascii_case(m)) {
+                            members.push(m.clone());
+                        }
                     }
                 }
             } else {
@@ -201,7 +208,11 @@ fn group_def_from_parsed(
     let default_member = param(&g.params, "default").map(|s| s.to_string());
     let test_url = param(&g.params, "url").map(|s| s.to_string());
 
-    if members.is_empty() && default_member.is_none() {
+    // policy-path / include-* may leave members empty until remote load — OK for MVP
+    let has_external = param(&g.params, "policy-path").is_some()
+        || param_true(&g.params, "include-all-proxies")
+        || param(&g.params, "include-other-group").is_some();
+    if members.is_empty() && default_member.is_none() && !has_external {
         bail!("proxy group `{name}` has no members");
     }
 
