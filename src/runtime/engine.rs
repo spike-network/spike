@@ -1,6 +1,7 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
 use crate::profile::{parse_file, ParseOptions};
+use crate::runtime::general::GeneralSettings;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound;
 use crate::runtime::listen::ListenPlan;
@@ -35,6 +36,17 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         },
     )
     .with_context(|| format!("parse {}", opts.profile.display()))?;
+
+    let general = GeneralSettings::from_profile(&profile);
+    // RUST_LOG still wins when set; otherwise map [General] loglevel.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(general.loglevel.env_filter()));
+    // Ignore re-init errors when tests call run more than once.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+    info!(loglevel = ?general.loglevel, "general settings loaded");
 
     let base_dir = opts
         .profile

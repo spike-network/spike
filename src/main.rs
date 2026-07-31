@@ -217,14 +217,7 @@ fn run() -> Result<ExitCode> {
             api_port,
             selects,
         } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| "info".into()),
-                )
-                .with_target(false)
-                .init();
-
+            // Tracing is initialised inside runtime after reading [General] loglevel.
             let mut parsed_selects = Vec::new();
             for s in selects {
                 let (g, m) = s

@@ -1,6 +1,7 @@
 //! Minimal data-plane: mixed inbound + rule match + basic outbounds.
 
 mod engine;
+mod general;
 mod group;
 mod inbound;
 mod listen;
@@ -15,6 +16,7 @@ mod stream;
 mod trojan;
 
 pub use engine::{run, RunOptions};
+pub use general::{GeneralSettings, LogLevel};
 pub use group::PolicyEngine;
 pub use listen::ListenPlan;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
