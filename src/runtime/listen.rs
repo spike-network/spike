@@ -19,6 +19,12 @@ pub struct ListenPlan {
     pub api_password: Option<String>,
     /// From `http-api-web-dashboard`.
     pub api_web_dashboard: bool,
+    /// Extra HTTP bind for `allow-wifi-access` (always `0.0.0.0`).
+    pub wifi_http_port: Option<u16>,
+    /// Extra SOCKS5 bind for `allow-wifi-access`.
+    pub wifi_socks_port: Option<u16>,
+    /// Optional basic auth for Wi‑Fi HTTP proxy.
+    pub wifi_http_auth: Option<(String, String)>,
 }
 
 impl ListenPlan {
@@ -119,6 +125,16 @@ impl ListenPlan {
             mixed = Some(6152);
         }
 
+        let (wifi_http_port, wifi_socks_port, wifi_http_auth) = if general.allow_wifi_access {
+            (
+                general.wifi_access_http_port.or(http).or(mixed),
+                general.wifi_access_socks5_port.or(socks),
+                general.wifi_access_http_auth.clone(),
+            )
+        } else {
+            (None, None, None)
+        };
+
         Self {
             host,
             mixed_port: mixed,
@@ -128,30 +144,41 @@ impl ListenPlan {
             api_port,
             api_password,
             api_web_dashboard: general.http_api_web_dashboard,
+            wifi_http_port,
+            wifi_socks_port,
+            wifi_http_auth,
         }
     }
 
     pub fn data_addrs(&self) -> Vec<(SocketAddr, &'static str)> {
         let mut out = Vec::new();
-        if let Some(p) = self.mixed_port {
-            if let Ok(a) = format!("{}:{}", self.host, p).parse() {
-                out.push((a, "mixed"));
+        let mut seen = std::collections::HashSet::new();
+        let mut push = |host: &str, port: u16, kind: &'static str| {
+            if let Ok(a) = format!("{host}:{port}").parse::<SocketAddr>() {
+                if seen.insert(a) {
+                    out.push((a, kind));
+                }
             }
+        };
+        if let Some(p) = self.mixed_port {
+            push(&self.host, p, "mixed");
         }
         if let Some(p) = self.http_port {
-            // Avoid duplicate if same as mixed
             if self.mixed_port != Some(p) {
-                if let Ok(a) = format!("{}:{}", self.host, p).parse() {
-                    out.push((a, "http"));
-                }
+                push(&self.host, p, "http");
             }
         }
         if let Some(p) = self.socks_port {
             if self.mixed_port != Some(p) && self.http_port != Some(p) {
-                if let Ok(a) = format!("{}:{}", self.host, p).parse() {
-                    out.push((a, "socks"));
-                }
+                push(&self.host, p, "socks");
             }
+        }
+        // Wi‑Fi / LAN share always binds 0.0.0.0 so other devices can reach us.
+        if let Some(p) = self.wifi_http_port {
+            push("0.0.0.0", p, "wifi-http");
+        }
+        if let Some(p) = self.wifi_socks_port {
+            push("0.0.0.0", p, "wifi-socks");
         }
         out
     }
@@ -231,5 +258,25 @@ mod tests {
         let plan = ListenPlan::from_profile_and_cli(&p, "127.0.0.1", None, None, None, None);
         assert_eq!(plan.http_port, Some(2080));
         assert_eq!(plan.socks_port, Some(1080));
+    }
+
+    #[test]
+    fn allow_wifi_access_binds() {
+        let p = parse_str(
+            "[General]\nallow-wifi-access = true\nwifi-access-http-port = 2080\nwifi-access-socks5-port = 6153\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = ListenPlan::from_profile_and_cli(&p, "127.0.0.1", None, None, None, None);
+        assert_eq!(plan.wifi_http_port, Some(2080));
+        assert_eq!(plan.wifi_socks_port, Some(6153));
+        let addrs = plan.data_addrs();
+        assert!(addrs.iter().any(|(a, k)| *k == "wifi-http" && a.port() == 2080));
+        assert!(addrs
+            .iter()
+            .any(|(a, k)| *k == "wifi-socks" && a.port() == 6153));
     }
 }

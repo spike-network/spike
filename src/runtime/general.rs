@@ -213,6 +213,12 @@ pub struct GeneralSettings {
     pub internet_test_url: Option<String>,
     /// Probe timeout (supports fractional seconds).
     pub test_timeout: Duration,
+    /// iOS-style LAN share: bind extra listeners on `0.0.0.0`.
+    pub allow_wifi_access: bool,
+    pub wifi_access_http_port: Option<u16>,
+    pub wifi_access_socks5_port: Option<u16>,
+    /// Optional `user:password` for Wi‑Fi HTTP proxy basic auth.
+    pub wifi_access_http_auth: Option<(String, String)>,
 }
 
 impl Default for GeneralSettings {
@@ -232,6 +238,10 @@ impl Default for GeneralSettings {
             proxy_test_url: "http://www.gstatic.com/generate_204".into(),
             internet_test_url: None,
             test_timeout: Duration::from_secs(5),
+            allow_wifi_access: false,
+            wifi_access_http_port: None,
+            wifi_access_socks5_port: None,
+            wifi_access_http_auth: None,
         }
     }
 }
@@ -321,6 +331,26 @@ impl GeneralSettings {
                 "test-timeout" => {
                     if let Some(d) = parse_duration_secs(v) {
                         s.test_timeout = d;
+                    }
+                }
+                "allow-wifi-access" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.allow_wifi_access = b;
+                    }
+                }
+                "wifi-access-http-port" => {
+                    if let Ok(p) = v.parse() {
+                        s.wifi_access_http_port = Some(p);
+                    }
+                }
+                "wifi-access-socks5-port" => {
+                    if let Ok(p) = v.parse() {
+                        s.wifi_access_socks5_port = Some(p);
+                    }
+                }
+                "wifi-access-http-auth" => {
+                    if let Some((u, p)) = v.split_once(':') {
+                        s.wifi_access_http_auth = Some((u.to_string(), p.to_string()));
                     }
                 }
                 _ => {}
