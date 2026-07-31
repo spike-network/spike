@@ -8,9 +8,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+// AsyncReadExt used by read_http_status_line
 use tokio::sync::RwLock;
 use tokio::time::timeout;
 use tracing::{debug, warn};
+
+/// How long a failed member stays deprioritized before optimistic retry.
+const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 struct MemberHealth {
@@ -19,6 +23,8 @@ struct MemberHealth {
     /// Last probe time (success or fail).
     checked_at: Option<Instant>,
     alive: bool,
+    /// Consecutive failures (probe or dial).
+    fail_streak: u32,
 }
 
 impl Default for MemberHealth {
@@ -27,6 +33,19 @@ impl Default for MemberHealth {
             rtt_ms: None,
             checked_at: None,
             alive: true, // optimistic until proven dead
+            fail_streak: 0,
+        }
+    }
+}
+
+impl MemberHealth {
+    fn in_cooldown(&self) -> bool {
+        if self.alive {
+            return false;
+        }
+        match self.checked_at {
+            Some(t) => t.elapsed() < FAIL_COOLDOWN.saturating_mul(self.fail_streak.max(1).min(4)),
+            None => false,
         }
     }
 }
@@ -213,9 +232,22 @@ impl PolicyEngine {
                     .with_context(|| format!("fallback group `{}`", group.name))
             }
             GroupKind::UrlTest => {
-                // Critical: do NOT await full probe suite before dialing.
-                // Surge uses the first available / last winner while testing in background.
-                self.kick_background_probes(&group);
+                if group.evaluate_before_use {
+                    // Strict: wait for one parallel probe wave first.
+                    let need = {
+                        let st = self.state.read().await;
+                        st.last_eval
+                            .get(&group.name)
+                            .map(|t| t.elapsed() >= group.interval)
+                            .unwrap_or(true)
+                    };
+                    if need {
+                        self.run_probes_parallel(&group).await;
+                    }
+                } else {
+                    // Default Surge-like: dial immediately, probe in background.
+                    self.kick_background_probes(&group);
+                }
                 let order = self.url_test_dial_order(&group).await;
                 debug!(group = %group.name, ?order, "url-test dial order");
                 let mut last_err = None;
@@ -311,20 +343,21 @@ impl PolicyEngine {
         alive
     }
 
-    /// Order for url-test **dialing**: known-good by RTT, then unprobed, then dead last.
-    /// Never returns empty if the group has members.
+    /// Order for url-test **dialing**: known-good by RTT, then unprobed, then
+    /// cooled-down failures last. Never empty if the group has members.
     async fn url_test_dial_order(&self, group: &GroupDef) -> Vec<String> {
         let st = self.state.read().await;
         let mut good: Vec<(String, u64)> = Vec::new();
         let mut unknown: Vec<String> = Vec::new();
-        let mut dead: Vec<String> = Vec::new();
+        let mut cooling: Vec<String> = Vec::new();
         for m in &group.members {
             let key = health_key(&group.name, m);
             match st.health.get(&key) {
                 Some(h) if h.alive && h.rtt_ms.is_some() => {
                     good.push((m.clone(), h.rtt_ms.unwrap()));
                 }
-                Some(h) if !h.alive => dead.push(m.clone()),
+                Some(h) if h.in_cooldown() => cooling.push(m.clone()),
+                Some(h) if !h.alive => cooling.push(m.clone()),
                 _ => unknown.push(m.clone()),
             }
         }
@@ -341,7 +374,7 @@ impl PolicyEngine {
                             }
                         }
                         out.extend(unknown);
-                        out.extend(dead);
+                        out.extend(cooling);
                         return out;
                     }
                 }
@@ -351,7 +384,7 @@ impl PolicyEngine {
         good.sort_by_key(|(_, r)| *r);
         let mut out: Vec<String> = good.into_iter().map(|(m, _)| m).collect();
         out.extend(unknown);
-        out.extend(dead);
+        out.extend(cooling);
         if out.is_empty() {
             out = group.members.clone();
         }
@@ -405,10 +438,13 @@ impl PolicyEngine {
             .collect()
     }
 
-    /// Fire-and-forget health probes (parallel, capped). Never blocks dial path.
+    /// Fire-and-forget health probes (parallel, capped). Never blocks dial path
+    /// unless `evaluate_before_use` is set (caller awaits `run_probes_parallel`).
     fn kick_background_probes(self: &Arc<Self>, group: &GroupDef) {
+        if group.evaluate_before_use {
+            return; // handled synchronously on dial path
+        }
         let should = {
-            // best-effort non-async check via try_read
             if let Ok(st) = self.state.try_read() {
                 match st.last_eval.get(&group.name) {
                     None => true,
@@ -524,6 +560,7 @@ impl PolicyEngine {
         let mut st = self.state.write().await;
         let h = st.health.entry(health_key(group, member)).or_default();
         h.alive = true;
+        h.fail_streak = 0;
         h.checked_at = Some(Instant::now());
         if rtt.is_some() {
             h.rtt_ms = rtt;
@@ -534,6 +571,7 @@ impl PolicyEngine {
         let mut st = self.state.write().await;
         let h = st.health.entry(health_key(group, member)).or_default();
         h.alive = false;
+        h.fail_streak = h.fail_streak.saturating_add(1);
         h.checked_at = Some(Instant::now());
     }
 }
@@ -558,30 +596,104 @@ fn fnv_hash(s: &str) -> u64 {
     h
 }
 
-/// HEAD/GET a test URL through an outbound; success = any HTTP response line.
+/// Probe via absolute-form HTTP on HTTPS/HTTP proxies when the test URL is
+/// plain `http://` (matches curl --proxy https://… behavior). Otherwise
+/// CONNECT + origin-form HEAD.
 async fn probe_outbound(ob: &Outbound, test_url: &str) -> Result<()> {
-    let (host, port, path) = parse_http_url(test_url)?;
+    let (host, port, path, is_https_url) = parse_http_url_ex(test_url)?;
+    if let Outbound::Http {
+        server,
+        port: pport,
+        username,
+        password,
+        tls,
+        sni,
+        skip_cert_verify,
+    } = ob
+    {
+        if !is_https_url {
+            return probe_http_proxy_absolute(
+                server,
+                *pport,
+                username.as_deref(),
+                password.as_deref(),
+                *tls,
+                sni.as_deref(),
+                *skip_cert_verify,
+                test_url,
+                &host,
+                &path,
+            )
+            .await;
+        }
+    }
     let mut stream = outbound::dial(ob, &host, port).await?;
     let req = format!(
         "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spike-probe\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await?;
+    read_http_status_line(&mut stream).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_http_proxy_absolute(
+    server: &str,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    tls: bool,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    absolute_url: &str,
+    host: &str,
+    _path: &str,
+) -> Result<()> {
+    use tokio::net::TcpStream;
+    let tcp = TcpStream::connect((server, port))
+        .await
+        .with_context(|| format!("probe connect {server}:{port}"))?;
+    let mut req = format!(
+        "HEAD {absolute_url} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spike-probe\r\nConnection: close\r\n"
+    );
+    if let (Some(u), Some(p)) = (username, password) {
+        // reuse outbound base64 via simple inline
+        let token = {
+            use crate::runtime::outbound::base64_encode_basic;
+            base64_encode_basic(&format!("{u}:{p}"))
+        };
+        req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    if tls {
+        let mut tls_stream =
+            crate::runtime::trojan::wrap_tls(tcp, sni.unwrap_or(server), skip_cert_verify).await?;
+        tls_stream.write_all(req.as_bytes()).await?;
+        read_http_status_line(&mut tls_stream).await
+    } else {
+        let mut stream = tcp;
+        stream.write_all(req.as_bytes()).await?;
+        read_http_status_line(&mut stream).await
+    }
+}
+
+async fn read_http_status_line<S>(stream: &mut S) -> Result<()>
+where
+    S: AsyncReadExt + Unpin,
+{
     let mut buf = [0u8; 256];
     let n = stream.read(&mut buf).await?;
     if n == 0 {
         bail!("empty probe response");
     }
     let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
-    if !head.starts_with("HTTP/") {
-        // some generate_204 endpoints still fine with short body
-        if head.is_empty() {
-            bail!("non-http probe response");
-        }
+    if !head.starts_with("HTTP/") && head.is_empty() {
+        bail!("non-http probe response");
     }
     Ok(())
 }
 
-fn parse_http_url(url: &str) -> Result<(String, u16, String)> {
+fn parse_http_url_ex(url: &str) -> Result<(String, u16, String, bool)> {
     let url = url.trim();
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
         ("https", r)
@@ -590,18 +702,28 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String)> {
     } else {
         ("http", url)
     };
+    let is_https = scheme == "https";
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    // HTTPS probe through plain tunnel is limited; still dial 443 for CONNECT-capable proxies
+    let default_port = if is_https { 443 } else { 80 };
     if let Some((h, p)) = hostport.rsplit_once(':') {
         if p.chars().all(|c| c.is_ascii_digit()) {
-            return Ok((h.to_string(), p.parse().unwrap_or(default_port), path.to_string()));
+            return Ok((
+                h.to_string(),
+                p.parse().unwrap_or(default_port),
+                path.to_string(),
+                is_https,
+            ));
         }
     }
-    Ok((hostport.to_string(), default_port, path.to_string()))
+    Ok((
+        hostport.to_string(),
+        default_port,
+        path.to_string(),
+        is_https,
+    ))
 }
 
 /// Pure helpers for unit tests.

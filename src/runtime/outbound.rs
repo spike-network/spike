@@ -272,6 +272,11 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
+/// Public for probe absolute-form Proxy-Authorization.
+pub fn base64_encode_basic(input: &str) -> String {
+    base64_encode(input)
+}
+
 fn base64_encode(input: &str) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = input.as_bytes();
