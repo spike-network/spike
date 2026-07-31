@@ -195,6 +195,8 @@ pub struct GeneralSettings {
     /// Prefer `http-api` when both are set.
     pub http_api: Option<ControllerAccess>,
     pub external_controller: Option<ControllerAccess>,
+    /// Serve a minimal HTML dashboard at `GET /` on the control API.
+    pub http_api_web_dashboard: bool,
     /// When true, only accept clients from loopback / private LAN ranges.
     pub proxy_restricted_to_lan: bool,
     /// Same LAN restriction for gateway-style access (TUN deferred; applies to all inbounds).
@@ -221,6 +223,7 @@ impl Default for GeneralSettings {
             exclude_simple_hostnames: false,
             http_api: None,
             external_controller: None,
+            http_api_web_dashboard: false,
             proxy_restricted_to_lan: false,
             gateway_restricted_to_lan: false,
             show_error_page_for_reject: false,
@@ -274,6 +277,11 @@ impl GeneralSettings {
                 }
                 "external-controller-access" => {
                     s.external_controller = ControllerAccess::parse(v);
+                }
+                "http-api-web-dashboard" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.http_api_web_dashboard = b;
+                    }
                 }
                 "proxy-restricted-to-lan" => {
                     if let Some(b) = parse_bool(v) {

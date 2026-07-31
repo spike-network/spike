@@ -120,8 +120,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             .context("api listen addr")?;
         let log = Arc::clone(&conn_log);
         let password = plan.api_password.clone();
+        let dashboard = plan.api_web_dashboard;
         tokio::spawn(async move {
-            if let Err(e) = stats::serve_api(log, addr, password).await {
+            if let Err(e) = stats::serve_api(log, addr, password, dashboard).await {
                 error!(error = %e, "api server exited");
             }
         });

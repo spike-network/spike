@@ -17,6 +17,8 @@ pub struct ListenPlan {
     pub api_port: Option<u16>,
     /// Optional API password from `http-api` / `external-controller-access`.
     pub api_password: Option<String>,
+    /// From `http-api-web-dashboard`.
+    pub api_web_dashboard: bool,
 }
 
 impl ListenPlan {
@@ -125,6 +127,7 @@ impl ListenPlan {
             api_host,
             api_port,
             api_password,
+            api_web_dashboard: general.http_api_web_dashboard,
         }
     }
 
