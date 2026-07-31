@@ -83,9 +83,16 @@ pub async fn handle_http(
             }
             Err(e) => {
                 warn!(error = %e, %policy_name, id = cid, "CONNECT dial failed");
-                let _ = client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    .await;
+                write_error_response(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    ctx.general.show_error_page,
+                    &host,
+                    &policy_name,
+                    &e.to_string(),
+                )
+                .await?;
                 conn_log.finish(cid, false, Some(e.to_string())).await;
             }
         }
@@ -162,9 +169,16 @@ pub async fn handle_http(
         }
         Err(e) => {
             warn!(error = %e, %policy_name, id = cid, "HTTP dial failed");
-            let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                .await;
+            write_error_response(
+                &mut client,
+                502,
+                "Bad Gateway",
+                ctx.general.show_error_page,
+                &host,
+                &policy_name,
+                &e.to_string(),
+            )
+            .await?;
             conn_log.finish(cid, false, Some(e.to_string())).await;
         }
     }
@@ -177,26 +191,52 @@ async fn write_reject_response(
     host: &str,
     policy: &str,
 ) -> Result<()> {
+    write_error_response(
+        client,
+        403,
+        "Forbidden",
+        show_page,
+        host,
+        policy,
+        "rejected by policy",
+    )
+    .await
+}
+
+async fn write_error_response(
+    client: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    show_page: bool,
+    host: &str,
+    policy: &str,
+    detail: &str,
+) -> Result<()> {
     if show_page {
+        let title = if status == 403 {
+            "Request rejected"
+        } else {
+            "Proxy error"
+        };
         let body = format!(
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Rejected</title></head>\
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
 <body style=\"font-family:system-ui;padding:2rem\">\
-<h1>Request rejected</h1>\
-<p>Host <code>{host}</code> matched policy <code>{policy}</code>.</p>\
-<p style=\"color:#666\">spike</p></body></html>"
+<h1>{title}</h1>\
+<p>Host <code>{host}</code> · policy <code>{policy}</code></p>\
+<p style=\"color:#666\"><code>{detail}</code></p>\
+<p style=\"color:#999\">spike</p></body></html>"
         );
         let resp = format!(
-            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
         client.write_all(resp.as_bytes()).await?;
     } else {
-        client
-            .write_all(
-                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(resp.as_bytes()).await?;
     }
     Ok(())
 }

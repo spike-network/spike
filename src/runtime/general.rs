@@ -199,6 +199,8 @@ pub struct GeneralSettings {
     pub proxy_restricted_to_lan: bool,
     /// When true, HTTP (non-CONNECT) REJECT responses include a small HTML body.
     pub show_error_page_for_reject: bool,
+    /// When true, HTTP dial failures (502) include a small HTML body.
+    pub show_error_page: bool,
     /// When false, outbound connects prefer/only use IPv4 addresses.
     pub ipv6: bool,
     /// Default URL for url-test / fallback probes.
@@ -219,6 +221,7 @@ impl Default for GeneralSettings {
             external_controller: None,
             proxy_restricted_to_lan: false,
             show_error_page_for_reject: false,
+            show_error_page: false,
             ipv6: false, // Surge default is off
             proxy_test_url: "http://www.gstatic.com/generate_204".into(),
             internet_test_url: None,
@@ -277,6 +280,11 @@ impl GeneralSettings {
                 "show-error-page-for-reject" => {
                     if let Some(b) = parse_bool(v) {
                         s.show_error_page_for_reject = b;
+                    }
+                }
+                "show-error-page" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.show_error_page = b;
                     }
                 }
                 "ipv6" => {
