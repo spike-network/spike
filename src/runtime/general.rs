@@ -138,6 +138,52 @@ fn ip_in_cidr(host: IpAddr, network: IpAddr, prefix: u8) -> bool {
     }
 }
 
+/// Parsed `http-api` / `external-controller-access` bind string.
+///
+/// Forms: `password@host:port`, `host:port`, or bare `port`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerAccess {
+    pub password: Option<String>,
+    pub host: String,
+    pub port: u16,
+}
+
+impl ControllerAccess {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        // password@rest
+        let (password, rest) = if let Some((pw, rest)) = raw.split_once('@') {
+            (Some(pw.to_string()), rest)
+        } else {
+            (None, raw)
+        };
+        // host:port or port
+        if let Some((h, p)) = rest.rsplit_once(':') {
+            let port: u16 = p.parse().ok()?;
+            let host = if h.is_empty() {
+                "127.0.0.1".into()
+            } else {
+                h.to_string()
+            };
+            Some(Self {
+                password,
+                host,
+                port,
+            })
+        } else {
+            let port: u16 = rest.parse().ok()?;
+            Some(Self {
+                password,
+                host: "127.0.0.1".into(),
+                port,
+            })
+        }
+    }
+}
+
 /// Runtime view of `[General]`.
 #[derive(Debug, Clone)]
 pub struct GeneralSettings {
@@ -146,6 +192,9 @@ pub struct GeneralSettings {
     pub skip_proxy: Vec<SkipPattern>,
     /// When true, single-label hostnames (no `.`) go DIRECT.
     pub exclude_simple_hostnames: bool,
+    /// Prefer `http-api` when both are set.
+    pub http_api: Option<ControllerAccess>,
+    pub external_controller: Option<ControllerAccess>,
 }
 
 impl Default for GeneralSettings {
@@ -154,7 +203,18 @@ impl Default for GeneralSettings {
             loglevel: LogLevel::Info,
             skip_proxy: Vec::new(),
             exclude_simple_hostnames: false,
+            http_api: None,
+            external_controller: None,
         }
+    }
+}
+
+impl GeneralSettings {
+    /// Effective control API endpoint: `http-api` wins over `external-controller-access`.
+    pub fn controller(&self) -> Option<&ControllerAccess> {
+        self.http_api
+            .as_ref()
+            .or(self.external_controller.as_ref())
     }
 }
 
@@ -184,6 +244,12 @@ impl GeneralSettings {
                     if let Some(b) = parse_bool(v) {
                         s.exclude_simple_hostnames = b;
                     }
+                }
+                "http-api" => {
+                    s.http_api = ControllerAccess::parse(v);
+                }
+                "external-controller-access" => {
+                    s.external_controller = ControllerAccess::parse(v);
                 }
                 _ => {}
             }
@@ -320,5 +386,40 @@ mod tests {
         assert_eq!(g.pre_rule_policy("nas"), Some("DIRECT"));
         assert_eq!(g.pre_rule_policy("example.com"), None);
         assert_eq!(g.pre_rule_policy("127.0.0.1"), None);
+    }
+
+    #[test]
+    fn http_api_and_controller() {
+        let p = parse_str(
+            r#"[General]
+http-api = mysurge@0.0.0.0:6159
+external-controller-access = pwd@0.0.0.0:6158
+[Rule]
+FINAL,DIRECT
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g = GeneralSettings::from_profile(&p);
+        let api = g.http_api.as_ref().unwrap();
+        assert_eq!(api.password.as_deref(), Some("mysurge"));
+        assert_eq!(api.host, "0.0.0.0");
+        assert_eq!(api.port, 6159);
+        // http-api preferred
+        assert_eq!(g.controller().unwrap().port, 6159);
+    }
+
+    #[test]
+    fn controller_parse_variants() {
+        let a = ControllerAccess::parse("secret@127.0.0.1:9090").unwrap();
+        assert_eq!(a.password.as_deref(), Some("secret"));
+        assert_eq!(a.port, 9090);
+        let b = ControllerAccess::parse("8080").unwrap();
+        assert_eq!(b.password, None);
+        assert_eq!(b.port, 8080);
+        assert_eq!(b.host, "127.0.0.1");
     }
 }

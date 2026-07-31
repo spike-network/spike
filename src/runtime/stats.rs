@@ -126,22 +126,38 @@ impl ConnectionLog {
     }
 }
 
-/// Tiny HTTP control plane: GET /connections
-pub async fn serve_api(log: Arc<ConnectionLog>, addr: std::net::SocketAddr) -> anyhow::Result<()> {
+/// Tiny HTTP control plane: GET /connections, GET /health.
+///
+/// When `password` is set (from `http-api = pass@host:port`), accept either:
+/// - `Authorization: Bearer <password>`
+/// - HTTP Basic with password matching (username ignored)
+pub async fn serve_api(
+    log: Arc<ConnectionLog>,
+    addr: std::net::SocketAddr,
+    password: Option<String>,
+) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     let listener = TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "spike API listening");
+    tracing::info!(%addr, auth = password.is_some(), "spike API listening");
     loop {
         let (mut sock, _) = listener.accept().await?;
         let log = Arc::clone(&log);
+        let password = password.clone();
         tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
+            let mut buf = [0u8; 4096];
             let n = match sock.read(&mut buf).await {
                 Ok(n) => n,
                 Err(_) => return,
             };
             let req = String::from_utf8_lossy(&buf[..n]);
+            if let Some(ref pw) = password {
+                if !api_authorized(&req, pw) {
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"spike\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+            }
             let path = req.lines().next().unwrap_or("");
             let body = if path.contains("GET /connections") || path.contains("GET / ") {
                 let (live, recent) = log.snapshot().await;
@@ -164,6 +180,84 @@ pub async fn serve_api(log: Arc<ConnectionLog>, addr: std::net::SocketAddr) -> a
             );
             let _ = sock.write_all(resp.as_bytes()).await;
         });
+    }
+}
+
+fn api_authorized(req: &str, password: &str) -> bool {
+    for line in req.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("authorization:") {
+            let rest = rest.trim();
+            if let Some(token) = rest.strip_prefix("bearer ") {
+                // compare against original line for case-sensitive password
+                if let Some(orig) = line.split_once(':').map(|(_, v)| v.trim()) {
+                    if let Some(t) = orig.strip_prefix("Bearer ").or_else(|| orig.strip_prefix("bearer ")) {
+                        return t == password;
+                    }
+                }
+                let _ = token;
+            }
+            if let Some(b64) = rest.strip_prefix("basic ") {
+                if let Some(orig) = line.split_once(':').map(|(_, v)| v.trim()) {
+                    let b64 = orig
+                        .strip_prefix("Basic ")
+                        .or_else(|| orig.strip_prefix("basic "))
+                        .unwrap_or(b64);
+                    if let Ok(decoded) = b64_decode_std(b64.trim()) {
+                        // user:pass — accept if password part matches
+                        if let Some((_, pass)) = decoded.split_once(':') {
+                            return pass == password;
+                        }
+                        // bare password
+                        return decoded == password;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Minimal standard base64 decode (no padding required).
+fn b64_decode_std(input: &str) -> Result<String, ()> {
+    const T: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for c in input.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = T.iter().position(|&x| x == c).ok_or(())? as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| ())
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn bearer_auth() {
+        let req = "GET /health HTTP/1.1\r\nAuthorization: Bearer s3cret\r\n\r\n";
+        assert!(api_authorized(req, "s3cret"));
+        assert!(!api_authorized(req, "wrong"));
+    }
+
+    #[test]
+    fn basic_auth() {
+        // :s3cret → base64
+        let encoded = "OnMzY3JldA==";
+        let req = format!("GET /health HTTP/1.1\r\nAuthorization: Basic {encoded}\r\n\r\n");
+        assert!(api_authorized(&req, "s3cret"));
     }
 }
 

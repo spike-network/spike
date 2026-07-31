@@ -1,6 +1,7 @@
 //! Resolve listen addresses from profile `[General]` + CLI overrides.
 
 use crate::profile::{Entry, Profile};
+use crate::runtime::general::GeneralSettings;
 use std::net::SocketAddr;
 
 #[derive(Debug, Clone)]
@@ -10,8 +11,12 @@ pub struct ListenPlan {
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
-    /// Control API port (connections JSON).
+    /// Control API bind host (may differ from data plane).
+    pub api_host: String,
+    /// Control API port (connections JSON). `None` = disabled.
     pub api_port: Option<u16>,
+    /// Optional API password from `http-api` / `external-controller-access`.
+    pub api_password: Option<String>,
 }
 
 impl ListenPlan {
@@ -23,6 +28,7 @@ impl ListenPlan {
         cli_socks: Option<u16>,
         cli_api: Option<u16>,
     ) -> Self {
+        let general = GeneralSettings::from_profile(profile);
         let mut mixed = None;
         let mut http = None;
         let mut socks = None;
@@ -69,16 +75,6 @@ impl ListenPlan {
                             socks = Some(p);
                         }
                     }
-                    "external-controller-access" | "http-api" => {
-                        // password@host:port or host:port
-                        if let Some(port) = parse_controller_port(v) {
-                            // only fill api if not set by CLI later
-                            if cli_api.is_none() {
-                                // store temporarily in socks? no — use local
-                            }
-                            let _ = port;
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -94,27 +90,41 @@ impl ListenPlan {
         if let Some(p) = cli_socks {
             socks = Some(p);
         }
-        let api_port = cli_api.or_else(|| {
-            // default API beside first data port
-            let base = mixed.or(http).or(socks).unwrap_or(6152);
-            Some(base.saturating_add(1).max(1024))
-        });
+
+        // API: CLI port wins; else conf http-api / external-controller-access.
+        // No implicit default port (Surge only enables when configured).
+        let (api_host, api_port, api_password) = if let Some(port) = cli_api {
+            let ctrl = general.controller();
+            (
+                ctrl.map(|c| c.host.clone())
+                    .unwrap_or_else(|| host.clone()),
+                Some(port),
+                ctrl.and_then(|c| c.password.clone()),
+            )
+        } else if let Some(ctrl) = general.controller() {
+            (
+                ctrl.host.clone(),
+                Some(ctrl.port),
+                ctrl.password.clone(),
+            )
+        } else {
+            (host.clone(), None, None)
+        };
 
         // If conf has http+socks but no mixed, keep both.
         // If nothing set, default mixed 6152.
         if mixed.is_none() && http.is_none() && socks.is_none() {
             mixed = Some(6152);
         }
-        // If only one of http/socks from conf and user passed mixed via default CLI,
-        // prefer conf separation when both present; if only http, also serve mixed on http
-        // for convenience when cli_mixed was explicitly defaulted by main.
 
         Self {
             host,
             mixed_port: mixed,
             http_port: http,
             socks_port: socks,
+            api_host,
             api_port,
+            api_password,
         }
     }
 
@@ -154,13 +164,6 @@ fn split_listen(v: &str) -> Option<(String, u16)> {
     None
 }
 
-fn parse_controller_port(v: &str) -> Option<u16> {
-    // password@ip:port or ip:port
-    let tail = v.rsplit('@').next()?;
-    tail.rsplit_once(':')
-        .and_then(|(_, p)| p.parse().ok())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +183,35 @@ mod tests {
         assert_eq!(plan.http_port, Some(1235));
         assert_eq!(plan.socks_port, Some(1234));
         assert_eq!(plan.api_port, Some(9999));
+    }
+
+    #[test]
+    fn api_from_http_api_conf() {
+        let p = parse_str(
+            "[General]\nhttp-api = secret@0.0.0.0:6159\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = ListenPlan::from_profile_and_cli(&p, "127.0.0.1", None, None, None, None);
+        assert_eq!(plan.api_port, Some(6159));
+        assert_eq!(plan.api_host, "0.0.0.0");
+        assert_eq!(plan.api_password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn api_disabled_without_conf_or_cli() {
+        let p = parse_str(
+            "[General]\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = ListenPlan::from_profile_and_cli(&p, "127.0.0.1", None, None, None, None);
+        assert_eq!(plan.api_port, None);
     }
 }
