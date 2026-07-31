@@ -122,6 +122,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
 
     let router = Arc::new(router);
+    let general = Arc::new(general);
     let addrs = plan.data_addrs();
     if addrs.is_empty() {
         anyhow::bail!("no listen ports configured");
@@ -139,6 +140,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             profile = %opts.profile.display(),
             groups = engine.table().groups.len(),
             leaves = engine.table().leaves.len(),
+            skip_proxy = general.skip_proxy.len(),
             "spike proxy listening"
         );
         listeners.push((listener, kind));
@@ -150,6 +152,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         let engine = Arc::clone(&engine);
         let router = Arc::clone(&router);
         let conn_log = Arc::clone(&conn_log);
+        let general = Arc::clone(&general);
         set.spawn(async move {
             loop {
                 let (socket, peer) = match listener.accept().await {
@@ -162,6 +165,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 let engine = Arc::clone(&engine);
                 let router = Arc::clone(&router);
                 let conn_log = Arc::clone(&conn_log);
+                let general = Arc::clone(&general);
                 let kind = kind.to_string();
                 tokio::spawn(async move {
                     if let Err(e) = inbound::handle_connection(
@@ -170,6 +174,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                         router,
                         engine,
                         conn_log,
+                        general,
                         &kind,
                     )
                     .await

@@ -16,7 +16,7 @@ mod stream;
 mod trojan;
 
 pub use engine::{run, RunOptions};
-pub use general::{GeneralSettings, LogLevel};
+pub use general::{GeneralSettings, LogLevel, SkipPattern};
 pub use group::PolicyEngine;
 pub use listen::ListenPlan;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};

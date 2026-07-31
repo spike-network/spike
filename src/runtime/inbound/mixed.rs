@@ -1,5 +1,6 @@
 //! Mixed inbound: sniff first byte to choose HTTP vs SOCKS5.
 
+use crate::runtime::general::GeneralSettings;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::Router;
 use crate::runtime::stats::ConnectionLog;
@@ -12,6 +13,7 @@ use tracing::debug;
 
 use super::http;
 use super::socks5;
+use super::InboundCtx;
 
 pub async fn handle_connection(
     mut client: TcpStream,
@@ -19,6 +21,7 @@ pub async fn handle_connection(
     router: Arc<Router>,
     engine: Arc<PolicyEngine>,
     conn_log: Arc<ConnectionLog>,
+    general: Arc<GeneralSettings>,
     listener_kind: &str,
 ) -> Result<()> {
     let mut first = [0u8; 1];
@@ -27,11 +30,13 @@ pub async fn handle_connection(
         return Ok(());
     }
 
+    let ctx = InboundCtx { router, general };
+
     if first[0] == 0x05 {
         debug!(listener = listener_kind, "mixed: SOCKS5");
-        socks5::handle_socks5(client, peer, &first[..n], router, engine, conn_log).await
+        socks5::handle_socks5(client, peer, &first[..n], ctx, engine, conn_log).await
     } else {
         debug!(listener = listener_kind, "mixed: HTTP");
-        http::handle_http(client, peer, &first[..n], router, engine, conn_log).await
+        http::handle_http(client, peer, &first[..n], ctx, engine, conn_log).await
     }
 }

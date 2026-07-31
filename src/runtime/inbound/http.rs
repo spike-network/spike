@@ -1,7 +1,7 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
 use crate::runtime::group::PolicyEngine;
-use crate::runtime::router::{RequestMeta, Router};
+use crate::runtime::inbound::{resolve_policy, InboundCtx};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{bail, Context, Result};
 use std::net::SocketAddr;
@@ -14,7 +14,7 @@ pub async fn handle_http(
     mut client: TcpStream,
     peer: SocketAddr,
     first: &[u8],
-    router: Arc<Router>,
+    ctx: InboundCtx,
     engine: Arc<PolicyEngine>,
     conn_log: Arc<ConnectionLog>,
 ) -> Result<()> {
@@ -44,11 +44,7 @@ pub async fn handle_http(
 
     if method == "CONNECT" {
         let (host, port) = split_host_port(&target, 443)?;
-        let policy_name = router.match_policy(&RequestMeta {
-            host: host.clone(),
-            port,
-            ip: host.parse().ok(),
-        });
+        let policy_name = resolve_policy(&ctx.general, &ctx.router, &host, port);
         let cid = conn_log
             .start(
                 peer.to_string(),
@@ -87,11 +83,7 @@ pub async fn handle_http(
     }
 
     let (host, port, path) = parse_absolute_url(&target)?;
-    let policy_name = router.match_policy(&RequestMeta {
-        host: host.clone(),
-        port,
-        ip: host.parse().ok(),
-    });
+    let policy_name = resolve_policy(&ctx.general, &ctx.router, &host, port);
     let cid = conn_log
         .start(
             peer.to_string(),

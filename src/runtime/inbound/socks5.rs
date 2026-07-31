@@ -2,7 +2,7 @@
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::http::relay;
-use crate::runtime::router::{RequestMeta, Router};
+use crate::runtime::inbound::{resolve_policy, InboundCtx};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{bail, Result};
 use std::net::SocketAddr;
@@ -15,7 +15,7 @@ pub async fn handle_socks5(
     mut client: TcpStream,
     peer: SocketAddr,
     first: &[u8],
-    router: Arc<Router>,
+    ctx: InboundCtx,
     engine: Arc<PolicyEngine>,
     conn_log: Arc<ConnectionLog>,
 ) -> Result<()> {
@@ -51,11 +51,7 @@ pub async fn handle_socks5(
         bail!("SOCKS5 command not supported");
     }
     let (host, port) = read_socks_addr(&mut client, req[3]).await?;
-    let policy_name = router.match_policy(&RequestMeta {
-        host: host.clone(),
-        port,
-        ip: host.parse().ok(),
-    });
+    let policy_name = resolve_policy(&ctx.general, &ctx.router, &host, port);
     let cid = conn_log
         .start(
             peer.to_string(),
