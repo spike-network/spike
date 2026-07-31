@@ -4,6 +4,7 @@ mod ast;
 mod comment;
 mod diag;
 mod general;
+mod group_schema;
 mod parse;
 mod proxy_schema;
 mod validate;
@@ -16,6 +17,10 @@ pub use diag::{Diagnostic, Severity, ValidationReport};
 pub use general::{
     check_general_value, is_known_general_key, lookup_general_key, validate_general_keys,
     GeneralKeySpec, GeneralPlatform, GeneralValueKind, GENERAL_KEYS,
+};
+pub use group_schema::{
+    lookup_group_type, parse_group_body, validate_groups, GroupTypeSchema, ParsedGroup,
+    COMMON_GROUP_PARAMS, GROUP_TYPES,
 };
 pub use parse::{parse_file, parse_str, ParseError, ParseOptions};
 pub use proxy_schema::{

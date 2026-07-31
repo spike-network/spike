@@ -32,6 +32,12 @@ pub struct ValidateOptions {
     /// Default: true for required/layout errors via schema_errors_as_error flag —
     /// we use warning for unknown params unless strict.
     pub strict_proxy_schema: bool,
+    /// Validate `[Proxy Group]` against group type schema (default: true).
+    pub check_group_schema: bool,
+    /// Unknown group types are errors.
+    pub strict_group_types: bool,
+    /// Group schema violations (unknown params, empty members) are errors.
+    pub strict_group_schema: bool,
 }
 
 impl Default for ValidateOptions {
@@ -49,6 +55,9 @@ impl Default for ValidateOptions {
             strict_proxy_types: false,
             // Required params / bad port etc. should fail check by default.
             strict_proxy_schema: true,
+            check_group_schema: true,
+            strict_group_types: false,
+            strict_group_schema: true,
         }
     }
 }
@@ -171,22 +180,15 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
         });
     }
 
-    // Proxy groups: type + member refs
-    if options.check_group_members {
-        for section in profile.sections_named("Proxy Group") {
-            for entry in &section.entries {
-                if let Entry::Named {
-                    name,
-                    body,
-                    line,
-                    file,
-                    ..
-                } = entry
-                {
-                    check_group_body(&mut diags, name, body, *line, file, &policies);
-                }
-            }
-        }
+    // Proxy groups: schema + member refs
+    if options.check_group_schema || options.check_group_members {
+        diags.extend(crate::profile::group_schema::validate_groups(
+            profile,
+            &policies,
+            options.strict_group_types,
+            options.strict_group_schema,
+            options.check_group_members,
+        ));
     }
 
     // Proxy protocol schema (type, required params, allowed params, WG refs)
@@ -314,72 +316,6 @@ fn infer_policy_token<'a>(parts: &[&'a str]) -> Option<&'a str> {
         return Some(*part);
     }
     None
-}
-
-fn check_group_body(
-    diags: &mut Vec<Diagnostic>,
-    name: &str,
-    body: &str,
-    line: usize,
-    file: &Option<PathBuf>,
-    policies: &BTreeSet<String>,
-) {
-    let parts: Vec<&str> = body.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        diags.push(Diagnostic {
-            severity: Severity::Error,
-            message: format!("proxy group `{name}` has empty definition"),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy Group".into()),
-        });
-        return;
-    }
-    let gtype = parts[0];
-    let known = [
-        "select",
-        "url-test",
-        "fallback",
-        "load-balance",
-        "subnet",
-        "ssid",
-        "smart",
-        "url", // legacy alias seen in requirement docs
-    ];
-    if !known.iter().any(|k| gtype.eq_ignore_ascii_case(k)) {
-        diags.push(Diagnostic {
-            severity: Severity::Warning,
-            message: format!("proxy group `{name}` has unknown type `{gtype}`"),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy Group".into()),
-        });
-    }
-
-    // Members are tokens after type that are not key=value and not include-* flags
-    for part in parts.iter().skip(1) {
-        if part.contains('=') {
-            continue;
-        }
-        // Nested group / proxy reference
-        if !policy_exists(policies, part) {
-            // Could be include-all-proxies style without '=' — rare
-            if part.eq_ignore_ascii_case("include-all-proxies")
-                || part.eq_ignore_ascii_case("include-other-group")
-            {
-                continue;
-            }
-            diags.push(Diagnostic {
-                severity: Severity::Error,
-                message: format!(
-                    "proxy group `{name}` references undefined policy `{part}`"
-                ),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Proxy Group".into()),
-            });
-        }
-    }
 }
 
 #[cfg(test)]
