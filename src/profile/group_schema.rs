@@ -28,6 +28,7 @@ pub const COMMON_GROUP_PARAMS: &[&str] = &[
     "policy-regex-filter",
     "policy-path",
     "policy-path-regex-filter",
+    "external-policy-modifier", // apply params to each policy-path entry
     "update-interval",
     "hidden",
     "no-alert",
@@ -115,7 +116,11 @@ pub fn parse_group_body(body: &str) -> Result<ParsedGroup, String> {
             }
             params.insert(key, val);
         } else {
-            members.push(part);
+            // Member names may be quoted: `"🎞 Media"`
+            let m = part.trim().trim_matches('"').trim().to_string();
+            if !m.is_empty() {
+                members.push(m);
+            }
         }
     }
 
@@ -547,6 +552,47 @@ mod tests {
         assert_eq!(
             g.params.get("url").map(String::as_str),
             Some("http://probe.example.test/generate_204")
+        );
+    }
+
+    #[test]
+    fn parse_quoted_member_name() {
+        let g = parse_group_body(r#"select, "🎞 Media", include-other-group="🎞 Media""#).unwrap();
+        assert_eq!(g.members, vec!["🎞 Media"]);
+        assert_eq!(
+            g.params.get("include-other-group").map(String::as_str),
+            Some("🎞 Media")
+        );
+    }
+
+    #[test]
+    fn external_policy_modifier_allowed() {
+        let profile = parse_str(
+            r#"[Proxy]
+A = http, 1.1.1.1, 80
+[Proxy Group]
+G = select, policy-path=https://example.test/list.spp, external-policy-modifier="underlying-proxy=A"
+[Rule]
+FINAL,G
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let diags = validate_groups(
+            &profile,
+            &policies_from(&profile),
+            false,
+            true,
+            true,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.message.contains("external-policy-modifier")),
+            "unexpected diags: {diags:?}"
         );
     }
 

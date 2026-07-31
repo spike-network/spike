@@ -37,6 +37,7 @@ pub const FLAG_MODIFIERS: &[&str] = &[
     "force-remote-dns", // community / occasional
     "dns-failed",       // FINAL,POLICY,dns-failed — only match when DNS failed
     "extended-routing", // occasional
+    "pre-matching",     // evaluate before DNS / early in the rule pipeline
 ];
 
 pub static RULE_TYPES: &[RuleTypeSchema] = &[
@@ -201,6 +202,16 @@ fn is_flag_modifier(token: &str) -> bool {
         .any(|m| m.eq_ignore_ascii_case(token))
 }
 
+/// Strip surrounding double quotes from a policy / token name.
+pub fn unquote_token(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        t[1..t.len() - 1].trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
 /// Parse a rule line into structured form.
 pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
     let raw_trim = raw.trim();
@@ -234,13 +245,13 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
         RuleArity::Final => {
             // FINAL[,POLICY][,dns-failed|flags…]
             // Flags already stripped into `flags`; only policy remains in core.
-            let policy = core.first().map(|s| (*s).to_string());
+            let policy = core.first().map(|s| unquote_token(s));
             if core.len() > 1 {
                 // Extra non-flag tokens: treat trailing flags we missed as flags
                 let mut policy = None;
                 for (i, tok) in core.iter().enumerate() {
                     if i == 0 {
-                        policy = Some((*tok).to_string());
+                        policy = Some(unquote_token(tok));
                     } else if is_flag_modifier(tok) {
                         flags.push((*tok).to_string());
                     } else {
@@ -267,9 +278,12 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
                 // For URL-REGEX value might be complex — use first as value, last as policy,
                 // middle joined if any.
                 if core.len() == 2 {
-                    (Some(core[0].to_string()), Some(core[1].to_string()))
+                    (
+                        Some(core[0].to_string()),
+                        Some(unquote_token(core[1])),
+                    )
                 } else {
-                    let policy = core.last().map(|s| (*s).to_string());
+                    let policy = core.last().map(|s| unquote_token(s));
                     let value = core[..core.len() - 1].join(",");
                     (Some(value), policy)
                 }
@@ -283,13 +297,13 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
             if core.len() == 1 {
                 (Some(core[0].to_string()), None)
             } else {
-                let policy = core.last().map(|s| (*s).to_string());
+                let policy = core.last().map(|s| unquote_token(s));
                 let value = core[..core.len() - 1].join(",");
                 (Some(value), policy)
             }
         }
         RuleArity::PolicyOnly => {
-            let policy = core.first().map(|s| (*s).to_string());
+            let policy = core.first().map(|s| unquote_token(s));
             (None, policy)
         }
     };
@@ -488,7 +502,7 @@ fn validate_parsed_rule(
                 }
             }
             "PROTOCOL" => {
-                let ok = ["tcp", "udp", "http", "https", "quic"]
+                let ok = ["tcp", "udp", "http", "https", "quic", "doh", "dot", "doq"]
                     .iter()
                     .any(|p| p.eq_ignore_ascii_case(val));
                 if !ok {
@@ -618,6 +632,27 @@ mod tests {
         let r = parse_rule_line("FINAL,Proxy,dns-failed").unwrap();
         assert_eq!(r.policy.as_deref(), Some("Proxy"));
         assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("dns-failed")));
+    }
+
+    #[test]
+    fn parse_pre_matching_flag() {
+        let r = parse_rule_line("IP-CIDR,10.0.0.0/8,REJECT-DROP,pre-matching,no-resolve")
+            .unwrap();
+        assert_eq!(r.policy.as_deref(), Some("REJECT-DROP"));
+        assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("pre-matching")));
+        assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("no-resolve")));
+    }
+
+    #[test]
+    fn parse_quoted_policy_name() {
+        let r = parse_rule_line(r#"DOMAIN,example.com,"🇭🇰 OIXC""#).unwrap();
+        assert_eq!(r.policy.as_deref(), Some("🇭🇰 OIXC"));
+    }
+
+    #[test]
+    fn parse_reject_no_drop() {
+        let r = parse_rule_line("AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP").unwrap();
+        assert_eq!(r.policy.as_deref(), Some("REJECT-NO-DROP"));
     }
 
     #[test]

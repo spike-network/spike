@@ -112,6 +112,16 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
         platform: GeneralPlatform::All,
     },
     GeneralKeySpec {
+        name: "bypass-system",
+        kind: GeneralValueKind::Bool,
+        platform: GeneralPlatform::Ios,
+    },
+    GeneralKeySpec {
+        name: "bypass-tun",
+        kind: GeneralValueKind::String,
+        platform: GeneralPlatform::Ios,
+    },
+    GeneralKeySpec {
         name: "tun-excluded-routes",
         kind: GeneralValueKind::String,
         platform: GeneralPlatform::All,
@@ -119,6 +129,11 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
     GeneralKeySpec {
         name: "tun-included-routes",
         kind: GeneralValueKind::String,
+        platform: GeneralPlatform::All,
+    },
+    GeneralKeySpec {
+        name: "replica",
+        kind: GeneralValueKind::Bool,
         platform: GeneralPlatform::All,
     },
     GeneralKeySpec {
@@ -281,6 +296,21 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
     // --- Mac-only ---
     GeneralKeySpec {
         name: "use-default-policy-if-wifi-not-primary",
+        kind: GeneralValueKind::Bool,
+        platform: GeneralPlatform::Mac,
+    },
+    GeneralKeySpec {
+        name: "show-primary-interface-changed-notification",
+        kind: GeneralValueKind::Bool,
+        platform: GeneralPlatform::Mac,
+    },
+    GeneralKeySpec {
+        name: "proxy-settings-interface",
+        kind: GeneralValueKind::String,
+        platform: GeneralPlatform::Mac,
+    },
+    GeneralKeySpec {
+        name: "network-framework",
         kind: GeneralValueKind::Bool,
         platform: GeneralPlatform::Mac,
     },

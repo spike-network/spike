@@ -145,6 +145,7 @@ pub const BUILTIN_POLICIES: &[&str] = &[
     "DIRECT",
     "REJECT",
     "REJECT-DROP",
+    "REJECT-NO-DROP",
     "REJECT-TINYGIF",
     "REJECT-IMG",
     "REJECT-DICT",
@@ -203,7 +204,7 @@ impl Profile {
 /// Classify a section name (case-insensitive).
 pub fn classify_section(name: &str) -> SectionKind {
     match name.to_ascii_lowercase().as_str() {
-        "general" | "replica" | "mitm" => SectionKind::KeyValue,
+        "general" | "replica" | "mitm" | "mtproto" => SectionKind::KeyValue,
         "proxy" | "proxy group" | "host" | "script" | "panel" | "keystore" => SectionKind::Named,
         "rule"
         | "url rewrite"

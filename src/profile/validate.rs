@@ -210,29 +210,53 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
 }
 
 fn check_unique_named(diags: &mut Vec<Diagnostic>, profile: &Profile, section_name: &str) {
-    let mut seen: BTreeMap<String, (usize, Option<PathBuf>)> = BTreeMap::new();
+    // (line, file, has_requirement)
+    let mut seen: BTreeMap<String, (usize, Option<PathBuf>, bool)> = BTreeMap::new();
     for section in profile.sections_named(section_name) {
         for entry in &section.entries {
             if let Entry::Named {
-                name, line, file, ..
+                name,
+                line,
+                file,
+                requirement,
+                ..
             } = entry
             {
-                if let Some((prev_line, prev_file)) = seen.get(name) {
-                    diags.push(Diagnostic {
-                        severity: Severity::Error,
-                        message: format!(
-                            "duplicate {section_name} name `{name}` (first at line {prev_line}{})",
-                            prev_file
-                                .as_ref()
-                                .map(|f| format!(" in {}", f.display()))
-                                .unwrap_or_default()
-                        ),
-                        line: Some(*line),
-                        file: file.clone(),
-                        section: Some(section_name.into()),
-                    });
+                let has_req = requirement.is_some();
+                if let Some((prev_line, prev_file, prev_req)) = seen.get(name) {
+                    // Platform-conditional redefinitions via #!REQUIREMENT are valid
+                    // (e.g. macOS vs !macOS variants of the same group name).
+                    if *prev_req && has_req {
+                        diags.push(Diagnostic {
+                            severity: Severity::Info,
+                            message: format!(
+                                "platform-conditional {section_name} name `{name}` (also at line {prev_line}{}); both have #!REQUIREMENT",
+                                prev_file
+                                    .as_ref()
+                                    .map(|f| format!(" in {}", f.display()))
+                                    .unwrap_or_default()
+                            ),
+                            line: Some(*line),
+                            file: file.clone(),
+                            section: Some(section_name.into()),
+                        });
+                    } else {
+                        diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            message: format!(
+                                "duplicate {section_name} name `{name}` (first at line {prev_line}{})",
+                                prev_file
+                                    .as_ref()
+                                    .map(|f| format!(" in {}", f.display()))
+                                    .unwrap_or_default()
+                            ),
+                            line: Some(*line),
+                            file: file.clone(),
+                            section: Some(section_name.into()),
+                        });
+                    }
                 } else {
-                    seen.insert(name.clone(), (*line, file.clone()));
+                    seen.insert(name.clone(), (*line, file.clone(), has_req));
                 }
             }
         }
@@ -277,6 +301,83 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.message.contains("duplicate")));
+    }
+
+    #[test]
+    fn requirement_conditional_duplicate_group_ok() {
+        let p = parse_str(
+            r#"[Proxy]
+A = http, 1.1.1.1, 80
+[Proxy Group]
+G = select, A #!REQUIREMENT SYSTEM=="macOS"
+G = select, A #!REQUIREMENT SYSTEM!="macOS"
+[Rule]
+FINAL,G
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = validate(&p, &ValidateOptions::default());
+        assert!(
+            report.ok(),
+            "expected OK, got: {:?}",
+            report.diagnostics
+        );
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("platform-conditional")));
+    }
+
+    #[test]
+    fn reject_no_drop_and_quoted_policy_ok() {
+        let p = parse_str(
+            r#"[Proxy]
+HK-Node = http, 1.1.1.1, 80
+[Proxy Group]
+Media = select, "HK-Node"
+[Rule]
+IP-CIDR,10.0.0.0/8,REJECT-DROP,pre-matching,no-resolve
+AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP
+DOMAIN,example.com,"HK-Node"
+FINAL,Media
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = validate(&p, &ValidateOptions::default());
+        assert!(
+            report.ok(),
+            "expected OK, got: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn mtproto_section_known() {
+        let p = parse_str(
+            "[MTProto]\ninterface = 127.0.0.1\nport = 5753\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = validate(&p, &ValidateOptions::default());
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("unknown section")),
+            "unexpected: {:?}",
+            report.diagnostics
+        );
     }
 
     #[test]
