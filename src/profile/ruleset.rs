@@ -1,15 +1,15 @@
-//! Local RULE-SET / DOMAIN-SET loading and expansion.
+//! RULE-SET / DOMAIN-SET loading and expansion.
 //!
 //! - RULE-SET file: one rule per line **without** policy (`DOMAIN,example.com`)
 //! - DOMAIN-SET file: one domain/IP per line; leading `.` ⇒ suffix match
 //! - Inline: `[Ruleset Name]` referenced as `RULE-SET,Name,POLICY`
 //! - Built-ins: `SYSTEM`, `LAN` (not expanded from disk)
-//! - Remote `http(s)://` URLs: recorded, not fetched in this phase
+//! - Remote `http(s)://` URLs: fetched when `remote_texts` is provided (runtime)
 
 use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
 use crate::profile::rule_schema::{parse_rule_line, ParsedRule};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,8 @@ pub struct ExpandOptions {
     pub expand_local: bool,
     /// Max nesting depth for RULE-SET including RULE-SET.
     pub max_depth: usize,
+    /// Pre-fetched remote URL → body text (from runtime remote_cache).
+    pub remote_texts: HashMap<String, String>,
 }
 
 impl Default for ExpandOptions {
@@ -32,6 +34,7 @@ impl Default for ExpandOptions {
             base_dir: PathBuf::from("."),
             expand_local: true,
             max_depth: 16,
+            remote_texts: HashMap::new(),
         }
     }
 }
@@ -185,9 +188,70 @@ fn expand_one(
         return;
     }
 
-    // Remote
+    // Remote URL
     if looks_like_url(&ref_name) {
         report.remote_refs.push(ref_name.clone());
+        if let Some(text) = options.remote_texts.get(&ref_name) {
+            if depth >= options.max_depth {
+                report.diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    message: format!(
+                        "{} expansion depth exceeded for `{ref_name}`",
+                        rule.rtype
+                    ),
+                    line: Some(line),
+                    file: file.map(|p| p.to_path_buf()),
+                    section: Some("Rule".into()),
+                });
+                return;
+            }
+            let key = format!("remote:{}", ref_name.to_ascii_lowercase());
+            if !stack.insert(key.clone()) {
+                report.diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    message: format!("cyclic remote ruleset: {ref_name}"),
+                    line: Some(line),
+                    file: file.map(|p| p.to_path_buf()),
+                    section: Some("Rule".into()),
+                });
+                return;
+            }
+            for (idx, raw_line) in text.lines().enumerate() {
+                if is_comment_or_empty(raw_line) {
+                    continue;
+                }
+                let body = if rule.rtype.eq_ignore_ascii_case("DOMAIN-SET") {
+                    domain_set_line_to_rule(raw_line.trim())
+                } else {
+                    raw_line.trim().to_string()
+                };
+                expand_set_body_line(
+                    profile,
+                    &body,
+                    &policy,
+                    &rule.flags,
+                    idx + 1,
+                    None,
+                    options,
+                    depth,
+                    stack,
+                    report,
+                    &rule.rtype,
+                );
+            }
+            stack.remove(&key);
+            report.diagnostics.push(Diagnostic {
+                severity: Severity::Info,
+                message: format!(
+                    "{} remote expanded: {ref_name}",
+                    rule.rtype
+                ),
+                line: Some(line),
+                file: file.map(|p| p.to_path_buf()),
+                section: Some("Rule".into()),
+            });
+            return;
+        }
         report.diagnostics.push(Diagnostic {
             severity: Severity::Info,
             message: format!(
@@ -198,7 +262,6 @@ fn expand_one(
             file: file.map(|p| p.to_path_buf()),
             section: Some("Rule".into()),
         });
-        // Keep the RULE-SET node itself for visibility
         report.rules.push(ExpandedRule {
             rule,
             origin: format!("remote:{ref_name}"),
@@ -480,11 +543,71 @@ pub fn validate_rulesets(profile: &Profile, options: &ExpandOptions) -> Vec<Diag
     report.diagnostics
 }
 
+/// Collect remote RULE-SET / DOMAIN-SET URLs from a profile (top-level rules only).
+pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
+    let mut urls = Vec::new();
+    for section in profile.sections_named("Rule") {
+        for entry in &section.entries {
+            let Entry::List { value, .. } = entry else {
+                continue;
+            };
+            let Ok(parsed) = parse_rule_line(value) else {
+                continue;
+            };
+            if !parsed.rtype.eq_ignore_ascii_case("RULE-SET")
+                && !parsed.rtype.eq_ignore_ascii_case("DOMAIN-SET")
+            {
+                continue;
+            }
+            if let Some(v) = &parsed.value {
+                if looks_like_url(v) && !urls.iter().any(|u: &String| u == v) {
+                    urls.push(v.clone());
+                }
+            }
+        }
+    }
+    urls
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::profile::parse::{parse_file, ParseOptions};
     use std::io::Write;
+
+    #[test]
+    fn expand_remote_ruleset_from_map() {
+        let profile = crate::profile::parse_str(
+            "[Rule]\nRULE-SET,https://rules.example.test/ads.list,REJECT\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut remote = std::collections::HashMap::new();
+        remote.insert(
+            "https://rules.example.test/ads.list".into(),
+            "DOMAIN-SUFFIX,ads.example.test\nDOMAIN,tracker.example.test\n".into(),
+        );
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                expand_local: true,
+                remote_texts: remote,
+                ..Default::default()
+            },
+        );
+        assert!(report.rules.iter().any(|r| {
+            r.rule.rtype == "DOMAIN-SUFFIX"
+                && r.rule.value.as_deref() == Some("ads.example.test")
+                && r.rule.policy.as_deref() == Some("REJECT")
+        }));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("remote expanded")));
+    }
 
     #[test]
     fn expand_local_ruleset() {

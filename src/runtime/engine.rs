@@ -67,7 +67,20 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             .with_context(|| format!("select {g}={m}"))?;
         info!(group = %g, member = %m, "initial group selection");
     }
-    let router = Router::from_profile(&profile, base_dir);
+
+    let remote_opts = crate::runtime::remote_cache::RemoteCacheOptions {
+        cache_dir: crate::runtime::remote_cache::default_cache_root(),
+        ..Default::default()
+    };
+    let (router, rulesets_loaded) = Router::from_profile_async(
+        &profile,
+        base_dir,
+        remote_opts,
+        std::time::Duration::from_secs(86400),
+    )
+    .await
+    .context("load rulesets")?;
+    info!(rulesets_loaded, "remote ruleset load finished");
 
     let addr: SocketAddr = format!("{}:{}", opts.listen, opts.mixed_port)
         .parse()

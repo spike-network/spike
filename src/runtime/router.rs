@@ -1,8 +1,15 @@
 //! Domain-oriented rule matching for the MVP data plane.
 
-use crate::profile::{expand_profile_rules, ExpandOptions, ExpandedRule, Profile};
+use crate::profile::{
+    collect_remote_ruleset_urls, expand_profile_rules, ExpandOptions, ExpandedRule, Profile,
+};
+use crate::runtime::remote_cache::{self, RemoteCacheOptions};
+use anyhow::Result;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
+use tracing::info;
 
 /// Compiled matcher over expanded rules.
 #[derive(Debug, Clone)]
@@ -94,15 +101,62 @@ pub struct RequestMeta {
 }
 
 impl Router {
+    /// Expand local rules only (no network).
     pub fn from_profile(profile: &Profile, base_dir: PathBuf) -> Self {
+        Self::from_expand_report(expand_profile_rules(
+            profile,
+            &ExpandOptions {
+                base_dir,
+                expand_local: true,
+                max_depth: 16,
+                remote_texts: HashMap::new(),
+            },
+        ))
+    }
+
+    /// Expand local + remote RULE-SET / DOMAIN-SET (cached fetch).
+    pub async fn from_profile_async(
+        profile: &Profile,
+        base_dir: PathBuf,
+        remote_opts: RemoteCacheOptions,
+        update_interval: Duration,
+    ) -> Result<(Self, usize)> {
+        let urls = collect_remote_ruleset_urls(profile);
+        let mut remote_texts = HashMap::new();
+        let mut loaded = 0usize;
+        for url in urls {
+            match remote_cache::load_text(
+                &url,
+                &base_dir,
+                "ruleset",
+                update_interval,
+                &remote_opts,
+            )
+            .await
+            {
+                Ok((text, path)) => {
+                    info!(%url, path = %path.display(), "ruleset loaded");
+                    remote_texts.insert(url, text);
+                    loaded += 1;
+                }
+                Err(e) => {
+                    tracing::error!(%url, error = %e, "ruleset load failed");
+                }
+            }
+        }
         let report = expand_profile_rules(
             profile,
             &ExpandOptions {
                 base_dir,
                 expand_local: true,
                 max_depth: 16,
+                remote_texts,
             },
         );
+        Ok((Self::from_expand_report(report), loaded))
+    }
+
+    fn from_expand_report(report: crate::profile::ExpandReport) -> Self {
         let mut rules = Vec::new();
         for ExpandedRule { rule, .. } in report.rules {
             let policy = rule.policy.clone().unwrap_or_else(|| "DIRECT".into());

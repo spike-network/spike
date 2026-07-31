@@ -6,6 +6,7 @@ mod inbound;
 mod outbound;
 mod policy;
 mod policy_path;
+mod remote_cache;
 mod router;
 mod ss;
 mod stream;

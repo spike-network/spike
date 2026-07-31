@@ -35,7 +35,7 @@ pub use rule_schema::{
     RuleArity, RuleTypeSchema, FLAG_MODIFIERS, RULE_TYPES,
 };
 pub use ruleset::{
-    expand_profile_rules, validate_rulesets, ExpandOptions, ExpandReport, ExpandedRule,
-    BUILTIN_RULESETS,
+    collect_remote_ruleset_urls, expand_profile_rules, validate_rulesets, ExpandOptions,
+    ExpandReport, ExpandedRule, BUILTIN_RULESETS,
 };
 pub use validate::{validate, ValidateOptions};

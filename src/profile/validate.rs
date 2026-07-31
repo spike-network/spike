@@ -187,6 +187,7 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
             base_dir: base,
             expand_local: true,
             max_depth: 16,
+            ..Default::default()
         };
         diags.extend(crate::profile::ruleset::validate_rulesets(
             profile,
