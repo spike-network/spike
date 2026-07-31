@@ -56,6 +56,15 @@ enum Commands {
         /// Skip [General] key whitelist checks
         #[arg(long)]
         no_general_check: bool,
+        /// Skip [Proxy] protocol schema checks
+        #[arg(long)]
+        no_proxy_schema: bool,
+        /// Treat unknown proxy types as errors
+        #[arg(long)]
+        strict_proxy_types: bool,
+        /// Treat proxy schema issues as warnings (default: errors for required/params)
+        #[arg(long)]
+        soft_proxy_schema: bool,
         /// Print AST JSON after a successful check
         #[arg(long)]
         dump: bool,
@@ -98,6 +107,9 @@ fn run() -> Result<ExitCode> {
             strict_general,
             strict_general_values,
             no_general_check,
+            no_proxy_schema,
+            strict_proxy_types,
+            soft_proxy_schema,
             dump,
         } => {
             let opts = ParseOptions {
@@ -118,6 +130,9 @@ fn run() -> Result<ExitCode> {
                 check_general_keys: !no_general_check,
                 strict_general_keys: strict_general,
                 strict_general_values,
+                check_proxy_schema: !no_proxy_schema,
+                strict_proxy_types,
+                strict_proxy_schema: !soft_proxy_schema,
                 ..Default::default()
             };
             let report = validate(&profile, &vopts);

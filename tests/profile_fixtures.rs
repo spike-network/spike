@@ -354,3 +354,61 @@ fn official_composed_general_keys_known() {
         );
     }
 }
+
+#[test]
+fn proxy_schema_ok_fixture() {
+    let path = fixtures_root().join("synthetic/proxy-schema-ok.conf");
+    let profile = parse_file(&path, &parse_opts()).unwrap();
+    let report = validate(&profile, &ValidateOptions::default());
+    assert!(
+        report.ok(),
+        "proxy-schema-ok should pass: {:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn proxy_schema_bad_fixture() {
+    let path = fixtures_root().join("synthetic/proxy-schema-bad.conf");
+    let profile = parse_file(&path, &parse_opts()).unwrap();
+    let report = validate(&profile, &ValidateOptions::default());
+    assert!(!report.ok());
+    let joined = report
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("password"), "{joined}");
+    assert!(joined.contains("missing port") || joined.contains("port"), "{joined}");
+    assert!(joined.contains("totally-unknown"), "{joined}");
+    assert!(joined.contains("not-a-protocol") || joined.contains("unknown type"), "{joined}");
+    assert!(joined.contains("no-such-section") || joined.contains("WireGuard"), "{joined}");
+}
+
+#[test]
+fn official_composed_proxy_schema_ok() {
+    let dir = fixtures_root().join("official/composed");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("conf") {
+            continue;
+        }
+        let profile = parse_file(&path, &parse_opts()).unwrap();
+        let report = validate(&profile, &ValidateOptions::default());
+        let proxy_errs: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.severity == spike::profile::Severity::Error
+                    && d.section.as_deref() == Some("Proxy")
+            })
+            .collect();
+        assert!(
+            proxy_errs.is_empty(),
+            "{} proxy schema errors: {:?}",
+            path.display(),
+            proxy_errs
+        );
+    }
+}

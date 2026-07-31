@@ -5,6 +5,7 @@ mod comment;
 mod diag;
 mod general;
 mod parse;
+mod proxy_schema;
 mod validate;
 
 pub use ast::{
@@ -17,4 +18,8 @@ pub use general::{
     GeneralKeySpec, GeneralPlatform, GeneralValueKind, GENERAL_KEYS,
 };
 pub use parse::{parse_file, parse_str, ParseError, ParseOptions};
+pub use proxy_schema::{
+    lookup_proxy_type, parse_proxy_body, validate_proxies, ParsedProxy, ProxyLayout, ProxyTypeSchema,
+    COMMON_PROXY_PARAMS, PROXY_TYPES,
+};
 pub use validate::{validate, ValidateOptions};

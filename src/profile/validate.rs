@@ -24,6 +24,14 @@ pub struct ValidateOptions {
     pub strict_general_keys: bool,
     /// Invalid General values are errors instead of warnings.
     pub strict_general_values: bool,
+    /// Validate `[Proxy]` entries against protocol schemas (default: true).
+    pub check_proxy_schema: bool,
+    /// Unknown proxy types are errors instead of warnings.
+    pub strict_proxy_types: bool,
+    /// Proxy schema violations (missing required, unknown params) are errors.
+    /// Default: true for required/layout errors via schema_errors_as_error flag —
+    /// we use warning for unknown params unless strict.
+    pub strict_proxy_schema: bool,
 }
 
 impl Default for ValidateOptions {
@@ -37,6 +45,10 @@ impl Default for ValidateOptions {
             check_general_keys: true,
             strict_general_keys: false,
             strict_general_values: false,
+            check_proxy_schema: true,
+            strict_proxy_types: false,
+            // Required params / bad port etc. should fail check by default.
+            strict_proxy_schema: true,
         }
     }
 }
@@ -177,84 +189,13 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
         }
     }
 
-    // Proxy lines: must have a type token
-    for section in profile.sections_named("Proxy") {
-        for entry in &section.entries {
-            if let Entry::Named {
-                name,
-                body,
-                line,
-                file,
-                ..
-            } = entry
-            {
-                if body.trim().is_empty() {
-                    diags.push(Diagnostic {
-                        severity: Severity::Error,
-                        message: format!("proxy `{name}` has empty definition"),
-                        line: Some(*line),
-                        file: file.clone(),
-                        section: Some("Proxy".into()),
-                    });
-                    continue;
-                }
-                let ptype = body.split(',').next().unwrap_or("").trim();
-                if ptype.is_empty() {
-                    diags.push(Diagnostic {
-                        severity: Severity::Error,
-                        message: format!("proxy `{name}` missing type"),
-                        line: Some(*line),
-                        file: file.clone(),
-                        section: Some("Proxy".into()),
-                    });
-                }
-            }
-        }
-    }
-
-    // WireGuard cross-ref: section-name=
-    let wg_sections: BTreeSet<String> = profile
-        .sections_named("WireGuard")
-        .filter_map(|s| s.arg.clone())
-        .collect();
-    for section in profile.sections_named("Proxy") {
-        for entry in &section.entries {
-            if let Entry::Named {
-                name,
-                body,
-                line,
-                file,
-                ..
-            } = entry
-            {
-                let ptype = body.split(',').next().unwrap_or("").trim();
-                if ptype.eq_ignore_ascii_case("wireguard") {
-                    if let Some(sec_name) = find_param(body, "section-name") {
-                        if !wg_sections.contains(sec_name) {
-                            diags.push(Diagnostic {
-                                severity: Severity::Error,
-                                message: format!(
-                                    "proxy `{name}` references missing [WireGuard {sec_name}]"
-                                ),
-                                line: Some(*line),
-                                file: file.clone(),
-                                section: Some("Proxy".into()),
-                            });
-                        }
-                    } else {
-                        diags.push(Diagnostic {
-                            severity: Severity::Warning,
-                            message: format!(
-                                "wireguard proxy `{name}` missing section-name= parameter"
-                            ),
-                            line: Some(*line),
-                            file: file.clone(),
-                            section: Some("Proxy".into()),
-                        });
-                    }
-                }
-            }
-        }
+    // Proxy protocol schema (type, required params, allowed params, WG refs)
+    if options.check_proxy_schema {
+        diags.extend(crate::profile::proxy_schema::validate_proxies(
+            profile,
+            options.strict_proxy_types,
+            options.strict_proxy_schema,
+        ));
     }
 
     // Empty profile info
@@ -441,18 +382,6 @@ fn check_group_body(
     }
 }
 
-fn find_param<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    for part in body.split(',') {
-        let part = part.trim();
-        if let Some((k, v)) = part.split_once('=') {
-            if k.trim().eq_ignore_ascii_case(key) {
-                return Some(v.trim());
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +420,23 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.message.contains("duplicate")));
+    }
+
+    #[test]
+    fn proxy_schema_missing_required() {
+        let p = parse_str(
+            "[Proxy]\nBad = trojan, example.com, 443\n[Rule]\nFINAL,Bad\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = validate(&p, &ValidateOptions::default());
+        assert!(!report.ok());
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("password")));
     }
 }
