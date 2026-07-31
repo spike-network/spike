@@ -1,5 +1,6 @@
 //! Outbound connectors: DIRECT, REJECT, HTTP, SOCKS5, Shadowsocks, Trojan.
 
+use crate::runtime::snell;
 use crate::runtime::ss::{self, SsMethod};
 use crate::runtime::stream::AnyStream;
 use crate::runtime::trojan;
@@ -158,6 +159,14 @@ pub enum Outbound {
         sni: Option<String>,
         skip_cert_verify: bool,
     },
+    Snell {
+        server: String,
+        port: u16,
+        psk: String,
+        /// version 4 or 5 (wire format same for TCP).
+        version: u8,
+        reuse: bool,
+    },
 }
 
 impl Outbound {
@@ -167,7 +176,8 @@ impl Outbound {
             Outbound::Http { server, port, .. }
             | Outbound::Socks5 { server, port, .. }
             | Outbound::Shadowsocks { server, port, .. }
-            | Outbound::Trojan { server, port, .. } => Some((server.as_str(), *port)),
+            | Outbound::Trojan { server, port, .. }
+            | Outbound::Snell { server, port, .. } => Some((server.as_str(), *port)),
             Outbound::Direct | Outbound::Reject => None,
         }
     }
@@ -347,6 +357,28 @@ pub async fn dial_with_transport(
                     password,
                     sni.as_deref(),
                     *skip_cert_verify,
+                    target_host,
+                    target_port,
+                    opts,
+                )
+                .await
+            }
+        }
+        Outbound::Snell {
+            server,
+            port,
+            psk,
+            reuse,
+            ..
+        } => {
+            if let Some(t) = transport {
+                snell::dial_snell_over(t, psk, *reuse, target_host, target_port).await
+            } else {
+                snell::dial_snell(
+                    server,
+                    *port,
+                    psk,
+                    *reuse,
                     target_host,
                     target_port,
                     opts,

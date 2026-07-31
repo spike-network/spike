@@ -597,6 +597,23 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 ),
             })
         }
+        "snell" => {
+            let psk = param_str(p, "psk").ok_or_else(|| anyhow::anyhow!("snell missing psk"))?;
+            let version = param_str(p, "version")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4u8);
+            let reuse = param_bool(p, &["reuse"]);
+            Ok(Outbound::Snell {
+                server: p
+                    .server
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                psk,
+                version,
+                reuse,
+            })
+        }
         other => bail!("runtime does not support proxy type `{other}` yet"),
     }
 }
@@ -618,6 +635,30 @@ pub fn unique_members(members: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::profile::{parse_str, ParseOptions};
+
+    #[test]
+    fn snell_parsed() {
+        let leaf = leaf_from_proxy_body(
+            "snell, 1.2.3.4, 11280, psk=secret, version=5, reuse=true",
+        )
+        .unwrap();
+        match leaf.outbound {
+            Outbound::Snell {
+                server,
+                port,
+                psk,
+                version,
+                reuse,
+            } => {
+                assert_eq!(server, "1.2.3.4");
+                assert_eq!(port, 11280);
+                assert_eq!(psk, "secret");
+                assert_eq!(version, 5);
+                assert!(reuse);
+            }
+            _ => panic!("expected snell"),
+        }
+    }
 
     #[test]
     fn underlying_proxy_parsed() {

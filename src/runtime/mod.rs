@@ -10,6 +10,7 @@ mod policy;
 mod policy_path;
 mod remote_cache;
 mod router;
+mod snell;
 mod ss;
 mod stats;
 mod stream;
