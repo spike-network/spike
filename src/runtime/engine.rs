@@ -169,6 +169,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 let general = Arc::clone(&general);
                 let kind = kind.to_string();
                 tokio::spawn(async move {
+                    if !general.allow_client(peer) {
+                        tracing::warn!(%peer, "reject non-LAN client (proxy-restricted-to-lan)");
+                        return;
+                    }
                     if let Err(e) = inbound::handle_connection(
                         socket,
                         peer,

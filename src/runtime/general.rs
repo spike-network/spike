@@ -195,6 +195,8 @@ pub struct GeneralSettings {
     /// Prefer `http-api` when both are set.
     pub http_api: Option<ControllerAccess>,
     pub external_controller: Option<ControllerAccess>,
+    /// When true, only accept clients from loopback / private LAN ranges.
+    pub proxy_restricted_to_lan: bool,
 }
 
 impl Default for GeneralSettings {
@@ -205,6 +207,7 @@ impl Default for GeneralSettings {
             exclude_simple_hostnames: false,
             http_api: None,
             external_controller: None,
+            proxy_restricted_to_lan: false,
         }
     }
 }
@@ -251,6 +254,11 @@ impl GeneralSettings {
                 "external-controller-access" => {
                     s.external_controller = ControllerAccess::parse(v);
                 }
+                "proxy-restricted-to-lan" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.proxy_restricted_to_lan = b;
+                    }
+                }
                 _ => {}
             }
         }
@@ -271,6 +279,31 @@ impl GeneralSettings {
 
     pub fn matches_skip_proxy(&self, host: &str) -> bool {
         self.skip_proxy.iter().any(|p| p.matches(host))
+    }
+
+    /// Whether an inbound client peer is allowed under `proxy-restricted-to-lan`.
+    pub fn allow_client(&self, peer: std::net::SocketAddr) -> bool {
+        if !self.proxy_restricted_to_lan {
+            return true;
+        }
+        is_lan_or_loopback(peer.ip())
+    }
+}
+
+fn is_lan_or_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                // CGNAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local
+        }
     }
 }
 
@@ -421,5 +454,26 @@ FINAL,DIRECT
         assert_eq!(b.password, None);
         assert_eq!(b.port, 8080);
         assert_eq!(b.host, "127.0.0.1");
+    }
+
+    #[test]
+    fn proxy_restricted_to_lan() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let p = parse_str(
+            "[General]\nproxy-restricted-to-lan = true\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g = GeneralSettings::from_profile(&p);
+        assert!(g.proxy_restricted_to_lan);
+        let lan: SocketAddr = (Ipv4Addr::new(192, 168, 1, 2), 1234).into();
+        let loopback: SocketAddr = (Ipv4Addr::LOCALHOST, 1234).into();
+        let public: SocketAddr = (Ipv4Addr::new(8, 8, 8, 8), 1234).into();
+        assert!(g.allow_client(lan));
+        assert!(g.allow_client(loopback));
+        assert!(!g.allow_client(public));
     }
 }
