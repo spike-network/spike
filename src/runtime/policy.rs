@@ -614,6 +614,23 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 reuse,
             })
         }
+        "anytls" => {
+            let password = param_str(p, "password")
+                .ok_or_else(|| anyhow::anyhow!("anytls missing password"))?;
+            Ok(Outbound::AnyTls {
+                server: p
+                    .server
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                password,
+                sni: param_str(p, "sni"),
+                skip_cert_verify: param_bool(
+                    p,
+                    &["skip-cert-verify", "skip-server-cert-verify"],
+                ),
+            })
+        }
         other => bail!("runtime does not support proxy type `{other}` yet"),
     }
 }
@@ -635,6 +652,29 @@ pub fn unique_members(members: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::profile::{parse_str, ParseOptions};
+
+    #[test]
+    fn anytls_parsed() {
+        let leaf = leaf_from_proxy_body(
+            "anytls, example.com, 443, password=secret, skip-cert-verify=true",
+        )
+        .unwrap();
+        match leaf.outbound {
+            Outbound::AnyTls {
+                server,
+                port,
+                password,
+                skip_cert_verify,
+                ..
+            } => {
+                assert_eq!(server, "example.com");
+                assert_eq!(port, 443);
+                assert_eq!(password, "secret");
+                assert!(skip_cert_verify);
+            }
+            _ => panic!("expected anytls"),
+        }
+    }
 
     #[test]
     fn snell_parsed() {

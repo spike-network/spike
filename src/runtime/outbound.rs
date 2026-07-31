@@ -1,5 +1,6 @@
 //! Outbound connectors: DIRECT, REJECT, HTTP, SOCKS5, Shadowsocks, Trojan.
 
+use crate::runtime::anytls;
 use crate::runtime::snell;
 use crate::runtime::ss::{self, SsMethod};
 use crate::runtime::stream::AnyStream;
@@ -167,6 +168,13 @@ pub enum Outbound {
         version: u8,
         reuse: bool,
     },
+    AnyTls {
+        server: String,
+        port: u16,
+        password: String,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+    },
 }
 
 impl Outbound {
@@ -177,7 +185,8 @@ impl Outbound {
             | Outbound::Socks5 { server, port, .. }
             | Outbound::Shadowsocks { server, port, .. }
             | Outbound::Trojan { server, port, .. }
-            | Outbound::Snell { server, port, .. } => Some((server.as_str(), *port)),
+            | Outbound::Snell { server, port, .. }
+            | Outbound::AnyTls { server, port, .. } => Some((server.as_str(), *port)),
             Outbound::Direct | Outbound::Reject => None,
         }
     }
@@ -379,6 +388,31 @@ pub async fn dial_with_transport(
                     *port,
                     psk,
                     *reuse,
+                    target_host,
+                    target_port,
+                    opts,
+                )
+                .await
+            }
+        }
+        Outbound::AnyTls {
+            server,
+            port,
+            password,
+            sni,
+            skip_cert_verify,
+        } => {
+            if let Some(t) = transport {
+                // underlying already provided a stream to the proxy; still need TLS if not present.
+                // Assume transport is already the TLS session (rare); run session on top.
+                anytls::dial_anytls_over(t, password, target_host, target_port).await
+            } else {
+                anytls::dial_anytls(
+                    server,
+                    *port,
+                    password,
+                    sni.as_deref(),
+                    *skip_cert_verify,
                     target_host,
                     target_port,
                     opts,
