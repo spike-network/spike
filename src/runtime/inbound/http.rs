@@ -144,12 +144,23 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         Ok(mut remote) => {
             let mut out = format!("{method} {path} {version}\r\n");
             let mut has_host = false;
+            let full_headers = ctx.general.full_header_mode;
             for line in lines {
                 if line.is_empty() {
                     continue;
                 }
                 let lower = line.to_ascii_lowercase();
-                if lower.starts_with("proxy-connection:") {
+                // Hop-by-hop headers stripped unless full-header-mode.
+                if !full_headers
+                    && (lower.starts_with("proxy-connection:")
+                        || lower.starts_with("proxy-authorization:")
+                        || lower.starts_with("connection:")
+                        || lower.starts_with("keep-alive:")
+                        || lower.starts_with("transfer-encoding:")
+                        || lower.starts_with("te:")
+                        || lower.starts_with("trailer:")
+                        || lower.starts_with("upgrade:"))
+                {
                     continue;
                 }
                 if lower.starts_with("host:") {
