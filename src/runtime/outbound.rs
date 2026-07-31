@@ -1,7 +1,8 @@
-//! Outbound connectors: DIRECT, REJECT, HTTP proxy, SOCKS5.
+//! Outbound connectors: DIRECT, REJECT, HTTP, SOCKS5, Shadowsocks, Trojan.
 
+use crate::runtime::ss::{self, SsMethod};
+use crate::runtime::stream::AnyStream;
 use anyhow::{bail, Context, Result};
-use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -21,17 +22,24 @@ pub enum Outbound {
         username: Option<String>,
         password: Option<String>,
     },
+    Shadowsocks {
+        server: String,
+        port: u16,
+        method: SsMethod,
+        password: String,
+    },
 }
 
 /// Connect to `target_host:target_port` via the outbound policy.
-pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> Result<TcpStream> {
+pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> Result<AnyStream> {
     match outbound {
         Outbound::Reject => bail!("rejected by policy"),
         Outbound::Direct => {
             let addr = format!("{target_host}:{target_port}");
-            TcpStream::connect(&addr)
+            let s = TcpStream::connect(&addr)
                 .await
-                .with_context(|| format!("DIRECT connect {addr}"))
+                .with_context(|| format!("DIRECT connect {addr}"))?;
+            Ok(AnyStream::new(s))
         }
         Outbound::Http {
             server,
@@ -72,7 +80,7 @@ pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> R
                     bail!("HTTP proxy CONNECT response too large");
                 }
             }
-            Ok(stream)
+            Ok(AnyStream::new(stream))
         }
         Outbound::Socks5 {
             server,
@@ -85,8 +93,14 @@ pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> R
                 .with_context(|| format!("SOCKS5 connect {server}:{port}"))?;
             socks5_handshake(&mut stream, username.as_deref(), password.as_deref()).await?;
             socks5_connect(&mut stream, target_host, target_port).await?;
-            Ok(stream)
+            Ok(AnyStream::new(stream))
         }
+        Outbound::Shadowsocks {
+            server,
+            port,
+            method,
+            password,
+        } => ss::dial_ss(server, *port, *method, password, target_host, target_port).await,
     }
 }
 
@@ -96,9 +110,9 @@ async fn socks5_handshake(
     password: Option<&str>,
 ) -> Result<()> {
     if username.is_some() {
-        stream.write_all(&[0x05, 0x01, 0x02]).await?; // username/password
+        stream.write_all(&[0x05, 0x01, 0x02]).await?;
     } else {
-        stream.write_all(&[0x05, 0x01, 0x00]).await?; // no auth
+        stream.write_all(&[0x05, 0x01, 0x00]).await?;
     }
     let mut resp = [0u8; 2];
     stream.read_exact(&mut resp).await?;
@@ -160,7 +174,6 @@ async fn socks5_connect(stream: &mut TcpStream, host: &str, port: u16) -> Result
     if hdr[1] != 0x00 {
         bail!("SOCKS5 connect failed with code {}", hdr[1]);
     }
-    // bind addr
     match hdr[3] {
         0x01 => {
             let mut skip = [0u8; 4 + 2];
@@ -186,7 +199,6 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
 }
 
 fn base64_encode(input: &str) -> String {
-    // minimal base64 (std has no base64 until later; implement tiny encoder)
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = input.as_bytes();
     let mut out = String::new();
@@ -219,9 +231,4 @@ fn base64_encode(input: &str) -> String {
         i += 3;
     }
     out
-}
-
-#[allow(dead_code)]
-pub fn parse_listen_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    Ok(format!("{host}:{port}").parse()?)
 }

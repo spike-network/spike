@@ -5,7 +5,7 @@ use crate::runtime::router::{RequestMeta, Router};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
@@ -134,7 +134,11 @@ fn resolve_policy<'a>(
     bail!("unknown policy `{name}`");
 }
 
-pub async fn relay(mut a: TcpStream, mut b: TcpStream) -> Result<()> {
+pub async fn relay<A, B>(mut a: A, mut b: B) -> Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
     let result = tokio::io::copy_bidirectional(&mut a, &mut b).await;
     if let Err(e) = result {
         debug!(error = %e, "relay closed");
