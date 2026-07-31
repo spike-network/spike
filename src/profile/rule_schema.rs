@@ -1,0 +1,607 @@
+//! `[Rule]` line schema: types, arity, and modifiers.
+//!
+//! Sources: https://manual.nssurge.com/rule.html and subpages.
+
+use crate::profile::ast::{Entry, Profile};
+use crate::profile::diag::{Diagnostic, Severity};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+/// How many non-policy, non-modifier fields a rule type expects after TYPE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleArity {
+    /// FINAL[,POLICY]
+    Final,
+    /// TYPE, POLICY  (no value) — rare
+    PolicyOnly,
+    /// TYPE, VALUE, POLICY
+    ValuePolicy,
+    /// TYPE, ((…)), POLICY — logical
+    Logical,
+    /// TYPE, path-or-name, POLICY — RULE-SET / DOMAIN-SET
+    SetRef,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RuleTypeSchema {
+    pub name: &'static str,
+    pub arity: RuleArity,
+    /// Modifiers commonly valid on this type.
+    pub modifiers: &'static [&'static str],
+}
+
+/// Flag-style modifiers (no `=`).
+pub const FLAG_MODIFIERS: &[&str] = &[
+    "no-resolve",
+    "extended-matching",
+    "force-remote-dns", // community / occasional
+];
+
+pub static RULE_TYPES: &[RuleTypeSchema] = &[
+    RuleTypeSchema {
+        name: "DOMAIN",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &["extended-matching"],
+    },
+    RuleTypeSchema {
+        name: "DOMAIN-SUFFIX",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &["extended-matching"],
+    },
+    RuleTypeSchema {
+        name: "DOMAIN-KEYWORD",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &["extended-matching"],
+    },
+    RuleTypeSchema {
+        name: "DOMAIN-SET",
+        arity: RuleArity::SetRef,
+        modifiers: &["extended-matching", "no-resolve"],
+    },
+    RuleTypeSchema {
+        name: "IP-CIDR",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &["no-resolve"],
+    },
+    RuleTypeSchema {
+        name: "IP-CIDR6",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &["no-resolve"],
+    },
+    RuleTypeSchema {
+        name: "GEOIP",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &["no-resolve"],
+    },
+    RuleTypeSchema {
+        name: "IP-ASN",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &["no-resolve"],
+    },
+    RuleTypeSchema {
+        name: "USER-AGENT",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "URL-REGEX",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "PROCESS-NAME",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "PROCESS-PATH",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "SRC-IP",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "IN-PORT",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "DEST-PORT",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "PROTOCOL",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "SUBNET",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "SCRIPT",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "RULE-SET",
+        arity: RuleArity::SetRef,
+        modifiers: &["no-resolve", "extended-matching"],
+    },
+    RuleTypeSchema {
+        name: "AND",
+        arity: RuleArity::Logical,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "OR",
+        arity: RuleArity::Logical,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "NOT",
+        arity: RuleArity::Logical,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "FINAL",
+        arity: RuleArity::Final,
+        modifiers: &[],
+    },
+];
+
+/// Parsed rule line for validation / later matching.
+#[derive(Debug, Clone)]
+pub struct ParsedRule {
+    pub rtype: String,
+    pub value: Option<String>,
+    pub policy: Option<String>,
+    pub flags: Vec<String>,
+    pub params: Vec<(String, String)>,
+    pub raw: String,
+}
+
+pub fn lookup_rule_type(name: &str) -> Option<&'static RuleTypeSchema> {
+    RULE_TYPES
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(name))
+}
+
+/// Split on commas not inside parentheses.
+pub fn split_rule_csv(value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0i32;
+    let bytes = value.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push(value[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(value[start..].trim());
+    out
+}
+
+fn is_flag_modifier(token: &str) -> bool {
+    FLAG_MODIFIERS
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(token))
+}
+
+/// Parse a rule line into structured form.
+pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
+    let raw_trim = raw.trim();
+    if raw_trim.is_empty() {
+        return Err("empty rule".into());
+    }
+    let parts = split_rule_csv(raw_trim);
+    if parts.is_empty() || parts[0].is_empty() {
+        return Err("missing rule type".into());
+    }
+
+    let rtype = parts[0].to_string();
+    let schema = lookup_rule_type(&rtype);
+
+    let mut flags = Vec::new();
+    let mut params = Vec::new();
+    let mut core: Vec<&str> = Vec::new();
+
+    for part in parts.iter().skip(1) {
+        if let Some((k, v)) = part.split_once('=') {
+            // Could be modifier k=v or mistaken — treat as param
+            params.push((k.trim().to_string(), v.trim().to_string()));
+        } else if is_flag_modifier(part) {
+            flags.push((*part).to_string());
+        } else {
+            core.push(part);
+        }
+    }
+
+    let (value, policy) = match schema.map(|s| s.arity).unwrap_or(RuleArity::ValuePolicy) {
+        RuleArity::Final => {
+            // FINAL or FINAL,POLICY
+            let policy = core.first().map(|s| (*s).to_string());
+            if core.len() > 1 {
+                return Err(format!("FINAL accepts at most one policy, got {}", core.len()));
+            }
+            (None, policy)
+        }
+        RuleArity::ValuePolicy | RuleArity::SetRef => {
+            if core.is_empty() {
+                return Err(format!("{rtype} requires VALUE and POLICY"));
+            }
+            if core.len() == 1 {
+                // Could be missing policy — report later
+                (Some(core[0].to_string()), None)
+            } else {
+                // value may contain commas only inside parens (already handled);
+                // policy is last core token; value is join of rest? Usually value is single token.
+                // For URL-REGEX value might be complex — use first as value, last as policy,
+                // middle joined if any.
+                if core.len() == 2 {
+                    (Some(core[0].to_string()), Some(core[1].to_string()))
+                } else {
+                    let policy = core.last().map(|s| (*s).to_string());
+                    let value = core[..core.len() - 1].join(",");
+                    (Some(value), policy)
+                }
+            }
+        }
+        RuleArity::Logical => {
+            // AND,((...)),POLICY
+            if core.is_empty() {
+                return Err(format!("{rtype} requires expression and POLICY"));
+            }
+            if core.len() == 1 {
+                (Some(core[0].to_string()), None)
+            } else {
+                let policy = core.last().map(|s| (*s).to_string());
+                let value = core[..core.len() - 1].join(",");
+                (Some(value), policy)
+            }
+        }
+        RuleArity::PolicyOnly => {
+            let policy = core.first().map(|s| (*s).to_string());
+            (None, policy)
+        }
+    };
+
+    Ok(ParsedRule {
+        rtype,
+        value,
+        policy,
+        flags,
+        params,
+        raw: raw_trim.to_string(),
+    })
+}
+
+fn policy_exists(policies: &BTreeSet<String>, name: &str) -> bool {
+    policies.iter().any(|p| p.eq_ignore_ascii_case(name))
+}
+
+/// Validate all `[Rule]` entries.
+pub fn validate_rules(
+    profile: &Profile,
+    policies: &BTreeSet<String>,
+    check_policies: bool,
+    unknown_type_as_error: bool,
+    schema_as_error: bool,
+) -> (Vec<Diagnostic>, bool /* saw_final */) {
+    let mut diags = Vec::new();
+    let mut saw_final = false;
+
+    for section in profile.sections_named("Rule") {
+        for entry in &section.entries {
+            match entry {
+                Entry::List {
+                    value,
+                    line,
+                    file,
+                    ..
+                } => {
+                    match parse_rule_line(value) {
+                        Ok(rule) => {
+                            if rule.rtype.eq_ignore_ascii_case("FINAL") {
+                                saw_final = true;
+                            }
+                            validate_parsed_rule(
+                                &rule,
+                                *line,
+                                file,
+                                policies,
+                                check_policies,
+                                unknown_type_as_error,
+                                schema_as_error,
+                                &mut diags,
+                            );
+                        }
+                        Err(msg) => {
+                            diags.push(Diagnostic {
+                                severity: Severity::Error,
+                                message: format!("invalid rule: {msg} ({value})"),
+                                line: Some(*line),
+                                file: file.clone(),
+                                section: Some("Rule".into()),
+                            });
+                        }
+                    }
+                }
+                Entry::Include { paths, line, file, .. } => {
+                    for p in paths {
+                        if p.starts_with("http://") || p.starts_with("https://") {
+                            diags.push(Diagnostic {
+                                severity: Severity::Info,
+                                message: format!(
+                                    "remote include not expanded during parse: {p}"
+                                ),
+                                line: Some(*line),
+                                file: file.clone(),
+                                section: Some("Rule".into()),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (diags, saw_final)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_parsed_rule(
+    rule: &ParsedRule,
+    line: usize,
+    file: &Option<PathBuf>,
+    policies: &BTreeSet<String>,
+    check_policies: bool,
+    unknown_type_as_error: bool,
+    schema_as_error: bool,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let sev = |strict: bool| {
+        if strict {
+            Severity::Error
+        } else {
+            Severity::Warning
+        }
+    };
+
+    let Some(schema) = lookup_rule_type(&rule.rtype) else {
+        diags.push(Diagnostic {
+            severity: sev(unknown_type_as_error),
+            message: format!("unknown rule type `{}`", rule.rtype),
+            line: Some(line),
+            file: file.clone(),
+            section: Some("Rule".into()),
+        });
+        if check_policies {
+            if let Some(p) = &rule.policy {
+                if !policy_exists(policies, p) {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        message: format!("rule references undefined policy `{p}`"),
+                        line: Some(line),
+                        file: file.clone(),
+                        section: Some("Rule".into()),
+                    });
+                }
+            }
+        }
+        return;
+    };
+
+    // Required fields
+    match schema.arity {
+        RuleArity::Final => {
+            // policy optional in syntax but recommended
+            if rule.policy.is_none() {
+                diags.push(Diagnostic {
+                    severity: Severity::Warning,
+                    message: "FINAL rule without policy (defaults to ambiguous behavior)"
+                        .into(),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Rule".into()),
+                });
+            }
+        }
+        RuleArity::ValuePolicy | RuleArity::SetRef | RuleArity::Logical => {
+            if rule.value.as_ref().map(|s| s.is_empty()).unwrap_or(true) {
+                diags.push(Diagnostic {
+                    severity: sev(schema_as_error),
+                    message: format!("rule `{}` missing value", schema.name),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Rule".into()),
+                });
+            }
+            if rule.policy.is_none() {
+                diags.push(Diagnostic {
+                    severity: sev(schema_as_error),
+                    message: format!("rule `{}` missing policy", schema.name),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Rule".into()),
+                });
+            }
+        }
+        RuleArity::PolicyOnly => {}
+    }
+
+    // Light value checks
+    if let Some(val) = &rule.value {
+        match schema.name {
+            "IP-CIDR" | "IP-CIDR6" => {
+                if !val.contains('/') {
+                    diags.push(Diagnostic {
+                        severity: Severity::Warning,
+                        message: format!(
+                            "{} value `{val}` does not look like CIDR (missing /prefix)",
+                            schema.name
+                        ),
+                        line: Some(line),
+                        file: file.clone(),
+                        section: Some("Rule".into()),
+                    });
+                }
+            }
+            "IN-PORT" | "DEST-PORT" => {
+                if val.parse::<u16>().is_err() && !val.contains('-') {
+                    diags.push(Diagnostic {
+                        severity: Severity::Warning,
+                        message: format!("{} value `{val}` is not a port number", schema.name),
+                        line: Some(line),
+                        file: file.clone(),
+                        section: Some("Rule".into()),
+                    });
+                }
+            }
+            "PROTOCOL" => {
+                let ok = ["tcp", "udp", "http", "https", "quic"]
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(val));
+                if !ok {
+                    diags.push(Diagnostic {
+                        severity: Severity::Info,
+                        message: format!("PROTOCOL value `{val}` is non-standard"),
+                        line: Some(line),
+                        file: file.clone(),
+                        section: Some("Rule".into()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Modifiers: flags
+    for flag in &rule.flags {
+        let known_global = is_flag_modifier(flag);
+        let known_type = schema
+            .modifiers
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(flag));
+        if !known_global {
+            diags.push(Diagnostic {
+                severity: sev(schema_as_error),
+                message: format!("unknown rule modifier `{flag}`"),
+                line: Some(line),
+                file: file.clone(),
+                section: Some("Rule".into()),
+            });
+        } else if !known_type && flag.eq_ignore_ascii_case("no-resolve") {
+            // no-resolve on pure domain rules is unusual
+            if matches!(
+                schema.name,
+                "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD"
+            ) {
+                diags.push(Diagnostic {
+                    severity: Severity::Info,
+                    message: format!(
+                        "`no-resolve` on {} has no effect for domain matching",
+                        schema.name
+                    ),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Rule".into()),
+                });
+            }
+        }
+    }
+
+    // kv params — currently none standard; warn
+    for (k, _) in &rule.params {
+        diags.push(Diagnostic {
+            severity: Severity::Warning,
+            message: format!("unrecognized rule parameter `{k}=...`"),
+            line: Some(line),
+            file: file.clone(),
+            section: Some("Rule".into()),
+        });
+    }
+
+    if check_policies {
+        if let Some(p) = &rule.policy {
+            if !policy_exists(policies, p) {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    message: format!("rule references undefined policy `{p}`"),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Rule".into()),
+                });
+            }
+        }
+    }
+}
+
+/// Collect parsed rules from profile (non-include lines only).
+pub fn collect_rules(profile: &Profile) -> Vec<(ParsedRule, usize, Option<PathBuf>)> {
+    let mut out = Vec::new();
+    for section in profile.sections_named("Rule") {
+        for entry in &section.entries {
+            if let Entry::List {
+                value,
+                line,
+                file,
+                ..
+            } = entry
+            {
+                if let Ok(rule) = parse_rule_line(value) {
+                    out.push((rule, *line, file.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_domain_suffix() {
+        let r = parse_rule_line("DOMAIN-SUFFIX,example.com,Proxy").unwrap();
+        assert_eq!(r.rtype, "DOMAIN-SUFFIX");
+        assert_eq!(r.value.as_deref(), Some("example.com"));
+        assert_eq!(r.policy.as_deref(), Some("Proxy"));
+    }
+
+    #[test]
+    fn parse_ip_no_resolve() {
+        let r = parse_rule_line("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve").unwrap();
+        assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("no-resolve")));
+        assert_eq!(r.policy.as_deref(), Some("DIRECT"));
+    }
+
+    #[test]
+    fn parse_final() {
+        let r = parse_rule_line("FINAL,Proxy").unwrap();
+        assert_eq!(r.rtype, "FINAL");
+        assert_eq!(r.policy.as_deref(), Some("Proxy"));
+    }
+
+    #[test]
+    fn parse_logical() {
+        let r =
+            parse_rule_line("AND,((SRC-IP,192.168.1.110), (DOMAIN, example.com)),DIRECT").unwrap();
+        assert_eq!(r.rtype, "AND");
+        assert_eq!(r.policy.as_deref(), Some("DIRECT"));
+        assert!(r.value.as_ref().unwrap().contains("SRC-IP"));
+    }
+}

@@ -2,7 +2,7 @@
 
 use crate::profile::ast::{Entry, Profile, SectionKind};
 use crate::profile::diag::{Diagnostic, Severity, ValidationReport};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Options for validation strictness.
@@ -38,6 +38,12 @@ pub struct ValidateOptions {
     pub strict_group_types: bool,
     /// Group schema violations (unknown params, empty members) are errors.
     pub strict_group_schema: bool,
+    /// Validate rule types / modifiers (default: true).
+    pub check_rule_schema: bool,
+    /// Unknown rule types are errors.
+    pub strict_rule_types: bool,
+    /// Rule schema violations (missing value/policy) are errors.
+    pub strict_rule_schema: bool,
 }
 
 impl Default for ValidateOptions {
@@ -58,6 +64,9 @@ impl Default for ValidateOptions {
             check_group_schema: true,
             strict_group_types: false,
             strict_group_schema: true,
+            check_rule_schema: true,
+            strict_rule_types: false,
+            strict_rule_schema: true,
         }
     }
 }
@@ -102,63 +111,19 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
     // Collect policy universe
     let policies = profile.all_policy_names();
 
-    // Rules
-    let mut saw_rule_section = false;
+    // Rules: type schema + policy refs + FINAL
+    let saw_rule_section = profile.first_section("Rule").is_some();
     let mut saw_final = false;
-    for section in profile.sections_named("Rule") {
-        saw_rule_section = true;
-        for entry in &section.entries {
-            match entry {
-                Entry::List { value, line, file, .. } => {
-                    if let Some(rule) = parse_rule_line(value) {
-                        if rule.rtype.eq_ignore_ascii_case("FINAL") {
-                            saw_final = true;
-                        }
-                        if options.check_rule_policies {
-                            if let Some(policy) = rule.policy {
-                                if !policy_exists(&policies, policy) {
-                                    diags.push(Diagnostic {
-                                        severity: Severity::Error,
-                                        message: format!(
-                                            "rule references undefined policy `{policy}`"
-                                        ),
-                                        line: Some(*line),
-                                        file: file.clone(),
-                                        section: Some("Rule".into()),
-                                    });
-                                }
-                            }
-                        }
-                        // Basic type sanity
-                        if rule.rtype.is_empty() {
-                            diags.push(Diagnostic {
-                                severity: Severity::Error,
-                                message: format!("invalid rule line: {value}"),
-                                line: Some(*line),
-                                file: file.clone(),
-                                section: Some("Rule".into()),
-                            });
-                        }
-                    }
-                }
-                Entry::Include { paths, line, file, .. } => {
-                    for p in paths {
-                        if p.starts_with("http://") || p.starts_with("https://") {
-                            diags.push(Diagnostic {
-                                severity: Severity::Info,
-                                message: format!(
-                                    "remote include not expanded during parse: {p}"
-                                ),
-                                line: Some(*line),
-                                file: file.clone(),
-                                section: Some("Rule".into()),
-                            });
-                        }
-                    }
-                }
-                Entry::Named { .. } | Entry::KeyValue { .. } | Entry::Comment { .. } => {}
-            }
-        }
+    if options.check_rule_schema || options.check_rule_policies {
+        let (rule_diags, has_final) = crate::profile::rule_schema::validate_rules(
+            profile,
+            &policies,
+            options.check_rule_policies,
+            options.strict_rule_types,
+            options.strict_rule_schema,
+        );
+        diags.extend(rule_diags);
+        saw_final = has_final;
     }
 
     if saw_rule_section && !saw_final {
@@ -242,80 +207,6 @@ fn check_unique_named(diags: &mut Vec<Diagnostic>, profile: &Profile, section_na
             }
         }
     }
-}
-
-fn policy_exists(policies: &BTreeSet<String>, name: &str) -> bool {
-    policies.contains(name)
-        || policies
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(name))
-}
-
-struct RuleLine<'a> {
-    rtype: &'a str,
-    policy: Option<&'a str>,
-}
-
-/// Best-effort rule line parse for validation (not a full rule engine).
-fn parse_rule_line(value: &str) -> Option<RuleLine<'_>> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    // FINAL,POLICY or FINAL,POLICY,extra
-    let parts = split_rule_csv(value);
-    if parts.is_empty() {
-        return None;
-    }
-    let rtype = parts[0];
-    if rtype.eq_ignore_ascii_case("FINAL") {
-        let policy = parts.get(1).copied();
-        return Some(RuleLine { rtype, policy });
-    }
-    // TYPE, value, POLICY [, params...]
-    // Logical rules: AND,((...)),POLICY — policy is last top-level comma segment
-    // that doesn't look like key=value, with heuristic:
-    let policy = infer_policy_token(&parts);
-    Some(RuleLine { rtype, policy })
-}
-
-fn split_rule_csv(value: &str) -> Vec<&str> {
-    // Split on commas not inside parentheses.
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut depth = 0i32;
-    let bytes = value.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b',' if depth == 0 => {
-                out.push(value[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(value[start..].trim());
-    out
-}
-
-fn infer_policy_token<'a>(parts: &[&'a str]) -> Option<&'a str> {
-    if parts.len() < 2 {
-        return None;
-    }
-    // Walk from the end: skip key=value parameters; first non-param is policy.
-    for part in parts.iter().skip(1).rev() {
-        if part.contains('=') {
-            continue;
-        }
-        if part.is_empty() {
-            continue;
-        }
-        // Skip pure values that are clearly not policies? We can't know.
-        return Some(*part);
-    }
-    None
 }
 
 #[cfg(test)]
