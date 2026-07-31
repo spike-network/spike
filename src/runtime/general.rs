@@ -197,6 +197,8 @@ pub struct GeneralSettings {
     pub external_controller: Option<ControllerAccess>,
     /// When true, only accept clients from loopback / private LAN ranges.
     pub proxy_restricted_to_lan: bool,
+    /// When true, HTTP (non-CONNECT) REJECT responses include a small HTML body.
+    pub show_error_page_for_reject: bool,
 }
 
 impl Default for GeneralSettings {
@@ -208,6 +210,7 @@ impl Default for GeneralSettings {
             http_api: None,
             external_controller: None,
             proxy_restricted_to_lan: false,
+            show_error_page_for_reject: false,
         }
     }
 }
@@ -259,10 +262,20 @@ impl GeneralSettings {
                         s.proxy_restricted_to_lan = b;
                     }
                 }
+                "show-error-page-for-reject" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.show_error_page_for_reject = b;
+                    }
+                }
                 _ => {}
             }
         }
         s
+    }
+
+    pub fn is_reject_policy(name: &str) -> bool {
+        let u = name.to_ascii_uppercase();
+        u == "REJECT" || u.starts_with("REJECT-")
     }
 
     /// Pre-rule policy override. Returns `Some("DIRECT")` when the host is in

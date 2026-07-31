@@ -55,6 +55,16 @@ pub async fn handle_http(
             )
             .await;
         info!(%peer, %host, port, %policy_name, id = cid, "HTTP CONNECT");
+        if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+            // CONNECT cannot deliver an HTML body after tunnel setup; close with 403.
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            conn_log
+                .finish(cid, false, Some("rejected by policy".into()))
+                .await;
+            return Ok(());
+        }
         match engine.dial(&policy_name, &host, port).await {
             Ok(remote) => {
                 client
@@ -94,6 +104,19 @@ pub async fn handle_http(
         )
         .await;
     info!(%peer, %method, %host, port, %policy_name, id = cid, "HTTP request");
+    if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+        write_reject_response(
+            &mut client,
+            ctx.general.show_error_page_for_reject,
+            &host,
+            &policy_name,
+        )
+        .await?;
+        conn_log
+            .finish(cid, false, Some("rejected by policy".into()))
+            .await;
+        return Ok(());
+    }
     match engine.dial(&policy_name, &host, port).await {
         Ok(mut remote) => {
             let mut out = format!("{method} {path} {version}\r\n");
@@ -144,6 +167,36 @@ pub async fn handle_http(
                 .await;
             conn_log.finish(cid, false, Some(e.to_string())).await;
         }
+    }
+    Ok(())
+}
+
+async fn write_reject_response(
+    client: &mut TcpStream,
+    show_page: bool,
+    host: &str,
+    policy: &str,
+) -> Result<()> {
+    if show_page {
+        let body = format!(
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Rejected</title></head>\
+<body style=\"font-family:system-ui;padding:2rem\">\
+<h1>Request rejected</h1>\
+<p>Host <code>{host}</code> matched policy <code>{policy}</code>.</p>\
+<p style=\"color:#666\">spike</p></body></html>"
+        );
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        client.write_all(resp.as_bytes()).await?;
+    } else {
+        client
+            .write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
     }
     Ok(())
 }
