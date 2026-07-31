@@ -144,7 +144,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         Ok(mut remote) => {
             let mut out = format!("{method} {path} {version}\r\n");
             let mut has_host = false;
-            let full_headers = ctx.general.full_header_mode;
+            let full_headers = ctx.general.preserve_http_headers(&host, port);
             for line in lines {
                 if line.is_empty() {
                     continue;

@@ -138,6 +138,118 @@ fn ip_in_cidr(host: IpAddr, network: IpAddr, prefix: u8) -> bool {
     }
 }
 
+/// Surge-style host list entry: optional port, optional `-` exclusion.
+///
+/// Examples: `example.com`, `*.local:80`, `-bad.com`, `<ip-address>:0`, `*:443`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostListEntry {
+    pub exclude: bool,
+    /// None = any host when pattern is `*`
+    pub pattern: SkipPattern,
+    /// None = any port; Some(0) = any port (Surge `:0`)
+    pub port: Option<u16>,
+}
+
+impl HostListEntry {
+    pub fn parse(token: &str) -> Option<Self> {
+        let mut t = token.trim();
+        if t.is_empty() {
+            return None;
+        }
+        let exclude = t.starts_with('-');
+        if exclude {
+            t = t[1..].trim();
+        }
+        // Special matchers
+        if t.eq_ignore_ascii_case("<ip-address>") || t.eq_ignore_ascii_case("<ip-address>:0") {
+            // Match any IP literal; port any if :0 or omitted after special
+            let port = if t.contains(":0") { Some(0) } else { None };
+            return Some(Self {
+                exclude,
+                pattern: SkipPattern::Exact("<ip-address>".into()),
+                port,
+            });
+        }
+        // host:port split — careful with IPv6 [addr]:port
+        let (host_part, port) = if let Some(rest) = t.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                let host = &rest[..end];
+                let after = &rest[end + 1..];
+                let port = after
+                    .strip_prefix(':')
+                    .and_then(|p| p.parse().ok());
+                (host, port)
+            } else {
+                (t, None)
+            }
+        } else if let Some((h, p)) = t.rsplit_once(':') {
+            if p.chars().all(|c| c.is_ascii_digit()) {
+                (h, p.parse().ok())
+            } else {
+                (t, None)
+            }
+        } else {
+            (t, None)
+        };
+        if host_part == "*" {
+            return Some(Self {
+                exclude,
+                pattern: SkipPattern::Exact("*".into()),
+                port,
+            });
+        }
+        let pattern = SkipPattern::parse(host_part)?;
+        Some(Self {
+            exclude,
+            pattern,
+            port,
+        })
+    }
+
+    pub fn matches_host_port(&self, host: &str, port: u16) -> bool {
+        if let Some(p) = self.port {
+            if p != 0 && p != port {
+                return false;
+            }
+        }
+        match &self.pattern {
+            SkipPattern::Exact(e) if e == "*" => true,
+            SkipPattern::Exact(e) if e == "<ip-address>" => host.parse::<IpAddr>().is_ok(),
+            other => other.matches(host),
+        }
+    }
+}
+
+/// Ordered host list: first matching non-exclude wins; exclude cancels.
+#[derive(Debug, Clone, Default)]
+pub struct HostList {
+    pub entries: Vec<HostListEntry>,
+}
+
+impl HostList {
+    pub fn parse(v: &str) -> Self {
+        let entries = v
+            .split(',')
+            .filter_map(HostListEntry::parse)
+            .collect();
+        Self { entries }
+    }
+
+    pub fn matches(&self, host: &str, port: u16) -> bool {
+        let mut matched = false;
+        for e in &self.entries {
+            if e.matches_host_port(host, port) {
+                matched = !e.exclude;
+            }
+        }
+        matched
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Parsed `http-api` / `external-controller-access` bind string.
 ///
 /// Forms: `password@host:port`, `host:port`, or bare `port`.
@@ -223,6 +335,12 @@ pub struct GeneralSettings {
     pub read_etc_hosts: bool,
     /// When true, keep hop-by-hop headers on absolute-form HTTP forwards.
     pub full_header_mode: bool,
+    /// Disable protocol sniffing / force raw TCP for matching hosts (host list).
+    pub always_raw_tcp_hosts: HostList,
+    /// Substring keywords that force raw TCP (Mac).
+    pub always_raw_tcp_keywords: Vec<String>,
+    /// Force HTTP engine for matching hosts (host list).
+    pub force_http_engine_hosts: HostList,
 }
 
 impl Default for GeneralSettings {
@@ -248,6 +366,9 @@ impl Default for GeneralSettings {
             wifi_access_http_auth: None,
             read_etc_hosts: true, // Surge Mac default is true
             full_header_mode: false,
+            always_raw_tcp_hosts: HostList::default(),
+            always_raw_tcp_keywords: Vec::new(),
+            force_http_engine_hosts: HostList::default(),
         }
     }
 }
@@ -369,6 +490,19 @@ impl GeneralSettings {
                         s.full_header_mode = b;
                     }
                 }
+                "always-raw-tcp-hosts" => {
+                    s.always_raw_tcp_hosts = HostList::parse(v);
+                }
+                "always-raw-tcp-keywords" => {
+                    s.always_raw_tcp_keywords = v
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                "force-http-engine-hosts" => {
+                    s.force_http_engine_hosts = HostList::parse(v);
+                }
                 _ => {}
             }
         }
@@ -413,6 +547,30 @@ impl GeneralSettings {
             return true;
         }
         is_lan_or_loopback(peer.ip())
+    }
+
+    /// Surge always-raw-tcp (host list or keyword). Takes priority over force-http.
+    pub fn is_always_raw_tcp(&self, host: &str, port: u16) -> bool {
+        if self.always_raw_tcp_hosts.matches(host, port) {
+            return true;
+        }
+        let h = host.to_ascii_lowercase();
+        self.always_raw_tcp_keywords
+            .iter()
+            .any(|k| !k.is_empty() && h.contains(k))
+    }
+
+    /// Force HTTP engine for host (ignored when always-raw matches).
+    pub fn is_force_http_engine(&self, host: &str, port: u16) -> bool {
+        if self.is_always_raw_tcp(host, port) {
+            return false;
+        }
+        self.force_http_engine_hosts.matches(host, port)
+    }
+
+    /// Whether absolute-form HTTP should preserve hop-by-hop headers.
+    pub fn preserve_http_headers(&self, host: &str, port: u16) -> bool {
+        self.full_header_mode || self.is_always_raw_tcp(host, port)
     }
 }
 
@@ -579,6 +737,25 @@ FINAL,DIRECT
         assert_eq!(b.password, None);
         assert_eq!(b.port, 8080);
         assert_eq!(b.host, "127.0.0.1");
+    }
+
+    #[test]
+    fn always_raw_tcp_host_list() {
+        let p = parse_str(
+            "[General]\nalways-raw-tcp-hosts = example.com:443, *.game.local, -skip.game.local\nalways-raw-tcp-keywords = netflix\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g = GeneralSettings::from_profile(&p);
+        assert!(g.is_always_raw_tcp("example.com", 443));
+        assert!(!g.is_always_raw_tcp("example.com", 80));
+        assert!(g.is_always_raw_tcp("foo.game.local", 443));
+        assert!(!g.is_always_raw_tcp("skip.game.local", 443));
+        assert!(g.is_always_raw_tcp("api.netflix.com", 443));
+        assert!(g.preserve_http_headers("example.com", 443));
     }
 
     #[test]
