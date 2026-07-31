@@ -144,6 +144,8 @@ pub struct GeneralSettings {
     pub loglevel: LogLevel,
     /// Hosts that bypass rule matching and go DIRECT (Surge system proxy list).
     pub skip_proxy: Vec<SkipPattern>,
+    /// When true, single-label hostnames (no `.`) go DIRECT.
+    pub exclude_simple_hostnames: bool,
 }
 
 impl Default for GeneralSettings {
@@ -151,6 +153,7 @@ impl Default for GeneralSettings {
         Self {
             loglevel: LogLevel::Info,
             skip_proxy: Vec::new(),
+            exclude_simple_hostnames: false,
         }
     }
 }
@@ -177,6 +180,11 @@ impl GeneralSettings {
                 "skip-proxy" => {
                     s.skip_proxy = parse_skip_proxy_list(v);
                 }
+                "exclude-simple-hostnames" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.exclude_simple_hostnames = b;
+                    }
+                }
                 _ => {}
             }
         }
@@ -184,9 +192,12 @@ impl GeneralSettings {
     }
 
     /// Pre-rule policy override. Returns `Some("DIRECT")` when the host is in
-    /// `skip-proxy` (and later: simple hostnames when that option is on).
+    /// `skip-proxy` or is a simple hostname with that option enabled.
     pub fn pre_rule_policy(&self, host: &str) -> Option<&'static str> {
         if self.matches_skip_proxy(host) {
+            return Some("DIRECT");
+        }
+        if self.exclude_simple_hostnames && is_simple_hostname(host) {
             return Some("DIRECT");
         }
         None
@@ -197,6 +208,19 @@ impl GeneralSettings {
     }
 }
 
+/// True for single-label names like `router` / `nas` (no dots, not an IP).
+fn is_simple_hostname(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.is_empty() || h.contains('.') || h.contains(':') {
+        return false;
+    }
+    // IPs never count as simple hostnames
+    if h.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    true
+}
+
 fn parse_skip_proxy_list(v: &str) -> Vec<SkipPattern> {
     v.split(',')
         .filter_map(SkipPattern::parse)
@@ -204,7 +228,6 @@ fn parse_skip_proxy_list(v: &str) -> Vec<SkipPattern> {
 }
 
 /// Shared helpers for duration/bool parsing used by later General options.
-#[allow(dead_code)]
 pub(crate) fn parse_bool(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" | "1" => Some(true),
@@ -279,5 +302,23 @@ mod tests {
         assert_eq!(g.pre_rule_policy("printer.local"), Some("DIRECT"));
         assert_eq!(g.pre_rule_policy("www.baidu.cn"), Some("DIRECT"));
         assert_eq!(g.pre_rule_policy("example.com"), None);
+    }
+
+    #[test]
+    fn exclude_simple_hostnames() {
+        let p = parse_str(
+            "[General]\nexclude-simple-hostnames = true\n[Rule]\nFINAL,REJECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g = GeneralSettings::from_profile(&p);
+        assert!(g.exclude_simple_hostnames);
+        assert_eq!(g.pre_rule_policy("router"), Some("DIRECT"));
+        assert_eq!(g.pre_rule_policy("nas"), Some("DIRECT"));
+        assert_eq!(g.pre_rule_policy("example.com"), None);
+        assert_eq!(g.pre_rule_policy("127.0.0.1"), None);
     }
 }
