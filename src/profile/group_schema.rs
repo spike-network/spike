@@ -390,11 +390,11 @@ fn validate_one_group(
                 }
             }
             "policy-path" => {
-                // Remote external proxy list — not expanded in MVP.
+                // Loaded at runtime by PolicyTable::load_policy_paths.
                 diags.push(Diagnostic {
                     severity: Severity::Info,
                     message: format!(
-                        "proxy group `{name}` uses policy-path (not loaded in MVP): {val}"
+                        "proxy group `{name}` declares policy-path (loaded on run/group list): {val}"
                     ),
                     line: Some(line),
                     file: file.clone(),

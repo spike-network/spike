@@ -16,6 +16,22 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+/// Shared TLS client wrap (also used by HTTPS proxy outbound).
+pub async fn wrap_tls(
+    tcp: TcpStream,
+    server_name: &str,
+    skip_cert_verify: bool,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let config = build_tls_config(skip_cert_verify)?;
+    let connector = TlsConnector::from(config);
+    let name = ServerName::try_from(server_name.to_string())
+        .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;
+    connector
+        .connect(name, tcp)
+        .await
+        .with_context(|| format!("TLS handshake to {server_name}"))
+}
+
 /// Dial a Trojan server and open a CONNECT tunnel to target.
 pub async fn dial_trojan(
     server: &str,
@@ -30,17 +46,8 @@ pub async fn dial_trojan(
         .await
         .with_context(|| format!("trojan connect {server}:{port}"))?;
 
-    let config = build_tls_config(skip_cert_verify)?;
-    let connector = TlsConnector::from(config);
-
     let server_name = sni.unwrap_or(server);
-    let name = ServerName::try_from(server_name.to_string())
-        .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;
-
-    let mut tls = connector
-        .connect(name, tcp)
-        .await
-        .with_context(|| format!("trojan TLS handshake to {server_name}"))?;
+    let mut tls = wrap_tls(tcp, server_name, skip_cert_verify).await?;
 
     let mut header = Vec::with_capacity(128);
     let hash = Sha224::digest(password.as_bytes());

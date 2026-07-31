@@ -24,6 +24,7 @@ pub use group_schema::{
     lookup_group_type, parse_group_body, validate_groups, GroupTypeSchema, ParsedGroup,
     COMMON_GROUP_PARAMS, GROUP_TYPES,
 };
+pub use comment::{is_full_line_comment, strip_inline_comment};
 pub use parse::{parse_file, parse_str, ParseError, ParseOptions};
 pub use proxy_schema::{
     lookup_proxy_type, parse_proxy_body, validate_proxies, ParsedProxy, ProxyLayout, ProxyTypeSchema,

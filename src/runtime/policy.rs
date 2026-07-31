@@ -32,6 +32,12 @@ pub struct GroupDef {
     pub default_member: Option<String>,
     /// Optional per-group test URL (`url=` legacy).
     pub test_url: Option<String>,
+    /// External policy list URL or local path.
+    pub policy_path: Option<String>,
+    pub policy_path_update_interval: Duration,
+    pub policy_regex_filter: Option<String>,
+    pub external_policy_name_prefix: Option<String>,
+    pub external_policy_modifier: Option<String>,
 }
 
 /// Compiled policy universe for the data plane.
@@ -120,6 +126,183 @@ impl PolicyTable {
     pub fn leaf_names(&self) -> impl Iterator<Item = &String> {
         self.leaves.keys()
     }
+
+    /// Fetch/parse each group's `policy-path` and inject proxies as leaves + members.
+    ///
+    /// After all policy-paths load, re-expands `include-other-group` so nested
+    /// aggregator groups pick up newly imported members.
+    pub async fn load_policy_paths(
+        &mut self,
+        profile: &Profile,
+        opts: crate::runtime::policy_path::PolicyPathLoadOptions,
+    ) -> Result<PolicyPathReport> {
+        use crate::runtime::policy_path::{
+            apply_external_modifiers, load_policy_path_text, name_matches_filter, parse_policy_list,
+            uniquify_name,
+        };
+
+        let mut report = PolicyPathReport::default();
+
+        // Snapshot groups that need loading (name + path meta)
+        let to_load: Vec<(String, GroupDef)> = self
+            .groups
+            .iter()
+            .filter(|(_, g)| g.policy_path.is_some())
+            .map(|(n, g)| (n.clone(), g.clone()))
+            .collect();
+
+        for (group_name, gdef) in to_load {
+            let Some(path) = gdef.policy_path.clone() else {
+                continue;
+            };
+            match load_policy_path_text(&path, gdef.policy_path_update_interval, &opts).await {
+                Ok((text, source)) => {
+                    let list = parse_policy_list(&text);
+                    let mut added = 0usize;
+                    for ext in list {
+                        if !name_matches_filter(
+                            &ext.name,
+                            gdef.policy_regex_filter.as_deref(),
+                        ) {
+                            continue;
+                        }
+                        let (mut name, body) = apply_external_modifiers(
+                            &ext.name,
+                            &ext.body,
+                            gdef.external_policy_name_prefix.as_deref(),
+                            gdef.external_policy_modifier.as_deref(),
+                        );
+                        let exists = |n: &str| {
+                            self.leaves.keys().any(|k| k.eq_ignore_ascii_case(n))
+                                || self.groups.keys().any(|k| k.eq_ignore_ascii_case(n))
+                        };
+                        // Prefer group-scoped rename over " #2" when names collide across lists
+                        if exists(&name) {
+                            let scoped = format!("{group_name}/{name}");
+                            name = if exists(&scoped) {
+                                uniquify_name(&scoped, &exists)
+                            } else {
+                                scoped
+                            };
+                        }
+                        match outbound_from_proxy_body(&body) {
+                            Ok(ob) => {
+                                self.leaves.insert(name.clone(), ob);
+                                if let Some(g) = self.groups.get_mut(&group_name) {
+                                    if !g.members.iter().any(|m| m.eq_ignore_ascii_case(&name)) {
+                                        g.members.push(name.clone());
+                                    }
+                                }
+                                added += 1;
+                            }
+                            Err(e) => {
+                                report.skipped_lines += 1;
+                                tracing::warn!(
+                                    group = %group_name,
+                                    proxy = %name,
+                                    error = %e,
+                                    "skip unsupported external proxy"
+                                );
+                            }
+                        }
+                    }
+                    report.groups_loaded += 1;
+                    report.proxies_added += added;
+                    report.sources.push(format!(
+                        "{group_name} <- {} (+{added} from {})",
+                        path,
+                        source.display()
+                    ));
+                    tracing::info!(
+                        group = %group_name,
+                        %path,
+                        added,
+                        "policy-path loaded"
+                    );
+                }
+                Err(e) => {
+                    report.errors.push(format!("{group_name}: {path}: {e:#}"));
+                    tracing::error!(group = %group_name, %path, error = %e, "policy-path load failed");
+                }
+            }
+        }
+
+        // Re-expand include-other-group now that remote members exist
+        self.reexpand_include_other_groups(profile);
+
+        Ok(report)
+    }
+
+    fn reexpand_include_other_groups(&mut self, profile: &Profile) {
+        // Rebuild members for groups that use include-other-group, preserving
+        // explicit members and policy-path imports already present.
+        for section in profile.sections_named("Proxy Group") {
+            for entry in &section.entries {
+                let crate::profile::Entry::Named { name, body, .. } = entry else {
+                    continue;
+                };
+                let Ok(g) = parse_group_body(body) else {
+                    continue;
+                };
+                let Some(raw) = g
+                    .params
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("include-other-group"))
+                    .map(|(_, v)| v.clone())
+                else {
+                    continue;
+                };
+                let Some(target) = self.groups.get(name).map(|x| x.name.clone()) else {
+                    continue;
+                };
+                let mut extra = Vec::new();
+                let raw = raw.trim().trim_matches('"');
+                for gname in raw.split(',') {
+                    let gname = gname.trim().trim_matches('"').trim();
+                    if gname.is_empty() {
+                        continue;
+                    }
+                    if let Some(other) = self
+                        .groups
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(gname))
+                        .map(|(_, v)| v)
+                    {
+                        if other.members.is_empty() {
+                            extra.push(other.name.clone());
+                        } else {
+                            extra.extend(other.members.iter().cloned());
+                        }
+                    } else {
+                        extra.push(gname.to_string());
+                    }
+                }
+                if let Some(tg) = self.groups.get_mut(&target) {
+                    for m in extra {
+                        if !tg.members.iter().any(|x| x.eq_ignore_ascii_case(&m)) {
+                            tg.members.push(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Summary of policy-path loading.
+#[derive(Debug, Clone, Default)]
+pub struct PolicyPathReport {
+    pub groups_loaded: usize,
+    pub proxies_added: usize,
+    pub skipped_lines: usize,
+    pub sources: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+impl PolicyPathReport {
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
 }
 
 fn group_def_from_parsed(
@@ -207,9 +390,22 @@ fn group_def_from_parsed(
     let persistent = param_true(&g.params, "persistent");
     let default_member = param(&g.params, "default").map(|s| s.to_string());
     let test_url = param(&g.params, "url").map(|s| s.to_string());
+    let policy_path = param(&g.params, "policy-path").map(|s| s.to_string());
+    // update-interval applies to policy-path refresh; default 24h
+    let policy_path_update_interval = param(&g.params, "update-interval")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(86400));
+    let policy_regex_filter = param(&g.params, "policy-regex-filter")
+        .or_else(|| param(&g.params, "policy-path-regex-filter"))
+        .map(|s| s.to_string());
+    let external_policy_name_prefix =
+        param(&g.params, "external-policy-name-prefix").map(|s| s.to_string());
+    let external_policy_modifier =
+        param(&g.params, "external-policy-modifier").map(|s| s.to_string());
 
     // policy-path / include-* may leave members empty until remote load — OK for MVP
-    let has_external = param(&g.params, "policy-path").is_some()
+    let has_external = policy_path.is_some()
         || param_true(&g.params, "include-all-proxies")
         || param(&g.params, "include-other-group").is_some();
     if members.is_empty() && default_member.is_none() && !has_external {
@@ -227,6 +423,11 @@ fn group_def_from_parsed(
         persistent,
         default_member,
         test_url,
+        policy_path,
+        policy_path_update_interval,
+        policy_regex_filter,
+        external_policy_name_prefix,
+        external_policy_modifier,
     })
 }
 
@@ -296,22 +497,47 @@ pub fn outbound_from_proxy_body(body: &str) -> Result<Outbound> {
     let t = p.type_name.to_ascii_lowercase();
     match t.as_str() {
         "direct" => Ok(Outbound::Direct),
-        "http" | "https" => Ok(Outbound::Http {
-            server: p
-                .server
-                .ok_or_else(|| anyhow::anyhow!("missing server"))?,
-            port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
-            username: p
+        "http" | "https" => {
+            let tls = t == "https";
+            let skip_cert_verify = p
                 .params
-                .get("username")
-                .cloned()
-                .or_else(|| p.positional.first().cloned()),
-            password: p
+                .iter()
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case("skip-cert-verify")
+                        || k.eq_ignore_ascii_case("skip-server-cert-verify")
+                })
+                .map(|(_, v)| {
+                    matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false);
+            let sni = p
                 .params
-                .get("password")
-                .cloned()
-                .or_else(|| p.positional.get(1).cloned()),
-        }),
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("sni"))
+                .map(|(_, v)| v.clone());
+            Ok(Outbound::Http {
+                server: p
+                    .server
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                username: p
+                    .params
+                    .get("username")
+                    .cloned()
+                    .or_else(|| p.positional.first().cloned()),
+                password: p
+                    .params
+                    .get("password")
+                    .cloned()
+                    .or_else(|| p.positional.get(1).cloned()),
+                tls,
+                sni,
+                skip_cert_verify,
+            })
+        }
         "socks5" | "socks5-tls" => Ok(Outbound::Socks5 {
             server: p
                 .server

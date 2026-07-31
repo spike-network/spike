@@ -79,10 +79,13 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum GroupCmd {
-    /// List groups and members
+    /// List groups and members (loads policy-path)
     List {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
+        /// Force re-fetch remote policy-path
+        #[arg(long)]
+        refresh: bool,
     },
 }
 
@@ -222,7 +225,7 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Group {
-            command: GroupCmd::List { file },
+            command: GroupCmd::List { file, refresh },
         } => {
             let profile = parse_file(
                 &file,
@@ -231,21 +234,60 @@ fn run() -> Result<ExitCode> {
                     ..Default::default()
                 },
             )?;
-            let table = spike::runtime::PolicyTable::from_profile(&profile)?;
-            for (name, g) in &table.groups {
+            let base_dir = file
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut table = spike::runtime::PolicyTable::from_profile(&profile)?;
+            let rt = tokio::runtime::Runtime::new()?;
+            let report = rt.block_on(table.load_policy_paths(
+                &profile,
+                spike::runtime::PolicyPathLoadOptions {
+                    base_dir,
+                    force_refresh: refresh,
+                    ..Default::default()
+                },
+            ))?;
+            for s in &report.sources {
+                eprintln!("info: {s}");
+            }
+            for e in &report.errors {
+                eprintln!("error: {e}");
+            }
+            // stable order for display
+            let mut names: Vec<_> = table.groups.keys().cloned().collect();
+            names.sort();
+            for name in names {
+                let g = &table.groups[&name];
+                let path_note = g
+                    .policy_path
+                    .as_ref()
+                    .map(|p| format!("  policy-path={p}"))
+                    .unwrap_or_default();
                 println!(
-                    "{name}  type={}  members=[{}]{}",
+                    "{name}  type={}  members={} [{}]{}",
                     format!("{:?}", g.kind).to_ascii_lowercase(),
-                    g.members.join(", "),
-                    g.default_member
-                        .as_ref()
-                        .map(|d| format!("  default={d}"))
-                        .unwrap_or_default()
+                    g.members.len(),
+                    if g.members.len() > 8 {
+                        format!(
+                            "{}, … (+{} more)",
+                            g.members[..8].join(", "),
+                            g.members.len() - 8
+                        )
+                    } else {
+                        g.members.join(", ")
+                    },
+                    path_note
                 );
             }
             if table.groups.is_empty() {
                 eprintln!("(no proxy groups)");
             }
+            eprintln!(
+                "leaves={}  policy-path proxies_added={}",
+                table.leaves.len(),
+                report.proxies_added
+            );
             Ok(ExitCode::SUCCESS)
         }
     }

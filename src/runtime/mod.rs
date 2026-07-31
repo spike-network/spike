@@ -5,6 +5,7 @@ mod group;
 mod inbound;
 mod outbound;
 mod policy;
+mod policy_path;
 mod router;
 mod ss;
 mod stream;
@@ -12,4 +13,5 @@ mod trojan;
 
 pub use engine::{run, RunOptions};
 pub use group::PolicyEngine;
-pub use policy::{GroupDef, GroupKind, PolicyTable};
+pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
+pub use policy_path::PolicyPathLoadOptions;

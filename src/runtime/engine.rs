@@ -37,7 +37,28 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
 
-    let table = PolicyTable::from_profile(&profile)?;
+    let mut table = PolicyTable::from_profile(&profile)?;
+    let load_opts = crate::runtime::policy_path::PolicyPathLoadOptions {
+        base_dir: base_dir.clone(),
+        ..Default::default()
+    };
+    let report = table
+        .load_policy_paths(&profile, load_opts)
+        .await
+        .context("load policy-path")?;
+    for s in &report.sources {
+        info!(%s, "policy-path");
+    }
+    for e in &report.errors {
+        error!(%e, "policy-path error");
+    }
+    info!(
+        groups = report.groups_loaded,
+        proxies = report.proxies_added,
+        skipped = report.skipped_lines,
+        "policy-path load finished"
+    );
+
     let engine = PolicyEngine::new(table);
     for (g, m) in &opts.selects {
         engine

@@ -16,6 +16,10 @@ pub enum Outbound {
         port: u16,
         username: Option<String>,
         password: Option<String>,
+        /// When true, connect to the proxy with TLS (Surge `https` type).
+        tls: bool,
+        sni: Option<String>,
+        skip_cert_verify: bool,
     },
     Socks5 {
         server: String,
@@ -54,41 +58,42 @@ pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> R
             port,
             username,
             password,
+            tls,
+            sni,
+            skip_cert_verify,
         } => {
-            let mut stream = TcpStream::connect((server.as_str(), *port))
+            let tcp = TcpStream::connect((server.as_str(), *port))
                 .await
-                .with_context(|| format!("HTTP proxy connect {server}:{port}"))?;
-            let mut req = format!(
-                "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
-            );
-            if let (Some(u), Some(p)) = (username, password) {
-                let token = base64_encode(&format!("{u}:{p}"));
-                req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+                .with_context(|| format!("HTTP(S) proxy connect {server}:{port}"))?;
+            if *tls {
+                let mut tls_stream = crate::runtime::trojan::wrap_tls(
+                    tcp,
+                    sni.as_deref().unwrap_or(server),
+                    *skip_cert_verify,
+                )
+                .await
+                .with_context(|| format!("TLS to https proxy {server}"))?;
+                http_connect_handshake(
+                    &mut tls_stream,
+                    target_host,
+                    target_port,
+                    username.as_deref(),
+                    password.as_deref(),
+                )
+                .await?;
+                Ok(AnyStream::new(tls_stream))
+            } else {
+                let mut stream = tcp;
+                http_connect_handshake(
+                    &mut stream,
+                    target_host,
+                    target_port,
+                    username.as_deref(),
+                    password.as_deref(),
+                )
+                .await?;
+                Ok(AnyStream::new(stream))
             }
-            req.push_str("\r\n");
-            stream.write_all(req.as_bytes()).await?;
-
-            let mut buf = [0u8; 8192];
-            let mut n = 0usize;
-            loop {
-                let read = stream.read(&mut buf[n..]).await?;
-                if read == 0 {
-                    bail!("HTTP proxy closed during CONNECT");
-                }
-                n += read;
-                if let Some(pos) = find_double_crlf(&buf[..n]) {
-                    let head = std::str::from_utf8(&buf[..pos]).unwrap_or("");
-                    let status = head.lines().next().unwrap_or("");
-                    if !status.contains(" 200") {
-                        bail!("HTTP proxy CONNECT failed: {status}");
-                    }
-                    break;
-                }
-                if n == buf.len() {
-                    bail!("HTTP proxy CONNECT response too large");
-                }
-            }
-            Ok(AnyStream::new(stream))
         }
         Outbound::Socks5 {
             server,
@@ -128,6 +133,49 @@ pub async fn dial(outbound: &Outbound, target_host: &str, target_port: u16) -> R
             .await
         }
     }
+}
+
+async fn http_connect_handshake<S>(
+    stream: &mut S,
+    target_host: &str,
+    target_port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<()>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let mut req = format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
+    );
+    if let (Some(u), Some(p)) = (username, password) {
+        let token = base64_encode(&format!("{u}:{p}"));
+        req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+
+    let mut buf = [0u8; 8192];
+    let mut n = 0usize;
+    loop {
+        let read = stream.read(&mut buf[n..]).await?;
+        if read == 0 {
+            bail!("HTTP proxy closed during CONNECT");
+        }
+        n += read;
+        if let Some(pos) = find_double_crlf(&buf[..n]) {
+            let head = std::str::from_utf8(&buf[..pos]).unwrap_or("");
+            let status = head.lines().next().unwrap_or("");
+            if !status.contains(" 200") {
+                bail!("HTTP proxy CONNECT failed: {status}");
+            }
+            break;
+        }
+        if n == buf.len() {
+            bail!("HTTP proxy CONNECT response too large");
+        }
+    }
+    Ok(())
 }
 
 async fn socks5_handshake(

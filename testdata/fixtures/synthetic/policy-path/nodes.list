@@ -1,0 +1,3 @@
+# test list
+NodeA=http,127.0.0.1,9,user,pass
+NodeB = socks5, 127.0.0.1, 10
