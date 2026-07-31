@@ -47,6 +47,15 @@ enum Commands {
         /// Treat unknown sections as errors
         #[arg(long)]
         strict: bool,
+        /// Treat unknown [General] keys as errors
+        #[arg(long)]
+        strict_general: bool,
+        /// Treat invalid [General] values as errors
+        #[arg(long)]
+        strict_general_values: bool,
+        /// Skip [General] key whitelist checks
+        #[arg(long)]
+        no_general_check: bool,
         /// Print AST JSON after a successful check
         #[arg(long)]
         dump: bool,
@@ -86,6 +95,9 @@ fn run() -> Result<ExitCode> {
             no_includes,
             require_final,
             strict,
+            strict_general,
+            strict_general_values,
+            no_general_check,
             dump,
         } => {
             let opts = ParseOptions {
@@ -103,6 +115,9 @@ fn run() -> Result<ExitCode> {
             let vopts = ValidateOptions {
                 strict_unknown_sections: strict,
                 require_final,
+                check_general_keys: !no_general_check,
+                strict_general_keys: strict_general,
+                strict_general_values,
                 ..Default::default()
             };
             let report = validate(&profile, &vopts);

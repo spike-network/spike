@@ -302,3 +302,55 @@ fn fixture_tree_present() {
     assert!(Path::new(&fixtures_root().join("official/MANIFEST.json")).is_file());
     assert!(Path::new(&fixtures_root().join("official/composed/quick-start.conf")).is_file());
 }
+
+#[test]
+fn unknown_general_key_warns() {
+    let path = fixtures_root().join("synthetic/unknown-general-key.conf");
+    let profile = parse_file(&path, &parse_opts()).unwrap();
+    let report = validate(&profile, &ValidateOptions::default());
+    assert!(report.ok(), "unknown general keys are warnings by default");
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("this-key-does-not-exist")));
+}
+
+#[test]
+fn bad_general_value_can_be_strict() {
+    let path = fixtures_root().join("synthetic/bad-general-value.conf");
+    let profile = parse_file(&path, &parse_opts()).unwrap();
+    let report = validate(
+        &profile,
+        &ValidateOptions {
+            strict_general_values: true,
+            ..Default::default()
+        },
+    );
+    assert!(!report.ok());
+    assert!(report.error_count >= 3);
+}
+
+#[test]
+fn official_composed_general_keys_known() {
+    // Official composed fixtures should not emit unknown-general-key warnings.
+    let dir = fixtures_root().join("official/composed");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("conf") {
+            continue;
+        }
+        let profile = parse_file(&path, &parse_opts()).unwrap();
+        let report = validate(&profile, &ValidateOptions::default());
+        let unknown: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.contains("unknown [General] key"))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "{} has unknown general keys: {:?}",
+            path.display(),
+            unknown
+        );
+    }
+}

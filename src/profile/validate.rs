@@ -1,45 +1,9 @@
 //! Structural validation for parsed Surge profiles.
 
 use crate::profile::ast::{Entry, Profile, SectionKind};
-use serde::Serialize;
+use crate::profile::diag::{Diagnostic, Severity, ValidationReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-
-/// Diagnostic severity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Severity {
-    Error,
-    Warning,
-    Info,
-}
-
-/// One validation finding.
-#[derive(Debug, Clone, Serialize)]
-pub struct Diagnostic {
-    pub severity: Severity,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub section: Option<String>,
-}
-
-/// Validation result.
-#[derive(Debug, Clone, Serialize)]
-pub struct ValidationReport {
-    pub diagnostics: Vec<Diagnostic>,
-    pub error_count: usize,
-    pub warning_count: usize,
-}
-
-impl ValidationReport {
-    pub fn ok(&self) -> bool {
-        self.error_count == 0
-    }
-}
 
 /// Options for validation strictness.
 #[derive(Debug, Clone)]
@@ -54,6 +18,12 @@ pub struct ValidateOptions {
     pub check_rule_policies: bool,
     /// Proxy group member references must resolve (default: true).
     pub check_group_members: bool,
+    /// Validate `[General]` keys against the whitelist (default: true).
+    pub check_general_keys: bool,
+    /// Unknown General keys are errors instead of warnings.
+    pub strict_general_keys: bool,
+    /// Invalid General values are errors instead of warnings.
+    pub strict_general_values: bool,
 }
 
 impl Default for ValidateOptions {
@@ -64,6 +34,9 @@ impl Default for ValidateOptions {
             unique_policy_names: true,
             check_rule_policies: true,
             check_group_members: true,
+            check_general_keys: true,
+            strict_general_keys: false,
+            strict_general_values: false,
         }
     }
 }
@@ -71,6 +44,15 @@ impl Default for ValidateOptions {
 /// Validate a profile and return diagnostics.
 pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationReport {
     let mut diags = Vec::new();
+
+    // [General] key whitelist + value shape
+    if options.check_general_keys {
+        diags.extend(crate::profile::general::validate_general_keys(
+            profile,
+            options.strict_general_keys,
+            options.strict_general_values,
+        ));
+    }
 
     // Unknown sections
     for section in &profile.sections {
@@ -286,20 +268,7 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
         });
     }
 
-    let error_count = diags
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .count();
-    let warning_count = diags
-        .iter()
-        .filter(|d| d.severity == Severity::Warning)
-        .count();
-
-    ValidationReport {
-        diagnostics: diags,
-        error_count,
-        warning_count,
-    }
+    ValidationReport::from_diagnostics(diags)
 }
 
 fn check_unique_named(diags: &mut Vec<Diagnostic>, profile: &Profile, section_name: &str) {
