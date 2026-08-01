@@ -167,33 +167,38 @@ fn validate_remote_url(raw: &str) -> Result<reqwest::Url> {
 
 fn remote_url_allowed(url: &reqwest::Url) -> bool {
     match url.scheme() {
-        "https" => true,
-        "http" => url.host_str().is_some_and(is_local_http_host),
+        "https" | "http" => url.host_str().is_some_and(allowed_host),
         _ => false,
     }
 }
 
-fn is_local_http_host(host: &str) -> bool {
+fn allowed_host(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host);
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => is_local_v4(ip),
-        Ok(IpAddr::V6(ip)) => is_local_v6(ip),
-        Err(_) => false,
+        Ok(IpAddr::V4(ip)) => !is_dangerous_v4(ip),
+        Ok(IpAddr::V6(ip)) => !is_dangerous_v6(ip),
+        // Hostnames are allowed; DNS-rebinding protection would require
+        // resolved-IP checks at connect time (out of scope here).
+        Err(_) => true,
     }
 }
 
-fn is_local_v4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || ip.is_private()
+fn is_dangerous_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.octets() == [169, 254, 169, 254] // cloud metadata
 }
 
-fn is_local_v6(ip: Ipv6Addr) -> bool {
-    ip.is_loopback() || (ip.segments()[0] & 0xfe00 == 0xfc00)
+fn is_dangerous_v6(ip: Ipv6Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (ip.segments()[0] & 0xfe00 == 0xfc00) // ULA
+        || (ip.segments()[0] & 0xffc0 == 0xfe80) // link-local
 }
 
 async fn fetch_remote_text(
