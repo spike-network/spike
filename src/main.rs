@@ -9,9 +9,9 @@ use spike_core::runtime::{
     ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest, ControlGroups,
     ControlReload, ControlStatus, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
     DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-    DirectoryOverrides, EffectiveConfigOptions, LogFormat, ProxyAuth, RunOptions,
-    RuntimeDirectories, RuntimeLimits, effective_config, load_profile_with_cache,
-    run as runtime_run,
+    DirectoryOverrides, DoctorOptions, DoctorReport, EffectiveConfigOptions, LogFormat, ProxyAuth,
+    RunOptions, RuntimeDirectories, RuntimeLimits, doctor, effective_config,
+    load_profile_with_cache, run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -104,6 +104,33 @@ enum Commands {
         /// How partial runtime capabilities affect diagnostics and the exit code
         #[arg(long, value_enum, default_value_t = CompatPartialPolicy::Ignore)]
         compat_partial: CompatPartialPolicy,
+    },
+    /// Diagnose local prerequisites for a Linux runtime deployment
+    Doctor {
+        /// Profile to validate; omit to inspect host prerequisites with defaults
+        #[arg(short = 'f', long = "file")]
+        file: Option<PathBuf>,
+        /// Listen address (default 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        listen: String,
+        /// Mixed port override
+        #[arg(long)]
+        mixed_port: Option<u16>,
+        /// HTTP proxy port override
+        #[arg(long)]
+        http_port: Option<u16>,
+        /// SOCKS5 port override
+        #[arg(long)]
+        socks_port: Option<u16>,
+        /// Control API port override
+        #[arg(long)]
+        api_port: Option<u16>,
+        /// Require TUN, forwarding, capability, ip, and nft gateway prerequisites
+        #[arg(long)]
+        gateway: bool,
+        /// Print the stable diagnostic report as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Print the redacted effective runtime configuration as JSON
     Effective {
@@ -532,6 +559,7 @@ fn run() -> Result<ExitCode> {
             no_includes,
             keep_comments,
         } => {
+            directories.validate_for_profile(&file)?;
             let opts = ParseOptions {
                 expand_includes: !no_includes,
                 keep_comments,
@@ -557,6 +585,7 @@ fn run() -> Result<ExitCode> {
             compat_strict,
             compat_partial,
         } => {
+            directories.validate_for_profile(&file)?;
             let opts = ParseOptions {
                 expand_includes: !no_includes,
                 ..Default::default()
@@ -631,6 +660,38 @@ fn run() -> Result<ExitCode> {
                 Ok(ExitCode::from(1))
             }
         }
+        Commands::Doctor {
+            file,
+            listen,
+            mixed_port,
+            http_port,
+            socks_port,
+            api_port,
+            gateway,
+            json,
+        } => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            let report = runtime.block_on(doctor(DoctorOptions {
+                profile: file,
+                directories,
+                listen,
+                mixed_port,
+                http_port,
+                socks_port,
+                api_port,
+                gateway,
+            }));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_doctor_report(&report);
+            }
+            Ok(if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
         Commands::Effective {
             file,
             listen,
@@ -642,6 +703,7 @@ fn run() -> Result<ExitCode> {
             limits,
             selects,
         } => {
+            directories.validate_for_profile(&file)?;
             let profile = load_profile_sync(
                 &file,
                 &ParseOptions {
@@ -918,6 +980,37 @@ fn run_dns_command(command: DnsCmd) -> Result<ExitCode> {
     }
 }
 
+fn print_doctor_report(report: &DoctorReport) {
+    let outcome = if report.summary.failures > 0 {
+        "FAILED"
+    } else if report.summary.warnings > 0 {
+        "WARNING"
+    } else {
+        "OK"
+    };
+    println!(
+        "doctor: {outcome} (pass={} warning={} fail={} skipped={})",
+        report.summary.passed,
+        report.summary.warnings,
+        report.summary.failures,
+        report.summary.skipped
+    );
+    for check in &report.checks {
+        println!(
+            "[{}] {}: {}",
+            check.status.as_str().to_ascii_uppercase(),
+            check.id,
+            check.summary
+        );
+        for detail in &check.details {
+            println!("  detail: {detail}");
+        }
+        for remediation in &check.remediation {
+            println!("  fix: {remediation}");
+        }
+    }
+}
+
 fn print_control_connections(connections: &ControlConnections) {
     println!("sequence: {}", connections.sequence);
     println!("live: {}", connections.live.len());
@@ -1015,6 +1108,7 @@ fn list_profile_groups(
     json: bool,
     directories: &RuntimeDirectories,
 ) -> Result<ExitCode> {
+    directories.validate_for_profile(&file)?;
     let runtime = tokio::runtime::Runtime::new()?;
     let profile = runtime.block_on(load_profile_with_cache(
         &file,

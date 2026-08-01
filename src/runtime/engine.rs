@@ -56,6 +56,7 @@ struct DrainStats {
 
 pub async fn run(opts: RunOptions) -> Result<()> {
     opts.limits.validate()?;
+    opts.directories.validate_for_profile(&opts.profile)?;
     opts.directories.prepare()?;
     // Initial load (also sets up tracing)
     let selection_store = SelectionStore::open(&opts.profile, &opts.directories.state_dir).await;

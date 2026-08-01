@@ -31,12 +31,33 @@ impl RuntimeDirectories {
     }
 
     pub(crate) fn prepare(&self) -> Result<()> {
-        ensure_writable_directory(&self.cache_dir)
+        probe_writable_directory(&self.cache_dir)
             .with_context(|| format!("prepare cache directory {}", self.cache_dir.display()))?;
-        ensure_writable_directory(&self.state_dir)
+        probe_writable_directory(&self.state_dir)
             .with_context(|| format!("prepare state directory {}", self.state_dir.display()))?;
-        ensure_writable_directory(&self.runtime_dir)
+        probe_writable_directory(&self.runtime_dir)
             .with_context(|| format!("prepare runtime directory {}", self.runtime_dir.display()))
+    }
+
+    pub fn validate_for_profile(&self, profile: &Path) -> Result<()> {
+        let parent = profile
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let profile_dir = absolute_or_canonical(parent)?;
+        for (kind, path) in [
+            ("cache", &self.cache_dir),
+            ("state", &self.state_dir),
+            ("runtime", &self.runtime_dir),
+        ] {
+            if absolute_or_canonical(path)? == profile_dir {
+                bail!(
+                    "{kind} directory must not be the Profile directory: {}",
+                    profile_dir.display()
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -149,7 +170,7 @@ pub(crate) fn ensure_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_writable_directory(path: &Path) -> Result<()> {
+pub(crate) fn probe_writable_directory(path: &Path) -> Result<()> {
     ensure_private_directory(path)?;
     let probe = path.join(format!(
         ".spike-write-probe-{}-{:016x}",
@@ -169,6 +190,44 @@ fn ensure_writable_directory(path: &Path) -> Result<()> {
     drop(file);
     std::fs::remove_file(&probe)
         .with_context(|| format!("remove writability probe {}", probe.display()))
+}
+
+fn absolute_or_canonical(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolve current directory")?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut existing = normalized.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        if let Ok(mut canonical) = std::fs::canonicalize(existing) {
+            for component in suffix.iter().rev() {
+                canonical.push(component);
+            }
+            return Ok(canonical);
+        }
+        let Some(name) = existing.file_name() else {
+            return Ok(normalized);
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Ok(normalized);
+        };
+        existing = parent;
+    }
 }
 
 #[cfg(test)]
@@ -224,5 +283,22 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_directories_must_not_equal_profile_directory() {
+        let root = temp_path("profile-tree");
+        let profile = root.join("config").join("Profile.conf");
+        let directories = RuntimeDirectories {
+            cache_dir: root.join("config"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("runtime"),
+        };
+        let error = directories.validate_for_profile(&profile).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must not be the Profile directory")
+        );
     }
 }

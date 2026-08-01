@@ -8,6 +8,7 @@ mod control;
 mod control_client;
 mod directories;
 mod dns;
+mod doctor;
 mod effective;
 mod engine;
 mod gecko;
@@ -54,6 +55,10 @@ pub use control_client::{
     ControlProviderRefresh, ControlReload, ControlStatus,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
+pub use doctor::{
+    DOCTOR_SCHEMA_VERSION, DoctorCheck, DoctorOptions, DoctorReport, DoctorStatus, DoctorSummary,
+    doctor,
+};
 pub use effective::{
     EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDirectories,
     EffectiveDns, EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,
