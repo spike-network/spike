@@ -4,9 +4,13 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::{InboundCtx, base_meta, resolve_policy_meta};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
+use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
@@ -37,15 +41,26 @@ pub async fn handle_http(
     let header_text = std::str::from_utf8(header_bytes).context("HTTP headers not utf-8")?;
     let mut lines = header_text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_ascii_uppercase();
-    let target = parts.next().unwrap_or("").to_string();
-    let version = parts.next().unwrap_or("HTTP/1.1");
+    let (method, target, version) = match parse_request_line(request_line) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            warn!(%peer, error = %e, "invalid HTTP request line");
+            write_empty_response(&mut client, 400, "Bad Request").await?;
+            return Ok(());
+        }
+    };
 
-    // Collect remaining header lines (need auth check before consuming).
     let header_lines: Vec<&str> = lines.collect();
+    let headers = match parse_request_headers(&header_lines) {
+        Ok(headers) => headers,
+        Err(e) => {
+            warn!(%peer, error = %e, "invalid HTTP request headers");
+            write_empty_response(&mut client, 400, "Bad Request").await?;
+            return Ok(());
+        }
+    };
     if let Some((user, pass)) = &ctx.http_proxy_auth
-        && !proxy_basic_ok(&header_lines, user, pass)
+        && !proxy_basic_ok(&headers.fields, user, pass)
     {
         client
             .write_all(
@@ -56,16 +71,17 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             .await?;
         return Ok(());
     }
-    if method == "CONNECT" {
+    if method.eq_ignore_ascii_case("CONNECT") {
+        if !matches!(
+            headers.body,
+            RequestBodyKind::None | RequestBodyKind::ContentLength(0)
+        ) {
+            write_empty_response(&mut client, 400, "Bad Request").await?;
+            return Ok(());
+        }
         let (host, port) = split_host_port(&target, 443)?;
         let mut meta = base_meta(peer, &host, port, "HTTPS");
-        for line in &header_lines {
-            if let Some(rest) = line.split_once(':')
-                && rest.0.eq_ignore_ascii_case("user-agent")
-            {
-                meta.user_agent = Some(rest.1.trim().to_string());
-            }
-        }
+        meta.user_agent = headers.first_value("user-agent").map(str::to_string);
         let policy_name =
             resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
         let cid = conn_log
@@ -91,12 +107,17 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             return Ok(());
         }
         match engine.dial(&policy_name, &host, port).await {
-            Ok(remote) => {
+            Ok(mut remote) => {
                 client
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await?;
-                let _ = rest;
-                let r = relay(client, remote).await;
+                let r = async {
+                    if !rest.is_empty() {
+                        remote.write_all(&rest).await?;
+                    }
+                    relay(client, remote).await
+                }
+                .await;
                 conn_log
                     .finish(cid, r.is_ok(), r.as_ref().err().map(|e| e.to_string()))
                     .await;
@@ -120,7 +141,23 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         return Ok(());
     }
 
-    let (host, port, path) = parse_absolute_url(&target)?;
+    if headers.upgrade_requested {
+        write_empty_response(&mut client, 501, "Not Implemented").await?;
+        return Ok(());
+    }
+    if version == "HTTP/1.0" && headers.body == RequestBodyKind::Chunked {
+        write_empty_response(&mut client, 400, "Bad Request").await?;
+        return Ok(());
+    }
+
+    let (host, port, path) = match parse_absolute_url(&target) {
+        Ok(parts) => parts,
+        Err(e) => {
+            warn!(%peer, error = %e, "invalid absolute HTTP target");
+            write_empty_response(&mut client, 400, "Bad Request").await?;
+            return Ok(());
+        }
+    };
     let mut meta = base_meta(
         peer,
         &host,
@@ -128,13 +165,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         if port == 443 { "HTTPS" } else { "HTTP" },
     );
     meta.url = Some(target.clone());
-    for line in header_text.split("\r\n").skip(1) {
-        if let Some(rest) = line.split_once(':')
-            && rest.0.eq_ignore_ascii_case("user-agent")
-        {
-            meta.user_agent = Some(rest.1.trim().to_string());
-        }
-    }
+    meta.user_agent = headers.first_value("user-agent").map(str::to_string);
     let policy_name =
         resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
     let cid = conn_log
@@ -162,49 +193,26 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     }
     match engine.dial(&policy_name, &host, port).await {
         Ok(mut remote) => {
-            let mut out = format!("{method} {path} {version}\r\n");
-            let mut has_host = false;
-            let full_headers = ctx.general.preserve_http_headers(&host, port);
-            for line in &header_lines {
-                if line.is_empty() {
-                    continue;
+            let out = build_origin_request_head(&method, &path, &version, &host, port, &headers);
+            let r: Result<()> = async {
+                remote.write_all(out.as_bytes()).await?;
+                if headers.expect_continue && headers.body.has_body() {
+                    client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                 }
-                let lower = line.to_ascii_lowercase();
-                // Hop-by-hop headers stripped unless full-header-mode.
-                if !full_headers
-                    && (lower.starts_with("proxy-connection:")
-                        || lower.starts_with("proxy-authorization:")
-                        || lower.starts_with("connection:")
-                        || lower.starts_with("keep-alive:")
-                        || lower.starts_with("transfer-encoding:")
-                        || lower.starts_with("te:")
-                        || lower.starts_with("trailer:")
-                        || lower.starts_with("upgrade:"))
-                {
-                    continue;
+                match headers.body {
+                    RequestBodyKind::None => {}
+                    RequestBodyKind::ContentLength(length) => {
+                        forward_content_length(&mut client, &mut remote, &rest, length).await?;
+                    }
+                    RequestBodyKind::Chunked => {
+                        forward_chunked_body(&mut client, &mut remote, rest).await?;
+                    }
                 }
-                if lower.starts_with("host:") {
-                    has_host = true;
-                }
-                out.push_str(line);
-                out.push_str("\r\n");
+                remote.shutdown().await?;
+                tokio::io::copy(&mut remote, &mut client).await?;
+                Ok(())
             }
-            if !has_host {
-                if port == 80 {
-                    out.push_str(&format!("Host: {host}\r\n"));
-                } else {
-                    out.push_str(&format!("Host: {host}:{port}\r\n"));
-                }
-            }
-            out.push_str("\r\n");
-            if let Err(e) = remote.write_all(out.as_bytes()).await {
-                conn_log.finish(cid, false, Some(e.to_string())).await;
-                return Err(e.into());
-            }
-            if !rest.is_empty() {
-                let _ = remote.write_all(&rest).await;
-            }
-            let r = relay(client, remote).await;
+            .await;
             conn_log
                 .finish(cid, r.is_ok(), r.as_ref().err().map(|e| e.to_string()))
                 .await;
@@ -228,6 +236,399 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+struct HeaderField {
+    name: String,
+    value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestBodyKind {
+    None,
+    ContentLength(u64),
+    Chunked,
+}
+
+impl RequestBodyKind {
+    fn has_body(self) -> bool {
+        !matches!(self, Self::None | Self::ContentLength(0))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedRequestHeaders {
+    fields: Vec<HeaderField>,
+    body: RequestBodyKind,
+    expect_continue: bool,
+    upgrade_requested: bool,
+    connection_tokens: HashSet<String>,
+}
+
+impl ParsedRequestHeaders {
+    fn first_value(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|field| field.name.eq_ignore_ascii_case(name))
+            .map(|field| field.value.as_str())
+    }
+}
+
+fn parse_request_line(line: &str) -> Result<(String, String, String)> {
+    let mut parts = line.split_whitespace();
+    let method = parts.next().context("missing HTTP method")?;
+    let target = parts.next().context("missing HTTP request target")?;
+    let version = parts.next().context("missing HTTP version")?;
+    if parts.next().is_some() {
+        bail!("too many fields in HTTP request line");
+    }
+    if !is_http_token(method) {
+        bail!("invalid HTTP method");
+    }
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        bail!("unsupported HTTP version `{version}`");
+    }
+    Ok((method.to_string(), target.to_string(), version.to_string()))
+}
+
+fn parse_request_headers(lines: &[&str]) -> Result<ParsedRequestHeaders> {
+    if lines.len() > 256 {
+        bail!("too many HTTP headers");
+    }
+    let mut fields = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        fields.push(parse_header_field(line)?);
+    }
+
+    let content_lengths: Vec<&str> = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("content-length"))
+        .map(|field| field.value.as_str())
+        .collect();
+    if content_lengths.len() > 1 {
+        bail!("multiple Content-Length headers are not accepted");
+    }
+    let content_length = content_lengths
+        .first()
+        .map(|raw| {
+            if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                bail!("invalid Content-Length");
+            }
+            raw.parse::<u64>().context("Content-Length out of range")
+        })
+        .transpose()?;
+
+    let transfer_encodings: Vec<&str> = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|field| field.value.as_str())
+        .collect();
+    if transfer_encodings.len() > 1 {
+        bail!("multiple Transfer-Encoding headers are not accepted");
+    }
+    let chunked = match transfer_encodings.first() {
+        Some(value) if value.eq_ignore_ascii_case("chunked") => true,
+        Some(_) => bail!("unsupported Transfer-Encoding"),
+        None => false,
+    };
+    if content_length.is_some() && chunked {
+        bail!("Content-Length and Transfer-Encoding cannot be combined");
+    }
+    let body = if chunked {
+        RequestBodyKind::Chunked
+    } else if let Some(length) = content_length {
+        RequestBodyKind::ContentLength(length)
+    } else {
+        RequestBodyKind::None
+    };
+
+    if body != RequestBodyKind::Chunked
+        && fields
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("trailer"))
+    {
+        bail!("Trailer requires chunked Transfer-Encoding");
+    }
+
+    let mut connection_tokens = HashSet::new();
+    for field in fields.iter().filter(|field| {
+        field.name.eq_ignore_ascii_case("connection")
+            || field.name.eq_ignore_ascii_case("proxy-connection")
+    }) {
+        for token in field.value.split(',') {
+            let token = token.trim();
+            if !is_http_token(token) {
+                bail!("invalid Connection header token");
+            }
+            connection_tokens.insert(token.to_ascii_lowercase());
+        }
+    }
+
+    let expect_values: Vec<&str> = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("expect"))
+        .map(|field| field.value.as_str())
+        .collect();
+    if expect_values
+        .iter()
+        .any(|value| !value.eq_ignore_ascii_case("100-continue"))
+    {
+        bail!("unsupported Expect header");
+    }
+    let expect_continue = !expect_values.is_empty();
+    let upgrade_requested = connection_tokens.contains("upgrade")
+        || fields
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("upgrade"));
+
+    Ok(ParsedRequestHeaders {
+        fields,
+        body,
+        expect_continue,
+        upgrade_requested,
+        connection_tokens,
+    })
+}
+
+fn parse_header_field(line: &str) -> Result<HeaderField> {
+    if line.starts_with([' ', '\t']) {
+        bail!("obsolete folded HTTP header");
+    }
+    let (name, raw_value) = line.split_once(':').context("malformed HTTP header")?;
+    if !is_http_token(name) {
+        bail!("invalid HTTP header name");
+    }
+    let value = raw_value.trim().to_string();
+    if value
+        .bytes()
+        .any(|byte| (byte < b' ' && byte != b'\t') || byte == 0x7f)
+    {
+        bail!("invalid control byte in HTTP header value");
+    }
+    Ok(HeaderField {
+        name: name.to_string(),
+        value,
+    })
+}
+
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn build_origin_request_head(
+    method: &str,
+    path: &str,
+    version: &str,
+    host: &str,
+    port: u16,
+    headers: &ParsedRequestHeaders,
+) -> String {
+    let mut out = format!("{method} {path} {version}\r\n");
+    for field in &headers.fields {
+        let name = field.name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "proxy-connection"
+                | "proxy-authorization"
+                | "connection"
+                | "keep-alive"
+                | "te"
+                | "upgrade"
+                | "expect"
+        ) || headers.connection_tokens.contains(&name)
+        {
+            continue;
+        }
+        out.push_str(&field.name);
+        out.push_str(": ");
+        out.push_str(&field.value);
+        out.push_str("\r\n");
+    }
+    out.push_str("Host: ");
+    out.push_str(&host_header_value(host, port));
+    out.push_str("\r\n");
+    match headers.body {
+        RequestBodyKind::None => {}
+        RequestBodyKind::ContentLength(length) => {
+            out.push_str(&format!("Content-Length: {length}\r\n"));
+        }
+        RequestBodyKind::Chunked => out.push_str("Transfer-Encoding: chunked\r\n"),
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out
+}
+
+fn host_header_value(host: &str, port: u16) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == 80 {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+async fn forward_content_length<R, W>(
+    client: &mut R,
+    remote: &mut W,
+    initial: &[u8],
+    length: u64,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let initial_len = initial
+        .len()
+        .min(usize::try_from(length).unwrap_or(usize::MAX));
+    remote.write_all(&initial[..initial_len]).await?;
+    let remaining = length - initial_len as u64;
+    let copied = tokio::io::copy(&mut (&mut *client).take(remaining), remote).await?;
+    if copied != remaining {
+        bail!("client closed before Content-Length body completed");
+    }
+    Ok(())
+}
+
+async fn forward_chunked_body<R, W>(client: &mut R, remote: &mut W, initial: Vec<u8>) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    const MAX_CHUNK_LINE: usize = 8 * 1024;
+    const MAX_TRAILER_BYTES: usize = 64 * 1024;
+    const MAX_TRAILER_FIELDS: usize = 256;
+
+    let mut reader = BufReader::new(Cursor::new(initial).chain(client));
+    loop {
+        let line = read_crlf_line(&mut reader, MAX_CHUNK_LINE).await?;
+        let line_text = std::str::from_utf8(&line).context("chunk line is not UTF-8")?;
+        let size_text = line_text
+            .split_once(';')
+            .map_or(line_text, |(size, _)| size);
+        let size_text = size_text.trim();
+        if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("invalid chunk size");
+        }
+        let size = u64::from_str_radix(size_text, 16).context("chunk size out of range")?;
+        remote.write_all(format!("{size:x}\r\n").as_bytes()).await?;
+
+        if size == 0 {
+            let mut trailer_bytes = 0usize;
+            let mut trailer_fields = 0usize;
+            loop {
+                let trailer = read_crlf_line(&mut reader, MAX_CHUNK_LINE).await?;
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                if trailer_bytes > MAX_TRAILER_BYTES {
+                    bail!("HTTP chunk trailers too large");
+                }
+                if trailer.is_empty() {
+                    remote.write_all(b"\r\n").await?;
+                    return Ok(());
+                }
+                trailer_fields += 1;
+                if trailer_fields > MAX_TRAILER_FIELDS {
+                    bail!("too many HTTP chunk trailers");
+                }
+                let trailer_text =
+                    std::str::from_utf8(&trailer).context("chunk trailer is not UTF-8")?;
+                let field = parse_header_field(trailer_text)?;
+                if matches!(
+                    field.name.to_ascii_lowercase().as_str(),
+                    "content-length"
+                        | "transfer-encoding"
+                        | "host"
+                        | "connection"
+                        | "proxy-connection"
+                ) {
+                    bail!("prohibited chunk trailer `{}`", field.name);
+                }
+                remote.write_all(&trailer).await?;
+                remote.write_all(b"\r\n").await?;
+            }
+        }
+
+        let copied = tokio::io::copy(&mut (&mut reader).take(size), remote).await?;
+        if copied != size {
+            bail!("client closed before chunk completed");
+        }
+        let mut terminator = [0u8; 2];
+        reader.read_exact(&mut terminator).await?;
+        if terminator != *b"\r\n" {
+            bail!("invalid chunk terminator");
+        }
+        remote.write_all(b"\r\n").await?;
+    }
+}
+
+async fn read_crlf_line<R>(reader: &mut R, max_len: usize) -> Result<Vec<u8>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            bail!("client closed before HTTP body completed");
+        }
+        if let Some(end) = available.iter().position(|byte| *byte == b'\n') {
+            let consumed = end + 1;
+            if line.len().saturating_add(consumed) > max_len {
+                bail!("HTTP chunk line too large");
+            }
+            line.extend_from_slice(&available[..consumed]);
+            reader.consume(consumed);
+            break;
+        }
+        if line.len().saturating_add(available.len()) > max_len {
+            bail!("HTTP chunk line too large");
+        }
+        let consumed = available.len();
+        line.extend_from_slice(available);
+        reader.consume(consumed);
+    }
+    if !line.ends_with(b"\r\n") {
+        bail!("HTTP body line must end with CRLF");
+    }
+    line.truncate(line.len() - 2);
+    Ok(line)
+}
+
+async fn write_empty_response(client: &mut TcpStream, status: u16, reason: &str) -> Result<()> {
+    let response =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    client.write_all(response.as_bytes()).await?;
+    Ok(())
+}
+
 async fn write_reject_response(
     client: &mut TcpStream,
     show_page: bool,
@@ -246,19 +647,15 @@ async fn write_reject_response(
     .await
 }
 
-fn proxy_basic_ok(headers: &[&str], user: &str, pass: &str) -> bool {
-    for line in headers {
-        let lower = line.to_ascii_lowercase();
-        if !lower.starts_with("proxy-authorization:") {
+fn proxy_basic_ok(headers: &[HeaderField], user: &str, pass: &str) -> bool {
+    for field in headers {
+        if !field.name.eq_ignore_ascii_case("proxy-authorization") {
             continue;
         }
-        let Some((_, orig)) = line.split_once(':') else {
-            continue;
-        };
-        let orig = orig.trim();
-        let Some(b64) = orig
+        let Some(b64) = field
+            .value
             .strip_prefix("Basic ")
-            .or_else(|| orig.strip_prefix("basic "))
+            .or_else(|| field.value.strip_prefix("basic "))
         else {
             continue;
         };
@@ -346,40 +743,169 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn split_host_port(target: &str, default_port: u16) -> Result<(String, u16)> {
-    if let Some(rest) = target.strip_prefix('[')
-        && let Some(end) = rest.find(']')
-    {
-        let host = rest[..end].to_string();
-        let port = if rest[end + 1..].starts_with(':') {
-            rest[end + 2..].parse().unwrap_or(default_port)
+    if target.contains('@') {
+        bail!("userinfo is not allowed in an HTTP authority");
+    }
+    let authority: http::uri::Authority = target.parse().context("invalid HTTP authority")?;
+    let explicit_port = if let Some(bracketed) = target.strip_prefix('[') {
+        let end = bracketed.find(']').context("unterminated IPv6 authority")?;
+        let suffix = &bracketed[end + 1..];
+        if suffix.is_empty() {
+            None
         } else {
-            default_port
-        };
-        return Ok((host, port));
+            Some(
+                suffix
+                    .strip_prefix(':')
+                    .context("invalid IPv6 authority suffix")?,
+            )
+        }
+    } else {
+        if target.bytes().filter(|byte| *byte == b':').count() > 1 {
+            bail!("IPv6 authorities must use brackets");
+        }
+        target.rsplit_once(':').map(|(_, port)| port)
+    };
+    let port = match explicit_port {
+        Some(raw) if !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()) => raw
+            .parse::<u16>()
+            .context("HTTP authority port is out of range")?,
+        Some(_) => bail!("invalid HTTP authority port"),
+        None => default_port,
+    };
+    let host = authority.host();
+    if host.is_empty() {
+        bail!("HTTP authority host is empty");
     }
-    if let Some((h, p)) = target.rsplit_once(':')
-        && !h.is_empty()
-        && p.chars().all(|c| c.is_ascii_digit())
-    {
-        return Ok((h.to_string(), p.parse().unwrap_or(default_port)));
-    }
-    Ok((target.to_string(), default_port))
+    Ok((host.to_string(), port))
 }
 
 fn parse_absolute_url(url: &str) -> Result<(String, u16, String)> {
-    let url = url.trim();
-    let (scheme, rest) = if let Some(r) = url.strip_prefix("http://") {
-        ("http", r)
-    } else if let Some(r) = url.strip_prefix("https://") {
-        ("https", r)
-    } else {
-        bail!("non-absolute HTTP URL not supported without Host parsing: {url}");
-    };
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let (host, port) = split_host_port(hostport, default_port)?;
-    Ok((host, port, path.to_string()))
+    let parsed = reqwest::Url::parse(url.trim()).context("invalid absolute HTTP URL")?;
+    if parsed.scheme() != "http" {
+        bail!("non-CONNECT proxy requests only support the `http` scheme");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("userinfo is not allowed in an HTTP request target");
+    }
+    if parsed.fragment().is_some() {
+        bail!("fragments are not allowed in an HTTP request target");
+    }
+    let host = parsed
+        .host_str()
+        .context("HTTP URL has no host")?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .context("HTTP URL has no port")?;
+    let mut path = parsed.path().to_string();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(query) = parsed.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    Ok((host, port, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_ambiguous_request_framing() {
+        assert!(
+            parse_request_headers(&["Content-Length: 4", "Transfer-Encoding: chunked"])
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be combined")
+        );
+        assert!(
+            parse_request_headers(&["Content-Length: 4", "Content-Length: 4"])
+                .unwrap_err()
+                .to_string()
+                .contains("multiple Content-Length")
+        );
+        assert!(
+            parse_request_headers(&["Transfer-Encoding: gzip, chunked"])
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported Transfer-Encoding")
+        );
+    }
+
+    #[test]
+    fn origin_head_rewrites_authority_and_hop_headers() {
+        let headers = parse_request_headers(&[
+            "Host: attacker.invalid",
+            "Proxy-Authorization: Basic c2VjcmV0",
+            "Connection: X-Hop, keep-alive",
+            "X-Hop: do-not-forward",
+            "Content-Length: 4",
+            "X-End-To-End: keep",
+        ])
+        .unwrap();
+        let head = build_origin_request_head(
+            "POST",
+            "/submit?x=1",
+            "HTTP/1.1",
+            "origin.example",
+            8080,
+            &headers,
+        );
+
+        assert!(head.starts_with("POST /submit?x=1 HTTP/1.1\r\n"));
+        assert!(head.contains("Host: origin.example:8080\r\n"));
+        assert!(head.contains("Content-Length: 4\r\n"));
+        assert!(head.contains("X-End-To-End: keep\r\n"));
+        assert!(head.ends_with("Connection: close\r\n\r\n"));
+        assert!(!head.contains("attacker.invalid"));
+        assert!(!head.contains("Proxy-Authorization"));
+        assert!(!head.contains("X-Hop"));
+    }
+
+    #[tokio::test]
+    async fn content_length_does_not_forward_a_following_request() {
+        let mut client = Cursor::new(b"cGET /second HTTP/1.1\r\n\r\n".to_vec());
+        let (mut remote_writer, mut remote_reader) = tokio::io::duplex(64);
+
+        forward_content_length(&mut client, &mut remote_writer, b"ab", 3)
+            .await
+            .unwrap();
+        drop(remote_writer);
+        let mut forwarded = Vec::new();
+        remote_reader.read_to_end(&mut forwarded).await.unwrap();
+
+        assert_eq!(forwarded, b"abc");
+        assert_eq!(client.position(), 1);
+    }
+
+    #[tokio::test]
+    async fn chunked_body_stops_at_the_terminal_chunk() {
+        let initial =
+            b"4;ignored=yes\r\nWiki\r\n0\r\nX-Test: yes\r\n\r\nGET /second HTTP/1.1\r\n\r\n"
+                .to_vec();
+        let mut client = Cursor::new(Vec::<u8>::new());
+        let (mut remote_writer, mut remote_reader) = tokio::io::duplex(128);
+
+        forward_chunked_body(&mut client, &mut remote_writer, initial)
+            .await
+            .unwrap();
+        drop(remote_writer);
+        let mut forwarded = Vec::new();
+        remote_reader.read_to_end(&mut forwarded).await.unwrap();
+
+        assert_eq!(forwarded, b"4\r\nWiki\r\n0\r\nX-Test: yes\r\n\r\n");
+    }
+
+    #[test]
+    fn absolute_target_is_hardened_and_keeps_query() {
+        let (host, port, path) = parse_absolute_url("http://example.com?x=1").unwrap();
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 80);
+        assert_eq!(path, "/?x=1");
+        assert!(parse_absolute_url("https://example.com/").is_err());
+        assert!(parse_absolute_url("http://user@example.com/").is_err());
+        assert!(split_host_port("example.com:99999", 443).is_err());
+    }
 }
