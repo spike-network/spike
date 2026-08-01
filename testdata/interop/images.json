@@ -20,6 +20,11 @@
       "version": "0.0.2",
       "platform": "linux/amd64",
       "reference": "docker.io/liaohuqiu/simple-obfs:0.0.2@sha256:42fbe959637ded62b9f6a6ee92d3cf9dabb15aa6b4b94bf7d32ef2bd0ced7932"
+    },
+    "trojan-go": {
+      "version": "v0.10.6",
+      "platform": "linux/amd64",
+      "reference": "docker.io/p4gefau1t/trojan-go:v0.10.6@sha256:05d55cda063b218aa968086ff91b68c425fa59db1a890391136c56af06374e66"
     }
   }
 }

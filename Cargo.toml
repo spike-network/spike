@@ -18,6 +18,7 @@ default = []
 interop-tests = []
 interop-standard-proxy = ["interop-tests"]
 interop-shadowsocks = ["interop-tests"]
+interop-trojan = ["interop-tests"]
 
 [dependencies]
 anyhow = "1"

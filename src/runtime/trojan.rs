@@ -16,6 +16,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+const CONNECT: u8 = 0x01;
+const UDP_ASSOCIATE: u8 = 0x03;
+
 /// Shared TLS client wrap (also used by HTTPS proxy outbound).
 pub async fn wrap_tls(
     tcp: TcpStream,
@@ -81,14 +84,7 @@ pub async fn dial_trojan_over(
     target_host: &str,
     target_port: u16,
 ) -> Result<AnyStream> {
-    let mut header = Vec::with_capacity(128);
-    let hash = Sha224::digest(password.as_bytes());
-    header.extend_from_slice(hex::encode(hash).as_bytes());
-    header.extend_from_slice(b"\r\n");
-    header.push(0x01); // CONNECT
-    append_socks_addr(&mut header, target_host, target_port)?;
-    header.extend_from_slice(b"\r\n");
-
+    let header = request_header(password, CONNECT, target_host, target_port)?;
     stream.write_all(&header).await?;
     Ok(stream)
 }
@@ -120,16 +116,20 @@ pub async fn open_udp_tunnel(
             .context("trojan-udp websocket upgrade")?;
     }
 
-    // Auth + UDP ASSOCIATE (dummy address)
+    let header = request_header(password, UDP_ASSOCIATE, "0.0.0.0", 0)?;
+    stream.write_all(&header).await?;
+    Ok(stream)
+}
+
+fn request_header(password: &str, command: u8, host: &str, port: u16) -> Result<Vec<u8>> {
     let mut header = Vec::with_capacity(128);
     let hash = Sha224::digest(password.as_bytes());
     header.extend_from_slice(hex::encode(hash).as_bytes());
     header.extend_from_slice(b"\r\n");
-    header.push(0x02); // UDP ASSOCIATE
-    append_socks_addr(&mut header, "0.0.0.0", 0)?;
+    header.push(command);
+    append_socks_addr(&mut header, host, port)?;
     header.extend_from_slice(b"\r\n");
-    stream.write_all(&header).await?;
-    Ok(stream)
+    Ok(header)
 }
 
 /// Write one Trojan UDP frame.
@@ -363,5 +363,16 @@ mod tests {
     fn password_hash_length() {
         let hash = Sha224::digest(b"password");
         assert_eq!(hex::encode(hash).len(), 56);
+    }
+
+    #[test]
+    fn request_headers_use_trojan_command_codes() {
+        let connect = request_header("password", CONNECT, "origin.test", 80).unwrap();
+        let udp = request_header("password", UDP_ASSOCIATE, "0.0.0.0", 0).unwrap();
+
+        assert_eq!(&connect[56..59], b"\r\n\x01");
+        assert_eq!(&udp[56..59], b"\r\n\x03");
+        assert!(connect.ends_with(b"\x00P\r\n"));
+        assert!(udp.ends_with(b"\x00\x00\r\n"));
     }
 }
