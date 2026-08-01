@@ -21,6 +21,7 @@ const VER4: u8 = 0x04;
 const VER5: u8 = 0x05;
 const CMD_AUTH: u8 = 0x00;
 const CMD_CONNECT: u8 = 0x01;
+const CMD_PACKET: u8 = 0x02;
 const ADDR_DOMAIN: u8 = 0x00;
 const ADDR_IPV4: u8 = 0x01;
 const ADDR_IPV6: u8 = 0x02;
@@ -107,6 +108,168 @@ pub async fn dial_tuic(
         _conn: conn,
         _endpoint: endpoint,
     }))
+}
+
+/// One-shot TUIC UDP Packet over QUIC native datagram (v5; v4 best-effort).
+pub async fn udp_exchange(
+    cfg: &TuicConfig,
+    target_host: &str,
+    target_port: u16,
+    payload: &[u8],
+    dial_opts: crate::runtime::outbound::DialOptions,
+) -> Result<Vec<u8>> {
+    let port = if let Some((lo, hi)) = cfg.port_hopping {
+        let lo = lo.min(hi);
+        let hi = lo.max(hi);
+        if lo == hi {
+            lo
+        } else {
+            rand::thread_rng().gen_range(lo..=hi)
+        }
+    } else {
+        cfg.port
+    };
+
+    let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
+    let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
+
+    let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+    let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
+        vec![b"h3".to_vec()]
+    } else {
+        cfg.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
+    };
+    endpoint.set_default_client_config(make_client_config(cfg.skip_cert_verify, &alpn)?);
+
+    let conn = endpoint
+        .connect(addr, server_name)
+        .context("tuic-udp connect setup")?
+        .await
+        .context("tuic-udp quic handshake")?;
+
+    let ver = if cfg.token.is_some() {
+        auth_v4(&conn, cfg.token.as_ref().unwrap()).await?;
+        VER4
+    } else if let (Some(uuid), Some(password)) = (&cfg.uuid, &cfg.password) {
+        auth_v5(&conn, uuid, password).await?;
+        VER5
+    } else {
+        bail!("tuic-udp requires token= (v4) or uuid=+password= (v5)");
+    };
+
+    // v5 Packet: VER TYPE ASSOC_ID(2) PKT_ID(2) FRAG_TOTAL FRAG_ID SIZE(2) ADDR PAYLOAD
+    let assoc_id: u16 = rand::thread_rng().gen();
+    let pkt_id: u16 = 1;
+    let mut msg = Vec::with_capacity(16 + payload.len());
+    msg.push(ver);
+    msg.push(CMD_PACKET);
+    if ver == VER5 {
+        msg.extend_from_slice(&assoc_id.to_be_bytes());
+        msg.extend_from_slice(&pkt_id.to_be_bytes());
+        msg.push(1); // frag total
+        msg.push(0); // frag id
+        msg.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        append_addr(&mut msg, target_host, target_port)?;
+        msg.extend_from_slice(payload);
+    } else {
+        // v4-style: ASSOC_ID u32 + LEN u16 + ADDR + DATA (common variant)
+        msg.extend_from_slice(&(assoc_id as u32).to_be_bytes());
+        msg.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        append_addr(&mut msg, target_host, target_port)?;
+        msg.extend_from_slice(payload);
+    }
+
+    conn.send_datagram(bytes::Bytes::from(msg))
+        .map_err(|e| anyhow::anyhow!("tuic-udp send_datagram: {e}"))?;
+
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read_datagram())
+        .await
+        .context("tuic-udp recv timeout")?
+        .context("tuic-udp read_datagram")?;
+
+    parse_tuic_packet_payload(&reply, ver)
+}
+
+fn parse_tuic_packet_payload(buf: &[u8], ver: u8) -> Result<Vec<u8>> {
+    if buf.len() < 4 {
+        bail!("tuic-udp reply short");
+    }
+    if buf[0] != ver || buf[1] != CMD_PACKET {
+        bail!("tuic-udp unexpected reply header");
+    }
+    let mut off = 2;
+    if ver == VER5 {
+        if buf.len() < 10 {
+            bail!("tuic-udp v5 reply short");
+        }
+        off += 2 + 2 + 1 + 1; // assoc, pkt, frag_total, frag_id
+        let size = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
+        off += 2;
+        let (_host, _port, rest) = parse_addr_at(&buf[off..])?;
+        if rest.len() < size {
+            // size is payload length; ADDR precedes payload of SIZE bytes
+            // re-parse: after ADDR, SIZE bytes
+        }
+        // ADDR already consumed into rest; rest should start with payload
+        // Spec: SIZE is length of payload after ADDR
+        let addr_consumed = buf.len() - off - rest.len();
+        let _ = addr_consumed;
+        if rest.len() < size {
+            bail!("tuic-udp payload short");
+        }
+        Ok(rest[..size].to_vec())
+    } else {
+        if buf.len() < 8 {
+            bail!("tuic-udp v4 reply short");
+        }
+        off += 4; // assoc u32
+        let size = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
+        off += 2;
+        let (_h, _p, rest) = parse_addr_at(&buf[off..])?;
+        if rest.len() < size {
+            bail!("tuic-udp v4 payload short");
+        }
+        Ok(rest[..size].to_vec())
+    }
+}
+
+fn parse_addr_at(buf: &[u8]) -> Result<(String, u16, &[u8])> {
+    if buf.is_empty() {
+        bail!("tuic addr empty");
+    }
+    match buf[0] {
+        ADDR_IPV4 => {
+            if buf.len() < 1 + 4 + 2 {
+                bail!("tuic ipv4 short");
+            }
+            let host = format!("{}.{}.{}.{}", buf[1], buf[2], buf[3], buf[4]);
+            let port = u16::from_be_bytes([buf[5], buf[6]]);
+            Ok((host, port, &buf[7..]))
+        }
+        ADDR_IPV6 => {
+            if buf.len() < 1 + 16 + 2 {
+                bail!("tuic ipv6 short");
+            }
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&buf[1..17]);
+            let host = std::net::Ipv6Addr::from(a).to_string();
+            let port = u16::from_be_bytes([buf[17], buf[18]]);
+            Ok((host, port, &buf[19..]))
+        }
+        ADDR_DOMAIN => {
+            if buf.len() < 2 {
+                bail!("tuic domain short");
+            }
+            let n = buf[1] as usize;
+            if buf.len() < 2 + n + 2 {
+                bail!("tuic domain short");
+            }
+            let host = String::from_utf8_lossy(&buf[2..2 + n]).into_owned();
+            let port = u16::from_be_bytes([buf[2 + n], buf[3 + n]]);
+            Ok((host, port, &buf[4 + n..]))
+        }
+        _ => bail!("tuic bad addr type {}", buf[0]),
+    }
 }
 
 async fn auth_v4(conn: &Connection, token: &str) -> Result<()> {

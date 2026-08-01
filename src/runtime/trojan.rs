@@ -88,6 +88,122 @@ pub async fn dial_trojan_over(
     Ok(stream)
 }
 
+/// One-shot Trojan UDP ASSOCIATE exchange (request → single reply payload).
+///
+/// Wire: TLS → auth+CMD=0x03 → `ATYP DST PORT LEN CRLF payload` → same for reply.
+pub async fn udp_exchange(
+    server: &str,
+    port: u16,
+    password: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    target_host: &str,
+    target_port: u16,
+    payload: &[u8],
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
+        .await
+        .with_context(|| format!("trojan-udp connect {server}:{port}"))?;
+    let server_name = sni.unwrap_or(server);
+    let mut stream = wrap_tls(tcp, server_name, skip_cert_verify).await?;
+
+    // Auth + UDP ASSOCIATE (address often ignored; send target)
+    let mut header = Vec::with_capacity(128);
+    let hash = Sha224::digest(password.as_bytes());
+    header.extend_from_slice(hex::encode(hash).as_bytes());
+    header.extend_from_slice(b"\r\n");
+    header.push(0x03); // UDP ASSOCIATE
+    append_socks_addr(&mut header, target_host, target_port)?;
+    header.extend_from_slice(b"\r\n");
+    stream.write_all(&header).await?;
+
+    // One UDP packet frame
+    let mut pkt = Vec::with_capacity(64 + payload.len());
+    append_socks_addr(&mut pkt, target_host, target_port)?;
+    pkt.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(b"\r\n");
+    pkt.extend_from_slice(payload);
+    stream.write_all(&pkt).await?;
+
+    // Read reply frame: ATYP + addr + port + len + CRLF + payload
+    let atyp = {
+        let mut b = [0u8; 1];
+        stream.read_exact(&mut b).await.context("trojan-udp atyp")?;
+        b[0]
+    };
+    let _addr = read_socks_addr_body(&mut stream, atyp).await?;
+    let mut len_b = [0u8; 2];
+    stream
+        .read_exact(&mut len_b)
+        .await
+        .context("trojan-udp len")?;
+    let plen = u16::from_be_bytes(len_b) as usize;
+    let mut crlf = [0u8; 2];
+    stream
+        .read_exact(&mut crlf)
+        .await
+        .context("trojan-udp crlf")?;
+    if &crlf != b"\r\n" {
+        bail!("trojan-udp bad crlf");
+    }
+    if plen > 65535 {
+        bail!("trojan-udp payload too large");
+    }
+    let mut data = vec![0u8; plen];
+    if plen > 0 {
+        stream
+            .read_exact(&mut data)
+            .await
+            .context("trojan-udp payload")?;
+    }
+    Ok(data)
+}
+
+async fn read_socks_addr_body(
+    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    atyp: u8,
+) -> Result<(String, u16)> {
+    use tokio::io::AsyncReadExt;
+    match atyp {
+        0x01 => {
+            let mut b = [0u8; 4];
+            stream.read_exact(&mut b).await?;
+            let mut p = [0u8; 2];
+            stream.read_exact(&mut p).await?;
+            Ok((
+                format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]),
+                u16::from_be_bytes(p),
+            ))
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            let mut name = vec![0u8; len[0] as usize];
+            stream.read_exact(&mut name).await?;
+            let mut p = [0u8; 2];
+            stream.read_exact(&mut p).await?;
+            Ok((
+                String::from_utf8_lossy(&name).into_owned(),
+                u16::from_be_bytes(p),
+            ))
+        }
+        0x04 => {
+            let mut b = [0u8; 16];
+            stream.read_exact(&mut b).await?;
+            let mut p = [0u8; 2];
+            stream.read_exact(&mut p).await?;
+            Ok((
+                std::net::Ipv6Addr::from(b).to_string(),
+                u16::from_be_bytes(p),
+            ))
+        }
+        _ => bail!("trojan-udp bad atyp {atyp}"),
+    }
+}
+
 fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         out.push(0x01);

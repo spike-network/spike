@@ -20,6 +20,7 @@ mod stats;
 mod stream;
 mod trojan;
 mod tuic;
+pub(crate) mod udp_relay;
 mod vmess;
 mod ws;
 

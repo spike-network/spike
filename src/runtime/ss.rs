@@ -39,14 +39,14 @@ impl SsMethod {
         }
     }
 
-    fn is_2022(self) -> bool {
+    pub fn is_2022(self) -> bool {
         matches!(
             self,
             Self::Blake3Aes128Gcm | Self::Blake3Aes256Gcm | Self::Blake3Chacha20Poly1305
         )
     }
 
-    fn key_len(self) -> usize {
+    pub fn key_len(self) -> usize {
         match self {
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
             Self::Aes256Gcm
@@ -56,7 +56,7 @@ impl SsMethod {
         }
     }
 
-    fn salt_len(self) -> usize {
+    pub fn salt_len(self) -> usize {
         self.key_len()
     }
 }

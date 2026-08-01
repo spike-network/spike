@@ -44,42 +44,75 @@ pub async fn handle_socks5(
 
     let mut req = [0u8; 4];
     client.read_exact(&mut req).await?;
-    if req[0] != 0x05 || req[1] != 0x01 {
+    if req[0] != 0x05 {
         let _ = client
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
-        bail!("SOCKS5 command not supported");
+        bail!("SOCKS5 bad version");
     }
-    let (host, port) = read_socks_addr(&mut client, req[3]).await?;
-    let policy_name = resolve_policy(&ctx.general, &ctx.router, &host, port);
-    let cid = conn_log
-        .start(
-            peer.to_string(),
-            host.clone(),
-            port,
-            policy_name.clone(),
-            "socks5",
-        )
-        .await;
-    info!(%peer, %host, port, %policy_name, id = cid, "SOCKS5 CONNECT");
-
-    match engine.dial(&policy_name, &host, port).await {
-        Ok(remote) => {
-            socks_reply(&mut client, 0x00).await?;
-            let r = relay(client, remote).await;
-            conn_log
-                .finish(
-                    cid,
-                    r.is_ok(),
-                    r.as_ref().err().map(|e| e.to_string()),
+    match req[1] {
+        0x01 => {
+            // CONNECT
+            let (host, port) = read_socks_addr(&mut client, req[3]).await?;
+            let policy_name = resolve_policy(&ctx.general, &ctx.router, &host, port);
+            let cid = conn_log
+                .start(
+                    peer.to_string(),
+                    host.clone(),
+                    port,
+                    policy_name.clone(),
+                    "socks5",
                 )
                 .await;
-            r?;
+            info!(%peer, %host, port, %policy_name, id = cid, "SOCKS5 CONNECT");
+
+            match engine.dial(&policy_name, &host, port).await {
+                Ok(remote) => {
+                    socks_reply(&mut client, 0x00).await?;
+                    let r = relay(client, remote).await;
+                    conn_log
+                        .finish(
+                            cid,
+                            r.is_ok(),
+                            r.as_ref().err().map(|e| e.to_string()),
+                        )
+                        .await;
+                    r?;
+                }
+                Err(e) => {
+                    warn!(error = %e, %policy_name, id = cid, "SOCKS5 dial failed");
+                    socks_reply(&mut client, 0x05).await?;
+                    conn_log.finish(cid, false, Some(e.to_string())).await;
+                }
+            }
         }
-        Err(e) => {
-            warn!(error = %e, %policy_name, id = cid, "SOCKS5 dial failed");
-            socks_reply(&mut client, 0x05).await?;
-            conn_log.finish(cid, false, Some(e.to_string())).await;
+        0x03 => {
+            // UDP ASSOCIATE — consume address (usually 0.0.0.0:0)
+            let (_host, _port) = read_socks_addr(&mut client, req[3]).await?;
+            let bind_ip = if peer.is_ipv4() {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            } else {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            };
+            let udp = tokio::net::UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+            let local = udp.local_addr()?;
+            socks_reply_addr(&mut client, 0x00, local).await?;
+            info!(%peer, %local, "SOCKS5 UDP ASSOCIATE");
+            crate::runtime::udp_relay::run_socks5_udp_associate(
+                client,
+                peer,
+                udp,
+                ctx,
+                engine,
+                conn_log,
+            )
+            .await?;
+        }
+        _ => {
+            let _ = client
+                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            bail!("SOCKS5 command not supported");
         }
     }
     Ok(())
@@ -125,5 +158,23 @@ async fn socks_reply(client: &mut TcpStream, rep: u8) -> Result<()> {
     client
         .write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
+    Ok(())
+}
+
+async fn socks_reply_addr(client: &mut TcpStream, rep: u8, addr: SocketAddr) -> Result<()> {
+    let mut out = vec![0x05, rep, 0x00];
+    match addr {
+        SocketAddr::V4(a) => {
+            out.push(0x01);
+            out.extend_from_slice(&a.ip().octets());
+            out.extend_from_slice(&a.port().to_be_bytes());
+        }
+        SocketAddr::V6(a) => {
+            out.push(0x04);
+            out.extend_from_slice(&a.ip().octets());
+            out.extend_from_slice(&a.port().to_be_bytes());
+        }
+    }
+    client.write_all(&out).await?;
     Ok(())
 }
