@@ -14,6 +14,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{error, info, warn};
 
 /// Immutable snapshot swapped on reload.
@@ -172,16 +173,56 @@ pub async fn load_snapshot(
 }
 
 /// Extended control API.
+const MAX_CONTROL_HEADER_BYTES: usize = 32 * 1024;
+const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CONTROL_CONNECTIONS: usize = 64;
+const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+struct ControlHttpRequest {
+    raw_head: String,
+    method: String,
+    path: String,
+    body: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ControlReadError {
+    #[error("control request timed out")]
+    Timeout,
+    #[error("control request headers are too large")]
+    HeadersTooLarge,
+    #[error("control request body is too large")]
+    BodyTooLarge,
+    #[error("bad control request: {0}")]
+    BadRequest(&'static str),
+    #[error("control request I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl ControlReadError {
+    fn response_status(&self) -> Option<(u16, &'static str)> {
+        match self {
+            Self::Timeout => Some((408, "Request Timeout")),
+            Self::HeadersTooLarge => Some((431, "Request Header Fields Too Large")),
+            Self::BodyTooLarge => Some((413, "Content Too Large")),
+            Self::BadRequest(_) => Some((400, "Bad Request")),
+            Self::Io(_) => None,
+        }
+    }
+}
+
 pub async fn serve_control_api(
     plane: Arc<ControlPlane>,
     addr: std::net::SocketAddr,
     password: Option<String>,
     web_dashboard: bool,
 ) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::Semaphore;
 
     let listener = TcpListener::bind(addr).await?;
+    let connection_permits = Arc::new(Semaphore::new(MAX_CONTROL_CONNECTIONS));
     info!(
         %addr,
         auth = password.is_some(),
@@ -191,61 +232,300 @@ pub async fn serve_control_api(
 
     loop {
         let (mut sock, _) = listener.accept().await?;
+        let permit = match Arc::clone(&connection_permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let _ = write_control_response(
+                    &mut sock,
+                    503,
+                    "Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    "control API is busy",
+                )
+                .await;
+                continue;
+            }
+        };
         let plane = Arc::clone(&plane);
         let password = password.clone();
         tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
-            let n = match sock.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => n,
+            let _permit = permit;
+            let request = match read_control_request(&mut sock).await {
+                Ok(request) => request,
+                Err(error) => {
+                    if let Some((status, reason)) = error.response_status() {
+                        let _ = write_control_response(
+                            &mut sock,
+                            status,
+                            reason,
+                            "text/plain; charset=utf-8",
+                            reason,
+                        )
+                        .await;
+                    }
+                    return;
+                }
             };
-            let req = String::from_utf8_lossy(&buf[..n]);
             if let Some(ref pw) = password
-                && !crate::runtime::stats::api_authorized_pub(&req, pw)
+                && !crate::runtime::stats::api_authorized_pub(&request.raw_head, pw)
             {
-                let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"spike\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = sock.write_all(resp.as_bytes()).await;
+                let response = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"spike\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(response.as_bytes()).await;
                 return;
             }
 
-            let (method, path_q) = parse_request_line(&req);
-            let (path, query) = split_query(path_q);
-            let body = extract_body(&req);
+            let (path, query) = split_query(&request.path);
 
-            let (status, content_type, body) =
-                handle_request(&plane, method, path, query, body, web_dashboard).await;
+            let (status, content_type, body) = handle_request(
+                &plane,
+                &request.method,
+                path,
+                query,
+                &request.body,
+                web_dashboard,
+            )
+            .await;
 
-            let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = write_control_response(
+                &mut sock,
+                status,
+                control_reason_phrase(status),
+                content_type,
+                &body,
+            )
+            .await;
         });
     }
 }
 
-fn parse_request_line(req: &str) -> (&str, &str) {
-    let line = req.lines().next().unwrap_or("GET / HTTP/1.1");
+async fn read_control_request<S>(
+    stream: &mut S,
+) -> std::result::Result<ControlHttpRequest, ControlReadError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(CONTROL_READ_TIMEOUT, read_control_request_inner(stream)).await {
+        Ok(result) => result,
+        Err(_) => Err(ControlReadError::Timeout),
+    }
+}
+
+async fn read_control_request_inner<S>(
+    stream: &mut S,
+) -> std::result::Result<ControlHttpRequest, ControlReadError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut buffer = Vec::with_capacity(4096);
+    let header_end = loop {
+        if let Some(end) = find_control_header_end(&buffer) {
+            if end > MAX_CONTROL_HEADER_BYTES {
+                return Err(ControlReadError::HeadersTooLarge);
+            }
+            break end;
+        }
+        if buffer.len() >= MAX_CONTROL_HEADER_BYTES {
+            return Err(ControlReadError::HeadersTooLarge);
+        }
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(ControlReadError::BadRequest("incomplete headers"));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+
+    let raw_head = std::str::from_utf8(&buffer[..header_end])
+        .map_err(|_| ControlReadError::BadRequest("headers are not UTF-8"))?
+        .to_string();
+    let mut lines = raw_head.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or(ControlReadError::BadRequest("missing request line"))?;
+    let (method, path) = parse_control_request_line(request_line)?;
+
+    let mut content_length = None;
+    let mut expect_continue = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            return Err(ControlReadError::BadRequest(
+                "folded headers are not accepted",
+            ));
+        }
+        let (name, raw_value) = line
+            .split_once(':')
+            .ok_or(ControlReadError::BadRequest("malformed header"))?;
+        if !valid_control_header_name(name) {
+            return Err(ControlReadError::BadRequest("invalid header name"));
+        }
+        let value = raw_value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(ControlReadError::BadRequest(
+                    "multiple Content-Length headers",
+                ));
+            }
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(ControlReadError::BadRequest("invalid Content-Length"));
+            }
+            let length = value
+                .parse::<usize>()
+                .map_err(|_| ControlReadError::BodyTooLarge)?;
+            if length > MAX_CONTROL_BODY_BYTES {
+                return Err(ControlReadError::BodyTooLarge);
+            }
+            content_length = Some(length);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(ControlReadError::BadRequest(
+                "Transfer-Encoding is not supported",
+            ));
+        } else if name.eq_ignore_ascii_case("expect") {
+            if !value.eq_ignore_ascii_case("100-continue") {
+                return Err(ControlReadError::BadRequest("unsupported Expect header"));
+            }
+            expect_continue = true;
+        }
+    }
+
+    let content_length = content_length.unwrap_or(0);
+    let available_body = &buffer[header_end..];
+    let prefix_len = available_body.len().min(content_length);
+    let mut body = Vec::with_capacity(content_length);
+    body.extend_from_slice(&available_body[..prefix_len]);
+    if body.len() < content_length {
+        if expect_continue {
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        }
+        let prefix_len = body.len();
+        body.resize(content_length, 0);
+        stream
+            .read_exact(&mut body[prefix_len..])
+            .await
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    ControlReadError::BadRequest("incomplete request body")
+                } else {
+                    ControlReadError::Io(error)
+                }
+            })?;
+    }
+    let body =
+        String::from_utf8(body).map_err(|_| ControlReadError::BadRequest("body is not UTF-8"))?;
+
+    Ok(ControlHttpRequest {
+        raw_head,
+        method,
+        path,
+        body,
+    })
+}
+
+fn parse_control_request_line(
+    line: &str,
+) -> std::result::Result<(String, String), ControlReadError> {
     let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
-    (method, path)
+    let method = parts
+        .next()
+        .ok_or(ControlReadError::BadRequest("missing method"))?;
+    let path = parts
+        .next()
+        .ok_or(ControlReadError::BadRequest("missing path"))?;
+    let version = parts
+        .next()
+        .ok_or(ControlReadError::BadRequest("missing HTTP version"))?;
+    if parts.next().is_some() {
+        return Err(ControlReadError::BadRequest("invalid request line"));
+    }
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(ControlReadError::BadRequest("unsupported HTTP version"));
+    }
+    if !path.starts_with('/') || path.contains('#') {
+        return Err(ControlReadError::BadRequest("invalid control API path"));
+    }
+    if method.is_empty()
+        || !method.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'*' | b'+' | b'-' | b'.'
+                )
+        })
+    {
+        return Err(ControlReadError::BadRequest("invalid HTTP method"));
+    }
+    Ok((method.to_string(), path.to_string()))
+}
+
+fn valid_control_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn find_control_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+}
+
+fn control_reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Unknown",
+    }
+}
+
+async fn write_control_response<S>(
+    stream: &mut S,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await
 }
 
 fn split_query(path_q: &str) -> (&str, &str) {
     match path_q.split_once('?') {
         Some((p, q)) => (p, q),
         None => (path_q, ""),
-    }
-}
-
-fn extract_body(req: &str) -> &str {
-    if let Some(idx) = req.find("\r\n\r\n") {
-        &req[idx + 4..]
-    } else if let Some(idx) = req.find("\n\n") {
-        &req[idx + 2..]
-    } else {
-        ""
     }
 }
 
@@ -517,5 +797,72 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
         rule_types: rule_types.into_iter().collect(),
         skipped_rule_types: skipped.into_iter().collect(),
         notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reads_a_fragmented_control_request_body() {
+        let body = r#"{"group":"G","member":"DIRECT"}"#;
+        let head = format!(
+            "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let reader = tokio::spawn(async move { read_control_request(&mut server).await });
+
+        client.write_all(&head.as_bytes()[..17]).await.unwrap();
+        tokio::task::yield_now().await;
+        client.write_all(&head.as_bytes()[17..]).await.unwrap();
+        client.write_all(&body.as_bytes()[..8]).await.unwrap();
+        tokio::task::yield_now().await;
+        client.write_all(&body.as_bytes()[8..]).await.unwrap();
+
+        let request = reader.await.unwrap().unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/select");
+        assert_eq!(request.body, body);
+    }
+
+    #[tokio::test]
+    async fn supports_expect_100_continue() {
+        const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let body = b"DIRECT";
+        let head = format!(
+            "PUT /groups/G/select HTTP/1.1\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+            body.len()
+        );
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let reader = tokio::spawn(async move { read_control_request(&mut server).await });
+
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut interim = vec![0; CONTINUE.len()];
+        client.read_exact(&mut interim).await.unwrap();
+        assert_eq!(interim, CONTINUE);
+        client.write_all(body).await.unwrap();
+
+        let request = reader.await.unwrap().unwrap();
+        assert_eq!(request.body, "DIRECT");
+    }
+
+    #[tokio::test]
+    async fn rejects_ambiguous_or_oversized_control_bodies() {
+        for request in [
+            "POST /select HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
+            "POST /select HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string(),
+            format!(
+                "POST /select HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                MAX_CONTROL_BODY_BYTES + 1
+            ),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let reader = tokio::spawn(async move { read_control_request(&mut server).await });
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert!(reader.await.unwrap().is_err());
+        }
     }
 }
