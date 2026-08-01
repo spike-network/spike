@@ -523,15 +523,10 @@ fn kdf(cmd_key: &[u8], path: &[&[u8]]) -> Vec<u8> {
     use hmac::{Hmac, Mac};
     type HmacSha256 = Hmac<Sha256>;
 
-    // Portable chaining used by multiple VMess AEAD ports:
-    // start from salt, fold path segments via HMAC, then HMAC over cmd_key.
-    let mut key = KDF_SALT.to_vec();
+    let mut m = <HmacSha256 as Mac>::new_from_slice(KDF_SALT).expect("hmac");
     for p in path {
-        let mut m = <HmacSha256 as Mac>::new_from_slice(&key).expect("hmac");
         Mac::update(&mut m, p);
-        key = Mac::finalize(m).into_bytes().to_vec();
     }
-    let mut m = <HmacSha256 as Mac>::new_from_slice(&key).expect("hmac");
     Mac::update(&mut m, cmd_key);
     Mac::finalize(m).into_bytes().to_vec()
 }
