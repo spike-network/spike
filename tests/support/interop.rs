@@ -5,6 +5,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -456,7 +457,7 @@ impl DockerService {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, host_port));
         let deadline = Instant::now() + timeout;
         loop {
-            if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            if tcp_endpoint_is_stable(&address) {
                 return Ok(address);
             }
             ensure!(
@@ -558,6 +559,27 @@ impl DockerService {
     }
 }
 
+fn tcp_endpoint_is_stable(address: &SocketAddr) -> bool {
+    // Docker's host-side port proxy can complete a handshake before the
+    // container process is ready. Reject connections that immediately close.
+    let Ok(stream) = TcpStream::connect_timeout(address, Duration::from_millis(100)) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .is_err()
+    {
+        return false;
+    }
+
+    let mut byte = [0_u8; 1];
+    match stream.peek(&mut byte) {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(error) => matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+    }
+}
+
 impl Drop for DockerService {
     fn drop(&mut self) {
         let _ = self.capture_logs();
@@ -655,6 +677,8 @@ fn unique_ipv6_subnet(run_id: &str, sequence: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
     fn digest_references_are_required() {
@@ -678,5 +702,31 @@ mod tests {
         let subnet = unique_ipv6_subnet("gha-123-1", 7);
         assert!(subnet.starts_with("fd"), "{subnet}");
         assert!(subnet.ends_with(":0007::/64"), "{subnet}");
+    }
+
+    #[test]
+    fn tcp_readiness_accepts_a_connection_that_stays_open() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(250));
+        });
+
+        assert!(tcp_endpoint_is_stable(&address));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_readiness_rejects_a_connection_that_immediately_closes() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        });
+
+        assert!(!tcp_endpoint_is_stable(&address));
+        server.join().unwrap();
     }
 }
