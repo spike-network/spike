@@ -313,11 +313,13 @@ impl PolicyEngine {
 
     async fn dial_leaf(
         self: &Arc<Self>,
+        policy: &str,
         leaf: &crate::runtime::policy::LeafPolicy,
         target_host: &str,
         target_port: u16,
         depth: u8,
     ) -> Result<AnyStream> {
+        tracing::Span::current().record("policy", policy);
         // underlying-proxy: first reach the proxy server via another policy.
         let transport = if let Some(und) = &leaf.underlying {
             let (srv, port) = leaf.outbound.proxy_endpoint().with_context(|| {
@@ -337,6 +339,8 @@ impl PolicyEngine {
         } else {
             None
         };
+        // An underlying policy may have updated the span while it was dialed.
+        tracing::Span::current().record("policy", policy);
         outbound::dial_with_transport(
             &leaf.outbound,
             transport,
@@ -376,7 +380,7 @@ impl PolicyEngine {
         if let Some(leaf) = self.table.find_leaf(policy) {
             let leaf = leaf.clone();
             return self
-                .dial_leaf(&leaf, target_host, target_port, depth)
+                .dial_leaf(policy, &leaf, target_host, target_port, depth)
                 .await
                 .with_context(|| format!("dial leaf `{policy}` -> {target_host}:{target_port}"));
         }

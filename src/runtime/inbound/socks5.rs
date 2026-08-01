@@ -2,7 +2,9 @@
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::http::relay;
-use crate::runtime::inbound::{InboundCtx, base_meta, resolve_policy_meta};
+use crate::runtime::inbound::{
+    InboundCtx, base_meta, record_data_plane_route, resolve_policy_meta,
+};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Result, bail};
 use std::net::SocketAddr;
@@ -57,7 +59,7 @@ where
         0x01 => {
             // CONNECT
             let (host, port) = read_socks_addr(&mut client, req[3]).await?;
-            let policy_name = resolve_policy_meta(
+            let route = resolve_policy_meta(
                 &ctx.general,
                 &ctx.router,
                 &ctx.dns,
@@ -65,6 +67,7 @@ where
                 base_meta(peer, ctx.in_port, &host, port, "TCP"),
             )
             .await;
+            let policy_name = route.policy.clone();
             let mut connection = conn_log
                 .start(
                     peer.to_string(),
@@ -75,6 +78,7 @@ where
                 )
                 .await;
             let cid = connection.id();
+            record_data_plane_route(cid, &engine, &route);
             info!(%peer, %host, port, %policy_name, id = cid, "SOCKS5 CONNECT");
 
             match connection.run(engine.dial(&policy_name, &host, port)).await {

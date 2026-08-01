@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
-use tracing::{debug, info, warn};
+use tracing::{Instrument, debug, info, warn};
 
 const DEFAULT_TTL: Duration = Duration::from_secs(300);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1118,22 +1118,33 @@ async fn run_hijack_udp(bind: SocketAddr, resolver: Arc<DnsResolver>) -> Result<
     let mut buf = [0u8; 1500];
     loop {
         let (n, peer) = sock.recv_from(&mut buf).await?;
+        let span = tracing::error_span!(
+            "data_plane",
+            connection = 0_u64,
+            group = "",
+            policy = "DNS",
+            rule = "DNS",
+            %peer
+        );
         let Some(permit) = try_hijack_permit(&permits) else {
-            debug!(%peer, "drop hijack DNS query at concurrency limit");
+            span.in_scope(|| debug!("drop hijack DNS query at concurrency limit"));
             continue;
         };
         let req = buf[..n].to_vec();
         let resolver = Arc::clone(&resolver);
         let sock = Arc::clone(&sock);
-        tokio::spawn(async move {
-            let _permit = permit;
-            match answer_query(&resolver, &req).await {
-                Ok(resp) => {
-                    let _ = sock.send_to(&resp, peer).await;
+        tokio::spawn(
+            async move {
+                let _permit = permit;
+                match answer_query(&resolver, &req).await {
+                    Ok(resp) => {
+                        let _ = sock.send_to(&resp, peer).await;
+                    }
+                    Err(e) => debug!(error = %e, "hijack dns answer failed"),
                 }
-                Err(e) => debug!(error = %e, %peer, "hijack dns answer failed"),
             }
-        });
+            .instrument(span),
+        );
     }
 }
 

@@ -55,7 +55,7 @@ pub use effective::{
     EffectivePolicyProvider, EffectiveProviders, EffectiveRule, EffectiveRuleProvider,
     EffectiveRuntime, effective_config,
 };
-pub use engine::{RunOptions, run};
+pub use engine::{LogFormat, RunOptions, run};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};
 pub use group::PolicyEngine;
 pub use limits::{

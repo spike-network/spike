@@ -9,7 +9,7 @@ use spike_core::runtime::{
     ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest, ControlGroups,
     ControlReload, ControlStatus, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
     DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-    EffectiveConfigOptions, ProxyAuth, RunOptions, RuntimeLimits, effective_config,
+    EffectiveConfigOptions, LogFormat, ProxyAuth, RunOptions, RuntimeLimits, effective_config,
     run as runtime_run,
 };
 use std::fmt;
@@ -126,6 +126,9 @@ enum Commands {
         /// Control API port (disabled unless CLI or profile enables it)
         #[arg(long)]
         api_port: Option<u16>,
+        /// Runtime log encoding
+        #[arg(long, value_enum, default_value_t = LogFormatArg::Text)]
+        log_format: LogFormatArg,
         /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
         #[arg(long, value_name = "USERNAME:PASSWORD")]
         proxy_auth: Option<ProxyAuth>,
@@ -324,6 +327,22 @@ enum CompatPartialPolicy {
     Ignore,
     Warn,
     Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum LogFormatArg {
+    #[default]
+    Text,
+    Json,
+}
+
+impl From<LogFormatArg> for LogFormat {
+    fn from(value: LogFormatArg) -> Self {
+        match value {
+            LogFormatArg::Text => Self::Text,
+            LogFormatArg::Json => Self::Json,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -629,6 +648,7 @@ fn run() -> Result<ExitCode> {
             http_port,
             socks_port,
             api_port,
+            log_format,
             proxy_auth,
             limits,
             selects,
@@ -644,6 +664,7 @@ fn run() -> Result<ExitCode> {
                 http_port,
                 socks_port,
                 api_port,
+                log_format: log_format.into(),
                 proxy_auth,
                 limits: limits.into_limits()?,
                 selects: parsed_selects,

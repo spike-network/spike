@@ -2,7 +2,9 @@
 
 use crate::runtime::ProxyAuth;
 use crate::runtime::group::PolicyEngine;
-use crate::runtime::inbound::{InboundCtx, base_meta, resolve_policy_meta};
+use crate::runtime::inbound::{
+    InboundCtx, base_meta, record_data_plane_route, resolve_policy_meta,
+};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -85,8 +87,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         let (host, port) = split_host_port(&target, 443)?;
         let mut meta = base_meta(peer, ctx.in_port, &host, port, "HTTPS");
         meta.user_agent = headers.first_value("user-agent").map(str::to_string);
-        let policy_name =
+        let route =
             resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
+        let policy_name = route.policy.clone();
         let mut connection = conn_log
             .start(
                 peer.to_string(),
@@ -97,6 +100,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             )
             .await;
         let cid = connection.id();
+        record_data_plane_route(cid, &engine, &route);
         info!(%peer, %host, port, %policy_name, id = cid, "HTTP CONNECT");
         if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
             // CONNECT cannot deliver an HTML body after tunnel setup; close with 403.
@@ -182,8 +186,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     );
     meta.url = Some(target.clone());
     meta.user_agent = headers.first_value("user-agent").map(str::to_string);
-    let policy_name =
-        resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
+    let route = resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
+    let policy_name = route.policy.clone();
     let mut connection = conn_log
         .start(
             peer.to_string(),
@@ -194,6 +198,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .await;
     let cid = connection.id();
+    record_data_plane_route(cid, &engine, &route);
     info!(%peer, %method, %host, port, %policy_name, id = cid, "HTTP request");
     if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
         write_reject_response(

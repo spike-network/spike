@@ -8,6 +8,7 @@ use crate::runtime::ProxyAuth;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
+use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::{RequestMeta, Router};
 use anyhow::{Result, bail};
 use std::future::Future;
@@ -21,20 +22,53 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// Resolve policy with full request context.
+pub(crate) struct ResolvedPolicy {
+    pub policy: String,
+    pub rule: String,
+}
+
 pub(crate) async fn resolve_policy_meta(
     general: &GeneralSettings,
     router: &Router,
     dns: &DnsResolver,
     geoip: &GeoDb,
     meta: RequestMeta,
-) -> String {
+) -> ResolvedPolicy {
     if let Some(p) = general.pre_rule_policy(&meta.host) {
-        return p.to_string();
+        return ResolvedPolicy {
+            policy: p.to_string(),
+            rule: "PRE-RULE".into(),
+        };
     }
-    router
-        .match_meta_async(meta, Some(dns), Some(geoip))
-        .await
-        .policy
+    let detail = router.match_meta_async(meta, Some(dns), Some(geoip)).await;
+    ResolvedPolicy {
+        rule: match detail.rule_index {
+            Some(index) => format!("{}#{index}", detail.rule_type),
+            None => detail.rule_type,
+        },
+        policy: detail.policy,
+    }
+}
+
+pub(crate) fn group_for_policy(engine: &PolicyEngine, policy: &str) -> String {
+    engine
+        .table()
+        .find_group(policy)
+        .map(|group| group.name.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn record_data_plane_route(
+    connection: u64,
+    engine: &PolicyEngine,
+    route: &ResolvedPolicy,
+) {
+    let group = group_for_policy(engine, &route.policy);
+    let span = tracing::Span::current();
+    span.record("connection", connection);
+    span.record("group", group.as_str());
+    span.record("policy", route.policy.as_str());
+    span.record("rule", route.rule.as_str());
 }
 
 /// Build meta from peer + destination.

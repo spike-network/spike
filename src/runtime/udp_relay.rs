@@ -9,7 +9,7 @@
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
-use crate::runtime::inbound::{InboundCtx, base_meta, resolve_policy_meta};
+use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::policy::LeafPolicy;
 use crate::runtime::ss::{self, Ss2022UdpSession, SsMethod};
@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{Instrument, debug, info, warn};
 
 const MAX_SESSIONS_PER_ASSOCIATE: usize = 256;
 
@@ -32,6 +32,14 @@ type SessionKey = (SocketAddr, String); // (client, policy)
 
 struct SessionHandle {
     tx: mpsc::Sender<(String, u16, Vec<u8>)>,
+}
+
+struct UdpSessionRoute {
+    policy: String,
+    group: String,
+    rule: String,
+    leaf_name: String,
+    leaf: LeafPolicy,
 }
 
 /// Handle SOCKS5 UDP ASSOCIATE after the TCP control channel is established.
@@ -125,7 +133,7 @@ async fn handle_client_udp(
     sessions: &mut HashMap<SessionKey, SessionHandle>,
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
-    let policy = resolve_policy_meta(
+    let route = resolve_policy_meta(
         &ctx.general,
         &ctx.router,
         &ctx.dns,
@@ -133,6 +141,8 @@ async fn handle_client_udp(
         base_meta(from, ctx.in_port, &host, port, "UDP"),
     )
     .await;
+    let policy = route.policy;
+    let group = group_for_policy(engine, &policy);
     let (leaf_name, leaf) = engine.resolve_udp_leaf(&policy, &host).await?;
     let key = (from, format!("{policy}\0{leaf_name}"));
 
@@ -146,9 +156,13 @@ async fn handle_client_udp(
         let handle = open_session(
             sock.clone(),
             from,
-            policy.clone(),
-            leaf_name,
-            leaf,
+            UdpSessionRoute {
+                policy: policy.clone(),
+                group,
+                rule: route.rule,
+                leaf_name,
+                leaf,
+            },
             conn_log.clone(),
             ctx.udp_session_idle_timeout,
         )
@@ -167,12 +181,17 @@ async fn handle_client_udp(
 async fn open_session(
     inbound: Arc<UdpSocket>,
     client: SocketAddr,
-    policy: String,
-    leaf_name: String,
-    leaf: LeafPolicy,
+    route: UdpSessionRoute,
     conn_log: Arc<ConnectionLog>,
     idle_timeout: Duration,
 ) -> Result<SessionHandle> {
+    let UdpSessionRoute {
+        policy,
+        group,
+        rule,
+        leaf_name,
+        leaf,
+    } = route;
     if let Some(underlying) = &leaf.underlying {
         bail!("udp underlying-proxy `{underlying}` is not implemented");
     }
@@ -183,29 +202,40 @@ async fn open_session(
     let mut connection = conn_log
         .start(
             client.to_string(),
-            leaf_name,
+            leaf_name.clone(),
             0,
             policy.clone(),
             "socks5-udp-session",
         )
         .await;
     let cid = connection.id();
+    let span = tracing::error_span!(
+        "data_plane",
+        connection = cid,
+        group = %group,
+        policy = %leaf_name,
+        rule = %rule
+    );
 
     let outbound = leaf.outbound.clone();
-    tokio::spawn(async move {
-        let result = connection
-            .run(run_outbound_session(
-                inbound,
-                client,
-                outbound,
-                rx,
-                idle_timeout,
-            ))
-            .await;
-        let ok = result.is_ok();
-        let err = result.err().map(|error| error.to_string());
-        conn_log.finish(cid, ok, err).await;
-    });
+    tokio::spawn(
+        async move {
+            info!(leaf = %leaf_name, "SOCKS5 UDP session");
+            let result = connection
+                .run(run_outbound_session(
+                    inbound,
+                    client,
+                    outbound,
+                    rx,
+                    idle_timeout,
+                ))
+                .await;
+            let ok = result.is_ok();
+            let err = result.err().map(|error| error.to_string());
+            conn_log.finish(cid, ok, err).await;
+        }
+        .instrument(span),
+    );
 
     Ok(SessionHandle { tx })
 }

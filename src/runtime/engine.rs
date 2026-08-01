@@ -14,7 +14,14 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
-use tracing::{error, info};
+use tracing::{Instrument, error, info};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -24,6 +31,7 @@ pub struct RunOptions {
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    pub log_format: LogFormat,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
     pub proxy_auth: Option<ProxyAuth>,
     pub limits: RuntimeLimits,
@@ -51,11 +59,29 @@ pub async fn run(opts: RunOptions) -> Result<()> {
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(snap.general.loglevel.env_filter()));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
-    info!(loglevel = ?snap.general.loglevel, "general settings loaded");
+    match opts.log_format {
+        LogFormat::Text => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .try_init();
+        }
+        LogFormat::Json => {
+            let _ = tracing_subscriber::fmt()
+                .json()
+                .flatten_event(true)
+                .with_current_span(true)
+                .with_span_list(false)
+                .with_env_filter(filter)
+                .with_target(false)
+                .try_init();
+        }
+    }
+    info!(
+        loglevel = ?snap.general.loglevel,
+        log_format = ?opts.log_format,
+        "general settings loaded"
+    );
     snap.general.log_deferred();
     info!(
         revision = snap.revision,
@@ -200,7 +226,16 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     }
                 };
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
-                    tracing::warn!(%peer, "connection limit reached, dropping");
+                    tracing::error_span!(
+                        "data_plane",
+                        connection = 0_u64,
+                        group = "",
+                        policy = "",
+                        rule = "unmatched"
+                    )
+                    .in_scope(|| {
+                        tracing::warn!(%peer, "connection limit reached, dropping");
+                    });
                     continue;
                 };
                 if accepted_tx
@@ -288,43 +323,55 @@ fn track_connection(
     let state = Arc::clone(state);
     let conn_log = Arc::clone(conn_log);
     let proxy_auth = proxy_auth.clone();
-    tasks.spawn(async move {
-        let AcceptedConnection {
-            socket,
-            peer,
-            kind,
-            permit,
-        } = accepted;
-        let _permit = permit;
-        let snap = state.load_full();
-        let allowed = if kind.starts_with("wifi-") {
-            snap.general.allow_wifi_client(peer)
-        } else {
-            snap.general.allow_client(peer)
-        };
-        if !allowed {
-            tracing::warn!(%peer, listener = %kind, "reject non-LAN client");
-            return;
+    // Use an ERROR-level span so warning/error-only filters still retain
+    // correlation fields on every emitted data-plane event.
+    let span = tracing::error_span!(
+        "data_plane",
+        connection = 0_u64,
+        group = "",
+        policy = "",
+        rule = "unmatched"
+    );
+    tasks.spawn(
+        async move {
+            let AcceptedConnection {
+                socket,
+                peer,
+                kind,
+                permit,
+            } = accepted;
+            let _permit = permit;
+            let snap = state.load_full();
+            let allowed = if kind.starts_with("wifi-") {
+                snap.general.allow_wifi_client(peer)
+            } else {
+                snap.general.allow_client(peer)
+            };
+            if !allowed {
+                tracing::warn!(%peer, listener = %kind, "reject non-LAN client");
+                return;
+            }
+            if let Err(e) = inbound::handle_connection(
+                socket,
+                peer,
+                Arc::clone(&snap.router),
+                Arc::clone(&snap.engine),
+                conn_log,
+                Arc::clone(&snap.general),
+                Arc::clone(&snap.dns),
+                Arc::clone(&snap.geoip),
+                &kind,
+                proxy_auth,
+                tcp_idle_timeout,
+                udp_session_idle_timeout,
+            )
+            .await
+            {
+                error!(%peer, error = %e, "connection error");
+            }
         }
-        if let Err(e) = inbound::handle_connection(
-            socket,
-            peer,
-            Arc::clone(&snap.router),
-            Arc::clone(&snap.engine),
-            conn_log,
-            Arc::clone(&snap.general),
-            Arc::clone(&snap.dns),
-            Arc::clone(&snap.geoip),
-            &kind,
-            proxy_auth,
-            tcp_idle_timeout,
-            udp_session_idle_timeout,
-        )
-        .await
-        {
-            error!(%peer, error = %e, "connection error");
-        }
-    });
+        .instrument(span),
+    );
 }
 
 fn log_connection_result(result: std::result::Result<(), tokio::task::JoinError>) {
