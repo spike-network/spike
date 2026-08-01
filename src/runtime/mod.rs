@@ -35,8 +35,9 @@ mod vmess;
 mod ws;
 
 pub use compat::{
-    COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityStatus,
-    CapabilitySummary, CompatReport, capability_registry, compat_report,
+    COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding,
+    CapabilityInventoryEntry, CapabilityStatus, CapabilitySummary, CompatReport,
+    capability_inventory, capability_registry, compat_report,
 };
 pub use auth::ProxyAuth;
 pub use effective::{

@@ -49,6 +49,15 @@ pub struct CapabilityFinding {
     pub line: Option<usize>,
 }
 
+/// One schema capability and its declared runtime classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CapabilityInventoryEntry {
+    pub category: CapabilityCategory,
+    pub name: &'static str,
+    pub status: CapabilityStatus,
+    pub reason: &'static str,
+}
+
 /// Counts capability uses, rather than unique capability names.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct CapabilitySummary {
@@ -99,8 +108,226 @@ struct Classification {
     reason: &'static str,
 }
 
+#[derive(Clone, Copy)]
+struct CapabilityRegistration {
+    name: &'static str,
+    status: CapabilityStatus,
+}
+
+const fn registered(name: &'static str, status: CapabilityStatus) -> CapabilityRegistration {
+    CapabilityRegistration { name, status }
+}
+
+const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
+    registered("loglevel", CapabilityStatus::Active),
+    registered("ipv6", CapabilityStatus::Active),
+    registered("ipv6-vif", CapabilityStatus::ParseOnly),
+    registered("dns-server", CapabilityStatus::Active),
+    registered("encrypted-dns-server", CapabilityStatus::Active),
+    registered(
+        "encrypted-dns-skip-cert-verification",
+        CapabilityStatus::Active,
+    ),
+    registered(
+        "encrypted-dns-follow-outbound-mode",
+        CapabilityStatus::ParseOnly,
+    ),
+    registered("hijack-dns", CapabilityStatus::Partial),
+    registered("always-real-ip", CapabilityStatus::Active),
+    registered("allow-dns-svcb", CapabilityStatus::ParseOnly),
+    registered("use-local-host-item-for-proxy", CapabilityStatus::ParseOnly),
+    registered("skip-proxy", CapabilityStatus::Active),
+    registered("exclude-simple-hostnames", CapabilityStatus::Active),
+    registered("bypass-system", CapabilityStatus::ParseOnly),
+    registered("bypass-tun", CapabilityStatus::ParseOnly),
+    registered("tun-excluded-routes", CapabilityStatus::ParseOnly),
+    registered("tun-included-routes", CapabilityStatus::ParseOnly),
+    registered("replica", CapabilityStatus::ParseOnly),
+    registered("force-http-engine-hosts", CapabilityStatus::Partial),
+    registered("always-raw-tcp-hosts", CapabilityStatus::Partial),
+    registered("always-raw-tcp-keywords", CapabilityStatus::Partial),
+    registered("internet-test-url", CapabilityStatus::Active),
+    registered("proxy-test-url", CapabilityStatus::Active),
+    registered("test-timeout", CapabilityStatus::Active),
+    registered("proxy-test-udp", CapabilityStatus::ParseOnly),
+    registered("external-controller-access", CapabilityStatus::Active),
+    registered("http-api", CapabilityStatus::Active),
+    registered("http-api-tls", CapabilityStatus::ParseOnly),
+    registered("http-api-web-dashboard", CapabilityStatus::Active),
+    registered("show-error-page", CapabilityStatus::Active),
+    registered("show-error-page-for-reject", CapabilityStatus::Active),
+    registered("full-header-mode", CapabilityStatus::Partial),
+    registered("geoip-maxmind-url", CapabilityStatus::Active),
+    registered("disable-geoip-db-auto-update", CapabilityStatus::Active),
+    registered(
+        "udp-policy-not-supported-behaviour",
+        CapabilityStatus::ParseOnly,
+    ),
+    registered("udp-priority", CapabilityStatus::ParseOnly),
+    registered("block-quic", CapabilityStatus::ParseOnly),
+    registered("icmp-forwarding", CapabilityStatus::ParseOnly),
+    registered("proxy-restricted-to-lan", CapabilityStatus::Active),
+    registered("gateway-restricted-to-lan", CapabilityStatus::Partial),
+    registered("allow-wifi-access", CapabilityStatus::Active),
+    registered("wifi-access-http-port", CapabilityStatus::Active),
+    registered("wifi-access-socks5-port", CapabilityStatus::Active),
+    registered("wifi-access-http-auth", CapabilityStatus::Active),
+    registered("wifi-assist", CapabilityStatus::ParseOnly),
+    registered("all-networks", CapabilityStatus::ParseOnly),
+    registered("compatibility-mode", CapabilityStatus::ParseOnly),
+    registered("auto-suspend", CapabilityStatus::ParseOnly),
+    registered(
+        "use-default-policy-if-wifi-not-primary",
+        CapabilityStatus::ParseOnly,
+    ),
+    registered(
+        "show-primary-interface-changed-notification",
+        CapabilityStatus::ParseOnly,
+    ),
+    registered("proxy-settings-interface", CapabilityStatus::ParseOnly),
+    registered("network-framework", CapabilityStatus::ParseOnly),
+    registered("read-etc-hosts", CapabilityStatus::Active),
+    registered("http-listen", CapabilityStatus::Active),
+    registered("socks5-listen", CapabilityStatus::Active),
+    registered("port", CapabilityStatus::Active),
+    registered("socks-port", CapabilityStatus::Active),
+    registered("http-port", CapabilityStatus::Active),
+    registered("socks5-port", CapabilityStatus::Active),
+    registered("debug-cpu-usage", CapabilityStatus::ParseOnly),
+    registered("debug-memory-usage", CapabilityStatus::ParseOnly),
+    registered("mixed-port", CapabilityStatus::Active),
+    registered("http-listen-port", CapabilityStatus::Active),
+    registered("socks-listen-port", CapabilityStatus::Active),
+    registered("dns-failed-server", CapabilityStatus::ParseOnly),
+    registered("doh-server", CapabilityStatus::Active),
+    registered("include-all-networks", CapabilityStatus::ParseOnly),
+    registered("include-local-networks", CapabilityStatus::ParseOnly),
+    registered("include-apns", CapabilityStatus::ParseOnly),
+    registered("include-cellular-services", CapabilityStatus::ParseOnly),
+    registered("hide-vpn-icon", CapabilityStatus::ParseOnly),
+];
+
+const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
+    registered("DOMAIN", CapabilityStatus::Active),
+    registered("DOMAIN-SUFFIX", CapabilityStatus::Active),
+    registered("DOMAIN-KEYWORD", CapabilityStatus::Active),
+    registered("DOMAIN-SET", CapabilityStatus::Partial),
+    registered("IP-CIDR", CapabilityStatus::Active),
+    registered("IP-CIDR6", CapabilityStatus::Active),
+    registered("GEOIP", CapabilityStatus::Partial),
+    registered("IP-ASN", CapabilityStatus::Partial),
+    registered("USER-AGENT", CapabilityStatus::Partial),
+    registered("URL-REGEX", CapabilityStatus::Partial),
+    registered("PROCESS-NAME", CapabilityStatus::ParseOnly),
+    registered("PROCESS-PATH", CapabilityStatus::ParseOnly),
+    registered("SRC-IP", CapabilityStatus::Active),
+    registered("IN-PORT", CapabilityStatus::Active),
+    registered("DEST-PORT", CapabilityStatus::Active),
+    registered("PROTOCOL", CapabilityStatus::Active),
+    registered("SUBNET", CapabilityStatus::Partial),
+    registered("SCRIPT", CapabilityStatus::Partial),
+    registered("RULE-SET", CapabilityStatus::Partial),
+    registered("AND", CapabilityStatus::Active),
+    registered("OR", CapabilityStatus::Active),
+    registered("NOT", CapabilityStatus::Active),
+    registered("FINAL", CapabilityStatus::Active),
+];
+
+const GROUP_CAPABILITIES: &[CapabilityRegistration] = &[
+    registered("select", CapabilityStatus::Active),
+    registered("url-test", CapabilityStatus::Partial),
+    registered("fallback", CapabilityStatus::Partial),
+    registered("load-balance", CapabilityStatus::Partial),
+    registered("subnet", CapabilityStatus::ParseOnly),
+    registered("ssid", CapabilityStatus::ParseOnly),
+    registered("smart", CapabilityStatus::ParseOnly),
+    registered("url", CapabilityStatus::Partial),
+];
+
+const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
+    registered("http", CapabilityStatus::Partial),
+    registered("https", CapabilityStatus::Partial),
+    registered("h2-connect", CapabilityStatus::Partial),
+    registered("socks5", CapabilityStatus::Partial),
+    registered("socks5-tls", CapabilityStatus::Partial),
+    registered("ss", CapabilityStatus::Partial),
+    registered("snell", CapabilityStatus::Partial),
+    registered("vmess", CapabilityStatus::Partial),
+    registered("trojan", CapabilityStatus::Partial),
+    registered("tuic", CapabilityStatus::Partial),
+    registered("hysteria2", CapabilityStatus::Partial),
+    registered("anytls", CapabilityStatus::Partial),
+    registered("trust-tunnel", CapabilityStatus::Partial),
+    registered("ssh", CapabilityStatus::ParseOnly),
+    registered("wireguard", CapabilityStatus::ParseOnly),
+    registered("tailscale", CapabilityStatus::ParseOnly),
+    registered("direct", CapabilityStatus::Active),
+    registered("external", CapabilityStatus::ParseOnly),
+];
+
 const fn classified(status: CapabilityStatus, reason: &'static str) -> Classification {
     Classification { status, reason }
+}
+
+const MISSING_REGISTRY_ENTRY: &str =
+    "known schema item is missing an explicit capability registry entry";
+const REGISTRY_STATUS_MISMATCH: &str =
+    "capability registry status does not match the runtime classifier";
+
+/// Return the complete schema-backed capability inventory used by documentation guards.
+pub fn capability_inventory() -> Vec<CapabilityInventoryEntry> {
+    let mut inventory = Vec::with_capacity(
+        GENERAL_CAPABILITIES.len()
+            + RULE_CAPABILITIES.len()
+            + GROUP_CAPABILITIES.len()
+            + PROXY_CAPABILITIES.len(),
+    );
+    inventory.extend(GENERAL_CAPABILITIES.iter().map(|registration| {
+        inventory_entry(
+            CapabilityCategory::GeneralKey,
+            *registration,
+            general_key_classification(registration.name),
+        )
+    }));
+    inventory.extend(RULE_CAPABILITIES.iter().map(|registration| {
+        inventory_entry(
+            CapabilityCategory::Rule,
+            *registration,
+            rule_classification(registration.name),
+        )
+    }));
+    inventory.extend(GROUP_CAPABILITIES.iter().map(|registration| {
+        inventory_entry(
+            CapabilityCategory::Group,
+            *registration,
+            group_classification(registration.name),
+        )
+    }));
+    inventory.extend(PROXY_CAPABILITIES.iter().map(|registration| {
+        inventory_entry(
+            CapabilityCategory::ProxyType,
+            *registration,
+            proxy_type_classification(registration.name),
+        )
+    }));
+    inventory
+}
+
+fn inventory_entry(
+    category: CapabilityCategory,
+    registration: CapabilityRegistration,
+    classification: Classification,
+) -> CapabilityInventoryEntry {
+    CapabilityInventoryEntry {
+        category,
+        name: registration.name,
+        status: registration.status,
+        reason: if registration.status == classification.status {
+            classification.reason
+        } else {
+            REGISTRY_STATUS_MISMATCH
+        },
+    }
 }
 
 /// Scan only capabilities that are present in the effective parsed profile.
@@ -557,10 +784,43 @@ fn general_key_classification(name: &str) -> Classification {
                 "only affects the existing explicit HTTP path without TUN or MITM semantics",
             )
         }
-        _ if lookup_general_key(name).is_some() => classified(
+        "encrypted-dns-follow-outbound-mode"
+        | "block-quic"
+        | "udp-policy-not-supported-behaviour"
+        | "proxy-test-udp"
+        | "bypass-tun"
+        | "tun-excluded-routes"
+        | "tun-included-routes"
+        | "replica"
+        | "http-api-tls"
+        | "ipv6-vif"
+        | "allow-dns-svcb"
+        | "use-local-host-item-for-proxy"
+        | "dns-failed-server"
+        | "icmp-forwarding"
+        | "udp-priority"
+        | "bypass-system"
+        | "proxy-settings-interface"
+        | "show-primary-interface-changed-notification"
+        | "network-framework"
+        | "use-default-policy-if-wifi-not-primary"
+        | "wifi-assist"
+        | "all-networks"
+        | "compatibility-mode"
+        | "auto-suspend"
+        | "include-all-networks"
+        | "include-local-networks"
+        | "include-apns"
+        | "include-cellular-services"
+        | "hide-vpn-icon"
+        | "debug-cpu-usage"
+        | "debug-memory-usage" => classified(
             CapabilityStatus::ParseOnly,
             "known schema key is accepted but not consumed by the runtime",
         ),
+        _ if lookup_general_key(name).is_some() => {
+            classified(CapabilityStatus::Unsupported, MISSING_REGISTRY_ENTRY)
+        }
         _ => classified(
             CapabilityStatus::Unsupported,
             "unknown General key is ignored by the runtime",
@@ -603,10 +863,9 @@ fn rule_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "matches the local HTTP, SOCKS5, mixed, or LAN listener port",
         ),
-        _ if lookup_rule_type(name).is_some() => classified(
-            CapabilityStatus::ParseOnly,
-            "known rule is parsed but has no effective runtime context",
-        ),
+        _ if lookup_rule_type(name).is_some() => {
+            classified(CapabilityStatus::Unsupported, MISSING_REGISTRY_ENTRY)
+        }
         _ => classified(
             CapabilityStatus::Unsupported,
             "unknown rule type is skipped by the runtime",
@@ -636,10 +895,9 @@ fn group_classification(name: &str) -> Classification {
             CapabilityStatus::ParseOnly,
             "advanced group currently degrades to its default or first member",
         ),
-        _ if lookup_group_type(name).is_some() => classified(
-            CapabilityStatus::ParseOnly,
-            "known group type has no complete runtime selector",
-        ),
+        _ if lookup_group_type(name).is_some() => {
+            classified(CapabilityStatus::Unsupported, MISSING_REGISTRY_ENTRY)
+        }
         _ => classified(
             CapabilityStatus::Unsupported,
             "unknown group type has no runtime selector",
@@ -662,10 +920,9 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::ParseOnly,
             "proxy schema is accepted but no runtime dialer exists",
         ),
-        _ if lookup_proxy_type(name).is_some() => classified(
-            CapabilityStatus::ParseOnly,
-            "known proxy schema has no runtime dialer",
-        ),
+        _ if lookup_proxy_type(name).is_some() => {
+            classified(CapabilityStatus::Unsupported, MISSING_REGISTRY_ENTRY)
+        }
         _ => classified(
             CapabilityStatus::Unsupported,
             "unknown proxy type has no runtime dialer",
