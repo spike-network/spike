@@ -88,53 +88,70 @@ pub async fn dial_trojan_over(
     Ok(stream)
 }
 
-/// One-shot Trojan UDP ASSOCIATE exchange (request → single reply payload).
-///
-/// Wire: TLS → auth+CMD=0x03 → `ATYP DST PORT LEN CRLF payload` → same for reply.
-pub async fn udp_exchange(
+/// Open a Trojan UDP ASSOCIATE tunnel (TLS, optional WebSocket).
+pub async fn open_udp_tunnel(
     server: &str,
     port: u16,
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
-    target_host: &str,
-    target_port: u16,
-    payload: &[u8],
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
     opts: crate::runtime::outbound::DialOptions,
-) -> Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-
+) -> Result<AnyStream> {
     let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("trojan-udp connect {server}:{port}"))?;
     let server_name = sni.unwrap_or(server);
-    let mut stream = wrap_tls(tcp, server_name, skip_cert_verify).await?;
+    let tls = wrap_tls(tcp, server_name, skip_cert_verify).await?;
+    let mut stream = AnyStream::new(tls);
+    if ws {
+        let path = ws_path.unwrap_or("/");
+        let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
+        stream = crate::runtime::ws::upgrade_websocket(stream, server_name, port, path, &headers)
+            .await
+            .context("trojan-udp websocket upgrade")?;
+    }
 
-    // Auth + UDP ASSOCIATE (address often ignored; send target)
+    // Auth + UDP ASSOCIATE (dummy address)
     let mut header = Vec::with_capacity(128);
     let hash = Sha224::digest(password.as_bytes());
     header.extend_from_slice(hex::encode(hash).as_bytes());
     header.extend_from_slice(b"\r\n");
     header.push(0x03); // UDP ASSOCIATE
-    append_socks_addr(&mut header, target_host, target_port)?;
+    append_socks_addr(&mut header, "0.0.0.0", 0)?;
     header.extend_from_slice(b"\r\n");
     stream.write_all(&header).await?;
+    Ok(stream)
+}
 
-    // One UDP packet frame
+/// Write one Trojan UDP frame.
+pub async fn write_udp_packet(
+    stream: &mut (impl AsyncWriteExt + Unpin),
+    host: &str,
+    port: u16,
+    payload: &[u8],
+) -> Result<()> {
     let mut pkt = Vec::with_capacity(64 + payload.len());
-    append_socks_addr(&mut pkt, target_host, target_port)?;
+    append_socks_addr(&mut pkt, host, port)?;
     pkt.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     pkt.extend_from_slice(b"\r\n");
     pkt.extend_from_slice(payload);
     stream.write_all(&pkt).await?;
+    Ok(())
+}
 
-    // Read reply frame: ATYP + addr + port + len + CRLF + payload
+/// Read one Trojan UDP frame → (host, port, payload).
+pub async fn read_udp_packet(
+    stream: &mut (impl tokio::io::AsyncReadExt + Unpin),
+) -> Result<(String, u16, Vec<u8>)> {
     let atyp = {
         let mut b = [0u8; 1];
         stream.read_exact(&mut b).await.context("trojan-udp atyp")?;
         b[0]
     };
-    let _addr = read_socks_addr_body(&mut stream, atyp).await?;
+    let (host, port) = read_socks_addr_body(stream, atyp).await?;
     let mut len_b = [0u8; 2];
     stream
         .read_exact(&mut len_b)
@@ -159,14 +176,45 @@ pub async fn udp_exchange(
             .await
             .context("trojan-udp payload")?;
     }
+    Ok((host, port, data))
+}
+
+/// One-shot Trojan UDP exchange (opens tunnel, one packet, one reply).
+pub async fn udp_exchange(
+    server: &str,
+    port: u16,
+    password: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+    payload: &[u8],
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<Vec<u8>> {
+    let mut stream = open_udp_tunnel(
+        server,
+        port,
+        password,
+        sni,
+        skip_cert_verify,
+        ws,
+        ws_path,
+        ws_headers,
+        opts,
+    )
+    .await?;
+    write_udp_packet(&mut stream, target_host, target_port, payload).await?;
+    let (_h, _p, data) = read_udp_packet(&mut stream).await?;
     Ok(data)
 }
 
 async fn read_socks_addr_body(
-    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    stream: &mut (impl tokio::io::AsyncReadExt + Unpin),
     atyp: u8,
 ) -> Result<(String, u16)> {
-    use tokio::io::AsyncReadExt;
     match atyp {
         0x01 => {
             let mut b = [0u8; 4];

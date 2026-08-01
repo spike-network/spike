@@ -1,26 +1,38 @@
-//! SOCKS5 UDP ASSOCIATE inbound + UDP outbound relay.
+//! SOCKS5 UDP ASSOCIATE inbound + multiplexed UDP outbound sessions.
 //!
-//! Supported outbounds (one-shot request/response MVP):
-//! DIRECT, Shadowsocks AEAD-2017, SOCKS5, Trojan, Hysteria2, TUIC.
+//! One TCP control channel owns a UDP socket. Client datagrams are demuxed by
+//! `(client_addr, policy)` into long-lived outbound sessions that carry many
+//! packets (and many destinations) until the control channel closes or idle.
 //!
-//! Client → SOCKS5 UDP header → policy match → outbound UDP → reply path.
+//! Outbounds: DIRECT, SS AEAD-2017 / SS2022, SOCKS5 / SOCKS5-TLS, Trojan
+//! (+ optional WS), Hysteria2, TUIC.
 
 use crate::runtime::group::PolicyEngine;
-use crate::runtime::hysteria2::Hy2Config;
+use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
 use crate::runtime::inbound::{resolve_policy, InboundCtx};
 use crate::runtime::outbound::{DialOptions, Outbound};
-use crate::runtime::ss::SsMethod;
+use crate::runtime::ss::{self, Ss2022UdpSession, SsMethod};
 use crate::runtime::stats::ConnectionLog;
-use crate::runtime::tuic::TuicConfig;
+use crate::runtime::stream::AnyStream;
+use crate::runtime::tuic::{TuicConfig, TuicUdpConn};
 use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+
+type SessionKey = (SocketAddr, String); // (client, policy)
+
+struct SessionHandle {
+    tx: mpsc::Sender<(String, u16, Vec<u8>)>,
+}
+
 /// Handle SOCKS5 UDP ASSOCIATE after the TCP control channel is established.
-///
-/// `sock` is the already-bound UDP socket whose address was advertised to the client.
 pub async fn run_socks5_udp_associate(
     control_tcp: tokio::net::TcpStream,
     peer: SocketAddr,
@@ -32,12 +44,15 @@ pub async fn run_socks5_udp_associate(
     let local = sock.local_addr()?;
     info!(%peer, %local, "SOCKS5 UDP ASSOCIATE ready");
 
+    let sock = Arc::new(sock);
     let mut control = control_tcp;
     let mut ctrl_buf = [0u8; 1];
     let mut buf = vec![0u8; 65535];
+    let mut sessions: HashMap<SessionKey, SessionHandle> = HashMap::new();
+
     loop {
         tokio::select! {
-            r = tokio::io::AsyncReadExt::read(&mut control, &mut ctrl_buf) => {
+            r = control.read(&mut ctrl_buf) => {
                 if matches!(r, Ok(0) | Err(_)) {
                     debug!(%peer, "socks5 udp control closed");
                     break;
@@ -58,88 +73,117 @@ pub async fn run_socks5_udp_associate(
                     &ctx,
                     &engine,
                     &conn_log,
+                    &mut sessions,
                 ).await {
                     debug!(error = %e, "socks5 udp packet drop");
                 }
             }
         }
     }
+    // Dropping session senders closes outbound tasks.
+    drop(sessions);
     Ok(())
 }
 
 async fn handle_client_udp(
-    sock: &UdpSocket,
+    sock: &Arc<UdpSocket>,
     packet: &[u8],
     from: SocketAddr,
     ctx: &InboundCtx,
     engine: &Arc<PolicyEngine>,
     conn_log: &Arc<ConnectionLog>,
+    sessions: &mut HashMap<SessionKey, SessionHandle>,
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
     let policy = resolve_policy(&ctx.general, &ctx.router, &host, port);
+    let key = (from, policy.clone());
+
+    // Prune closed sessions
+    sessions.retain(|_, h| !h.tx.is_closed());
+
+    if !sessions.contains_key(&key) {
+        let handle = open_session(
+            sock.clone(),
+            from,
+            policy.clone(),
+            engine.clone(),
+            conn_log.clone(),
+        )
+        .await?;
+        sessions.insert(key.clone(), handle);
+    }
+
+    let handle = sessions.get(&key).unwrap();
+    handle
+        .tx
+        .send((host, port, payload.to_vec()))
+        .await
+        .map_err(|_| anyhow::anyhow!("udp session closed"))?;
+    Ok(())
+}
+
+async fn open_session(
+    inbound: Arc<UdpSocket>,
+    client: SocketAddr,
+    policy: String,
+    engine: Arc<PolicyEngine>,
+    conn_log: Arc<ConnectionLog>,
+) -> Result<SessionHandle> {
+    let leaf = resolve_leaf(&engine, &policy)?;
+    let (tx, rx) = mpsc::channel::<(String, u16, Vec<u8>)>(256);
     let cid = conn_log
         .start(
-            from.to_string(),
-            host.clone(),
-            port,
+            client.to_string(),
             policy.clone(),
-            "socks5-udp",
+            0,
+            policy.clone(),
+            "socks5-udp-session",
         )
         .await;
 
-    let result = udp_exchange(engine, &policy, &host, port, payload).await;
-    match result {
-        Ok(reply_payload) => {
-            let mut out = encode_socks5_udp(&host, port, &reply_payload);
-            // Prefer IP in header if host is IP
-            if host.parse::<std::net::IpAddr>().is_ok() {
-                out = encode_socks5_udp(&host, port, &reply_payload);
-            }
-            sock.send_to(&out, from).await?;
-            conn_log.finish(cid, true, None).await;
-            Ok(())
-        }
-        Err(e) => {
-            conn_log.finish(cid, false, Some(e.to_string())).await;
-            Err(e)
-        }
-    }
+    let outbound = leaf.outbound.clone();
+    tokio::spawn(async move {
+        let r = run_outbound_session(inbound, client, outbound, rx).await;
+        let ok = r.is_ok();
+        let err = r.err().map(|e| e.to_string());
+        conn_log.finish(cid, ok, err).await;
+    });
+
+    Ok(SessionHandle { tx })
 }
 
-/// One-shot UDP request/response via policy (for simple DNS-like exchanges).
-/// Full session multiplexing is a future enhancement.
-async fn udp_exchange(
-    engine: &Arc<PolicyEngine>,
+fn resolve_leaf(
+    engine: &PolicyEngine,
     policy: &str,
-    host: &str,
-    port: u16,
-    payload: &[u8],
-) -> Result<Vec<u8>> {
-    let leaf = engine
-        .table()
-        .find_leaf(policy)
-        .cloned()
-        .or_else(|| {
-            // resolve group to first leaf
-            engine
-                .table()
-                .find_group(policy)
-                .and_then(|g| g.members.first())
-                .and_then(|m| engine.table().find_leaf(m))
-                .cloned()
-        });
-
-    let Some(leaf) = leaf else {
-        // Try DIRECT fallback by name
-        if policy.eq_ignore_ascii_case("DIRECT") {
-            return direct_udp(host, port, payload).await;
+) -> Result<crate::runtime::policy::LeafPolicy> {
+    if let Some(leaf) = engine.table().find_leaf(policy) {
+        return Ok(leaf.clone());
+    }
+    if let Some(g) = engine.table().find_group(policy) {
+        if let Some(m) = g.members.first() {
+            if let Some(leaf) = engine.table().find_leaf(m) {
+                return Ok(leaf.clone());
+            }
         }
-        bail!("udp: unknown policy `{policy}`");
-    };
+    }
+    if policy.eq_ignore_ascii_case("DIRECT") {
+        return Ok(crate::runtime::policy::LeafPolicy {
+            outbound: Outbound::Direct,
+            underlying: None,
+        });
+    }
+    bail!("udp: unknown policy `{policy}`");
+}
 
+async fn run_outbound_session(
+    inbound: Arc<UdpSocket>,
+    client: SocketAddr,
+    outbound: Outbound,
+    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+) -> Result<()> {
     let opts = DialOptions::default();
-    match &leaf.outbound {
-        Outbound::Direct => direct_udp(host, port, payload).await,
+    match outbound {
+        Outbound::Direct => session_direct(inbound, client, rx).await,
         Outbound::Reject => bail!("udp rejected"),
         Outbound::Shadowsocks {
             server,
@@ -147,26 +191,27 @@ async fn udp_exchange(
             method,
             password,
             ..
-        } => ss_udp_exchange(server, *sport, *method, password, host, port, payload).await,
+        } => session_ss(inbound, client, &server, sport, method, &password, rx).await,
         Outbound::Socks5 {
             server,
             port: sport,
             username,
             password,
             tls,
-            ..
+            sni,
+            skip_cert_verify,
         } => {
-            if *tls {
-                bail!("socks5-tls udp not implemented");
-            }
-            socks5_udp_exchange(
-                server,
-                *sport,
+            session_socks5(
+                inbound,
+                client,
+                &server,
+                sport,
                 username.as_deref(),
                 password.as_deref(),
-                host,
-                port,
-                payload,
+                tls,
+                sni.as_deref(),
+                skip_cert_verify,
+                rx,
             )
             .await
         }
@@ -177,21 +222,22 @@ async fn udp_exchange(
             sni,
             skip_cert_verify,
             ws,
-            ..
+            ws_path,
+            ws_headers,
         } => {
-            if *ws {
-                bail!("trojan+ws udp not implemented");
-            }
-            crate::runtime::trojan::udp_exchange(
-                server,
-                *sport,
-                password,
+            session_trojan(
+                inbound,
+                client,
+                &server,
+                sport,
+                &password,
                 sni.as_deref(),
-                *skip_cert_verify,
-                host,
-                port,
-                payload,
+                skip_cert_verify,
+                ws,
+                ws_path.as_deref(),
+                ws_headers.as_deref(),
                 opts,
+                rx,
             )
             .await
         }
@@ -203,17 +249,19 @@ async fn udp_exchange(
             skip_cert_verify,
             port_hopping,
             salamander,
+            gecko,
         } => {
             let cfg = Hy2Config {
-                server: server.clone(),
-                port: *sport,
-                password: password.clone(),
-                sni: sni.clone(),
-                skip_cert_verify: *skip_cert_verify,
-                port_hopping: *port_hopping,
-                salamander: salamander.clone(),
+                server,
+                port: sport,
+                password,
+                sni,
+                skip_cert_verify,
+                port_hopping,
+                salamander,
+                gecko,
             };
-            crate::runtime::hysteria2::udp_exchange(&cfg, host, port, payload, opts).await
+            session_hy2(inbound, client, cfg, opts, rx).await
         }
         Outbound::Tuic {
             server,
@@ -227,173 +275,139 @@ async fn udp_exchange(
             port_hopping,
         } => {
             let cfg = TuicConfig {
-                server: server.clone(),
-                port: *sport,
-                token: token.clone(),
-                uuid: uuid.clone(),
-                password: password.clone(),
-                sni: sni.clone(),
-                skip_cert_verify: *skip_cert_verify,
-                alpn: alpn.clone(),
-                port_hopping: *port_hopping,
+                server,
+                port: sport,
+                token,
+                uuid,
+                password,
+                sni,
+                skip_cert_verify,
+                alpn,
+                port_hopping,
             };
-            crate::runtime::tuic::udp_exchange(&cfg, host, port, payload, opts).await
+            session_tuic(inbound, client, cfg, opts, rx).await
         }
         other => bail!(
             "udp relay not implemented for {:?}",
-            std::mem::discriminant(other)
+            std::mem::discriminant(&other)
         ),
     }
 }
 
-async fn direct_udp(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
+async fn session_direct(
+    inbound: Arc<UdpSocket>,
+    client: SocketAddr,
+    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+) -> Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    let dest = format!("{host}:{port}");
-    sock.send_to(payload, &dest)
-        .await
-        .with_context(|| format!("direct udp send {dest}"))?;
     let mut buf = vec![0u8; 65535];
-    let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(5), sock.recv_from(&mut buf))
-        .await
-        .context("direct udp recv timeout")??;
-    buf.truncate(n);
-    Ok(buf)
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some((host, port, payload)) = msg else { break; };
+                let dest = format!("{host}:{port}");
+                if let Err(e) = sock.send_to(&payload, &dest).await {
+                    debug!(error = %e, "direct udp send");
+                }
+            }
+            r = sock.recv_from(&mut buf) => {
+                let (n, src) = r?;
+                let out = encode_socks5_udp(&src.ip().to_string(), src.port(), &buf[..n]);
+                inbound.send_to(&out, client).await?;
+            }
+            _ = tokio::time::sleep(SESSION_IDLE) => {
+                if rx.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
-/// Shadowsocks AEAD 2017 UDP: salt || AEAD(addr||payload) with nonce = salt-derived counter 0.
-async fn ss_udp_exchange(
+async fn session_ss(
+    inbound: Arc<UdpSocket>,
+    client: SocketAddr,
     server: &str,
     sport: u16,
     method: SsMethod,
     password: &str,
-    host: &str,
-    port: u16,
-    payload: &[u8],
-) -> Result<Vec<u8>> {
-    if method.is_2022() {
-        bail!("ss2022 udp not yet implemented");
-    }
-    use aes_gcm::aead::{Aead, KeyInit};
-    use md5::{Digest, Md5};
-
-    let key_len = method.key_len();
-    let salt_len = method.salt_len();
-    let master = {
-        let mut key = Vec::with_capacity(key_len);
-        let mut last = Vec::new();
-        while key.len() < key_len {
-            let mut h = Md5::new();
-            h.update(&last);
-            h.update(password.as_bytes());
-            last = h.finalize().to_vec();
-            key.extend_from_slice(&last);
-        }
-        key.truncate(key_len);
-        key
-    };
-
-    let mut salt = vec![0u8; salt_len];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
-    let subkey = {
-        use hkdf::Hkdf;
-        use sha1::Sha1;
-        let hk = Hkdf::<Sha1>::new(Some(&salt), &master);
-        let mut okm = vec![0u8; key_len];
-        hk.expand(b"ss-subkey", &mut okm)
-            .map_err(|_| anyhow::anyhow!("hkdf"))?;
-        okm
-    };
-
-    let mut plain = encode_socks_addr(host, port)?;
-    plain.extend_from_slice(payload);
-    let nonce = [0u8; 12];
-    let ct = match method {
-        SsMethod::Aes128Gcm => {
-            let c = aes_gcm::Aes128Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice())
-                .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-        }
-        SsMethod::Aes256Gcm => {
-            let c = aes_gcm::Aes256Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice())
-                .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-        }
-        SsMethod::Chacha20IetfPoly1305 => {
-            let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&subkey)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt(chacha20poly1305::Nonce::from_slice(&nonce), plain.as_slice())
-                .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-        }
-        _ => bail!("ss udp method"),
-    };
-    let mut packet = salt;
-    packet.extend_from_slice(&ct);
-
+    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+) -> Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     let dest = format!("{server}:{sport}");
-    sock.send_to(&packet, &dest).await?;
+    let mut ss2022 = if method.is_2022() {
+        Some(Ss2022UdpSession::new(method, password)?)
+    } else {
+        None
+    };
     let mut buf = vec![0u8; 65535];
-    let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(5), sock.recv_from(&mut buf))
-        .await
-        .context("ss udp recv timeout")??;
-    if n < salt_len + 16 {
-        bail!("ss udp reply too short");
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some((host, port, payload)) = msg else { break; };
+                let packet = if let Some(s) = ss2022.as_mut() {
+                    s.seal(&host, port, &payload)?
+                } else {
+                    ss::seal_aead2017_udp(method, password, &host, port, &payload)?
+                };
+                if let Err(e) = sock.send_to(&packet, &dest).await {
+                    debug!(error = %e, "ss udp send");
+                }
+            }
+            r = sock.recv_from(&mut buf) => {
+                let (n, _) = r?;
+                let parsed = if let Some(s) = ss2022.as_ref() {
+                    s.open(&buf[..n])
+                } else {
+                    ss::open_aead2017_udp(method, password, &buf[..n])
+                };
+                match parsed {
+                    Ok((h, p, data)) => {
+                        let out = encode_socks5_udp(&h, p, &data);
+                        inbound.send_to(&out, client).await?;
+                    }
+                    Err(e) => debug!(error = %e, "ss udp open"),
+                }
+            }
+            _ = tokio::time::sleep(SESSION_IDLE) => {
+                if rx.is_empty() { break; }
+            }
+        }
     }
-    let r_salt = &buf[..salt_len];
-    let r_ct = &buf[salt_len..n];
-    let r_subkey = {
-        use hkdf::Hkdf;
-        use sha1::Sha1;
-        let hk = Hkdf::<Sha1>::new(Some(r_salt), &master);
-        let mut okm = vec![0u8; key_len];
-        hk.expand(b"ss-subkey", &mut okm)
-            .map_err(|_| anyhow::anyhow!("hkdf"))?;
-        okm
-    };
-    let r_plain = match method {
-        SsMethod::Aes128Gcm => {
-            let c = aes_gcm::Aes128Gcm::new_from_slice(&r_subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt(aes_gcm::Nonce::from_slice(&nonce), r_ct)
-                .map_err(|_| anyhow::anyhow!("ss udp open"))?
-        }
-        SsMethod::Aes256Gcm => {
-            let c = aes_gcm::Aes256Gcm::new_from_slice(&r_subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt(aes_gcm::Nonce::from_slice(&nonce), r_ct)
-                .map_err(|_| anyhow::anyhow!("ss udp open"))?
-        }
-        SsMethod::Chacha20IetfPoly1305 => {
-            let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&r_subkey)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt(chacha20poly1305::Nonce::from_slice(&nonce), r_ct)
-                .map_err(|_| anyhow::anyhow!("ss udp open"))?
-        }
-        _ => bail!("ss udp method"),
-    };
-    let (_h, _p, data) = parse_socks_addr_payload(&r_plain)?;
-    Ok(data)
+    Ok(())
 }
 
-async fn socks5_udp_exchange(
+async fn session_socks5(
+    inbound: Arc<UdpSocket>,
+    client: SocketAddr,
     server: &str,
     sport: u16,
     user: Option<&str>,
     pass: Option<&str>,
-    host: &str,
-    port: u16,
-    payload: &[u8],
-) -> Result<Vec<u8>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-
-    let mut tcp = TcpStream::connect((server, sport)).await?;
-    // greeting
-    if user.is_some() {
-        tcp.write_all(&[0x05, 0x01, 0x02]).await?;
+    tls: bool,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+) -> Result<()> {
+    let tcp = tokio::net::TcpStream::connect((server, sport)).await?;
+    let mut control: AnyStream = if tls {
+        let tls_s = crate::runtime::trojan::wrap_tls(tcp, sni.unwrap_or(server), skip_cert_verify)
+            .await
+            .context("socks5-tls")?;
+        AnyStream::new(tls_s)
     } else {
-        tcp.write_all(&[0x05, 0x01, 0x00]).await?;
+        AnyStream::new(tcp)
+    };
+
+    // greeting + auth
+    if user.is_some() {
+        control.write_all(&[0x05, 0x01, 0x02]).await?;
+    } else {
+        control.write_all(&[0x05, 0x01, 0x00]).await?;
     }
     let mut resp = [0u8; 2];
-    tcp.read_exact(&mut resp).await?;
+    control.read_exact(&mut resp).await?;
     if resp[0] != 0x05 {
         bail!("socks5 bad ver");
     }
@@ -404,9 +418,9 @@ async fn socks5_udp_exchange(
         auth.extend_from_slice(u.as_bytes());
         auth.push(p.len() as u8);
         auth.extend_from_slice(p.as_bytes());
-        tcp.write_all(&auth).await?;
+        control.write_all(&auth).await?;
         let mut ar = [0u8; 2];
-        tcp.read_exact(&mut ar).await?;
+        control.read_exact(&mut ar).await?;
         if ar[1] != 0x00 {
             bail!("socks5 auth failed");
         }
@@ -414,15 +428,15 @@ async fn socks5_udp_exchange(
         bail!("socks5 method rejected");
     }
 
-    // UDP ASSOCIATE
-    let mut req = vec![0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-    tcp.write_all(&req).await?;
+    control
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
     let mut hdr = [0u8; 4];
-    tcp.read_exact(&mut hdr).await?;
+    control.read_exact(&mut hdr).await?;
     if hdr[1] != 0x00 {
         bail!("socks5 udp associate failed");
     }
-    let (bnd_host, bnd_port) = read_socks_addr_tcp(&mut tcp, hdr[3]).await?;
+    let (bnd_host, bnd_port) = read_socks_addr_stream(&mut control, hdr[3]).await?;
     let udp_dst = if bnd_host == "0.0.0.0" || bnd_host.is_empty() {
         format!("{server}:{bnd_port}")
     } else {
@@ -430,23 +444,174 @@ async fn socks5_udp_exchange(
     };
 
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    let packet = encode_socks5_udp(host, port, payload);
-    sock.send_to(&packet, &udp_dst).await?;
     let mut buf = vec![0u8; 65535];
-    let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(5), sock.recv_from(&mut buf))
-        .await
-        .context("socks5 udp recv timeout")??;
-    let (_h, _p, data) = parse_socks5_udp(&buf[..n])?;
-    // keep tcp alive until end
-    drop(tcp);
-    Ok(data.to_vec())
+    let mut ctrl_buf = [0u8; 1];
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some((host, port, payload)) = msg else { break; };
+                let packet = encode_socks5_udp(&host, port, &payload);
+                if let Err(e) = sock.send_to(&packet, &udp_dst).await {
+                    debug!(error = %e, "socks5 udp send");
+                }
+            }
+            r = sock.recv_from(&mut buf) => {
+                let (n, _) = r?;
+                if let Ok((h, p, data)) = parse_socks5_udp(&buf[..n]) {
+                    let out = encode_socks5_udp(&h, p, data);
+                    inbound.send_to(&out, client).await?;
+                }
+            }
+            r = control.read(&mut ctrl_buf) => {
+                if matches!(r, Ok(0) | Err(_)) {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(SESSION_IDLE) => {
+                if rx.is_empty() { break; }
+            }
+        }
+    }
+    Ok(())
 }
+
+async fn session_trojan(
+    inbound: Arc<UdpSocket>,
+    client: SocketAddr,
+    server: &str,
+    sport: u16,
+    password: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+) -> Result<()> {
+    let stream = crate::runtime::trojan::open_udp_tunnel(
+        server,
+        sport,
+        password,
+        sni,
+        skip_cert_verify,
+        ws,
+        ws_path,
+        ws_headers,
+        opts,
+    )
+    .await?;
+    let (mut rd, mut wr) = tokio::io::split(stream);
+
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some((host, port, payload)) = msg else { break; };
+                if let Err(e) = crate::runtime::trojan::write_udp_packet(
+                    &mut wr, &host, port, &payload
+                ).await {
+                    debug!(error = %e, "trojan udp write");
+                    break;
+                }
+            }
+            r = crate::runtime::trojan::read_udp_packet(&mut rd) => {
+                match r {
+                    Ok((h, p, data)) => {
+                        let out = encode_socks5_udp(&h, p, &data);
+                        inbound.send_to(&out, client).await?;
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "trojan udp read");
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(SESSION_IDLE) => {
+                if rx.is_empty() { break; }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn session_hy2(
+    inbound: Arc<UdpSocket>,
+    client: SocketAddr,
+    cfg: Hy2Config,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+) -> Result<()> {
+    let mut conn = Hy2UdpConn::connect(&cfg, opts).await?;
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some((host, port, payload)) = msg else { break; };
+                if let Err(e) = conn.send(&host, port, &payload).await {
+                    debug!(error = %e, "hy2 udp send");
+                }
+            }
+            r = conn.recv() => {
+                match r {
+                    Ok((h, p, data)) => {
+                        let out = encode_socks5_udp(&h, p, &data);
+                        inbound.send_to(&out, client).await?;
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "hy2 udp recv");
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(SESSION_IDLE) => {
+                if rx.is_empty() { break; }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn session_tuic(
+    inbound: Arc<UdpSocket>,
+    client: SocketAddr,
+    cfg: TuicConfig,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+) -> Result<()> {
+    let mut conn = TuicUdpConn::connect(&cfg, opts).await?;
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some((host, port, payload)) = msg else { break; };
+                if let Err(e) = conn.send(&host, port, &payload).await {
+                    debug!(error = %e, "tuic udp send");
+                }
+            }
+            r = conn.recv() => {
+                match r {
+                    Ok((h, p, data)) => {
+                        let out = encode_socks5_udp(&h, p, &data);
+                        inbound.send_to(&out, client).await?;
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "tuic udp recv");
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(SESSION_IDLE) => {
+                if rx.is_empty() { break; }
+            }
+        }
+    }
+    Ok(())
+}
+
+// --- framing helpers ---
 
 fn parse_socks5_udp(packet: &[u8]) -> Result<(String, u16, &[u8])> {
     if packet.len() < 4 {
         bail!("socks5 udp short");
     }
-    // RSV RSV FRAG
     if packet[2] != 0 {
         bail!("socks5 udp frag not supported");
     }
@@ -456,7 +621,7 @@ fn parse_socks5_udp(packet: &[u8]) -> Result<(String, u16, &[u8])> {
 }
 
 fn encode_socks5_udp(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
-    let mut out = vec![0, 0, 0]; // RSV RSV FRAG
+    let mut out = vec![0, 0, 0];
     out.extend_from_slice(&encode_socks_addr(host, port).unwrap_or_else(|_| {
         let mut v = vec![0x03, host.len() as u8];
         v.extend_from_slice(host.as_bytes());
@@ -483,14 +648,6 @@ fn encode_socks_addr(host: &str, port: u16) -> Result<Vec<u8>> {
     }
     out.extend_from_slice(&port.to_be_bytes());
     Ok(out)
-}
-
-fn parse_socks_addr_payload(buf: &[u8]) -> Result<(String, u16, Vec<u8>)> {
-    if buf.is_empty() {
-        bail!("empty socks addr");
-    }
-    let (host, port, rest) = parse_socks_addr_at(&buf[1..], buf[0])?;
-    Ok((host, port, rest.to_vec()))
 }
 
 fn parse_socks_addr_at(buf: &[u8], atyp: u8) -> Result<(String, u16, &[u8])> {
@@ -529,17 +686,16 @@ fn parse_socks_addr_at(buf: &[u8], atyp: u8) -> Result<(String, u16, &[u8])> {
     }
 }
 
-async fn read_socks_addr_tcp(
-    tcp: &mut tokio::net::TcpStream,
+async fn read_socks_addr_stream(
+    stream: &mut AnyStream,
     atyp: u8,
 ) -> Result<(String, u16)> {
-    use tokio::io::AsyncReadExt;
     match atyp {
         0x01 => {
             let mut b = [0u8; 4];
-            tcp.read_exact(&mut b).await?;
+            stream.read_exact(&mut b).await?;
             let mut p = [0u8; 2];
-            tcp.read_exact(&mut p).await?;
+            stream.read_exact(&mut p).await?;
             Ok((
                 format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]),
                 u16::from_be_bytes(p),
@@ -547,11 +703,11 @@ async fn read_socks_addr_tcp(
         }
         0x03 => {
             let mut len = [0u8; 1];
-            tcp.read_exact(&mut len).await?;
+            stream.read_exact(&mut len).await?;
             let mut name = vec![0u8; len[0] as usize];
-            tcp.read_exact(&mut name).await?;
+            stream.read_exact(&mut name).await?;
             let mut p = [0u8; 2];
-            tcp.read_exact(&mut p).await?;
+            stream.read_exact(&mut p).await?;
             Ok((
                 String::from_utf8_lossy(&name).into_owned(),
                 u16::from_be_bytes(p),
@@ -559,9 +715,9 @@ async fn read_socks_addr_tcp(
         }
         0x04 => {
             let mut b = [0u8; 16];
-            tcp.read_exact(&mut b).await?;
+            stream.read_exact(&mut b).await?;
             let mut p = [0u8; 2];
-            tcp.read_exact(&mut p).await?;
+            stream.read_exact(&mut p).await?;
             Ok((
                 std::net::Ipv6Addr::from(b).to_string(),
                 u16::from_be_bytes(p),
@@ -570,4 +726,3 @@ async fn read_socks_addr_tcp(
         _ => bail!("bad atyp"),
     }
 }
-
