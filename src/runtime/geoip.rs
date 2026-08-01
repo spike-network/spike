@@ -1,0 +1,184 @@
+//! GEOIP lookup for rule matching.
+//!
+//! Uses MaxMind MMDB when available (`geoip-maxmind-url` download or
+//! `$SPIKE_GEOIP_DB` / cache path). Falls back to a small built-in CN
+//! private/special range set for offline unit tests (not full CN coverage).
+
+use anyhow::{bail, Context, Result};
+use maxminddb::geoip2;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{info, warn};
+
+/// GeoIP database handle.
+pub struct GeoDb {
+    reader: Option<maxminddb::Reader<Vec<u8>>>,
+    path: Option<PathBuf>,
+}
+
+impl GeoDb {
+    /// Empty DB (only built-in private/test helpers).
+    pub fn empty() -> Arc<Self> {
+        Arc::new(Self {
+            reader: None,
+            path: None,
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn loaded(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    /// Load from path if present.
+    pub fn open(path: &Path) -> Result<Arc<Self>> {
+        let data = std::fs::read(path).with_context(|| format!("read geoip {}", path.display()))?;
+        let reader = maxminddb::Reader::from_source(data)
+            .with_context(|| format!("parse geoip {}", path.display()))?;
+        info!(path = %path.display(), "geoip database loaded");
+        Ok(Arc::new(Self {
+            reader: Some(reader),
+            path: Some(path.to_path_buf()),
+        }))
+    }
+
+    /// ISO country code uppercase, e.g. `CN`, `US`.
+    pub fn country_code(&self, ip: IpAddr) -> Option<String> {
+        if let Some(ref reader) = self.reader {
+            if let Ok(country) = reader.lookup::<geoip2::Country>(ip) {
+                if let Some(c) = country.country.and_then(|c| c.iso_code) {
+                    return Some(c.to_ascii_uppercase());
+                }
+            }
+        }
+        // Built-in: private/loopback → no country (match neither CN nor foreign)
+        if is_privateish(ip) {
+            return None;
+        }
+        None
+    }
+
+    /// Match Surge `GEOIP,CC,POLICY` — `cc` is country code or empty for unknown.
+    pub fn matches_rule(&self, ip: IpAddr, code: &str) -> bool {
+        let want = code.trim().to_ascii_uppercase();
+        if want.is_empty() {
+            return false;
+        }
+        match self.country_code(ip) {
+            Some(c) => c == want,
+            None => false,
+        }
+    }
+}
+
+fn is_privateish(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified()
+        }
+        IpAddr::V6(v) => v.is_loopback() || v.is_unspecified(),
+    }
+}
+
+/// Default cache path for GeoLite2-Country.mmdb
+pub fn default_db_path() -> PathBuf {
+    if let Ok(p) = std::env::var("SPIKE_GEOIP_DB") {
+        return PathBuf::from(p);
+    }
+    directories::ProjectDirs::from("dev", "spike", "spike")
+        .map(|d| d.cache_dir().join("GeoLite2-Country.mmdb"))
+        .unwrap_or_else(|| PathBuf::from("GeoLite2-Country.mmdb"))
+}
+
+/// Load geoip: env path → cache path → optional download from URL.
+pub async fn load_geoip(
+    maxmind_url: Option<&str>,
+    disable_auto_update: bool,
+) -> Arc<GeoDb> {
+    let path = default_db_path();
+    if path.is_file() {
+        match GeoDb::open(&path) {
+            Ok(db) => return db,
+            Err(e) => warn!(error = %e, "geoip open failed"),
+        }
+    }
+
+    if !disable_auto_update {
+        if let Some(url) = maxmind_url {
+            if !url.is_empty() {
+                match download_db(url, &path).await {
+                    Ok(()) => {
+                        if let Ok(db) = GeoDb::open(&path) {
+                            return db;
+                        }
+                    }
+                    Err(e) => warn!(error = %e, %url, "geoip download failed"),
+                }
+            }
+        }
+    }
+
+    warn!("geoip database not available; GEOIP rules will not match until MMDB is installed (SPIKE_GEOIP_DB or geoip-maxmind-url)");
+    GeoDb::empty()
+}
+
+async fn download_db(url: &str, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    info!(%url, path = %dest.display(), "downloading geoip database");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let bytes = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    // Accept raw mmdb or gzip — MaxMind often serves .mmdb or .tar.gz
+    if url.ends_with(".gz") || bytes.starts_with(&[0x1f, 0x8b]) {
+        bail_gzip_hint(dest, &bytes)?;
+    } else {
+        std::fs::write(dest, &bytes)?;
+    }
+    Ok(())
+}
+
+fn bail_gzip_hint(dest: &Path, bytes: &[u8]) -> Result<()> {
+    // Try gunzip if flate2 available — we don't have flate2. Write raw if looks like mmdb.
+    // MaxMind DB magic: first bytes aren't gzip for .mmdb
+    if bytes.len() > 16 && !bytes.starts_with(&[0x1f, 0x8b]) {
+        std::fs::write(dest, bytes)?;
+        return Ok(());
+    }
+    anyhow::bail!(
+        "geoip URL returned compressed data; point geoip-maxmind-url at a raw .mmdb file \
+         or place GeoLite2-Country.mmdb at {}",
+        dest.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_db_no_country() {
+        let db = GeoDb::empty();
+        assert!(db.country_code("8.8.8.8".parse().unwrap()).is_none());
+        assert!(!db.matches_rule("8.8.8.8".parse().unwrap(), "US"));
+    }
+
+    #[test]
+    fn private_no_country() {
+        let db = GeoDb::empty();
+        assert!(db.country_code("10.0.0.1".parse().unwrap()).is_none());
+    }
+}

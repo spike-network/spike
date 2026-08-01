@@ -1,6 +1,8 @@
 //! Mixed inbound: sniff first byte to choose HTTP vs SOCKS5.
 
+use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
+use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::Router;
 use crate::runtime::stats::ConnectionLog;
@@ -22,6 +24,8 @@ pub async fn handle_connection(
     engine: Arc<PolicyEngine>,
     conn_log: Arc<ConnectionLog>,
     general: Arc<GeneralSettings>,
+    dns: Arc<DnsResolver>,
+    geoip: Arc<GeoDb>,
     listener_kind: &str,
 ) -> Result<()> {
     let mut first = [0u8; 1];
@@ -38,6 +42,8 @@ pub async fn handle_connection(
     let ctx = InboundCtx {
         router,
         general,
+        dns,
+        geoip,
         http_proxy_auth,
     };
 

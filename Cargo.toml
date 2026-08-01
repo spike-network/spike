@@ -24,6 +24,7 @@ tokio = { version = "1", features = [
     "sync",
     "time",
     "signal",
+    "fs",
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -57,6 +58,9 @@ hmac = "0.12"
 blake2 = "0.10"
 h2 = "0.4"
 quinn-proto = { version = "0.11", default-features = false }
+maxminddb = "0.24"
+arc-swap = "1"
+notify = "6"
 
 [dev-dependencies]
 pretty_assertions = "1"

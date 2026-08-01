@@ -55,6 +55,9 @@ enum Commands {
         soft_proxy_schema: bool,
         #[arg(long)]
         dump: bool,
+        /// Print runtime compatibility report (what runs vs parse-only)
+        #[arg(long)]
+        compat: bool,
     },
     /// Run mixed HTTP/SOCKS5 proxy using a profile
     Run {
@@ -144,6 +147,7 @@ fn run() -> Result<ExitCode> {
             strict_proxy_types,
             soft_proxy_schema,
             dump,
+            compat,
         } => {
             let opts = ParseOptions {
                 expand_includes: !no_includes,
@@ -183,6 +187,11 @@ fn run() -> Result<ExitCode> {
                     Severity::Info => "info",
                 };
                 eprintln!("{loc}{tag}: {}", d.message);
+            }
+
+            if compat {
+                let cr = spike::runtime::compat_report(&profile, &file);
+                println!("{}", serde_json::to_string_pretty(&cr)?);
             }
 
             if report.ok() {

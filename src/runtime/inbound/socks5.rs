@@ -54,7 +54,15 @@ pub async fn handle_socks5(
         0x01 => {
             // CONNECT
             let (host, port) = read_socks_addr(&mut client, req[3]).await?;
-            let policy_name = resolve_policy(&ctx.general, &ctx.router, &host, port);
+            let policy_name = resolve_policy(
+                &ctx.general,
+                &ctx.router,
+                &ctx.dns,
+                &ctx.geoip,
+                &host,
+                port,
+            )
+            .await;
             let cid = conn_log
                 .start(
                     peer.to_string(),

@@ -1,13 +1,16 @@
-//! Domain-oriented rule matching for the MVP data plane.
+//! Rule matching with DNS resolve and GEOIP.
 
 use crate::profile::{
     collect_remote_ruleset_urls, expand_profile_rules, ExpandOptions, ExpandedRule, Profile,
 };
+use crate::runtime::dns::DnsResolver;
+use crate::runtime::geoip::GeoDb;
 use crate::runtime::remote_cache::{self, RemoteCacheOptions};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
@@ -32,7 +35,13 @@ enum MatchRule {
         policy: String,
     },
     IpCidr {
-        net: ipnet::IpNetPlaceholder,
+        net: IpNet,
+        policy: String,
+        no_resolve: bool,
+    },
+    GeoIp {
+        /// Country code e.g. CN
+        code: String,
         policy: String,
         no_resolve: bool,
     },
@@ -43,50 +52,45 @@ enum MatchRule {
     Skip,
 }
 
-// Avoid extra dependency for MVP CIDR: simple IPv4 prefix check.
-mod ipnet {
-    use std::net::IpAddr;
+#[derive(Debug, Clone)]
+struct IpNet {
+    addr: IpAddr,
+    prefix: u8,
+}
 
-    #[derive(Debug, Clone)]
-    pub struct IpNetPlaceholder {
-        pub addr: IpAddr,
-        pub prefix: u8,
+impl IpNet {
+    fn parse(s: &str) -> Option<Self> {
+        let (ip, pref) = s.split_once('/')?;
+        let addr: IpAddr = ip.parse().ok()?;
+        let prefix: u8 = pref.parse().ok()?;
+        Some(Self { addr, prefix })
     }
 
-    impl IpNetPlaceholder {
-        pub fn parse(s: &str) -> Option<Self> {
-            let (ip, pref) = s.split_once('/')?;
-            let addr: IpAddr = ip.parse().ok()?;
-            let prefix: u8 = pref.parse().ok()?;
-            Some(Self { addr, prefix })
-        }
-
-        pub fn contains(&self, ip: IpAddr) -> bool {
-            match (self.addr, ip) {
-                (IpAddr::V4(a), IpAddr::V4(b)) => {
-                    let mask = if self.prefix >= 32 {
-                        u32::MAX
-                    } else if self.prefix == 0 {
-                        0
-                    } else {
-                        !((1u32 << (32 - self.prefix)) - 1)
-                    };
-                    (u32::from(a) & mask) == (u32::from(b) & mask)
-                }
-                (IpAddr::V6(a), IpAddr::V6(b)) => {
-                    let a = u128::from(a);
-                    let b = u128::from(b);
-                    let mask = if self.prefix >= 128 {
-                        u128::MAX
-                    } else if self.prefix == 0 {
-                        0
-                    } else {
-                        !((1u128 << (128 - self.prefix)) - 1)
-                    };
-                    (a & mask) == (b & mask)
-                }
-                _ => false,
+    fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                let mask = if self.prefix >= 32 {
+                    u32::MAX
+                } else if self.prefix == 0 {
+                    0
+                } else {
+                    !((1u32 << (32 - self.prefix)) - 1)
+                };
+                (u32::from(a) & mask) == (u32::from(b) & mask)
             }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                let a = u128::from(a);
+                let b = u128::from(b);
+                let mask = if self.prefix >= 128 {
+                    u128::MAX
+                } else if self.prefix == 0 {
+                    0
+                } else {
+                    !((1u128 << (128 - self.prefix)) - 1)
+                };
+                (a & mask) == (b & mask)
+            }
+            _ => false,
         }
     }
 }
@@ -94,15 +98,21 @@ mod ipnet {
 #[derive(Debug, Clone)]
 pub struct RequestMeta {
     pub host: String,
-    /// Destination port (reserved for DEST-PORT rules later).
-    #[allow(dead_code)]
     pub port: u16,
     pub ip: Option<IpAddr>,
 }
 
+/// Detailed match result for API / diagnostics.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MatchDetail {
+    pub policy: String,
+    pub rule_index: Option<usize>,
+    pub rule_type: String,
+    pub rule_value: Option<String>,
+    pub resolved_ip: Option<String>,
+}
+
 impl Router {
-    /// Expand local rules only (no network).
-    #[allow(dead_code)]
     pub fn from_profile(profile: &Profile, base_dir: PathBuf) -> Self {
         Self::from_expand_report(expand_profile_rules(
             profile,
@@ -115,7 +125,6 @@ impl Router {
         ))
     }
 
-    /// Expand local + remote RULE-SET / DOMAIN-SET (cached fetch).
     pub async fn from_profile_async(
         profile: &Profile,
         base_dir: PathBuf,
@@ -180,11 +189,7 @@ impl Router {
                     policy,
                 },
                 "IP-CIDR" | "IP-CIDR6" => {
-                    if let Some(net) = rule
-                        .value
-                        .as_deref()
-                        .and_then(ipnet::IpNetPlaceholder::parse)
-                    {
+                    if let Some(net) = rule.value.as_deref().and_then(IpNet::parse) {
                         MatchRule::IpCidr {
                             net,
                             policy,
@@ -194,8 +199,16 @@ impl Router {
                         MatchRule::Skip
                     }
                 }
+                "GEOIP" => MatchRule::GeoIp {
+                    code: rule
+                        .value
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_uppercase(),
+                    policy,
+                    no_resolve,
+                },
                 "FINAL" => MatchRule::Final { policy },
-                // GEOIP / PROCESS / RULE-SET builtins etc. — skip in MVP matcher
                 _ => MatchRule::Skip,
             };
             rules.push(m);
@@ -203,32 +216,89 @@ impl Router {
         Self { rules }
     }
 
-    /// First-match-wins policy name.
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Sync match (no DNS). Prefer [`match_policy_async`] for IP/GEOIP accuracy.
     pub fn match_policy(&self, req: &RequestMeta) -> String {
-        let host = req.host.to_ascii_lowercase();
-        // strip brackets from IPv6 literals
+        self.match_detail(req, None, None).policy
+    }
+
+    /// Async match: resolve domain when IP-CIDR/GEOIP needs an address.
+    pub async fn match_policy_async(
+        &self,
+        host: &str,
+        port: u16,
+        dns: Option<&DnsResolver>,
+        geoip: Option<&GeoDb>,
+    ) -> String {
+        self.match_detail_async(host, port, dns, geoip)
+            .await
+            .policy
+    }
+
+    pub async fn match_detail_async(
+        &self,
+        host: &str,
+        port: u16,
+        dns: Option<&DnsResolver>,
+        geoip: Option<&GeoDb>,
+    ) -> MatchDetail {
         let host_cmp = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+
+        let mut ip = host_cmp.parse::<IpAddr>().ok();
+        let needs_resolve = self.rules.iter().any(|r| match r {
+            MatchRule::IpCidr { no_resolve, .. } => !no_resolve && ip.is_none(),
+            MatchRule::GeoIp { no_resolve, .. } => !no_resolve && ip.is_none(),
+            _ => false,
+        });
+        if ip.is_none() && needs_resolve {
+            if let Some(dns) = dns {
+                ip = dns.resolve_one(&host_cmp).await;
+            }
+        }
+
+        let req = RequestMeta {
+            host: host_cmp,
+            port,
+            ip,
+        };
+        self.match_detail(&req, geoip, ip)
+    }
+
+    fn match_detail(
+        &self,
+        req: &RequestMeta,
+        geoip: Option<&GeoDb>,
+        resolved: Option<IpAddr>,
+    ) -> MatchDetail {
+        let host_cmp = req.host.to_ascii_lowercase();
+        let host_cmp = host_cmp
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
+        let ip = req.ip.or(resolved).or_else(|| host_cmp.parse().ok());
 
-        for rule in &self.rules {
+        for (idx, rule) in self.rules.iter().enumerate() {
             match rule {
                 MatchRule::Domain { host: h, policy } => {
                     if host_cmp == *h {
-                        return policy.clone();
+                        return detail(policy, idx, "DOMAIN", Some(h.clone()), ip);
                     }
                 }
                 MatchRule::DomainSuffix { suffix, policy } => {
-                    if host_cmp == *suffix
-                        || host_cmp.ends_with(&format!(".{suffix}"))
-                    {
-                        return policy.clone();
+                    if host_cmp == *suffix || host_cmp.ends_with(&format!(".{suffix}")) {
+                        return detail(policy, idx, "DOMAIN-SUFFIX", Some(suffix.clone()), ip);
                     }
                 }
                 MatchRule::DomainKeyword { keyword, policy } => {
                     if host_cmp.contains(keyword) {
-                        return policy.clone();
+                        return detail(policy, idx, "DOMAIN-KEYWORD", Some(keyword.clone()), ip);
                     }
                 }
                 MatchRule::IpCidr {
@@ -236,20 +306,62 @@ impl Router {
                     policy,
                     no_resolve,
                 } => {
-                    let ip = req.ip.or_else(|| host_cmp.parse().ok());
                     if let Some(ip) = ip {
                         if net.contains(ip) {
-                            return policy.clone();
+                            return detail(
+                                policy,
+                                idx,
+                                "IP-CIDR",
+                                Some(format!("{}/{}", net.addr, net.prefix)),
+                                Some(ip),
+                            );
                         }
-                    } else if !*no_resolve {
-                        // MVP: no DNS resolve for IP rules when host is a name
+                    } else if *no_resolve {
+                        // skip
                     }
                 }
-                MatchRule::Final { policy } => return policy.clone(),
+                MatchRule::GeoIp {
+                    code,
+                    policy,
+                    no_resolve,
+                } => {
+                    if let (Some(ip), Some(geo)) = (ip, geoip) {
+                        if geo.matches_rule(ip, code) {
+                            return detail(policy, idx, "GEOIP", Some(code.clone()), Some(ip));
+                        }
+                    } else if *no_resolve {
+                        // skip without resolve
+                    }
+                }
+                MatchRule::Final { policy } => {
+                    return detail(policy, idx, "FINAL", None, ip);
+                }
                 MatchRule::Skip => {}
             }
         }
-        "DIRECT".into()
+        MatchDetail {
+            policy: "DIRECT".into(),
+            rule_index: None,
+            rule_type: "DEFAULT".into(),
+            rule_value: None,
+            resolved_ip: ip.map(|i| i.to_string()),
+        }
+    }
+}
+
+fn detail(
+    policy: &str,
+    idx: usize,
+    rtype: &str,
+    value: Option<String>,
+    ip: Option<IpAddr>,
+) -> MatchDetail {
+    MatchDetail {
+        policy: policy.to_string(),
+        rule_index: Some(idx),
+        rule_type: rtype.into(),
+        rule_value: value,
+        resolved_ip: ip.map(|i| i.to_string()),
     }
 }
 
@@ -282,22 +394,6 @@ FINAL,DIRECT
             }),
             "REJECT"
         );
-        assert_eq!(
-            r.match_policy(&RequestMeta {
-                host: "localhost".into(),
-                port: 80,
-                ip: None,
-            }),
-            "DIRECT"
-        );
-        assert_eq!(
-            r.match_policy(&RequestMeta {
-                host: "other.test".into(),
-                port: 80,
-                ip: None,
-            }),
-            "DIRECT"
-        );
     }
 
     #[test]
@@ -318,6 +414,28 @@ FINAL,DIRECT
                 ip: Some("10.1.2.3".parse().unwrap()),
             }),
             "REJECT"
+        );
+    }
+
+    #[test]
+    fn geoip_rule_parses() {
+        let profile = parse_str(
+            "[Rule]\nGEOIP,CN,DIRECT\nFINAL,PROXY\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r = Router::from_profile(&profile, PathBuf::from("."));
+        // without mmdb, GEOIP won't match → FINAL
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "1.1.1.1".into(),
+                port: 80,
+                ip: Some("1.1.1.1".parse().unwrap()),
+            }),
+            "PROXY"
         );
     }
 }

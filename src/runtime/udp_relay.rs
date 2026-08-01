@@ -95,7 +95,15 @@ async fn handle_client_udp(
     sessions: &mut HashMap<SessionKey, SessionHandle>,
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
-    let policy = resolve_policy(&ctx.general, &ctx.router, &host, port);
+    let policy = resolve_policy(
+        &ctx.general,
+        &ctx.router,
+        &ctx.dns,
+        &ctx.geoip,
+        &host,
+        port,
+    )
+    .await;
     let key = (from, policy.clone());
 
     // Prune closed sessions

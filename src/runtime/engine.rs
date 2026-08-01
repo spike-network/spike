@@ -1,16 +1,15 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
-use crate::profile::{parse_file, ParseOptions};
+use crate::runtime::control::{self, ControlPlane};
 use crate::runtime::general::GeneralSettings;
-use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound;
 use crate::runtime::listen::ListenPlan;
-use crate::runtime::policy::PolicyTable;
-use crate::runtime::router::Router;
-use crate::runtime::stats::{self, ConnectionLog};
+use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use arc_swap::ArcSwap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing::{error, info};
 
@@ -18,7 +17,6 @@ use tracing::{error, info};
 pub struct RunOptions {
     pub profile: PathBuf,
     pub listen: String,
-    /// CLI mixed port override; `None` = use conf / default.
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
@@ -28,86 +26,37 @@ pub struct RunOptions {
 }
 
 pub async fn run(opts: RunOptions) -> Result<()> {
-    let profile = parse_file(
-        &opts.profile,
-        &ParseOptions {
-            expand_includes: true,
-            ..Default::default()
-        },
-    )
-    .with_context(|| format!("parse {}", opts.profile.display()))?;
+    // Initial load (also sets up tracing)
+    let snap = control::load_snapshot(&opts.profile, opts.selects.clone()).await?;
 
-    let general = GeneralSettings::from_profile(&profile);
-    // RUST_LOG still wins when set; otherwise map [General] loglevel.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(general.loglevel.env_filter()));
-    // Ignore re-init errors when tests call run more than once.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(snap.general.loglevel.env_filter())
+    });
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
-    info!(loglevel = ?general.loglevel, "general settings loaded");
-    general.log_deferred();
-
-    let base_dir = opts
-        .profile
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-
-    let mut table = PolicyTable::from_profile(&profile)?;
-    let load_opts = crate::runtime::policy_path::PolicyPathLoadOptions {
-        base_dir: base_dir.clone(),
-        ..Default::default()
-    };
-    let report = table
-        .load_policy_paths(&profile, load_opts)
-        .await
-        .context("load policy-path")?;
-    for s in &report.sources {
-        info!(%s, "policy-path");
-    }
-    for e in &report.errors {
-        error!(%e, "policy-path error");
-    }
+    info!(loglevel = ?snap.general.loglevel, "general settings loaded");
+    snap.general.log_deferred();
     info!(
-        groups = report.groups_loaded,
-        proxies = report.proxies_added,
-        skipped = report.skipped_lines,
-        "policy-path load finished"
+        groups = snap.engine.table().groups.len(),
+        leaves = snap.engine.table().leaves.len(),
+        rules = snap.router.rule_count(),
+        geoip = snap.geoip.loaded(),
+        dns_servers = snap.dns.config().servers.len(),
+        "runtime snapshot ready"
     );
 
-    let engine = PolicyEngine::with_dial_opts(
-        table,
-        crate::runtime::outbound::DialOptions {
-            ipv6: general.ipv6,
-            read_etc_hosts: general.read_etc_hosts,
+    // Listen plan from profile
+    let profile_for_listen = crate::profile::parse_file(
+        &opts.profile,
+        &crate::profile::ParseOptions {
+            expand_includes: true,
+            ..Default::default()
         },
-    );
-    for (g, m) in &opts.selects {
-        engine
-            .select_member(g, m)
-            .await
-            .with_context(|| format!("select {g}={m}"))?;
-        info!(group = %g, member = %m, "initial group selection");
-    }
-
-    let remote_opts = crate::runtime::remote_cache::RemoteCacheOptions {
-        cache_dir: crate::runtime::remote_cache::default_cache_root(),
-        ..Default::default()
-    };
-    let (router, rulesets_loaded) = Router::from_profile_async(
-        &profile,
-        base_dir,
-        remote_opts,
-        std::time::Duration::from_secs(86400),
-    )
-    .await
-    .context("load rulesets")?;
-    info!(rulesets_loaded, "remote ruleset load finished");
-
+    )?;
     let plan = ListenPlan::from_profile_and_cli(
-        &profile,
+        &profile_for_listen,
         &opts.listen,
         opts.mixed_port,
         opts.http_port,
@@ -116,28 +65,79 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     );
 
     let conn_log = ConnectionLog::new(200);
+    let state = Arc::new(ArcSwap::from(snap));
+    let plane = Arc::new(ControlPlane {
+        state: Arc::clone(&state),
+        conn_log: Arc::clone(&conn_log),
+        profile_path: opts.profile.clone(),
+        initial_selects: opts.selects.clone(),
+        listen: opts.listen.clone(),
+    });
+
+    // Control API
     if let Some(api) = plan.api_port {
-        let addr = format!("{}:{}", plan.api_host, api)
+        let addr: std::net::SocketAddr = format!("{}:{}", plan.api_host, api)
             .parse()
             .context("api listen addr")?;
-        let log = Arc::clone(&conn_log);
+        let plane_api = Arc::clone(&plane);
         let password = plan.api_password.clone();
         let dashboard = plan.api_web_dashboard;
         tokio::spawn(async move {
-            if let Err(e) = stats::serve_api(log, addr, password, dashboard).await {
-                error!(error = %e, "api server exited");
+            if let Err(e) =
+                control::serve_control_api(plane_api, addr, password, dashboard).await
+            {
+                error!(error = %e, "control API exited");
             }
         });
     }
 
-    let router = Arc::new(router);
-    let general = Arc::new(general);
+    // SIGHUP → reload (Unix)
+    {
+        let plane_hup = Arc::clone(&plane);
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut hup = match signal(SignalKind::hangup()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        warn_signal(e);
+                        return;
+                    }
+                };
+                loop {
+                    hup.recv().await;
+                    info!("SIGHUP received — reloading profile");
+                    if let Err(e) = plane_hup.reload().await {
+                        error!(error = %e, "reload failed");
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = plane_hup;
+                // Windows: no SIGHUP; use POST /reload
+                std::future::pending::<()>().await;
+            }
+        });
+    }
+
+    // Optional file watcher
+    {
+        let plane_w = Arc::clone(&plane);
+        let path = opts.profile.clone();
+        tokio::spawn(async move {
+            if let Err(e) = watch_profile(path, plane_w).await {
+                tracing::debug!(error = %e, "profile watcher stopped");
+            }
+        });
+    }
+
     let addrs = plan.data_addrs();
     if addrs.is_empty() {
         anyhow::bail!("no listen ports configured");
     }
 
-    // Bind all listeners first
     let mut listeners = Vec::new();
     for (addr, kind) in addrs {
         let listener = TcpListener::bind(addr)
@@ -147,21 +147,15 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             %addr,
             kind,
             profile = %opts.profile.display(),
-            groups = engine.table().groups.len(),
-            leaves = engine.table().leaves.len(),
-            skip_proxy = general.skip_proxy.len(),
             "spike proxy listening"
         );
         listeners.push((listener, kind));
     }
 
-    // Accept loop: join all listeners
     let mut set = tokio::task::JoinSet::new();
     for (listener, kind) in listeners {
-        let engine = Arc::clone(&engine);
-        let router = Arc::clone(&router);
+        let state = Arc::clone(&state);
         let conn_log = Arc::clone(&conn_log);
-        let general = Arc::clone(&general);
         set.spawn(async move {
             loop {
                 let (socket, peer) = match listener.accept().await {
@@ -171,23 +165,24 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                         continue;
                     }
                 };
-                let engine = Arc::clone(&engine);
-                let router = Arc::clone(&router);
+                let state = Arc::clone(&state);
                 let conn_log = Arc::clone(&conn_log);
-                let general = Arc::clone(&general);
                 let kind = kind.to_string();
                 tokio::spawn(async move {
-                    if !general.allow_client(peer) {
+                    let snap = state.load_full();
+                    if !snap.general.allow_client(peer) {
                         tracing::warn!(%peer, "reject non-LAN client (proxy-restricted-to-lan)");
                         return;
                     }
                     if let Err(e) = inbound::handle_connection(
                         socket,
                         peer,
-                        router,
-                        engine,
+                        Arc::clone(&snap.router),
+                        Arc::clone(&snap.engine),
                         conn_log,
-                        general,
+                        Arc::clone(&snap.general),
+                        Arc::clone(&snap.dns),
+                        Arc::clone(&snap.geoip),
                         &kind,
                     )
                     .await
@@ -198,7 +193,58 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             }
         });
     }
-    // run forever
+
     while set.join_next().await.is_some() {}
+    Ok(())
+}
+
+fn warn_signal(e: std::io::Error) {
+    tracing::debug!(error = %e, "SIGHUP not available");
+}
+
+async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
+    use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut watcher = RecommendedWatcher::new(
+        move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res {
+                let _ = tx.send(ev);
+            }
+        },
+        notify::Config::default(),
+    )?;
+    let watch_path = path.parent().unwrap_or(path.as_path());
+    watcher.watch(watch_path, RecursiveMode::NonRecursive)?;
+    info!(path = %path.display(), "watching profile for changes");
+
+    let mut last = std::time::Instant::now() - Duration::from_secs(10);
+    while let Some(ev) = rx.recv().await {
+        if !matches!(
+            ev.kind,
+            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+        ) {
+            continue;
+        }
+        let relevant = ev.paths.iter().any(|p| {
+            p == &path
+                || p.extension()
+                    .map(|e| e == "conf" || e == "list" || e == "txt")
+                    .unwrap_or(false)
+        });
+        if !relevant {
+            continue;
+        }
+        // debounce
+        if last.elapsed() < Duration::from_millis(500) {
+            continue;
+        }
+        last = std::time::Instant::now();
+        // small delay so write finishes
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        info!("profile change detected — reloading");
+        if let Err(e) = plane.reload().await {
+            error!(error = %e, "auto-reload failed");
+        }
+    }
     Ok(())
 }

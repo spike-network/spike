@@ -1,7 +1,10 @@
 //! Minimal data-plane: mixed inbound + rule match + basic outbounds.
 
+mod control;
+mod dns;
 mod engine;
 mod general;
+mod geoip;
 mod group;
 mod inbound;
 mod listen;
@@ -27,6 +30,7 @@ pub(crate) mod udp_relay;
 mod vmess;
 mod ws;
 
+pub use control::compat_report;
 pub use engine::{run, RunOptions};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};
 pub use group::PolicyEngine;

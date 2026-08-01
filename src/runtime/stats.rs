@@ -126,106 +126,12 @@ impl ConnectionLog {
     }
 }
 
-/// Tiny HTTP control plane: GET /connections, GET /health.
-///
-/// When `password` is set (from `http-api = pass@host:port`), accept either:
-/// - `Authorization: Bearer <password>`
-/// - HTTP Basic with password matching (username ignored)
-pub async fn serve_api(
-    log: Arc<ConnectionLog>,
-    addr: std::net::SocketAddr,
-    password: Option<String>,
-    web_dashboard: bool,
-) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    let listener = TcpListener::bind(addr).await?;
-    tracing::info!(
-        %addr,
-        auth = password.is_some(),
-        web_dashboard,
-        "spike API listening"
-    );
-    loop {
-        let (mut sock, _) = listener.accept().await?;
-        let log = Arc::clone(&log);
-        let password = password.clone();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            let n = match sock.read(&mut buf).await {
-                Ok(n) => n,
-                Err(_) => return,
-            };
-            let req = String::from_utf8_lossy(&buf[..n]);
-            if let Some(ref pw) = password {
-                if !api_authorized(&req, pw) {
-                    let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"spike\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    return;
-                }
-            }
-            let path = req.lines().next().unwrap_or("");
-            // Path without query
-            let path_only = path
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/")
-                .split('?')
-                .next()
-                .unwrap_or("/");
-
-            if path_only == "/" || path_only.is_empty() {
-                if web_dashboard {
-                    let html = DASHBOARD_HTML;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        html.len(),
-                        html
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                } else {
-                    // JSON summary when dashboard off
-                    let (live, recent) = log.snapshot().await;
-                    let body = serde_json::json!({
-                        "live": live,
-                        "recent": recent,
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                }
-                return;
-            }
-
-            let body = if path_only == "/connections" || path.contains("GET /connections") {
-                let (live, recent) = log.snapshot().await;
-                serde_json::json!({
-                    "live": live,
-                    "recent": recent,
-                })
-                .to_string()
-            } else if path_only == "/health" || path.contains("GET /health") {
-                "{\"ok\":true}".into()
-            } else {
-                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = sock.write_all(resp.as_bytes()).await;
-                return;
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        });
-    }
+/// Public auth helper for control API.
+pub fn api_authorized_pub(req: &str, password: &str) -> bool {
+    api_authorized(req, password)
 }
 
-const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
+pub const DASHBOARD_HTML_EXT: &str = r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>spike</title>
 <style>
 body{font-family:system-ui,sans-serif;margin:1.5rem;background:#0f1115;color:#e8eaed}
@@ -233,9 +139,17 @@ h1{font-size:1.25rem} a{color:#8ab4f8}
 table{border-collapse:collapse;width:100%;margin-top:1rem;font-size:.9rem}
 th,td{border-bottom:1px solid #333;padding:.4rem .5rem;text-align:left}
 th{color:#9aa0a6} .ok{color:#81c995} .err{color:#f28b82}
+code{background:#1e222a;padding:.1rem .3rem;border-radius:3px}
 </style></head><body>
 <h1>spike</h1>
-<p><a href="/connections">/connections</a> · <a href="/health">/health</a></p>
+<p>
+  <a href="/connections">/connections</a> ·
+  <a href="/groups">/groups</a> ·
+  <a href="/status">/status</a> ·
+  <a href="/health">/health</a> ·
+  <a href="/rules/match?host=www.example.com&port=443">/rules/match</a>
+</p>
+<p><code>POST /reload</code> · <code>POST /select {"group":"G","member":"M"}</code></p>
 <div id="s">loading…</div>
 <script>
 async function refresh(){

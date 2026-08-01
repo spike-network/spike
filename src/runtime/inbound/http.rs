@@ -60,7 +60,15 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
 
     if method == "CONNECT" {
         let (host, port) = split_host_port(&target, 443)?;
-        let policy_name = resolve_policy(&ctx.general, &ctx.router, &host, port);
+        let policy_name = resolve_policy(
+            &ctx.general,
+            &ctx.router,
+            &ctx.dns,
+            &ctx.geoip,
+            &host,
+            port,
+        )
+        .await;
         let cid = conn_log
             .start(
                 peer.to_string(),
@@ -116,7 +124,15 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     }
 
     let (host, port, path) = parse_absolute_url(&target)?;
-    let policy_name = resolve_policy(&ctx.general, &ctx.router, &host, port);
+    let policy_name = resolve_policy(
+        &ctx.general,
+        &ctx.router,
+        &ctx.dns,
+        &ctx.geoip,
+        &host,
+        port,
+    )
+    .await;
     let cid = conn_log
         .start(
             peer.to_string(),
