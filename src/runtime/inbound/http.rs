@@ -87,7 +87,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         meta.user_agent = headers.first_value("user-agent").map(str::to_string);
         let policy_name =
             resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
-        let cid = conn_log
+        let mut connection = conn_log
             .start(
                 peer.to_string(),
                 host.clone(),
@@ -96,6 +96,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 "connect",
             )
             .await;
+        let cid = connection.id();
         info!(%peer, %host, port, %policy_name, id = cid, "HTTP CONNECT");
         if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
             // CONNECT cannot deliver an HTML body after tunnel setup; close with 403.
@@ -109,25 +110,36 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 .await;
             return Ok(());
         }
-        match engine.dial(&policy_name, &host, port).await {
+        match connection.run(engine.dial(&policy_name, &host, port)).await {
             Ok(mut remote) => {
-                client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-                let r = async {
-                    if !rest.is_empty() {
-                        remote.write_all(&rest).await?;
-                    }
-                    relay(client, remote).await
-                }
-                .await;
-                conn_log
-                    .finish(cid, r.is_ok(), r.as_ref().err().map(|e| e.to_string()))
+                let result = connection
+                    .run(async {
+                        client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await?;
+                        if !rest.is_empty() {
+                            remote.write_all(&rest).await?;
+                        }
+                        relay(client, remote).await
+                    })
                     .await;
-                r?;
+                let killed = connection.kill_requested();
+                conn_log
+                    .finish(
+                        cid,
+                        result.is_ok(),
+                        result.as_ref().err().map(|error| error.to_string()),
+                    )
+                    .await;
+                if !killed {
+                    result?;
+                }
             }
-            Err(e) => {
-                warn!(error = %e, %policy_name, id = cid, "CONNECT dial failed");
+            Err(error) if connection.kill_requested() => {
+                conn_log.finish(cid, false, Some(error.to_string())).await;
+            }
+            Err(error) => {
+                warn!(error = %error, %policy_name, id = cid, "CONNECT dial failed");
                 write_error_response(
                     &mut client,
                     502,
@@ -135,10 +147,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     ctx.general.show_error_page,
                     &host,
                     &policy_name,
-                    &e.to_string(),
+                    &error.to_string(),
                 )
                 .await?;
-                conn_log.finish(cid, false, Some(e.to_string())).await;
+                conn_log.finish(cid, false, Some(error.to_string())).await;
             }
         }
         return Ok(());
@@ -172,7 +184,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     meta.user_agent = headers.first_value("user-agent").map(str::to_string);
     let policy_name =
         resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
-    let cid = conn_log
+    let mut connection = conn_log
         .start(
             peer.to_string(),
             host.clone(),
@@ -181,6 +193,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             "http",
         )
         .await;
+    let cid = connection.id();
     info!(%peer, %method, %host, port, %policy_name, id = cid, "HTTP request");
     if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
         write_reject_response(
@@ -195,35 +208,46 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             .await;
         return Ok(());
     }
-    match engine.dial(&policy_name, &host, port).await {
+    match connection.run(engine.dial(&policy_name, &host, port)).await {
         Ok(mut remote) => {
             let out = build_origin_request_head(&method, &path, &version, &host, port, &headers);
-            let r: Result<()> = async {
-                remote.write_all(out.as_bytes()).await?;
-                if headers.expect_continue && headers.body.has_body() {
-                    client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-                }
-                match headers.body {
-                    RequestBodyKind::None => {}
-                    RequestBodyKind::ContentLength(length) => {
-                        forward_content_length(&mut client, &mut remote, &rest, length).await?;
+            let result: Result<()> = connection
+                .run(async {
+                    remote.write_all(out.as_bytes()).await?;
+                    if headers.expect_continue && headers.body.has_body() {
+                        client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                     }
-                    RequestBodyKind::Chunked => {
-                        forward_chunked_body(&mut client, &mut remote, rest).await?;
+                    match headers.body {
+                        RequestBodyKind::None => {}
+                        RequestBodyKind::ContentLength(length) => {
+                            forward_content_length(&mut client, &mut remote, &rest, length).await?;
+                        }
+                        RequestBodyKind::Chunked => {
+                            forward_chunked_body(&mut client, &mut remote, rest).await?;
+                        }
                     }
-                }
-                remote.shutdown().await?;
-                tokio::io::copy(&mut remote, &mut client).await?;
-                Ok(())
-            }
-            .await;
-            conn_log
-                .finish(cid, r.is_ok(), r.as_ref().err().map(|e| e.to_string()))
+                    remote.shutdown().await?;
+                    tokio::io::copy(&mut remote, &mut client).await?;
+                    Ok(())
+                })
                 .await;
-            r?;
+            let killed = connection.kill_requested();
+            conn_log
+                .finish(
+                    cid,
+                    result.is_ok(),
+                    result.as_ref().err().map(|error| error.to_string()),
+                )
+                .await;
+            if !killed {
+                result?;
+            }
         }
-        Err(e) => {
-            warn!(error = %e, %policy_name, id = cid, "HTTP dial failed");
+        Err(error) if connection.kill_requested() => {
+            conn_log.finish(cid, false, Some(error.to_string())).await;
+        }
+        Err(error) => {
+            warn!(error = %error, %policy_name, id = cid, "HTTP dial failed");
             write_error_response(
                 &mut client,
                 502,
@@ -231,10 +255,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 ctx.general.show_error_page,
                 &host,
                 &policy_name,
-                &e.to_string(),
+                &error.to_string(),
             )
             .await?;
-            conn_log.finish(cid, false, Some(e.to_string())).await;
+            conn_log.finish(cid, false, Some(error.to_string())).await;
         }
     }
     Ok(())

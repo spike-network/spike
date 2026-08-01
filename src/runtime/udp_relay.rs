@@ -180,7 +180,7 @@ async fn open_session(
         bail!("udp rejected by policy `{policy}`");
     }
     let (tx, rx) = mpsc::channel::<(String, u16, Vec<u8>)>(256);
-    let cid = conn_log
+    let mut connection = conn_log
         .start(
             client.to_string(),
             leaf_name,
@@ -189,12 +189,21 @@ async fn open_session(
             "socks5-udp-session",
         )
         .await;
+    let cid = connection.id();
 
     let outbound = leaf.outbound.clone();
     tokio::spawn(async move {
-        let r = run_outbound_session(inbound, client, outbound, rx, idle_timeout).await;
-        let ok = r.is_ok();
-        let err = r.err().map(|e| e.to_string());
+        let result = connection
+            .run(run_outbound_session(
+                inbound,
+                client,
+                outbound,
+                rx,
+                idle_timeout,
+            ))
+            .await;
+        let ok = result.is_ok();
+        let err = result.err().map(|error| error.to_string());
         conn_log.finish(cid, ok, err).await;
     });
 

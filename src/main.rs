@@ -5,13 +5,14 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
 use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, ControlApiClient,
-    ControlAuth, ControlClientError, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
-    ControlGroups, ControlReload, ControlStatus, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
-    DEFAULT_UDP_SESSION_IDLE_TIMEOUT, EffectiveConfigOptions, ProxyAuth, RunOptions, RuntimeLimits,
-    effective_config, run as runtime_run,
+    ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections, ControlFailureKind,
+    ControlGroupSelection, ControlGroupTest, ControlGroups, ControlReload, ControlStatus,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
+    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, EffectiveConfigOptions, ProxyAuth,
+    RunOptions, RuntimeLimits, effective_config, run as runtime_run,
 };
 use std::fmt;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -158,6 +159,11 @@ enum Commands {
     Connections {
         #[command(flatten)]
         client: ControlClientArgs,
+    },
+    /// List, watch, or terminate runtime connections
+    Connection {
+        #[command(subcommand)]
+        command: ConnectionCmd,
     },
 }
 
@@ -367,6 +373,47 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ConnectionCmd {
+    /// List the current live and recent connection snapshot
+    List {
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print the stable connection snapshot as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Poll connection snapshots until interrupted or `--count` is reached
+    Watch {
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Poll interval in milliseconds (minimum 50)
+        #[arg(
+            long,
+            value_name = "MILLISECONDS",
+            default_value = "1000",
+            value_parser = clap::value_parser!(u64).range(50..)
+        )]
+        interval: u64,
+        /// Stop after this many snapshots; zero watches until interrupted
+        #[arg(long, default_value_t = 0)]
+        count: usize,
+        /// Emit one compact JSON object per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Request cancellation of one live connection ID
+    Kill {
+        #[arg(value_name = "ID")]
+        id: u64,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print the stable kill result as JSON
         #[arg(long)]
         json: bool,
     },
@@ -582,10 +629,7 @@ fn run() -> Result<ExitCode> {
         }
         Commands::Connections { mut client } => {
             client.url = legacy_endpoint_base_url(&client.url, "connections");
-            match client
-                .into_client()
-                .and_then(|client| client.get_json::<serde_json::Value>("connections"))
-            {
+            match client.into_client().and_then(|client| client.connections()) {
                 Ok(connections) => {
                     println!("{}", serde_json::to_string_pretty(&connections)?);
                     Ok(ExitCode::SUCCESS)
@@ -593,6 +637,7 @@ fn run() -> Result<ExitCode> {
                 Err(error) => Ok(report_control_error(error)),
             }
         }
+        Commands::Connection { command } => run_connection_command(command),
         Commands::Group { command } => run_group_command(command),
     }
 }
@@ -664,6 +709,129 @@ fn run_group_command(command: GroupCmd) -> Result<ExitCode> {
             Err(error) => Ok(report_control_error(error)),
         },
     }
+}
+
+fn run_connection_command(command: ConnectionCmd) -> Result<ExitCode> {
+    match command {
+        ConnectionCmd::List { client, json } => {
+            match client.into_client().and_then(|client| client.connections()) {
+                Ok(connections) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&connections)?);
+                    } else {
+                        print_control_connections(&connections);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error) => Ok(report_control_error(error)),
+            }
+        }
+        ConnectionCmd::Watch {
+            client,
+            interval,
+            count,
+            json,
+        } => {
+            let client = match client.into_client() {
+                Ok(client) => client,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            let mut poll = 0usize;
+            loop {
+                let connections = match client.connections() {
+                    Ok(connections) => connections,
+                    Err(error) => return Ok(report_control_error(error)),
+                };
+                poll += 1;
+                if json {
+                    println!("{}", serde_json::to_string(&connections)?);
+                } else {
+                    println!("poll: {poll}");
+                    print_control_connections(&connections);
+                }
+                std::io::stdout()
+                    .flush()
+                    .context("flush connection watch")?;
+                if count != 0 && poll >= count {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                std::thread::sleep(Duration::from_millis(interval));
+            }
+        }
+        ConnectionCmd::Kill { id, client, json } => {
+            match client
+                .into_client()
+                .and_then(|client| client.kill_connection(id))
+            {
+                Ok(killed) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&killed)?);
+                    } else {
+                        print_control_connection_kill(&killed);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error) => Ok(report_control_error(error)),
+            }
+        }
+    }
+}
+
+fn print_control_connections(connections: &ControlConnections) {
+    println!("sequence: {}", connections.sequence);
+    println!("live: {}", connections.live.len());
+    for connection in &connections.live {
+        print_control_connection(connection, "live");
+    }
+    println!("recent: {}", connections.recent.len());
+    for connection in &connections.recent {
+        let status = if connection.kill_requested {
+            "killed"
+        } else if connection.ok {
+            "ok"
+        } else {
+            "failed"
+        };
+        print_control_connection(connection, status);
+    }
+}
+
+fn print_control_connection(connection: &spike_core::runtime::ControlConnection, status: &str) {
+    println!(
+        "#{}  status={}  peer={}  destination={}:{}  policy={}  kind={}  duration_ms={}{}",
+        connection.id,
+        if connection.kill_requested && status == "live" {
+            "kill-requested"
+        } else {
+            status
+        },
+        single_line(&connection.peer),
+        single_line(&connection.host),
+        connection.port,
+        single_line(&connection.policy),
+        single_line(&connection.kind),
+        connection
+            .duration_ms
+            .map(|duration| duration.to_string())
+            .unwrap_or_else(|| "-".into()),
+        connection
+            .error
+            .as_deref()
+            .map(|error| format!("  error={}", single_line(error)))
+            .unwrap_or_default(),
+    );
+}
+
+fn print_control_connection_kill(killed: &ControlConnectionKill) {
+    println!("connection: {}", killed.id);
+    println!(
+        "kill: {}",
+        if killed.already_requested {
+            "already-requested"
+        } else {
+            "requested"
+        }
+    );
 }
 
 fn list_profile_groups(file: PathBuf, refresh: bool, json: bool) -> Result<ExitCode> {

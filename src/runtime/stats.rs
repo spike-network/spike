@@ -1,26 +1,52 @@
 //! In-process connection log for observability.
 
-use serde::Serialize;
+use crate::runtime::ControlConnection;
+use anyhow::{Result, bail};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ConnectionRecord {
-    pub id: u64,
-    pub peer: String,
-    pub host: String,
-    pub port: u16,
-    pub policy: String,
-    pub kind: String,
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub started_unix_ms: u128,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u128>,
+pub(crate) const CONNECTION_KILLED_ERROR: &str = "connection killed by control API";
+
+pub(crate) struct TrackedConnection {
+    id: u64,
+    cancellation: watch::Receiver<bool>,
+}
+
+impl TrackedConnection {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn kill_requested(&self) -> bool {
+        *self.cancellation.borrow()
+    }
+
+    pub(crate) async fn run<F, T>(&mut self, operation: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        tokio::select! {
+            result = operation => result,
+            _ = wait_for_cancellation(&mut self.cancellation) => {
+                bail!(CONNECTION_KILLED_ERROR)
+            }
+        }
+    }
+}
+
+async fn wait_for_cancellation(cancellation: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancellation.borrow_and_update() {
+            return;
+        }
+        if cancellation.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -33,13 +59,28 @@ struct LiveConn {
     kind: String,
     started: Instant,
     started_unix_ms: u128,
+    cancellation: watch::Sender<bool>,
+    kill_requested: bool,
+}
+
+#[derive(Debug, Default)]
+struct ConnectionState {
+    sequence: u64,
+    live: Vec<LiveConn>,
+    recent: VecDeque<ControlConnection>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KillConnectionStatus {
+    Requested,
+    AlreadyRequested,
+    NotFound,
 }
 
 #[derive(Debug)]
 pub struct ConnectionLog {
     next_id: AtomicU64,
-    live: RwLock<Vec<LiveConn>>,
-    recent: RwLock<VecDeque<ConnectionRecord>>,
+    state: RwLock<ConnectionState>,
     max_recent: usize,
 }
 
@@ -47,8 +88,11 @@ impl ConnectionLog {
     pub fn new(max_recent: usize) -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
-            live: RwLock::new(Vec::new()),
-            recent: RwLock::new(VecDeque::with_capacity(max_recent.min(256))),
+            state: RwLock::new(ConnectionState {
+                sequence: 0,
+                live: Vec::new(),
+                recent: VecDeque::with_capacity(max_recent.min(256)),
+            }),
             max_recent: max_recent.max(16),
         })
     }
@@ -60,13 +104,15 @@ impl ConnectionLog {
         port: u16,
         policy: String,
         kind: &str,
-    ) -> u64 {
+    ) -> TrackedConnection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let started_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        self.live.write().await.push(LiveConn {
+        let (cancellation, receiver) = watch::channel(false);
+        let mut state = self.state.write().await;
+        state.live.push(LiveConn {
             id,
             peer,
             host,
@@ -75,54 +121,89 @@ impl ConnectionLog {
             kind: kind.to_string(),
             started: Instant::now(),
             started_unix_ms,
+            cancellation,
+            kill_requested: false,
         });
-        id
-    }
-
-    pub async fn finish(&self, id: u64, ok: bool, error: Option<String>) {
-        let mut live = self.live.write().await;
-        if let Some(pos) = live.iter().position(|c| c.id == id) {
-            let c = live.remove(pos);
-            let rec = ConnectionRecord {
-                id: c.id,
-                peer: c.peer,
-                host: c.host,
-                port: c.port,
-                policy: c.policy,
-                kind: c.kind,
-                ok,
-                error,
-                started_unix_ms: c.started_unix_ms,
-                duration_ms: Some(c.started.elapsed().as_millis()),
-            };
-            drop(live);
-            let mut recent = self.recent.write().await;
-            recent.push_front(rec);
-            while recent.len() > self.max_recent {
-                recent.pop_back();
-            }
+        state.sequence = state.sequence.saturating_add(1);
+        TrackedConnection {
+            id,
+            cancellation: receiver,
         }
     }
 
-    pub async fn snapshot(&self) -> (Vec<ConnectionRecord>, Vec<ConnectionRecord>) {
-        let live = self.live.read().await;
-        let live_recs: Vec<_> = live
+    pub async fn finish(&self, id: u64, ok: bool, error: Option<String>) {
+        let mut state = self.state.write().await;
+        if let Some(position) = state.live.iter().position(|connection| connection.id == id) {
+            let connection = state.live.remove(position);
+            let (ok, error) = if connection.kill_requested {
+                (false, Some(CONNECTION_KILLED_ERROR.to_string()))
+            } else {
+                (ok, error)
+            };
+            let record = ControlConnection {
+                id: connection.id,
+                peer: connection.peer,
+                host: connection.host,
+                port: connection.port,
+                policy: connection.policy,
+                kind: connection.kind,
+                ok,
+                error,
+                started_unix_ms: connection.started_unix_ms,
+                duration_ms: Some(connection.started.elapsed().as_millis()),
+                kill_requested: connection.kill_requested,
+            };
+            state.recent.push_front(record);
+            while state.recent.len() > self.max_recent {
+                state.recent.pop_back();
+            }
+            state.sequence = state.sequence.saturating_add(1);
+        }
+    }
+
+    pub async fn kill(&self, id: u64) -> KillConnectionStatus {
+        let mut state = self.state.write().await;
+        if let Some(connection) = state.live.iter_mut().find(|connection| connection.id == id) {
+            if connection.kill_requested {
+                return KillConnectionStatus::AlreadyRequested;
+            }
+            connection.kill_requested = true;
+            connection.cancellation.send_replace(true);
+            state.sequence = state.sequence.saturating_add(1);
+            return KillConnectionStatus::Requested;
+        }
+        if state
+            .recent
             .iter()
-            .map(|c| ConnectionRecord {
-                id: c.id,
-                peer: c.peer.clone(),
-                host: c.host.clone(),
-                port: c.port,
-                policy: c.policy.clone(),
-                kind: c.kind.clone(),
+            .any(|connection| connection.id == id && connection.kill_requested)
+        {
+            KillConnectionStatus::AlreadyRequested
+        } else {
+            KillConnectionStatus::NotFound
+        }
+    }
+
+    pub async fn snapshot(&self) -> (u64, Vec<ControlConnection>, Vec<ControlConnection>) {
+        let state = self.state.read().await;
+        let live = state
+            .live
+            .iter()
+            .map(|connection| ControlConnection {
+                id: connection.id,
+                peer: connection.peer.clone(),
+                host: connection.host.clone(),
+                port: connection.port,
+                policy: connection.policy.clone(),
+                kind: connection.kind.clone(),
                 ok: true,
                 error: None,
-                started_unix_ms: c.started_unix_ms,
-                duration_ms: Some(c.started.elapsed().as_millis()),
+                started_unix_ms: connection.started_unix_ms,
+                duration_ms: Some(connection.started.elapsed().as_millis()),
+                kill_requested: connection.kill_requested,
             })
             .collect();
-        let recent = self.recent.read().await.iter().cloned().collect();
-        (live_recs, recent)
+        let recent = state.recent.iter().cloned().collect();
+        (state.sequence, live, recent)
     }
 }
 
@@ -298,5 +379,52 @@ mod auth_tests {
         assert!(!DASHBOARD_HTML_EXT.contains("innerHTML"));
         assert!(DASHBOARD_HTML_EXT.contains("cell.textContent"));
         assert!(DASHBOARD_HTML_EXT.contains("marker.textContent"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_kills_are_idempotent_and_snapshots_are_atomic() {
+        let log = ConnectionLog::new(16);
+        let mut connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "example.test".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        let id = connection.id();
+        let (sequence, live, recent) = log.snapshot().await;
+        assert_eq!(sequence, 1);
+        assert_eq!(live.len(), 1);
+        assert!(recent.is_empty());
+
+        let (left, right) = tokio::join!(log.kill(id), log.kill(id));
+        assert!(matches!(
+            (left, right),
+            (
+                KillConnectionStatus::Requested,
+                KillConnectionStatus::AlreadyRequested
+            ) | (
+                KillConnectionStatus::AlreadyRequested,
+                KillConnectionStatus::Requested
+            )
+        ));
+        let error = connection
+            .run(std::future::pending::<anyhow::Result<()>>())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), CONNECTION_KILLED_ERROR);
+        log.finish(id, true, None).await;
+
+        let (sequence, live, recent) = log.snapshot().await;
+        assert_eq!(sequence, 3);
+        assert!(live.is_empty());
+        assert_eq!(recent.len(), 1);
+        assert!(!recent[0].ok);
+        assert!(recent[0].kill_requested);
+        assert_eq!(recent[0].error.as_deref(), Some(CONNECTION_KILLED_ERROR));
+        assert_eq!(log.kill(id).await, KillConnectionStatus::AlreadyRequested);
+        assert_eq!(log.kill(id + 1).await, KillConnectionStatus::NotFound);
     }
 }

@@ -718,12 +718,62 @@ async fn handle_request(
         }
         ("GET", "/health") => (200, "application/json", r#"{"ok":true}"#.into()),
         ("GET", "/connections") => {
-            let (live, recent) = plane.conn_log.snapshot().await;
+            let (sequence, live, recent) = plane.conn_log.snapshot().await;
+            let connections = crate::runtime::ControlConnections {
+                schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
+                ok: true,
+                sequence,
+                live,
+                recent,
+            };
             (
                 200,
                 "application/json",
-                serde_json::json!({ "live": live, "recent": recent }).to_string(),
+                serde_json::to_string(&connections).unwrap_or_else(|_| "{}".into()),
             )
+        }
+        ("DELETE", path) if path.starts_with("/connections/") => {
+            let id = path
+                .strip_prefix("/connections/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+                .and_then(|id| id.parse::<u64>().ok());
+            let Some(id) = id else {
+                return (
+                    400,
+                    "application/json",
+                    r#"{"ok":false,"error":"invalid connection id"}"#.into(),
+                );
+            };
+            let status = plane.conn_log.kill(id).await;
+            match status {
+                crate::runtime::stats::KillConnectionStatus::Requested
+                | crate::runtime::stats::KillConnectionStatus::AlreadyRequested => {
+                    let already_requested = matches!(
+                        status,
+                        crate::runtime::stats::KillConnectionStatus::AlreadyRequested
+                    );
+                    let result = crate::runtime::ControlConnectionKill {
+                        schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
+                        ok: true,
+                        id,
+                        already_requested,
+                    };
+                    (
+                        200,
+                        "application/json",
+                        serde_json::to_string(&result).unwrap_or_else(|_| "{}".into()),
+                    )
+                }
+                crate::runtime::stats::KillConnectionStatus::NotFound => (
+                    404,
+                    "application/json",
+                    serde_json::json!({
+                        "ok": false,
+                        "error": format!("connection {id} is not live")
+                    })
+                    .to_string(),
+                ),
+            }
         }
         ("GET", "/groups") => {
             let groups = plane.list_groups().await;

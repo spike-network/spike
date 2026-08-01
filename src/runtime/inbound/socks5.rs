@@ -65,7 +65,7 @@ where
                 base_meta(peer, ctx.in_port, &host, port, "TCP"),
             )
             .await;
-            let cid = conn_log
+            let mut connection = conn_log
                 .start(
                     peer.to_string(),
                     host.clone(),
@@ -74,21 +74,36 @@ where
                     "socks5",
                 )
                 .await;
+            let cid = connection.id();
             info!(%peer, %host, port, %policy_name, id = cid, "SOCKS5 CONNECT");
 
-            match engine.dial(&policy_name, &host, port).await {
+            match connection.run(engine.dial(&policy_name, &host, port)).await {
                 Ok(remote) => {
-                    socks_reply(&mut client, 0x00).await?;
-                    let r = relay(client, remote).await;
-                    conn_log
-                        .finish(cid, r.is_ok(), r.as_ref().err().map(|e| e.to_string()))
+                    let result = connection
+                        .run(async {
+                            socks_reply(&mut client, 0x00).await?;
+                            relay(client, remote).await
+                        })
                         .await;
-                    r?;
+                    let killed = connection.kill_requested();
+                    conn_log
+                        .finish(
+                            cid,
+                            result.is_ok(),
+                            result.as_ref().err().map(|error| error.to_string()),
+                        )
+                        .await;
+                    if !killed {
+                        result?;
+                    }
                 }
-                Err(e) => {
-                    warn!(error = %e, %policy_name, id = cid, "SOCKS5 dial failed");
+                Err(error) if connection.kill_requested() => {
+                    conn_log.finish(cid, false, Some(error.to_string())).await;
+                }
+                Err(error) => {
+                    warn!(error = %error, %policy_name, id = cid, "SOCKS5 dial failed");
                     socks_reply(&mut client, 0x05).await?;
-                    conn_log.finish(cid, false, Some(e.to_string())).await;
+                    conn_log.finish(cid, false, Some(error.to_string())).await;
                 }
             }
         }

@@ -12,6 +12,7 @@ use std::time::Duration;
 pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -157,6 +158,44 @@ pub struct ControlGroupTest {
     pub results: Vec<ControlGroupTestResult>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConnection {
+    pub id: u64,
+    pub peer: String,
+    pub host: String,
+    pub port: u16,
+    pub policy: String,
+    pub kind: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub started_unix_ms: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u128>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kill_requested: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConnections {
+    #[serde(default = "connection_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_true")]
+    pub ok: bool,
+    #[serde(default)]
+    pub sequence: u64,
+    pub live: Vec<ControlConnection>,
+    pub recent: Vec<ControlConnection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConnectionKill {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub id: u64,
+    pub already_requested: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlFailureKind {
     Unavailable,
@@ -188,6 +227,8 @@ pub enum ControlClientError {
     InvalidReload(String),
     #[error("control API returned an incompatible group payload: {0}")]
     InvalidGroup(String),
+    #[error("control API returned an incompatible connection payload: {0}")]
+    InvalidConnection(String),
 }
 
 impl ControlClientError {
@@ -201,7 +242,8 @@ impl ControlClientError {
             | Self::InvalidJson { .. }
             | Self::InvalidStatus(_)
             | Self::InvalidReload(_)
-            | Self::InvalidGroup(_) => ControlFailureKind::Error,
+            | Self::InvalidGroup(_)
+            | Self::InvalidConnection(_) => ControlFailureKind::Error,
         }
     }
 }
@@ -351,12 +393,40 @@ impl ControlApiClient {
         Ok(test)
     }
 
+    pub fn connections(&self) -> Result<ControlConnections, ControlClientError> {
+        let connections: ControlConnections = self.get_json("connections")?;
+        if connections.schema_version != CONTROL_CONNECTION_SCHEMA_VERSION || !connections.ok {
+            return Err(ControlClientError::InvalidConnection(format!(
+                "connection list schema/ok is invalid (schema_version={}, ok={})",
+                connections.schema_version, connections.ok
+            )));
+        }
+        Ok(connections)
+    }
+
+    pub fn kill_connection(&self, id: u64) -> Result<ControlConnectionKill, ControlClientError> {
+        let killed: ControlConnectionKill = self.delete_json(&format!("connections/{id}"))?;
+        if killed.schema_version != CONTROL_CONNECTION_SCHEMA_VERSION
+            || !killed.ok
+            || killed.id != id
+        {
+            return Err(ControlClientError::InvalidConnection(
+                "connection kill response does not match the request".into(),
+            ));
+        }
+        Ok(killed)
+    }
+
     pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {
         self.request_json(Method::GET, path)
     }
 
     pub fn post_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {
         self.request_json(Method::POST, path)
+    }
+
+    pub fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {
+        self.request_json(Method::DELETE, path)
     }
 
     pub fn post_json_body<T: DeserializeOwned>(
@@ -419,6 +489,18 @@ impl ControlApiClient {
             None => request,
         }
     }
+}
+
+fn connection_schema_version() -> u32 {
+    CONTROL_CONNECTION_SCHEMA_VERSION
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn validate_group_payload(
