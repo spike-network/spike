@@ -11,7 +11,7 @@ use std::process::ExitCode;
 #[command(
     name = "spike",
     version,
-    about = "Cross-platform Surge-compatible proxy engine"
+    about = "Linux headless runtime for Surge profiles"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -57,7 +57,7 @@ enum Commands {
         #[arg(long)]
         compat: bool,
     },
-    /// Run mixed HTTP/SOCKS5 proxy using a profile
+    /// Run the headless proxy runtime using a profile
     Run {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,

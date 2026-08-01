@@ -2,7 +2,7 @@
 name = "spike-core"
 version = "0.1.0"
 edition = "2024"
-description = "Linux-first CLI proxy engine compatible with Surge profiles"
+description = "Linux headless runtime for Surge profiles"
 license = "MIT"
 rust-version = "1.97.1"
 repository = "https://github.com/spike-network/spike"
