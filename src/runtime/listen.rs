@@ -181,7 +181,16 @@ impl ListenPlan {
 }
 
 fn split_listen(v: &str) -> Option<(String, u16)> {
-    // host:port or 0.0.0.0:6152
+    // [::1]:port or host:port or 0.0.0.0:6152
+    if v.starts_with('[') {
+        if let Some((h, rest)) = v.split_once(']')
+            && let Some(p) = rest.strip_prefix(':')
+            && let Ok(port) = p.parse()
+        {
+            return Some((h[1..].to_string(), port));
+        }
+        return None;
+    }
     if let Some((h, p)) = v.rsplit_once(':')
         && let Ok(port) = p.parse()
     {
