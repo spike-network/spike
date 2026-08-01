@@ -1,5 +1,6 @@
 //! Mixed inbound: sniff first byte to choose HTTP vs SOCKS5.
 
+use crate::runtime::ProxyAuth;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
@@ -28,6 +29,7 @@ pub async fn handle_connection(
     dns: Arc<DnsResolver>,
     geoip: Arc<GeoDb>,
     listener_kind: &str,
+    proxy_auth: Option<ProxyAuth>,
 ) -> Result<()> {
     let in_port = client.local_addr()?.port();
     let mut first = [0u8; 1];
@@ -36,17 +38,18 @@ pub async fn handle_connection(
         return Ok(());
     }
 
-    let http_proxy_auth = if listener_kind == "wifi-http" {
-        general.wifi_access_http_auth.clone()
-    } else {
-        None
-    };
+    let proxy_auth = proxy_auth.or_else(|| {
+        (listener_kind == "wifi-http")
+            .then(|| general.wifi_access_http_auth.clone())
+            .flatten()
+            .map(|(username, password)| ProxyAuth::new(username, password))
+    });
     let ctx = InboundCtx {
         router,
         general,
         dns,
         geoip,
-        http_proxy_auth,
+        proxy_auth,
         in_port,
     };
 

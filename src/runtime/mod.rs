@@ -1,6 +1,7 @@
 //! Minimal data-plane: mixed inbound + rule match + basic outbounds.
 
 mod anytls;
+mod auth;
 mod brutal;
 mod compat;
 mod control;
@@ -36,6 +37,7 @@ pub use compat::{
     COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityStatus,
     CapabilitySummary, CompatReport, capability_registry, compat_report,
 };
+pub use auth::ProxyAuth;
 pub use effective::{
     EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDns,
     EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,

@@ -4,6 +4,7 @@ use crate::profile::{
     BUILTIN_RULESETS, Entry, ExpandOptions, Profile, Severity, expand_profile_rules,
     parse_group_body, parse_proxy_body, parse_rule_line,
 };
+use crate::runtime::ProxyAuth;
 use crate::runtime::compat::{CapabilityCategory, CapabilityStatus, capability_registry};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
 use crate::runtime::general::{GeneralSettings, HostList, LogLevel, SkipPattern};
@@ -26,6 +27,7 @@ pub struct EffectiveConfigOptions {
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    pub proxy_auth: Option<ProxyAuth>,
     pub selects: Vec<(String, String)>,
 }
 
@@ -37,6 +39,7 @@ impl Default for EffectiveConfigOptions {
             http_port: None,
             socks_port: None,
             api_port: None,
+            proxy_auth: None,
             selects: Vec::new(),
         }
     }
@@ -208,7 +211,7 @@ pub fn effective_config(
     Ok(EffectiveConfig {
         schema_version: EFFECTIVE_CONFIG_SCHEMA_VERSION,
         profile: path.display().to_string(),
-        listeners: effective_listeners(&plan),
+        listeners: effective_listeners(&plan, options.proxy_auth.is_some()),
         dns: effective_dns(&dns),
         outbounds: effective_outbounds(profile)?,
         groups: effective_groups(&groups, &options.selects),
@@ -221,19 +224,14 @@ pub fn effective_config(
     })
 }
 
-fn effective_listeners(plan: &ListenPlan) -> Vec<EffectiveListener> {
+fn effective_listeners(plan: &ListenPlan, shared_auth: bool) -> Vec<EffectiveListener> {
     let mut listeners: Vec<_> = plan
         .data_addrs()
         .into_iter()
         .map(|(address, kind)| EffectiveListener {
             kind: kind.into(),
             address: address.to_string(),
-            authentication: if kind == "wifi-http" && plan.wifi_http_auth.is_some() {
-                "basic"
-            } else {
-                "none"
-            }
-            .into(),
+            authentication: listener_authentication(kind, plan, shared_auth).into(),
         })
         .collect();
     if let Some(port) = plan.api_port {
@@ -249,6 +247,22 @@ fn effective_listeners(plan: &ListenPlan) -> Vec<EffectiveListener> {
         });
     }
     listeners
+}
+
+fn listener_authentication(kind: &str, plan: &ListenPlan, shared_auth: bool) -> &'static str {
+    if shared_auth {
+        return match kind {
+            "mixed" => "http-basic+socks5-username-password",
+            "http" | "wifi-http" => "basic",
+            "socks" | "wifi-socks" => "username-password",
+            _ => "none",
+        };
+    }
+    if kind == "wifi-http" && plan.wifi_http_auth.is_some() {
+        "basic"
+    } else {
+        "none"
+    }
 }
 
 fn effective_dns(config: &DnsConfig) -> EffectiveDns {

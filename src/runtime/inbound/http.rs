@@ -1,5 +1,6 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
+use crate::runtime::ProxyAuth;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::{InboundCtx, base_meta, resolve_policy_meta};
 use crate::runtime::stats::ConnectionLog;
@@ -59,8 +60,8 @@ pub async fn handle_http(
             return Ok(());
         }
     };
-    if let Some((user, pass)) = &ctx.http_proxy_auth
-        && !proxy_basic_ok(&headers.fields, user, pass)
+    if let Some(auth) = &ctx.proxy_auth
+        && !proxy_basic_ok(&headers.fields, auth)
     {
         client
             .write_all(
@@ -648,25 +649,29 @@ async fn write_reject_response(
     .await
 }
 
-fn proxy_basic_ok(headers: &[HeaderField], user: &str, pass: &str) -> bool {
-    for field in headers {
-        if !field.name.eq_ignore_ascii_case("proxy-authorization") {
-            continue;
-        }
-        let Some(b64) = field
-            .value
-            .strip_prefix("Basic ")
-            .or_else(|| field.value.strip_prefix("basic "))
-        else {
-            continue;
-        };
-        if let Ok(decoded) = b64_decode_std(b64.trim())
-            && let Some((u, p)) = decoded.split_once(':')
-        {
-            return u == user && p == pass;
-        }
+fn proxy_basic_ok(headers: &[HeaderField], auth: &ProxyAuth) -> bool {
+    let mut fields = headers
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("proxy-authorization"));
+    let Some(field) = fields.next() else {
+        return false;
+    };
+    if fields.next().is_some() {
+        return false;
     }
-    false
+    let Some((scheme, token)) = field.value.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let Ok(decoded) = b64_decode_std(token.trim()) else {
+        return false;
+    };
+    let Some((username, password)) = decoded.split_once(':') else {
+        return false;
+    };
+    auth.verify(username, password)
 }
 
 fn b64_decode_std(input: &str) -> Result<String, ()> {
@@ -831,6 +836,17 @@ mod tests {
     use super::*;
 
     struct FailingStream;
+
+    #[test]
+    fn basic_proxy_auth_is_case_insensitive_and_rejects_duplicates() {
+        let auth = ProxyAuth::new("alice", "s3cret");
+        let header = HeaderField {
+            name: "Proxy-Authorization".into(),
+            value: "bAsIc YWxpY2U6czNjcmV0".into(),
+        };
+        assert!(proxy_basic_ok(std::slice::from_ref(&header), &auth));
+        assert!(!proxy_basic_ok(&[header.clone(), header], &auth));
+    }
 
     impl AsyncRead for FailingStream {
         fn poll_read(

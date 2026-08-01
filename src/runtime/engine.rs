@@ -1,5 +1,6 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
+use crate::runtime::ProxyAuth;
 use crate::runtime::control::{self, ControlPlane};
 use crate::runtime::inbound;
 use crate::runtime::listen::ListenPlan;
@@ -22,6 +23,8 @@ pub struct RunOptions {
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    /// Shared HTTP Basic / SOCKS5 username-password credentials.
+    pub proxy_auth: Option<ProxyAuth>,
     /// Initial select overrides: `GroupName=MemberName`
     pub selects: Vec<(String, String)>,
 }
@@ -151,10 +154,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
 
     let mut set = tokio::task::JoinSet::new();
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let proxy_auth = opts.proxy_auth.clone();
     for (listener, kind) in listeners {
         let state = Arc::clone(&state);
         let conn_log = Arc::clone(&conn_log);
         let sem = Arc::clone(&conn_sem);
+        let proxy_auth = proxy_auth.clone();
         set.spawn(async move {
             let mut err_count = 0u32;
             loop {
@@ -179,6 +184,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 let state = Arc::clone(&state);
                 let conn_log = Arc::clone(&conn_log);
                 let kind = kind.to_string();
+                let proxy_auth = proxy_auth.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let snap = state.load_full();
@@ -201,6 +207,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                         Arc::clone(&snap.dns),
                         Arc::clone(&snap.geoip),
                         &kind,
+                        proxy_auth,
                     )
                     .await
                     {

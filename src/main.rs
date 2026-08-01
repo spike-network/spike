@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
 use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, EffectiveConfigOptions,
-    RunOptions, effective_config, run as runtime_run,
+    ProxyAuth, RunOptions, effective_config, run as runtime_run,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -85,6 +85,9 @@ enum Commands {
         /// Control API port override
         #[arg(long)]
         api_port: Option<u16>,
+        /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
+        #[arg(long, value_name = "USERNAME:PASSWORD")]
+        proxy_auth: Option<ProxyAuth>,
         /// Select group member: `--select PROXY=HK` (repeatable)
         #[arg(long = "select", value_name = "GROUP=MEMBER")]
         selects: Vec<String>,
@@ -108,6 +111,9 @@ enum Commands {
         /// Control API port (disabled unless CLI or profile enables it)
         #[arg(long)]
         api_port: Option<u16>,
+        /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
+        #[arg(long, value_name = "USERNAME:PASSWORD")]
+        proxy_auth: Option<ProxyAuth>,
         /// Select group member at start: `--select PROXY=HK` (repeatable)
         #[arg(long = "select", value_name = "GROUP=MEMBER")]
         selects: Vec<String>,
@@ -281,6 +287,7 @@ fn run() -> Result<ExitCode> {
             http_port,
             socks_port,
             api_port,
+            proxy_auth,
             selects,
         } => {
             let profile = parse_file(
@@ -300,6 +307,7 @@ fn run() -> Result<ExitCode> {
                     http_port,
                     socks_port,
                     api_port,
+                    proxy_auth,
                     selects: parse_selects(selects)?,
                 },
             )?;
@@ -313,6 +321,7 @@ fn run() -> Result<ExitCode> {
             http_port,
             socks_port,
             api_port,
+            proxy_auth,
             selects,
         } => {
             // Tracing is initialised inside runtime after reading [General] loglevel.
@@ -326,6 +335,7 @@ fn run() -> Result<ExitCode> {
                 http_port,
                 socks_port,
                 api_port,
+                proxy_auth,
                 selects: parsed_selects,
             }))?;
             Ok(ExitCode::SUCCESS)

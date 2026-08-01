@@ -4,6 +4,7 @@ mod socks5;
 
 pub use mixed::handle_connection;
 
+use crate::runtime::ProxyAuth;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
@@ -54,6 +55,6 @@ pub(crate) struct InboundCtx {
     pub general: Arc<GeneralSettings>,
     pub dns: Arc<DnsResolver>,
     pub geoip: Arc<GeoDb>,
-    pub http_proxy_auth: Option<(String, String)>,
+    pub proxy_auth: Option<ProxyAuth>,
     pub in_port: u16,
 }

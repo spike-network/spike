@@ -28,10 +28,19 @@ pub async fn handle_socks5(
     if !methods.is_empty() {
         client.read_exact(&mut methods).await?;
     }
-    let selected = select_auth_method(&methods);
+    let selected = select_auth_method(&methods, ctx.proxy_auth.is_some());
     client.write_all(&[0x05, selected]).await?;
     if selected == 0xff {
-        bail!("SOCKS5 client did not offer no-auth");
+        bail!("SOCKS5 client did not offer an acceptable authentication method");
+    }
+    if selected == 0x02 {
+        let auth = ctx
+            .proxy_auth
+            .as_ref()
+            .expect("selected auth requires config");
+        if !authenticate_username_password(&mut client, auth).await? {
+            return Ok(());
+        }
     }
 
     let mut req = [0u8; 4];
@@ -114,8 +123,40 @@ pub async fn handle_socks5(
     Ok(())
 }
 
-fn select_auth_method(methods: &[u8]) -> u8 {
-    if methods.contains(&0x00) { 0x00 } else { 0xff }
+fn select_auth_method(methods: &[u8], auth_required: bool) -> u8 {
+    let wanted = if auth_required { 0x02 } else { 0x00 };
+    if methods.contains(&wanted) {
+        wanted
+    } else {
+        0xff
+    }
+}
+
+async fn authenticate_username_password(
+    client: &mut TcpStream,
+    auth: &crate::runtime::ProxyAuth,
+) -> Result<bool> {
+    let mut header = [0u8; 2];
+    client.read_exact(&mut header).await?;
+    if header[0] != 0x01 || header[1] == 0 {
+        client.write_all(&[0x01, 0x01]).await?;
+        return Ok(false);
+    }
+    let mut username = vec![0u8; header[1] as usize];
+    client.read_exact(&mut username).await?;
+    let mut password_length = [0u8; 1];
+    client.read_exact(&mut password_length).await?;
+    if password_length[0] == 0 {
+        client.write_all(&[0x01, 0x01]).await?;
+        return Ok(false);
+    }
+    let mut password = vec![0u8; password_length[0] as usize];
+    client.read_exact(&mut password).await?;
+    let accepted = auth.verify_bytes(&username, &password);
+    client
+        .write_all(&[0x01, if accepted { 0x00 } else { 0x01 }])
+        .await?;
+    Ok(accepted)
 }
 
 async fn read_socks_addr(client: &mut TcpStream, atyp: u8) -> Result<(String, u16)> {
@@ -185,9 +226,11 @@ mod tests {
 
     #[test]
     fn only_selects_an_offered_auth_method() {
-        assert_eq!(select_auth_method(&[0x00]), 0x00);
-        assert_eq!(select_auth_method(&[0x02, 0x00]), 0x00);
-        assert_eq!(select_auth_method(&[0x02]), 0xff);
-        assert_eq!(select_auth_method(&[]), 0xff);
+        assert_eq!(select_auth_method(&[0x00], false), 0x00);
+        assert_eq!(select_auth_method(&[0x02, 0x00], false), 0x00);
+        assert_eq!(select_auth_method(&[0x02], false), 0xff);
+        assert_eq!(select_auth_method(&[0x02, 0x00], true), 0x02);
+        assert_eq!(select_auth_method(&[0x00], true), 0xff);
+        assert_eq!(select_auth_method(&[], true), 0xff);
     }
 }
