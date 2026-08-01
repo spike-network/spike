@@ -110,6 +110,7 @@ impl RunningSpike {
         }
         let child = command
             .env("XDG_STATE_HOME", state_root)
+            .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

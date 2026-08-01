@@ -75,6 +75,7 @@ fn start_runtime(port: u16, extra_args: &[&str]) -> ChildGuard {
             &port,
         ])
         .args(extra_args)
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
