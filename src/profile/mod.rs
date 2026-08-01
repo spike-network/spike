@@ -26,6 +26,9 @@ pub use group_schema::{
     parse_group_body, validate_groups,
 };
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str};
+pub(crate) use parse::{
+    RemoteIncludeDocument, parse_file_with_remote_includes, resolve_remote_include_url,
+};
 pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
     parse_proxy_body, validate_proxies,

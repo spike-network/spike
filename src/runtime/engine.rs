@@ -98,15 +98,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     );
 
     // Listen plan from profile
-    let profile_for_listen = crate::profile::parse_file(
-        &opts.profile,
-        &crate::profile::ParseOptions {
-            expand_includes: true,
-            ..Default::default()
-        },
-    )?;
     let plan = ListenPlan::from_profile_and_cli(
-        &profile_for_listen,
+        &snap.profile,
         &opts.listen,
         opts.mixed_port,
         opts.http_port,

@@ -1,6 +1,6 @@
 //! Shared runtime state + control API (reload, select, rule match).
 
-use crate::profile::{ParseOptions, parse_file};
+use crate::profile::ParseOptions;
 use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
@@ -25,6 +25,7 @@ use tracing::{error, info, warn};
 /// Immutable snapshot swapped on reload.
 pub struct RuntimeSnapshot {
     pub revision: u64,
+    pub profile: Arc<crate::profile::Profile>,
     pub general: Arc<GeneralSettings>,
     pub router: Arc<Router>,
     pub engine: Arc<PolicyEngine>,
@@ -350,14 +351,15 @@ async fn load_snapshot_at_revision(
     allow_stale_on_error: bool,
     force_provider_refresh: bool,
 ) -> Result<Arc<RuntimeSnapshot>> {
-    let profile = parse_file(
+    let profile = crate::runtime::remote_include::load_profile(
         profile_path,
         &ParseOptions {
             expand_includes: true,
             ..Default::default()
         },
     )
-    .with_context(|| format!("parse {}", profile_path.display()))?;
+    .await
+    .with_context(|| format!("load {}", profile_path.display()))?;
 
     let general = GeneralSettings::from_profile(&profile);
     let base_dir = profile_path
@@ -425,6 +427,7 @@ async fn load_snapshot_at_revision(
 
     Ok(Arc::new(RuntimeSnapshot {
         revision,
+        profile: Arc::new(profile),
         general: Arc::new(general),
         router: Arc::new(router),
         engine,

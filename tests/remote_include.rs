@@ -1,0 +1,435 @@
+//! End-to-end contracts for remote section includes.
+
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "spike-remote-include-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct IncludeServer {
+    address: SocketAddr,
+    routes: Arc<Mutex<HashMap<String, String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl IncludeServer {
+    fn start(routes: &[(&str, &str)]) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let routes = Arc::new(Mutex::new(
+            routes
+                .iter()
+                .map(|(path, body)| ((*path).to_string(), (*body).to_string()))
+                .collect(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_routes = Arc::clone(&routes);
+        let thread = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => serve(&mut stream, &thread_routes),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("include server accept failed: {error}"),
+                }
+            }
+        });
+        Self {
+            address,
+            routes,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    fn set_body(&self, path: &str, body: &str) {
+        self.routes
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), body.to_string());
+    }
+}
+
+impl Drop for IncludeServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.address);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn serve(stream: &mut TcpStream, routes: &Mutex<HashMap<String, String>>) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => request.extend_from_slice(&buffer[..read]),
+            Err(_) => break,
+        }
+    }
+    let request = String::from_utf8_lossy(&request);
+    let target = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let path = target.split('?').next().unwrap_or(target);
+    let body = routes.lock().unwrap().get(path).cloned();
+    let (status, body) = body
+        .as_deref()
+        .map(|body| ("200 OK", body))
+        .unwrap_or(("404 Not Found", "not found"));
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+}
+
+fn parse(profile: &Path, root: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_spike"))
+        .arg("parse")
+        .arg("-f")
+        .arg(profile)
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap()
+}
+
+fn reserve_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn wait_for_listener(runtime: &mut ChildGuard, port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = runtime.0.try_wait().unwrap() {
+            panic!("runtime exited before remote listener started: {status}");
+        }
+        if TcpStream::connect_timeout(
+            &(Ipv4Addr::LOCALHOST, port).into(),
+            Duration::from_millis(50),
+        )
+        .is_ok()
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "listener {port} did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn expire_include_cache(root: &Path) {
+    let directory = root.join("cache/spike/include");
+    let paths: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "txt"))
+        .collect();
+    assert_eq!(paths.len(), 2, "unexpected include cache in {directory:?}");
+    for path in paths {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH))
+            .unwrap();
+    }
+}
+
+#[test]
+fn nested_remote_includes_merge_same_section_and_fall_back_to_stale_cache() {
+    const ROOT_SECRET: &str = "root-query-secret";
+    const CHILD_SECRET: &str = "child-query-secret";
+    const IGNORED_SECRET: &str = "ignored-section-secret";
+    let root = TempRoot::new("merge");
+    let profile = root.path().join("profile.conf");
+
+    {
+        let server = IncludeServer::start(&[
+            (
+                "/config/root.conf",
+                "[Proxy]\n#!include nested.conf?token=child-query-secret\n\
+                 Root = http, 127.0.0.1, 8081\n\
+                 [Rule]\n#!include ignored.conf?token=ignored-section-secret\n",
+            ),
+            (
+                "/config/nested.conf",
+                "[Proxy]\nRemote = http, 127.0.0.1, 8080\n",
+            ),
+        ]);
+        std::fs::write(
+            &profile,
+            format!(
+                "[Proxy]\n#!include {}?token={ROOT_SECRET}\n\
+                 [Proxy Group]\nMain = select, Root, Remote\n\
+                 [Rule]\nFINAL,Main\n",
+                server.url("/config/root.conf")
+            ),
+        )
+        .unwrap();
+
+        let first = parse(&profile, root.path());
+        assert_success(&first);
+        let json: Value = serde_json::from_slice(&first.stdout).unwrap();
+        let proxy = json["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|section| section["name"] == "Proxy")
+            .unwrap();
+        let names: Vec<_> = proxy["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert_eq!(names, ["Remote", "Root"]);
+        assert_eq!(json["expanded_includes"].as_array().unwrap().len(), 2);
+        assert_no_secrets(&first, &[ROOT_SECRET, CHILD_SECRET, IGNORED_SECRET]);
+    }
+
+    expire_include_cache(root.path());
+    let stale = parse(&profile, root.path());
+    assert_success(&stale);
+    assert_no_secrets(&stale, &[ROOT_SECRET, CHILD_SECRET, IGNORED_SECRET]);
+}
+
+#[test]
+fn one_remote_document_can_expand_for_multiple_target_sections() {
+    let root = TempRoot::new("multi-section");
+    let profile = root.path().join("profile.conf");
+    let server = IncludeServer::start(&[
+        (
+            "/shared.conf",
+            "[Proxy]\n#!include proxy.conf\n[Rule]\n#!include rules.conf\n",
+        ),
+        ("/proxy.conf", "[Proxy]\nRemote = http, 127.0.0.1, 8080\n"),
+        ("/rules.conf", "[Rule]\nFINAL,DIRECT\n"),
+    ]);
+    let shared = server.url("/shared.conf");
+    std::fs::write(
+        &profile,
+        format!("[Proxy]\n#!include {shared}\n[Rule]\n#!include {shared}\n"),
+    )
+    .unwrap();
+
+    let output = parse(&profile, root.path());
+    assert_success(&output);
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let sections = json["sections"].as_array().unwrap();
+    let proxy = sections
+        .iter()
+        .find(|section| section["name"] == "Proxy")
+        .unwrap();
+    assert!(
+        proxy["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "Remote" && entry["type"] == "named")
+    );
+    let rule = sections
+        .iter()
+        .find(|section| section["name"] == "Rule")
+        .unwrap();
+    assert!(
+        rule["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["value"] == "FINAL,DIRECT" && entry["type"] == "list")
+    );
+}
+
+#[test]
+fn runtime_uses_listener_settings_from_a_remote_general_include() {
+    let root = TempRoot::new("runtime");
+    let profile = root.path().join("profile.conf");
+    let mixed_port = reserve_port();
+    let general = format!("[General]\nloglevel = error\nmixed-port = {mixed_port}\n");
+    let server = IncludeServer::start(&[("/general.conf", general.as_str())]);
+    std::fs::write(
+        &profile,
+        format!(
+            "[General]\n#!include {}\n[Rule]\nFINAL,DIRECT\n",
+            server.url("/general.conf")
+        ),
+    )
+    .unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .arg("run")
+        .arg("-f")
+        .arg(&profile)
+        .env("XDG_CACHE_HOME", root.path().join("cache"))
+        .env("XDG_STATE_HOME", root.path().join("state"))
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut runtime = ChildGuard(child);
+    wait_for_listener(&mut runtime, mixed_port);
+}
+
+#[test]
+fn remote_include_cycles_are_detected_without_leaking_queries() {
+    const ROOT_SECRET: &str = "cycle-root-secret";
+    const CHILD_SECRET: &str = "cycle-child-secret";
+    let root = TempRoot::new("cycle");
+    let profile = root.path().join("profile.conf");
+    let server = IncludeServer::start(&[
+        (
+            "/a.conf",
+            "[Proxy]\n#!include b.conf?token=cycle-child-secret\n",
+        ),
+        (
+            "/b.conf",
+            "[Proxy]\n#!include a.conf?token=cycle-root-secret\n",
+        ),
+    ]);
+    std::fs::write(
+        &profile,
+        format!(
+            "[Proxy]\n#!include {}?token={ROOT_SECRET}\n",
+            server.url("/a.conf")
+        ),
+    )
+    .unwrap();
+
+    let output = parse(&profile, root.path());
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cyclic remote include"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_no_secrets(&output, &[ROOT_SECRET, CHILD_SECRET]);
+}
+
+#[test]
+fn remote_include_rejects_public_http_and_redacts_parse_failures() {
+    const URL_SECRET: &str = "public-http-secret";
+    const BODY_SECRET: &str = "remote-body-secret";
+    let root = TempRoot::new("errors");
+    let profile = root.path().join("profile.conf");
+    std::fs::write(
+        &profile,
+        format!("[Proxy]\n#!include http://example.com/root.conf?token={URL_SECRET}\n"),
+    )
+    .unwrap();
+    let rejected = parse(&profile, root.path());
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("insecure public HTTP"));
+    assert_no_secrets(&rejected, &[URL_SECRET]);
+
+    let server = IncludeServer::start(&[("/bad.conf", "remote-body-secret\n")]);
+    std::fs::write(
+        &profile,
+        format!(
+            "[Proxy]\n#!include {}?token={URL_SECRET}\n",
+            server.url("/bad.conf")
+        ),
+    )
+    .unwrap();
+    let invalid = parse(&profile, root.path());
+    assert!(
+        !invalid.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&invalid.stdout),
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("invalid profile syntax"),
+        "{}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+    assert_no_secrets(&invalid, &[URL_SECRET, BODY_SECRET]);
+
+    server.set_body("/bad.conf", "[Proxy]\nRecovered = http, 127.0.0.1, 8080\n");
+    let recovered = parse(&profile, root.path());
+    assert_success(&recovered);
+    assert!(String::from_utf8_lossy(&recovered.stdout).contains("Recovered"));
+    assert_no_secrets(&recovered, &[URL_SECRET, BODY_SECRET]);
+}
+
+fn assert_no_secrets(output: &Output, secrets: &[&str]) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for secret in secrets {
+        assert!(!stdout.contains(secret), "stdout leaked `{secret}`");
+        assert!(!stderr.contains(secret), "stderr leaked `{secret}`");
+    }
+}

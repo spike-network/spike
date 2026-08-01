@@ -4,9 +4,9 @@
   "parsed": true,
   "summary": {
     "total": 24,
-    "active": 5,
+    "active": 6,
     "partial": 7,
-    "parse_only": 9,
+    "parse_only": 8,
     "unsupported": 3
   },
   "capabilities": [
@@ -39,8 +39,8 @@
     {
       "category": "directive",
       "name": "#!include (remote)",
-      "status": "parse-only",
-      "reason": "remote include is preserved but is not fetched or merged",
+      "status": "active",
+      "reason": "remote include is supported but was preserved because include expansion is disabled",
       "subject": "https://example.test/%3Credacted%3E?%3Credacted%3E",
       "source": "<string>",
       "line": 3

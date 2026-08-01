@@ -85,6 +85,21 @@ pub(crate) fn cache_file(cache_dir: &Path, namespace: &str, url: &str) -> PathBu
     cache_dir.join(namespace).join(format!("{hex}.txt"))
 }
 
+pub(crate) fn discard_cache_file(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            if let Err(error) = fs::remove_file(path) {
+                warn!(error = %error, path = %path.display(), "failed to discard invalid remote cache");
+            }
+        }
+        Ok(_) => warn!(path = %path.display(), "invalid remote cache is not a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(error = %error, path = %path.display(), "failed to inspect invalid remote cache");
+        }
+    }
+}
+
 /// Load local path or remote URL text with caching for URLs.
 pub async fn load_text(
     path_or_url: &str,

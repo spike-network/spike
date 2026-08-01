@@ -4,7 +4,7 @@ use crate::profile::ast::{
     Entry, Meta, Profile, Section, SectionKind, classify_section, split_section_header,
 };
 use crate::profile::comment::{is_full_line_comment, split_requirement, strip_inline_comment};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -12,7 +12,7 @@ use thiserror::Error;
 /// Parser options.
 #[derive(Debug, Clone)]
 pub struct ParseOptions {
-    /// Expand `#!include` (local files only in phase 0).
+    /// Expand local `#!include` files and any remote documents supplied by the runtime loader.
     pub expand_includes: bool,
     /// Base directory for relative includes. Defaults to parent of the main file.
     pub base_dir: Option<PathBuf>,
@@ -20,6 +20,18 @@ pub struct ParseOptions {
     pub keep_comments: bool,
     /// Maximum include depth to prevent cycles.
     pub max_include_depth: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteIncludeDocument {
+    pub(crate) source: PathBuf,
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum IncludeIdentity {
+    Local(PathBuf),
+    Remote(String),
 }
 
 impl Default for ParseOptions {
@@ -70,8 +82,10 @@ pub fn parse_str(input: &str, options: &ParseOptions) -> Result<Profile, ParseEr
         base_dir: base,
         expanded: Vec::new(),
         stack: HashSet::new(),
+        remote_includes: HashMap::new(),
+        resolve_remote_includes: false,
     };
-    ctx.parse_document(input, &fake, 0)
+    ctx.parse_document(input, &fake, 0, None, None)
 }
 
 /// Parse a profile file from disk.
@@ -90,12 +104,43 @@ pub fn parse_file(path: impl AsRef<Path>, options: &ParseOptions) -> Result<Prof
         base_dir: base,
         expanded: Vec::new(),
         stack: HashSet::new(),
+        remote_includes: HashMap::new(),
+        resolve_remote_includes: false,
     };
     // Seed the cycle-detection stack with the entry file
     if let Ok(canon) = path.canonicalize() {
-        ctx.stack.insert(canon);
+        ctx.stack.insert(IncludeIdentity::Local(canon));
     }
-    let mut profile = ctx.parse_document(&text, path, 0)?;
+    let mut profile = ctx.parse_document(&text, path, 0, None, None)?;
+    profile.path = Some(path.to_path_buf());
+    Ok(profile)
+}
+
+pub(crate) fn parse_file_with_remote_includes(
+    path: &Path,
+    options: &ParseOptions,
+    remote_includes: HashMap<String, RemoteIncludeDocument>,
+) -> Result<Profile, ParseError> {
+    let text = fs::read_to_string(path)?;
+    let base = options
+        .base_dir
+        .clone()
+        .or_else(|| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut opts = options.clone();
+    opts.base_dir = Some(base.clone());
+    let mut ctx = Context {
+        options: opts,
+        base_dir: base,
+        expanded: Vec::new(),
+        stack: HashSet::new(),
+        remote_includes,
+        resolve_remote_includes: true,
+    };
+    if let Ok(canonical) = path.canonicalize() {
+        ctx.stack.insert(IncludeIdentity::Local(canonical));
+    }
+    let mut profile = ctx.parse_document(&text, path, 0, None, None)?;
     profile.path = Some(path.to_path_buf());
     Ok(profile)
 }
@@ -104,7 +149,37 @@ struct Context {
     options: ParseOptions,
     base_dir: PathBuf,
     expanded: Vec<PathBuf>,
-    stack: HashSet<PathBuf>,
+    stack: HashSet<IncludeIdentity>,
+    remote_includes: HashMap<String, RemoteIncludeDocument>,
+    resolve_remote_includes: bool,
+}
+
+#[derive(Clone, Copy)]
+struct IncludeSite<'a> {
+    file: &'a Path,
+    line: usize,
+    depth: usize,
+    raw: &'a str,
+    remote_parent: Option<&'a str>,
+}
+
+#[derive(Clone)]
+struct IncludeSection {
+    name: String,
+    arg: Option<String>,
+}
+
+impl IncludeSection {
+    fn from_section(section: &Section) -> Self {
+        Self {
+            name: section.name.clone(),
+            arg: section.arg.clone(),
+        }
+    }
+
+    fn matches(&self, section: &Section) -> bool {
+        self.name.eq_ignore_ascii_case(&section.name) && self.arg == section.arg
+    }
 }
 
 impl Context {
@@ -113,6 +188,8 @@ impl Context {
         input: &str,
         file: &Path,
         depth: usize,
+        remote_parent: Option<&str>,
+        include_section: Option<&IncludeSection>,
     ) -> Result<Profile, ParseError> {
         let mut profile = Profile {
             path: None,
@@ -186,8 +263,20 @@ impl Context {
                     ParseError::at(file, line_no, "#!include outside of any section")
                 })?;
 
-                if self.options.expand_includes {
-                    self.expand_include(sec, &paths, file, line_no, depth, &file_owned, code_part)?;
+                if self.options.expand_includes
+                    && include_section.is_none_or(|target| target.matches(sec))
+                {
+                    self.expand_include(
+                        sec,
+                        &paths,
+                        IncludeSite {
+                            file,
+                            line: line_no,
+                            depth,
+                            raw: code_part,
+                            remote_parent,
+                        },
+                    )?;
                 } else {
                     sec.entries.push(Entry::Include {
                         paths,
@@ -210,8 +299,20 @@ impl Context {
                 let sec = current.as_mut().ok_or_else(|| {
                     ParseError::at(file, line_no, "#!include outside of any section")
                 })?;
-                if self.options.expand_includes {
-                    self.expand_include(sec, &paths, file, line_no, depth, &file_owned, code_part)?;
+                if self.options.expand_includes
+                    && include_section.is_none_or(|target| target.matches(sec))
+                {
+                    self.expand_include(
+                        sec,
+                        &paths,
+                        IncludeSite {
+                            file,
+                            line: line_no,
+                            depth,
+                            raw: code_part,
+                            remote_parent,
+                        },
+                    )?;
                 } else {
                     sec.entries.push(Entry::Include {
                         paths,
@@ -223,13 +324,9 @@ impl Context {
                 continue;
             }
 
-            let sec = current.as_mut().ok_or_else(|| {
-                ParseError::at(
-                    file,
-                    line_no,
-                    format!("content outside of any section: {code}"),
-                )
-            })?;
+            let sec = current
+                .as_mut()
+                .ok_or_else(|| ParseError::at(file, line_no, "content outside of any section"))?;
 
             let entry =
                 entry_for_section(sec.kind, code, requirement, line_no, &file_owned, code_part)?;
@@ -244,21 +341,16 @@ impl Context {
         Ok(profile)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn expand_include(
         &mut self,
         section: &mut Section,
         paths: &[String],
-        parent_file: &Path,
-        line_no: usize,
-        depth: usize,
-        file_owned: &Path,
-        raw: &str,
+        site: IncludeSite<'_>,
     ) -> Result<(), ParseError> {
-        if depth >= self.options.max_include_depth {
+        if site.depth >= self.options.max_include_depth {
             return Err(ParseError::at(
-                parent_file,
-                line_no,
+                site.file,
+                site.line,
                 format!(
                     "include depth exceeded (max {})",
                     self.options.max_include_depth
@@ -267,18 +359,53 @@ impl Context {
         }
 
         for path_str in paths {
-            // Remote includes: record but do not fetch in phase 0
-            if looks_like_url(path_str) {
-                section.entries.push(Entry::Include {
-                    paths: vec![path_str.clone()],
-                    line: line_no,
-                    file: Some(file_owned.to_path_buf()),
-                    raw: raw.to_string(),
-                });
+            let is_remote = looks_like_url(path_str) || site.remote_parent.is_some();
+            if is_remote {
+                if !self.resolve_remote_includes {
+                    record_include(section, path_str, site);
+                    continue;
+                }
+                let url = resolve_remote_include_url(site.remote_parent, path_str).map_err(
+                    |message| {
+                        ParseError::at(
+                            site.file,
+                            site.line,
+                            format!("invalid remote include: {message}"),
+                        )
+                    },
+                )?;
+                let document = self.remote_includes.get(&url).cloned().ok_or_else(|| {
+                    ParseError::at(
+                        site.file,
+                        site.line,
+                        "remote include document was not loaded",
+                    )
+                })?;
+                let identity = IncludeIdentity::Remote(url.clone());
+                if self.stack.contains(&identity) {
+                    return Err(ParseError::at(
+                        site.file,
+                        site.line,
+                        format!("cyclic remote include: {}", document.source.display()),
+                    ));
+                }
+
+                self.stack.insert(identity.clone());
+                self.expanded.push(document.source.clone());
+                let include_section = IncludeSection::from_section(section);
+                let included = self.parse_document(
+                    &document.text,
+                    &document.source,
+                    site.depth + 1,
+                    Some(&url),
+                    Some(&include_section),
+                )?;
+                self.stack.remove(&identity);
+                merge_matching_section(section, included, path_str, site, Some(&document.source));
                 continue;
             }
 
-            let resolved = resolve_include_path(&self.base_dir, parent_file, path_str);
+            let resolved = resolve_include_path(&self.base_dir, site.file, path_str);
             let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
 
             // Confine includes to the base directory tree
@@ -288,24 +415,25 @@ impl Context {
                 .unwrap_or_else(|_| self.base_dir.clone());
             if !canonical.starts_with(&base_canonical) {
                 return Err(ParseError::at(
-                    parent_file,
-                    line_no,
+                    site.file,
+                    site.line,
                     format!("include escapes base directory: {}", resolved.display()),
                 ));
             }
 
-            if self.stack.contains(&canonical) {
+            let identity = IncludeIdentity::Local(canonical.clone());
+            if self.stack.contains(&identity) {
                 return Err(ParseError::at(
-                    parent_file,
-                    line_no,
+                    site.file,
+                    site.line,
                     format!("cyclic include: {}", resolved.display()),
                 ));
             }
 
             if !resolved.exists() {
                 return Err(ParseError::at(
-                    parent_file,
-                    line_no,
+                    site.file,
+                    site.line,
                     format!(
                         "include not found: {} (resolved {})",
                         path_str,
@@ -315,41 +443,85 @@ impl Context {
             }
 
             let text = fs::read_to_string(&resolved)?;
-            self.stack.insert(canonical.clone());
+            self.stack.insert(identity.clone());
             self.expanded.push(resolved.clone());
 
-            let included = self.parse_document(&text, &resolved, depth + 1)?;
-            self.stack.remove(&canonical);
-
-            // Merge matching sections' entries into the current section.
-            // Per Surge docs: included file contains section declaration(s).
-            let mut matched = false;
-            for inc_sec in included.sections {
-                if inc_sec.name.eq_ignore_ascii_case(&section.name) && inc_sec.arg == section.arg {
-                    section.entries.extend(inc_sec.entries);
-                    matched = true;
-                }
-            }
-            // Module meta from includes is ignored for section merge.
-            if !matched {
-                // If the file had no matching section, still OK if it was empty;
-                // warn by inserting a comment-like include marker.
-                section.entries.push(Entry::Include {
-                    paths: vec![path_str.clone()],
-                    line: line_no,
-                    file: Some(file_owned.to_path_buf()),
-                    raw: format!(
-                        "#!include {}  # warning: no matching [{}] section in included file",
-                        path_str, section.name
-                    ),
-                });
-            }
-
-            // Also keep top-level meta from modules if any
-            let _ = included.meta;
+            let include_section = IncludeSection::from_section(section);
+            let included = self.parse_document(
+                &text,
+                &resolved,
+                site.depth + 1,
+                None,
+                Some(&include_section),
+            )?;
+            self.stack.remove(&identity);
+            merge_matching_section(section, included, path_str, site, None);
         }
         Ok(())
     }
+}
+
+fn record_include(section: &mut Section, path: &str, site: IncludeSite<'_>) {
+    section.entries.push(Entry::Include {
+        paths: vec![path.to_string()],
+        line: site.line,
+        file: Some(site.file.to_path_buf()),
+        raw: site.raw.to_string(),
+    });
+}
+
+fn merge_matching_section(
+    section: &mut Section,
+    included: Profile,
+    path: &str,
+    site: IncludeSite<'_>,
+    remote_source: Option<&Path>,
+) {
+    let mut matched = false;
+    for included_section in included.sections {
+        if included_section.name.eq_ignore_ascii_case(&section.name)
+            && included_section.arg == section.arg
+        {
+            section.entries.extend(included_section.entries);
+            matched = true;
+        }
+    }
+    if !matched {
+        let display = remote_source
+            .map(|source| source.display().to_string())
+            .unwrap_or_else(|| path.to_string());
+        let include = if remote_source.is_some() {
+            format!("#!include {display}")
+        } else {
+            site.raw.to_string()
+        };
+        section.entries.push(Entry::Include {
+            paths: vec![display.clone()],
+            line: site.line,
+            file: Some(site.file.to_path_buf()),
+            raw: format!(
+                "{include}  # warning: no matching [{}] section in included document {display}",
+                section.name
+            ),
+        });
+    }
+}
+
+pub(crate) fn resolve_remote_include_url(
+    parent: Option<&str>,
+    path: &str,
+) -> Result<String, String> {
+    let url = match parent {
+        Some(parent) => reqwest::Url::parse(parent)
+            .map_err(|_| "invalid parent URL".to_string())?
+            .join(path)
+            .map_err(|_| "invalid relative URL".to_string())?,
+        None => reqwest::Url::parse(path).map_err(|_| "invalid URL".to_string())?,
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("URL scheme must be HTTP or HTTPS".to_string());
+    }
+    Ok(url.to_string())
 }
 
 fn looks_like_url(s: &str) -> bool {
@@ -364,7 +536,7 @@ fn resolve_include_path(base_dir: &Path, parent_file: &Path, path_str: &str) -> 
         return base_dir.join(p.strip_prefix("/").unwrap_or(p));
     }
     // Prefer relative to parent file's directory
-    let candidate = if let Some(parent) = parent_file.parent() {
+    if let Some(parent) = parent_file.parent() {
         if parent.as_os_str().is_empty() || parent_file == Path::new("<string>") {
             base_dir.join(p)
         } else {
@@ -372,8 +544,7 @@ fn resolve_include_path(base_dir: &Path, parent_file: &Path, path_str: &str) -> 
         }
     } else {
         base_dir.join(p)
-    };
-    candidate
+    }
 }
 
 fn parse_section_header(trimmed: &str) -> Option<String> {
@@ -523,6 +694,20 @@ fn split_kv(code: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_profile(contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "spike-remote-include-parser-{}-{}.conf",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, contents).unwrap();
+        path
+    }
 
     #[test]
     fn parse_quick_start() {
@@ -568,5 +753,91 @@ self-ip = 10.20.0.2
         assert_eq!(s.name, "WireGuard");
         assert_eq!(s.arg.as_deref(), Some("office-wg"));
         assert!(matches!(s.entries[0], Entry::KeyValue { .. }));
+    }
+
+    #[test]
+    fn expands_nested_remote_documents_into_matching_section() {
+        let profile_path =
+            temp_profile("[Proxy]\n#!include https://example.test/config/root.conf?token=secret\n");
+        let root_url =
+            resolve_remote_include_url(None, "https://example.test/config/root.conf?token=secret")
+                .unwrap();
+        let nested_url = resolve_remote_include_url(Some(&root_url), "nested.conf").unwrap();
+        let mut documents = HashMap::new();
+        documents.insert(
+            root_url,
+            RemoteIncludeDocument {
+                source: PathBuf::from("https://example.test/<redacted>?<redacted>"),
+                text: "[Proxy]\n#!include nested.conf\n".to_string(),
+            },
+        );
+        documents.insert(
+            nested_url,
+            RemoteIncludeDocument {
+                source: PathBuf::from("https://example.test/<redacted>"),
+                text: "[Proxy]\nRemote = http, 127.0.0.1, 8080\n".to_string(),
+            },
+        );
+
+        let profile =
+            parse_file_with_remote_includes(&profile_path, &ParseOptions::default(), documents)
+                .unwrap();
+        let proxy = profile.first_section("Proxy").unwrap();
+        assert!(
+            proxy
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Named { name, .. } if name == "Remote"))
+        );
+        assert_eq!(profile.expanded_includes.len(), 2);
+        assert!(
+            profile
+                .expanded_includes
+                .iter()
+                .all(|source| !source.to_string_lossy().contains("secret"))
+        );
+        fs::remove_file(profile_path).unwrap();
+    }
+
+    #[test]
+    fn detects_remote_cycles_and_depth() {
+        let profile_path = temp_profile("[Rule]\n#!include https://example.test/a.conf\n");
+        let a = resolve_remote_include_url(None, "https://example.test/a.conf").unwrap();
+        let b = resolve_remote_include_url(Some(&a), "b.conf").unwrap();
+        let documents = HashMap::from([
+            (
+                a,
+                RemoteIncludeDocument {
+                    source: PathBuf::from("https://example.test/a.conf"),
+                    text: "[Rule]\n#!include b.conf\n".to_string(),
+                },
+            ),
+            (
+                b,
+                RemoteIncludeDocument {
+                    source: PathBuf::from("https://example.test/b.conf"),
+                    text: "[Rule]\n#!include a.conf\n".to_string(),
+                },
+            ),
+        ]);
+        let cycle = parse_file_with_remote_includes(
+            &profile_path,
+            &ParseOptions::default(),
+            documents.clone(),
+        )
+        .unwrap_err();
+        assert!(cycle.to_string().contains("cyclic remote include"));
+
+        let depth = parse_file_with_remote_includes(
+            &profile_path,
+            &ParseOptions {
+                max_include_depth: 1,
+                ..Default::default()
+            },
+            documents,
+        )
+        .unwrap_err();
+        assert!(depth.to_string().contains("include depth exceeded"));
+        fs::remove_file(profile_path).unwrap();
     }
 }

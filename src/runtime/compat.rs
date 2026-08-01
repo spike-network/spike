@@ -348,12 +348,23 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
     }
 
     for include in &profile.expanded_includes {
+        let include = display_path(include);
+        let remote = looks_like_url(&include);
         findings.push(CapabilityFinding {
             category: CapabilityCategory::Directive,
-            name: "#!include (local)".into(),
+            name: if remote {
+                "#!include (remote)".into()
+            } else {
+                "#!include (local)".into()
+            },
             status: CapabilityStatus::Active,
-            reason: "local include was expanded into the effective profile".into(),
-            subject: Some(display_path(include)),
+            reason: if remote {
+                "remote include was safely fetched and expanded into the effective profile"
+            } else {
+                "local include was expanded into the effective profile"
+            }
+            .into(),
+            subject: Some(include),
             source: None,
             line: None,
         });
@@ -402,13 +413,9 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
                         } else {
                             "#!include (local)".into()
                         },
-                        status: if remote {
-                            CapabilityStatus::ParseOnly
-                        } else {
-                            CapabilityStatus::Active
-                        },
+                        status: CapabilityStatus::Active,
                         reason: if remote {
-                            "remote include is preserved but is not fetched or merged"
+                            "remote include is supported but was preserved because include expansion is disabled"
                         } else {
                             "local include is supported and expands when include loading is enabled"
                         }

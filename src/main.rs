@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
+use spike_core::profile::{ParseOptions, Profile, Severity, ValidateOptions, validate};
 use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, ControlApiClient,
     ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections, ControlDnsFlush,
@@ -10,7 +10,7 @@ use spike_core::runtime::{
     ControlReload, ControlStatus, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
     DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
     EffectiveConfigOptions, LogFormat, ProxyAuth, RunOptions, RuntimeLimits, effective_config,
-    run as runtime_run,
+    load_profile as runtime_load_profile, run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -510,8 +510,7 @@ fn run() -> Result<ExitCode> {
                 keep_comments,
                 ..Default::default()
             };
-            let profile =
-                parse_file(&file, &opts).with_context(|| format!("parse {}", file.display()))?;
+            let profile = load_profile_sync(&file, &opts)?;
             println!("{}", serde_json::to_string_pretty(&profile)?);
             Ok(ExitCode::SUCCESS)
         }
@@ -535,7 +534,7 @@ fn run() -> Result<ExitCode> {
                 expand_includes: !no_includes,
                 ..Default::default()
             };
-            let profile = match parse_file(&file, &opts) {
+            let profile = match load_profile_sync(&file, &opts) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("{}: parse error: {e}", file.display());
@@ -616,14 +615,13 @@ fn run() -> Result<ExitCode> {
             limits,
             selects,
         } => {
-            let profile = parse_file(
+            let profile = load_profile_sync(
                 &file,
                 &ParseOptions {
                     expand_includes: true,
                     ..Default::default()
                 },
-            )
-            .with_context(|| format!("parse {}", file.display()))?;
+            )?;
             let config = effective_config(
                 &profile,
                 &file,
@@ -982,19 +980,19 @@ fn print_control_dns_flush(flushed: &ControlDnsFlush) {
 }
 
 fn list_profile_groups(file: PathBuf, refresh: bool, json: bool) -> Result<ExitCode> {
-    let profile = parse_file(
+    let runtime = tokio::runtime::Runtime::new()?;
+    let profile = runtime.block_on(runtime_load_profile(
         &file,
         &ParseOptions {
             expand_includes: true,
             ..Default::default()
         },
-    )?;
+    ))?;
     let base_dir = file
         .parent()
         .map(|path| path.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let mut table = spike_core::runtime::PolicyTable::from_profile(&profile)?;
-    let runtime = tokio::runtime::Runtime::new()?;
     let report = runtime.block_on(table.load_policy_paths(
         &profile,
         spike_core::runtime::PolicyPathLoadOptions {
@@ -1064,6 +1062,13 @@ fn list_profile_groups(file: PathBuf, refresh: bool, json: bool) -> Result<ExitC
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn load_profile_sync(file: &std::path::Path, options: &ParseOptions) -> Result<Profile> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime
+        .block_on(runtime_load_profile(file, options))
+        .with_context(|| format!("load {}", file.display()))
 }
 
 fn display_policy_path(path: &str) -> String {

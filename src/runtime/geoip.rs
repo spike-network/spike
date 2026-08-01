@@ -135,10 +135,10 @@ async fn download_db(url: &str, dest: &Path) -> Result<()> {
         .build()?;
     let resp = client.get(url).send().await?.error_for_status()?;
     const MAX_GEOIP_SIZE: u64 = 100 * 1024 * 1024; // 100 MiB
-    if let Some(len) = resp.content_length() {
-        if len > MAX_GEOIP_SIZE {
-            anyhow::bail!("geoip download too large: {len} bytes (max {MAX_GEOIP_SIZE})");
-        }
+    if let Some(len) = resp.content_length()
+        && len > MAX_GEOIP_SIZE
+    {
+        anyhow::bail!("geoip download too large: {len} bytes (max {MAX_GEOIP_SIZE})");
     }
     let bytes = resp.bytes().await?;
     if bytes.len() as u64 > MAX_GEOIP_SIZE {
