@@ -21,6 +21,7 @@ mod listen;
 mod outbound;
 mod policy;
 mod policy_path;
+mod provider_refresh;
 mod remote_cache;
 mod router;
 mod salamander;
@@ -47,8 +48,8 @@ pub use control_client::{
     CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth,
     ControlClientError, ControlConnection, ControlConnectionKill, ControlConnections,
     ControlDnsFlush, ControlDnsQuery, ControlDnsStep, ControlFailureKind, ControlGroup,
-    ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroups, ControlReload,
-    ControlStatus,
+    ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroups,
+    ControlProviderRefresh, ControlReload, ControlStatus,
 };
 pub use effective::{
     EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDns,

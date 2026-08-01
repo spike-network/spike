@@ -15,6 +15,8 @@ const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub struct RemoteCacheOptions {
     pub cache_dir: PathBuf,
     pub force_refresh: bool,
+    /// Permit a failed network fetch to return an older validated cache file.
+    pub allow_stale_on_error: bool,
     pub timeout: Duration,
     pub user_agent: String,
     pub max_bytes: usize,
@@ -25,6 +27,7 @@ impl Default for RemoteCacheOptions {
         Self {
             cache_dir: default_cache_root().join("remote"),
             force_refresh: false,
+            allow_stale_on_error: true,
             timeout: Duration::from_secs(30),
             user_agent: format!("spike/{}", env!("CARGO_PKG_VERSION")),
             max_bytes: DEFAULT_MAX_BYTES,
@@ -33,6 +36,12 @@ impl Default for RemoteCacheOptions {
 }
 
 pub fn default_cache_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("XDG_CACHE_HOME") {
+        let root = PathBuf::from(root);
+        if root.is_absolute() {
+            return root.join("spike");
+        }
+    }
     if let Some(proj) = directories::ProjectDirs::from("dev", "spike", "spike") {
         return proj.cache_dir().to_path_buf();
     }
@@ -69,7 +78,7 @@ pub fn redact_remote_url(raw: &str) -> String {
     url.to_string()
 }
 
-fn cache_file(cache_dir: &Path, namespace: &str, url: &str) -> PathBuf {
+pub(crate) fn cache_file(cache_dir: &Path, namespace: &str, url: &str) -> PathBuf {
     let mut h = Sha256::new();
     h.update(url.as_bytes());
     let hex = hex::encode(h.finalize());
@@ -133,19 +142,35 @@ async fn fetch_url_cached(
             }
             Ok((text, cache_path))
         }
-        Err(fetch_error) => match read_bounded_text(&cache_path, opts.max_bytes, true) {
-            Ok(text) => {
-                warn!(url = %safe_url, error = %fetch_error, "remote fetch failed; using stale cache");
-                Ok((text, cache_path))
+        Err(fetch_error) => {
+            if !opts.allow_stale_on_error {
+                return Err(fetch_error);
             }
-            Err(cache_error) => Err(fetch_error).with_context(|| {
-                format!(
-                    "no usable stale cache at {} ({cache_error})",
-                    cache_path.display()
-                )
-            }),
-        },
+            match read_bounded_text(&cache_path, opts.max_bytes, true) {
+                Ok(text) => {
+                    warn!(url = %safe_url, error = %fetch_error, "remote fetch failed; using stale cache");
+                    Ok((text, cache_path))
+                }
+                Err(cache_error) => Err(fetch_error).with_context(|| {
+                    format!(
+                        "no usable stale cache at {} ({cache_error})",
+                        cache_path.display()
+                    )
+                }),
+            }
+        }
     }
+}
+
+pub(crate) fn next_refresh_after(
+    cache_dir: &Path,
+    namespace: &str,
+    url: &str,
+    update_interval: Duration,
+) -> Duration {
+    regular_file_age(&cache_file(cache_dir, namespace, url))
+        .map(|age| update_interval.saturating_sub(age))
+        .unwrap_or(update_interval)
 }
 
 fn validate_remote_url(raw: &str) -> Result<reqwest::Url> {
@@ -405,6 +430,15 @@ mod tests {
             .unwrap();
         assert_eq!(text, "stale-safe");
         assert_eq!(path, cache_path);
+
+        let strict = RemoteCacheOptions {
+            allow_stale_on_error: false,
+            ..opts
+        };
+        let error = load_text(&url, Path::new("."), "test", Duration::ZERO, &strict)
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:#}").contains("stale-safe"));
     }
 
     #[tokio::test]

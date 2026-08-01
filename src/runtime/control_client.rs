@@ -102,6 +102,33 @@ pub struct ControlStatus {
     pub rules: usize,
     pub geoip_loaded: bool,
     pub dns_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_refresh: Option<ControlProviderRefresh>,
+}
+
+/// Scheduler state and cumulative provider refresh counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviderRefresh {
+    pub enabled: bool,
+    pub policy_providers: usize,
+    pub ruleset_providers: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_unix: Option<u64>,
+    pub refreshing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<String>,
+    pub attempts_total: u64,
+    pub successes_total: u64,
+    pub failures_total: u64,
+    pub consecutive_failures: u32,
 }
 
 /// Stable successful `/reload` response consumed by `spike reload`.

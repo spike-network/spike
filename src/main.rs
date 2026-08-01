@@ -1164,6 +1164,41 @@ fn print_control_status(status: &ControlStatus) {
             status.dns_servers.join(", ")
         }
     );
+    if let Some(refresh) = &status.provider_refresh {
+        println!(
+            "provider_refresh: {} policy={} ruleset={} refreshing={}",
+            if refresh.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            refresh.policy_providers,
+            refresh.ruleset_providers,
+            refresh.refreshing
+        );
+        println!(
+            "provider_refresh_metrics: attempts={} successes={} failures={} consecutive_failures={}",
+            refresh.attempts_total,
+            refresh.successes_total,
+            refresh.failures_total,
+            refresh.consecutive_failures
+        );
+        if let Some(next_attempt_unix) = refresh.next_attempt_unix {
+            println!("provider_refresh_next_attempt_unix: {next_attempt_unix}");
+        }
+        if let Some(backoff_seconds) = refresh.backoff_seconds {
+            println!("provider_refresh_backoff_seconds: {backoff_seconds}");
+        }
+        if let Some(last_result) = &refresh.last_result {
+            println!("provider_refresh_last_result: {last_result}");
+        }
+        if let Some(last_attempt_unix) = refresh.last_attempt_unix {
+            println!("provider_refresh_last_attempt_unix: {last_attempt_unix}");
+        }
+        if let Some(last_success_unix) = refresh.last_success_unix {
+            println!("provider_refresh_last_success_unix: {last_success_unix}");
+        }
+    }
 }
 
 fn print_control_reload(reload: &ControlReload) {

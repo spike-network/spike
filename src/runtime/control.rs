@@ -6,6 +6,10 @@ use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
+use crate::runtime::provider_refresh::{
+    ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL, retry_backoff,
+    scheduled_delay,
+};
 use crate::runtime::router::Router;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
@@ -31,6 +35,7 @@ pub struct RuntimeSnapshot {
     /// hijack-dns listeners; aborted on reload when this snapshot is replaced.
     pub hijack: HijackServers,
     pub(crate) selection_warnings: Vec<SelectionWarning>,
+    pub(crate) provider_refresh: ProviderRefreshPlan,
 }
 
 #[derive(Debug)]
@@ -47,6 +52,8 @@ pub struct ControlPlane {
     pub conn_log: Arc<ConnectionLog>,
     pub profile_path: PathBuf,
     selection_store: Arc<SelectionStore>,
+    provider_refresh_state: ProviderRefreshState,
+    provider_refresh_notify: tokio::sync::Notify,
     reload_lock: tokio::sync::Mutex<()>,
 }
 
@@ -57,11 +64,14 @@ impl ControlPlane {
         profile_path: PathBuf,
         selection_store: Arc<SelectionStore>,
     ) -> Self {
+        let provider_refresh = state.load().provider_refresh;
         Self {
             state,
             conn_log,
             profile_path,
             selection_store,
+            provider_refresh_state: ProviderRefreshState::new(provider_refresh),
+            provider_refresh_notify: tokio::sync::Notify::new(),
             reload_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -71,6 +81,23 @@ impl ControlPlane {
     }
 
     pub async fn reload(&self) -> Result<crate::runtime::ControlReload> {
+        let reload = self.reload_snapshot(false, false).await?;
+        self.provider_refresh_notify.notify_one();
+        Ok(reload)
+    }
+
+    async fn refresh_providers(
+        &self,
+        force_refresh: bool,
+    ) -> Result<crate::runtime::ControlReload> {
+        self.reload_snapshot(true, force_refresh).await
+    }
+
+    async fn reload_snapshot(
+        &self,
+        scheduled_provider_refresh: bool,
+        force_provider_refresh: bool,
+    ) -> Result<crate::runtime::ControlReload> {
         let _reload_guard = self.reload_lock.lock().await;
         let revision = self
             .current()
@@ -82,6 +109,8 @@ impl ControlPlane {
             Vec::new(),
             revision,
             &self.selection_store,
+            !scheduled_provider_refresh,
+            force_provider_refresh,
         )
         .await?;
         let reload = crate::runtime::ControlReload {
@@ -105,15 +134,29 @@ impl ControlPlane {
         let prev = self.state.swap(snap);
         prev.hijack.abort();
         log_selection_warnings(&self.current());
-        info!(
-            revision = reload.revision,
-            profile = %reload.profile,
-            groups = reload.groups,
-            leaves = reload.leaves,
-            rules = reload.rules,
-            "runtime reloaded"
-        );
+        if scheduled_provider_refresh {
+            info!(
+                revision = reload.revision,
+                groups = reload.groups,
+                leaves = reload.leaves,
+                rules = reload.rules,
+                "provider refresh activated"
+            );
+        } else {
+            info!(
+                revision = reload.revision,
+                profile = %reload.profile,
+                groups = reload.groups,
+                leaves = reload.leaves,
+                rules = reload.rules,
+                "runtime reloaded"
+            );
+        }
         Ok(reload)
+    }
+
+    pub(crate) fn provider_refresh_status(&self) -> crate::runtime::ControlProviderRefresh {
+        self.provider_refresh_state.snapshot()
     }
 
     pub async fn select_group(
@@ -231,12 +274,72 @@ impl ControlPlane {
     }
 }
 
+pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
+    let mut retry_delay = None;
+    loop {
+        let plan = plane.current().provider_refresh;
+        if !plan.enabled() {
+            plane.provider_refresh_state.disable(plan);
+            plane.provider_refresh_notify.notified().await;
+            retry_delay = None;
+            continue;
+        }
+
+        let retrying = retry_delay.is_some();
+        let (delay, backoff) = match retry_delay.take() {
+            Some(delay) => (delay, Some(delay)),
+            None => match scheduled_delay(plan) {
+                Some(delay) => (delay, None),
+                None => {
+                    plane.provider_refresh_state.disable(plan);
+                    plane.provider_refresh_notify.notified().await;
+                    continue;
+                }
+            },
+        };
+        plane.provider_refresh_state.schedule(plan, delay, backoff);
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = plane.provider_refresh_notify.notified() => {
+                retry_delay = None;
+                continue;
+            }
+        }
+
+        plane.provider_refresh_state.begin_attempt();
+        match plane.refresh_providers(retrying).await {
+            Ok(reload) => {
+                plane.provider_refresh_state.record_success();
+                retry_delay = None;
+                info!(
+                    revision = reload.revision,
+                    attempts_total = plane.provider_refresh_status().attempts_total,
+                    successes_total = plane.provider_refresh_status().successes_total,
+                    "provider refresh completed"
+                );
+            }
+            Err(error) => {
+                let consecutive_failures = plane.provider_refresh_state.record_failure();
+                let interval = plan.interval.unwrap_or(RULESET_REFRESH_INTERVAL);
+                let backoff = retry_backoff(interval, consecutive_failures);
+                retry_delay = Some(backoff);
+                error!(
+                    error = %error,
+                    consecutive_failures,
+                    backoff_seconds = backoff.as_secs(),
+                    "provider refresh failed; keeping active snapshot"
+                );
+            }
+        }
+    }
+}
+
 pub async fn load_snapshot(
     profile_path: &Path,
     selects: Vec<(String, String)>,
     selection_store: &SelectionStore,
 ) -> Result<Arc<RuntimeSnapshot>> {
-    load_snapshot_at_revision(profile_path, selects, 1, selection_store).await
+    load_snapshot_at_revision(profile_path, selects, 1, selection_store, true, false).await
 }
 
 async fn load_snapshot_at_revision(
@@ -244,6 +347,8 @@ async fn load_snapshot_at_revision(
     selects: Vec<(String, String)>,
     revision: u64,
     selection_store: &SelectionStore,
+    allow_stale_on_error: bool,
+    force_provider_refresh: bool,
 ) -> Result<Arc<RuntimeSnapshot>> {
     let profile = parse_file(
         profile_path,
@@ -263,6 +368,8 @@ async fn load_snapshot_at_revision(
     let mut table = PolicyTable::from_profile(&profile)?;
     let load_opts = crate::runtime::policy_path::PolicyPathLoadOptions {
         base_dir: base_dir.clone(),
+        allow_stale_on_error,
+        force_refresh: force_provider_refresh,
         ..Default::default()
     };
     let report = table
@@ -285,13 +392,16 @@ async fn load_snapshot_at_revision(
 
     let remote_opts = crate::runtime::remote_cache::RemoteCacheOptions {
         cache_dir: crate::runtime::remote_cache::default_cache_root(),
+        allow_stale_on_error,
+        force_refresh: force_provider_refresh,
         ..Default::default()
     };
     let (router, rulesets_loaded) =
-        Router::from_profile_async(&profile, base_dir, remote_opts, Duration::from_secs(86400))
+        Router::from_profile_async(&profile, base_dir, remote_opts, RULESET_REFRESH_INTERVAL)
             .await
             .context("load rulesets")?;
     info!(rulesets_loaded, "remote ruleset load finished");
+    let provider_refresh = ProviderRefreshPlan::from_profile(&profile, engine.table());
 
     let dns_cfg = DnsConfig::from_general(&profile, &general);
     let dns = DnsResolver::new(dns_cfg);
@@ -324,6 +434,7 @@ async fn load_snapshot_at_revision(
         loaded_at_unix,
         hijack,
         selection_warnings,
+        provider_refresh,
     }))
 }
 
@@ -828,6 +939,7 @@ async fn handle_request(
                     .iter()
                     .map(ToString::to_string)
                     .collect(),
+                provider_refresh: Some(plane.provider_refresh_status()),
             };
             (
                 200,

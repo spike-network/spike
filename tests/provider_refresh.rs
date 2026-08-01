@@ -1,0 +1,397 @@
+//! End-to-end contract for scheduled policy provider refreshes.
+
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const CONTROL_PASSWORD: &str = "control-secret";
+
+#[derive(Debug)]
+struct ProviderResponse {
+    policy_body: String,
+    rules_body: String,
+}
+
+struct ProviderServer {
+    address: SocketAddr,
+    response: Arc<Mutex<ProviderResponse>>,
+    policy_requests: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ProviderServer {
+    fn start(policy_name: &str) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = Arc::new(Mutex::new(ProviderResponse {
+            policy_body: policy_body(policy_name),
+            rules_body: "DOMAIN,blocked.example\n".to_string(),
+        }));
+        let policy_requests = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_response = Arc::clone(&response);
+        let thread_requests = Arc::clone(&policy_requests);
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut bytes = Vec::new();
+                        let mut buffer = [0_u8; 1024];
+                        while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+                                Err(_) => break,
+                            }
+                        }
+                        let request = String::from_utf8_lossy(&bytes);
+                        let path = request
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, body) = if path == "/policies" {
+                            thread_requests.fetch_add(1, Ordering::Relaxed);
+                            let response = thread_response.lock().unwrap();
+                            ("200 OK", response.policy_body.clone())
+                        } else if path == "/rules" {
+                            let response = thread_response.lock().unwrap();
+                            ("200 OK", response.rules_body.clone())
+                        } else {
+                            ("404 Not Found", "not found".to_string())
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("provider server accept failed: {error}"),
+                }
+            }
+        });
+        Self {
+            address,
+            response,
+            policy_requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    fn serve_policy(&self, policy_name: &str) {
+        self.response.lock().unwrap().policy_body = policy_body(policy_name);
+    }
+
+    fn serve_invalid_policy(&self) {
+        self.response.lock().unwrap().policy_body = "invalid provider line\n".to_string();
+    }
+
+    fn serve_rules(&self, domain: &str) {
+        self.response.lock().unwrap().rules_body = format!("DOMAIN,{domain}\n");
+    }
+}
+
+impl Drop for ProviderServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.address);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+fn policy_body(name: &str) -> String {
+    format!("{name} = http, 127.0.0.1, 8080\n")
+}
+
+struct RunningSpike {
+    child: Option<Child>,
+    root: PathBuf,
+    base_url: String,
+}
+
+impl RunningSpike {
+    fn start(server: &ProviderServer) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "spike-provider-refresh-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let profile = root.join("profile.conf");
+        std::fs::write(
+            &profile,
+            format!(
+                "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+                 [Proxy Group]\nRemote = select, policy-path={}, update-interval=1\n\
+                 [Rule]\nRULE-SET,{},REJECT\nFINAL,Remote\n",
+                server.url("/policies"),
+                server.url("/rules")
+            ),
+        )
+        .unwrap();
+
+        let listeners: Vec<_> = (0..2)
+            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+            .collect();
+        let ports: Vec<_> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap().port())
+            .collect();
+        drop(listeners);
+        let api_address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
+        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args([
+                "run",
+                "--file",
+                profile.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1",
+                "--mixed-port",
+                &ports[0].to_string(),
+                "--api-port",
+                &ports[1].to_string(),
+            ])
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut runtime = Self {
+            child: Some(child),
+            root,
+            base_url: format!("http://{api_address}"),
+        };
+        for _ in 0..240 {
+            if TcpStream::connect(api_address).is_ok() {
+                return runtime;
+            }
+            if let Some(status) = runtime.child.as_mut().unwrap().try_wait().unwrap() {
+                panic!("Spike exited before control API startup: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("Spike control API on {api_address} did not become ready");
+    }
+
+    fn status(&self) -> Value {
+        self.control_json(&["status"])
+    }
+
+    fn groups(&self) -> Value {
+        self.control_json(&["group", "list"])
+    }
+
+    fn matched_policy(&self, host: &str) -> String {
+        let response = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{}/rules/match", self.base_url))
+            .query(&[("host", host), ("port", "443")])
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        response["policy"].as_str().unwrap().to_string()
+    }
+
+    fn expire_ruleset_cache(&self) {
+        let directory = self.root.join("cache/spike/ruleset");
+        let paths: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "txt"))
+            .collect();
+        assert_eq!(paths.len(), 1, "unexpected ruleset cache in {directory:?}");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&paths[0])
+            .unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+    }
+
+    fn control_json(&self, command: &[&str]) -> Value {
+        let mut args = command.to_vec();
+        args.extend_from_slice(&[
+            "--url",
+            self.base_url.as_str(),
+            "--bearer",
+            CONTROL_PASSWORD,
+            "--json",
+        ]);
+        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn stop(mut self) -> String {
+        let mut child = self.child.take().unwrap();
+        child.kill().unwrap();
+        let output = child.wait_with_output().unwrap();
+        let mut logs = String::from_utf8_lossy(&output.stdout).into_owned();
+        logs.push_str(&String::from_utf8_lossy(&output.stderr));
+        logs
+    }
+}
+
+impl Drop for RunningSpike {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn selected_members(groups: &Value) -> Vec<String> {
+    groups["groups"][0]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member.as_str().unwrap().to_string())
+        .collect()
+}
+
+fn wait_for_status(
+    runtime: &RunningSpike,
+    predicate: impl Fn(&Value) -> bool,
+    description: &str,
+) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..240 {
+        last = runtime.status();
+        if predicate(&last) {
+            return last;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {description}: {last}");
+}
+
+fn wait_for_member(runtime: &RunningSpike, member: &str) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..240 {
+        last = runtime.groups();
+        if selected_members(&last) == [member] {
+            return last;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for provider member {member}: {last}");
+}
+
+#[test]
+fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
+    let server = ProviderServer::start("Node-A");
+    let runtime = RunningSpike::start(&server);
+    assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
+    let initial = runtime.status();
+    assert_eq!(initial["provider_refresh"]["enabled"], true);
+    assert_eq!(initial["provider_refresh"]["policy_providers"], 1);
+    assert_eq!(initial["provider_refresh"]["ruleset_providers"], 1);
+    assert_eq!(initial["provider_refresh"]["interval_seconds"], 1);
+    assert_eq!(runtime.matched_policy("blocked.example"), "REJECT");
+    assert_eq!(runtime.matched_policy("refreshed.example"), "Remote");
+
+    runtime.expire_ruleset_cache();
+    server.serve_rules("refreshed.example");
+    server.serve_policy("Node-B");
+    wait_for_member(&runtime, "Node-B");
+    let refreshed = wait_for_status(
+        &runtime,
+        |status| status["provider_refresh"]["successes_total"].as_u64() >= Some(1),
+        "successful provider refresh",
+    );
+    assert!(refreshed["revision"].as_u64().unwrap() >= 2);
+    assert!(server.policy_requests.load(Ordering::Relaxed) >= 2);
+    assert_eq!(runtime.matched_policy("blocked.example"), "Remote");
+    assert_eq!(runtime.matched_policy("refreshed.example"), "REJECT");
+
+    server.serve_invalid_policy();
+    let failed = wait_for_status(
+        &runtime,
+        |status| {
+            status["provider_refresh"]["failures_total"].as_u64() >= Some(1)
+                && status["provider_refresh"]["backoff_seconds"]
+                    .as_u64()
+                    .is_some_and(|seconds| seconds >= 2)
+        },
+        "failed provider refresh with backoff",
+    );
+    let failed_revision = failed["revision"].as_u64().unwrap();
+    let failures_total = failed["provider_refresh"]["failures_total"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(failed["provider_refresh"]["last_result"], "error");
+    assert_eq!(failed["provider_refresh"]["consecutive_failures"], 1);
+    server.serve_policy("Node-C");
+    assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(runtime.status()["revision"], failed_revision);
+
+    wait_for_member(&runtime, "Node-C");
+    let recovered = wait_for_status(
+        &runtime,
+        |status| {
+            status["provider_refresh"]["successes_total"].as_u64() >= Some(2)
+                && status["provider_refresh"]["consecutive_failures"] == 0
+        },
+        "provider refresh recovery",
+    );
+    assert!(recovered["revision"].as_u64().unwrap() > failed_revision);
+    assert_eq!(recovered["provider_refresh"]["last_result"], "success");
+    assert_eq!(
+        recovered["provider_refresh"]["failures_total"],
+        failures_total
+    );
+
+    let logs = runtime.stop();
+    assert!(
+        logs.contains("provider refresh failed; keeping active snapshot"),
+        "{logs}"
+    );
+}

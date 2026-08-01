@@ -1,0 +1,323 @@
+//! Background refresh planning and observable scheduler state.
+
+use crate::profile::{Profile, collect_remote_ruleset_urls};
+use crate::runtime::ControlProviderRefresh;
+use crate::runtime::policy::PolicyTable;
+use crate::runtime::remote_cache;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub(crate) const RULESET_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_REFRESH_SLEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+const MAX_JITTER: Duration = Duration::from_secs(60);
+const INITIAL_RETRY_CEILING: Duration = Duration::from_secs(30);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ProviderRefreshPlan {
+    pub(crate) policy_providers: usize,
+    pub(crate) ruleset_providers: usize,
+    pub(crate) next_refresh_after: Option<Duration>,
+    pub(crate) interval: Option<Duration>,
+}
+
+impl ProviderRefreshPlan {
+    pub(crate) fn from_profile(profile: &Profile, table: &PolicyTable) -> Self {
+        let cache_root = remote_cache::default_cache_root();
+        let policy_cache = cache_root.join("policy-path");
+        let mut plan = Self::default();
+
+        for group in table.groups.values() {
+            let Some(url) = group
+                .policy_path
+                .as_deref()
+                .filter(|path| remote_cache::looks_like_url(path))
+            else {
+                continue;
+            };
+            let interval = normalize_interval(group.policy_path_update_interval);
+            let remaining = remote_cache::next_refresh_after(&policy_cache, "", url, interval);
+            plan.policy_providers += 1;
+            plan.consider(remaining, interval);
+        }
+
+        for url in collect_remote_ruleset_urls(profile) {
+            let interval = RULESET_REFRESH_INTERVAL;
+            let remaining =
+                remote_cache::next_refresh_after(&cache_root, "ruleset", &url, interval);
+            plan.ruleset_providers += 1;
+            plan.consider(remaining, interval);
+        }
+
+        plan
+    }
+
+    pub(crate) fn enabled(self) -> bool {
+        self.policy_providers > 0 || self.ruleset_providers > 0
+    }
+
+    fn consider(&mut self, remaining: Duration, interval: Duration) {
+        let replace = self
+            .next_refresh_after
+            .is_none_or(|current| remaining < current)
+            || self
+                .next_refresh_after
+                .is_some_and(|current| remaining == current)
+                && self.interval.is_none_or(|current| interval < current);
+        if replace {
+            self.next_refresh_after = Some(remaining);
+            self.interval = Some(interval);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RefreshStateInner {
+    plan: ProviderRefreshPlan,
+    next_attempt_unix: Option<u64>,
+    refreshing: bool,
+    backoff_seconds: Option<u64>,
+    last_attempt_unix: Option<u64>,
+    last_success_unix: Option<u64>,
+    last_result: Option<String>,
+    attempts_total: u64,
+    successes_total: u64,
+    failures_total: u64,
+    consecutive_failures: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct ProviderRefreshState {
+    inner: Mutex<RefreshStateInner>,
+}
+
+impl ProviderRefreshState {
+    pub(crate) fn new(plan: ProviderRefreshPlan) -> Self {
+        Self {
+            inner: Mutex::new(RefreshStateInner {
+                plan,
+                next_attempt_unix: None,
+                refreshing: false,
+                backoff_seconds: None,
+                last_attempt_unix: None,
+                last_success_unix: None,
+                last_result: None,
+                attempts_total: 0,
+                successes_total: 0,
+                failures_total: 0,
+                consecutive_failures: 0,
+            }),
+        }
+    }
+
+    pub(crate) fn schedule(
+        &self,
+        plan: ProviderRefreshPlan,
+        delay: Duration,
+        backoff: Option<Duration>,
+    ) {
+        let mut state = self.lock();
+        state.plan = plan;
+        state.refreshing = false;
+        state.next_attempt_unix = Some(unix_now().saturating_add(delay.as_secs()));
+        state.backoff_seconds = backoff.map(|duration| duration.as_secs());
+    }
+
+    pub(crate) fn disable(&self, plan: ProviderRefreshPlan) {
+        let mut state = self.lock();
+        state.plan = plan;
+        state.next_attempt_unix = None;
+        state.refreshing = false;
+        state.backoff_seconds = None;
+        state.consecutive_failures = 0;
+    }
+
+    pub(crate) fn begin_attempt(&self) {
+        let mut state = self.lock();
+        state.next_attempt_unix = None;
+        state.refreshing = true;
+        state.backoff_seconds = None;
+        state.last_attempt_unix = Some(unix_now());
+        state.attempts_total = state.attempts_total.saturating_add(1);
+    }
+
+    pub(crate) fn record_success(&self) {
+        let mut state = self.lock();
+        state.refreshing = false;
+        state.last_success_unix = Some(unix_now());
+        state.last_result = Some("success".to_string());
+        state.successes_total = state.successes_total.saturating_add(1);
+        state.consecutive_failures = 0;
+    }
+
+    pub(crate) fn record_failure(&self) -> u32 {
+        let mut state = self.lock();
+        state.refreshing = false;
+        state.last_result = Some("error".to_string());
+        state.failures_total = state.failures_total.saturating_add(1);
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        state.consecutive_failures
+    }
+
+    pub(crate) fn snapshot(&self) -> ControlProviderRefresh {
+        let state = self.lock();
+        ControlProviderRefresh {
+            enabled: state.plan.enabled(),
+            policy_providers: state.plan.policy_providers,
+            ruleset_providers: state.plan.ruleset_providers,
+            interval_seconds: state.plan.interval.map(|duration| duration.as_secs()),
+            next_attempt_unix: state.next_attempt_unix,
+            refreshing: state.refreshing,
+            backoff_seconds: state.backoff_seconds,
+            last_attempt_unix: state.last_attempt_unix,
+            last_success_unix: state.last_success_unix,
+            last_result: state.last_result.clone(),
+            attempts_total: state.attempts_total,
+            successes_total: state.successes_total,
+            failures_total: state.failures_total,
+            consecutive_failures: state.consecutive_failures,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RefreshStateInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+pub(crate) fn scheduled_delay(plan: ProviderRefreshPlan) -> Option<Duration> {
+    let remaining = plan.next_refresh_after?.min(MAX_REFRESH_SLEEP);
+    let interval = plan.interval?;
+    Some(add_jitter(remaining, interval))
+}
+
+pub(crate) fn retry_backoff(interval: Duration, consecutive_failures: u32) -> Duration {
+    let base = normalize_interval(interval).min(INITIAL_RETRY_CEILING);
+    let exponent = consecutive_failures.min(16);
+    let multiplier = 1_u32.checked_shl(exponent).unwrap_or(u32::MAX);
+    let ceiling = normalize_interval(interval)
+        .max(Duration::from_secs(60))
+        .min(MAX_RETRY_BACKOFF);
+    base.saturating_mul(multiplier).min(ceiling)
+}
+
+fn add_jitter(delay: Duration, interval: Duration) -> Duration {
+    let maximum_millis = (normalize_interval(interval).as_millis() / 10)
+        .min(MAX_JITTER.as_millis())
+        .min(u64::MAX as u128) as u64;
+    if maximum_millis == 0 {
+        return delay;
+    }
+    let jitter_millis = rand::random::<u64>() % maximum_millis.saturating_add(1);
+    delay.saturating_add(Duration::from_millis(jitter_millis))
+}
+
+fn normalize_interval(interval: Duration) -> Duration {
+    interval.max(MIN_REFRESH_INTERVAL)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn plan_includes_remote_policy_and_ruleset_sources() {
+        let profile = parse_str(
+            "[Proxy Group]\n\
+             Remote = select, policy-path=https://provider.invalid/list, update-interval=5\n\
+             Local = select, policy-path=local.list, update-interval=2\n\
+             [Rule]\n\
+             RULE-SET,https://rules.invalid/list,DIRECT\n\
+             FINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+
+        let plan = ProviderRefreshPlan::from_profile(&profile, &table);
+
+        assert!(plan.enabled());
+        assert_eq!(plan.policy_providers, 1);
+        assert_eq!(plan.ruleset_providers, 1);
+        assert_eq!(plan.interval, Some(Duration::from_secs(5)));
+        assert!(plan.next_refresh_after <= Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn scheduled_delay_is_jittered_and_backoff_grows() {
+        let plan = ProviderRefreshPlan {
+            policy_providers: 1,
+            ruleset_providers: 0,
+            next_refresh_after: Some(Duration::from_secs(10)),
+            interval: Some(Duration::from_secs(10)),
+        };
+        let delay = scheduled_delay(plan).unwrap();
+        assert!(delay >= Duration::from_secs(10));
+        assert!(delay <= Duration::from_secs(11));
+        assert_eq!(
+            retry_backoff(Duration::from_secs(10), 1),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            retry_backoff(Duration::from_secs(10), 2),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            retry_backoff(Duration::from_secs(10), 10),
+            Duration::from_secs(60)
+        );
+        assert_eq!(normalize_interval(Duration::ZERO), MIN_REFRESH_INTERVAL);
+        assert!(
+            scheduled_delay(ProviderRefreshPlan {
+                policy_providers: 1,
+                ruleset_providers: 0,
+                next_refresh_after: Some(Duration::MAX),
+                interval: Some(Duration::MAX),
+            })
+            .unwrap()
+                <= MAX_REFRESH_SLEEP + MAX_JITTER
+        );
+    }
+
+    #[test]
+    fn state_exposes_cumulative_metrics_and_resets_failures() {
+        let plan = ProviderRefreshPlan {
+            policy_providers: 2,
+            ruleset_providers: 1,
+            next_refresh_after: Some(Duration::from_secs(5)),
+            interval: Some(Duration::from_secs(5)),
+        };
+        let state = ProviderRefreshState::new(plan);
+        state.schedule(plan, Duration::from_secs(5), None);
+        state.begin_attempt();
+        assert_eq!(state.record_failure(), 1);
+        state.schedule(plan, Duration::from_secs(10), Some(Duration::from_secs(10)));
+        let failed = state.snapshot();
+        assert_eq!(failed.attempts_total, 1);
+        assert_eq!(failed.failures_total, 1);
+        assert_eq!(failed.backoff_seconds, Some(10));
+        assert_eq!(failed.last_result.as_deref(), Some("error"));
+
+        state.begin_attempt();
+        state.record_success();
+        let recovered = state.snapshot();
+        assert_eq!(recovered.attempts_total, 2);
+        assert_eq!(recovered.successes_total, 1);
+        assert_eq!(recovered.failures_total, 1);
+        assert_eq!(recovered.consecutive_failures, 0);
+        assert_eq!(recovered.last_result.as_deref(), Some("success"));
+    }
+}

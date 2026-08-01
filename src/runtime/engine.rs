@@ -123,6 +123,11 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         selection_store,
     ));
 
+    {
+        let plane_refresh = Arc::clone(&plane);
+        tokio::spawn(control::run_provider_refresh_scheduler(plane_refresh));
+    }
+
     // Control API
     if let Some(api) = plan.api_port {
         let addr: std::net::SocketAddr = format!("{}:{}", plan.api_host, api)

@@ -21,6 +21,8 @@ pub struct PolicyPathLoadOptions {
     pub cache_dir: PathBuf,
     /// Ignore cache mtime and re-fetch.
     pub force_refresh: bool,
+    /// Permit a failed network fetch to return an older cache file.
+    pub allow_stale_on_error: bool,
     /// HTTP timeout.
     pub timeout: Duration,
     /// Maximum local or remote list size.
@@ -33,6 +35,7 @@ impl Default for PolicyPathLoadOptions {
             base_dir: PathBuf::from("."),
             cache_dir: remote_cache::default_cache_root().join("policy-path"),
             force_refresh: false,
+            allow_stale_on_error: true,
             timeout: Duration::from_secs(30),
             max_bytes: RemoteCacheOptions::default().max_bytes,
         }
@@ -190,6 +193,7 @@ pub async fn load_policy_path_text(
     let remote_opts = RemoteCacheOptions {
         cache_dir: opts.cache_dir.clone(),
         force_refresh: opts.force_refresh,
+        allow_stale_on_error: opts.allow_stale_on_error,
         timeout: opts.timeout,
         max_bytes: opts.max_bytes,
         ..Default::default()

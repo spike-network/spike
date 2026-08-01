@@ -21,6 +21,34 @@ const STATUS_BODY: &str = r#"{
   "dns_servers": ["1.1.1.1:53"]
 }"#;
 
+const STATUS_WITH_REFRESH_BODY: &str = r#"{
+  "schema_version": 1,
+  "ok": true,
+  "profile": "/etc/spike/profile.conf",
+  "loaded_at_unix": 1775030400,
+  "groups": 2,
+  "leaves": 4,
+  "rules": 6,
+  "geoip_loaded": false,
+  "dns_servers": ["1.1.1.1:53"],
+  "provider_refresh": {
+    "enabled": true,
+    "policy_providers": 2,
+    "ruleset_providers": 1,
+    "interval_seconds": 3600,
+    "next_attempt_unix": 1775034000,
+    "refreshing": false,
+    "backoff_seconds": 30,
+    "last_attempt_unix": 1775030400,
+    "last_success_unix": 1775030300,
+    "last_result": "error",
+    "attempts_total": 5,
+    "successes_total": 4,
+    "failures_total": 1,
+    "consecutive_failures": 1
+  }
+}"#;
+
 struct MockApi {
     base_url: String,
     request: Receiver<String>,
@@ -227,7 +255,7 @@ fn status_queries_the_real_authenticated_runtime_endpoint() {
 
 #[test]
 fn status_supports_basic_auth_and_text_output() {
-    let server = MockApi::start("200 OK", STATUS_BODY);
+    let server = MockApi::start("200 OK", STATUS_WITH_REFRESH_BODY);
     let output = spike(&[
         "status",
         "--api-url",
@@ -243,6 +271,32 @@ fn status_supports_basic_auth_and_text_output() {
         "{text}"
     );
     assert!(text.contains("dns_servers: 1.1.1.1:53\n"), "{text}");
+    assert!(
+        text.contains("provider_refresh: enabled policy=2 ruleset=1 refreshing=false\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "provider_refresh_metrics: attempts=5 successes=4 failures=1 consecutive_failures=1\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("provider_refresh_backoff_seconds: 30\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("provider_refresh_last_result: error\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("provider_refresh_last_attempt_unix: 1775030400\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("provider_refresh_last_success_unix: 1775030300\n"),
+        "{text}"
+    );
 
     let request = server.finish();
     assert!(
