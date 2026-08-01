@@ -223,13 +223,12 @@ impl HostList {
     }
 
     pub fn matches(&self, host: &str, port: u16) -> bool {
-        let mut matched = false;
         for e in &self.entries {
             if e.matches_host_port(host, port) {
-                matched = !e.exclude;
+                return !e.exclude;
             }
         }
-        matched
+        false
     }
 
     pub fn is_empty(&self) -> bool {
