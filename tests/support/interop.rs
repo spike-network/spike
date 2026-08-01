@@ -221,6 +221,7 @@ pub struct DockerServiceSpec {
     command: Vec<String>,
     network: Option<String>,
     network_aliases: Vec<String>,
+    extra_hosts: Vec<(String, String)>,
 }
 
 impl DockerServiceSpec {
@@ -234,6 +235,7 @@ impl DockerServiceSpec {
             command: Vec::new(),
             network: None,
             network_aliases: Vec::new(),
+            extra_hosts: Vec::new(),
         }
     }
 
@@ -274,6 +276,11 @@ impl DockerServiceSpec {
         self.network_aliases.push(alias.into());
         self
     }
+
+    pub fn extra_host(mut self, hostname: impl Into<String>, address: impl Into<String>) -> Self {
+        self.extra_hosts.push((hostname.into(), address.into()));
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -306,6 +313,12 @@ impl DockerService {
                 .iter()
                 .all(|alias| !alias.trim().is_empty()),
             "interop service has an empty network alias"
+        );
+        ensure!(
+            spec.extra_hosts.iter().all(|(hostname, address)| {
+                !hostname.trim().is_empty() && !address.trim().is_empty()
+            }),
+            "interop service has an empty extra-host value"
         );
         validate_digest_reference(&spec.image.reference)?;
         ensure_docker_image(&spec.image)?;
@@ -348,6 +361,9 @@ impl DockerService {
         }
         for (name, value) in &spec.environment {
             command.args(["--env", &format!("{name}={value}")]);
+        }
+        for (hostname, address) in &spec.extra_hosts {
+            command.args(["--add-host", &format!("{hostname}:{address}")]);
         }
         for (host, container) in &spec.read_only_mounts {
             let host = host

@@ -9,7 +9,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const MAX_PAYLOAD: usize = 0x3FFF;
 const MAX_PAYLOAD_2022: usize = 0xFFFF;
@@ -113,8 +113,6 @@ async fn dial_ss_aead2017_over(
 
     let subkey = hkdf_sha1_ss(&master, &salt, method.key_len())?;
     let mut enc = AeadCipher::new(method, &subkey)?;
-    let dec = AeadCipher::new(method, &subkey)?;
-
     let addr = encode_addr(target_host, target_port)?;
     let first = encrypt_chunk(&mut enc, &addr, MAX_PAYLOAD)?;
     stream.write_all(&first).await?;
@@ -122,17 +120,18 @@ async fn dial_ss_aead2017_over(
     Ok(AnyStream::new(SsStream {
         stream,
         enc,
-        dec,
+        dec: SsDecryptor::Aead2017Pending {
+            method,
+            master,
+            salt_len: method.salt_len(),
+        },
         max_payload: MAX_PAYLOAD,
         rx_raw: Vec::new(),
         pending_payload_len: None,
         plain: Vec::new(),
         plain_pos: 0,
         tx_cipher: Vec::new(),
-        // 2017: no special response header
-        resp_header_pending: false,
-        request_salt: Vec::new(),
-        salt_len: 0,
+        tx_accepted: 0,
     }))
 }
 
@@ -183,67 +182,25 @@ async fn dial_ss2022_over(
     first.extend_from_slice(&enc_var);
     stream.write_all(&first).await?;
 
-    // Response: salt + fixed header (type, ts, request_salt, length)
-    let mut resp_salt = vec![0u8; salt_len];
-    stream.read_exact(&mut resp_salt).await?;
-    let resp_subkey = blake3_session_subkey(&psk, &resp_salt);
-    let resp_key = &resp_subkey[..method.key_len()];
-    let mut dec = AeadCipher::new(method, resp_key)?;
-
-    let fixed_pt_len = 1 + 8 + salt_len + 2;
-    let mut enc_resp_hdr = vec![0u8; fixed_pt_len + TAG_LEN];
-    stream.read_exact(&mut enc_resp_hdr).await?;
-    let n = dec.next_nonce();
-    let resp_hdr = dec
-        .open(n, &enc_resp_hdr)
-        .context("ss2022 response header decrypt")?;
-    if resp_hdr.len() != fixed_pt_len || resp_hdr[0] != 1 {
-        bail!("ss2022 bad response header type");
-    }
-    let echo_salt = &resp_hdr[9..9 + salt_len];
-    if echo_salt != salt.as_slice() {
-        bail!("ss2022 response salt mismatch");
-    }
-    let first_plen =
-        u16::from_be_bytes([resp_hdr[9 + salt_len], resp_hdr[9 + salt_len + 1]]) as usize;
-
-    // First payload chunk follows immediately (length from header)
-    let mut first_ct = vec![0u8; first_plen + TAG_LEN];
-    if first_plen > 0 {
-        stream.read_exact(&mut first_ct).await?;
-        let n = dec.next_nonce();
-        let first_pt = dec.open(n, &first_ct).context("ss2022 first payload")?;
-        // May be empty or leftover; stash as plain
-        Ok(AnyStream::new(SsStream {
-            stream,
-            enc,
-            dec,
-            max_payload: MAX_PAYLOAD_2022,
-            rx_raw: Vec::new(),
-            pending_payload_len: None,
-            plain: first_pt,
-            plain_pos: 0,
-            tx_cipher: Vec::new(),
-            resp_header_pending: false,
+    // A 2022 response header is sent together with the first target payload.
+    // Defer reading it until the caller has had a chance to write client data;
+    // otherwise client-first protocols such as HTTP deadlock during dial.
+    Ok(AnyStream::new(SsStream {
+        stream,
+        enc,
+        dec: SsDecryptor::Aead2022Pending {
+            method,
+            psk,
             request_salt: salt,
-            salt_len,
-        }))
-    } else {
-        Ok(AnyStream::new(SsStream {
-            stream,
-            enc,
-            dec,
-            max_payload: MAX_PAYLOAD_2022,
-            rx_raw: Vec::new(),
-            pending_payload_len: None,
-            plain: Vec::new(),
-            plain_pos: 0,
-            tx_cipher: Vec::new(),
-            resp_header_pending: false,
-            request_salt: salt,
-            salt_len,
-        }))
-    }
+        },
+        max_payload: MAX_PAYLOAD_2022,
+        rx_raw: Vec::new(),
+        pending_payload_len: None,
+        plain: Vec::new(),
+        plain_pos: 0,
+        tx_cipher: Vec::new(),
+        tx_accepted: 0,
+    }))
 }
 
 fn decode_ss2022_psk(password: &str, key_len: usize) -> Result<Vec<u8>> {
@@ -332,7 +289,7 @@ fn b64_decode(input: &str) -> Result<Vec<u8>> {
 struct SsStream {
     stream: AnyStream,
     enc: AeadCipher,
-    dec: AeadCipher,
+    dec: SsDecryptor,
     max_payload: usize,
     /// Undecrypted bytes from TCP.
     rx_raw: Vec<u8>,
@@ -342,17 +299,137 @@ struct SsStream {
     plain_pos: usize,
     /// Ciphertext waiting to be written to TCP.
     tx_cipher: Vec<u8>,
-    /// Unused flags kept for 2022 bookkeeping.
-    #[allow(dead_code)]
-    resp_header_pending: bool,
-    #[allow(dead_code)]
-    request_salt: Vec<u8>,
-    #[allow(dead_code)]
-    salt_len: usize,
+    /// Plaintext length accepted by a write that is still flushing ciphertext.
+    tx_accepted: usize,
+}
+
+enum SsDecryptor {
+    Aead2017Pending {
+        method: SsMethod,
+        master: Vec<u8>,
+        salt_len: usize,
+    },
+    Aead2022Pending {
+        method: SsMethod,
+        psk: Vec<u8>,
+        request_salt: Vec<u8>,
+    },
+    Ready(Box<AeadCipher>),
+}
+
+impl SsDecryptor {
+    fn initialize(
+        &mut self,
+        rx_raw: &mut Vec<u8>,
+        pending_payload_len: &mut Option<usize>,
+        max_payload: usize,
+    ) -> io::Result<bool> {
+        match self {
+            Self::Aead2017Pending {
+                method,
+                master,
+                salt_len,
+            } => {
+                if rx_raw.len() < *salt_len {
+                    return Ok(false);
+                }
+                let salt: Vec<u8> = rx_raw.drain(..*salt_len).collect();
+                let subkey = hkdf_sha1_ss(master, &salt, method.key_len()).map_err(invalid_data)?;
+                let cipher = AeadCipher::new(*method, &subkey).map_err(invalid_data)?;
+                *self = Self::Ready(Box::new(cipher));
+                Ok(true)
+            }
+            Self::Aead2022Pending {
+                method,
+                psk,
+                request_salt,
+            } => {
+                let salt_len = method.salt_len();
+                let fixed_plain_len = 1 + 8 + salt_len + 2;
+                let wire_len = salt_len + fixed_plain_len + TAG_LEN;
+                if rx_raw.len() < wire_len {
+                    return Ok(false);
+                }
+
+                let response_salt: Vec<u8> = rx_raw.drain(..salt_len).collect();
+                let encrypted_header: Vec<u8> = rx_raw.drain(..fixed_plain_len + TAG_LEN).collect();
+                let subkey = blake3_session_subkey(psk, &response_salt);
+                let mut cipher =
+                    AeadCipher::new(*method, &subkey[..method.key_len()]).map_err(invalid_data)?;
+                let nonce = cipher.next_nonce();
+                let header = cipher
+                    .open(nonce, &encrypted_header)
+                    .map_err(invalid_data)?;
+                if header.len() != fixed_plain_len || header[0] != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ss2022 bad response header type",
+                    ));
+                }
+                validate_ss2022_timestamp(&header[1..9])?;
+                if header[9..9 + salt_len] != *request_salt {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ss2022 response salt mismatch",
+                    ));
+                }
+                let payload_len =
+                    u16::from_be_bytes([header[9 + salt_len], header[10 + salt_len]]) as usize;
+                if payload_len > max_payload {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ss2022 response payload length too large",
+                    ));
+                }
+                *pending_payload_len = Some(payload_len + TAG_LEN);
+                *self = Self::Ready(Box::new(cipher));
+                Ok(true)
+            }
+            Self::Ready(_) => Ok(true),
+        }
+    }
+
+    fn ready_mut(&mut self) -> io::Result<&mut AeadCipher> {
+        match self {
+            Self::Ready(cipher) => Ok(cipher.as_mut()),
+            Self::Aead2017Pending { .. } | Self::Aead2022Pending { .. } => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ss response cipher is not initialized",
+            )),
+        }
+    }
+}
+
+fn invalid_data(error: anyhow::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+fn validate_ss2022_timestamp(bytes: &[u8]) -> io::Result<()> {
+    let timestamp = u64::from_be_bytes(bytes.try_into().map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "ss2022 bad response timestamp")
+    })?);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .as_secs();
+    if now.abs_diff(timestamp) > 30 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ss2022 stale response timestamp",
+        ));
+    }
+    Ok(())
 }
 
 impl SsStream {
     fn pump_decrypt(&mut self) -> io::Result<()> {
+        if !self.dec.initialize(
+            &mut self.rx_raw,
+            &mut self.pending_payload_len,
+            self.max_payload,
+        )? {
+            return Ok(());
+        }
         loop {
             if let Some(need) = self.pending_payload_len {
                 if self.rx_raw.len() < need {
@@ -360,9 +437,9 @@ impl SsStream {
                 }
                 let body: Vec<u8> = self.rx_raw.drain(..need).collect();
                 self.pending_payload_len = None;
-                let n = self.dec.next_nonce();
-                let pt = self
-                    .dec
+                let dec = self.dec.ready_mut()?;
+                let n = dec.next_nonce();
+                let pt = dec
                     .open(n, &body)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 self.plain.extend_from_slice(&pt);
@@ -374,9 +451,9 @@ impl SsStream {
                 return Ok(());
             }
             let len_ct: Vec<u8> = self.rx_raw.drain(..len_frame).collect();
-            let n = self.dec.next_nonce();
-            let len_pt = self
-                .dec
+            let dec = self.dec.ready_mut()?;
+            let n = dec.next_nonce();
+            let len_pt = dec
                 .open(n, &len_ct)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             if len_pt.len() != 2 {
@@ -475,7 +552,12 @@ impl AsyncWrite for SsStream {
     ) -> Poll<io::Result<usize>> {
         // Backpressure: finish flushing previous ciphertext before accepting more.
         match self.poll_flush_tx(cx) {
-            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Ok(())) => {
+                if self.tx_accepted != 0 {
+                    let accepted = std::mem::take(&mut self.tx_accepted);
+                    return Poll::Ready(Ok(accepted));
+                }
+            }
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
         }
@@ -497,9 +579,16 @@ impl AsyncWrite for SsStream {
             offset = end;
         }
 
-        // Best-effort flush; plaintext already accepted.
+        // Do not report the plaintext as accepted until all corresponding
+        // ciphertext has been handed to the transport. Otherwise a pending
+        // transport write can remain buffered forever when the caller has no
+        // more plaintext to provide.
         match self.poll_flush_tx(cx) {
-            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
+            Poll::Pending => {
+                self.tx_accepted = buf.len();
+                Poll::Pending
+            }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
@@ -1027,6 +1116,7 @@ pub fn open_aead2017_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn method_parse() {
@@ -1054,6 +1144,114 @@ mod tests {
         let n1 = dec.next_nonce();
         let out = dec.open(n1, body).unwrap();
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn aead2017_response_uses_server_salt() {
+        let method = SsMethod::Aes128Gcm;
+        let password = "interop-password";
+        let master = evp_bytes_to_key(password.as_bytes(), method.key_len());
+        let response_salt = vec![0x5au8; method.salt_len()];
+        let response_key = hkdf_sha1_ss(&master, &response_salt, method.key_len()).unwrap();
+        let mut response_cipher = AeadCipher::new(method, &response_key).unwrap();
+        let response =
+            encrypt_chunk(&mut response_cipher, b"reference-response", MAX_PAYLOAD).unwrap();
+        let (transport, _peer) = tokio::io::duplex(64);
+        let mut stream = SsStream {
+            stream: AnyStream::new(transport),
+            enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+            dec: SsDecryptor::Aead2017Pending {
+                method,
+                master,
+                salt_len: method.salt_len(),
+            },
+            max_payload: MAX_PAYLOAD,
+            rx_raw: [response_salt, response].concat(),
+            pending_payload_len: None,
+            plain: Vec::new(),
+            plain_pos: 0,
+            tx_cipher: Vec::new(),
+            tx_accepted: 0,
+        };
+
+        stream.pump_decrypt().unwrap();
+        assert_eq!(stream.plain, b"reference-response");
+    }
+
+    #[test]
+    fn ss2022_response_initializes_lazily_after_client_write() {
+        let method = SsMethod::Blake3Aes128Gcm;
+        let psk = vec![0u8; method.key_len()];
+        let request_salt = vec![0x11u8; method.salt_len()];
+        let response_salt = vec![0x22u8; method.salt_len()];
+        let response_key = blake3_session_subkey(&psk, &response_salt);
+        let mut response_cipher =
+            AeadCipher::new(method, &response_key[..method.key_len()]).unwrap();
+        let payload = b"reference-response";
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut header = Vec::new();
+        header.push(1);
+        header.extend_from_slice(&timestamp.to_be_bytes());
+        header.extend_from_slice(&request_salt);
+        header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        let header_nonce = response_cipher.next_nonce();
+        let encrypted_header = response_cipher.seal(header_nonce, &header).unwrap();
+        let payload_nonce = response_cipher.next_nonce();
+        let encrypted_payload = response_cipher.seal(payload_nonce, payload).unwrap();
+        let (transport, _peer) = tokio::io::duplex(64);
+        let mut stream = SsStream {
+            stream: AnyStream::new(transport),
+            enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+            dec: SsDecryptor::Aead2022Pending {
+                method,
+                psk,
+                request_salt,
+            },
+            max_payload: MAX_PAYLOAD_2022,
+            rx_raw: [response_salt, encrypted_header, encrypted_payload].concat(),
+            pending_payload_len: None,
+            plain: Vec::new(),
+            plain_pos: 0,
+            tx_cipher: Vec::new(),
+            tx_accepted: 0,
+        };
+
+        stream.pump_decrypt().unwrap();
+        assert_eq!(stream.plain, payload);
+    }
+
+    #[tokio::test]
+    async fn write_waits_until_ciphertext_reaches_the_transport() {
+        let method = SsMethod::Aes128Gcm;
+        let (transport, mut peer) = tokio::io::duplex(1);
+        let mut stream = SsStream {
+            stream: AnyStream::new(transport),
+            enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+            dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+            max_payload: MAX_PAYLOAD,
+            rx_raw: Vec::new(),
+            pending_payload_len: None,
+            plain: Vec::new(),
+            plain_pos: 0,
+            tx_cipher: Vec::new(),
+            tx_accepted: 0,
+        };
+        let writer = tokio::spawn(async move {
+            stream.write_all(b"x").await.unwrap();
+        });
+
+        let mut wire = vec![0u8; LEN_SIZE + TAG_LEN + 1 + TAG_LEN];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            peer.read_exact(&mut wire),
+        )
+        .await
+        .expect("ciphertext flush stalled")
+        .unwrap();
+        writer.await.unwrap();
     }
 
     #[test]

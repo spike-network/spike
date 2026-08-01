@@ -17,6 +17,7 @@ path = "src/main.rs"
 default = []
 interop-tests = []
 interop-standard-proxy = ["interop-tests"]
+interop-shadowsocks = ["interop-tests"]
 
 [dependencies]
 anyhow = "1"

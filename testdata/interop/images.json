@@ -10,6 +10,16 @@
       "version": "3.2.6",
       "platform": "linux/amd64",
       "reference": "docker.io/gogost/gost:3.2.6@sha256:d0256552878ff6c0ffddae16236aa0a61c27b8311263c1a48cbe3128cf1e0af7"
+    },
+    "shadowsocks-rust": {
+      "version": "v1.24.0",
+      "platform": "linux/amd64",
+      "reference": "ghcr.io/shadowsocks/ssserver-rust:v1.24.0@sha256:b450e1a60b2f308e74a1d4c7863df6c31a1815d046fc32b35fdf94e2f6fb30a9"
+    },
+    "simple-obfs": {
+      "version": "0.0.2",
+      "platform": "linux/amd64",
+      "reference": "docker.io/liaohuqiu/simple-obfs:0.0.2@sha256:42fbe959637ded62b9f6a6ee92d3cf9dabb15aa6b4b94bf7d32ef2bd0ced7932"
     }
   }
 }
