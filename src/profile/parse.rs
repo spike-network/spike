@@ -91,6 +91,10 @@ pub fn parse_file(path: impl AsRef<Path>, options: &ParseOptions) -> Result<Prof
         expanded: Vec::new(),
         stack: HashSet::new(),
     };
+    // Seed the cycle-detection stack with the entry file
+    if let Ok(canon) = path.canonicalize() {
+        ctx.stack.insert(canon);
+    }
     let mut profile = ctx.parse_document(&text, path, 0)?;
     profile.path = Some(path.to_path_buf());
     Ok(profile)
@@ -277,6 +281,22 @@ impl Context {
             let resolved = resolve_include_path(&self.base_dir, parent_file, path_str);
             let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
 
+            // Confine includes to the base directory tree
+            let base_canonical = self
+                .base_dir
+                .canonicalize()
+                .unwrap_or_else(|_| self.base_dir.clone());
+            if !canonical.starts_with(&base_canonical) {
+                return Err(ParseError::at(
+                    parent_file,
+                    line_no,
+                    format!(
+                        "include escapes base directory: {}",
+                        resolved.display()
+                    ),
+                ));
+            }
+
             if self.stack.contains(&canonical) {
                 return Err(ParseError::at(
                     parent_file,
@@ -311,10 +331,6 @@ impl Context {
                 if inc_sec.name.eq_ignore_ascii_case(&section.name) && inc_sec.arg == section.arg {
                     section.entries.extend(inc_sec.entries);
                     matched = true;
-                } else if inc_sec.name.eq_ignore_ascii_case(&section.name) {
-                    // Same section type, merge even if arg differs slightly — be strict on arg
-                    section.entries.extend(inc_sec.entries);
-                    matched = true;
                 }
             }
             // Module meta from includes is ignored for section merge.
@@ -347,19 +363,20 @@ fn looks_like_url(s: &str) -> bool {
 fn resolve_include_path(base_dir: &Path, parent_file: &Path, path_str: &str) -> PathBuf {
     let p = Path::new(path_str);
     if p.is_absolute() {
-        return p.to_path_buf();
+        // Confine absolute paths to base_dir
+        return base_dir.join(p.strip_prefix("/").unwrap_or(p));
     }
     // Prefer relative to parent file's directory
-    if let Some(parent) = parent_file.parent() {
+    let candidate = if let Some(parent) = parent_file.parent() {
         if parent.as_os_str().is_empty() || parent_file == Path::new("<string>") {
-            return base_dir.join(p);
+            base_dir.join(p)
+        } else {
+            parent.join(p)
         }
-        let candidate = parent.join(p);
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    base_dir.join(p)
+    } else {
+        base_dir.join(p)
+    };
+    candidate
 }
 
 fn parse_section_header(trimmed: &str) -> Option<String> {
