@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "images": {
+    "nginx-smoke": {
+      "version": "1.27.5-alpine",
+      "platform": "linux/amd64",
+      "reference": "docker.io/library/nginx:1.27.5-alpine@sha256:297103a3c691cdcf92468fe0a3000e14399530c42a3d6a9ec4b4fc0b2442a4bb"
+    }
+  }
+}

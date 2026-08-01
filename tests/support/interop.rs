@@ -1,0 +1,504 @@
+#![allow(dead_code)]
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const MANIFEST_SCHEMA_VERSION: u32 = 1;
+const RUN_LABEL: &str = "org.spike.interop.run";
+const SERVICE_LABEL: &str = "org.spike.interop.service";
+static SERVICE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Deserialize)]
+struct ImageManifest {
+    schema_version: u32,
+    images: BTreeMap<String, ManifestImage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestImage {
+    version: String,
+    platform: String,
+    reference: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceImage {
+    pub name: String,
+    pub version: String,
+    pub platform: String,
+    pub reference: String,
+}
+
+pub fn reference_image(name: &str) -> Result<ReferenceImage> {
+    let manifest = load_image_manifest()?;
+    let image = manifest
+        .images
+        .get(name)
+        .with_context(|| format!("unknown interop reference image `{name}`"))?;
+    validate_digest_reference(&image.reference)?;
+    Ok(ReferenceImage {
+        name: name.to_string(),
+        version: image.version.clone(),
+        platform: image.platform.clone(),
+        reference: image.reference.clone(),
+    })
+}
+
+pub fn all_reference_images() -> Result<Vec<ReferenceImage>> {
+    let manifest = load_image_manifest()?;
+    manifest
+        .images
+        .into_iter()
+        .map(|(name, image)| {
+            validate_digest_reference(&image.reference)?;
+            Ok(ReferenceImage {
+                name,
+                version: image.version,
+                platform: image.platform,
+                reference: image.reference,
+            })
+        })
+        .collect()
+}
+
+fn load_image_manifest() -> Result<ImageManifest> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/interop/images.json");
+    let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let manifest: ImageManifest =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    ensure!(
+        manifest.schema_version == MANIFEST_SCHEMA_VERSION,
+        "unsupported interop image manifest schema {}",
+        manifest.schema_version
+    );
+    Ok(manifest)
+}
+
+fn validate_digest_reference(reference: &str) -> Result<()> {
+    let Some((tagged_image, digest)) = reference.split_once("@sha256:") else {
+        bail!("interop image must be pinned by sha256 digest: `{reference}`");
+    };
+    ensure!(
+        tagged_image
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.contains(':')),
+        "interop image must retain a human-readable version tag: `{reference}`"
+    );
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "interop image has an invalid sha256 digest: `{reference}`"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+impl Transport {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PublishedPort {
+    pub container: u16,
+    pub transport: Transport,
+}
+
+impl PublishedPort {
+    pub const fn tcp(container: u16) -> Self {
+        Self {
+            container,
+            transport: Transport::Tcp,
+        }
+    }
+
+    pub const fn udp(container: u16) -> Self {
+        Self {
+            container,
+            transport: Transport::Udp,
+        }
+    }
+
+    fn docker_key(self) -> String {
+        format!("{}/{}", self.container, self.transport.as_str())
+    }
+}
+
+#[derive(Debug)]
+pub struct DockerServiceSpec {
+    name: String,
+    image: ReferenceImage,
+    ports: Vec<PublishedPort>,
+    environment: Vec<(String, String)>,
+    read_only_mounts: Vec<(PathBuf, String)>,
+    command: Vec<String>,
+}
+
+impl DockerServiceSpec {
+    pub fn new(name: impl Into<String>, image: ReferenceImage) -> Self {
+        Self {
+            name: name.into(),
+            image,
+            ports: Vec::new(),
+            environment: Vec::new(),
+            read_only_mounts: Vec::new(),
+            command: Vec::new(),
+        }
+    }
+
+    pub fn publish(mut self, port: PublishedPort) -> Self {
+        self.ports.push(port);
+        self
+    }
+
+    pub fn environment(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.environment.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn mount_read_only(
+        mut self,
+        host: impl Into<PathBuf>,
+        container: impl Into<String>,
+    ) -> Self {
+        self.read_only_mounts.push((host.into(), container.into()));
+        self
+    }
+
+    pub fn command<I, S>(mut self, command: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.command = command.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+#[derive(Debug)]
+pub struct DockerService {
+    name: String,
+    image: ReferenceImage,
+    container_id: String,
+    ports: BTreeMap<PublishedPort, u16>,
+    log_path: PathBuf,
+    logs_captured: bool,
+    removed: bool,
+}
+
+impl DockerService {
+    pub fn start(spec: DockerServiceSpec) -> Result<Self> {
+        ensure!(
+            !spec.name.trim().is_empty(),
+            "interop service name is empty"
+        );
+        ensure!(
+            !spec.ports.is_empty(),
+            "interop service has no published ports"
+        );
+        validate_digest_reference(&spec.image.reference)?;
+        ensure_docker_image(&spec.image)?;
+
+        let run_id = interop_run_id();
+        let sequence = SERVICE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let container_name =
+            sanitize_name(&format!("spike-interop-{run_id}-{}-{sequence}", spec.name));
+        let log_dir = interop_log_dir();
+        fs::create_dir_all(&log_dir)
+            .with_context(|| format!("create interop log directory {}", log_dir.display()))?;
+        let log_path = log_dir.join(format!("{container_name}.log"));
+
+        let mut command = Command::new("docker");
+        command.args([
+            "run",
+            "--detach",
+            "--pull",
+            "never",
+            "--name",
+            &container_name,
+            "--platform",
+            &spec.image.platform,
+            "--label",
+            &format!("{RUN_LABEL}={run_id}"),
+            "--label",
+            &format!("{SERVICE_LABEL}={}", spec.name),
+        ]);
+        for port in &spec.ports {
+            command.args([
+                "--publish",
+                &format!("127.0.0.1::{}/{}", port.container, port.transport.as_str()),
+            ]);
+        }
+        for (name, value) in &spec.environment {
+            command.args(["--env", &format!("{name}={value}")]);
+        }
+        for (host, container) in &spec.read_only_mounts {
+            let host = host
+                .canonicalize()
+                .with_context(|| format!("canonicalize interop mount {}", host.display()))?;
+            command.args([
+                "--mount",
+                &format!("type=bind,src={},dst={container},readonly", host.display()),
+            ]);
+        }
+        command.arg(&spec.image.reference).args(&spec.command);
+
+        let output = command.output().context("run Docker reference service")?;
+        ensure_command_success("docker run", &output)?;
+        let container_id = String::from_utf8(output.stdout)
+            .context("Docker returned a non-UTF-8 container id")?
+            .trim()
+            .to_string();
+        ensure!(
+            !container_id.is_empty(),
+            "Docker returned an empty container id"
+        );
+
+        let mut service = Self {
+            name: spec.name,
+            image: spec.image,
+            container_id,
+            ports: BTreeMap::new(),
+            log_path,
+            logs_captured: false,
+            removed: false,
+        };
+        for port in spec.ports {
+            let host_port = service.resolve_host_port(port)?;
+            service.ports.insert(port, host_port);
+        }
+        Ok(service)
+    }
+
+    pub fn container_id(&self) -> &str {
+        &self.container_id
+    }
+
+    pub fn host_port(&self, port: PublishedPort) -> Result<u16> {
+        self.ports
+            .get(&port)
+            .copied()
+            .with_context(|| format!("service `{}` does not publish {port:?}", self.name))
+    }
+
+    pub fn wait_for_tcp(&self, container_port: u16, timeout: Duration) -> Result<SocketAddr> {
+        let host_port = self.host_port(PublishedPort::tcp(container_port))?;
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, host_port));
+        let deadline = Instant::now() + timeout;
+        loop {
+            if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+                return Ok(address);
+            }
+            ensure!(
+                self.is_running()?,
+                "interop service `{}` exited before TCP {} became ready",
+                self.name,
+                container_port
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for `{}` on {address}",
+                self.name
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn stop(mut self) -> Result<PathBuf> {
+        let log_result = self.capture_logs();
+        let remove_result = self.remove_container();
+        log_result?;
+        remove_result?;
+        Ok(self.log_path.clone())
+    }
+
+    fn resolve_host_port(&self, port: PublishedPort) -> Result<u16> {
+        let key = port.docker_key();
+        let output = docker_output(["port", self.container_id.as_str(), key.as_str()])?;
+        ensure_command_success("docker port", &output)?;
+        let mappings =
+            String::from_utf8(output.stdout).context("docker port output is not UTF-8")?;
+        let mapping = mappings
+            .lines()
+            .find(|line| line.starts_with("127.0.0.1:"))
+            .or_else(|| mappings.lines().next())
+            .context("docker port returned no mappings")?;
+        let (_, host_port) = mapping
+            .rsplit_once(':')
+            .with_context(|| format!("unexpected docker port mapping `{mapping}`"))?;
+        host_port
+            .parse()
+            .with_context(|| format!("invalid host port in `{mapping}`"))
+    }
+
+    fn is_running(&self) -> Result<bool> {
+        let output = docker_output([
+            "inspect",
+            "--format",
+            "{{.State.Running}}",
+            self.container_id.as_str(),
+        ])?;
+        ensure_command_success("docker inspect", &output)?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
+    }
+
+    fn capture_logs(&mut self) -> Result<()> {
+        if self.logs_captured {
+            return Ok(());
+        }
+        let logs = docker_output(["logs", "--timestamps", self.container_id.as_str()])?;
+        let inspect = docker_output([
+            "inspect",
+            "--format",
+            "{{json .State}}",
+            self.container_id.as_str(),
+        ])?;
+        let ports = self
+            .ports
+            .iter()
+            .map(|(container, host)| format!("{container:?}=127.0.0.1:{host}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = format!(
+            "service={}\nimage={}\nversion={}\nplatform={}\ncontainer={}\nports={}\n\n--- state ---\n{}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            self.name,
+            self.image.reference,
+            self.image.version,
+            self.image.platform,
+            self.container_id,
+            ports,
+            String::from_utf8_lossy(&inspect.stdout),
+            String::from_utf8_lossy(&logs.stdout),
+            String::from_utf8_lossy(&logs.stderr),
+        );
+        fs::write(&self.log_path, body)
+            .with_context(|| format!("write interop log {}", self.log_path.display()))?;
+        self.logs_captured = true;
+        Ok(())
+    }
+
+    fn remove_container(&mut self) -> Result<()> {
+        if self.removed {
+            return Ok(());
+        }
+        let output = docker_output(["rm", "--force", self.container_id.as_str()])?;
+        ensure_command_success("docker rm --force", &output)?;
+        self.removed = true;
+        Ok(())
+    }
+}
+
+impl Drop for DockerService {
+    fn drop(&mut self) {
+        let _ = self.capture_logs();
+        let _ = self.remove_container();
+    }
+}
+
+fn ensure_docker_image(image: &ReferenceImage) -> Result<()> {
+    let version = docker_output(["version", "--format", "{{.Server.Version}}"])
+        .context("Docker is required for interop tests")?;
+    ensure_command_success("docker version", &version)?;
+
+    let inspect = docker_output(["image", "inspect", image.reference.as_str()])?;
+    if inspect.status.success() {
+        return Ok(());
+    }
+    ensure!(
+        std::env::var("SPIKE_INTEROP_ALLOW_PULL").as_deref() == Ok("1"),
+        "reference image `{}` is not local; pull it explicitly or set SPIKE_INTEROP_ALLOW_PULL=1 in the dedicated interop job",
+        image.reference
+    );
+    let pull = docker_output(["pull", image.reference.as_str()])?;
+    ensure_command_success("docker pull", &pull)
+}
+
+fn docker_output<I, S>(args: I) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    Command::new("docker")
+        .args(args)
+        .output()
+        .context("execute Docker CLI")
+}
+
+fn ensure_command_success(operation: &str, output: &Output) -> Result<()> {
+    ensure!(
+        output.status.success(),
+        "{operation} failed ({}): {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn interop_run_id() -> String {
+    std::env::var("SPIKE_INTEROP_RUN_ID")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| sanitize_name(&value))
+        .unwrap_or_else(|| format!("local-{}", std::process::id()))
+}
+
+fn interop_log_dir() -> PathBuf {
+    std::env::var_os("SPIKE_INTEROP_LOG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/interop-logs"))
+}
+
+fn sanitize_name(value: &str) -> String {
+    let mut sanitized = value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+                character.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    sanitized.truncate(120);
+    sanitized.trim_matches(['.', '-', '_']).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_references_are_required() {
+        assert!(validate_digest_reference("nginx:latest").is_err());
+        assert!(validate_digest_reference("nginx@sha256:abcd").is_err());
+        assert!(
+            validate_digest_reference(
+                "nginx:1.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn names_are_safe_for_docker() {
+        assert_eq!(sanitize_name("GHA / HTTP Proxy #1"), "gha---http-proxy--1");
+    }
+}

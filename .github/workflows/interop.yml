@@ -1,0 +1,60 @@
+name: Interoperability
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  harness:
+    name: Reference-server harness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SPIKE_INTEROP_ALLOW_PULL: "1"
+      SPIKE_INTEROP_LOG_DIR: target/interop-logs
+      SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Validate pinned reference inventory
+        run: cargo test --features interop-tests --test interop_harness
+
+      - name: Run reference-server harness smoke test
+        run: >-
+          cargo test --features interop-tests --test interop_harness
+          docker_harness_allocates_ports_captures_logs_and_cleans_up
+          -- --ignored --exact --nocapture
+
+      - name: Remove leaked interop containers
+        if: always()
+        shell: bash
+        run: |
+          containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${containers}" ]]; then
+            docker rm --force ${containers}
+          fi
+
+      - name: Upload interop service logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: interop-harness-logs
+          path: target/interop-logs
+          if-no-files-found: warn
+          retention-days: 7

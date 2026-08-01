@@ -13,6 +13,10 @@ categories = ["command-line-utilities", "network-programming"]
 name = "spike"
 path = "src/main.rs"
 
+[features]
+default = []
+interop-tests = []
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
