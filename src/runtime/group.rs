@@ -887,7 +887,9 @@ pub fn sticky_index(host: &str, n: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{ParseOptions, parse_str};
+    use crate::profile::{BUILTIN_REJECT_POLICIES, ParseOptions, parse_str};
+    use crate::runtime::router::{RequestMeta, Router};
+    use std::path::PathBuf;
     use tokio::net::TcpListener;
 
     fn engine_from_profile(source: &str) -> Arc<PolicyEngine> {
@@ -949,6 +951,47 @@ G = select, REJECT, DIRECT
             Err(err) => err,
         };
         assert!(format!("{err:#}").contains("selected member `REJECT`"));
+    }
+
+    #[tokio::test]
+    async fn every_builtin_reject_is_terminal_from_rules_and_groups() {
+        let members = BUILTIN_REJECT_POLICIES.join(", ");
+        let rules = BUILTIN_REJECT_POLICIES
+            .iter()
+            .enumerate()
+            .map(|(index, policy)| format!("DOMAIN,reject-{index}.test,{policy}\n"))
+            .collect::<String>();
+        let profile = parse_str(
+            &format!("[Proxy Group]\nRejects = select, {members}\n[Rule]\n{rules}FINAL,DIRECT\n"),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let router = Router::from_profile(&profile, PathBuf::from("."));
+        let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+
+        for (index, expected) in BUILTIN_REJECT_POLICIES.iter().enumerate() {
+            let policy = router.match_policy(&RequestMeta {
+                host: format!("reject-{index}.test"),
+                port: 443,
+                ..Default::default()
+            });
+            assert_eq!(&policy, expected);
+            let error = match engine.dial(&policy, "127.0.0.1", 9).await {
+                Ok(_) => panic!("rule policy `{policy}` did not reject"),
+                Err(error) => error,
+            };
+            assert!(format!("{error:#}").contains("rejected by policy"));
+
+            engine.select_member("Rejects", expected).await.unwrap();
+            let error = match engine.dial("Rejects", "127.0.0.1", 9).await {
+                Ok(_) => panic!("group member `{expected}` did not reject"),
+                Err(error) => error,
+            };
+            assert!(format!("{error:#}").contains("rejected by policy"));
+        }
     }
 
     #[tokio::test]

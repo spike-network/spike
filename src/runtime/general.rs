@@ -662,8 +662,7 @@ impl GeneralSettings {
     }
 
     pub fn is_reject_policy(name: &str) -> bool {
-        let u = name.to_ascii_uppercase();
-        u == "REJECT" || u.starts_with("REJECT-")
+        crate::profile::is_builtin_reject_policy(name)
     }
 
     /// Pre-rule policy override. Returns `Some("DIRECT")` when the host is in

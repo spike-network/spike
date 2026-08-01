@@ -1,6 +1,8 @@
 //! Runtime policy table: leaf outbounds + proxy groups.
 
-use crate::profile::{Entry, Profile, parse_group_body, parse_proxy_body};
+use crate::profile::{
+    BUILTIN_POLICIES, Entry, Profile, is_builtin_reject_policy, parse_group_body, parse_proxy_body,
+};
 use crate::runtime::outbound::Outbound;
 use crate::runtime::remote_cache;
 use crate::runtime::ss::SsMethod;
@@ -69,10 +71,18 @@ pub struct PolicyTable {
 impl PolicyTable {
     pub fn from_profile(profile: &Profile) -> Result<Self> {
         let mut leaves: HashMap<String, LeafPolicy> = HashMap::new();
-        leaves.insert("DIRECT".into(), Outbound::Direct.into());
-        leaves.insert("REJECT".into(), Outbound::Reject.into());
-        leaves.insert("REJECT-DROP".into(), Outbound::Reject.into());
-        leaves.insert("REJECT-TINYGIF".into(), Outbound::Reject.into());
+        for name in BUILTIN_POLICIES {
+            let outbound = if name.eq_ignore_ascii_case("DIRECT") {
+                Outbound::Direct
+            } else if is_builtin_reject_policy(name) {
+                // Surge variants differ in timing/body semantics. Until those
+                // are implemented, every accepted variant rejects identically.
+                Outbound::Reject
+            } else {
+                bail!("built-in policy `{name}` has no runtime mapping");
+            };
+            leaves.insert((*name).into(), outbound.into());
+        }
 
         for section in profile.sections_named("Proxy") {
             for entry in &section.entries {

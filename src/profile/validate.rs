@@ -357,6 +357,26 @@ FINAL,Media
     }
 
     #[test]
+    fn every_builtin_reject_is_valid_in_rules_and_groups() {
+        let members = crate::profile::BUILTIN_REJECT_POLICIES.join(", ");
+        let rules = crate::profile::BUILTIN_REJECT_POLICIES
+            .iter()
+            .enumerate()
+            .map(|(index, policy)| format!("DOMAIN,reject-{index}.test,{policy}\n"))
+            .collect::<String>();
+        let profile = parse_str(
+            &format!("[Proxy Group]\nRejects = select, {members}\n[Rule]\n{rules}FINAL,DIRECT\n"),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = validate(&profile, &ValidateOptions::default());
+        assert!(report.ok(), "expected OK, got: {:?}", report.diagnostics);
+    }
+
+    #[test]
     fn mtproto_section_known() {
         let p = parse_str(
             "[MTProto]\ninterface = 127.0.0.1\nport = 5753\n[Rule]\nFINAL,DIRECT\n",

@@ -141,6 +141,18 @@ impl Entry {
 }
 
 /// Built-in policy names that are always valid rule/group targets.
+pub const BUILTIN_REJECT_POLICIES: &[&str] = &[
+    "REJECT",
+    "REJECT-DROP",
+    "REJECT-NO-DROP",
+    "REJECT-TINYGIF",
+    "REJECT-IMG",
+    "REJECT-DICT",
+    "REJECT-ARRAY",
+    "REJECT-VIDEO",
+    "REJECT-NOVIDEO",
+];
+
 pub const BUILTIN_POLICIES: &[&str] = &[
     "DIRECT",
     "REJECT",
@@ -153,6 +165,12 @@ pub const BUILTIN_POLICIES: &[&str] = &[
     "REJECT-VIDEO",
     "REJECT-NOVIDEO",
 ];
+
+pub fn is_builtin_reject_policy(name: &str) -> bool {
+    BUILTIN_REJECT_POLICIES
+        .iter()
+        .any(|policy| policy.eq_ignore_ascii_case(name))
+}
 
 impl Profile {
     pub fn sections_named(&self, name: &str) -> impl Iterator<Item = &Section> {
