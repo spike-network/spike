@@ -211,7 +211,7 @@ fn api_authorized(req: &str, password: &str) -> bool {
                         .strip_prefix("Bearer ")
                         .or_else(|| orig.strip_prefix("bearer "))
                 {
-                    return t == password;
+                    return ct_eq(t.as_bytes(), password.as_bytes());
                 }
                 let _ = token;
             }
@@ -225,15 +225,26 @@ fn api_authorized(req: &str, password: &str) -> bool {
                 if let Ok(decoded) = b64_decode_std(b64.trim()) {
                     // user:pass — accept if password part matches
                     if let Some((_, pass)) = decoded.split_once(':') {
-                        return pass == password;
+                        return ct_eq(pass.as_bytes(), password.as_bytes());
                     }
                     // bare password
-                    return decoded == password;
+                    return ct_eq(decoded.as_bytes(), password.as_bytes());
                 }
             }
         }
     }
     false
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Minimal standard base64 decode (no padding required).
