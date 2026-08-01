@@ -152,18 +152,48 @@ code{background:#1e222a;padding:.1rem .3rem;border-radius:3px}
 <p><code>POST /reload</code> · <code>POST /select {"group":"G","member":"M"}</code></p>
 <div id="s">loading…</div>
 <script>
+function addCell(row,value){
+  const cell=document.createElement('td');
+  cell.textContent=String(value??'');
+  row.appendChild(cell);
+}
 async function refresh(){
   try{
     const r=await fetch('/connections');
     const j=await r.json();
     const rows=[...(j.live||[]).map(c=>({...c,live:true})),...(j.recent||[]).map(c=>({...c,live:false}))];
-    let h='<table><tr><th>id</th><th>peer</th><th>dest</th><th>policy</th><th>kind</th><th>status</th></tr>';
-    for(const c of rows.slice(0,100)){
-      const st=c.live?'<span class=ok>live</span>':(c.ok?'ok':'<span class=err>fail</span>');
-      h+=`<tr><td>${c.id}</td><td>${c.peer}</td><td>${c.host}:${c.port}</td><td>${c.policy}</td><td>${c.kind}</td><td>${st}</td></tr>`;
+    const root=document.getElementById('s');
+    root.replaceChildren();
+    if(rows.length===0){
+      const empty=document.createElement('p');
+      empty.textContent='no connections';
+      root.appendChild(empty);
+      return;
     }
-    h+='</table>';
-    document.getElementById('s').innerHTML=h||'<p>no connections</p>';
+    const table=document.createElement('table');
+    const header=document.createElement('tr');
+    for(const label of ['id','peer','dest','policy','kind','status']){
+      const th=document.createElement('th');
+      th.textContent=label;
+      header.appendChild(th);
+    }
+    table.appendChild(header);
+    for(const c of rows.slice(0,100)){
+      const row=document.createElement('tr');
+      addCell(row,c.id);
+      addCell(row,c.peer);
+      addCell(row,`${c.host}:${c.port}`);
+      addCell(row,c.policy);
+      addCell(row,c.kind);
+      const status=document.createElement('td');
+      const marker=document.createElement('span');
+      marker.textContent=c.live?'live':(c.ok?'ok':'fail');
+      marker.className=c.live||c.ok?'ok':'err';
+      status.appendChild(marker);
+      row.appendChild(status);
+      table.appendChild(row);
+    }
+    root.appendChild(table);
   }catch(e){document.getElementById('s').textContent=String(e)}
 }
 refresh(); setInterval(refresh,2000);
@@ -250,5 +280,12 @@ mod auth_tests {
         let encoded = "OnMzY3JldA==";
         let req = format!("GET /health HTTP/1.1\r\nAuthorization: Basic {encoded}\r\n\r\n");
         assert!(api_authorized(&req, "s3cret"));
+    }
+
+    #[test]
+    fn dashboard_renders_connection_fields_as_text() {
+        assert!(!DASHBOARD_HTML_EXT.contains("innerHTML"));
+        assert!(DASHBOARD_HTML_EXT.contains("cell.textContent"));
+        assert!(DASHBOARD_HTML_EXT.contains("marker.textContent"));
     }
 }
