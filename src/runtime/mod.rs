@@ -11,6 +11,7 @@ mod policy_path;
 mod remote_cache;
 mod router;
 mod anytls;
+pub(crate) mod hysteria2;
 mod snell;
 mod ss;
 mod stats;

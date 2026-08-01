@@ -631,6 +631,26 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 ),
             })
         }
+        "hysteria2" => {
+            let password = param_str(p, "password")
+                .ok_or_else(|| anyhow::anyhow!("hysteria2 missing password"))?;
+            let port_hopping = param_str(p, "port-hopping")
+                .and_then(|s| crate::runtime::hysteria2::parse_port_hopping(&s));
+            Ok(Outbound::Hysteria2 {
+                server: p
+                    .server
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                password,
+                sni: param_str(p, "sni"),
+                skip_cert_verify: param_bool(
+                    p,
+                    &["skip-cert-verify", "skip-server-cert-verify"],
+                ),
+                port_hopping,
+            })
+        }
         other => bail!("runtime does not support proxy type `{other}` yet"),
     }
 }
@@ -652,6 +672,32 @@ pub fn unique_members(members: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::profile::{parse_str, ParseOptions};
+
+    #[test]
+    fn hysteria2_parsed() {
+        let leaf = leaf_from_proxy_body(
+            "hysteria2, 1.2.3.4, 28000, password=secret, skip-cert-verify=true, sni=www.example.com, port-hopping=28000-29000",
+        )
+        .unwrap();
+        match leaf.outbound {
+            Outbound::Hysteria2 {
+                server,
+                port,
+                password,
+                sni,
+                skip_cert_verify,
+                port_hopping,
+            } => {
+                assert_eq!(server, "1.2.3.4");
+                assert_eq!(port, 28000);
+                assert_eq!(password, "secret");
+                assert_eq!(sni.as_deref(), Some("www.example.com"));
+                assert!(skip_cert_verify);
+                assert_eq!(port_hopping, Some((28000, 29000)));
+            }
+            _ => panic!("expected hysteria2"),
+        }
+    }
 
     #[test]
     fn anytls_parsed() {

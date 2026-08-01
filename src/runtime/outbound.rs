@@ -1,6 +1,7 @@
 //! Outbound connectors: DIRECT, REJECT, HTTP, SOCKS5, Shadowsocks, Trojan.
 
 use crate::runtime::anytls;
+use crate::runtime::hysteria2::{self, Hy2Config};
 use crate::runtime::snell;
 use crate::runtime::ss::{self, SsMethod};
 use crate::runtime::stream::AnyStream;
@@ -175,10 +176,20 @@ pub enum Outbound {
         sni: Option<String>,
         skip_cert_verify: bool,
     },
+    Hysteria2 {
+        server: String,
+        port: u16,
+        password: String,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+        /// Inclusive port range for hopping.
+        port_hopping: Option<(u16, u16)>,
+    },
 }
 
 impl Outbound {
     /// Remote proxy endpoint (for `underlying-proxy` chaining). None for DIRECT/REJECT.
+    /// Hysteria2 is UDP/QUIC and cannot be chained over a TCP underlying stream.
     pub fn proxy_endpoint(&self) -> Option<(&str, u16)> {
         match self {
             Outbound::Http { server, port, .. }
@@ -187,7 +198,7 @@ impl Outbound {
             | Outbound::Trojan { server, port, .. }
             | Outbound::Snell { server, port, .. }
             | Outbound::AnyTls { server, port, .. } => Some((server.as_str(), *port)),
-            Outbound::Direct | Outbound::Reject => None,
+            Outbound::Hysteria2 { .. } | Outbound::Direct | Outbound::Reject => None,
         }
     }
 
@@ -419,6 +430,27 @@ pub async fn dial_with_transport(
                 )
                 .await
             }
+        }
+        Outbound::Hysteria2 {
+            server,
+            port,
+            password,
+            sni,
+            skip_cert_verify,
+            port_hopping,
+        } => {
+            if transport.is_some() {
+                bail!("hysteria2 cannot use underlying-proxy (requires QUIC/UDP)");
+            }
+            let cfg = Hy2Config {
+                server: server.clone(),
+                port: *port,
+                password: password.clone(),
+                sni: sni.clone(),
+                skip_cert_verify: *skip_cert_verify,
+                port_hopping: *port_hopping,
+            };
+            hysteria2::dial_hysteria2(&cfg, target_host, target_port, opts).await
         }
     }
 }
