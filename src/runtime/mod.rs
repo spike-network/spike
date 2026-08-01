@@ -38,6 +38,7 @@ mod stream;
 mod trojan;
 mod tuic;
 mod tun;
+mod tun_tcp;
 pub(crate) mod udp_relay;
 mod vmess;
 mod ws;

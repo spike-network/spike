@@ -2,6 +2,7 @@ mod http;
 mod mixed;
 mod socks5;
 
+pub(crate) use http::relay;
 pub use mixed::handle_connection;
 
 use crate::runtime::ProxyAuth;

@@ -5,6 +5,7 @@ use crate::runtime::inbound;
 use crate::runtime::listen::ListenPlan;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
+use crate::runtime::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
 use crate::runtime::{ProxyAuth, RuntimeDirectories, RuntimeLimits, TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -36,7 +37,7 @@ pub struct RunOptions {
     pub directories: RuntimeDirectories,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
     pub proxy_auth: Option<ProxyAuth>,
-    /// Optional Linux TUN interface held for the lifetime of the runtime.
+    /// Optional Linux TUN interface and IPv4 TCP forwarding loop.
     pub tun: Option<TunDeviceConfig>,
     pub limits: RuntimeLimits,
     /// Initial select overrides: `GroupName=MemberName`
@@ -122,10 +123,6 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.socks_port,
         opts.api_port,
     );
-    // P2-02 owns only the device. No packet reader or route mutation is
-    // started until the following capture backlog items are implemented.
-    let _tun_device = opts.tun.clone().map(TunDevice::open).transpose()?;
-
     let conn_log = ConnectionLog::new(200);
     let state = Arc::new(ArcSwap::from(snap));
     let plane = Arc::new(ControlPlane::new(
@@ -135,6 +132,14 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.directories.clone(),
         selection_store,
     ));
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
+    let mut tun_runtime = opts
+        .tun
+        .clone()
+        .map(TunDevice::open)
+        .transpose()?
+        .map(|device| TunTcpRuntime::start(device, Arc::clone(&conn_sem)))
+        .transpose()?;
 
     {
         let plane_refresh = Arc::clone(&plane);
@@ -203,7 +208,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
 
     let addrs = plan.data_addrs();
-    if addrs.is_empty() {
+    if addrs.is_empty() && tun_runtime.is_none() {
         anyhow::bail!("no listen ports configured");
     }
 
@@ -221,9 +226,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         listeners.push((listener, kind));
     }
 
+    let explicit_listeners_enabled = !listeners.is_empty();
     let mut listener_tasks = JoinSet::new();
     let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
-    let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
     let proxy_auth = opts.proxy_auth.clone();
     let tcp_idle_timeout = opts.limits.tcp_idle_timeout;
     let udp_session_idle_timeout = opts.limits.udp_session_idle_timeout;
@@ -282,7 +287,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let signal = loop {
         tokio::select! {
             result = &mut shutdown => break result?,
-            accepted = accepted_rx.recv() => {
+            accepted = receive_explicit_connection(&mut accepted_rx, explicit_listeners_enabled) => {
                 let Some(accepted) = accepted else {
                     anyhow::bail!("all data listeners stopped unexpectedly");
                 };
@@ -296,6 +301,18 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     udp_session_idle_timeout,
                 );
             }
+            accepted = receive_tun_connection(&mut tun_runtime) => {
+                let Some(accepted) = accepted else {
+                    anyhow::bail!("Linux TUN TCP driver stopped unexpectedly");
+                };
+                track_tun_connection(
+                    &mut connection_tasks,
+                    accepted,
+                    &state,
+                    &conn_log,
+                    tcp_idle_timeout,
+                );
+            }
             completed = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
                 if let Some(result) = completed {
                     log_connection_result(result);
@@ -305,6 +322,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     };
 
     info!(signal, "shutdown signal received; stopping listeners");
+    if let Some(runtime) = tun_runtime.as_mut() {
+        runtime.stop_accepting().await?;
+    }
     listener_tasks.abort_all();
     while listener_tasks.join_next().await.is_some() {}
 
@@ -319,6 +339,17 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             udp_session_idle_timeout,
         );
     }
+    if let Some(runtime) = tun_runtime.as_mut() {
+        while let Ok(accepted) = runtime.try_recv() {
+            track_tun_connection(
+                &mut connection_tasks,
+                accepted,
+                &state,
+                &conn_log,
+                tcp_idle_timeout,
+            );
+        }
+    }
 
     let active = connection_tasks.len();
     let stats = drain_connection_tasks(&mut connection_tasks, opts.limits.shutdown_deadline).await;
@@ -330,7 +361,30 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         deadline_seconds = opts.limits.shutdown_deadline.as_secs(),
         "shutdown connection drain complete"
     );
+    if let Some(runtime) = tun_runtime {
+        runtime.shutdown().await?;
+    }
     Ok(())
+}
+
+async fn receive_explicit_connection(
+    accepted: &mut tokio::sync::mpsc::UnboundedReceiver<AcceptedConnection>,
+    enabled: bool,
+) -> Option<AcceptedConnection> {
+    if enabled {
+        accepted.recv().await
+    } else {
+        std::future::pending().await
+    }
+}
+
+async fn receive_tun_connection(
+    runtime: &mut Option<TunTcpRuntime>,
+) -> Option<TunAcceptedConnection> {
+    match runtime {
+        Some(runtime) => runtime.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn track_connection(
@@ -394,6 +448,137 @@ fn track_connection(
         }
         .instrument(span),
     );
+}
+
+fn track_tun_connection(
+    tasks: &mut JoinSet<()>,
+    accepted: TunAcceptedConnection,
+    state: &Arc<ArcSwap<RuntimeSnapshot>>,
+    conn_log: &Arc<ConnectionLog>,
+    tcp_idle_timeout: Duration,
+) {
+    let state = Arc::clone(state);
+    let conn_log = Arc::clone(conn_log);
+    let span = tracing::error_span!(
+        "data_plane",
+        connection = 0_u64,
+        group = "",
+        policy = "",
+        rule = "unmatched"
+    );
+    tasks.spawn(
+        async move {
+            let TunAcceptedConnection {
+                stream,
+                source,
+                destination,
+                permit,
+            } = accepted;
+            let _permit = permit;
+            let snap = state.load_full();
+            if let Err(error) = handle_tun_tcp(
+                stream,
+                source,
+                destination,
+                Arc::clone(&snap.router),
+                Arc::clone(&snap.engine),
+                conn_log,
+                Arc::clone(&snap.general),
+                Arc::clone(&snap.dns),
+                Arc::clone(&snap.geoip),
+                tcp_idle_timeout,
+            )
+            .await
+            {
+                error!(peer = %source, target = %destination, error = %error, "TUN TCP connection error");
+            }
+        }
+        .instrument(span),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_tun_tcp(
+    client: crate::runtime::tun_tcp::TunTcpStream,
+    source: SocketAddr,
+    destination: SocketAddr,
+    router: Arc<crate::runtime::router::Router>,
+    engine: Arc<crate::runtime::group::PolicyEngine>,
+    conn_log: Arc<ConnectionLog>,
+    general: Arc<crate::runtime::general::GeneralSettings>,
+    dns: Arc<crate::runtime::dns::DnsResolver>,
+    geoip: Arc<crate::runtime::geoip::GeoDb>,
+    tcp_idle_timeout: Duration,
+) -> Result<()> {
+    let fake_domain = dns.fake_ip_domain(destination.ip()).await;
+    let host = fake_domain
+        .clone()
+        .unwrap_or_else(|| destination.ip().to_string());
+    let meta = crate::runtime::router::RequestMeta {
+        host: host.clone(),
+        port: destination.port(),
+        ip: fake_domain.is_none().then_some(destination.ip()),
+        src_ip: Some(source.ip()),
+        protocol: Some("TCP".into()),
+        network_ssid: std::env::var("SPIKE_SSID")
+            .ok()
+            .filter(|value| !value.is_empty()),
+        ..Default::default()
+    };
+    let route = inbound::resolve_policy_meta(&general, &router, &dns, &geoip, meta).await;
+    let policy_name = route.policy.clone();
+    let mut connection = conn_log
+        .start(
+            source.to_string(),
+            host.clone(),
+            destination.port(),
+            policy_name.clone(),
+            "tun-tcp",
+        )
+        .await;
+    let connection_id = connection.id();
+    inbound::record_data_plane_route(connection_id, &engine, &route);
+    info!(
+        peer = %source,
+        %host,
+        port = destination.port(),
+        %policy_name,
+        id = connection_id,
+        "TUN TCP flow"
+    );
+    if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+        conn_log
+            .finish(connection_id, false, Some("rejected by policy".into()))
+            .await;
+        return Ok(());
+    }
+
+    let result = connection
+        .run(async {
+            let remote = engine.dial(&policy_name, &host, destination.port()).await?;
+            let (activity, activity_receiver) = inbound::ConnectionActivity::channel();
+            let client = inbound::ActivityStream::new(client, activity.clone());
+            let remote = inbound::ActivityStream::new(remote, activity);
+            inbound::enforce_idle_timeout(
+                inbound::relay(client, remote),
+                activity_receiver,
+                tcp_idle_timeout,
+            )
+            .await
+        })
+        .await;
+    let killed = connection.kill_requested();
+    conn_log
+        .finish(
+            connection_id,
+            result.is_ok(),
+            result.as_ref().err().map(|error| error.to_string()),
+        )
+        .await;
+    if !killed {
+        result?;
+    }
+    Ok(())
 }
 
 fn log_connection_result(result: std::result::Result<(), tokio::task::JoinError>) {

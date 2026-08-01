@@ -91,6 +91,14 @@ notify = "6"
 regex = "1"
 if-addrs = "0.13"
 libc = "0.2"
+smoltcp = { version = "0.13.1", default-features = false, features = [
+  "std",
+  "async",
+  "medium-ip",
+  "proto-ipv4",
+  "socket-tcp",
+  "socket-tcp-cubic",
+] }
 
 [dev-dependencies]
 pretty_assertions = "1"

@@ -1,0 +1,837 @@
+//! IPv4 TCP flow adaptation between a Linux TUN queue and async streams.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use crate::runtime::{TunDevice, TunDeviceConfig};
+use anyhow::{Context, Result, bail};
+use smoltcp::iface::{
+    Config as InterfaceConfig, Interface, PollIngressSingleResult, PollResult, SocketHandle,
+    SocketSet,
+};
+use smoltcp::phy::{self, DeviceCapabilities, Medium};
+use smoltcp::socket::tcp;
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+const TCP_BUFFER_SIZE: usize = 16 * 1024;
+const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_DEVICE_PACKET_QUEUE: usize = 256;
+const MAX_STACK_POLLS_PER_TURN: usize = 256;
+const MAX_DRIVER_SLEEP: Duration = Duration::from_secs(1);
+
+pub(crate) struct TunAcceptedConnection {
+    pub stream: TunTcpStream,
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+    pub permit: OwnedSemaphorePermit,
+}
+
+enum DriverCommand {
+    StopAccepting(oneshot::Sender<()>),
+    Shutdown,
+}
+
+/// Owns the TUN queue task. New handshakes can be stopped independently from
+/// the driver so established streams continue to drain during runtime shutdown.
+pub(crate) struct TunTcpRuntime {
+    accepted: mpsc::UnboundedReceiver<TunAcceptedConnection>,
+    commands: mpsc::UnboundedSender<DriverCommand>,
+    task: JoinHandle<Result<()>>,
+    accepting: bool,
+}
+
+impl TunTcpRuntime {
+    pub(crate) fn start(device: TunDevice, semaphore: Arc<Semaphore>) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            device
+                .enable_nonblocking_io()
+                .context("put Linux TUN queue in nonblocking mode")?;
+            let config = device.config().clone();
+            let shared = Arc::new(SharedStack::new(&config)?);
+            let (accepted_tx, accepted) = mpsc::unbounded_channel();
+            let (commands, command_rx) = mpsc::unbounded_channel();
+            let task = tokio::spawn(run_linux_driver(
+                device,
+                shared,
+                semaphore,
+                accepted_tx,
+                command_rx,
+                config.mtu as usize,
+            ));
+            Ok(Self {
+                accepted,
+                commands,
+                task,
+                accepting: true,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (device, semaphore);
+            bail!("TUN TCP forwarding is supported only on Linux")
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<TunAcceptedConnection> {
+        self.accepted.recv().await
+    }
+
+    pub(crate) fn try_recv(
+        &mut self,
+    ) -> std::result::Result<TunAcceptedConnection, mpsc::error::TryRecvError> {
+        self.accepted.try_recv()
+    }
+
+    pub(crate) async fn stop_accepting(&mut self) -> Result<()> {
+        if !self.accepting {
+            return Ok(());
+        }
+        let (acknowledge, acknowledged) = oneshot::channel();
+        self.commands
+            .send(DriverCommand::StopAccepting(acknowledge))
+            .map_err(|_| anyhow::anyhow!("Linux TUN TCP driver stopped unexpectedly"))?;
+        acknowledged
+            .await
+            .context("Linux TUN TCP driver stopped before quiescing handshakes")?;
+        self.accepting = false;
+        Ok(())
+    }
+
+    pub(crate) async fn shutdown(self) -> Result<()> {
+        let _ = self.commands.send(DriverCommand::Shutdown);
+        self.task
+            .await
+            .context("join Linux TUN TCP driver task")??;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FlowKey {
+    source: SocketAddrV4,
+    destination: SocketAddrV4,
+}
+
+struct FlowRecord {
+    handle: SocketHandle,
+    permit: Option<OwnedSemaphorePermit>,
+    created_at: Instant,
+    accepted: bool,
+    owner_dropped: bool,
+    abort_after_egress: bool,
+}
+
+struct StackState {
+    interface: Interface,
+    device: QueueDevice,
+    sockets: SocketSet<'static>,
+    flows: HashMap<FlowKey, FlowRecord>,
+    started: Instant,
+}
+
+impl StackState {
+    fn new(config: &TunDeviceConfig) -> Result<Self> {
+        let mut device = QueueDevice::new(config.mtu as usize);
+        let mut interface_config = InterfaceConfig::new(HardwareAddress::Ip);
+        interface_config.random_seed = rand::random();
+        let mut interface = Interface::new(interface_config, &mut device, SmolInstant::ZERO);
+        let address = config.ipv4_address.address();
+        let prefix = config.ipv4_address.prefix();
+        interface.update_ip_addrs(|addresses| {
+            addresses
+                .push(IpCidr::new(IpAddress::Ipv4(address), prefix))
+                .expect("one IPv4 address must fit in smoltcp interface storage");
+        });
+        interface.set_any_ip(true);
+        interface
+            .routes_mut()
+            .add_default_ipv4_route(address)
+            .context("install in-memory AnyIP route for TUN TCP stack")?;
+        Ok(Self {
+            interface,
+            device,
+            sockets: SocketSet::new(Vec::new()),
+            flows: HashMap::new(),
+            started: Instant::now(),
+        })
+    }
+
+    fn now(&self) -> SmolInstant {
+        let elapsed = self.started.elapsed().as_millis();
+        SmolInstant::from_millis(i64::try_from(elapsed).unwrap_or(i64::MAX))
+    }
+
+    fn add_listener(&mut self, flow: FlowKey, permit: OwnedSemaphorePermit) -> Result<()> {
+        let rx_buffer = tcp::SocketBuffer::new(vec![0; TCP_BUFFER_SIZE]);
+        let tx_buffer = tcp::SocketBuffer::new(vec![0; TCP_BUFFER_SIZE]);
+        let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
+        socket.set_nagle_enabled(false);
+        let endpoint = IpEndpoint::new(
+            IpAddress::Ipv4(*flow.destination.ip()),
+            flow.destination.port(),
+        );
+        socket
+            .listen(endpoint)
+            .with_context(|| format!("listen for transparent TCP flow at {endpoint}"))?;
+        let handle = self.sockets.add(socket);
+        self.flows.insert(
+            flow,
+            FlowRecord {
+                handle,
+                permit: Some(permit),
+                created_at: Instant::now(),
+                accepted: false,
+                owner_dropped: false,
+                abort_after_egress: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn abort_unaccepted(&mut self) {
+        let pending: Vec<(FlowKey, SocketHandle)> = self
+            .flows
+            .iter()
+            .filter(|(_, record)| !record.accepted)
+            .map(|(flow, record)| (*flow, record.handle))
+            .collect();
+        for (flow, handle) in pending {
+            self.sockets.get_mut::<tcp::Socket<'_>>(handle).abort();
+            if let Some(record) = self.flows.get_mut(&flow) {
+                record.owner_dropped = true;
+                record.abort_after_egress = true;
+            }
+        }
+    }
+
+    fn transitions(&mut self, shared: &Arc<SharedStack>) -> Vec<TunAcceptedConnection> {
+        let flows: Vec<FlowKey> = self.flows.keys().copied().collect();
+        let mut accepted = Vec::new();
+        let mut remove = Vec::new();
+        for flow in flows {
+            let Some(record) = self.flows.get(&flow) else {
+                continue;
+            };
+            let handle = record.handle;
+            let socket = self.sockets.get::<tcp::Socket<'_>>(handle);
+            let ready = matches!(
+                socket.state(),
+                tcp::State::Established | tcp::State::CloseWait
+            );
+            let closed = !socket.is_open();
+            let handshake_expired = !record.accepted
+                && !record.owner_dropped
+                && record.created_at.elapsed() >= TCP_HANDSHAKE_TIMEOUT;
+            if handshake_expired {
+                self.sockets.get_mut::<tcp::Socket<'_>>(handle).abort();
+                let record = self
+                    .flows
+                    .get_mut(&flow)
+                    .expect("flow record checked above");
+                record.owner_dropped = true;
+                record.abort_after_egress = true;
+            } else if !record.accepted && !record.owner_dropped && ready {
+                let record = self
+                    .flows
+                    .get_mut(&flow)
+                    .expect("flow record checked above");
+                record.accepted = true;
+                let permit = record
+                    .permit
+                    .take()
+                    .expect("unaccepted flow must retain its connection permit");
+                accepted.push(TunAcceptedConnection {
+                    stream: TunTcpStream::new(Arc::clone(shared), flow, handle),
+                    source: SocketAddr::V4(flow.source),
+                    destination: SocketAddr::V4(flow.destination),
+                    permit,
+                });
+            } else if (!record.accepted && closed)
+                || (record.owner_dropped && (record.abort_after_egress || closed))
+            {
+                remove.push(flow);
+            }
+        }
+        for flow in remove {
+            if let Some(record) = self.flows.remove(&flow) {
+                self.sockets.remove(record.handle);
+            }
+        }
+        accepted
+    }
+}
+
+struct SharedStack {
+    state: Mutex<StackState>,
+    notify: tokio::sync::Notify,
+}
+
+impl SharedStack {
+    fn new(config: &TunDeviceConfig) -> Result<Self> {
+        Ok(Self {
+            state: Mutex::new(StackState::new(config)?),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn lock(&self) -> io::Result<MutexGuard<'_, StackState>> {
+        self.state
+            .lock()
+            .map_err(|_| io::Error::other("TUN TCP stack lock poisoned"))
+    }
+}
+
+/// An async byte stream backed by one bounded smoltcp TCP socket.
+pub(crate) struct TunTcpStream {
+    shared: Arc<SharedStack>,
+    flow: FlowKey,
+    handle: SocketHandle,
+    write_shutdown: bool,
+}
+
+impl TunTcpStream {
+    fn new(shared: Arc<SharedStack>, flow: FlowKey, handle: SocketHandle) -> Self {
+        Self {
+            shared,
+            flow,
+            handle,
+            write_shutdown: false,
+        }
+    }
+}
+
+impl AsyncRead for TunTcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let mut state = match self.shared.lock() {
+            Ok(state) => state,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        if !state.flows.contains_key(&self.flow) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TUN TCP flow is no longer active",
+            )));
+        }
+        let socket = state.sockets.get_mut::<tcp::Socket<'_>>(self.handle);
+        if socket.can_recv() {
+            let result = socket.recv_slice(buffer.initialize_unfilled());
+            match result {
+                Ok(read) => {
+                    buffer.advance(read);
+                    drop(state);
+                    self.shared.notify.notify_one();
+                    Poll::Ready(Ok(()))
+                }
+                Err(error) => Poll::Ready(Err(io::Error::other(error))),
+            }
+        } else if socket.may_recv() {
+            socket.register_recv_waker(cx.waker());
+            Poll::Pending
+        } else {
+            match socket.recv_slice(&mut []) {
+                Err(tcp::RecvError::Finished) => Poll::Ready(Ok(())),
+                Err(tcp::RecvError::InvalidState) => Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "captured TCP peer reset the connection",
+                ))),
+                Ok(_) => Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for TunTcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buffer.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let mut state = match self.shared.lock() {
+            Ok(state) => state,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        if !state.flows.contains_key(&self.flow) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TUN TCP flow is no longer active",
+            )));
+        }
+        let socket = state.sockets.get_mut::<tcp::Socket<'_>>(self.handle);
+        if socket.can_send() {
+            let result = socket.send_slice(buffer).map_err(io::Error::other);
+            drop(state);
+            self.shared.notify.notify_one();
+            Poll::Ready(result)
+        } else if socket.may_send() {
+            socket.register_send_waker(cx.waker());
+            Poll::Pending
+        } else {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "captured TCP peer closed the write half",
+            )))
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.shared.notify.notify_one();
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.write_shutdown {
+            return Poll::Ready(Ok(()));
+        }
+        let mut state = match self.shared.lock() {
+            Ok(state) => state,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        if state.flows.contains_key(&self.flow) {
+            let socket = state.sockets.get_mut::<tcp::Socket<'_>>(self.handle);
+            if socket.may_send() {
+                socket.close();
+            }
+        }
+        drop(state);
+        self.write_shutdown = true;
+        self.shared.notify.notify_one();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for TunTcpStream {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.shared.lock() else {
+            return;
+        };
+        let Some(record) = state.flows.get(&self.flow) else {
+            return;
+        };
+        let handle = record.handle;
+        if !self.write_shutdown {
+            state.sockets.get_mut::<tcp::Socket<'_>>(handle).abort();
+        }
+        if let Some(record) = state.flows.get_mut(&self.flow) {
+            record.owner_dropped = true;
+            record.abort_after_egress = !self.write_shutdown;
+        }
+        drop(state);
+        self.shared.notify.notify_one();
+    }
+}
+
+struct QueueDevice {
+    mtu: usize,
+    rx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Vec<u8>>,
+}
+
+impl QueueDevice {
+    fn new(mtu: usize) -> Self {
+        Self {
+            mtu,
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        }
+    }
+}
+
+impl phy::Device for QueueDevice {
+    type RxToken<'a> = QueueRxToken;
+    type TxToken<'a> = QueueTxToken<'a>;
+
+    fn receive(
+        &mut self,
+        _timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if self.tx.len() >= MAX_DEVICE_PACKET_QUEUE {
+            return None;
+        }
+        self.rx.pop_front().map(|packet| {
+            (
+                QueueRxToken { packet },
+                QueueTxToken {
+                    queue: &mut self.tx,
+                },
+            )
+        })
+    }
+
+    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        (self.tx.len() < MAX_DEVICE_PACKET_QUEUE).then_some(QueueTxToken {
+            queue: &mut self.tx,
+        })
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut capabilities = DeviceCapabilities::default();
+        capabilities.max_transmission_unit = self.mtu;
+        capabilities.max_burst_size = Some(64);
+        capabilities.medium = Medium::Ip;
+        capabilities
+    }
+}
+
+struct QueueRxToken {
+    packet: Vec<u8>,
+}
+
+impl phy::RxToken for QueueRxToken {
+    fn consume<R, F>(self, operation: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        operation(&self.packet)
+    }
+}
+
+struct QueueTxToken<'a> {
+    queue: &'a mut VecDeque<Vec<u8>>,
+}
+
+impl phy::TxToken for QueueTxToken<'_> {
+    fn consume<R, F>(self, length: usize, operation: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut packet = vec![0; length];
+        let result = operation(&mut packet);
+        self.queue.push_back(packet);
+        result
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedTcpPacket {
+    flow: FlowKey,
+    initial_syn: bool,
+}
+
+fn parse_ipv4_tcp_packet(
+    packet: &[u8],
+) -> std::result::Result<Option<ParsedTcpPacket>, &'static str> {
+    let Some(version_and_header_length) = packet.first().copied() else {
+        return Err("empty IP packet");
+    };
+    if version_and_header_length >> 4 != 4 {
+        return Ok(None);
+    }
+    if packet.len() < 20 {
+        return Err("IPv4 packet is shorter than its minimum header");
+    }
+    let ip_header_length = usize::from(version_and_header_length & 0x0f) * 4;
+    if ip_header_length < 20 || packet.len() < ip_header_length {
+        return Err("IPv4 header length is invalid");
+    }
+    let total_length = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_length < ip_header_length || total_length > packet.len() {
+        return Err("IPv4 total length is invalid");
+    }
+    let fragment = u16::from_be_bytes([packet[6], packet[7]]);
+    if fragment & 0x3fff != 0 || packet[9] != 6 {
+        return Ok(None);
+    }
+    if total_length < ip_header_length + 20 {
+        return Err("IPv4 total length does not contain a TCP header");
+    }
+    let tcp = &packet[ip_header_length..total_length];
+    let tcp_header_length = usize::from(tcp[12] >> 4) * 4;
+    if tcp_header_length < 20 || tcp_header_length > tcp.len() {
+        return Err("TCP header length is invalid");
+    }
+    let source_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let destination_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    let source_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let destination_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    if source_port == 0
+        || destination_port == 0
+        || source_ip.is_unspecified()
+        || source_ip.is_multicast()
+        || source_ip == Ipv4Addr::BROADCAST
+        || destination_ip.is_unspecified()
+        || destination_ip.is_multicast()
+        || destination_ip == Ipv4Addr::BROADCAST
+    {
+        return Err("TCP flow endpoints must be unicast addresses and nonzero ports");
+    }
+    let flags = tcp[13];
+    Ok(Some(ParsedTcpPacket {
+        flow: FlowKey {
+            source: SocketAddrV4::new(source_ip, source_port),
+            destination: SocketAddrV4::new(destination_ip, destination_port),
+        },
+        initial_syn: flags & 0x02 != 0 && flags & 0x10 == 0,
+    }))
+}
+
+fn poll_stack(shared: &Arc<SharedStack>) -> Result<(Vec<TunAcceptedConnection>, Duration)> {
+    let mut state = shared.lock()?;
+    let now = state.now();
+    {
+        let StackState {
+            interface,
+            device,
+            sockets,
+            ..
+        } = &mut *state;
+        interface.poll_maintenance(now);
+        for _ in 0..MAX_STACK_POLLS_PER_TURN {
+            if matches!(
+                interface.poll_ingress_single(now, device, sockets),
+                PollIngressSingleResult::None
+            ) {
+                break;
+            }
+        }
+        for _ in 0..MAX_STACK_POLLS_PER_TURN {
+            if matches!(
+                interface.poll_egress(now, device, sockets),
+                PollResult::None
+            ) {
+                break;
+            }
+        }
+    }
+    let accepted = state.transitions(shared);
+    let delay = {
+        let StackState {
+            interface, sockets, ..
+        } = &mut *state;
+        interface
+            .poll_delay(now, sockets)
+            .map(|delay| Duration::from_millis(delay.total_millis().clamp(1, 1_000)))
+            .unwrap_or(MAX_DRIVER_SLEEP)
+    };
+    Ok((accepted, delay))
+}
+
+#[cfg(target_os = "linux")]
+fn enqueue_linux_packet(
+    shared: &Arc<SharedStack>,
+    semaphore: &Arc<Semaphore>,
+    accepting: bool,
+    packet: Vec<u8>,
+) -> Result<()> {
+    let parsed = match parse_ipv4_tcp_packet(&packet) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return Ok(()),
+        Err(reason) => {
+            tracing::debug!(reason, "dropping malformed TUN packet");
+            return Ok(());
+        }
+    };
+    let mut state = shared.lock()?;
+    if parsed.initial_syn && !state.flows.contains_key(&parsed.flow) {
+        if !accepting {
+            return Ok(());
+        }
+        let permit = match Arc::clone(semaphore).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                tracing::warn!(
+                    source = %parsed.flow.source,
+                    destination = %parsed.flow.destination,
+                    "connection limit reached, dropping TUN TCP SYN"
+                );
+                return Ok(());
+            }
+        };
+        if let Err(error) = state.add_listener(parsed.flow, permit) {
+            tracing::debug!(
+                source = %parsed.flow.source,
+                destination = %parsed.flow.destination,
+                error = %error,
+                "dropping unaddressable TUN TCP SYN"
+            );
+            return Ok(());
+        }
+    }
+    if state.device.rx.len() < MAX_DEVICE_PACKET_QUEUE {
+        state.device.rx.push_back(packet);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn run_linux_driver(
+    device: TunDevice,
+    shared: Arc<SharedStack>,
+    semaphore: Arc<Semaphore>,
+    accepted_tx: mpsc::UnboundedSender<TunAcceptedConnection>,
+    mut commands: mpsc::UnboundedReceiver<DriverCommand>,
+    mtu: usize,
+) -> Result<()> {
+    use tokio::io::unix::AsyncFd;
+
+    let interface_name = device.name().to_string();
+    let device = AsyncFd::new(device).context("register Linux TUN queue with Tokio")?;
+    let mut read_buffer = vec![0; mtu.saturating_add(64)];
+    let mut accepting = true;
+    tracing::info!(interface = %interface_name, "Linux TUN IPv4 TCP forwarding started");
+    loop {
+        let (accepted, delay) = poll_stack(&shared)?;
+        for connection in accepted {
+            if accepting {
+                if accepted_tx.send(connection).is_err() {
+                    return Ok(());
+                }
+            } else {
+                drop(connection);
+            }
+        }
+        let outbound = {
+            let state = shared.lock()?;
+            state.device.tx.front().cloned()
+        };
+        let can_read = {
+            let state = shared.lock()?;
+            state.device.rx.len() < MAX_DEVICE_PACKET_QUEUE
+        };
+
+        tokio::select! {
+            command = commands.recv() => {
+                match command {
+                    Some(DriverCommand::StopAccepting(acknowledge)) => {
+                        accepting = false;
+                        shared.lock()?.abort_unaccepted();
+                        shared.notify.notify_one();
+                        let _ = acknowledge.send(());
+                    }
+                    Some(DriverCommand::Shutdown) | None => break,
+                }
+            }
+            readiness = device.readable(), if can_read => {
+                let mut readiness = readiness.context("wait for Linux TUN packet")?;
+                match readiness.try_io(|inner| inner.get_ref().read_packet(&mut read_buffer)) {
+                    Ok(Ok(0)) => bail!("Linux TUN queue returned an empty read"),
+                    Ok(Ok(read)) => {
+                        enqueue_linux_packet(
+                            &shared,
+                            &semaphore,
+                            accepting,
+                            read_buffer[..read].to_vec(),
+                        )?;
+                    }
+                    Ok(Err(error)) => return Err(error).context("read Linux TUN packet"),
+                    Err(_) => {}
+                }
+            }
+            readiness = device.writable(), if outbound.is_some() => {
+                let packet = outbound.expect("writable branch requires an outbound packet");
+                let mut readiness = readiness.context("wait to write Linux TUN packet")?;
+                match readiness.try_io(|inner| inner.get_ref().write_packet(&packet)) {
+                    Ok(Ok(written)) if written == packet.len() => {
+                        shared.lock()?.device.tx.pop_front();
+                    }
+                    Ok(Ok(written)) => bail!(
+                        "short Linux TUN packet write: wrote {written} of {} bytes",
+                        packet.len()
+                    ),
+                    Ok(Err(error)) => return Err(error).context("write Linux TUN packet"),
+                    Err(_) => {}
+                }
+            }
+            _ = shared.notify.notified() => {}
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+    tracing::info!(interface = %interface_name, "Linux TUN IPv4 TCP forwarding stopped");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tcp_packet(flags: u8) -> Vec<u8> {
+        let mut packet = vec![0u8; 40];
+        let packet_length = packet.len() as u16;
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&packet_length.to_be_bytes());
+        packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&[192, 0, 2, 10]);
+        packet[16..20].copy_from_slice(&[198, 18, 0, 2]);
+        packet[20..22].copy_from_slice(&41_000u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&443u16.to_be_bytes());
+        packet[32] = 5 << 4;
+        packet[33] = flags;
+        packet
+    }
+
+    #[test]
+    fn parses_initial_ipv4_tcp_syn_tuple() {
+        let parsed = parse_ipv4_tcp_packet(&tcp_packet(0x02)).unwrap().unwrap();
+        assert!(parsed.initial_syn);
+        assert_eq!(parsed.flow.source, "192.0.2.10:41000".parse().unwrap());
+        assert_eq!(parsed.flow.destination, "198.18.0.2:443".parse().unwrap());
+    }
+
+    #[test]
+    fn recognizes_ack_as_an_existing_flow_packet() {
+        let parsed = parse_ipv4_tcp_packet(&tcp_packet(0x10)).unwrap().unwrap();
+        assert!(!parsed.initial_syn);
+    }
+
+    #[test]
+    fn ignores_non_tcp_and_fragmented_ipv4_packets() {
+        let mut udp = tcp_packet(0x02);
+        udp.truncate(28);
+        udp[2..4].copy_from_slice(&28u16.to_be_bytes());
+        udp[9] = 17;
+        assert_eq!(parse_ipv4_tcp_packet(&udp).unwrap(), None);
+
+        let mut ipv6 = vec![0u8; 40];
+        ipv6[0] = 6 << 4;
+        assert_eq!(parse_ipv4_tcp_packet(&ipv6).unwrap(), None);
+
+        let mut fragment = tcp_packet(0x02);
+        fragment[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert_eq!(parse_ipv4_tcp_packet(&fragment).unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_truncated_ip_and_tcp_headers() {
+        assert!(parse_ipv4_tcp_packet(&[0x45; 10]).is_err());
+        let mut invalid = tcp_packet(0x02);
+        invalid[0] = 0x4f;
+        assert!(parse_ipv4_tcp_packet(&invalid).is_err());
+        let mut invalid = tcp_packet(0x02);
+        invalid[32] = 15 << 4;
+        assert!(parse_ipv4_tcp_packet(&invalid).is_err());
+
+        let mut invalid = tcp_packet(0x02);
+        invalid[22..24].copy_from_slice(&0u16.to_be_bytes());
+        assert!(parse_ipv4_tcp_packet(&invalid).is_err());
+    }
+
+    #[test]
+    fn queue_device_applies_a_hard_transmit_bound() {
+        let mut device = QueueDevice::new(1500);
+        for _ in 0..MAX_DEVICE_PACKET_QUEUE {
+            device.tx.push_back(vec![0]);
+        }
+        assert!(phy::Device::transmit(&mut device, SmolInstant::ZERO).is_none());
+    }
+}

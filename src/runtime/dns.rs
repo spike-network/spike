@@ -479,8 +479,7 @@ impl DnsResolver {
         &self.cfg
     }
 
-    /// Reverse fake-IP → domain (for future dial-by-fake-ip).
-    #[allow(dead_code)] // kept for the future dial-by-fake-ip path
+    /// Reverse fake-IP → domain for transparent data-plane routing.
     pub async fn fake_ip_domain(&self, ip: IpAddr) -> Option<String> {
         self.fake
             .write()

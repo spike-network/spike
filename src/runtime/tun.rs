@@ -177,6 +177,53 @@ impl TunDevice {
             false
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn enable_nonblocking_io(&self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let fd = self.as_raw_fd();
+        // SAFETY: `fd` is owned by `self.file` and remains valid for this call.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is still valid and F_SETFL only updates its status flags.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_packet(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: the mutable slice is valid for `buffer.len()` bytes, and the
+        // descriptor remains owned by `self` for the duration of the call.
+        let read =
+            unsafe { libc::read(self.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+        if read < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(read as usize)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_packet(&self, packet: &[u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: the immutable slice is valid for `packet.len()` bytes, and
+        // the descriptor remains owned by `self` for the duration of the call.
+        let written =
+            unsafe { libc::write(self.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
+        if written < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(written as usize)
+        }
+    }
 }
 
 impl Drop for TunDevice {
