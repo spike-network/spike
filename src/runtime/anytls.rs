@@ -396,6 +396,7 @@ fn dispatch(
             }
             let mut frame = vec![0u8; 7];
             frame[0] = CMD_HEART_RESP;
+            frame[1..5].copy_from_slice(&sid.to_be_bytes());
             let _ = write_tx.send(frame);
             Ok(())
         }
