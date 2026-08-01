@@ -5,9 +5,9 @@
 //! AND/OR/NOT, FINAL (+ dns-failed), with DNS resolve and no-resolve.
 
 use crate::profile::{
-    collect_remote_ruleset_urls, expand_profile_rules, ExpandOptions, ExpandedRule, Profile,
+    ExpandOptions, ExpandedRule, Profile, collect_remote_ruleset_urls, expand_profile_rules,
 };
-use crate::profile::{parse_rule_line, split_rule_csv, ParsedRule};
+use crate::profile::{ParsedRule, parse_rule_line, split_rule_csv};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::remote_cache::{self, RemoteCacheOptions};
@@ -835,11 +835,12 @@ impl MatchCtx<'_> {
                 domain_suffix_match(&host, suffix, *extended)
             }
             MatchCond::DomainKeyword { keyword } => host.contains(keyword),
-            MatchCond::IpCidr { net, no_resolve } => {
+            MatchCond::IpCidr { net, .. } => {
                 let ip = self.ip.or(self.meta.ip);
                 match ip {
                     Some(ip) => net.contains(ip),
-                    None => !*no_resolve && false,
+                    // no resolved IP: IP-CIDR cannot match (no-resolve does not change this)
+                    None => false,
                 }
             }
             MatchCond::GeoIp { code, .. } => {
@@ -1219,7 +1220,7 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{parse_str, ParseOptions};
+    use crate::profile::{ParseOptions, parse_str};
 
     fn router(conf: &str) -> Router {
         let profile = parse_str(
