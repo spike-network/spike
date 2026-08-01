@@ -14,33 +14,25 @@ use tracing::{info, warn};
 pub async fn handle_socks5(
     mut client: TcpStream,
     peer: SocketAddr,
-    first: &[u8],
+    first: u8,
     ctx: InboundCtx,
     engine: Arc<PolicyEngine>,
     conn_log: Arc<ConnectionLog>,
 ) -> Result<()> {
-    let mut buf = first.to_vec();
-    while buf.len() < 2 {
-        let mut t = [0u8; 32];
-        let n = client.read(&mut t).await?;
-        if n == 0 {
-            bail!("EOF in SOCKS greeting");
-        }
-        buf.extend_from_slice(&t[..n]);
-    }
-    if buf[0] != 0x05 {
+    if first != 0x05 {
         bail!("not SOCKS5");
     }
-    let nmethods = buf[1] as usize;
-    while buf.len() < 2 + nmethods {
-        let mut t = [0u8; 32];
-        let n = client.read(&mut t).await?;
-        if n == 0 {
-            bail!("EOF in SOCKS methods");
-        }
-        buf.extend_from_slice(&t[..n]);
+    let mut count = [0u8; 1];
+    client.read_exact(&mut count).await?;
+    let mut methods = vec![0u8; count[0] as usize];
+    if !methods.is_empty() {
+        client.read_exact(&mut methods).await?;
     }
-    client.write_all(&[0x05, 0x00]).await?;
+    let selected = select_auth_method(&methods);
+    client.write_all(&[0x05, selected]).await?;
+    if selected == 0xff {
+        bail!("SOCKS5 client did not offer no-auth");
+    }
 
     let mut req = [0u8; 4];
     client.read_exact(&mut req).await?;
@@ -116,6 +108,10 @@ pub async fn handle_socks5(
     Ok(())
 }
 
+fn select_auth_method(methods: &[u8]) -> u8 {
+    if methods.contains(&0x00) { 0x00 } else { 0xff }
+}
+
 async fn read_socks_addr(client: &mut TcpStream, atyp: u8) -> Result<(String, u16)> {
     match atyp {
         0x01 => {
@@ -175,4 +171,17 @@ async fn socks_reply_addr(client: &mut TcpStream, rep: u8, addr: SocketAddr) -> 
     }
     client.write_all(&out).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_selects_an_offered_auth_method() {
+        assert_eq!(select_auth_method(&[0x00]), 0x00);
+        assert_eq!(select_auth_method(&[0x02, 0x00]), 0x00);
+        assert_eq!(select_auth_method(&[0x02]), 0xff);
+        assert_eq!(select_auth_method(&[]), 0xff);
+    }
 }

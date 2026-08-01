@@ -6,7 +6,7 @@ use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::Router;
 use crate::runtime::stats::ConnectionLog;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
@@ -48,11 +48,70 @@ pub async fn handle_connection(
         http_proxy_auth,
     };
 
-    if first[0] == 0x05 {
-        debug!(listener = listener_kind, "mixed: SOCKS5");
-        socks5::handle_socks5(client, peer, &first[..n], ctx, engine, conn_log).await
-    } else {
-        debug!(listener = listener_kind, "mixed: HTTP");
-        http::handle_http(client, peer, &first[..n], ctx, engine, conn_log).await
+    match protocol_for_listener(listener_kind, first[0])? {
+        InboundProtocol::Socks5 => {
+            debug!(listener = listener_kind, "inbound: SOCKS5");
+            socks5::handle_socks5(client, peer, first[0], ctx, engine, conn_log).await
+        }
+        InboundProtocol::Http => {
+            debug!(listener = listener_kind, "inbound: HTTP");
+            http::handle_http(client, peer, &first[..n], ctx, engine, conn_log).await
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundProtocol {
+    Http,
+    Socks5,
+}
+
+fn protocol_for_listener(listener_kind: &str, first: u8) -> Result<InboundProtocol> {
+    match listener_kind {
+        "http" | "wifi-http" => Ok(InboundProtocol::Http),
+        "socks" | "wifi-socks" => Ok(InboundProtocol::Socks5),
+        "mixed" => Ok(if first == 0x05 {
+            InboundProtocol::Socks5
+        } else {
+            InboundProtocol::Http
+        }),
+        other => bail!("unknown inbound listener kind `{other}`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_listeners_do_not_protocol_sniff() {
+        assert_eq!(
+            protocol_for_listener("http", 0x05).unwrap(),
+            InboundProtocol::Http
+        );
+        assert_eq!(
+            protocol_for_listener("wifi-http", 0x05).unwrap(),
+            InboundProtocol::Http
+        );
+        assert_eq!(
+            protocol_for_listener("socks", b'G').unwrap(),
+            InboundProtocol::Socks5
+        );
+        assert_eq!(
+            protocol_for_listener("wifi-socks", b'G').unwrap(),
+            InboundProtocol::Socks5
+        );
+    }
+
+    #[test]
+    fn mixed_listener_sniffs_first_byte() {
+        assert_eq!(
+            protocol_for_listener("mixed", 0x05).unwrap(),
+            InboundProtocol::Socks5
+        );
+        assert_eq!(
+            protocol_for_listener("mixed", b'G').unwrap(),
+            InboundProtocol::Http
+        );
     }
 }
