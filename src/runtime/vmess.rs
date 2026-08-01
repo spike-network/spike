@@ -427,12 +427,11 @@ impl AsyncWrite for VmessStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        // empty chunk = EOF
+        // AEAD-encrypted empty chunk = EOF signal
         let this = &mut *self;
         let _ = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                let frame = [0u8; 2];
-                this.inner.write_all(&frame).await
+                this.write_chunk(&[]).await
             })
         });
         Pin::new(&mut self.inner).poll_shutdown(cx)
