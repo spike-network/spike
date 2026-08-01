@@ -12,17 +12,19 @@ use std::sync::Arc;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::net::TcpStream;
 use tracing::{info, warn};
 
-pub async fn handle_http(
-    mut client: TcpStream,
+pub async fn handle_http<S>(
+    mut client: S,
     peer: SocketAddr,
     first: &[u8],
     ctx: InboundCtx,
     engine: Arc<PolicyEngine>,
     conn_log: Arc<ConnectionLog>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut buf = first.to_vec();
     while find_header_end(&buf).is_none() {
         let mut tmp = [0u8; 4096];
@@ -624,19 +626,25 @@ where
     Ok(line)
 }
 
-async fn write_empty_response(client: &mut TcpStream, status: u16, reason: &str) -> Result<()> {
+async fn write_empty_response<S>(client: &mut S, status: u16, reason: &str) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let response =
         format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     client.write_all(response.as_bytes()).await?;
     Ok(())
 }
 
-async fn write_reject_response(
-    client: &mut TcpStream,
+async fn write_reject_response<S>(
+    client: &mut S,
     show_page: bool,
     host: &str,
     policy: &str,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     write_error_response(
         client,
         403,
@@ -695,15 +703,18 @@ fn b64_decode_std(input: &str) -> Result<String, ()> {
     String::from_utf8(bytes).map_err(|_| ())
 }
 
-async fn write_error_response(
-    client: &mut TcpStream,
+async fn write_error_response<S>(
+    client: &mut S,
     status: u16,
     reason: &str,
     show_page: bool,
     host: &str,
     policy: &str,
     detail: &str,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     if show_page {
         let title = if status == 403 {
             "Request rejected"

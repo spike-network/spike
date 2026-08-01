@@ -1,14 +1,17 @@
 //! Spike CLI.
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
 use spike_core::runtime::{
-    CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, EffectiveConfigOptions,
-    ProxyAuth, RunOptions, effective_config, run as runtime_run,
+    CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
+    DEFAULT_UDP_SESSION_IDLE_TIMEOUT, EffectiveConfigOptions, ProxyAuth, RunOptions, RuntimeLimits,
+    effective_config, run as runtime_run,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -88,6 +91,8 @@ enum Commands {
         /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
         #[arg(long, value_name = "USERNAME:PASSWORD")]
         proxy_auth: Option<ProxyAuth>,
+        #[command(flatten)]
+        limits: RuntimeLimitArgs,
         /// Select group member: `--select PROXY=HK` (repeatable)
         #[arg(long = "select", value_name = "GROUP=MEMBER")]
         selects: Vec<String>,
@@ -114,6 +119,8 @@ enum Commands {
         /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
         #[arg(long, value_name = "USERNAME:PASSWORD")]
         proxy_auth: Option<ProxyAuth>,
+        #[command(flatten)]
+        limits: RuntimeLimitArgs,
         /// Select group member at start: `--select PROXY=HK` (repeatable)
         #[arg(long = "select", value_name = "GROUP=MEMBER")]
         selects: Vec<String>,
@@ -129,6 +136,55 @@ enum Commands {
         #[arg(long, default_value = "http://127.0.0.1:6153")]
         url: String,
     },
+}
+
+#[derive(Args, Clone, Copy, Debug)]
+struct RuntimeLimitArgs {
+    /// Maximum concurrent data connections
+    #[arg(long, value_name = "COUNT", default_value_t = DEFAULT_MAX_CONNECTIONS)]
+    max_connections: usize,
+    /// Maximum concurrent control API connections
+    #[arg(
+        long,
+        value_name = "COUNT",
+        default_value_t = DEFAULT_MAX_CONTROL_CONNECTIONS
+    )]
+    max_control_connections: usize,
+    /// Close a TCP data connection after this many idle seconds
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = DEFAULT_TCP_IDLE_TIMEOUT.as_secs()
+    )]
+    tcp_idle_timeout: u64,
+    /// Close an idle SOCKS5 UDP outbound session after this many seconds
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = DEFAULT_UDP_SESSION_IDLE_TIMEOUT.as_secs()
+    )]
+    udp_session_idle_timeout: u64,
+    /// Wait this many seconds for active data connections during shutdown
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = DEFAULT_SHUTDOWN_DEADLINE.as_secs()
+    )]
+    shutdown_deadline: u64,
+}
+
+impl RuntimeLimitArgs {
+    fn into_limits(self) -> Result<RuntimeLimits> {
+        let limits = RuntimeLimits {
+            max_connections: self.max_connections,
+            max_control_connections: self.max_control_connections,
+            tcp_idle_timeout: Duration::from_secs(self.tcp_idle_timeout),
+            udp_session_idle_timeout: Duration::from_secs(self.udp_session_idle_timeout),
+            shutdown_deadline: Duration::from_secs(self.shutdown_deadline),
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -288,6 +344,7 @@ fn run() -> Result<ExitCode> {
             socks_port,
             api_port,
             proxy_auth,
+            limits,
             selects,
         } => {
             let profile = parse_file(
@@ -308,6 +365,7 @@ fn run() -> Result<ExitCode> {
                     socks_port,
                     api_port,
                     proxy_auth,
+                    limits: limits.into_limits()?,
                     selects: parse_selects(selects)?,
                 },
             )?;
@@ -322,6 +380,7 @@ fn run() -> Result<ExitCode> {
             socks_port,
             api_port,
             proxy_auth,
+            limits,
             selects,
         } => {
             // Tracing is initialised inside runtime after reading [General] loglevel.
@@ -336,6 +395,7 @@ fn run() -> Result<ExitCode> {
                 socks_port,
                 api_port,
                 proxy_auth,
+                limits: limits.into_limits()?,
                 selects: parsed_selects,
             }))?;
             Ok(ExitCode::SUCCESS)

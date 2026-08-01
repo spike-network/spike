@@ -22,7 +22,7 @@ fn effective_command_outputs_redacted_stable_json() {
     );
 
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["schema_version"], 2);
     assert_eq!(json["listeners"][0]["address"], "127.0.0.1:6300");
     assert_eq!(json["groups"][0]["selected_member"], "Direct");
 
@@ -42,5 +42,78 @@ fn effective_command_outputs_redacted_stable_json() {
         "0233d11c-15a4-47d3-ade3-48ffca0ce119",
     ] {
         assert!(!text.contains(secret), "effective JSON leaked `{secret}`");
+    }
+}
+
+#[test]
+fn effective_command_reports_runtime_limit_overrides() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/fixtures/synthetic/effective-config.conf");
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .arg("effective")
+        .arg("-f")
+        .arg(fixture)
+        .args([
+            "--max-connections",
+            "7",
+            "--max-control-connections",
+            "3",
+            "--tcp-idle-timeout",
+            "11",
+            "--udp-session-idle-timeout",
+            "13",
+            "--shutdown-deadline",
+            "17",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["runtime"]["max_connections"], 7);
+    assert_eq!(json["runtime"]["max_control_connections"], 3);
+    assert_eq!(json["runtime"]["tcp_idle_timeout_ms"], 11_000);
+    assert_eq!(json["runtime"]["udp_session_idle_timeout_ms"], 13_000);
+    assert_eq!(json["runtime"]["shutdown_deadline_ms"], 17_000);
+}
+
+#[test]
+fn effective_command_rejects_runtime_limits_outside_boundaries() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/fixtures/synthetic/effective-config.conf");
+    for (flag, value, message) in [
+        (
+            "--max-connections",
+            "0",
+            "max connections must be at least 1",
+        ),
+        (
+            "--tcp-idle-timeout",
+            "0",
+            "TCP idle timeout must be at least 1 second",
+        ),
+        (
+            "--shutdown-deadline",
+            "604801",
+            "shutdown deadline must not exceed 604800 seconds",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .arg("effective")
+            .arg("-f")
+            .arg(&fixture)
+            .args([flag, value])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "accepted {flag}={value}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "unexpected error for {flag}={value}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

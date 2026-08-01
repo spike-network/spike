@@ -4,20 +4,19 @@ use crate::profile::{
     BUILTIN_RULESETS, Entry, ExpandOptions, Profile, Severity, expand_profile_rules,
     parse_group_body, parse_proxy_body, parse_rule_line,
 };
-use crate::runtime::ProxyAuth;
 use crate::runtime::compat::{CapabilityCategory, CapabilityStatus, capability_registry};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
 use crate::runtime::general::{GeneralSettings, HostList, LogLevel, SkipPattern};
 use crate::runtime::listen::ListenPlan;
 use crate::runtime::policy::{GroupDef, GroupKind, group_def_from_parsed};
-use crate::runtime::{engine, outbound, remote_cache};
+use crate::runtime::{ProxyAuth, RuntimeLimits, outbound, remote_cache};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
 
-pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 2;
 const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone)]
@@ -28,6 +27,7 @@ pub struct EffectiveConfigOptions {
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
     pub proxy_auth: Option<ProxyAuth>,
+    pub limits: RuntimeLimits,
     pub selects: Vec<(String, String)>,
 }
 
@@ -40,6 +40,7 @@ impl Default for EffectiveConfigOptions {
             socks_port: None,
             api_port: None,
             proxy_auth: None,
+            limits: RuntimeLimits::default(),
             selects: Vec::new(),
         }
     }
@@ -171,6 +172,10 @@ pub struct EffectiveRuntime {
     pub ipv6: bool,
     pub read_etc_hosts: bool,
     pub max_connections: usize,
+    pub max_control_connections: usize,
+    pub tcp_idle_timeout_ms: u64,
+    pub udp_session_idle_timeout_ms: u64,
+    pub shutdown_deadline_ms: u64,
     pub dial_timeout_ms: u64,
     pub proxy_restricted_to_lan: bool,
     pub gateway_restricted_to_lan: bool,
@@ -194,6 +199,7 @@ pub fn effective_config(
     path: &Path,
     options: &EffectiveConfigOptions,
 ) -> Result<EffectiveConfig> {
+    options.limits.validate()?;
     let general = GeneralSettings::from_profile(profile);
     let plan = ListenPlan::from_profile_and_cli(
         profile,
@@ -220,7 +226,7 @@ pub fn effective_config(
             policy: effective_policy_providers(&groups),
             rules: effective_rule_providers(profile),
         },
-        runtime: effective_runtime(&general),
+        runtime: effective_runtime(&general, &options.limits),
     })
 }
 
@@ -604,13 +610,17 @@ fn effective_rule_providers(profile: &Profile) -> Vec<EffectiveRuleProvider> {
     providers
 }
 
-fn effective_runtime(general: &GeneralSettings) -> EffectiveRuntime {
+fn effective_runtime(general: &GeneralSettings, limits: &RuntimeLimits) -> EffectiveRuntime {
     let dial = outbound::DialOptions::default();
     EffectiveRuntime {
         log_level: log_level_name(general.loglevel).into(),
         ipv6: general.ipv6,
         read_etc_hosts: general.read_etc_hosts,
-        max_connections: engine::MAX_CONCURRENT_CONNECTIONS,
+        max_connections: limits.max_connections,
+        max_control_connections: limits.max_control_connections,
+        tcp_idle_timeout_ms: duration_ms(limits.tcp_idle_timeout),
+        udp_session_idle_timeout_ms: duration_ms(limits.udp_session_idle_timeout),
+        shutdown_deadline_ms: duration_ms(limits.shutdown_deadline),
         dial_timeout_ms: duration_ms(dial.timeout),
         proxy_restricted_to_lan: general.proxy_restricted_to_lan,
         gateway_restricted_to_lan: general.gateway_restricted_to_lan,

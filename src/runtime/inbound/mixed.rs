@@ -10,17 +10,18 @@ use crate::runtime::stats::ConnectionLog;
 use anyhow::{Result, bail};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tracing::debug;
 
-use super::InboundCtx;
 use super::http;
 use super::socks5;
+use super::{ActivityStream, ConnectionActivity, InboundCtx, enforce_idle_timeout};
 
 #[allow(clippy::too_many_arguments)] // inbound context bundle passed explicitly
 pub async fn handle_connection(
-    mut client: TcpStream,
+    client: TcpStream,
     peer: SocketAddr,
     router: Arc<Router>,
     engine: Arc<PolicyEngine>,
@@ -30,8 +31,50 @@ pub async fn handle_connection(
     geoip: Arc<GeoDb>,
     listener_kind: &str,
     proxy_auth: Option<ProxyAuth>,
+    tcp_idle_timeout: Duration,
+    udp_session_idle_timeout: Duration,
 ) -> Result<()> {
     let in_port = client.local_addr()?.port();
+    let (activity, activity_receiver) = ConnectionActivity::channel();
+    let client = ActivityStream::new(client, activity.clone());
+    enforce_idle_timeout(
+        handle_connection_inner(
+            client,
+            peer,
+            router,
+            engine,
+            conn_log,
+            general,
+            dns,
+            geoip,
+            listener_kind,
+            proxy_auth,
+            in_port,
+            activity,
+            udp_session_idle_timeout,
+        ),
+        activity_receiver,
+        tcp_idle_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_connection_inner(
+    mut client: ActivityStream<TcpStream>,
+    peer: SocketAddr,
+    router: Arc<Router>,
+    engine: Arc<PolicyEngine>,
+    conn_log: Arc<ConnectionLog>,
+    general: Arc<GeneralSettings>,
+    dns: Arc<DnsResolver>,
+    geoip: Arc<GeoDb>,
+    listener_kind: &str,
+    proxy_auth: Option<ProxyAuth>,
+    in_port: u16,
+    activity: ConnectionActivity,
+    udp_session_idle_timeout: Duration,
+) -> Result<()> {
     let mut first = [0u8; 1];
     let n = client.read(&mut first).await?;
     if n == 0 {
@@ -51,6 +94,8 @@ pub async fn handle_connection(
         geoip,
         proxy_auth,
         in_port,
+        activity,
+        udp_session_idle_timeout,
     };
 
     match protocol_for_listener(listener_kind, first[0])? {

@@ -205,7 +205,6 @@ fn ensure_policy_paths_complete(table: &PolicyTable, report: &PolicyPathReport) 
 /// Extended control API.
 const MAX_CONTROL_HEADER_BYTES: usize = 32 * 1024;
 const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
-const MAX_CONTROL_CONNECTIONS: usize = 64;
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -247,16 +246,18 @@ pub async fn serve_control_api(
     addr: std::net::SocketAddr,
     password: Option<String>,
     web_dashboard: bool,
+    max_connections: usize,
 ) -> Result<()> {
     use tokio::net::TcpListener;
     use tokio::sync::Semaphore;
 
     let listener = TcpListener::bind(addr).await?;
-    let connection_permits = Arc::new(Semaphore::new(MAX_CONTROL_CONNECTIONS));
+    let connection_permits = Arc::new(Semaphore::new(max_connections));
     info!(
         %addr,
         auth = password.is_some(),
         web_dashboard,
+        max_connections,
         "spike control API listening"
     );
 

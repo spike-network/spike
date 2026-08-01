@@ -60,9 +60,11 @@ fn temp_profile() -> PathBuf {
     path
 }
 
-fn start_runtime(port: u16) -> ChildGuard {
+fn start_runtime(port: u16, extra_args: &[&str]) -> ChildGuard {
     let profile = temp_profile();
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let port = port.to_string();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
         .args([
             "run",
             "--file",
@@ -70,13 +72,13 @@ fn start_runtime(port: u16) -> ChildGuard {
             "--listen",
             "127.0.0.1",
             "--http-port",
-            &port.to_string(),
+            &port,
         ])
+        .args(extra_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let child = command.spawn().unwrap();
     ChildGuard { child, profile }
 }
 
@@ -180,7 +182,7 @@ fn assert_drain_counts_logged(logs: &str) {
 #[test]
 fn unix_signals_reload_or_shutdown_as_documented() {
     let sigint_port = reserve_port();
-    let mut sigint_runtime = start_runtime(sigint_port);
+    let mut sigint_runtime = start_runtime(sigint_port, &[]);
     wait_for_listener(&mut sigint_runtime, sigint_port);
     send_signal(&sigint_runtime.child, "INT");
     let status = wait_for_exit(&mut sigint_runtime.child);
@@ -190,7 +192,7 @@ fn unix_signals_reload_or_shutdown_as_documented() {
     assert_drain_counts_logged(&logs);
 
     let sigterm_port = reserve_port();
-    let mut sigterm_runtime = start_runtime(sigterm_port);
+    let mut sigterm_runtime = start_runtime(sigterm_port, &[]);
     wait_for_listener(&mut sigterm_runtime, sigterm_port);
     send_signal(&sigterm_runtime.child, "HUP");
     thread::sleep(Duration::from_millis(300));
@@ -220,4 +222,37 @@ fn unix_signals_reload_or_shutdown_as_documented() {
     );
     let logs = sigterm_runtime.read_logs();
     assert_drain_counts_logged(&logs);
+
+    let deadline_port = reserve_port();
+    let mut deadline_runtime = start_runtime(deadline_port, &["--shutdown-deadline", "1"]);
+    wait_for_listener(&mut deadline_runtime, deadline_port);
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let tunnel = open_connect_tunnel(deadline_port, upstream_port);
+    let (upstream, _) = upstream_listener.accept().unwrap();
+
+    let started = Instant::now();
+    send_signal(&deadline_runtime.child, "TERM");
+    let status = wait_for_exit(&mut deadline_runtime.child);
+    assert!(
+        status.success(),
+        "deadline exit was not successful: {status}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "shutdown did not wait for the configured deadline"
+    );
+    wait_for_listener_to_close(deadline_port);
+    let logs = deadline_runtime.read_logs();
+    assert_drain_counts_logged(&logs);
+    assert!(
+        logs.contains("aborted=1"),
+        "missing aborted task count:\n{logs}"
+    );
+    assert!(
+        logs.contains("deadline_seconds=1"),
+        "missing configured deadline:\n{logs}"
+    );
+    drop(tunnel);
+    drop(upstream);
 }

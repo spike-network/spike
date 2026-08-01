@@ -7,18 +7,20 @@ use crate::runtime::stats::ConnectionLog;
 use anyhow::{Result, bail};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 
-pub async fn handle_socks5(
-    mut client: TcpStream,
+pub async fn handle_socks5<S>(
+    mut client: S,
     peer: SocketAddr,
     first: u8,
     ctx: InboundCtx,
     engine: Arc<PolicyEngine>,
     conn_log: Arc<ConnectionLog>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if first != 0x05 {
         bail!("not SOCKS5");
     }
@@ -132,10 +134,13 @@ fn select_auth_method(methods: &[u8], auth_required: bool) -> u8 {
     }
 }
 
-async fn authenticate_username_password(
-    client: &mut TcpStream,
+async fn authenticate_username_password<S>(
+    client: &mut S,
     auth: &crate::runtime::ProxyAuth,
-) -> Result<bool> {
+) -> Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut header = [0u8; 2];
     client.read_exact(&mut header).await?;
     if header[0] != 0x01 || header[1] == 0 {
@@ -159,7 +164,10 @@ async fn authenticate_username_password(
     Ok(accepted)
 }
 
-async fn read_socks_addr(client: &mut TcpStream, atyp: u8) -> Result<(String, u16)> {
+async fn read_socks_addr<S>(client: &mut S, atyp: u8) -> Result<(String, u16)>
+where
+    S: AsyncRead + Unpin,
+{
     match atyp {
         0x01 => {
             let mut b = [0u8; 4];
@@ -195,14 +203,20 @@ async fn read_socks_addr(client: &mut TcpStream, atyp: u8) -> Result<(String, u1
     }
 }
 
-async fn socks_reply(client: &mut TcpStream, rep: u8) -> Result<()> {
+async fn socks_reply<S>(client: &mut S, rep: u8) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     client
         .write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
     Ok(())
 }
 
-async fn socks_reply_addr(client: &mut TcpStream, rep: u8, addr: SocketAddr) -> Result<()> {
+async fn socks_reply_addr<S>(client: &mut S, rep: u8, addr: SocketAddr) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let mut out = vec![0x05, rep, 0x00];
     match addr {
         SocketAddr::V4(a) => {

@@ -1,10 +1,10 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
-use crate::runtime::ProxyAuth;
 use crate::runtime::control::{self, ControlPlane, RuntimeSnapshot};
 use crate::runtime::inbound;
 use crate::runtime::listen::ListenPlan;
 use crate::runtime::stats::ConnectionLog;
+use crate::runtime::{ProxyAuth, RuntimeLimits};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use std::net::SocketAddr;
@@ -16,9 +16,6 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
 use tracing::{error, info};
 
-pub(super) const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
-pub(super) const DEFAULT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
-
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub profile: PathBuf,
@@ -29,6 +26,7 @@ pub struct RunOptions {
     pub api_port: Option<u16>,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
     pub proxy_auth: Option<ProxyAuth>,
+    pub limits: RuntimeLimits,
     /// Initial select overrides: `GroupName=MemberName`
     pub selects: Vec<(String, String)>,
 }
@@ -47,6 +45,7 @@ struct DrainStats {
 }
 
 pub async fn run(opts: RunOptions) -> Result<()> {
+    opts.limits.validate()?;
     // Initial load (also sets up tracing)
     let snap = control::load_snapshot(&opts.profile, opts.selects.clone()).await?;
 
@@ -101,8 +100,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         let plane_api = Arc::clone(&plane);
         let password = plan.api_password.clone();
         let dashboard = plan.api_web_dashboard;
+        let max_connections = opts.limits.max_control_connections;
         tokio::spawn(async move {
-            if let Err(e) = control::serve_control_api(plane_api, addr, password, dashboard).await {
+            if let Err(e) =
+                control::serve_control_api(plane_api, addr, password, dashboard, max_connections)
+                    .await
+            {
                 error!(error = %e, "control API exited");
             }
         });
@@ -171,8 +174,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
 
     let mut listener_tasks = JoinSet::new();
     let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
-    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
     let proxy_auth = opts.proxy_auth.clone();
+    let tcp_idle_timeout = opts.limits.tcp_idle_timeout;
+    let udp_session_idle_timeout = opts.limits.udp_session_idle_timeout;
     for (listener, kind) in listeners {
         let sem = Arc::clone(&conn_sem);
         let accepted_tx = accepted_tx.clone();
@@ -229,6 +234,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     &state,
                     &conn_log,
                     &proxy_auth,
+                    tcp_idle_timeout,
+                    udp_session_idle_timeout,
                 );
             }
             completed = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
@@ -250,17 +257,19 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             &state,
             &conn_log,
             &proxy_auth,
+            tcp_idle_timeout,
+            udp_session_idle_timeout,
         );
     }
 
     let active = connection_tasks.len();
-    let stats = drain_connection_tasks(&mut connection_tasks, DEFAULT_SHUTDOWN_DEADLINE).await;
+    let stats = drain_connection_tasks(&mut connection_tasks, opts.limits.shutdown_deadline).await;
     info!(
         signal,
         active,
         drained = stats.drained,
         aborted = stats.aborted,
-        deadline_seconds = DEFAULT_SHUTDOWN_DEADLINE.as_secs(),
+        deadline_seconds = opts.limits.shutdown_deadline.as_secs(),
         "shutdown connection drain complete"
     );
     Ok(())
@@ -272,6 +281,8 @@ fn track_connection(
     state: &Arc<ArcSwap<RuntimeSnapshot>>,
     conn_log: &Arc<ConnectionLog>,
     proxy_auth: &Option<ProxyAuth>,
+    tcp_idle_timeout: Duration,
+    udp_session_idle_timeout: Duration,
 ) {
     let state = Arc::clone(state);
     let conn_log = Arc::clone(conn_log);
@@ -305,6 +316,8 @@ fn track_connection(
             Arc::clone(&snap.geoip),
             &kind,
             proxy_auth,
+            tcp_idle_timeout,
+            udp_session_idle_timeout,
         )
         .await
         {

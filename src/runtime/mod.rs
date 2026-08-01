@@ -15,6 +15,7 @@ mod group;
 mod h2_connect;
 pub(crate) mod hysteria2;
 mod inbound;
+mod limits;
 mod listen;
 mod outbound;
 mod policy;
@@ -47,6 +48,11 @@ pub use effective::{
 pub use engine::{RunOptions, run};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};
 pub use group::PolicyEngine;
+pub use limits::{
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
+    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, MAX_CONFIGURED_CONNECTIONS,
+    MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
+};
 pub use listen::ListenPlan;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use policy_path::PolicyPathLoadOptions;
