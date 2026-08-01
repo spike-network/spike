@@ -163,7 +163,11 @@ impl H2Session {
     }
 
     async fn open_tunnel(&self, host: &str, port: u16) -> Result<AnyStream> {
-        let authority = format!("{host}:{port}");
+        let authority = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
         let mut builder = Request::builder().method(Method::CONNECT).uri(&authority);
         // HTTP/2 CONNECT uses :authority; http crate maps host from URI
         if (self.trust_tunnel || self.username.is_some())
