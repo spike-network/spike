@@ -73,6 +73,76 @@ fn swap_padding(padding: &mut [u8], payload_cipher: &mut [u8]) {
     }
 }
 
+fn count_v4_payload_ones(payload_cipher: &[u8]) -> usize {
+    let limit = payload_cipher.len() & !3;
+    payload_cipher[..limit]
+        .iter()
+        .map(|b| b.count_ones() as usize)
+        .sum()
+}
+
+fn make_v4_random_padding(length: usize) -> Vec<u8> {
+    let mut padding = vec![0u8; length];
+    rand::thread_rng().fill_bytes(&mut padding);
+    padding
+}
+
+fn make_v4_bit_count_padding(length: usize, one_bits: usize) -> Vec<u8> {
+    let total_bits = 8 * length;
+    if one_bits > total_bits {
+        return make_v4_random_padding(length);
+    }
+    let mut bitset = vec![0u8; total_bits];
+    for slot in bitset.iter_mut().take(one_bits) {
+        *slot = 1;
+    }
+    // Fisher-Yates shuffle
+    for i in (1..total_bits).rev() {
+        let j = (rand::random::<u64>() % (i as u64 + 1)) as usize;
+        bitset.swap(i, j);
+    }
+    let mut padding = vec![0u8; length];
+    for (i, bit) in bitset.into_iter().enumerate() {
+        if bit == 1 {
+            padding[i / 8] |= 1 << (i % 8);
+        }
+    }
+    padding
+}
+
+fn make_v4_padding(payload_cipher: &[u8], padding_length: usize) -> Vec<u8> {
+    if padding_length == 0 {
+        return Vec::new();
+    }
+    let payload_ones = count_v4_payload_ones(payload_cipher);
+    let payload_bits = 8 * (payload_cipher.len() & !3);
+    let payload_zeros = payload_bits - payload_ones;
+    if payload_zeros == 0 {
+        return make_v4_random_padding(padding_length);
+    }
+    let ratio = payload_ones as f64 / payload_zeros as f64;
+    if ratio <= 0.5 || ratio >= 1.6 {
+        return make_v4_random_padding(padding_length);
+    }
+    let target_base = if payload_zeros < payload_ones {
+        0.4
+    } else {
+        1.6
+    };
+    let target_ratio = target_base + rand::random::<f64>() / 10.0;
+    let total_bits = 8 * (padding_length + (payload_cipher.len() & !3));
+    let target_ones_f =
+        total_bits as f64 * (target_ratio / (target_ratio + 1.0)) - payload_ones as f64;
+    if !target_ones_f.is_finite() || target_ones_f < 0.0 {
+        return make_v4_random_padding(padding_length);
+    }
+    let target_ones = target_ones_f as usize;
+    if target_ones > 8 * padding_length {
+        return make_v4_random_padding(padding_length);
+    }
+    make_v4_bit_count_padding(padding_length, target_ones)
+}
+
 /// Dial Snell and open a TCP tunnel to target.
 ///
 /// When `reuse=true`, idle connections are pooled (ConnectV2) and reused after
@@ -356,9 +426,8 @@ impl SnellConn {
             c
         };
 
-        let mut padding = vec![0u8; padding_len];
+        let mut padding = make_v4_padding(&payload_c, padding_len);
         if padding_len > 0 {
-            rand::thread_rng().fill_bytes(&mut padding);
             swap_padding(&mut padding, &mut payload_c);
         }
 
