@@ -351,6 +351,8 @@ pub struct GeneralSettings {
     pub dns_server: Option<String>,
     pub encrypted_dns_server: Option<String>,
     pub encrypted_dns_follow_outbound_mode: bool,
+    /// Skip TLS cert verify for DoH/DoT.
+    pub encrypted_dns_skip_cert_verify: bool,
     pub hijack_dns: Option<String>,
     pub bypass_tun: Option<String>,
     pub tun_excluded_routes: Option<String>,
@@ -395,6 +397,7 @@ impl Default for GeneralSettings {
             dns_server: None,
             encrypted_dns_server: None,
             encrypted_dns_follow_outbound_mode: false,
+            encrypted_dns_skip_cert_verify: false,
             hijack_dns: None,
             bypass_tun: None,
             tun_excluded_routes: None,
@@ -566,6 +569,11 @@ impl GeneralSettings {
                         s.encrypted_dns_follow_outbound_mode = b;
                     }
                 }
+                "encrypted-dns-skip-cert-verification" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.encrypted_dns_skip_cert_verify = b;
+                    }
+                }
                 "hijack-dns" => {
                     s.hijack_dns = Some(v.to_string());
                 }
@@ -603,7 +611,6 @@ impl GeneralSettings {
                 | "ipv6-vif"
                 | "allow-dns-svcb"
                 | "use-local-host-item-for-proxy"
-                | "encrypted-dns-skip-cert-verification"
                 | "dns-failed-server"
                 | "icmp-forwarding"
                 | "udp-priority"
@@ -645,12 +652,7 @@ impl GeneralSettings {
         if self.proxy_test_udp.is_some() {
             deferred.push("proxy-test-udp");
         }
-        if self.geoip_maxmind_url.is_some() {
-            deferred.push("geoip-maxmind-url");
-        }
-        if self.dns_server.is_some() || self.encrypted_dns_server.is_some() {
-            deferred.push("dns-server/encrypted-dns");
-        }
+        // dns-server / encrypted-dns / always-real-ip / hijack-dns / geoip are active
         if self.bypass_tun.is_some()
             || self.tun_excluded_routes.is_some()
             || self.tun_included_routes.is_some()
@@ -660,8 +662,8 @@ impl GeneralSettings {
         if self.replica {
             deferred.push("replica");
         }
-        if !self.always_real_ip.is_empty() {
-            deferred.push("always-real-ip");
+        if self.encrypted_dns_follow_outbound_mode {
+            deferred.push("encrypted-dns-follow-outbound-mode(full proxy dial)");
         }
         if !deferred.is_empty() {
             tracing::info!(

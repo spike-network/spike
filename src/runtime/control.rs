@@ -1,7 +1,7 @@
 //! Shared runtime state + control API (reload, select, rule match).
 
 use crate::profile::{parse_file, ParseOptions, Profile};
-use crate::runtime::dns::{DnsConfig, DnsResolver};
+use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
@@ -25,6 +25,8 @@ pub struct RuntimeSnapshot {
     pub geoip: Arc<GeoDb>,
     pub profile_path: PathBuf,
     pub loaded_at_unix: u64,
+    /// hijack-dns listeners; aborted on reload when this snapshot is replaced.
+    pub hijack: HijackServers,
 }
 
 /// Handle shared by accept loops and control API.
@@ -55,7 +57,9 @@ impl ControlPlane {
             snap.engine.table().leaves.len(),
             snap.router.rule_count(),
         );
-        self.state.store(snap);
+        // Abort previous hijack listeners so :53 can re-bind.
+        let prev = self.state.swap(snap);
+        prev.hijack.abort();
         info!(%msg, "runtime reloaded");
         Ok(msg)
     }
@@ -148,13 +152,10 @@ pub async fn load_snapshot(
     .context("load rulesets")?;
     info!(rulesets_loaded, "remote ruleset load finished");
 
-    let dns_cfg = DnsConfig::from_profile(
-        &profile,
-        general.read_etc_hosts,
-        general.ipv6,
-        general.dns_server.as_deref(),
-    );
+    let dns_cfg = DnsConfig::from_general(&profile, &general);
     let dns = DnsResolver::new(dns_cfg);
+    // hijack-dns UDP listeners (may require CAP_NET_BIND_SERVICE for :53)
+    let hijack = crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns));
 
     let geoip = geoip::load_geoip(
         general.geoip_maxmind_url.as_deref(),
@@ -175,6 +176,7 @@ pub async fn load_snapshot(
         geoip,
         profile_path: profile_path.to_path_buf(),
         loaded_at_unix,
+        hijack,
     }))
 }
 
@@ -499,7 +501,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
     }
 
     let mut notes = vec![
-        "DNS: dns-server + [Host] + etc/hosts + system fallback".into(),
+        "DNS: dns-server + DoH/DoT + [Host] + always-real-ip + hijack-dns + etc/hosts".into(),
         "GEOIP: requires MMDB (SPIKE_GEOIP_DB or geoip-maxmind-url)".into(),
         "Control API: /reload /groups /select /rules/match /connections".into(),
         "Hot reload: POST /reload or SIGHUP".into(),

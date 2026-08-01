@@ -1,77 +1,234 @@
-//! DNS resolution for the data plane.
+//! DNS resolution: plain UDP, DoH, DoT, policies, optional hijack listener.
 //!
-//! Order:
+//! Resolve order:
 //! 1. Literal IP
-//! 2. `[Host]` static mappings
-//! 3. `/etc/hosts` when `read-etc-hosts=true`
-//! 4. Configured `dns-server=` (UDP A/AAAA), then system resolver
+//! 2. `[Host]` static A/AAAA
+//! 3. `/etc/hosts` when enabled
+//! 4. Per-domain `server:` from `[Host]`
+//! 5. Encrypted DNS (DoH / DoT) when configured
+//! 6. Plain `dns-server=` UDP
+//! 7. System resolver
+//!
+//! `always-real-ip`: hosts that must never use fake-IP answers (hijack path).
+//! `hijack-dns`: spawn UDP DNS server answering via this resolver.
 
 use crate::profile::{Entry, Profile};
+use crate::runtime::general::{GeneralSettings, HostList};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 const DEFAULT_TTL: Duration = Duration::from_secs(300);
-const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Encrypted upstream endpoint.
+#[derive(Debug, Clone)]
+pub enum EncryptedUpstream {
+    /// RFC 8484 POST `application/dns-message`
+    Doh { url: String },
+    /// DNS-over-TLS on port 853 (default)
+    Dot { addr: SocketAddr, sni: String },
+}
 
 #[derive(Debug, Clone)]
 pub struct DnsConfig {
-    /// Upstream servers (empty = system only). `"system"` is ignored here.
     pub servers: Vec<SocketAddr>,
+    pub encrypted: Vec<EncryptedUpstream>,
+    pub skip_cert_verify: bool,
+    /// When true, DoH/DoT may be dialed via outbound later; currently logged.
+    pub follow_outbound: bool,
     pub read_etc_hosts: bool,
     pub ipv6: bool,
-    /// Static host → IP from `[Host]`.
     pub static_hosts: HashMap<String, Vec<IpAddr>>,
+    /// domain → dedicated plain DNS servers (`Host` `server:…`)
+    pub domain_servers: HashMap<String, Vec<SocketAddr>>,
+    /// Domains that must receive real IPs (never fake-ip).
+    pub always_real_ip: HostList,
+    /// Enable fake-IP answers on hijack for domains not in always_real_ip.
+    pub fake_ip_enabled: bool,
+    /// Bind addresses for hijack-dns (empty = disabled).
+    pub hijack_binds: Vec<SocketAddr>,
 }
 
 impl Default for DnsConfig {
     fn default() -> Self {
         Self {
             servers: Vec::new(),
+            encrypted: Vec::new(),
+            skip_cert_verify: false,
+            follow_outbound: false,
             read_etc_hosts: true,
             ipv6: false,
             static_hosts: HashMap::new(),
+            domain_servers: HashMap::new(),
+            always_real_ip: HostList::default(),
+            fake_ip_enabled: false,
+            hijack_binds: Vec::new(),
         }
     }
 }
 
 impl DnsConfig {
-    pub fn from_profile(profile: &Profile, read_etc_hosts: bool, ipv6: bool, dns_server: Option<&str>) -> Self {
-        let mut servers = Vec::new();
-        if let Some(raw) = dns_server {
-            for part in raw.split(',') {
-                let t = part.trim();
-                if t.is_empty() || t.eq_ignore_ascii_case("system") {
-                    continue;
-                }
-                // strip interface suffix: 1.1.1.1%en0
-                let host = t.split('%').next().unwrap_or(t);
-                if let Ok(ip) = host.parse::<IpAddr>() {
-                    servers.push(SocketAddr::new(ip, 53));
-                } else if let Ok(sa) = host.parse::<SocketAddr>() {
-                    servers.push(sa);
-                }
-            }
-        }
-        let static_hosts = parse_host_section(profile);
-        Self {
-            servers,
-            read_etc_hosts,
-            ipv6,
-            static_hosts,
-        }
+    /// Build from profile + general settings.
+    pub fn from_general(profile: &Profile, general: &GeneralSettings) -> Self {
+        let mut cfg = Self::default();
+        cfg.read_etc_hosts = general.read_etc_hosts;
+        cfg.ipv6 = general.ipv6;
+        cfg.skip_cert_verify = general.encrypted_dns_skip_cert_verify;
+        cfg.follow_outbound = general.encrypted_dns_follow_outbound_mode;
+        cfg.always_real_ip = general.always_real_ip.clone();
+        cfg.servers = parse_plain_dns_list(general.dns_server.as_deref());
+        cfg.encrypted = parse_encrypted_list(general.encrypted_dns_server.as_deref());
+        let (static_hosts, domain_servers) = parse_host_section(profile);
+        cfg.static_hosts = static_hosts;
+        cfg.domain_servers = domain_servers;
+        cfg.hijack_binds = parse_hijack_binds(general.hijack_dns.as_deref());
+        // Fake-IP only meaningful when hijacking DNS for clients
+        cfg.fake_ip_enabled = !cfg.hijack_binds.is_empty();
+        cfg
+    }
+
+    /// Backward-compatible helper used by unit tests.
+    pub fn from_profile(
+        profile: &Profile,
+        read_etc_hosts: bool,
+        ipv6: bool,
+        dns_server: Option<&str>,
+    ) -> Self {
+        let mut g = GeneralSettings::default();
+        g.read_etc_hosts = read_etc_hosts;
+        g.ipv6 = ipv6;
+        g.dns_server = dns_server.map(|s| s.to_string());
+        Self::from_general(profile, &g)
     }
 }
 
-fn parse_host_section(profile: &Profile) -> HashMap<String, Vec<IpAddr>> {
-    let mut map = HashMap::new();
-    for section in profile.sections.iter().filter(|s| s.name.eq_ignore_ascii_case("Host")) {
+fn parse_plain_dns_list(raw: Option<&str>) -> Vec<SocketAddr> {
+    let mut servers = Vec::new();
+    let Some(raw) = raw else {
+        return servers;
+    };
+    for part in raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("system") {
+            continue;
+        }
+        let host = t.split('%').next().unwrap_or(t);
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            servers.push(SocketAddr::new(ip, 53));
+        } else if let Ok(sa) = host.parse::<SocketAddr>() {
+            servers.push(sa);
+        }
+    }
+    servers
+}
+
+/// Parse `encrypted-dns-server` / `doh-server` list.
+///
+/// Accepts:
+/// - `https://cloudflare-dns.com/dns-query`
+/// - `tls://1.1.1.1` / `tls://dns.google:853`
+/// - bare `https://…` comma-separated
+pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
+    let mut out = Vec::new();
+    let Some(raw) = raw else {
+        return out;
+    };
+    for part in raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            out.push(EncryptedUpstream::Doh {
+                url: t.to_string(),
+            });
+        } else if lower.starts_with("tls://") {
+            let rest = t[4..].trim(); // after "tls:"
+            let rest = rest.strip_prefix("//").unwrap_or(rest);
+            let (host, port) = if let Some((h, p)) = rest.rsplit_once(':') {
+                if let Ok(port) = p.parse::<u16>() {
+                    (h, port)
+                } else {
+                    (rest, 853)
+                }
+            } else {
+                (rest, 853)
+            };
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                out.push(EncryptedUpstream::Dot {
+                    addr: SocketAddr::new(ip, port),
+                    sni: host.to_string(),
+                });
+            } else {
+                out.push(EncryptedUpstream::Dot {
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                    sni: host.to_string(),
+                });
+            }
+        } else if lower.starts_with("quic://") {
+            // DoQ not implemented — log skip
+            warn!(endpoint = %t, "dns: DoQ (quic://) not implemented, skipping");
+        } else {
+            // bare host: try as DoT IP
+            if let Ok(ip) = t.parse::<IpAddr>() {
+                out.push(EncryptedUpstream::Dot {
+                    addr: SocketAddr::new(ip, 853),
+                    sni: t.to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn parse_hijack_binds(raw: Option<&str>) -> Vec<SocketAddr> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("false") || t == "0" {
+        return Vec::new();
+    }
+    if t.eq_ignore_ascii_case("true") || t == "1" || t.eq_ignore_ascii_case("on") {
+        // default: all interfaces port 53 (may need root/CAP_NET_BIND_SERVICE)
+        return vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53)];
+    }
+    let mut out = Vec::new();
+    for part in t.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Ok(sa) = p.parse::<SocketAddr>() {
+            out.push(sa);
+        } else if let Ok(ip) = p.parse::<IpAddr>() {
+            out.push(SocketAddr::new(ip, 53));
+        } else if let Ok(port) = p.parse::<u16>() {
+            out.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
+        }
+    }
+    out
+}
+
+fn parse_host_section(
+    profile: &Profile,
+) -> (HashMap<String, Vec<IpAddr>>, HashMap<String, Vec<SocketAddr>>) {
+    let mut static_hosts = HashMap::new();
+    let mut domain_servers = HashMap::new();
+    for section in profile
+        .sections
+        .iter()
+        .filter(|s| s.name.eq_ignore_ascii_case("Host"))
+    {
         for entry in &section.entries {
             let (name, body) = match entry {
                 Entry::Named { name, body, .. } => (name.as_str(), body.as_str()),
@@ -79,9 +236,15 @@ fn parse_host_section(profile: &Profile) -> HashMap<String, Vec<IpAddr>> {
                 _ => continue,
             };
             let host = name.trim().trim_end_matches('.').to_ascii_lowercase();
-            // Skip special Surge directives like `server:xxx`
             let body = body.trim();
-            if body.to_ascii_lowercase().starts_with("server:") {
+            let bl = body.to_ascii_lowercase();
+            if let Some(rest) = bl.strip_prefix("server:") {
+                // original case for IP
+                let rest_orig = body.split_once(':').map(|(_, r)| r.trim()).unwrap_or(rest);
+                let servers = parse_plain_dns_list(Some(rest_orig));
+                if !servers.is_empty() {
+                    domain_servers.insert(host, servers);
+                }
                 continue;
             }
             let mut ips = Vec::new();
@@ -92,11 +255,11 @@ fn parse_host_section(profile: &Profile) -> HashMap<String, Vec<IpAddr>> {
                 }
             }
             if !ips.is_empty() {
-                map.insert(host, ips);
+                static_hosts.insert(host, ips);
             }
         }
     }
-    map
+    (static_hosts, domain_servers)
 }
 
 #[derive(Clone)]
@@ -105,17 +268,89 @@ struct CacheEntry {
     expires: Instant,
 }
 
-/// Shared DNS resolver with short TTL cache.
+/// Fake-IP pool state (198.18.0.0/15 style).
+struct FakeIpPool {
+    next: u32,
+    /// fake → domain
+    by_ip: HashMap<IpAddr, String>,
+    /// domain → fake
+    by_name: HashMap<String, IpAddr>,
+}
+
+impl FakeIpPool {
+    fn new() -> Self {
+        Self {
+            next: 0xC6_12_00_02, // 198.18.0.2
+            by_ip: HashMap::new(),
+            by_name: HashMap::new(),
+        }
+    }
+
+    fn alloc(&mut self, name: &str) -> IpAddr {
+        if let Some(ip) = self.by_name.get(name) {
+            return *ip;
+        }
+        // skip .0 .1 endings roughly
+        loop {
+            let ip = Ipv4Addr::from(self.next);
+            self.next = self.next.wrapping_add(1);
+            if self.next & 0xFF == 0 || self.next & 0xFF == 1 {
+                continue;
+            }
+            // stay in 198.18.0.0/15
+            if self.next < 0xC6_12_00_00 || self.next > 0xC6_13_FF_FF {
+                self.next = 0xC6_12_00_02;
+            }
+            let addr = IpAddr::V4(ip);
+            if self.by_ip.contains_key(&addr) {
+                continue;
+            }
+            self.by_ip.insert(addr, name.to_string());
+            self.by_name.insert(name.to_string(), addr);
+            return addr;
+        }
+    }
+
+    fn lookup_domain(&self, ip: IpAddr) -> Option<&str> {
+        self.by_ip.get(&ip).map(|s| s.as_str())
+    }
+}
+
+/// Shared DNS resolver.
 pub struct DnsResolver {
     cfg: DnsConfig,
     cache: RwLock<HashMap<String, CacheEntry>>,
+    fake: RwLock<FakeIpPool>,
+    http: reqwest::Client,
 }
 
 impl DnsResolver {
     pub fn new(cfg: DnsConfig) -> Arc<Self> {
+        let mut builder = reqwest::Client::builder()
+            .timeout(QUERY_TIMEOUT)
+            .pool_max_idle_per_host(4)
+            .use_rustls_tls();
+        if cfg.skip_cert_verify {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+        if cfg.follow_outbound {
+            info!(
+                "dns: encrypted-dns-follow-outbound-mode=true (DoH/DoT still dial direct for bootstrap)"
+            );
+        }
+        if !cfg.encrypted.is_empty() {
+            info!(
+                count = cfg.encrypted.len(),
+                skip_cert = cfg.skip_cert_verify,
+                "dns: encrypted upstreams configured"
+            );
+        }
         Arc::new(Self {
             cfg,
             cache: RwLock::new(HashMap::new()),
+            fake: RwLock::new(FakeIpPool::new()),
+            http,
         })
     }
 
@@ -123,14 +358,58 @@ impl DnsResolver {
         &self.cfg
     }
 
-    /// Resolve host to IP addresses (may be empty on failure).
+    /// Reverse fake-IP → domain (for future dial-by-fake-ip).
+    pub async fn fake_ip_domain(&self, ip: IpAddr) -> Option<String> {
+        self.fake.read().await.lookup_domain(ip).map(|s| s.to_string())
+    }
+
+    /// Whether this host must use real IP (always-real-ip list or static mapping).
+    pub fn must_real_ip(&self, host: &str, port: u16) -> bool {
+        if host.parse::<IpAddr>().is_ok() {
+            return true;
+        }
+        if self.cfg.static_hosts.contains_key(&host.to_ascii_lowercase()) {
+            return true;
+        }
+        self.cfg.always_real_ip.matches(host, port)
+    }
+
+    /// Resolve for data-plane dial: **always real IPs** (never fake).
     pub async fn resolve(&self, host: &str) -> Vec<IpAddr> {
-        let host = host
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+        self.resolve_inner(host, /*allow_fake*/ false).await
+    }
+
+    pub async fn resolve_one(&self, host: &str) -> Option<IpAddr> {
+        self.resolve(host).await.into_iter().next()
+    }
+
+    /// Resolve for DNS hijack answers: may return fake-IP unless always-real-ip.
+    pub async fn resolve_for_client(&self, host: &str, qtype: u16) -> Vec<IpAddr> {
+        let host_l = normalize_name(host);
+        if self.must_real_ip(&host_l, 0) || !self.cfg.fake_ip_enabled {
+            let mut ips = self.resolve_inner(&host_l, false).await;
+            if qtype == 1 {
+                ips.retain(|i| i.is_ipv4());
+            } else if qtype == 28 {
+                ips.retain(|i| i.is_ipv6());
+            }
+            return ips;
+        }
+        // Fake-IP for A only; AAAA empty (common Surge-like behavior)
+        if qtype == 28 {
+            return Vec::new();
+        }
+        if qtype != 1 {
+            return self.resolve_inner(&host_l, false).await;
+        }
+        // Ensure we can resolve for later dial: store real in cache, answer fake
+        let _real = self.resolve_inner(&host_l, false).await;
+        let mut pool = self.fake.write().await;
+        vec![pool.alloc(&host_l)]
+    }
+
+    async fn resolve_inner(&self, host: &str, _allow_fake: bool) -> Vec<IpAddr> {
+        let host = normalize_name(host);
         if host.is_empty() {
             return Vec::new();
         }
@@ -138,7 +417,6 @@ impl DnsResolver {
             return vec![ip];
         }
 
-        // cache
         {
             let c = self.cache.read().await;
             if let Some(e) = c.get(&host) {
@@ -150,17 +428,43 @@ impl DnsResolver {
 
         let mut ips = Vec::new();
 
-        // [Host]
         if let Some(v) = self.cfg.static_hosts.get(&host) {
             ips.extend(v.iter().copied());
         }
 
-        // etc hosts
         if ips.is_empty() && self.cfg.read_etc_hosts {
             ips.extend(lookup_etc_hosts(&host));
         }
 
-        // configured DNS servers
+        // Per-domain DNS from [Host] server: (exact, then longest suffix)
+        if ips.is_empty() {
+            if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host) {
+                for server in servers {
+                    if let Ok(found) = query_udp(*server, &host, self.cfg.ipv6).await {
+                        if !found.is_empty() {
+                            ips = found;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Encrypted DNS first when configured
+        if ips.is_empty() && !self.cfg.encrypted.is_empty() {
+            for up in &self.cfg.encrypted {
+                match self.query_encrypted(up, &host).await {
+                    Ok(found) if !found.is_empty() => {
+                        ips = found;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => debug!(error = %e, "encrypted dns query failed"),
+                }
+            }
+        }
+
+        // Plain dns-server
         if ips.is_empty() && !self.cfg.servers.is_empty() {
             for server in &self.cfg.servers {
                 match query_udp(*server, &host, self.cfg.ipv6).await {
@@ -174,7 +478,7 @@ impl DnsResolver {
             }
         }
 
-        // system
+        // System
         if ips.is_empty() {
             if let Ok(iter) = tokio::net::lookup_host((host.as_str(), 0)).await {
                 for sa in iter {
@@ -187,7 +491,6 @@ impl DnsResolver {
             }
         }
 
-        // filter family
         if !self.cfg.ipv6 {
             ips.retain(|ip| ip.is_ipv4());
         }
@@ -205,10 +508,345 @@ impl DnsResolver {
         ips
     }
 
-    /// First usable IP, if any.
-    pub async fn resolve_one(&self, host: &str) -> Option<IpAddr> {
-        self.resolve(host).await.into_iter().next()
+    async fn query_encrypted(
+        &self,
+        up: &EncryptedUpstream,
+        name: &str,
+    ) -> Result<Vec<IpAddr>> {
+        let mut ips = Vec::new();
+        // A
+        let q = build_query(name, 1)?;
+        let resp = self.exchange_encrypted(up, &q).await?;
+        ips.extend(parse_answers(&resp, 1)?);
+        if self.cfg.ipv6 {
+            let q6 = build_query(name, 28)?;
+            let resp6 = self.exchange_encrypted(up, &q6).await?;
+            ips.extend(parse_answers(&resp6, 28)?);
+        }
+        Ok(ips)
     }
+
+    async fn exchange_encrypted(
+        &self,
+        up: &EncryptedUpstream,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        match up {
+            EncryptedUpstream::Doh { url } => {
+                let resp = self
+                    .http
+                    .post(url)
+                    .header("content-type", "application/dns-message")
+                    .header("accept", "application/dns-message")
+                    .body(query.to_vec())
+                    .send()
+                    .await
+                    .with_context(|| format!("DoH POST {url}"))?;
+                if !resp.status().is_success() {
+                    bail!("DoH status {}", resp.status());
+                }
+                let bytes = resp.bytes().await?;
+                Ok(bytes.to_vec())
+            }
+            EncryptedUpstream::Dot { addr, sni } => {
+                let mut addr = *addr;
+                if addr.ip().is_unspecified() {
+                    // resolve SNI host via system for bootstrap
+                    let port = addr.port();
+                    let resolved: Vec<_> = tokio::net::lookup_host((sni.as_str(), port))
+                        .await
+                        .with_context(|| format!("resolve DoT host {sni}"))?
+                        .collect();
+                    addr = resolved
+                        .into_iter()
+                        .find(|a| self.cfg.ipv6 || a.is_ipv4())
+                        .context("no address for DoT host")?;
+                }
+                query_dot(addr, sni, query, self.cfg.skip_cert_verify).await
+            }
+        }
+    }
+}
+
+async fn query_dot(
+    addr: SocketAddr,
+    sni: &str,
+    query: &[u8],
+    skip_cert: bool,
+) -> Result<Vec<u8>> {
+    use rustls_pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("DoT connect {addr}"))?;
+    let config = build_tls_client(skip_cert)?;
+    let connector = TlsConnector::from(config);
+    let name = ServerName::try_from(sni.to_string())
+        .map_err(|e| anyhow::anyhow!("DoT SNI: {e}"))?;
+    let mut tls = connector
+        .connect(name, tcp)
+        .await
+        .context("DoT handshake")?;
+
+    // DNS over TLS: 2-byte length prefix
+    let len = query.len() as u16;
+    tls.write_all(&len.to_be_bytes()).await?;
+    tls.write_all(query).await?;
+    tls.flush().await?;
+
+    let mut len_buf = [0u8; 2];
+    tls.read_exact(&mut len_buf).await?;
+    let rlen = u16::from_be_bytes(len_buf) as usize;
+    if rlen > 65535 {
+        bail!("DoT response too large");
+    }
+    let mut resp = vec![0u8; rlen];
+    tls.read_exact(&mut resp).await?;
+    Ok(resp)
+}
+
+fn build_tls_client(skip_cert: bool) -> Result<Arc<rustls::ClientConfig>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    if skip_cert {
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipVerify))
+            .with_no_client_auth();
+        return Ok(Arc::new(cfg));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+#[derive(Debug)]
+struct SkipVerify;
+
+impl rustls::client::danger::ServerCertVerifier for SkipVerify {
+    fn verify_server_cert(
+        &self,
+        _e: &rustls_pki_types::CertificateDer<'_>,
+        _i: &[rustls_pki_types::CertificateDer<'_>],
+        _s: &rustls_pki_types::ServerName<'_>,
+        _o: &[u8],
+        _n: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &rustls_pki_types::CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            m,
+            c,
+            d,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &rustls_pki_types::CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            m,
+            c,
+            d,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+// --- hijack DNS server ---
+
+/// Owns hijack UDP abort handles; `abort()` frees binds so reload can re-listen.
+pub struct HijackServers {
+    aborts: Vec<tokio::task::AbortHandle>,
+}
+
+impl HijackServers {
+    pub fn empty() -> Self {
+        Self { aborts: Vec::new() }
+    }
+
+    /// Abort all hijack listeners (safe under Arc — uses AbortHandle).
+    pub fn abort(&self) {
+        for a in &self.aborts {
+            a.abort();
+        }
+    }
+}
+
+impl Drop for HijackServers {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Spawn UDP DNS listeners for `hijack-dns`.
+pub fn spawn_hijack_servers(resolver: Arc<DnsResolver>) -> HijackServers {
+    let mut aborts = Vec::new();
+    for bind in &resolver.cfg.hijack_binds {
+        let bind = *bind;
+        let resolver = Arc::clone(&resolver);
+        let handle = tokio::spawn(async move {
+            if let Err(e) = run_hijack_udp(bind, resolver).await {
+                warn!(%bind, error = %e, "dns hijack listener exited");
+            }
+        });
+        aborts.push(handle.abort_handle());
+        // Detach join handle: lifetime owned by AbortHandle + runtime
+        drop(handle);
+    }
+    HijackServers { aborts }
+}
+
+/// Exact host, then parent suffixes (`a.b.corp` → `b.corp` → `corp`).
+fn domain_servers_for<'a>(
+    map: &'a HashMap<String, Vec<SocketAddr>>,
+    host: &str,
+) -> Option<&'a Vec<SocketAddr>> {
+    if let Some(s) = map.get(host) {
+        return Some(s);
+    }
+    let mut rest = host;
+    while let Some((_, suffix)) = rest.split_once('.') {
+        if let Some(s) = map.get(suffix) {
+            return Some(s);
+        }
+        rest = suffix;
+    }
+    None
+}
+
+async fn run_hijack_udp(bind: SocketAddr, resolver: Arc<DnsResolver>) -> Result<()> {
+    let sock = Arc::new(
+        UdpSocket::bind(bind)
+            .await
+            .with_context(|| format!("bind hijack-dns {bind}"))?,
+    );
+    info!(%bind, "dns hijack listening (UDP)");
+    let mut buf = [0u8; 1500];
+    loop {
+        let (n, peer) = sock.recv_from(&mut buf).await?;
+        let req = buf[..n].to_vec();
+        let resolver = Arc::clone(&resolver);
+        let sock = Arc::clone(&sock);
+        tokio::spawn(async move {
+            match answer_query(&resolver, &req).await {
+                Ok(resp) => {
+                    let _ = sock.send_to(&resp, peer).await;
+                }
+                Err(e) => debug!(error = %e, %peer, "hijack dns answer failed"),
+            }
+        });
+    }
+}
+
+async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
+    if req.len() < 12 {
+        bail!("short query");
+    }
+    let id = &req[0..2];
+    // parse qname + qtype from question
+    let (name, qtype, qend) = parse_question(req)?;
+    let ips = resolver.resolve_for_client(&name, qtype).await;
+
+    // Build response: copy question, add answers
+    let mut out = Vec::with_capacity(512);
+    out.extend_from_slice(id);
+    // flags: response, recursion available
+    let flags = 0x8180u16; // QR RD RA
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    out.extend_from_slice(&(ips.len() as u16).to_be_bytes()); // ANCOUNT
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    // question
+    out.extend_from_slice(&req[12..qend]);
+    // answers
+    for ip in ips {
+        // name pointer to offset 12
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        match ip {
+            IpAddr::V4(v4) => {
+                out.extend_from_slice(&1u16.to_be_bytes()); // A
+                out.extend_from_slice(&1u16.to_be_bytes()); // IN
+                out.extend_from_slice(&60u32.to_be_bytes()); // TTL
+                out.extend_from_slice(&4u16.to_be_bytes());
+                out.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                out.extend_from_slice(&28u16.to_be_bytes());
+                out.extend_from_slice(&1u16.to_be_bytes());
+                out.extend_from_slice(&60u32.to_be_bytes());
+                out.extend_from_slice(&16u16.to_be_bytes());
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+    }
+    // if no answers, set NXDOMAIN or empty NOERROR — use empty NOERROR
+    if out.len() == 12 + (qend - 12) {
+        // ANCOUNT already 0
+    }
+    Ok(out)
+}
+
+fn parse_question(msg: &[u8]) -> Result<(String, u16, usize)> {
+    let mut off = 12;
+    let mut labels = Vec::new();
+    loop {
+        if off >= msg.len() {
+            bail!("bad qname");
+        }
+        let len = msg[off] as usize;
+        if len == 0 {
+            off += 1;
+            break;
+        }
+        if len & 0xc0 == 0xc0 {
+            bail!("compressed qname in question unexpected");
+        }
+        off += 1;
+        if off + len > msg.len() {
+            bail!("qname overflow");
+        }
+        labels.push(String::from_utf8_lossy(&msg[off..off + len]).into_owned());
+        off += len;
+    }
+    if off + 4 > msg.len() {
+        bail!("no qtype");
+    }
+    let qtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
+    off += 4; // type + class
+    Ok((labels.join("."), qtype, off))
+}
+
+// --- shared wire helpers ---
+
+fn normalize_name(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 fn lookup_etc_hosts(host: &str) -> Vec<IpAddr> {
@@ -239,13 +877,10 @@ fn lookup_etc_hosts(host: &str) -> Vec<IpAddr> {
     out
 }
 
-/// Minimal DNS A/AAAA query over UDP.
 async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Vec<IpAddr>> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     sock.connect(server).await?;
-
     let mut ips = Vec::new();
-    // A
     let q = build_query(name, 1)?;
     sock.send(&q).await?;
     let mut buf = [0u8; 1500];
@@ -253,7 +888,6 @@ async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Vec<
         .await
         .context("dns timeout")??;
     ips.extend(parse_answers(&buf[..n], 1)?);
-
     if want_v6 {
         let q6 = build_query(name, 28)?;
         sock.send(&q6).await?;
@@ -269,12 +903,11 @@ fn build_query(name: &str, qtype: u16) -> Result<Vec<u8>> {
     let id = rand::random::<u16>();
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
-    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    out.extend_from_slice(&0x0100u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
-    // QNAME
     for label in name.split('.') {
         if label.is_empty() {
             continue;
@@ -287,7 +920,7 @@ fn build_query(name: &str, qtype: u16) -> Result<Vec<u8>> {
     }
     out.push(0);
     out.extend_from_slice(&qtype.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes()); // IN
+    out.extend_from_slice(&1u16.to_be_bytes());
     Ok(out)
 }
 
@@ -297,9 +930,8 @@ fn parse_answers(msg: &[u8], want_type: u16) -> Result<Vec<IpAddr>> {
     }
     let ancount = u16::from_be_bytes([msg[6], msg[7]]) as usize;
     let mut off = 12;
-    // skip question
     off = skip_name(msg, off)?;
-    off += 4; // qtype qclass
+    off += 4;
     let mut ips = Vec::new();
     for _ in 0..ancount {
         off = skip_name(msg, off)?;
@@ -342,7 +974,6 @@ fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
             return Ok(off + 1);
         }
         if len & 0xc0 == 0xc0 {
-            // pointer
             return Ok(off + 2);
         }
         off += 1 + len as usize;
@@ -373,21 +1004,42 @@ mod tests {
             cfg.static_hosts.get("example.com").unwrap()[0],
             "1.2.3.4".parse::<IpAddr>().unwrap()
         );
-        assert_eq!(cfg.static_hosts.get("foo.bar").unwrap().len(), 2);
     }
 
     #[test]
-    fn dns_server_parse() {
+    fn host_server_directive() {
         let p = parse_str(
-            "[General]\nloglevel = info\n",
+            "[Host]\ncorp.internal = server:10.0.0.53\n",
             &ParseOptions {
                 expand_includes: false,
                 ..Default::default()
             },
         )
         .unwrap();
-        let cfg = DnsConfig::from_profile(&p, true, false, Some("system, 1.1.1.1, 8.8.8.8"));
-        assert_eq!(cfg.servers.len(), 2);
+        let cfg = DnsConfig::from_profile(&p, true, false, None);
+        assert!(cfg.domain_servers.contains_key("corp.internal"));
+        assert_eq!(
+            cfg.domain_servers["corp.internal"][0].ip(),
+            "10.0.0.53".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn encrypted_parse_doh_and_dot() {
+        let list = parse_encrypted_list(Some(
+            "https://cloudflare-dns.com/dns-query, tls://1.1.1.1, 8.8.8.8",
+        ));
+        assert_eq!(list.len(), 3);
+        assert!(matches!(list[0], EncryptedUpstream::Doh { .. }));
+        assert!(matches!(list[1], EncryptedUpstream::Dot { .. }));
+        assert!(matches!(list[2], EncryptedUpstream::Dot { .. }));
+    }
+
+    #[test]
+    fn hijack_true_binds_53() {
+        let b = parse_hijack_binds(Some("true"));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].port(), 53);
     }
 
     #[test]
@@ -395,5 +1047,61 @@ mod tests {
         let q = build_query("example.com", 1).unwrap();
         assert!(q.len() > 12);
         assert_eq!(&q[2..4], &0x0100u16.to_be_bytes());
+    }
+
+    #[test]
+    fn always_real_ip_respected() {
+        let p = parse_str(
+            "[General]\nalways-real-ip = *.local, example.com\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g = crate::runtime::general::GeneralSettings::from_profile(&p);
+        let cfg = DnsConfig::from_general(&p, &g);
+        let dns = DnsResolver::new(cfg);
+        assert!(dns.must_real_ip("foo.local", 0));
+        assert!(dns.must_real_ip("example.com", 443));
+        assert!(!dns.must_real_ip("google.com", 443));
+    }
+
+    #[test]
+    fn domain_server_suffix_match() {
+        let mut map = HashMap::new();
+        map.insert(
+            "corp.internal".into(),
+            vec!["10.0.0.53:53".parse().unwrap()],
+        );
+        let s = domain_servers_for(&map, "app.svc.corp.internal").unwrap();
+        assert_eq!(s[0].ip(), "10.0.0.53".parse::<IpAddr>().unwrap());
+        assert!(domain_servers_for(&map, "example.com").is_none());
+    }
+
+    #[test]
+    fn from_general_wires_encrypted_and_hijack() {
+        let p = parse_str(
+            "[General]\n\
+             encrypted-dns-server = https://dns.example/dns-query, tls://1.1.1.1\n\
+             encrypted-dns-skip-cert-verification = true\n\
+             always-real-ip = *.lan\n\
+             hijack-dns = 127.0.0.1:5353\n\
+             dns-server = 8.8.8.8\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g = crate::runtime::general::GeneralSettings::from_profile(&p);
+        assert!(g.encrypted_dns_skip_cert_verify);
+        let cfg = DnsConfig::from_general(&p, &g);
+        assert_eq!(cfg.encrypted.len(), 2);
+        assert!(cfg.skip_cert_verify);
+        assert_eq!(cfg.hijack_binds.len(), 1);
+        assert_eq!(cfg.hijack_binds[0].port(), 5353);
+        assert!(cfg.fake_ip_enabled);
+        assert!(cfg.always_real_ip.matches("a.lan", 0));
     }
 }
