@@ -12,7 +12,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::TcpStream;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 pub async fn handle_http(
     mut client: TcpStream,
@@ -749,10 +749,9 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let result = tokio::io::copy_bidirectional(&mut a, &mut b).await;
-    if let Err(e) = result {
-        debug!(error = %e, "relay closed");
-    }
+    tokio::io::copy_bidirectional(&mut a, &mut b)
+        .await
+        .context("bidirectional relay failed")?;
     Ok(())
 }
 
@@ -829,6 +828,42 @@ fn parse_absolute_url(url: &str) -> Result<(String, u16, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FailingStream;
+
+    impl AsyncRead for FailingStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            _buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("synthetic read failure")))
+        }
+    }
+
+    impl AsyncWrite for FailingStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buffer: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
 
     #[test]
     fn rejects_ambiguous_request_framing() {
@@ -933,5 +968,11 @@ mod tests {
             escape_html(r#"<img src=x onerror="alert('x')">&"#),
             "&lt;img src=x onerror=&quot;alert(&#39;x&#39;)&quot;&gt;&amp;"
         );
+    }
+
+    #[tokio::test]
+    async fn relay_propagates_io_errors() {
+        let error = relay(FailingStream, FailingStream).await.unwrap_err();
+        assert!(format!("{error:#}").contains("synthetic read failure"));
     }
 }
