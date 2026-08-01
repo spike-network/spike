@@ -2,10 +2,10 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use spike::profile::{
+use spike_core::profile::{
     parse_file, validate, ParseOptions, Severity, ValidateOptions,
 };
-use spike::runtime::{run as runtime_run, RunOptions};
+use spike_core::runtime::{run as runtime_run, RunOptions};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -190,7 +190,7 @@ fn run() -> Result<ExitCode> {
             }
 
             if compat {
-                let cr = spike::runtime::compat_report(&profile, &file);
+                let cr = spike_core::runtime::compat_report(&profile, &file);
                 println!("{}", serde_json::to_string_pretty(&cr)?);
             }
 
@@ -278,11 +278,11 @@ fn run() -> Result<ExitCode> {
                 .parent()
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let mut table = spike::runtime::PolicyTable::from_profile(&profile)?;
+            let mut table = spike_core::runtime::PolicyTable::from_profile(&profile)?;
             let rt = tokio::runtime::Runtime::new()?;
             let report = rt.block_on(table.load_policy_paths(
                 &profile,
-                spike::runtime::PolicyPathLoadOptions {
+                spike_core::runtime::PolicyPathLoadOptions {
                     base_dir,
                     force_refresh: refresh,
                     ..Default::default()

@@ -3,7 +3,7 @@
 //! Official snippets/composed profiles come from https://manual.nssurge.com/
 
 use pretty_assertions::assert_eq;
-use spike::profile::{
+use spike_core::profile::{
     parse_file, parse_str, validate, Entry, ParseOptions, SectionKind, ValidateOptions,
 };
 use std::path::{Path, PathBuf};
@@ -397,9 +397,9 @@ fn ruleset_local_expand_ok() {
         report.diagnostics
     );
 
-    let expand = spike::profile::expand_profile_rules(
+    let expand = spike_core::profile::expand_profile_rules(
         &profile,
-        &spike::profile::ExpandOptions {
+        &spike_core::profile::ExpandOptions {
             base_dir: path.parent().unwrap().to_path_buf(),
             ..Default::default()
         },
@@ -432,7 +432,7 @@ fn official_composed_proxy_schema_ok() {
             .diagnostics
             .iter()
             .filter(|d| {
-                d.severity == spike::profile::Severity::Error
+                d.severity == spike_core::profile::Severity::Error
                     && d.section.as_deref() == Some("Proxy")
             })
             .collect();
