@@ -295,12 +295,12 @@ impl AsyncRead for TlsObfs {
                 Err(e) => return Poll::Ready(Err(e)),
             }
         }
-        // Subsequent: discard 3-byte header of type+ver, read length
+        // Subsequent: read 5-byte TLS record header (type + version + length)
         match tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                let mut hdr = [0u8; 3];
+                let mut hdr = [0u8; 5];
                 this.inner.read_exact(&mut hdr).await?;
-                read_tls_record_len(&mut this.inner).await
+                Ok(u16::from_be_bytes([hdr[3], hdr[4]]) as usize)
             })
         }) {
             Ok(len) => {
