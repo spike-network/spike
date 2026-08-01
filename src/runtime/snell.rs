@@ -75,6 +75,9 @@ fn swap_padding(padding: &mut [u8], payload_cipher: &mut [u8]) {
 }
 
 /// Dial Snell and open a TCP tunnel to target.
+///
+/// When `reuse=true`, idle connections are pooled (ConnectV2) and reused after
+/// the tunnel half-closes.
 pub async fn dial_snell(
     server: &str,
     port: u16,
@@ -86,13 +89,41 @@ pub async fn dial_snell(
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
+    let key = PoolKey {
+        server: server.to_string(),
+        port,
+        psk: psk.to_string(),
+        obfs: obfs.unwrap_or("").to_string(),
+        obfs_host: obfs_host.unwrap_or("").to_string(),
+    };
+
+    if reuse {
+        if let Some(mut snell) = pool_take(&key) {
+            match snell
+                .write_connect_header(target_host, target_port, true)
+                .await
+            {
+                Ok(()) => match snell.read_reply().await {
+                    Ok(()) => {
+                        return Ok(AnyStream::new(PooledSnell {
+                            inner: Some(snell),
+                            key: Some(key),
+                        }));
+                    }
+                    Err(_) => { /* drop dead conn */ }
+                },
+                Err(_) => { /* drop */ }
+            }
+        }
+    }
+
     let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("snell connect {server}:{port}"))?;
     let host = obfs_host.unwrap_or(server);
     let stream =
         crate::runtime::simple_obfs::wrap_obfs(AnyStream::new(tcp), obfs, host, port).await?;
-    dial_snell_over(stream, psk, reuse, target_host, target_port).await
+    dial_snell_over_keyed(stream, psk, reuse, target_host, target_port, Some(key)).await
 }
 
 pub async fn dial_snell_over(
@@ -102,12 +133,143 @@ pub async fn dial_snell_over(
     target_host: &str,
     target_port: u16,
 ) -> Result<AnyStream> {
+    dial_snell_over_keyed(stream, psk, reuse, target_host, target_port, None).await
+}
+
+async fn dial_snell_over_keyed(
+    stream: AnyStream,
+    psk: &str,
+    reuse: bool,
+    target_host: &str,
+    target_port: u16,
+    key: Option<PoolKey>,
+) -> Result<AnyStream> {
     let mut snell = SnellConn::new(stream, psk.as_bytes())?;
     snell
         .write_connect_header(target_host, target_port, reuse)
         .await?;
     snell.read_reply().await?;
-    Ok(AnyStream::new(snell))
+    if reuse {
+        Ok(AnyStream::new(PooledSnell {
+            inner: Some(snell),
+            key,
+        }))
+    } else {
+        Ok(AnyStream::new(snell))
+    }
+}
+
+// --- connection pool (ConnectV2) ---
+
+#[derive(Clone, Hash, Eq, PartialEq, Debug)]
+struct PoolKey {
+    server: String,
+    port: u16,
+    psk: String,
+    obfs: String,
+    obfs_host: String,
+}
+
+static SNELL_POOL: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PoolKey, std::collections::VecDeque<SnellConn>>>,
+> = std::sync::OnceLock::new();
+
+fn snell_pool() -> &'static std::sync::Mutex<
+    std::collections::HashMap<PoolKey, std::collections::VecDeque<SnellConn>>,
+> {
+    SNELL_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn pool_take(key: &PoolKey) -> Option<SnellConn> {
+    snell_pool()
+        .lock()
+        .ok()?
+        .get_mut(key)?
+        .pop_front()
+}
+
+fn pool_put(key: PoolKey, conn: SnellConn) {
+    if let Ok(mut map) = snell_pool().lock() {
+        let q = map.entry(key).or_default();
+        if q.len() < 8 {
+            q.push_back(conn);
+        }
+    }
+}
+
+/// Wraps a SnellConn; on drop half-closes and returns it to the pool.
+struct PooledSnell {
+    inner: Option<SnellConn>,
+    key: Option<PoolKey>,
+}
+
+impl Drop for PooledSnell {
+    fn drop(&mut self) {
+        if let (Some(mut conn), Some(key)) = (self.inner.take(), self.key.take()) {
+            // Best-effort half-close then pool
+            let _ = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    let _ = conn.write_frame(&[], 0).await;
+                })
+            });
+            // Reset reply state for next connect on same salt/AEAD? Snell V2
+            // reuses the AEAD session; next CONNECT is another framed message.
+            conn.reply_done = false;
+            conn.r_plain.clear();
+            conn.r_plain_pos = 0;
+            pool_put(key, conn);
+        }
+    }
+}
+
+impl AsyncRead for PooledSnell {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.inner.as_mut() {
+            Some(c) => Pin::new(c).poll_read(cx, buf),
+            None => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "snell pooled gone",
+            ))),
+        }
+    }
+}
+
+impl AsyncWrite for PooledSnell {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.inner.as_mut() {
+            Some(c) => Pin::new(c).poll_write(cx, buf),
+            None => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "snell pooled gone",
+            ))),
+        }
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.inner.as_mut() {
+            Some(c) => Pin::new(c).poll_flush(cx),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.inner.as_mut() {
+            Some(c) => Pin::new(c).poll_shutdown(cx),
+            None => Poll::Ready(Ok(())),
+        }
+    }
 }
 
 struct SnellConn {

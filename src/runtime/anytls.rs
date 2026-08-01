@@ -1,16 +1,19 @@
-//! AnyTLS client (TLS + session frames + single stream).
+//! AnyTLS client (TLS + session frames).
 //!
 //! Spec: https://github.com/anytls/anytls-go/blob/main/docs/protocol.md
 //!
-//! MVP: one TCP stream per dial (no session pool). Auth + cmdSettings +
-//! cmdSYN (+ wait SYNACK for v2) + SOCKS target + cmdPSH relay.
+//! With pooling (default when dialing via `reuse` path): authenticated TLS
+//! sessions are kept and new logical streams use incrementing stream IDs
+//! (sequential reuse; one active stream per pooled session).
 
 use crate::runtime::stream::AnyStream;
 use anyhow::{bail, Context, Result};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -25,16 +28,33 @@ const CMD_HEART_REQ: u8 = 8;
 const CMD_HEART_RESP: u8 = 9;
 
 /// Dial AnyTLS to `server:port` and open a tunnel to target.
+///
+/// When `reuse` is true, authenticated sessions are pooled and stream IDs
+/// are reused sequentially on the same TLS connection.
 pub async fn dial_anytls(
     server: &str,
     port: u16,
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    reuse: bool,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
+    if reuse {
+        return dial_anytls_pooled(
+            server,
+            port,
+            password,
+            sni,
+            skip_cert_verify,
+            target_host,
+            target_port,
+            opts,
+        )
+        .await;
+    }
     let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("anytls connect {server}:{port}"))?;
@@ -51,38 +71,131 @@ pub async fn dial_anytls_over(
     target_host: &str,
     target_port: u16,
 ) -> Result<AnyStream> {
-    // Auth: sha256(password) || u16be padding_len || padding
+    auth_and_settings(&mut stream, password).await?;
+    open_stream_on(&mut stream, 1, target_host, target_port).await?;
+    Ok(AnyStream::new(AnyTlsStream {
+        raw: Some(stream),
+        stream_id: 1,
+        rx: Vec::new(),
+        rx_pos: 0,
+        closed: false,
+        pool_key: None,
+        next_sid: 2,
+    }))
+}
+
+async fn auth_and_settings(stream: &mut AnyStream, password: &str) -> Result<()> {
     let hash = Sha256::digest(password.as_bytes());
-    let mut pad = [0u8; 30]; // default padding0 = 30-30
+    let mut pad = [0u8; 30];
     rand::thread_rng().fill_bytes(&mut pad);
     let mut auth = Vec::with_capacity(32 + 2 + pad.len());
     auth.extend_from_slice(&hash);
     auth.extend_from_slice(&(pad.len() as u16).to_be_bytes());
     auth.extend_from_slice(&pad);
     stream.write_all(&auth).await?;
-
-    let stream_id: u32 = 1;
-    // cmdSettings (streamId=0 typically)
     let settings = b"v=2\nclient=spike/0.1.0\npadding-md5=00000000000000000000000000000000\n";
-    write_frame(&mut stream, CMD_SETTINGS, 0, settings).await?;
+    write_frame(stream, CMD_SETTINGS, 0, settings).await?;
+    Ok(())
+}
 
-    // cmdSYN
-    write_frame(&mut stream, CMD_SYN, stream_id, &[]).await?;
-
-    // Wait for SYNACK (v2) or first useful frame; also drain waste/heart/settings.
-    wait_synack(&mut stream, stream_id).await?;
-
-    // SOCKS address as first application data (PSH)
+async fn open_stream_on(
+    stream: &mut AnyStream,
+    stream_id: u32,
+    target_host: &str,
+    target_port: u16,
+) -> Result<()> {
+    write_frame(stream, CMD_SYN, stream_id, &[]).await?;
+    wait_synack(stream, stream_id).await?;
     let mut addr = Vec::new();
     append_socks_addr(&mut addr, target_host, target_port)?;
-    write_frame(&mut stream, CMD_PSH, stream_id, &addr).await?;
+    write_frame(stream, CMD_PSH, stream_id, &addr).await?;
+    Ok(())
+}
 
+// --- session pool ---
+
+#[derive(Clone, Hash, Eq, PartialEq, Debug)]
+struct PoolKey {
+    server: String,
+    port: u16,
+    password: String,
+    sni: String,
+}
+
+struct IdleSession {
+    raw: AnyStream,
+    next_sid: u32,
+}
+
+static ANYTLS_POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, VecDeque<IdleSession>>>> =
+    std::sync::OnceLock::new();
+
+fn anytls_pool() -> &'static Mutex<HashMap<PoolKey, VecDeque<IdleSession>>> {
+    ANYTLS_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn dial_anytls_pooled(
+    server: &str,
+    port: u16,
+    password: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    target_host: &str,
+    target_port: u16,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<AnyStream> {
+    let key = PoolKey {
+        server: server.to_string(),
+        port,
+        password: password.to_string(),
+        sni: sni.unwrap_or(server).to_string(),
+    };
+
+    // Try idle session
+    let mut idle = anytls_pool()
+        .lock()
+        .ok()
+        .and_then(|mut m| m.get_mut(&key).and_then(|q| q.pop_front()));
+
+    if let Some(mut sess) = idle.take() {
+        let sid = sess.next_sid;
+        match open_stream_on(&mut sess.raw, sid, target_host, target_port).await {
+            Ok(()) => {
+                return Ok(AnyStream::new(AnyTlsStream {
+                    raw: Some(sess.raw),
+                    stream_id: sid,
+                    rx: Vec::new(),
+                    rx_pos: 0,
+                    closed: false,
+                    pool_key: Some(key),
+                    next_sid: sid.wrapping_add(1).max(2),
+                }));
+            }
+            Err(_) => {
+                // fall through to new connection
+            }
+        }
+    }
+
+    let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
+        .await
+        .with_context(|| format!("anytls connect {server}:{port}"))?;
+    let server_name = sni.unwrap_or(server);
+    let tls = crate::runtime::trojan::wrap_tls(tcp, server_name, skip_cert_verify)
+        .await
+        .with_context(|| format!("anytls TLS to {server_name}"))?;
+    let mut stream = AnyStream::new(tls);
+    auth_and_settings(&mut stream, password).await?;
+    let sid = 1u32;
+    open_stream_on(&mut stream, sid, target_host, target_port).await?;
     Ok(AnyStream::new(AnyTlsStream {
-        raw: stream,
-        stream_id,
+        raw: Some(stream),
+        stream_id: sid,
         rx: Vec::new(),
         rx_pos: 0,
         closed: false,
+        pool_key: Some(key),
+        next_sid: 2,
     }))
 }
 
@@ -171,26 +284,60 @@ fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
 }
 
 struct AnyTlsStream {
-    raw: AnyStream,
+    raw: Option<AnyStream>,
     stream_id: u32,
     rx: Vec<u8>,
     rx_pos: usize,
     closed: bool,
+    pool_key: Option<PoolKey>,
+    next_sid: u32,
+}
+
+impl Drop for AnyTlsStream {
+    fn drop(&mut self) {
+        let (Some(mut raw), Some(key)) = (self.raw.take(), self.pool_key.take()) else {
+            return;
+        };
+        let sid = self.stream_id;
+        let next = self.next_sid;
+        let _ = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let _ = write_frame(&mut raw, CMD_FIN, sid, &[]).await;
+            })
+        });
+        if let Ok(mut map) = anytls_pool().lock() {
+            let q = map.entry(key).or_default();
+            if q.len() < 8 {
+                q.push_back(IdleSession {
+                    raw,
+                    next_sid: next,
+                });
+            }
+        }
+    }
 }
 
 impl AnyTlsStream {
+    fn raw_mut(&mut self) -> io::Result<&mut AnyStream> {
+        self.raw
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "anytls raw gone"))
+    }
+
     async fn fill_rx(&mut self) -> io::Result<()> {
         if self.closed {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "anytls closed"));
         }
         loop {
-            let (cmd, sid, data) = read_frame(&mut self.raw)
+            let raw = self.raw_mut()?;
+            let (cmd, sid, data) = read_frame(raw)
                 .await
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
             match cmd {
                 CMD_WASTE => continue,
                 CMD_HEART_REQ => {
-                    write_frame(&mut self.raw, CMD_HEART_RESP, 0, &[])
+                    let raw = self.raw_mut()?;
+                    write_frame(raw, CMD_HEART_RESP, 0, &[])
                         .await
                         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
                 }
@@ -260,13 +407,16 @@ impl AsyncWrite for AnyTlsStream {
         let sid = self.stream_id;
         let this = &mut *self;
         let len = buf.len();
-        // Chunk large writes
         match tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
+                let raw = this
+                    .raw
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("raw gone"))?;
                 let mut off = 0;
                 while off < buf.len() {
                     let end = (off + 0xFFFF).min(buf.len());
-                    write_frame(&mut this.raw, CMD_PSH, sid, &buf[off..end]).await?;
+                    write_frame(raw, CMD_PSH, sid, &buf[off..end]).await?;
                     off = end;
                 }
                 Ok::<(), anyhow::Error>(())
@@ -278,7 +428,10 @@ impl AsyncWrite for AnyTlsStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.raw).poll_flush(cx)
+        match self.raw.as_mut() {
+            Some(r) => Pin::new(r).poll_flush(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -286,12 +439,22 @@ impl AsyncWrite for AnyTlsStream {
             let sid = self.stream_id;
             let this = &mut *self;
             let _ = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(write_frame(&mut this.raw, CMD_FIN, sid, &[]))
+                tokio::runtime::Handle::current().block_on(async {
+                    if let Some(raw) = this.raw.as_mut() {
+                        let _ = write_frame(raw, CMD_FIN, sid, &[]).await;
+                    }
+                })
             });
             self.closed = true;
         }
-        Pin::new(&mut self.raw).poll_shutdown(cx)
+        // Do not shutdown TLS if pooled — Drop will return session
+        if self.pool_key.is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        match self.raw.as_mut() {
+            Some(r) => Pin::new(r).poll_shutdown(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 }
 
