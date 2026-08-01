@@ -22,9 +22,9 @@ const VER5: u8 = 0x05;
 const CMD_AUTH: u8 = 0x00;
 const CMD_CONNECT: u8 = 0x01;
 const CMD_PACKET: u8 = 0x02;
-const ADDR_DOMAIN: u8 = 0x00;
 const ADDR_IPV4: u8 = 0x01;
 const ADDR_IPV6: u8 = 0x02;
+const ADDR_DOMAIN: u8 = 0x03;
 
 #[derive(Debug, Clone)]
 pub struct TuicConfig {
