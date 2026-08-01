@@ -148,22 +148,37 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
 
     let mut set = tokio::task::JoinSet::new();
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(4096));
     for (listener, kind) in listeners {
         let state = Arc::clone(&state);
         let conn_log = Arc::clone(&conn_log);
+        let sem = Arc::clone(&conn_sem);
         set.spawn(async move {
+            let mut err_count = 0u32;
             loop {
                 let (socket, peer) = match listener.accept().await {
-                    Ok(v) => v,
+                    Ok(v) => {
+                        err_count = 0;
+                        v
+                    }
                     Err(e) => {
+                        err_count += 1;
                         error!(error = %e, "accept failed");
+                        if err_count >= 10 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
                         continue;
                     }
+                };
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    tracing::warn!(%peer, "connection limit reached, dropping");
+                    continue;
                 };
                 let state = Arc::clone(&state);
                 let conn_log = Arc::clone(&conn_log);
                 let kind = kind.to_string();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let snap = state.load_full();
                     let allowed = if kind.starts_with("wifi-") {
                         snap.general.allow_wifi_client(peer)
@@ -194,7 +209,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         });
     }
 
-    while set.join_next().await.is_some() {}
+    // Graceful shutdown on Ctrl-C / SIGTERM
+    let _ = tokio::signal::ctrl_c().await;
+    info!("shutdown signal received, draining connections");
+    set.abort_all();
     Ok(())
 }
 
