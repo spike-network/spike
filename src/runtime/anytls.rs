@@ -1,21 +1,24 @@
-//! AnyTLS client (TLS + session frames).
+//! AnyTLS client with concurrent stream multiplexing.
 //!
 //! Spec: https://github.com/anytls/anytls-go/blob/main/docs/protocol.md
 //!
-//! With pooling (default when dialing via `reuse` path): authenticated TLS
-//! sessions are kept and new logical streams use incrementing stream IDs
-//! (sequential reuse; one active stream per pooled session).
+//! One TLS connection (session) carries many concurrent logical streams
+//! (`cmdSYN` / `cmdPSH` / `cmdFIN`). A background reader demuxes frames by
+//! `streamId`. With `reuse=true`, sessions are pooled across dials.
 
 use crate::runtime::stream::AnyStream;
 use anyhow::{bail, Context, Result};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{mpsc, oneshot};
+use tracing::debug;
 
 const CMD_WASTE: u8 = 0;
 const CMD_SYN: u8 = 1;
@@ -26,11 +29,19 @@ const CMD_ALERT: u8 = 5;
 const CMD_SYNACK: u8 = 7;
 const CMD_HEART_REQ: u8 = 8;
 const CMD_HEART_RESP: u8 = 9;
+const CMD_SERVER_SETTINGS: u8 = 10;
 
-/// Dial AnyTLS to `server:port` and open a tunnel to target.
+const MAX_STREAMS_PER_SESSION: usize = 64;
+const MAX_SESSIONS_PER_KEY: usize = 4;
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Dial AnyTLS and open a tunnel to `target_host:target_port`.
 ///
-/// When `reuse` is true, authenticated sessions are pooled and stream IDs
-/// are reused sequentially on the same TLS connection.
+/// When `reuse` is true, multiplexed sessions are pooled so concurrent dials
+/// share TLS connections (up to [`MAX_STREAMS_PER_SESSION`] streams each).
 pub async fn dial_anytls(
     server: &str,
     port: u16,
@@ -42,47 +53,511 @@ pub async fn dial_anytls(
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    if reuse {
-        return dial_anytls_pooled(
-            server,
-            port,
-            password,
-            sni,
+    let key = PoolKey {
+        server: server.to_string(),
+        port,
+        password: password.to_string(),
+        sni: sni.unwrap_or(server).to_string(),
+    };
+
+    let session = if reuse {
+        get_or_create_session(&key, skip_cert_verify, opts).await?
+    } else {
+        Session::connect(
+            &key.server,
+            key.port,
+            &key.password,
+            &key.sni,
             skip_cert_verify,
-            target_host,
-            target_port,
             opts,
         )
-        .await;
-    }
-    let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
-        .await
-        .with_context(|| format!("anytls connect {server}:{port}"))?;
-    let server_name = sni.unwrap_or(server);
-    let tls = crate::runtime::trojan::wrap_tls(tcp, server_name, skip_cert_verify)
-        .await
-        .with_context(|| format!("anytls TLS to {server_name}"))?;
-    dial_anytls_over(AnyStream::new(tls), password, target_host, target_port).await
+        .await?
+    };
+
+    let stream = session.open_stream(target_host, target_port).await?;
+    Ok(AnyStream::new(stream))
 }
 
+/// Dial over an already-connected transport (underlying-proxy). No pooling.
 pub async fn dial_anytls_over(
-    mut stream: AnyStream,
+    stream: AnyStream,
     password: &str,
     target_host: &str,
     target_port: u16,
 ) -> Result<AnyStream> {
-    auth_and_settings(&mut stream, password).await?;
-    open_stream_on(&mut stream, 1, target_host, target_port).await?;
-    Ok(AnyStream::new(AnyTlsStream {
-        raw: Some(stream),
-        stream_id: 1,
-        rx: Vec::new(),
-        rx_pos: 0,
-        closed: false,
-        pool_key: None,
-        next_sid: 2,
-    }))
+    let session = Session::from_raw(stream, password).await?;
+    let s = session.open_stream(target_host, target_port).await?;
+    Ok(AnyStream::new(s))
 }
+
+// ---------------------------------------------------------------------------
+// Session pool
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Hash, Eq, PartialEq, Debug)]
+struct PoolKey {
+    server: String,
+    port: u16,
+    password: String,
+    sni: String,
+}
+
+static SESSION_POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<Weak<Session>>>>> =
+    std::sync::OnceLock::new();
+
+fn session_pool() -> &'static Mutex<HashMap<PoolKey, Vec<Weak<Session>>>> {
+    SESSION_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn get_or_create_session(
+    key: &PoolKey,
+    skip_cert_verify: bool,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<Arc<Session>> {
+    {
+        let mut map = session_pool().lock().unwrap();
+        let list = map.entry(key.clone()).or_default();
+        list.retain(|w| w.strong_count() > 0);
+        // Prefer newest session with free capacity
+        for w in list.iter().rev() {
+            if let Some(s) = w.upgrade() {
+                if s.alive() && s.stream_count() < MAX_STREAMS_PER_SESSION {
+                    return Ok(s);
+                }
+            }
+        }
+        if list.len() >= MAX_SESSIONS_PER_KEY {
+            for w in list.iter().rev() {
+                if let Some(s) = w.upgrade() {
+                    if s.alive() {
+                        return Ok(s);
+                    }
+                }
+            }
+        }
+    }
+
+    let session = Session::connect(
+        &key.server,
+        key.port,
+        &key.password,
+        &key.sni,
+        skip_cert_verify,
+        opts,
+    )
+    .await?;
+    {
+        let mut map = session_pool().lock().unwrap();
+        map.entry(key.clone())
+            .or_default()
+            .push(Arc::downgrade(&session));
+    }
+    Ok(session)
+}
+
+// ---------------------------------------------------------------------------
+// Session (shared TLS + demux)
+// ---------------------------------------------------------------------------
+
+enum StreamMsg {
+    Data(Vec<u8>),
+    Fin,
+    Err(String),
+}
+
+struct StreamEntry {
+    tx: mpsc::UnboundedSender<StreamMsg>,
+}
+
+struct PendingOpen {
+    tx: oneshot::Sender<Result<()>>,
+}
+
+struct Session {
+    /// Serialised write path: full wire frames.
+    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    write_dead: Arc<AtomicBool>,
+    next_sid: AtomicU32,
+    active: AtomicUsize,
+    dead: Arc<AtomicBool>,
+    streams: Arc<Mutex<HashMap<u32, StreamEntry>>>,
+    pending: Arc<Mutex<HashMap<u32, PendingOpen>>>,
+    _reader: tokio::task::JoinHandle<()>,
+}
+
+impl Session {
+    async fn connect(
+        server: &str,
+        port: u16,
+        password: &str,
+        sni: &str,
+        skip_cert_verify: bool,
+        opts: crate::runtime::outbound::DialOptions,
+    ) -> Result<Arc<Self>> {
+        let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
+            .await
+            .with_context(|| format!("anytls connect {server}:{port}"))?;
+        let tls = crate::runtime::trojan::wrap_tls(tcp, sni, skip_cert_verify)
+            .await
+            .with_context(|| format!("anytls TLS to {sni}"))?;
+        Self::from_raw(AnyStream::new(tls), password).await
+    }
+
+    async fn from_raw(mut stream: AnyStream, password: &str) -> Result<Arc<Self>> {
+        // Auth + settings on the still-unified stream
+        auth_and_settings(&mut stream, password).await?;
+
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let write_dead = Arc::new(AtomicBool::new(false));
+        let write_dead_w = write_dead.clone();
+
+        tokio::spawn(async move {
+            while let Some(buf) = write_rx.recv().await {
+                if wr.write_all(&buf).await.is_err() {
+                    write_dead_w.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            let _ = wr.shutdown().await;
+        });
+
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let dead = Arc::new(AtomicBool::new(false));
+
+        let streams_r = streams.clone();
+        let pending_r = pending.clone();
+        let dead_r = dead.clone();
+        let write_tx_r = write_tx.clone();
+        let write_dead_r = write_dead.clone();
+
+        let reader = tokio::spawn(async move {
+            loop {
+                match read_frame(&mut rd).await {
+                    Ok((cmd, sid, data)) => {
+                        if let Err(e) = dispatch(
+                            cmd,
+                            sid,
+                            data,
+                            &streams_r,
+                            &pending_r,
+                            &write_tx_r,
+                            &write_dead_r,
+                        ) {
+                            debug!(error = %e, "anytls dispatch");
+                            if e.to_string().contains("alert") {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "anytls reader stop");
+                        break;
+                    }
+                }
+            }
+            dead_r.store(true, Ordering::Relaxed);
+            if let Ok(mut p) = pending_r.lock() {
+                for (_, pend) in p.drain() {
+                    let _ = pend.tx.send(Err(anyhow::anyhow!("anytls session closed")));
+                }
+            }
+            if let Ok(mut s) = streams_r.lock() {
+                for (_, ent) in s.drain() {
+                    let _ = ent.tx.send(StreamMsg::Err("session closed".into()));
+                }
+            }
+        });
+
+        Ok(Arc::new(Self {
+            write_tx,
+            write_dead,
+            next_sid: AtomicU32::new(1),
+            active: AtomicUsize::new(0),
+            dead,
+            streams,
+            pending,
+            _reader: reader,
+        }))
+    }
+
+    fn alive(&self) -> bool {
+        !self.dead.load(Ordering::Relaxed) && !self.write_dead.load(Ordering::Relaxed)
+    }
+
+    fn stream_count(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    async fn open_stream(self: &Arc<Self>, host: &str, port: u16) -> Result<MuxStream> {
+        if !self.alive() {
+            bail!("anytls session dead");
+        }
+
+        // Allocate stream id (skip 0)
+        let sid = loop {
+            let id = self.next_sid.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                break id;
+            }
+        };
+
+        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let (ack_tx, ack_rx) = oneshot::channel();
+
+        {
+            let mut streams = self.streams.lock().unwrap();
+            streams.insert(sid, StreamEntry { tx: data_tx });
+        }
+        {
+            let mut pending = self.pending.lock().unwrap();
+            pending.insert(sid, PendingOpen { tx: ack_tx });
+        }
+        self.active.fetch_add(1, Ordering::Relaxed);
+
+        // SYN
+        self.send_frame(CMD_SYN, sid, &[])?;
+
+        // Wait for SYNACK (v2) with timeout; v1 servers may never send one
+        match tokio::time::timeout(std::time::Duration::from_secs(8), ack_rx).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => {
+                self.unregister(sid);
+                return Err(e);
+            }
+            Ok(Err(_)) => {
+                self.unregister(sid);
+                bail!("anytls SYNACK cancelled");
+            }
+            Err(_) => {
+                // timeout — optimistic continue (v1)
+                let _ = self.pending.lock().unwrap().remove(&sid);
+            }
+        }
+
+        // Target address as first PSH
+        let mut addr = Vec::new();
+        append_socks_addr(&mut addr, host, port)?;
+        self.send_frame(CMD_PSH, sid, &addr)?;
+
+        Ok(MuxStream {
+            session: Arc::clone(self),
+            sid,
+            rx: data_rx,
+            pending: Vec::new(),
+            pending_pos: 0,
+            closed: false,
+            fin_sent: false,
+        })
+    }
+
+    fn send_frame(&self, cmd: u8, sid: u32, data: &[u8]) -> Result<()> {
+        if !self.alive() {
+            bail!("anytls session dead");
+        }
+        if data.len() > u16::MAX as usize {
+            bail!("anytls frame too large");
+        }
+        let mut frame = Vec::with_capacity(7 + data.len());
+        frame.push(cmd);
+        frame.extend_from_slice(&sid.to_be_bytes());
+        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        frame.extend_from_slice(data);
+        self.write_tx
+            .send(frame)
+            .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
+        Ok(())
+    }
+
+    fn unregister(&self, sid: u32) {
+        let _ = self.streams.lock().unwrap().remove(&sid);
+        let _ = self.pending.lock().unwrap().remove(&sid);
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn dispatch(
+    cmd: u8,
+    sid: u32,
+    data: Vec<u8>,
+    streams: &Mutex<HashMap<u32, StreamEntry>>,
+    pending: &Mutex<HashMap<u32, PendingOpen>>,
+    write_tx: &mpsc::UnboundedSender<Vec<u8>>,
+    write_dead: &AtomicBool,
+) -> Result<()> {
+    match cmd {
+        CMD_WASTE => Ok(()),
+        CMD_HEART_REQ => {
+            if write_dead.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let mut frame = vec![0u8; 7];
+            frame[0] = CMD_HEART_RESP;
+            let _ = write_tx.send(frame);
+            Ok(())
+        }
+        CMD_ALERT => {
+            let msg = String::from_utf8_lossy(&data).into_owned();
+            if let Ok(mut s) = streams.lock() {
+                for (_, ent) in s.drain() {
+                    let _ = ent.tx.send(StreamMsg::Err(msg.clone()));
+                }
+            }
+            bail!("anytls alert: {msg}");
+        }
+        CMD_SYNACK => {
+            if let Ok(mut p) = pending.lock() {
+                if let Some(pend) = p.remove(&sid) {
+                    if data.is_empty() {
+                        let _ = pend.tx.send(Ok(()));
+                    } else {
+                        let _ = pend.tx.send(Err(anyhow::anyhow!(
+                            "anytls SYNACK error: {}",
+                            String::from_utf8_lossy(&data)
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+        CMD_SETTINGS | CMD_SERVER_SETTINGS => Ok(()),
+        CMD_PSH => {
+            // Early data can substitute for SYNACK on v1 servers
+            if let Ok(mut p) = pending.lock() {
+                if let Some(pend) = p.remove(&sid) {
+                    let _ = pend.tx.send(Ok(()));
+                }
+            }
+            if let Ok(s) = streams.lock() {
+                if let Some(ent) = s.get(&sid) {
+                    let _ = ent.tx.send(StreamMsg::Data(data));
+                }
+            }
+            Ok(())
+        }
+        CMD_FIN => {
+            if let Ok(s) = streams.lock() {
+                if let Some(ent) = s.get(&sid) {
+                    let _ = ent.tx.send(StreamMsg::Fin);
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mux stream (one logical connection)
+// ---------------------------------------------------------------------------
+
+struct MuxStream {
+    session: Arc<Session>,
+    sid: u32,
+    rx: mpsc::UnboundedReceiver<StreamMsg>,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    closed: bool,
+    fin_sent: bool,
+}
+
+impl Drop for MuxStream {
+    fn drop(&mut self) {
+        if !self.fin_sent {
+            let _ = self.session.send_frame(CMD_FIN, self.sid, &[]);
+            self.fin_sent = true;
+        }
+        self.session.unregister(self.sid);
+    }
+}
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if self.pending_pos < self.pending.len() {
+                let n = std::cmp::min(buf.remaining(), self.pending.len() - self.pending_pos);
+                buf.put_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
+                self.pending_pos += n;
+                if self.pending_pos >= self.pending.len() {
+                    self.pending.clear();
+                    self.pending_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if self.closed {
+                return Poll::Ready(Ok(()));
+            }
+            match Pin::new(&mut self.rx).poll_recv(cx) {
+                Poll::Ready(Some(StreamMsg::Data(d))) => {
+                    self.pending = d;
+                    self.pending_pos = 0;
+                }
+                Poll::Ready(Some(StreamMsg::Fin)) => {
+                    self.closed = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(StreamMsg::Err(e))) => {
+                    self.closed = true;
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, e)));
+                }
+                Poll::Ready(None) => {
+                    self.closed = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.closed || self.fin_sent {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls stream closed",
+            )));
+        }
+        let mut off = 0;
+        while off < buf.len() {
+            let end = (off + 0xFFFF).min(buf.len());
+            if let Err(e) = self.session.send_frame(CMD_PSH, self.sid, &buf[off..end]) {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)));
+            }
+            off = end;
+        }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.fin_sent {
+            let _ = self.session.send_frame(CMD_FIN, self.sid, &[]);
+            self.fin_sent = true;
+            self.closed = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire helpers
+// ---------------------------------------------------------------------------
 
 async fn auth_and_settings(stream: &mut AnyStream, password: &str) -> Result<()> {
     let hash = Sha256::digest(password.as_bytes());
@@ -93,128 +568,17 @@ async fn auth_and_settings(stream: &mut AnyStream, password: &str) -> Result<()>
     auth.extend_from_slice(&(pad.len() as u16).to_be_bytes());
     auth.extend_from_slice(&pad);
     stream.write_all(&auth).await?;
+
     let settings = b"v=2\nclient=spike/0.1.0\npadding-md5=00000000000000000000000000000000\n";
-    write_frame(stream, CMD_SETTINGS, 0, settings).await?;
-    Ok(())
-}
-
-async fn open_stream_on(
-    stream: &mut AnyStream,
-    stream_id: u32,
-    target_host: &str,
-    target_port: u16,
-) -> Result<()> {
-    write_frame(stream, CMD_SYN, stream_id, &[]).await?;
-    wait_synack(stream, stream_id).await?;
-    let mut addr = Vec::new();
-    append_socks_addr(&mut addr, target_host, target_port)?;
-    write_frame(stream, CMD_PSH, stream_id, &addr).await?;
-    Ok(())
-}
-
-// --- session pool ---
-
-#[derive(Clone, Hash, Eq, PartialEq, Debug)]
-struct PoolKey {
-    server: String,
-    port: u16,
-    password: String,
-    sni: String,
-}
-
-struct IdleSession {
-    raw: AnyStream,
-    next_sid: u32,
-}
-
-static ANYTLS_POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, VecDeque<IdleSession>>>> =
-    std::sync::OnceLock::new();
-
-fn anytls_pool() -> &'static Mutex<HashMap<PoolKey, VecDeque<IdleSession>>> {
-    ANYTLS_POOL.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-async fn dial_anytls_pooled(
-    server: &str,
-    port: u16,
-    password: &str,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    target_host: &str,
-    target_port: u16,
-    opts: crate::runtime::outbound::DialOptions,
-) -> Result<AnyStream> {
-    let key = PoolKey {
-        server: server.to_string(),
-        port,
-        password: password.to_string(),
-        sni: sni.unwrap_or(server).to_string(),
-    };
-
-    // Try idle session
-    let mut idle = anytls_pool()
-        .lock()
-        .ok()
-        .and_then(|mut m| m.get_mut(&key).and_then(|q| q.pop_front()));
-
-    if let Some(mut sess) = idle.take() {
-        let sid = sess.next_sid;
-        match open_stream_on(&mut sess.raw, sid, target_host, target_port).await {
-            Ok(()) => {
-                return Ok(AnyStream::new(AnyTlsStream {
-                    raw: Some(sess.raw),
-                    stream_id: sid,
-                    rx: Vec::new(),
-                    rx_pos: 0,
-                    closed: false,
-                    pool_key: Some(key),
-                    next_sid: sid.wrapping_add(1).max(2),
-                }));
-            }
-            Err(_) => {
-                // fall through to new connection
-            }
-        }
-    }
-
-    let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
-        .await
-        .with_context(|| format!("anytls connect {server}:{port}"))?;
-    let server_name = sni.unwrap_or(server);
-    let tls = crate::runtime::trojan::wrap_tls(tcp, server_name, skip_cert_verify)
-        .await
-        .with_context(|| format!("anytls TLS to {server_name}"))?;
-    let mut stream = AnyStream::new(tls);
-    auth_and_settings(&mut stream, password).await?;
-    let sid = 1u32;
-    open_stream_on(&mut stream, sid, target_host, target_port).await?;
-    Ok(AnyStream::new(AnyTlsStream {
-        raw: Some(stream),
-        stream_id: sid,
-        rx: Vec::new(),
-        rx_pos: 0,
-        closed: false,
-        pool_key: Some(key),
-        next_sid: 2,
-    }))
-}
-
-async fn write_frame(stream: &mut AnyStream, cmd: u8, sid: u32, data: &[u8]) -> Result<()> {
-    if data.len() > u16::MAX as usize {
-        bail!("anytls frame too large");
-    }
-    let mut hdr = [0u8; 1 + 4 + 2];
-    hdr[0] = cmd;
-    hdr[1..5].copy_from_slice(&sid.to_be_bytes());
-    hdr[5..7].copy_from_slice(&(data.len() as u16).to_be_bytes());
+    let mut hdr = [0u8; 7];
+    hdr[0] = CMD_SETTINGS;
+    hdr[5..7].copy_from_slice(&(settings.len() as u16).to_be_bytes());
     stream.write_all(&hdr).await?;
-    if !data.is_empty() {
-        stream.write_all(data).await?;
-    }
+    stream.write_all(settings).await?;
     Ok(())
 }
 
-async fn read_frame(stream: &mut AnyStream) -> Result<(u8, u32, Vec<u8>)> {
+async fn read_frame(stream: &mut (impl AsyncReadExt + Unpin)) -> Result<(u8, u32, Vec<u8>)> {
     let mut hdr = [0u8; 7];
     stream.read_exact(&mut hdr).await?;
     let cmd = hdr[0];
@@ -225,42 +589,6 @@ async fn read_frame(stream: &mut AnyStream) -> Result<(u8, u32, Vec<u8>)> {
         stream.read_exact(&mut data).await?;
     }
     Ok((cmd, sid, data))
-}
-
-async fn wait_synack(stream: &mut AnyStream, want_sid: u32) -> Result<()> {
-    // Some servers send SYNACK immediately; some may only start after first PSH.
-    // Wait up to a few frames for SYNACK; if we see unrelated PSH for our sid, ok.
-    for _ in 0..16 {
-        let (cmd, sid, data) = read_frame(stream).await?;
-        match cmd {
-            CMD_WASTE => continue,
-            CMD_HEART_REQ => {
-                write_frame(stream, CMD_HEART_RESP, 0, &[]).await?;
-            }
-            CMD_ALERT => {
-                let msg = String::from_utf8_lossy(&data);
-                bail!("anytls alert: {msg}");
-            }
-            CMD_SYNACK if sid == want_sid => {
-                if !data.is_empty() {
-                    bail!(
-                        "anytls SYNACK error: {}",
-                        String::from_utf8_lossy(&data)
-                    );
-                }
-                return Ok(());
-            }
-            CMD_SETTINGS | 10 /* cmdServerSettings */ => continue,
-            CMD_PSH if sid == want_sid => {
-                // Unexpected early data — keep and re-inject? For MVP drop.
-                return Ok(());
-            }
-            CMD_FIN if sid == want_sid => bail!("anytls stream closed before open"),
-            _ => continue,
-        }
-    }
-    // No SYNACK seen — proceed optimistically (v1 servers).
-    Ok(())
 }
 
 fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
@@ -283,181 +611,6 @@ fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-struct AnyTlsStream {
-    raw: Option<AnyStream>,
-    stream_id: u32,
-    rx: Vec<u8>,
-    rx_pos: usize,
-    closed: bool,
-    pool_key: Option<PoolKey>,
-    next_sid: u32,
-}
-
-impl Drop for AnyTlsStream {
-    fn drop(&mut self) {
-        let (Some(mut raw), Some(key)) = (self.raw.take(), self.pool_key.take()) else {
-            return;
-        };
-        let sid = self.stream_id;
-        let next = self.next_sid;
-        let _ = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let _ = write_frame(&mut raw, CMD_FIN, sid, &[]).await;
-            })
-        });
-        if let Ok(mut map) = anytls_pool().lock() {
-            let q = map.entry(key).or_default();
-            if q.len() < 8 {
-                q.push_back(IdleSession {
-                    raw,
-                    next_sid: next,
-                });
-            }
-        }
-    }
-}
-
-impl AnyTlsStream {
-    fn raw_mut(&mut self) -> io::Result<&mut AnyStream> {
-        self.raw
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "anytls raw gone"))
-    }
-
-    async fn fill_rx(&mut self) -> io::Result<()> {
-        if self.closed {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "anytls closed"));
-        }
-        loop {
-            let raw = self.raw_mut()?;
-            let (cmd, sid, data) = read_frame(raw)
-                .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-            match cmd {
-                CMD_WASTE => continue,
-                CMD_HEART_REQ => {
-                    let raw = self.raw_mut()?;
-                    write_frame(raw, CMD_HEART_RESP, 0, &[])
-                        .await
-                        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-                }
-                CMD_ALERT => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        format!("anytls alert: {}", String::from_utf8_lossy(&data)),
-                    ));
-                }
-                CMD_PSH if sid == self.stream_id => {
-                    self.rx = data;
-                    self.rx_pos = 0;
-                    return Ok(());
-                }
-                CMD_FIN if sid == self.stream_id => {
-                    self.closed = true;
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "anytls FIN"));
-                }
-                _ => continue,
-            }
-        }
-    }
-}
-
-impl AsyncRead for AnyTlsStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        loop {
-            if self.rx_pos < self.rx.len() {
-                let n = std::cmp::min(buf.remaining(), self.rx.len() - self.rx_pos);
-                buf.put_slice(&self.rx[self.rx_pos..self.rx_pos + n]);
-                self.rx_pos += n;
-                return Poll::Ready(Ok(()));
-            }
-            let this = &mut *self;
-            match tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(this.fill_rx())
-            }) {
-                Ok(()) => continue,
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        }
-        // unreachable
-        #[allow(unreachable_code)]
-        {
-            let _ = cx;
-            Poll::Pending
-        }
-    }
-}
-
-impl AsyncWrite for AnyTlsStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if self.closed {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "anytls closed",
-            )));
-        }
-        let sid = self.stream_id;
-        let this = &mut *self;
-        let len = buf.len();
-        match tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let raw = this
-                    .raw
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("raw gone"))?;
-                let mut off = 0;
-                while off < buf.len() {
-                    let end = (off + 0xFFFF).min(buf.len());
-                    write_frame(raw, CMD_PSH, sid, &buf[off..end]).await?;
-                    off = end;
-                }
-                Ok::<(), anyhow::Error>(())
-            })
-        }) {
-            Ok(()) => Poll::Ready(Ok(len)),
-            Err(e) => Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e))),
-        }
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match self.raw.as_mut() {
-            Some(r) => Pin::new(r).poll_flush(cx),
-            None => Poll::Ready(Ok(())),
-        }
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        if !self.closed {
-            let sid = self.stream_id;
-            let this = &mut *self;
-            let _ = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    if let Some(raw) = this.raw.as_mut() {
-                        let _ = write_frame(raw, CMD_FIN, sid, &[]).await;
-                    }
-                })
-            });
-            self.closed = true;
-        }
-        // Do not shutdown TLS if pooled — Drop will return session
-        if self.pool_key.is_some() {
-            return Poll::Ready(Ok(()));
-        }
-        match self.raw.as_mut() {
-            Some(r) => Pin::new(r).poll_shutdown(cx),
-            None => Poll::Ready(Ok(())),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +621,16 @@ mod tests {
         append_socks_addr(&mut v, "example.com", 443).unwrap();
         assert_eq!(v[0], 0x03);
         assert_eq!(v[1], 11);
+    }
+
+    #[test]
+    fn frame_roundtrip_shape() {
+        // SYN frame header only
+        let mut frame = Vec::new();
+        frame.push(CMD_SYN);
+        frame.extend_from_slice(&1u32.to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(frame.len(), 7);
+        assert_eq!(frame[0], CMD_SYN);
     }
 }
