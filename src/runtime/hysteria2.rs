@@ -47,6 +47,10 @@ pub struct Hy2Config {
     pub salamander: Option<String>,
     /// Gecko long-header fragmentation PSK (`gecko-password=`); implies Salamander.
     pub gecko: Option<String>,
+    /// Client download bandwidth hint (bits/s) → Hysteria-CC-RX (bytes/s).
+    pub download_bandwidth_bps: Option<u64>,
+    /// Client upload bandwidth (bits/s) → local Brutal congestion controller.
+    pub upload_bandwidth_bps: Option<u64>,
 }
 
 /// Open a TCP tunnel to `target_host:target_port` via Hysteria2.
@@ -64,7 +68,10 @@ pub async fn dial_hysteria2(
     debug!(%addr, sni = %server_name, "hysteria2 quic dial");
 
     let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref())?;
-    let client_cfg = make_client_config(cfg.skip_cert_verify)?;
+    let client_cfg = make_client_config(
+        cfg.skip_cert_verify,
+        cfg.upload_bandwidth_bps,
+    )?;
     endpoint.set_default_client_config(client_cfg);
 
     let connecting = endpoint
@@ -75,7 +82,7 @@ pub async fn dial_hysteria2(
         .with_context(|| format!("hysteria2 quic handshake {addr}"))?;
 
     // HTTP/3 auth on this connection
-    auth_h3(&conn, &cfg.password).await?;
+    auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
 
     // Open proxy stream
     let (mut send, mut recv) = conn
@@ -141,13 +148,16 @@ impl Hy2UdpConn {
         let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
         let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
         let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref())?;
-        endpoint.set_default_client_config(make_client_config(cfg.skip_cert_verify)?);
+        endpoint.set_default_client_config(make_client_config(
+            cfg.skip_cert_verify,
+            cfg.upload_bandwidth_bps,
+        )?);
         let conn = endpoint
             .connect(addr, server_name)
             .with_context(|| format!("hysteria2-udp connect setup {addr}"))?
             .await
             .with_context(|| format!("hysteria2-udp quic handshake {addr}"))?;
-        auth_h3(&conn, &cfg.password).await?;
+        auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
         Ok(Self {
             conn,
             _endpoint: endpoint,
@@ -582,7 +592,10 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
     }
 }
 
-fn make_client_config(skip_cert_verify: bool) -> Result<ClientConfig> {
+fn make_client_config(
+    skip_cert_verify: bool,
+    upload_bps: Option<u64>,
+) -> Result<ClientConfig> {
     let mut tls = if skip_cert_verify {
         let provider = rustls::crypto::ring::default_provider();
         RustlsClientConfig::builder_with_provider(Arc::new(provider))
@@ -605,11 +618,23 @@ fn make_client_config(skip_cert_verify: bool) -> Result<ClientConfig> {
     // Hysteria masquerades as HTTP/3
     let quic_tls = QuicClientConfig::try_from(tls)
         .map_err(|e| anyhow::anyhow!("quic tls config: {e}"))?;
-    Ok(ClientConfig::new(Arc::new(quic_tls)))
+    let mut client = ClientConfig::new(Arc::new(quic_tls));
+    if let Some(bps) = upload_bps {
+        let mut transport = quinn::TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(
+            crate::runtime::brutal::BrutalFactory { bps },
+        ));
+        client.transport_config(Arc::new(transport));
+    }
+    Ok(client)
 }
 
 /// HTTP/3 POST /auth — status must be 233.
-async fn auth_h3(conn: &Connection, password: &str) -> Result<()> {
+async fn auth_h3(
+    conn: &Connection,
+    password: &str,
+    download_bps: Option<u64>,
+) -> Result<()> {
     let h3_conn = h3_quinn::Connection::new(conn.clone());
     let (mut driver, mut send_request) = h3::client::new(h3_conn)
         .await
@@ -628,11 +653,16 @@ async fn auth_h3(conn: &Connection, password: &str) -> Result<()> {
     rand::thread_rng().fill(&mut padding);
     let pad_hex = hex::encode(padding);
 
+    // Hysteria-CC-RX is max receive rate in **bytes/s** (0 = unknown / unlimited)
+    let cc_rx = download_bps
+        .map(crate::runtime::brutal::bps_to_bytes_per_sec)
+        .unwrap_or(0);
+
     let req = Request::builder()
         .method(Method::POST)
         .uri("https://hysteria/auth")
         .header("Hysteria-Auth", password)
-        .header("Hysteria-CC-RX", "0")
+        .header("Hysteria-CC-RX", cc_rx.to_string())
         .header("Hysteria-Padding", pad_hex)
         .body(())
         .context("build auth request")?;
