@@ -687,6 +687,13 @@ impl GeneralSettings {
         is_lan_or_loopback(peer.ip())
     }
 
+    /// Wi-Fi share listeners are LAN-only even when the generic restriction
+    /// flags are disabled. They bind wildcard addresses for reachability, not
+    /// to create a public proxy on multi-homed hosts.
+    pub fn allow_wifi_client(&self, peer: std::net::SocketAddr) -> bool {
+        is_lan_or_loopback(peer.ip())
+    }
+
     /// Surge always-raw-tcp (host list or keyword). Takes priority over force-http.
     pub fn is_always_raw_tcp(&self, host: &str, port: u16) -> bool {
         if self.always_raw_tcp_hosts.matches(host, port) {
@@ -930,5 +937,17 @@ FINAL,DIRECT
         assert!(g.allow_client(lan));
         assert!(g.allow_client(loopback));
         assert!(!g.allow_client(public));
+    }
+
+    #[test]
+    fn wifi_share_is_always_lan_only() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let g = GeneralSettings::default();
+        let lan: SocketAddr = (Ipv4Addr::new(192, 168, 1, 2), 1234).into();
+        let loopback: SocketAddr = (Ipv4Addr::LOCALHOST, 1234).into();
+        let public: SocketAddr = (Ipv4Addr::new(8, 8, 8, 8), 1234).into();
+        assert!(g.allow_wifi_client(lan));
+        assert!(g.allow_wifi_client(loopback));
+        assert!(!g.allow_wifi_client(public));
     }
 }

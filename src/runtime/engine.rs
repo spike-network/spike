@@ -165,8 +165,13 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 let kind = kind.to_string();
                 tokio::spawn(async move {
                     let snap = state.load_full();
-                    if !snap.general.allow_client(peer) {
-                        tracing::warn!(%peer, "reject non-LAN client (proxy-restricted-to-lan)");
+                    let allowed = if kind.starts_with("wifi-") {
+                        snap.general.allow_wifi_client(peer)
+                    } else {
+                        snap.general.allow_client(peer)
+                    };
+                    if !allowed {
+                        tracing::warn!(%peer, listener = %kind, "reject non-LAN client");
                         return;
                     }
                     if let Err(e) = inbound::handle_connection(
