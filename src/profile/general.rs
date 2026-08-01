@@ -575,7 +575,7 @@ pub fn validate_general_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::parse::{parse_str, ParseOptions};
+    use crate::profile::parse::{ParseOptions, parse_str};
 
     #[test]
     fn known_keys() {

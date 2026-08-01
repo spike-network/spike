@@ -7,7 +7,7 @@
 //! `streamId`. With `reuse=true`, sessions are pooled across dials.
 
 use crate::runtime::stream::AnyStream;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;

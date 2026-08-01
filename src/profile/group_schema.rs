@@ -519,7 +519,7 @@ fn validate_one_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::parse::{parse_str, ParseOptions};
+    use crate::profile::parse::{ParseOptions, parse_str};
 
     fn policies_from(profile: &Profile) -> BTreeSet<String> {
         profile.all_policy_names()

@@ -13,9 +13,9 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tracing::debug;
 
+use super::InboundCtx;
 use super::http;
 use super::socks5;
-use super::InboundCtx;
 
 #[allow(clippy::too_many_arguments)] // inbound context bundle passed explicitly
 pub async fn handle_connection(

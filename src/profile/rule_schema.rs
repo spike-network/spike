@@ -621,10 +621,11 @@ mod tests {
     fn parse_pre_matching_flag() {
         let r = parse_rule_line("IP-CIDR,10.0.0.0/8,REJECT-DROP,pre-matching,no-resolve").unwrap();
         assert_eq!(r.policy.as_deref(), Some("REJECT-DROP"));
-        assert!(r
-            .flags
-            .iter()
-            .any(|f| f.eq_ignore_ascii_case("pre-matching")));
+        assert!(
+            r.flags
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("pre-matching"))
+        );
         assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("no-resolve")));
     }
 

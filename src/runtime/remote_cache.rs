@@ -1,6 +1,6 @@
 //! Shared HTTP(S) fetch + disk cache for policy-path / RULE-SET / DOMAIN-SET.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};

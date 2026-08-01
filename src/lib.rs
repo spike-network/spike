@@ -6,5 +6,5 @@ pub mod profile;
 pub mod runtime;
 
 pub use profile::{
-    parse_file, parse_str, validate, ParseOptions, Profile, Severity, ValidationReport,
+    ParseOptions, Profile, Severity, ValidationReport, parse_file, parse_str, validate,
 };

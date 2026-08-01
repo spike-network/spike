@@ -31,7 +31,7 @@ mod vmess;
 mod ws;
 
 pub use control::compat_report;
-pub use engine::{run, RunOptions};
+pub use engine::{RunOptions, run};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};
 pub use group::PolicyEngine;
 pub use listen::ListenPlan;

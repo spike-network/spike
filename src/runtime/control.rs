@@ -1,6 +1,6 @@
 //! Shared runtime state + control API (reload, select, rule match).
 
-use crate::profile::{parse_file, ParseOptions, Profile};
+use crate::profile::{ParseOptions, Profile, parse_file};
 use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};

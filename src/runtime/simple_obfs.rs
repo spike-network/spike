@@ -3,7 +3,7 @@
 //! Compatible with OpenSnell / mihomo simple-obfs clients.
 
 use crate::runtime::stream::AnyStream;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use rand::RngCore;
 use std::io;
 use std::pin::Pin;

@@ -7,8 +7,8 @@
 //! ```
 //! A full profile with a `[Proxy]` section is also accepted.
 
-use crate::profile::{is_full_line_comment, parse_str, strip_inline_comment, ParseOptions};
-use anyhow::{bail, Context, Result};
+use crate::profile::{ParseOptions, is_full_line_comment, parse_str, strip_inline_comment};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};

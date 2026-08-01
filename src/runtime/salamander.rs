@@ -3,9 +3,9 @@
 //! Wire format: `[8-byte salt][payload XOR keystream]`
 //! keystream = BLAKE2b-256(PSK || salt), repeated as needed.
 
-use anyhow::{bail, Result};
-use blake2::digest::{Update, VariableOutput};
+use anyhow::{Result, bail};
 use blake2::Blake2bVar;
+use blake2::digest::{Update, VariableOutput};
 use rand::RngCore;
 
 const SALT_LEN: usize = 8;

@@ -3,7 +3,7 @@
 //! Only binary frames; client always masks. No extensions/permessage-deflate.
 
 use crate::runtime::stream::AnyStream;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use rand::RngCore;
 use std::collections::BTreeMap;
 use std::io;

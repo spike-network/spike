@@ -4,7 +4,7 @@
 //! - 2022: SIP022 / shadowsocks-specs 2022 edition
 
 use crate::runtime::stream::AnyStream;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};

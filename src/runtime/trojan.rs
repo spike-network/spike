@@ -7,7 +7,7 @@
 //! ```
 
 use crate::runtime::stream::AnyStream;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use sha2::{Digest, Sha224};

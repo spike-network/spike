@@ -4,7 +4,7 @@
 
 use pretty_assertions::assert_eq;
 use spike_core::profile::{
-    parse_file, parse_str, validate, Entry, ParseOptions, SectionKind, ValidateOptions,
+    Entry, ParseOptions, SectionKind, ValidateOptions, parse_file, parse_str, validate,
 };
 use std::path::{Path, PathBuf};
 
@@ -148,10 +148,12 @@ fn synthetic_duplicate_proxy_fails_validation() {
     let profile = parse_file(&path, &parse_opts()).unwrap();
     let report = validate(&profile, &ValidateOptions::default());
     assert!(!report.ok());
-    assert!(report
-        .diagnostics
-        .iter()
-        .any(|d| d.message.contains("duplicate")));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("duplicate"))
+    );
 }
 
 #[test]
@@ -168,10 +170,12 @@ fn synthetic_no_final_warns() {
     let profile = parse_file(&path, &parse_opts()).unwrap();
     let report = validate(&profile, &ValidateOptions::default());
     assert!(report.ok(), "missing FINAL is warning by default");
-    assert!(report
-        .diagnostics
-        .iter()
-        .any(|d| d.message.contains("FINAL")));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("FINAL"))
+    );
 }
 
 #[test]
@@ -297,10 +301,12 @@ fn unknown_general_key_warns() {
     let profile = parse_file(&path, &parse_opts()).unwrap();
     let report = validate(&profile, &ValidateOptions::default());
     assert!(report.ok(), "unknown general keys are warnings by default");
-    assert!(report
-        .diagnostics
-        .iter()
-        .any(|d| d.message.contains("this-key-does-not-exist")));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("this-key-does-not-exist"))
+    );
 }
 
 #[test]

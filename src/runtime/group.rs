@@ -3,7 +3,7 @@
 use crate::runtime::outbound::{self, Outbound};
 use crate::runtime::policy::{GroupDef, GroupKind, PolicyTable};
 use crate::runtime::stream::AnyStream;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

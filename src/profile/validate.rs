@@ -265,7 +265,7 @@ fn check_unique_named(diags: &mut Vec<Diagnostic>, profile: &Profile, section_na
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::parse::{parse_str, ParseOptions};
+    use crate::profile::parse::{ParseOptions, parse_str};
 
     #[test]
     fn missing_policy_is_error() {
@@ -279,10 +279,12 @@ mod tests {
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
         assert!(!report.ok());
-        assert!(report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("undefined policy")));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("undefined policy"))
+        );
     }
 
     #[test]
@@ -296,10 +298,12 @@ mod tests {
         )
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
-        assert!(report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("duplicate")));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("duplicate"))
+        );
     }
 
     #[test]
@@ -321,10 +325,12 @@ FINAL,G
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
         assert!(report.ok(), "expected OK, got: {:?}", report.diagnostics);
-        assert!(report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("platform-conditional")));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("platform-conditional"))
+        );
     }
 
     #[test]
@@ -383,9 +389,11 @@ FINAL,Media
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
         assert!(!report.ok());
-        assert!(report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("password")));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("password"))
+        );
     }
 }

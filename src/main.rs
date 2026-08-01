@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use spike_core::profile::{parse_file, validate, ParseOptions, Severity, ValidateOptions};
-use spike_core::runtime::{run as runtime_run, RunOptions};
+use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
+use spike_core::runtime::{RunOptions, run as runtime_run};
 use std::path::PathBuf;
 use std::process::ExitCode;
 

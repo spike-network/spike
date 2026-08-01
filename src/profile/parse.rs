@@ -1,7 +1,7 @@
 //! Surge profile parser.
 
 use crate::profile::ast::{
-    classify_section, split_section_header, Entry, Meta, Profile, Section, SectionKind,
+    Entry, Meta, Profile, Section, SectionKind, classify_section, split_section_header,
 };
 use crate::profile::comment::{is_full_line_comment, split_requirement, strip_inline_comment};
 use std::collections::HashSet;

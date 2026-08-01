@@ -12,10 +12,10 @@
 
 use crate::runtime::stream::AnyStream;
 use aes_gcm::{
-    aead::{Aead, KeyInit},
     Aes128Gcm, Nonce,
+    aead::{Aead, KeyInit},
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::RngCore;
 use std::future::Future;

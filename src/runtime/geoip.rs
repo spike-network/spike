@@ -121,7 +121,9 @@ pub async fn load_geoip(maxmind_url: Option<&str>, disable_auto_update: bool) ->
         }
     }
 
-    warn!("geoip database not available; GEOIP rules will not match until MMDB is installed (SPIKE_GEOIP_DB or geoip-maxmind-url)");
+    warn!(
+        "geoip database not available; GEOIP rules will not match until MMDB is installed (SPIKE_GEOIP_DB or geoip-maxmind-url)"
+    );
     GeoDb::empty()
 }
 

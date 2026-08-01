@@ -1,9 +1,9 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
 use crate::runtime::group::PolicyEngine;
-use crate::runtime::inbound::{base_meta, resolve_policy_meta, InboundCtx};
+use crate::runtime::inbound::{InboundCtx, base_meta, resolve_policy_meta};
 use crate::runtime::stats::ConnectionLog;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

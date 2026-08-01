@@ -635,7 +635,7 @@ fn is_boolish(v: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::parse::{parse_str, ParseOptions};
+    use crate::profile::parse::{ParseOptions, parse_str};
 
     #[test]
     fn parse_http_positional() {

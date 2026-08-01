@@ -92,7 +92,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         tokio::spawn(async move {
             #[cfg(unix)]
             {
-                use tokio::signal::unix::{signal, SignalKind};
+                use tokio::signal::unix::{SignalKind, signal};
                 let mut hup = match signal(SignalKind::hangup()) {
                     Ok(s) => s,
                     Err(e) => {

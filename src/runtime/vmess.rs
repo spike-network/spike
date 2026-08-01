@@ -3,10 +3,10 @@
 //! Spec: https://www.v2fly.org/en_US/developer/protocols/vmess.html
 
 use crate::runtime::stream::AnyStream;
-use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
 use aes::Aes128;
-use aes_gcm::{aead::Aead, Aes128Gcm, Nonce};
-use anyhow::{bail, Context, Result};
+use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
+use aes_gcm::{Aes128Gcm, Nonce, aead::Aead};
+use anyhow::{Context, Result, bail};
 use chacha20poly1305::ChaCha20Poly1305;
 use md5::{Digest as Md5Digest, Md5};
 use rand::RngCore;

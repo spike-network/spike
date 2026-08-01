@@ -8,7 +8,7 @@
 
 use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
-use crate::profile::rule_schema::{parse_rule_line, ParsedRule};
+use crate::profile::rule_schema::{ParsedRule, parse_rule_line};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -549,7 +549,7 @@ pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::parse::{parse_file, ParseOptions};
+    use crate::profile::parse::{ParseOptions, parse_file};
     use std::io::Write;
 
     #[test]
@@ -580,10 +580,12 @@ mod tests {
                 && r.rule.value.as_deref() == Some("ads.example.test")
                 && r.rule.policy.as_deref() == Some("REJECT")
         }));
-        assert!(report
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("remote expanded")));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("remote expanded"))
+        );
     }
 
     #[test]

@@ -9,13 +9,13 @@
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
-use crate::runtime::inbound::{base_meta, resolve_policy_meta, InboundCtx};
+use crate::runtime::inbound::{InboundCtx, base_meta, resolve_policy_meta};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::ss::{self, Ss2022UdpSession, SsMethod};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::tuic::{TuicConfig, TuicUdpConn};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;

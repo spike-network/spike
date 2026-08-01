@@ -8,10 +8,10 @@ use crate::runtime::stream::AnyStream;
 use crate::runtime::trojan;
 use crate::runtime::tuic::{self, TuicConfig};
 use crate::runtime::vmess::{self, VmessSecurity};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{lookup_host, TcpStream};
+use tokio::net::{TcpStream, lookup_host};
 
 /// Shared dial options from `[General]`.
 #[derive(Debug, Clone, Copy)]

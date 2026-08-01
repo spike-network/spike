@@ -7,7 +7,7 @@
 //! concurrent tunnels per underlying HTTP/2 connection.
 
 use crate::runtime::stream::AnyStream;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use http::{Method, Request};
 use std::collections::VecDeque;
 use std::io;

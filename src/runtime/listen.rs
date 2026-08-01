@@ -192,7 +192,7 @@ fn split_listen(v: &str) -> Option<(String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{parse_str, ParseOptions};
+    use crate::profile::{ParseOptions, parse_str};
 
     #[test]
     fn ports_from_general() {
@@ -269,11 +269,15 @@ mod tests {
         assert_eq!(plan.wifi_http_port, Some(2080));
         assert_eq!(plan.wifi_socks_port, Some(6153));
         let addrs = plan.data_addrs();
-        assert!(addrs
-            .iter()
-            .any(|(a, k)| *k == "wifi-http" && a.port() == 2080));
-        assert!(addrs
-            .iter()
-            .any(|(a, k)| *k == "wifi-socks" && a.port() == 6153));
+        assert!(
+            addrs
+                .iter()
+                .any(|(a, k)| *k == "wifi-http" && a.port() == 2080)
+        );
+        assert!(
+            addrs
+                .iter()
+                .any(|(a, k)| *k == "wifi-socks" && a.port() == 6153)
+        );
     }
 }

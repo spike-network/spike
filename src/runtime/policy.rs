@@ -1,9 +1,9 @@
 //! Runtime policy table: leaf outbounds + proxy groups.
 
-use crate::profile::{parse_group_body, parse_proxy_body, Entry, Profile};
+use crate::profile::{Entry, Profile, parse_group_body, parse_proxy_body};
 use crate::runtime::outbound::Outbound;
 use crate::runtime::ss::SsMethod;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
@@ -735,7 +735,7 @@ pub fn unique_members(members: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{parse_str, ParseOptions};
+    use crate::profile::{ParseOptions, parse_str};
 
     #[test]
     fn vmess_parsed() {

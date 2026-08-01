@@ -773,7 +773,7 @@ pub(crate) fn parse_duration_secs(v: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{parse_str, ParseOptions};
+    use crate::profile::{ParseOptions, parse_str};
 
     #[test]
     fn loglevel_from_profile() {

@@ -14,7 +14,7 @@
 
 use crate::profile::{Entry, Profile};
 use crate::runtime::general::{GeneralSettings, HostList};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -988,7 +988,7 @@ fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{parse_str, ParseOptions};
+    use crate::profile::{ParseOptions, parse_str};
 
     #[test]
     fn host_section_parsed() {
