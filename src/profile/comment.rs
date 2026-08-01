@@ -81,7 +81,9 @@ pub fn split_requirement(line: &str) -> (String, Option<String>) {
     // Leading #!REQUIREMENT EXPR rest
     let upper_prefix = "#!REQUIREMENT";
     if trimmed.len() >= upper_prefix.len()
-        && trimmed[..upper_prefix.len()].eq_ignore_ascii_case(upper_prefix)
+        && trimmed
+            .get(..upper_prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(upper_prefix))
     {
         let rest = trimmed[upper_prefix.len()..].trim_start();
         if let Some((expr, code)) = split_leading_requirement(rest) {
