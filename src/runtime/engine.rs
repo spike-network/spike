@@ -218,11 +218,36 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         });
     }
 
-    // Graceful shutdown on Ctrl-C / SIGTERM
-    let _ = tokio::signal::ctrl_c().await;
-    info!("shutdown signal received, draining connections");
+    let signal = shutdown_signal().await?;
+    info!(signal, "shutdown signal received; stopping listeners");
     set.abort_all();
+    while set.join_next().await.is_some() {}
     Ok(())
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() -> Result<&'static str> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate()).context("register SIGTERM handler")?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => {
+            result.context("listen for SIGINT")?;
+            Ok("SIGINT")
+        }
+        received = terminate.recv() => {
+            received.context("SIGTERM signal stream closed")?;
+            Ok("SIGTERM")
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() -> Result<&'static str> {
+    tokio::signal::ctrl_c()
+        .await
+        .context("listen for shutdown signal")?;
+    Ok("SIGINT")
 }
 
 fn warn_signal(e: std::io::Error) {
