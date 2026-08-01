@@ -230,6 +230,10 @@ impl IpNet {
         if let Some((ip, pref)) = s.split_once('/') {
             let addr: IpAddr = ip.parse().ok()?;
             let prefix: u8 = pref.parse().ok()?;
+            let max = if addr.is_ipv4() { 32 } else { 128 };
+            if prefix > max {
+                return None;
+            }
             Some(Self { addr, prefix })
         } else {
             let addr: IpAddr = s.parse().ok()?;
