@@ -247,19 +247,18 @@ async fn dial_ss2022_over(
 }
 
 fn decode_ss2022_psk(password: &str, key_len: usize) -> Result<Vec<u8>> {
-    // PSK is base64; also accept raw hex or raw bytes of exact length
+    // PSK is base64; also accept raw bytes of exact length
     let t = password.trim();
     if let Ok(b) = b64_decode(t) {
         if b.len() == key_len {
             return Ok(b);
         }
-        // some configs use longer base64; truncate/pad is wrong — error
-        if b.len() > key_len {
-            return Ok(b[..key_len].to_vec());
-        }
+        bail!(
+            "ss2022 base64 PSK decodes to {} bytes, expected {key_len}",
+            b.len()
+        );
     }
-    // fallback: treat as password and derive via blake3 for convenience (non-standard)
-    // Prefer fail if not base64 of right size
+    // fallback: treat as raw password of exact length
     if t.len() == key_len {
         return Ok(t.as_bytes().to_vec());
     }
