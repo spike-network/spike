@@ -27,6 +27,11 @@ use tracing::{debug, info, warn};
 
 const DEFAULT_TTL: Duration = Duration::from_secs(300);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DNS_CACHE_ENTRIES: usize = 4096;
+const MAX_FAKE_IP_ENTRIES: usize = 65_536;
+const FAKE_IP_LEASE: Duration = Duration::from_secs(60 * 60);
+const FAKE_IP_RANGE_START: u32 = 0xC6_12_00_02; // 198.18.0.2
+const FAKE_IP_RANGE_END: u32 = 0xC6_13_FF_FF; // 198.19.255.255
 
 /// Encrypted upstream endpoint.
 #[derive(Debug, Clone)]
@@ -274,51 +279,125 @@ struct CacheEntry {
     expires: Instant,
 }
 
+fn insert_cache_entry(
+    cache: &mut HashMap<String, CacheEntry>,
+    host: String,
+    entry: CacheEntry,
+    max_entries: usize,
+) {
+    if max_entries == 0 {
+        return;
+    }
+    let now = Instant::now();
+    cache.retain(|_, cached| cached.expires > now);
+    if !cache.contains_key(&host)
+        && cache.len() >= max_entries
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, cached)| cached.expires)
+            .map(|(name, _)| name.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(host, entry);
+}
+
 /// Fake-IP pool state (198.18.0.0/15 style).
 struct FakeIpPool {
     next: u32,
+    capacity: usize,
+    lease: Duration,
     /// fake → domain
     by_ip: HashMap<IpAddr, String>,
     /// domain → fake
     by_name: HashMap<String, IpAddr>,
+    /// domain → lease expiry
+    expires: HashMap<String, Instant>,
 }
 
 impl FakeIpPool {
     fn new() -> Self {
+        Self::with_limits(MAX_FAKE_IP_ENTRIES, FAKE_IP_LEASE)
+    }
+
+    fn with_limits(capacity: usize, lease: Duration) -> Self {
         Self {
-            next: 0xC6_12_00_02, // 198.18.0.2
+            next: FAKE_IP_RANGE_START,
+            capacity,
+            lease,
             by_ip: HashMap::new(),
             by_name: HashMap::new(),
+            expires: HashMap::new(),
         }
     }
 
-    fn alloc(&mut self, name: &str) -> IpAddr {
+    fn alloc(&mut self, name: &str) -> Option<IpAddr> {
+        self.alloc_at(name, Instant::now())
+    }
+
+    fn alloc_at(&mut self, name: &str, now: Instant) -> Option<IpAddr> {
         if let Some(ip) = self.by_name.get(name) {
-            return *ip;
+            self.expires.insert(name.to_string(), now + self.lease);
+            return Some(*ip);
         }
-        // skip .0 .1 endings roughly
-        loop {
-            let ip = Ipv4Addr::from(self.next);
-            self.next = self.next.wrapping_add(1);
-            if self.next & 0xFF == 0 || self.next & 0xFF == 1 {
+        if self.by_name.len() >= self.capacity {
+            self.expire_all(now);
+            if self.by_name.len() >= self.capacity {
+                return None;
+            }
+        }
+
+        let scan_limit = (FAKE_IP_RANGE_END - FAKE_IP_RANGE_START + 1) as usize;
+        for _ in 0..scan_limit {
+            let candidate = self.next;
+            self.next = if candidate >= FAKE_IP_RANGE_END {
+                FAKE_IP_RANGE_START
+            } else {
+                candidate + 1
+            };
+            if candidate & 0xff <= 1 {
                 continue;
             }
-            // stay in 198.18.0.0/15
-            if self.next < 0xC6_12_00_00 || self.next > 0xC6_13_FF_FF {
-                self.next = 0xC6_12_00_02;
-            }
-            let addr = IpAddr::V4(ip);
+            let addr = IpAddr::V4(Ipv4Addr::from(candidate));
             if self.by_ip.contains_key(&addr) {
                 continue;
             }
             self.by_ip.insert(addr, name.to_string());
             self.by_name.insert(name.to_string(), addr);
-            return addr;
+            self.expires.insert(name.to_string(), now + self.lease);
+            return Some(addr);
+        }
+        None
+    }
+
+    fn expire_all(&mut self, now: Instant) {
+        let expired: Vec<String> = self
+            .expires
+            .iter()
+            .filter(|(_, expires)| **expires <= now)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in expired {
+            self.expires.remove(&name);
+            if let Some(ip) = self.by_name.remove(&name) {
+                self.by_ip.remove(&ip);
+            }
         }
     }
 
     #[allow(dead_code)] // reverse lookup used by fake_ip_domain below
-    fn lookup_domain(&self, ip: IpAddr) -> Option<&str> {
+    fn lookup_domain(&mut self, ip: IpAddr, now: Instant) -> Option<&str> {
+        let name = self.by_ip.get(&ip)?.clone();
+        if self
+            .expires
+            .get(&name)
+            .is_none_or(|expires| *expires <= now)
+        {
+            self.expires.remove(&name);
+            self.by_name.remove(&name);
+            self.by_ip.remove(&ip);
+            return None;
+        }
         self.by_ip.get(&ip).map(|s| s.as_str())
     }
 }
@@ -369,9 +448,9 @@ impl DnsResolver {
     #[allow(dead_code)] // kept for the future dial-by-fake-ip path
     pub async fn fake_ip_domain(&self, ip: IpAddr) -> Option<String> {
         self.fake
-            .read()
+            .write()
             .await
-            .lookup_domain(ip)
+            .lookup_domain(ip, Instant::now())
             .map(|s| s.to_string())
     }
 
@@ -419,9 +498,16 @@ impl DnsResolver {
             return self.resolve_inner(&host_l, false).await;
         }
         // Ensure we can resolve for later dial: store real in cache, answer fake
-        let _real = self.resolve_inner(&host_l, false).await;
+        let mut real = self.resolve_inner(&host_l, false).await;
+        real.retain(IpAddr::is_ipv4);
         let mut pool = self.fake.write().await;
-        vec![pool.alloc(&host_l)]
+        match pool.alloc(&host_l) {
+            Some(fake) => vec![fake],
+            None => {
+                debug!(host = %host_l, "fake-IP pool is full; returning real addresses");
+                real
+            }
+        }
     }
 
     async fn resolve_inner(&self, host: &str, _allow_fake: bool) -> Vec<IpAddr> {
@@ -513,12 +599,14 @@ impl DnsResolver {
 
         if !ips.is_empty() {
             let mut c = self.cache.write().await;
-            c.insert(
+            insert_cache_entry(
+                &mut c,
                 host,
                 CacheEntry {
                     ips: ips.clone(),
                     expires: Instant::now() + DEFAULT_TTL,
                 },
+                MAX_DNS_CACHE_ENTRIES,
             );
         }
         ips
@@ -1212,6 +1300,48 @@ mod tests {
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
         response.extend_from_slice(&[0xc0, 0x0c, 0, 1]);
         assert!(parse_answers(&response, 1).is_err());
+    }
+
+    #[test]
+    fn fake_ip_pool_is_bounded_and_recycles_expired_leases() {
+        let now = Instant::now();
+        let lease = Duration::from_secs(60);
+        let mut pool = FakeIpPool::with_limits(2, lease);
+        let first = pool.alloc_at("one.example", now).unwrap();
+        let first_again = pool.alloc_at("one.example", now).unwrap();
+        let second = pool.alloc_at("two.example", now).unwrap();
+
+        assert_eq!(first, first_again);
+        assert_ne!(first, second);
+        assert!(pool.alloc_at("three.example", now).is_none());
+        assert_eq!(pool.by_name.len(), 2);
+
+        let later = now + lease + Duration::from_secs(1);
+        let third = pool.alloc_at("three.example", later).unwrap();
+        assert_eq!(pool.by_name.len(), 1);
+        assert_eq!(pool.lookup_domain(third, later).unwrap(), "three.example");
+        assert!(pool.lookup_domain(first, later).is_none());
+    }
+
+    #[test]
+    fn dns_cache_evicts_expired_and_oldest_entries() {
+        let now = Instant::now();
+        let mut cache = HashMap::new();
+        for (name, seconds) in [("one", 10), ("two", 20), ("three", 30)] {
+            insert_cache_entry(
+                &mut cache,
+                name.to_string(),
+                CacheEntry {
+                    ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    expires: now + Duration::from_secs(seconds),
+                },
+                2,
+            );
+        }
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key("one"));
+        assert!(cache.contains_key("two"));
+        assert!(cache.contains_key("three"));
     }
 
     #[tokio::test]
