@@ -44,6 +44,33 @@ jobs:
       - name: Check release build
         run: cargo check --release --all-targets --all-features
 
+      - name: Verify deterministic release packaging
+        shell: bash
+        run: |
+          cargo build --locked --release
+          release_root="${RUNNER_TEMP:?}/spike-release-contract"
+          first="${release_root}/first"
+          second="${release_root}/second"
+          extracted="${release_root}/extracted"
+          install -d "${first}" "${second}" "${extracted}"
+
+          metadata="$(cargo metadata --locked --no-deps --format-version 1)"
+          version="$(jq -er '.packages[] | select(.name == "spike-core") | .version' <<< "${metadata}")"
+          commit="$(git rev-parse HEAD)"
+          source_date_epoch="$(git show --no-patch --format=%ct "${commit}")"
+          target="x86_64-unknown-linux-gnu"
+
+          SOURCE_DATE_EPOCH="${source_date_epoch}" scripts/package-release.sh \
+            target/release/spike "${target}" "${version}" "v${version}" "${commit}" "${first}"
+          SOURCE_DATE_EPOCH="${source_date_epoch}" scripts/package-release.sh \
+            target/release/spike "${target}" "${version}" "v${version}" "${commit}" "${second}"
+
+          archive="spike-v${version}-${target}.tar.gz"
+          cmp "${first}/${archive}" "${second}/${archive}"
+          tar --extract --gzip --file "${first}/${archive}" --directory "${extracted}"
+          test "$("${extracted}/spike-v${version}-${target}/spike" --version)" = "spike ${version}"
+          grep -Fx "commit=${commit}" "${extracted}/spike-v${version}-${target}/VERSION"
+
   container:
     name: Non-root read-only container
     runs-on: ubuntu-24.04

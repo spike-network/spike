@@ -1,0 +1,75 @@
+//! Static contracts for the tag-driven Linux release workflow.
+
+const WORKFLOW: &str = include_str!("../.github/workflows/release.yml");
+const PACKAGER: &str = include_str!("../scripts/package-release.sh");
+
+#[test]
+fn workflow_builds_both_supported_linux_architectures_from_tags() {
+    assert!(WORKFLOW.contains("tags:\n      - \"v*\""));
+    assert!(!WORKFLOW.contains("workflow_dispatch:"));
+    assert!(!WORKFLOW.contains("pull_request:"));
+    assert!(
+        WORKFLOW.contains("runner: ubuntu-24.04\n            target: x86_64-unknown-linux-musl")
+    );
+    assert!(
+        WORKFLOW
+            .contains("runner: ubuntu-24.04-arm\n            target: aarch64-unknown-linux-musl")
+    );
+    assert!(WORKFLOW.contains("cargo build --locked --release --target"));
+    assert!(WORKFLOW.contains("test \"$(\"${binary}\" --version)\""));
+    assert!(WORKFLOW.contains("readelf --program-headers"));
+}
+
+#[test]
+fn every_external_release_action_is_immutably_pinned() {
+    let uses = WORKFLOW
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("uses: "));
+    let mut count = 0;
+    for action in uses {
+        count += 1;
+        let (_, revision) = action
+            .split_once('@')
+            .unwrap_or_else(|| panic!("action is not pinned: {action}"));
+        let revision = revision.split_whitespace().next().unwrap();
+        assert_eq!(revision.len(), 40, "action is not SHA-pinned: {action}");
+        assert!(
+            revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "action has a non-hex revision: {action}"
+        );
+    }
+    assert_eq!(count, 4);
+}
+
+#[test]
+fn publish_is_gated_on_all_builds_and_never_exposes_a_partial_release() {
+    assert!(WORKFLOW.contains("fail-fast: false"));
+    assert!(WORKFLOW.contains("needs:\n      - validate\n      - build"));
+    assert!(WORKFLOW.contains("pattern: release-*"));
+    assert!(WORKFLOW.contains("merge-multiple: true"));
+    assert!(WORKFLOW.contains("sha256sum \"${archives[@]}\" > SHA256SUMS"));
+    assert!(WORKFLOW.contains("gh release create \"${tag}\" \"${flags[@]}\" \"${assets[@]}\""));
+    assert!(WORKFLOW.contains("--verify-tag --draft --generate-notes"));
+    assert!(WORKFLOW.contains("gh release edit \"${tag}\" --draft=false"));
+    assert!(WORKFLOW.contains("gh release delete \"${tag}\" --yes"));
+    assert_eq!(WORKFLOW.matches("contents: write").count(), 1);
+}
+
+#[test]
+fn packager_emits_deterministic_self_describing_archives() {
+    for expected in [
+        "SOURCE_DATE_EPOCH",
+        "refusing to overwrite",
+        "VERSION",
+        "docs/surge-compatibility.md",
+        "docs/protocol-maturity.md",
+        "docs/release.md",
+        "docs/systemd.md",
+        "packaging/systemd/spike.service",
+        "--sort=name",
+        "--numeric-owner",
+        "gzip -n -9",
+    ] {
+        assert!(PACKAGER.contains(expected), "missing `{expected}` contract");
+    }
+}

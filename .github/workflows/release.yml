@@ -1,0 +1,213 @@
+name: Release Linux artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      source_date_epoch: ${{ steps.version.outputs.source_date_epoch }}
+
+    steps:
+      - name: Check out tagged revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Match tag, Cargo version, and commit
+        id: version
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?(\+[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "release tag is not canonical SemVer: ${tag}" >&2
+            exit 1
+          fi
+
+          metadata="$(cargo metadata --locked --no-deps --format-version 1)"
+          version="$(jq -er '.packages[] | select(.name == "spike-core") | .version' <<< "${metadata}")"
+          test "${tag}" = "v${version}"
+          commit="$(git rev-list --max-count=1 "${tag}")"
+          test "${commit}" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+
+          source_date_epoch="$(git show --no-patch --format=%ct "${commit}")"
+          [[ "${source_date_epoch}" =~ ^[0-9]+$ ]]
+          {
+            printf 'version=%s\n' "${version}"
+            printf 'commit=%s\n' "${commit}"
+            printf 'source_date_epoch=%s\n' "${source_date_epoch}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Run release quality gates
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked --all-targets --all-features
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    env:
+      RUST_TARGET: ${{ matrix.target }}
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.validate.outputs.source_date_epoch }}
+
+    steps:
+      - name: Check out tagged revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install musl build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends binutils file musl-tools
+
+      - name: Install Rust target
+        run: rustup toolchain install 1.97.1 --profile minimal --target "${RUST_TARGET}"
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Build and verify static binary
+        shell: bash
+        run: |
+          cargo build --locked --release --target "${RUST_TARGET}"
+          binary="target/${RUST_TARGET}/release/spike"
+          strip "${binary}"
+          test "$("${binary}" --version)" = "spike ${RELEASE_VERSION}"
+          program_headers="$(readelf --program-headers "${binary}")"
+          ! grep -F 'INTERP' <<< "${program_headers}" > /dev/null
+          file "${binary}"
+
+      - name: Build deterministic release archive
+        shell: bash
+        run: |
+          mkdir -p dist
+          scripts/package-release.sh \
+            "target/${RUST_TARGET}/release/spike" \
+            "${RUST_TARGET}" \
+            "${RELEASE_VERSION}" \
+            "${GITHUB_REF_NAME}" \
+            "${RELEASE_COMMIT}" \
+            dist
+
+          archive="dist/spike-v${RELEASE_VERSION}-${RUST_TARGET}.tar.gz"
+          package="spike-v${RELEASE_VERSION}-${RUST_TARGET}"
+          test -s "${archive}"
+          tar --list --gzip --file "${archive}" | grep -F "${package}/spike" > /dev/null
+          tar --extract --gzip --to-stdout --file "${archive}" "${package}/VERSION" | grep -Fx "target=${RUST_TARGET}" > /dev/null
+
+      - name: Upload immutable build artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/spike-v${{ needs.validate.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish complete GitHub Release
+    needs:
+      - validate
+      - build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download every successful target
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Validate release set and write SHA-256 checksums
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          archives=(
+            "spike-v${RELEASE_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "spike-v${RELEASE_VERSION}-aarch64-unknown-linux-musl.tar.gz"
+          )
+          test "$(find dist -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq "${#archives[@]}"
+          for archive in "${archives[@]}"; do
+            test -s "dist/${archive}"
+            test ! -L "dist/${archive}"
+          done
+          (
+            cd dist || exit
+            sha256sum "${archives[@]}" > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+
+      - name: Publish only after every asset is complete
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "${tag}" > /dev/null 2>&1; then
+            echo "release already exists: ${tag}" >&2
+            exit 1
+          fi
+
+          cleanup_release() {
+            gh release delete "${tag}" --yes > /dev/null 2>&1 || true
+          }
+          trap cleanup_release ERR
+          trap 'cleanup_release; exit 130' INT
+          trap 'cleanup_release; exit 143' TERM
+
+          flags=(--verify-tag --draft --generate-notes --title "Spike ${tag}")
+          if [[ "${RELEASE_VERSION}" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          assets=(
+            "dist/spike-v${RELEASE_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "dist/spike-v${RELEASE_VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "dist/SHA256SUMS"
+          )
+
+          gh release create "${tag}" "${flags[@]}" "${assets[@]}"
+          gh release edit "${tag}" --draft=false
+          trap - ERR INT TERM
+
+          {
+            printf 'Published release %s with:\n\n' "${tag}"
+            cat dist/SHA256SUMS
+          } >> "${GITHUB_STEP_SUMMARY}"
