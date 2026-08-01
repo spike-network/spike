@@ -806,7 +806,7 @@ fn split_host_port(target: &str, default_port: u16) -> Result<(String, u16)> {
         Some(_) => bail!("invalid HTTP authority port"),
         None => default_port,
     };
-    let host = authority.host();
+    let host = unbracket_uri_host(authority.host());
     if host.is_empty() {
         bail!("HTTP authority host is empty");
     }
@@ -824,10 +824,7 @@ fn parse_absolute_url(url: &str) -> Result<(String, u16, String)> {
     if parsed.fragment().is_some() {
         bail!("fragments are not allowed in an HTTP request target");
     }
-    let host = parsed
-        .host_str()
-        .context("HTTP URL has no host")?
-        .to_string();
+    let host = unbracket_uri_host(parsed.host_str().context("HTTP URL has no host")?).to_string();
     let port = parsed
         .port_or_known_default()
         .context("HTTP URL has no port")?;
@@ -840,6 +837,12 @@ fn parse_absolute_url(url: &str) -> Result<(String, u16, String)> {
         path.push_str(query);
     }
     Ok((host, port, path))
+}
+
+fn unbracket_uri_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 #[cfg(test)]
@@ -988,6 +991,18 @@ mod tests {
         assert!(parse_absolute_url("https://example.com/").is_err());
         assert!(parse_absolute_url("http://user@example.com/").is_err());
         assert!(split_host_port("example.com:99999", 443).is_err());
+    }
+
+    #[test]
+    fn connect_authority_normalizes_ipv6_literals() {
+        assert_eq!(
+            split_host_port("[2001:db8::1]:8443", 443).unwrap(),
+            ("2001:db8::1".to_string(), 8443)
+        );
+        assert_eq!(
+            parse_absolute_url("http://[2001:db8::1]:8080/").unwrap(),
+            ("2001:db8::1".to_string(), 8080, "/".to_string())
+        );
     }
 
     #[test]

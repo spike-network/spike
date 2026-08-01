@@ -678,9 +678,8 @@ async fn http_connect_handshake<S>(
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
-    let mut req = format!(
-        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
-    );
+    let authority = proxy_authority(target_host, target_port);
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let (Some(u), Some(p)) = (username, password) {
         let token = base64_encode(&format!("{u}:{p}"));
         req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
@@ -709,6 +708,18 @@ where
         }
     }
     Ok(())
+}
+
+fn proxy_authority(host: &str, port: u16) -> String {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if unbracketed.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{unbracketed}]:{port}")
+    } else {
+        format!("{unbracketed}:{port}")
+    }
 }
 
 async fn socks5_handshake<S>(
@@ -854,6 +865,13 @@ fn base64_encode(input: &str) -> String {
 #[cfg(test)]
 mod parse_tests {
     use super::*;
+
+    #[test]
+    fn http_connect_authority_brackets_ipv6_literals() {
+        assert_eq!(proxy_authority("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(proxy_authority("[2001:db8::1]", 443), "[2001:db8::1]:443");
+        assert_eq!(proxy_authority("proxy.example", 443), "proxy.example:443");
+    }
 
     #[test]
     fn parse_https_positional_auth() {

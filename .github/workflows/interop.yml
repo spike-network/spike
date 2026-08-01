@@ -16,7 +16,7 @@ jobs:
   harness:
     name: Reference-server harness
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: target/interop-logs
@@ -41,13 +41,27 @@ jobs:
           docker_harness_allocates_ports_captures_logs_and_cleans_up
           -- --ignored --exact --nocapture
 
-      - name: Remove leaked interop containers
+      - name: Validate standard-proxy suite without Docker startup
+        run: cargo test --features interop-standard-proxy --test interop_standard_proxy
+
+      - name: Run HTTP and SOCKS5 reference suite
+        run: >-
+          cargo test --features interop-standard-proxy --test interop_standard_proxy
+          http_and_socks5_reference_servers_interoperate
+          -- --ignored --exact --nocapture
+
+      - name: Remove leaked interop resources
         if: always()
         shell: bash
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
             docker rm --force ${containers}
+          fi
+
+          networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${networks}" ]]; then
+            docker network rm ${networks}
           fi
 
       - name: Upload interop service logs

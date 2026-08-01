@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +15,7 @@ const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const RUN_LABEL: &str = "org.spike.interop.run";
 const SERVICE_LABEL: &str = "org.spike.interop.service";
 static SERVICE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static NETWORK_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Deserialize)]
 struct ImageManifest {
@@ -141,6 +142,75 @@ impl PublishedPort {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpFamily {
+    Ipv4,
+    Ipv6,
+}
+
+#[derive(Debug)]
+pub struct DockerNetwork {
+    name: String,
+    removed: bool,
+}
+
+impl DockerNetwork {
+    pub fn start(name: &str, ipv6: bool) -> Result<Self> {
+        ensure!(!name.trim().is_empty(), "interop network name is empty");
+        ensure_docker_available()?;
+
+        let run_id = interop_run_id();
+        let sequence = NETWORK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let network_name = sanitize_name(&format!("spike-interop-{run_id}-{name}-{sequence}"));
+        let mut command = Command::new("docker");
+        command.args([
+            "network",
+            "create",
+            "--driver",
+            "bridge",
+            "--label",
+            &format!("{RUN_LABEL}={run_id}"),
+            "--label",
+            &format!("{SERVICE_LABEL}={name}"),
+        ]);
+        if ipv6 {
+            command.args(["--ipv6", "--subnet", &unique_ipv6_subnet(&run_id, sequence)]);
+        }
+        command.arg(&network_name);
+        let output = command.output().context("create Docker interop network")?;
+        ensure_command_success("docker network create", &output)?;
+
+        Ok(Self {
+            name: network_name,
+            removed: false,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn stop(mut self) -> Result<()> {
+        self.remove()
+    }
+
+    fn remove(&mut self) -> Result<()> {
+        if self.removed {
+            return Ok(());
+        }
+        let output = docker_output(["network", "rm", self.name.as_str()])?;
+        ensure_command_success("docker network rm", &output)?;
+        self.removed = true;
+        Ok(())
+    }
+}
+
+impl Drop for DockerNetwork {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
 #[derive(Debug)]
 pub struct DockerServiceSpec {
     name: String,
@@ -149,6 +219,8 @@ pub struct DockerServiceSpec {
     environment: Vec<(String, String)>,
     read_only_mounts: Vec<(PathBuf, String)>,
     command: Vec<String>,
+    network: Option<String>,
+    network_aliases: Vec<String>,
 }
 
 impl DockerServiceSpec {
@@ -160,6 +232,8 @@ impl DockerServiceSpec {
             environment: Vec::new(),
             read_only_mounts: Vec::new(),
             command: Vec::new(),
+            network: None,
+            network_aliases: Vec::new(),
         }
     }
 
@@ -190,6 +264,16 @@ impl DockerServiceSpec {
         self.command = command.into_iter().map(Into::into).collect();
         self
     }
+
+    pub fn network(mut self, network: &DockerNetwork) -> Self {
+        self.network = Some(network.name().to_string());
+        self
+    }
+
+    pub fn network_alias(mut self, alias: impl Into<String>) -> Self {
+        self.network_aliases.push(alias.into());
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -210,8 +294,18 @@ impl DockerService {
             "interop service name is empty"
         );
         ensure!(
-            !spec.ports.is_empty(),
-            "interop service has no published ports"
+            !spec.ports.is_empty() || spec.network.is_some(),
+            "interop service needs a published port or private network"
+        );
+        ensure!(
+            spec.network.is_some() || spec.network_aliases.is_empty(),
+            "interop service aliases require a private network"
+        );
+        ensure!(
+            spec.network_aliases
+                .iter()
+                .all(|alias| !alias.trim().is_empty()),
+            "interop service has an empty network alias"
         );
         validate_digest_reference(&spec.image.reference)?;
         ensure_docker_image(&spec.image)?;
@@ -240,6 +334,12 @@ impl DockerService {
             "--label",
             &format!("{SERVICE_LABEL}={}", spec.name),
         ]);
+        if let Some(network) = &spec.network {
+            command.args(["--network", network]);
+            for alias in &spec.network_aliases {
+                command.args(["--network-alias", alias]);
+            }
+        }
         for port in &spec.ports {
             command.args([
                 "--publish",
@@ -296,6 +396,43 @@ impl DockerService {
             .get(&port)
             .copied()
             .with_context(|| format!("service `{}` does not publish {port:?}", self.name))
+    }
+
+    pub fn network_address(&self, network: &DockerNetwork, family: IpFamily) -> Result<IpAddr> {
+        let output = docker_output(["inspect", self.container_id.as_str()])?;
+        ensure_command_success("docker inspect", &output)?;
+        let inspect: serde_json::Value =
+            serde_json::from_slice(&output.stdout).context("parse docker inspect JSON")?;
+        let field = match family {
+            IpFamily::Ipv4 => "IPAddress",
+            IpFamily::Ipv6 => "GlobalIPv6Address",
+        };
+        let address = inspect
+            .get(0)
+            .and_then(|container| container.get("NetworkSettings"))
+            .and_then(|settings| settings.get("Networks"))
+            .and_then(|networks| networks.get(network.name()))
+            .and_then(|details| details.get(field))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .with_context(|| {
+                format!(
+                    "service `{}` has no {family:?} address on network `{}`",
+                    self.name,
+                    network.name()
+                )
+            })?;
+        let address: IpAddr = address
+            .parse()
+            .with_context(|| format!("invalid Docker network address `{address}`"))?;
+        ensure!(
+            matches!(
+                (family, address),
+                (IpFamily::Ipv4, IpAddr::V4(_)) | (IpFamily::Ipv6, IpAddr::V6(_))
+            ),
+            "Docker returned the wrong address family for `{address}`"
+        );
+        Ok(address)
     }
 
     pub fn wait_for_tcp(&self, container_port: u16, timeout: Duration) -> Result<SocketAddr> {
@@ -413,9 +550,7 @@ impl Drop for DockerService {
 }
 
 fn ensure_docker_image(image: &ReferenceImage) -> Result<()> {
-    let version = docker_output(["version", "--format", "{{.Server.Version}}"])
-        .context("Docker is required for interop tests")?;
-    ensure_command_success("docker version", &version)?;
+    ensure_docker_available()?;
 
     let inspect = docker_output(["image", "inspect", image.reference.as_str()])?;
     if inspect.status.success() {
@@ -428,6 +563,12 @@ fn ensure_docker_image(image: &ReferenceImage) -> Result<()> {
     );
     let pull = docker_output(["pull", image.reference.as_str()])?;
     ensure_command_success("docker pull", &pull)
+}
+
+fn ensure_docker_available() -> Result<()> {
+    let version = docker_output(["version", "--format", "{{.Server.Version}}"])
+        .context("Docker is required for interop tests")?;
+    ensure_command_success("docker version", &version)
 }
 
 fn docker_output<I, S>(args: I) -> Result<Output>
@@ -481,6 +622,20 @@ fn sanitize_name(value: &str) -> String {
     sanitized.trim_matches(['.', '-', '_']).to_string()
 }
 
+fn unique_ipv6_subnet(run_id: &str, sequence: u64) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in run_id.bytes().chain(sequence.to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let global_id = hash & 0x0000_00ff_ffff_ffff;
+    let first = 0xfd00 | ((global_id >> 32) as u16 & 0x00ff);
+    let second = (global_id >> 16) as u16;
+    let third = global_id as u16;
+    let subnet = sequence as u16;
+    format!("{first:04x}:{second:04x}:{third:04x}:{subnet:04x}::/64")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,5 +655,12 @@ mod tests {
     #[test]
     fn names_are_safe_for_docker() {
         assert_eq!(sanitize_name("GHA / HTTP Proxy #1"), "gha---http-proxy--1");
+    }
+
+    #[test]
+    fn generated_ipv6_subnets_use_unique_local_space() {
+        let subnet = unique_ipv6_subnet("gha-123-1", 7);
+        assert!(subnet.starts_with("fd"), "{subnet}");
+        assert!(subnet.ends_with(":0007::/64"), "{subnet}");
     }
 }
