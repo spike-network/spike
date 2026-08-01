@@ -5,11 +5,15 @@
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use rand::RngCore;
+use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-5AB5DC65C97B";
 
 /// Perform HTTP Upgrade and return a stream that speaks WebSocket binary frames.
 pub async fn upgrade_websocket(
@@ -58,17 +62,11 @@ Sec-WebSocket-Version: 13\r\n"
         acc.extend_from_slice(&tmp[..n]);
         if let Some(idx) = find_header_end(&acc) {
             let header = std::str::from_utf8(&acc[..idx]).context("ws handshake not utf-8")?;
-            let status_ok = header
-                .lines()
-                .next()
-                .map(|l| l.contains("101"))
-                .unwrap_or(false);
-            if !status_ok {
-                bail!(
-                    "websocket upgrade failed: {}",
-                    header.lines().next().unwrap_or("")
-                );
+            let status_line = header.lines().next().unwrap_or("");
+            if !status_line.contains(" 101 ") {
+                bail!("websocket upgrade failed: {status_line}");
             }
+            validate_accept_header(header, &key_b64)?;
             // leftover body (should be empty normally) becomes pending WS data
             let leftover = acc[idx..].to_vec();
             return Ok(AnyStream::new(WsStream {
@@ -167,6 +165,12 @@ impl WsStream {
                 hdr = 10;
             }
             let mask_len = if masked { 4 } else { 0 };
+            if len > MAX_FRAME_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("websocket frame too large: {len}"),
+                ));
+            }
             let total = hdr + mask_len + len;
             while self.pending.len() - self.pending_pos < total {
                 self.fill_pending().await?;
@@ -298,6 +302,32 @@ impl AsyncRead for WsStream {
             }
         }
     }
+}
+
+fn validate_accept_header(header: &str, client_key_b64: &str) -> Result<()> {
+    let expected = {
+        let mut h = Sha1::new();
+        h.update(client_key_b64.as_bytes());
+        h.update(WS_GUID.as_bytes());
+        b64_std(&h.finalize())
+    };
+    for line in header.lines().skip(1) {
+        if let Some(val) = line.strip_prefix("Sec-WebSocket-Accept:") {
+            let val = val.trim();
+            if val == expected {
+                return Ok(());
+            }
+            bail!("websocket Sec-WebSocket-Accept mismatch");
+        }
+        if let Some(val) = line.strip_prefix("sec-websocket-accept:") {
+            let val = val.trim();
+            if val == expected {
+                return Ok(());
+            }
+            bail!("websocket Sec-WebSocket-Accept mismatch");
+        }
+    }
+    bail!("websocket missing Sec-WebSocket-Accept header");
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
