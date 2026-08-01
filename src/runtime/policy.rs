@@ -2,6 +2,7 @@
 
 use crate::profile::{Entry, Profile, parse_group_body, parse_proxy_body};
 use crate::runtime::outbound::Outbound;
+use crate::runtime::remote_cache;
 use crate::runtime::ss::SsMethod;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -170,6 +171,11 @@ impl PolicyTable {
             let Some(path) = gdef.policy_path.clone() else {
                 continue;
             };
+            let display_path = if remote_cache::looks_like_url(&path) {
+                remote_cache::redact_remote_url(&path)
+            } else {
+                path.clone()
+            };
             match load_policy_path_text(&path, gdef.policy_path_update_interval, &opts).await {
                 Ok((text, source)) => {
                     let list = parse_policy_list(&text);
@@ -222,19 +228,21 @@ impl PolicyTable {
                     report.proxies_added += added;
                     report.sources.push(format!(
                         "{group_name} <- {} (+{added} from {})",
-                        path,
+                        display_path,
                         source.display()
                     ));
                     tracing::info!(
                         group = %group_name,
-                        %path,
+                        path = %display_path,
                         added,
                         "policy-path loaded"
                     );
                 }
                 Err(e) => {
-                    report.errors.push(format!("{group_name}: {path}: {e:#}"));
-                    tracing::error!(group = %group_name, %path, error = %e, "policy-path load failed");
+                    report
+                        .errors
+                        .push(format!("{group_name}: {display_path}: {e:#}"));
+                    tracing::error!(group = %group_name, path = %display_path, error = %e, "policy-path load failed");
                 }
             }
         }

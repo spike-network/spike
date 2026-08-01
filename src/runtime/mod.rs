@@ -37,3 +37,4 @@ pub use group::PolicyEngine;
 pub use listen::ListenPlan;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use policy_path::PolicyPathLoadOptions;
+pub use remote_cache::redact_remote_url;

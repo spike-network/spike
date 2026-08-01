@@ -300,7 +300,16 @@ fn run() -> Result<ExitCode> {
                 let path_note = g
                     .policy_path
                     .as_ref()
-                    .map(|p| format!("  policy-path={p}"))
+                    .map(|p| {
+                        let display = if p.to_ascii_lowercase().starts_with("http://")
+                            || p.to_ascii_lowercase().starts_with("https://")
+                        {
+                            spike_core::runtime::redact_remote_url(p)
+                        } else {
+                            p.clone()
+                        };
+                        format!("  policy-path={display}")
+                    })
                     .unwrap_or_default();
                 println!(
                     "{name}  type={}  members={} [{}]{}",

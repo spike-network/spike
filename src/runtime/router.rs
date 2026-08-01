@@ -1081,17 +1081,18 @@ impl Router {
         let mut load_errors = Vec::new();
         let mut loaded = 0usize;
         for url in urls {
+            let safe_url = remote_cache::redact_remote_url(&url);
             match remote_cache::load_text(&url, &base_dir, "ruleset", update_interval, &remote_opts)
                 .await
             {
                 Ok((text, path)) => {
-                    info!(%url, path = %path.display(), "ruleset loaded");
+                    info!(url = %safe_url, path = %path.display(), "ruleset loaded");
                     remote_texts.insert(url, text);
                     loaded += 1;
                 }
                 Err(e) => {
-                    tracing::error!(%url, error = %e, "ruleset load failed");
-                    load_errors.push(format!("{url}: {e:#}"));
+                    tracing::error!(url = %safe_url, error = %e, "ruleset load failed");
+                    load_errors.push(format!("{safe_url}: {e:#}"));
                 }
             }
         }
@@ -1114,11 +1115,12 @@ impl Router {
             },
         );
 
-        let missing_remote: Vec<&str> = report
+        let missing_remote: Vec<String> = report
             .remote_refs
             .iter()
             .map(String::as_str)
             .filter(|url| !loaded_urls.contains(*url))
+            .map(remote_cache::redact_remote_url)
             .collect();
         if !missing_remote.is_empty() {
             bail!(
@@ -1128,6 +1130,11 @@ impl Router {
             );
         }
 
+        let remote_redactions: Vec<(String, String)> = report
+            .remote_refs
+            .iter()
+            .map(|url| (url.clone(), remote_cache::redact_remote_url(url)))
+            .collect();
         let expansion_errors: Vec<String> = report
             .diagnostics
             .iter()
@@ -1139,7 +1146,11 @@ impl Router {
                     (None, Some(line)) => format!("line {line}: "),
                     (None, None) => String::new(),
                 };
-                format!("{location}{}", diagnostic.message)
+                let mut message = diagnostic.message.clone();
+                for (raw, redacted) in &remote_redactions {
+                    message = message.replace(raw, redacted);
+                }
+                format!("{location}{message}")
             })
             .collect();
         if !expansion_errors.is_empty() {

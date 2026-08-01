@@ -8,12 +8,10 @@
 //! A full profile with a `[Proxy]` section is also accepted.
 
 use crate::profile::{ParseOptions, is_full_line_comment, parse_str, strip_inline_comment};
-use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
-use tracing::{debug, info, warn};
+use crate::runtime::remote_cache::{self, RemoteCacheOptions};
+use anyhow::Result;
+use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct PolicyPathLoadOptions {
@@ -25,24 +23,20 @@ pub struct PolicyPathLoadOptions {
     pub force_refresh: bool,
     /// HTTP timeout.
     pub timeout: Duration,
+    /// Maximum local or remote list size.
+    pub max_bytes: usize,
 }
 
 impl Default for PolicyPathLoadOptions {
     fn default() -> Self {
         Self {
             base_dir: PathBuf::from("."),
-            cache_dir: default_cache_dir(),
+            cache_dir: remote_cache::default_cache_root().join("policy-path"),
             force_refresh: false,
             timeout: Duration::from_secs(30),
+            max_bytes: RemoteCacheOptions::default().max_bytes,
         }
     }
-}
-
-fn default_cache_dir() -> PathBuf {
-    if let Some(proj) = directories::ProjectDirs::from("dev", "spike", "spike") {
-        return proj.cache_dir().join("policy-path");
-    }
-    std::env::temp_dir().join("spike-policy-path")
 }
 
 /// One proxy line extracted from a policy list.
@@ -193,88 +187,21 @@ pub async fn load_policy_path_text(
     update_interval: Duration,
     opts: &PolicyPathLoadOptions,
 ) -> Result<(String, PathBuf)> {
-    if looks_like_url(path_or_url) {
-        return fetch_url_cached(path_or_url, update_interval, opts).await;
-    }
-    let path = resolve_local(&opts.base_dir, path_or_url);
-    let text = fs::read_to_string(&path)
-        .with_context(|| format!("read policy-path {}", path.display()))?;
-    Ok((text, path))
-}
-
-fn looks_like_url(s: &str) -> bool {
-    let l = s.to_ascii_lowercase();
-    l.starts_with("http://") || l.starts_with("https://")
-}
-
-fn resolve_local(base: &Path, p: &str) -> PathBuf {
-    let path = Path::new(p);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
-}
-
-fn cache_file_for_url(cache_dir: &Path, url: &str) -> PathBuf {
-    let mut h = Sha256::new();
-    h.update(url.as_bytes());
-    let hex = hex::encode(h.finalize());
-    cache_dir.join(format!("{hex}.txt"))
-}
-
-async fn fetch_url_cached(
-    url: &str,
-    update_interval: Duration,
-    opts: &PolicyPathLoadOptions,
-) -> Result<(String, PathBuf)> {
-    fs::create_dir_all(&opts.cache_dir)
-        .with_context(|| format!("create cache dir {}", opts.cache_dir.display()))?;
-    let cache_path = cache_file_for_url(&opts.cache_dir, url);
-
-    if !opts.force_refresh
-        && cache_path.is_file()
-        && let Ok(meta) = fs::metadata(&cache_path)
-        && let Ok(modified) = meta.modified()
-        && let Ok(age) = SystemTime::now().duration_since(modified)
-        && age < update_interval
-    {
-        debug!(%url, age_secs = age.as_secs(), "policy-path cache hit");
-        let text = fs::read_to_string(&cache_path)?;
-        return Ok((text, cache_path));
-    }
-
-    info!(%url, "fetching policy-path");
-    let client = reqwest::Client::builder()
-        .timeout(opts.timeout)
-        .user_agent(format!("spike/{}", env!("CARGO_PKG_VERSION")))
-        .build()?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("GET {url}"))?;
-    if !resp.status().is_success() {
-        // Fall back to stale cache on HTTP error
-        if cache_path.is_file() {
-            warn!(
-                %url,
-                status = %resp.status(),
-                "policy-path fetch failed; using stale cache"
-            );
-            let text = fs::read_to_string(&cache_path)?;
-            return Ok((text, cache_path));
-        }
-        bail!("policy-path {url} HTTP {}", resp.status());
-    }
-    let text = resp
-        .text()
-        .await
-        .with_context(|| format!("read body {url}"))?;
-    if let Err(e) = fs::write(&cache_path, &text) {
-        warn!(error = %e, path = %cache_path.display(), "failed to write policy-path cache");
-    }
-    Ok((text, cache_path))
+    let remote_opts = RemoteCacheOptions {
+        cache_dir: opts.cache_dir.clone(),
+        force_refresh: opts.force_refresh,
+        timeout: opts.timeout,
+        max_bytes: opts.max_bytes,
+        ..Default::default()
+    };
+    remote_cache::load_text(
+        path_or_url,
+        &opts.base_dir,
+        "",
+        update_interval,
+        &remote_opts,
+    )
+    .await
 }
 
 /// Unique leaf name if collision.
