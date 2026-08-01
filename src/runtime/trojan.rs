@@ -125,7 +125,7 @@ pub async fn open_udp_tunnel(
     let hash = Sha224::digest(password.as_bytes());
     header.extend_from_slice(hex::encode(hash).as_bytes());
     header.extend_from_slice(b"\r\n");
-    header.push(0x03); // UDP ASSOCIATE
+    header.push(0x02); // UDP ASSOCIATE
     append_socks_addr(&mut header, "0.0.0.0", 0)?;
     header.extend_from_slice(b"\r\n");
     stream.write_all(&header).await?;
