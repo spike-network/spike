@@ -65,6 +65,8 @@ struct GroupRuntimeState {
     url_test_winner: HashMap<String, String>,
     /// load-balance sticky host -> member
     sticky: HashMap<String, String>,
+    /// load-balance non-persistent round-robin cursor per group
+    round_robin: HashMap<String, u64>,
 }
 
 /// Engine that resolves policies (including groups) at dial time.
@@ -530,8 +532,10 @@ impl PolicyEngine {
             st.sticky.insert(sticky_key, chosen.clone());
             return Ok(chosen);
         }
-        let idx =
-            (Instant::now().elapsed().as_nanos() as usize).wrapping_mul(2654435761) % pool.len();
+        let mut state = self.state.write().await;
+        let cursor = state.round_robin.entry(group.name.clone()).or_default();
+        let idx = (*cursor as usize) % pool.len();
+        *cursor = cursor.wrapping_add(1);
         Ok(pool[idx].clone())
     }
 
@@ -987,5 +991,27 @@ G = select, DIRECT, REJECT
         let (name, leaf) = engine.resolve_udp_leaf("G", "example.com").await.unwrap();
         assert_eq!(name, "REJECT");
         assert!(matches!(leaf.outbound, Outbound::Reject));
+    }
+
+    #[tokio::test]
+    async fn nonpersistent_load_balance_rotates_members() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy Group]
+G = load-balance, DIRECT, REJECT
+"#,
+        );
+        let group = engine.table().find_group("G").unwrap().clone();
+
+        let mut selected = Vec::new();
+        for _ in 0..4 {
+            selected.push(
+                engine
+                    .pick_load_balance(&group, "example.com")
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(selected, ["DIRECT", "REJECT", "DIRECT", "REJECT"]);
     }
 }
