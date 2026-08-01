@@ -10,8 +10,10 @@
 //!    read TCPResponse, then relay.
 //!
 //! Port hopping: when configured, pick a random port in the range for the
-//! initial QUIC dial. Salamander obfuscation is supported via `salamander-password`.
+//! initial QUIC dial. Salamander (`salamander-password`) and Gecko
+//! (`gecko-password`) obfuscation are supported.
 
+use crate::runtime::gecko::{self, GeckoReassembler};
 use crate::runtime::stream::AnyStream;
 use anyhow::{bail, Context, Result};
 use bytes::BufMut;
@@ -20,6 +22,7 @@ use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
 use rand::Rng;
 use rustls::ClientConfig as RustlsClientConfig;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -42,6 +45,8 @@ pub struct Hy2Config {
     pub port_hopping: Option<(u16, u16)>,
     /// Salamander obfuscation PSK (`salamander-password=`).
     pub salamander: Option<String>,
+    /// Gecko long-header fragmentation PSK (`gecko-password=`); implies Salamander.
+    pub gecko: Option<String>,
 }
 
 /// Open a TCP tunnel to `target_host:target_port` via Hysteria2.
@@ -58,7 +63,7 @@ pub async fn dial_hysteria2(
     let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
     debug!(%addr, sni = %server_name, "hysteria2 quic dial");
 
-    let mut endpoint = make_endpoint(cfg.salamander.as_deref())?;
+    let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref())?;
     let client_cfg = make_client_config(cfg.skip_cert_verify)?;
     endpoint.set_default_client_config(client_cfg);
 
@@ -110,53 +115,106 @@ pub async fn udp_exchange(
     payload: &[u8],
     dial_opts: crate::runtime::outbound::DialOptions,
 ) -> Result<Vec<u8>> {
-    let port = pick_port(cfg);
-    let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
-    let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
-
-    let mut endpoint = make_endpoint(cfg.salamander.as_deref())?;
-    let client_cfg = make_client_config(cfg.skip_cert_verify)?;
-    endpoint.set_default_client_config(client_cfg);
-
-    let conn = endpoint
-        .connect(addr, server_name)
-        .with_context(|| format!("hysteria2-udp connect setup {addr}"))?
+    let mut c = Hy2UdpConn::connect(cfg, dial_opts).await?;
+    c.send(target_host, target_port, payload).await?;
+    let (_h, _p, data) = tokio::time::timeout(std::time::Duration::from_secs(5), c.recv())
         .await
-        .with_context(|| format!("hysteria2-udp quic handshake {addr}"))?;
+        .context("hysteria2-udp recv timeout")??;
+    Ok(data)
+}
 
-    auth_h3(&conn, &cfg.password).await?;
+/// Long-lived Hysteria2 QUIC connection for multiplexed UDP sessions.
+pub struct Hy2UdpConn {
+    conn: Connection,
+    _endpoint: Endpoint,
+    /// dest → session id
+    sessions: std::collections::HashMap<(String, u16), u32>,
+    next_pkt: u16,
+}
 
-    let session_id: u32 = rand::thread_rng().gen();
-    let addr_str = format!("{target_host}:{target_port}");
-    let mut msg = Vec::with_capacity(16 + addr_str.len() + payload.len());
-    msg.extend_from_slice(&session_id.to_be_bytes());
-    msg.extend_from_slice(&1u16.to_be_bytes()); // packet id
-    msg.push(0); // frag id
-    msg.push(1); // frag count
-    put_varint(&mut msg, addr_str.len() as u64);
-    msg.extend_from_slice(addr_str.as_bytes());
-    msg.extend_from_slice(payload);
+impl Hy2UdpConn {
+    pub async fn connect(
+        cfg: &Hy2Config,
+        dial_opts: crate::runtime::outbound::DialOptions,
+    ) -> Result<Self> {
+        let port = pick_port(cfg);
+        let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
+        let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
+        let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref())?;
+        endpoint.set_default_client_config(make_client_config(cfg.skip_cert_verify)?);
+        let conn = endpoint
+            .connect(addr, server_name)
+            .with_context(|| format!("hysteria2-udp connect setup {addr}"))?
+            .await
+            .with_context(|| format!("hysteria2-udp quic handshake {addr}"))?;
+        auth_h3(&conn, &cfg.password).await?;
+        Ok(Self {
+            conn,
+            _endpoint: endpoint,
+            sessions: std::collections::HashMap::new(),
+            next_pkt: 1,
+        })
+    }
 
-    conn.send_datagram(bytes::Bytes::from(msg))
-        .map_err(|e| anyhow::anyhow!("hysteria2-udp send_datagram: {e}"))?;
+    pub async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
+        let key = (host.to_string(), port);
+        let sid = *self
+            .sessions
+            .entry(key)
+            .or_insert_with(|| rand::thread_rng().gen());
+        let pkt_id = self.next_pkt;
+        self.next_pkt = self.next_pkt.wrapping_add(1);
+        let addr_str = format!("{host}:{port}");
+        let mut msg = Vec::with_capacity(16 + addr_str.len() + payload.len());
+        msg.extend_from_slice(&sid.to_be_bytes());
+        msg.extend_from_slice(&pkt_id.to_be_bytes());
+        msg.push(0);
+        msg.push(1);
+        put_varint(&mut msg, addr_str.len() as u64);
+        msg.extend_from_slice(addr_str.as_bytes());
+        msg.extend_from_slice(payload);
+        self.conn
+            .send_datagram(bytes::Bytes::from(msg))
+            .map_err(|e| anyhow::anyhow!("hysteria2-udp send_datagram: {e}"))?;
+        Ok(())
+    }
 
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read_datagram())
-        .await
-        .context("hysteria2-udp recv timeout")?
-        .context("hysteria2-udp read_datagram")?;
+    pub async fn recv(&self) -> Result<(String, u16, Vec<u8>)> {
+        let reply = self
+            .conn
+            .read_datagram()
+            .await
+            .context("hysteria2-udp read_datagram")?;
+        parse_hy2_udp_message(&reply)
+    }
+}
 
-    // Parse UDPMessage; skip header, return payload after address
+fn parse_hy2_udp_message(reply: &[u8]) -> Result<(String, u16, Vec<u8>)> {
     if reply.len() < 8 {
         bail!("hysteria2-udp reply too short");
     }
-    let mut off = 8; // session + pkt + frag + count
-    let (addr_len, n) = decode_varint_at(&reply, off)?;
+    let mut off = 8;
+    let (addr_len, n) = decode_varint_at(reply, off)?;
     off += n;
     if off + addr_len as usize > reply.len() {
         bail!("hysteria2-udp reply address truncated");
     }
+    let addr = std::str::from_utf8(&reply[off..off + addr_len as usize])
+        .context("hysteria2-udp addr utf8")?;
     off += addr_len as usize;
-    Ok(reply[off..].to_vec())
+    let (host, port) = parse_host_port(addr)?;
+    Ok((host, port, reply[off..].to_vec()))
+}
+
+fn parse_host_port(s: &str) -> Result<(String, u16)> {
+    if let Some((h, p)) = s.rsplit_once(':') {
+        // handle [ipv6]:port
+        let host = h.trim_start_matches('[').trim_end_matches(']').to_string();
+        let port: u16 = p.parse().context("hysteria2-udp port")?;
+        Ok((host, port))
+    } else {
+        bail!("hysteria2-udp bad addr `{s}`");
+    }
 }
 
 fn decode_varint_at(buf: &[u8], off: usize) -> Result<(u64, usize)> {
@@ -240,25 +298,48 @@ async fn resolve_udp_addr(
         .with_context(|| format!("no usable address for {host}:{port}"))
 }
 
-fn make_endpoint(salamander: Option<&str>) -> Result<Endpoint> {
+fn make_endpoint(salamander: Option<&str>, gecko: Option<&str>) -> Result<Endpoint> {
     let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
     let std_sock = std::net::UdpSocket::bind("0.0.0.0:0").context("bind udp for hy2")?;
     std_sock.set_nonblocking(true)?;
     let inner = runtime
         .wrap_udp_socket(std_sock)
         .context("wrap udp socket")?;
-    let socket: std::sync::Arc<dyn quinn::AsyncUdpSocket> = if let Some(psk) = salamander {
+
+    let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(gpsk) = gecko {
+        if gpsk.len() < 4 {
+            bail!("gecko-password must be at least 4 bytes");
+        }
+        let psk = salamander.unwrap_or(gpsk);
         if psk.len() < 4 {
             bail!("salamander-password must be at least 4 bytes");
         }
-        std::sync::Arc::new(SalamanderUdp {
+        Arc::new(ObfsUdp {
             inner,
             psk: psk.as_bytes().to_vec(),
+            gecko: true,
+            write_q: std::sync::Mutex::new(VecDeque::new()),
             write_buf: std::sync::Mutex::new(Vec::with_capacity(2048)),
+            reasm: std::sync::Mutex::new(GeckoReassembler::new()),
+            ready: std::sync::Mutex::new(VecDeque::new()),
+        })
+    } else if let Some(psk) = salamander {
+        if psk.len() < 4 {
+            bail!("salamander-password must be at least 4 bytes");
+        }
+        Arc::new(ObfsUdp {
+            inner,
+            psk: psk.as_bytes().to_vec(),
+            gecko: false,
+            write_q: std::sync::Mutex::new(VecDeque::new()),
+            write_buf: std::sync::Mutex::new(Vec::with_capacity(2048)),
+            reasm: std::sync::Mutex::new(GeckoReassembler::new()),
+            ready: std::sync::Mutex::new(VecDeque::new()),
         })
     } else {
         inner
     };
+
     let mut endpoint = Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
@@ -270,35 +351,130 @@ fn make_endpoint(salamander: Option<&str>) -> Result<Endpoint> {
     Ok(endpoint)
 }
 
-/// Quinn UDP socket wrapper applying Salamander XOR obfuscation.
-#[derive(Debug)]
-struct SalamanderUdp {
-    inner: std::sync::Arc<dyn quinn::AsyncUdpSocket>,
+/// Quinn UDP socket with optional Gecko framing + Salamander XOR.
+struct ObfsUdp {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
     psk: Vec<u8>,
+    gecko: bool,
+    write_q: std::sync::Mutex<VecDeque<(SocketAddr, Vec<u8>)>>,
     write_buf: std::sync::Mutex<Vec<u8>>,
+    reasm: std::sync::Mutex<GeckoReassembler>,
+    ready: std::sync::Mutex<VecDeque<(Vec<u8>, quinn::udp::RecvMeta)>>,
 }
 
-impl quinn::AsyncUdpSocket for SalamanderUdp {
-    fn create_io_poller(self: std::sync::Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+impl std::fmt::Debug for ObfsUdp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObfsUdp")
+            .field("gecko", &self.gecko)
+            .finish()
+    }
+}
+
+impl ObfsUdp {
+    fn flush_write_q(
+        &self,
+        ecn: Option<quinn::udp::EcnCodepoint>,
+        src_ip: Option<std::net::IpAddr>,
+    ) -> std::io::Result<()> {
+        loop {
+            let next = {
+                let mut q = self
+                    .write_q
+                    .lock()
+                    .map_err(|_| std::io::Error::other("obfs q lock"))?;
+                q.pop_front()
+            };
+            let Some((dest, wire)) = next else {
+                break;
+            };
+            let mut guard = self
+                .write_buf
+                .lock()
+                .map_err(|_| std::io::Error::other("obfs write lock"))?;
+            *guard = wire;
+            let t = quinn::udp::Transmit {
+                destination: dest,
+                ecn,
+                contents: guard.as_slice(),
+                segment_size: None,
+                src_ip,
+            };
+            match self.inner.try_send(&t) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let mut q = self
+                        .write_q
+                        .lock()
+                        .map_err(|_| std::io::Error::other("obfs q lock"))?;
+                    q.push_front((dest, guard.clone()));
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl quinn::AsyncUdpSocket for ObfsUdp {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
         self.inner.clone().create_io_poller()
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
-        let wire = crate::runtime::salamander::obfuscate(&self.psk, transmit.contents)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut guard = self
-            .write_buf
-            .lock()
-            .map_err(|_| std::io::Error::other("salamander write lock"))?;
-        *guard = wire;
-        let t = quinn::udp::Transmit {
-            destination: transmit.destination,
-            ecn: transmit.ecn,
-            contents: guard.as_slice(),
-            segment_size: None,
-            src_ip: transmit.src_ip,
+        self.flush_write_q(transmit.ecn, transmit.src_ip)?;
+
+        let plains: Vec<Vec<u8>> = if self.gecko {
+            gecko::fragment(
+                transmit.contents,
+                gecko::default_min_size(),
+                gecko::default_max_size(),
+            )
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+        } else {
+            vec![transmit.contents.to_vec()]
         };
-        self.inner.try_send(&t)
+
+        let mut first = true;
+        for plain in plains {
+            let wire = crate::runtime::salamander::obfuscate(&self.psk, &plain)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if first {
+                first = false;
+                let mut guard = self
+                    .write_buf
+                    .lock()
+                    .map_err(|_| std::io::Error::other("obfs write lock"))?;
+                *guard = wire;
+                let t = quinn::udp::Transmit {
+                    destination: transmit.destination,
+                    ecn: transmit.ecn,
+                    contents: guard.as_slice(),
+                    segment_size: None,
+                    src_ip: transmit.src_ip,
+                };
+                match self.inner.try_send(&t) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        let mut q = self
+                            .write_q
+                            .lock()
+                            .map_err(|_| std::io::Error::other("obfs q lock"))?;
+                        q.push_back((transmit.destination, guard.clone()));
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let mut q = self
+                    .write_q
+                    .lock()
+                    .map_err(|_| std::io::Error::other("obfs q lock"))?;
+                q.push_back((transmit.destination, wire));
+            }
+        }
+        let _ = self.flush_write_q(transmit.ecn, transmit.src_ip);
+        Ok(())
     }
 
     fn poll_recv(
@@ -306,49 +482,103 @@ impl quinn::AsyncUdpSocket for SalamanderUdp {
         cx: &mut std::task::Context,
         bufs: &mut [std::io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        // Receive into temporary buffers then deobfuscate in place into caller's bufs.
-        // For simplicity, use stack buffers per segment (max 1 typically).
-        let mut tmp_bufs: Vec<Vec<u8>> = bufs.iter().map(|b| vec![0u8; b.len() + 8]).collect();
+    ) -> Poll<std::io::Result<usize>> {
+        {
+            let mut ready = self
+                .ready
+                .lock()
+                .map_err(|_| std::io::Error::other("obfs ready lock"))?;
+            if let Some((pkt, mut m)) = ready.pop_front() {
+                let n = pkt.len().min(bufs[0].len());
+                bufs[0][..n].copy_from_slice(&pkt[..n]);
+                m.len = n;
+                meta[0] = m;
+                return Poll::Ready(Ok(1));
+            }
+        }
+
+        let mut tmp_bufs: Vec<Vec<u8>> = bufs.iter().map(|b| vec![0u8; b.len() + 64]).collect();
         let mut ios: Vec<std::io::IoSliceMut<'_>> = tmp_bufs
             .iter_mut()
             .map(|b| std::io::IoSliceMut::new(b.as_mut_slice()))
             .collect();
         match self.inner.poll_recv(cx, &mut ios, meta) {
-            std::task::Poll::Ready(Ok(n)) => {
+            Poll::Ready(Ok(n)) => {
+                let mut delivered = 0usize;
                 for i in 0..n {
                     let got = meta[i].len;
                     let packet = &tmp_bufs[i][..got];
-                    match crate::runtime::salamander::deobfuscate(
+                    let mut plain_buf = vec![0u8; got];
+                    let plain_len = match crate::runtime::salamander::deobfuscate(
                         &self.psk,
                         packet,
-                        &mut bufs[i],
+                        &mut plain_buf,
                     ) {
-                        Ok(plain_len) => {
-                            meta[i].len = plain_len;
+                        Ok(l) => l,
+                        Err(_) => continue,
+                    };
+                    plain_buf.truncate(plain_len);
+
+                    if self.gecko {
+                        let mut re = self
+                            .reasm
+                            .lock()
+                            .map_err(|_| std::io::Error::other("obfs reasm lock"))?;
+                        match re.push(&plain_buf) {
+                            Ok(gecko::GeckoIn::Complete(pkt)) => {
+                                if delivered == 0 {
+                                    let ncopy = pkt.len().min(bufs[0].len());
+                                    bufs[0][..ncopy].copy_from_slice(&pkt[..ncopy]);
+                                    meta[0].len = ncopy;
+                                    delivered = 1;
+                                } else {
+                                    let mut ready = self
+                                        .ready
+                                        .lock()
+                                        .map_err(|_| std::io::Error::other("obfs ready lock"))?;
+                                    let mut m = meta[i];
+                                    m.len = pkt.len();
+                                    ready.push_back((pkt, m));
+                                }
+                            }
+                            Ok(gecko::GeckoIn::Partial) | Err(_) => {}
                         }
-                        Err(_) => {
-                            // Drop invalid packet by marking zero length; quinn may ignore
-                            meta[i].len = 0;
-                        }
+                    } else if delivered == 0 {
+                        let ncopy = plain_buf.len().min(bufs[0].len());
+                        bufs[0][..ncopy].copy_from_slice(&plain_buf[..ncopy]);
+                        meta[0].len = ncopy;
+                        delivered = 1;
+                    } else {
+                        let mut ready = self
+                            .ready
+                            .lock()
+                            .map_err(|_| std::io::Error::other("obfs ready lock"))?;
+                        let mut m = meta[i];
+                        m.len = plain_buf.len();
+                        ready.push_back((plain_buf, m));
                     }
                 }
-                std::task::Poll::Ready(Ok(n))
+                if delivered > 0 {
+                    Poll::Ready(Ok(delivered))
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
             }
             other => other,
         }
     }
 
-    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.inner.local_addr()
     }
 
     fn max_transmit_segments(&self) -> usize {
-        1 // Salamander expands packets; disable GSO multi-seg
+        1
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
+        1
     }
 }
 

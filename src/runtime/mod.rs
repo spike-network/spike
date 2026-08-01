@@ -11,6 +11,7 @@ mod policy_path;
 mod remote_cache;
 mod router;
 mod anytls;
+mod gecko;
 pub(crate) mod hysteria2;
 mod salamander;
 mod simple_obfs;

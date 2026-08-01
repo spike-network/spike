@@ -658,6 +658,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 ),
                 port_hopping,
                 salamander: param_str(p, "salamander-password"),
+                gecko: param_str(p, "gecko-password"),
             })
         }
         "vmess" => {
