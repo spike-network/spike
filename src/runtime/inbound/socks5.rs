@@ -83,7 +83,7 @@ pub async fn handle_socks5(
         }
         0x03 => {
             // UDP ASSOCIATE — consume address (usually 0.0.0.0:0)
-            let (_host, _port) = read_socks_addr(&mut client, req[3]).await?;
+            let (_host, requested_udp_port) = read_socks_addr(&mut client, req[3]).await?;
             let bind_ip = if peer.is_ipv4() {
                 std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
             } else {
@@ -94,7 +94,13 @@ pub async fn handle_socks5(
             socks_reply_addr(&mut client, 0x00, local).await?;
             info!(%peer, %local, "SOCKS5 UDP ASSOCIATE");
             crate::runtime::udp_relay::run_socks5_udp_associate(
-                client, peer, udp, ctx, engine, conn_log,
+                client,
+                peer,
+                requested_udp_port,
+                udp,
+                ctx,
+                engine,
+                conn_log,
             )
             .await?;
         }

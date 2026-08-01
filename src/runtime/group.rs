@@ -1,7 +1,7 @@
 //! Proxy group runtime: select / url-test / fallback / load-balance.
 
 use crate::runtime::outbound::{self, Outbound};
-use crate::runtime::policy::{GroupDef, GroupKind, PolicyTable};
+use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -15,6 +15,9 @@ use tracing::{debug, warn};
 
 /// How long a failed member stays deprioritized before optimistic retry.
 const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
+
+type UdpLeafFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, LeafPolicy)>> + Send + 'a>>;
 
 #[derive(Debug, Clone)]
 struct MemberHealth {
@@ -139,6 +142,86 @@ impl PolicyEngine {
         target_port: u16,
     ) -> Result<AnyStream> {
         self.dial_inner(policy, target_host, target_port, 0).await
+    }
+
+    /// Resolve a policy group to the concrete leaf a datagram session should
+    /// use. Returning the leaf name lets callers replace an existing session
+    /// when a manual selection or health-based winner changes.
+    pub(crate) async fn resolve_udp_leaf(
+        self: &Arc<Self>,
+        policy: &str,
+        target_host: &str,
+    ) -> Result<(String, LeafPolicy)> {
+        self.resolve_udp_leaf_inner(policy, target_host, 0).await
+    }
+
+    fn resolve_udp_leaf_inner<'a>(
+        self: &'a Arc<Self>,
+        policy: &'a str,
+        target_host: &'a str,
+        depth: u8,
+    ) -> UdpLeafFuture<'a> {
+        Box::pin(async move {
+            if depth > 16 {
+                bail!("policy group nesting too deep at `{policy}`");
+            }
+            if let Some(leaf) = self.table.find_leaf(policy) {
+                return Ok((policy.to_string(), leaf.clone()));
+            }
+            let group = self
+                .table
+                .find_group(policy)
+                .cloned()
+                .with_context(|| format!("udp: unknown policy `{policy}`"))?;
+
+            let member = match group.kind {
+                GroupKind::Select | GroupKind::Other => {
+                    self.pick_select_or_heuristic(&group).await?
+                }
+                GroupKind::Fallback => {
+                    self.kick_background_probes(&group);
+                    self.fallback_order(&group)
+                        .await
+                        .into_iter()
+                        .next()
+                        .with_context(|| {
+                            format!("fallback group `{}` has no members", group.name)
+                        })?
+                }
+                GroupKind::UrlTest => {
+                    if group.evaluate_before_use {
+                        let needs_probe = {
+                            let state = self.state.read().await;
+                            state
+                                .last_eval
+                                .get(&group.name)
+                                .map(|checked| checked.elapsed() >= group.interval)
+                                .unwrap_or(true)
+                        };
+                        if needs_probe {
+                            self.run_probes_parallel(&group).await;
+                        }
+                    } else {
+                        self.kick_background_probes(&group);
+                    }
+                    self.url_test_dial_order(&group)
+                        .await
+                        .into_iter()
+                        .next()
+                        .with_context(|| {
+                            format!("url-test group `{}` has no members", group.name)
+                        })?
+                }
+                GroupKind::LoadBalance => {
+                    self.kick_background_probes(&group);
+                    self.pick_load_balance(&group, target_host).await?
+                }
+            };
+
+            self.resolve_udp_leaf_inner(&member, target_host, depth + 1)
+                .await
+                .with_context(|| format!("udp group `{}` member `{member}`", group.name))
+        })
     }
 
     async fn dial_leaf(
@@ -854,5 +937,20 @@ G = select, DIRECT
 
         let err = engine.select_member("G", "REJECT").await.unwrap_err();
         assert!(err.to_string().contains("is not a member"));
+    }
+
+    #[tokio::test]
+    async fn udp_resolution_honors_the_selected_member() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy Group]
+G = select, DIRECT, REJECT
+"#,
+        );
+        engine.select_member("G", "REJECT").await.unwrap();
+
+        let (name, leaf) = engine.resolve_udp_leaf("G", "example.com").await.unwrap();
+        assert_eq!(name, "REJECT");
+        assert!(matches!(leaf.outbound, Outbound::Reject));
     }
 }

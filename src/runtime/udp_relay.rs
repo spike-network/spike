@@ -11,6 +11,7 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
 use crate::runtime::inbound::{InboundCtx, base_meta, resolve_policy_meta};
 use crate::runtime::outbound::{DialOptions, Outbound};
+use crate::runtime::policy::LeafPolicy;
 use crate::runtime::ss::{self, Ss2022UdpSession, SsMethod};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::stream::AnyStream;
@@ -25,6 +26,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+const MAX_SESSIONS_PER_ASSOCIATE: usize = 256;
 
 type SessionKey = (SocketAddr, String); // (client, policy)
 
@@ -36,6 +38,7 @@ struct SessionHandle {
 pub async fn run_socks5_udp_associate(
     control_tcp: tokio::net::TcpStream,
     peer: SocketAddr,
+    requested_udp_port: u16,
     sock: UdpSocket,
     ctx: InboundCtx,
     engine: Arc<PolicyEngine>,
@@ -49,6 +52,8 @@ pub async fn run_socks5_udp_associate(
     let mut ctrl_buf = [0u8; 1];
     let mut buf = vec![0u8; 65535];
     let mut sessions: HashMap<SessionKey, SessionHandle> = HashMap::new();
+    let mut client_source =
+        (requested_udp_port != 0).then(|| SocketAddr::new(peer.ip(), requested_udp_port));
 
     loop {
         tokio::select! {
@@ -66,6 +71,10 @@ pub async fn run_socks5_udp_associate(
                         continue;
                     }
                 };
+                if !bind_udp_source(peer, &mut client_source, from) {
+                    warn!(%peer, %from, "drop UDP packet outside SOCKS5 association");
+                    continue;
+                }
                 if let Err(e) = handle_client_udp(
                     &sock,
                     &buf[..n],
@@ -83,6 +92,23 @@ pub async fn run_socks5_udp_associate(
     // Dropping session senders closes outbound tasks.
     drop(sessions);
     Ok(())
+}
+
+fn bind_udp_source(
+    control_peer: SocketAddr,
+    bound_source: &mut Option<SocketAddr>,
+    candidate: SocketAddr,
+) -> bool {
+    if candidate.ip() != control_peer.ip() {
+        return false;
+    }
+    match bound_source {
+        Some(bound) => *bound == candidate,
+        None => {
+            *bound_source = Some(candidate);
+            true
+        }
+    }
 }
 
 async fn handle_client_udp(
@@ -103,17 +129,22 @@ async fn handle_client_udp(
         base_meta(from, &host, port, "UDP"),
     )
     .await;
-    let key = (from, policy.clone());
+    let (leaf_name, leaf) = engine.resolve_udp_leaf(&policy, &host).await?;
+    let key = (from, format!("{policy}\0{leaf_name}"));
 
     // Prune closed sessions
     sessions.retain(|_, h| !h.tx.is_closed());
 
     if !sessions.contains_key(&key) {
+        if sessions.len() >= MAX_SESSIONS_PER_ASSOCIATE {
+            bail!("too many UDP sessions for this association");
+        }
         let handle = open_session(
             sock.clone(),
             from,
             policy.clone(),
-            engine.clone(),
+            leaf_name,
+            leaf,
             conn_log.clone(),
         )
         .await?;
@@ -133,15 +164,21 @@ async fn open_session(
     inbound: Arc<UdpSocket>,
     client: SocketAddr,
     policy: String,
-    engine: Arc<PolicyEngine>,
+    leaf_name: String,
+    leaf: LeafPolicy,
     conn_log: Arc<ConnectionLog>,
 ) -> Result<SessionHandle> {
-    let leaf = resolve_leaf(&engine, &policy)?;
+    if let Some(underlying) = &leaf.underlying {
+        bail!("udp underlying-proxy `{underlying}` is not implemented");
+    }
+    if leaf.outbound.is_reject() {
+        bail!("udp rejected by policy `{policy}`");
+    }
     let (tx, rx) = mpsc::channel::<(String, u16, Vec<u8>)>(256);
     let cid = conn_log
         .start(
             client.to_string(),
-            policy.clone(),
+            leaf_name,
             0,
             policy.clone(),
             "socks5-udp-session",
@@ -157,25 +194,6 @@ async fn open_session(
     });
 
     Ok(SessionHandle { tx })
-}
-
-fn resolve_leaf(engine: &PolicyEngine, policy: &str) -> Result<crate::runtime::policy::LeafPolicy> {
-    if let Some(leaf) = engine.table().find_leaf(policy) {
-        return Ok(leaf.clone());
-    }
-    if let Some(g) = engine.table().find_group(policy)
-        && let Some(m) = g.members.first()
-        && let Some(leaf) = engine.table().find_leaf(m)
-    {
-        return Ok(leaf.clone());
-    }
-    if policy.eq_ignore_ascii_case("DIRECT") {
-        return Ok(crate::runtime::policy::LeafPolicy {
-            outbound: Outbound::Direct,
-            underlying: None,
-        });
-    }
-    bail!("udp: unknown policy `{policy}`");
 }
 
 async fn run_outbound_session(
@@ -847,5 +865,39 @@ async fn read_socks_addr_stream(stream: &mut AnyStream, atyp: u8) -> Result<(Str
             ))
         }
         _ => bail!("bad atyp"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn addr(a: u8, port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, a)), port)
+    }
+
+    #[test]
+    fn udp_source_is_bound_to_control_peer_and_first_port() {
+        let peer = addr(1, 50_000);
+        let first = addr(1, 40_000);
+        let mut bound = None;
+
+        assert!(!bind_udp_source(peer, &mut bound, addr(2, 40_000)));
+        assert_eq!(bound, None);
+        assert!(bind_udp_source(peer, &mut bound, first));
+        assert_eq!(bound, Some(first));
+        assert!(bind_udp_source(peer, &mut bound, first));
+        assert!(!bind_udp_source(peer, &mut bound, addr(1, 40_001)));
+    }
+
+    #[test]
+    fn requested_udp_port_is_enforced() {
+        let peer = addr(1, 50_000);
+        let requested = addr(1, 40_000);
+        let mut bound = Some(requested);
+
+        assert!(!bind_udp_source(peer, &mut bound, addr(1, 40_001)));
+        assert!(bind_udp_source(peer, &mut bound, requested));
     }
 }
