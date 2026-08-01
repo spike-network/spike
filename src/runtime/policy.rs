@@ -637,6 +637,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     p,
                     &["skip-cert-verify", "skip-server-cert-verify"],
                 ),
+                reuse: param_bool(p, &["reuse"]),
             })
         }
         "hysteria2" => {
@@ -659,6 +660,30 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 port_hopping,
                 salamander: param_str(p, "salamander-password"),
                 gecko: param_str(p, "gecko-password"),
+                download_bandwidth: param_str(p, "download-bandwidth"),
+                upload_bandwidth: param_str(p, "upload-bandwidth"),
+            })
+        }
+        "h2-connect" | "trust-tunnel" => {
+            let trust = p.type_name.eq_ignore_ascii_case("trust-tunnel");
+            Ok(Outbound::H2Connect {
+                server: p
+                    .server
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                username: param_str(p, "username"),
+                password: param_str(p, "password"),
+                sni: param_str(p, "sni"),
+                skip_cert_verify: param_bool(
+                    p,
+                    &["skip-cert-verify", "skip-server-cert-verify"],
+                ),
+                headers: param_str(p, "headers"),
+                max_streams: crate::runtime::h2_connect::parse_max_streams(
+                    param_str(p, "max-streams").as_deref(),
+                ),
+                trust_tunnel: trust,
             })
         }
         "vmess" => {

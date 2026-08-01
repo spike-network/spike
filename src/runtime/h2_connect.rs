@@ -1,0 +1,378 @@
+//! HTTP/2 CONNECT (`h2-connect`) and Trust Tunnel (`trust-tunnel`) outbounds.
+//!
+//! Both open TLS + ALPN `h2`, then issue `:method: CONNECT` with `:authority`
+//! set to `target:port`. Trust Tunnel adds Basic auth + user-agent headers.
+//!
+//! Sessions are pooled per (server, port, sni, auth) up to `max_streams`
+//! concurrent tunnels per underlying HTTP/2 connection.
+
+use crate::runtime::stream::AnyStream;
+use anyhow::{bail, Context, Result};
+use http::{Method, Request};
+use std::collections::VecDeque;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::Mutex as AsyncMutex;
+use tracing::debug;
+
+const DEFAULT_MAX_STREAMS: usize = 3;
+
+#[derive(Debug, Clone)]
+pub struct H2ConnectConfig {
+    pub server: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub sni: Option<String>,
+    pub skip_cert_verify: bool,
+    /// Custom headers: `Key:Value|Key2:Value2` or `;` separated.
+    pub headers: Option<String>,
+    pub max_streams: usize,
+    /// When true, apply Trust Tunnel style auth headers.
+    pub trust_tunnel: bool,
+}
+
+/// Dial via HTTP/2 CONNECT.
+pub async fn dial_h2_connect(
+    cfg: &H2ConnectConfig,
+    target_host: &str,
+    target_port: u16,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<AnyStream> {
+    let session = get_or_create_session(cfg, opts).await?;
+    session.open_tunnel(target_host, target_port).await
+}
+
+// --- session pool ---
+
+#[derive(Hash, Eq, PartialEq, Clone, Debug)]
+struct PoolKey {
+    server: String,
+    port: u16,
+    sni: String,
+    user: String,
+    trust: bool,
+}
+
+struct PoolEntry {
+    session: Arc<H2Session>,
+}
+
+static POOL: std::sync::OnceLock<Mutex<std::collections::HashMap<PoolKey, VecDeque<PoolEntry>>>> =
+    std::sync::OnceLock::new();
+
+fn pool() -> &'static Mutex<std::collections::HashMap<PoolKey, VecDeque<PoolEntry>>> {
+    POOL.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+async fn get_or_create_session(
+    cfg: &H2ConnectConfig,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<Arc<H2Session>> {
+    let key = PoolKey {
+        server: cfg.server.clone(),
+        port: cfg.port,
+        sni: cfg.sni.clone().unwrap_or_else(|| cfg.server.clone()),
+        user: cfg.username.clone().unwrap_or_default(),
+        trust: cfg.trust_tunnel,
+    };
+
+    // Try reuse a session with free capacity
+    {
+        let mut map = pool().lock().unwrap();
+        if let Some(q) = map.get_mut(&key) {
+            while let Some(entry) = q.pop_front() {
+                if entry.session.alive() && entry.session.active_streams() < cfg.max_streams.max(1)
+                {
+                    let s = entry.session.clone();
+                    q.push_back(entry);
+                    return Ok(s);
+                }
+            }
+        }
+    }
+
+    let session = H2Session::connect(cfg, opts).await?;
+    let session = Arc::new(session);
+    {
+        let mut map = pool().lock().unwrap();
+        map.entry(key)
+            .or_default()
+            .push_back(PoolEntry {
+                session: session.clone(),
+            });
+    }
+    Ok(session)
+}
+
+struct H2Session {
+    sender: AsyncMutex<h2::client::SendRequest<bytes::Bytes>>,
+    _driver: tokio::task::JoinHandle<()>,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    dead: std::sync::atomic::AtomicBool,
+    cfg_headers: Vec<(String, String)>,
+    username: Option<String>,
+    password: Option<String>,
+    trust_tunnel: bool,
+}
+
+impl H2Session {
+    async fn connect(
+        cfg: &H2ConnectConfig,
+        opts: crate::runtime::outbound::DialOptions,
+    ) -> Result<Self> {
+        let tcp = crate::runtime::outbound::tcp_connect(&cfg.server, cfg.port, opts)
+            .await
+            .with_context(|| format!("h2-connect connect {}:{}", cfg.server, cfg.port))?;
+        let sni = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
+        let tls = crate::runtime::trojan::wrap_tls_alpn(
+            tcp,
+            sni,
+            cfg.skip_cert_verify,
+            &[b"h2".to_vec()],
+        )
+        .await
+        .context("h2-connect TLS")?;
+
+        let (sender, conn) = h2::client::handshake(tls)
+            .await
+            .context("h2 handshake")?;
+        let driver = tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                debug!(error = %e, "h2 connection closed");
+            }
+        });
+
+        Ok(Self {
+            sender: AsyncMutex::new(sender),
+            _driver: driver,
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dead: std::sync::atomic::AtomicBool::new(false),
+            cfg_headers: parse_headers(cfg.headers.as_deref()),
+            username: cfg.username.clone(),
+            password: cfg.password.clone(),
+            trust_tunnel: cfg.trust_tunnel,
+        })
+    }
+
+    fn alive(&self) -> bool {
+        !self.dead.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn active_streams(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn open_tunnel(&self, host: &str, port: u16) -> Result<AnyStream> {
+        let authority = format!("{host}:{port}");
+        let mut builder = Request::builder()
+            .method(Method::CONNECT)
+            .uri(&authority);
+        // HTTP/2 CONNECT uses :authority; http crate maps host from URI
+        if self.trust_tunnel || self.username.is_some() {
+            if let (Some(u), p) = (self.username.as_deref(), self.password.as_deref().unwrap_or(""))
+            {
+                let token = base64_basic(&format!("{u}:{p}"));
+                builder = builder.header("proxy-authorization", format!("Basic {token}"));
+            }
+        }
+        if self.trust_tunnel {
+            builder = builder.header("user-agent", "spike trust-tunnel");
+        }
+        for (k, v) in &self.cfg_headers {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        let req = builder.body(()).context("build CONNECT request")?;
+
+        let mut sender = self.sender.lock().await;
+        // Wait until ready
+        let mut ready = sender.clone();
+        drop(sender);
+        let (response, send) = ready
+            .send_request(req, false)
+            .context("h2 send CONNECT")?;
+        // store updated sender
+        {
+            let mut g = self.sender.lock().await;
+            *g = ready;
+        }
+
+        let resp = response.await.context("h2 CONNECT response")?;
+        if !resp.status().is_success() {
+            self.dead.store(true, std::sync::atomic::Ordering::Relaxed);
+            bail!("h2 CONNECT failed: {}", resp.status());
+        }
+
+        self.active
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let recv = resp.into_body();
+        Ok(AnyStream::new(H2Tunnel {
+            send: Some(send),
+            recv,
+            read_buf: bytes::Bytes::new(),
+            read_pos: 0,
+            active: self.active.clone(),
+        }))
+    }
+}
+
+fn parse_headers(s: Option<&str>) -> Vec<(String, String)> {
+    let Some(s) = s else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in s.split(|c| c == '|' || c == ';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = part.split_once(':') {
+            out.push((k.trim().to_string(), v.trim().to_string()));
+        } else if let Some((k, v)) = part.split_once('=') {
+            out.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+fn base64_basic(s: &str) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(T[((n >> 6) & 63) as usize] as char);
+        out.push(T[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(T[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+struct H2Tunnel {
+    send: Option<h2::SendStream<bytes::Bytes>>,
+    recv: h2::RecvStream,
+    read_buf: bytes::Bytes,
+    read_pos: usize,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for H2Tunnel {
+    fn drop(&mut self) {
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(mut s) = self.send.take() {
+            let _ = s.send_data(bytes::Bytes::new(), true);
+        }
+    }
+}
+
+impl AsyncRead for H2Tunnel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if self.read_pos < self.read_buf.len() {
+                let n = std::cmp::min(buf.remaining(), self.read_buf.len() - self.read_pos);
+                buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
+                self.read_pos += n;
+                return Poll::Ready(Ok(()));
+            }
+            match Pin::new(&mut self.recv).poll_data(cx) {
+                Poll::Ready(Some(Ok(data))) => {
+                    let _ = self.recv.flow_control().release_capacity(data.len());
+                    self.read_buf = data;
+                    self.read_pos = 0;
+                    if self.read_buf.is_empty() {
+                        continue;
+                    }
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)));
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for H2Tunnel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let Some(send) = self.send.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "h2 stream closed",
+            )));
+        };
+        // Wait for capacity
+        match send.poll_capacity(cx) {
+            Poll::Ready(Some(Ok(n))) if n > 0 => {
+                let n = n.min(buf.len());
+                match send.send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false) {
+                    Ok(()) => Poll::Ready(Ok(n)),
+                    Err(e) => Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e))),
+                }
+            }
+            Poll::Ready(Some(Ok(_))) => {
+                // zero capacity — reserve
+                let _ = send.reserve_capacity(buf.len().min(16384));
+                Poll::Pending
+            }
+            Poll::Ready(Some(Err(e))) => {
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)))
+            }
+            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "h2 no capacity",
+            ))),
+            Poll::Pending => {
+                let _ = send.reserve_capacity(buf.len().min(16384));
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if let Some(mut s) = self.send.take() {
+            let _ = s.send_data(bytes::Bytes::new(), true);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Parse max-streams=N (default 3).
+pub fn parse_max_streams(s: Option<&str>) -> usize {
+    s.and_then(|x| x.parse().ok())
+        .unwrap_or(DEFAULT_MAX_STREAMS)
+        .max(1)
+}

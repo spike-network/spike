@@ -22,7 +22,17 @@ pub async fn wrap_tls(
     server_name: &str,
     skip_cert_verify: bool,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let config = build_tls_config(skip_cert_verify)?;
+    wrap_tls_alpn(tcp, server_name, skip_cert_verify, &[]).await
+}
+
+/// TLS wrap with optional ALPN protocols (e.g. `h2` for HTTP/2 CONNECT).
+pub async fn wrap_tls_alpn(
+    tcp: TcpStream,
+    server_name: &str,
+    skip_cert_verify: bool,
+    alpn: &[Vec<u8>],
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let config = build_tls_config_alpn(skip_cert_verify, alpn)?;
     let connector = TlsConnector::from(config);
     let name = ServerName::try_from(server_name.to_string())
         .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;
@@ -273,25 +283,31 @@ fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
 }
 
 fn build_tls_config(skip_cert_verify: bool) -> Result<Arc<ClientConfig>> {
+    build_tls_config_alpn(skip_cert_verify, &[])
+}
+
+fn build_tls_config_alpn(skip_cert_verify: bool, alpn: &[Vec<u8>]) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
-    if skip_cert_verify {
-        let config = ClientConfig::builder_with_provider(provider)
+    let mut config = if skip_cert_verify {
+        ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
-            .with_no_client_auth();
-        return Ok(Arc::new(config));
+            .with_no_client_auth()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    if !alpn.is_empty() {
+        config.alpn_protocols = alpn.to_vec();
     }
-
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
     Ok(Arc::new(config))
 }
 

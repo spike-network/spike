@@ -185,6 +185,7 @@ pub enum Outbound {
         password: String,
         sni: Option<String>,
         skip_cert_verify: bool,
+        reuse: bool,
     },
     Hysteria2 {
         server: String,
@@ -196,6 +197,19 @@ pub enum Outbound {
         port_hopping: Option<(u16, u16)>,
         salamander: Option<String>,
         gecko: Option<String>,
+        download_bandwidth: Option<String>,
+        upload_bandwidth: Option<String>,
+    },
+    H2Connect {
+        server: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+        headers: Option<String>,
+        max_streams: usize,
+        trust_tunnel: bool,
     },
     Vmess {
         server: String,
@@ -234,7 +248,8 @@ impl Outbound {
             | Outbound::Trojan { server, port, .. }
             | Outbound::Snell { server, port, .. }
             | Outbound::AnyTls { server, port, .. }
-            | Outbound::Vmess { server, port, .. } => Some((server.as_str(), *port)),
+            | Outbound::Vmess { server, port, .. }
+            | Outbound::H2Connect { server, port, .. } => Some((server.as_str(), *port)),
             Outbound::Hysteria2 { .. }
             | Outbound::Tuic { .. }
             | Outbound::Direct
@@ -488,6 +503,7 @@ pub async fn dial_with_transport(
             password,
             sni,
             skip_cert_verify,
+            reuse,
         } => {
             if let Some(t) = transport {
                 // underlying already provided a stream to the proxy; still need TLS if not present.
@@ -500,6 +516,7 @@ pub async fn dial_with_transport(
                     password,
                     sni.as_deref(),
                     *skip_cert_verify,
+                    *reuse,
                     target_host,
                     target_port,
                     opts,
@@ -516,6 +533,8 @@ pub async fn dial_with_transport(
             port_hopping,
             salamander,
             gecko,
+            download_bandwidth,
+            upload_bandwidth,
         } => {
             if transport.is_some() {
                 bail!("hysteria2 cannot use underlying-proxy (requires QUIC/UDP)");
@@ -529,8 +548,47 @@ pub async fn dial_with_transport(
                 port_hopping: *port_hopping,
                 salamander: salamander.clone(),
                 gecko: gecko.clone(),
+                download_bandwidth_bps: download_bandwidth
+                    .as_deref()
+                    .and_then(crate::runtime::brutal::parse_bandwidth_bps),
+                upload_bandwidth_bps: upload_bandwidth
+                    .as_deref()
+                    .and_then(crate::runtime::brutal::parse_bandwidth_bps)
+                    .or_else(|| {
+                        // If only download set, use same for upload Brutal (common)
+                        download_bandwidth
+                            .as_deref()
+                            .and_then(crate::runtime::brutal::parse_bandwidth_bps)
+                    }),
             };
             hysteria2::dial_hysteria2(&cfg, target_host, target_port, opts).await
+        }
+        Outbound::H2Connect {
+            server,
+            port,
+            username,
+            password,
+            sni,
+            skip_cert_verify,
+            headers,
+            max_streams,
+            trust_tunnel,
+        } => {
+            if transport.is_some() {
+                bail!("h2-connect/trust-tunnel over underlying-proxy not supported yet");
+            }
+            let cfg = crate::runtime::h2_connect::H2ConnectConfig {
+                server: server.clone(),
+                port: *port,
+                username: username.clone(),
+                password: password.clone(),
+                sni: sni.clone(),
+                skip_cert_verify: *skip_cert_verify,
+                headers: headers.clone(),
+                max_streams: *max_streams,
+                trust_tunnel: *trust_tunnel,
+            };
+            crate::runtime::h2_connect::dial_h2_connect(&cfg, target_host, target_port, opts).await
         }
         Outbound::Vmess {
             server,
