@@ -351,11 +351,7 @@ impl VmessStream {
                     .map_err(|e| anyhow::anyhow!("vmess seal: {e}"))?
             }
             VmessSecurity::Chacha20Poly1305 => {
-                // ChaCha20-Poly1305 key is 32 bytes derived from md5 pairs historically;
-                // for AEAD VMess, key is expanded: key32 = req_key || req_key
-                let mut key32 = [0u8; 32];
-                key32[..16].copy_from_slice(&self.req_key);
-                key32[16..].copy_from_slice(&self.req_key);
+                let key32 = chacha_key(&self.req_key);
                 let aead =
                     ChaCha20Poly1305::new_from_slice(&key32).map_err(|e| anyhow::anyhow!("{e}"))?;
                 aead.encrypt(Nonce::from_slice(&nonce), data)
@@ -391,9 +387,7 @@ impl VmessStream {
                     .map_err(|e| anyhow::anyhow!("vmess open: {e}"))?
             }
             VmessSecurity::Chacha20Poly1305 => {
-                let mut key32 = [0u8; 32];
-                key32[..16].copy_from_slice(&self.resp_key);
-                key32[16..].copy_from_slice(&self.resp_key);
+                let key32 = chacha_key(&self.resp_key);
                 let aead =
                     ChaCha20Poly1305::new_from_slice(&key32).map_err(|e| anyhow::anyhow!("{e}"))?;
                 aead.decrypt(Nonce::from_slice(&nonce), ct.as_ref())
@@ -517,6 +511,15 @@ fn seal_auth_id(cmd_key: &[u8; 16]) -> Result<[u8; 16]> {
     let mut block = plain;
     cipher.encrypt_block((&mut block).into());
     Ok(block)
+}
+
+fn chacha_key(key: &[u8; 16]) -> [u8; 32] {
+    let first = Md5::digest(key);
+    let second = Md5::digest(first);
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&first);
+    out[16..].copy_from_slice(&second);
+    out
 }
 
 fn kdf(cmd_key: &[u8], path: &[&[u8]]) -> Vec<u8> {
