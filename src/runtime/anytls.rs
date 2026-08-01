@@ -42,6 +42,7 @@ const MAX_SESSIONS_PER_KEY: usize = 4;
 ///
 /// When `reuse` is true, multiplexed sessions are pooled so concurrent dials
 /// share TLS connections (up to [`MAX_STREAMS_PER_SESSION`] streams each).
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge AnyTLS schema
 pub async fn dial_anytls(
     server: &str,
     port: u16,
@@ -517,7 +518,7 @@ impl AsyncRead for MuxStream {
 
 impl AsyncWrite for MuxStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
@@ -531,7 +532,7 @@ impl AsyncWrite for MuxStream {
         while off < buf.len() {
             let end = (off + 0xFFFF).min(buf.len());
             if let Err(e) = self.session.send_frame(CMD_PSH, self.sid, &buf[off..end]) {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)));
+                return Poll::Ready(Err(io::Error::other(e)));
             }
             off = end;
         }

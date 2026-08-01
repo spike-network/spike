@@ -62,6 +62,7 @@ impl SsMethod {
 }
 
 /// Connect via Shadowsocks and open a tunnel to target.
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge SS schema
 pub async fn dial_ss(
     server: &str,
     port: u16,
@@ -288,7 +289,7 @@ fn b64_decode(input: &str) -> Result<Vec<u8>> {
             let v = T
                 .iter()
                 .position(|&x| x == c)
-                .or_else(|| {
+                .or({
                     if c == b'-' {
                         Some(62)
                     } else if c == b'_' {
@@ -521,6 +522,7 @@ impl AsyncWrite for SsStream {
 
 // --- crypto ---
 
+#[allow(clippy::large_enum_variant)] // cipher struct sizes differ per AEAD impl
 enum AeadCipher {
     Aes128(aes_gcm::Aes128Gcm, u64),
     Aes256(aes_gcm::Aes256Gcm, u64),
@@ -1062,8 +1064,10 @@ mod tests {
         let mut s = Ss2022UdpSession::new(SsMethod::Blake3Aes128Gcm, psk).unwrap();
         let pkt = s.seal("1.2.3.4", 53, b"dns").unwrap();
         assert!(pkt.len() > 16 + 16);
-        // separate header is 16 bytes AES block
-        assert_eq!(pkt.len() % 1, 0);
+        // 16-byte AES-ECB session header, then AEAD(body) with
+        // body = client(1) + ts(8) + padding-len(2) + addr(7) + payload(3)
+        let addr_len = 1 + 4 + 2; // ATYP + IPv4 + port
+        assert_eq!(pkt.len(), 16 + TAG_LEN + 1 + 8 + 2 + addr_len + 3);
     }
 
     #[test]

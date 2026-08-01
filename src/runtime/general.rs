@@ -717,12 +717,14 @@ fn is_lan_or_loopback(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => {
             v4.is_loopback()
                 || v4.is_private()
-                || v4.is_link_local()
+                // 169.254.0.0/16 (Ipv4Addr::is_link_local needs MSRV 1.84; keep 1.75)
+                || (v4.octets()[0] == 169 && v4.octets()[1] == 254)
                 // CGNAT 100.64.0.0/10
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unique_local() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 (is_unique_local needs MSRV 1.84; keep 1.75)
+            || (v6.segments()[0] & 0xffc0) == 0xfe80
             // link-local
         }
     }

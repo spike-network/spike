@@ -98,7 +98,6 @@ pub async fn dial_tuic(
     hdr.push(CMD_CONNECT);
     append_addr(&mut hdr, target_host, target_port)?;
     {
-        use tokio::io::AsyncWriteExt as _;
         send.write_all(&hdr).await.context("tuic write Connect")?;
     }
 
@@ -111,6 +110,7 @@ pub async fn dial_tuic(
 }
 
 /// One-shot TUIC UDP Packet over QUIC native datagram (v5; v4 best-effort).
+#[allow(dead_code)] // kept for the UDP relay path (not yet wired)
 pub async fn udp_exchange(
     cfg: &TuicConfig,
     target_host: &str,
@@ -165,8 +165,8 @@ impl TuicUdpConn {
             .context("tuic-udp connect setup")?
             .await
             .context("tuic-udp quic handshake")?;
-        let ver = if cfg.token.is_some() {
-            auth_v4(&conn, cfg.token.as_ref().unwrap()).await?;
+        let ver = if let Some(token) = &cfg.token {
+            auth_v4(&conn, token).await?;
             VER4
         } else if let (Some(uuid), Some(password)) = (&cfg.uuid, &cfg.password) {
             auth_v5(&conn, uuid, password).await?;
@@ -305,10 +305,7 @@ async fn auth_v4(conn: &Connection, token: &str) -> Result<()> {
     msg.push(CMD_AUTH);
     msg.extend_from_slice(tkn.as_bytes());
     let mut uni = conn.open_uni().await.context("tuic open_uni auth")?;
-    {
-        use tokio::io::AsyncWriteExt;
-        uni.write_all(&msg).await?;
-    }
+    uni.write_all(&msg).await?;
     uni.finish().context("tuic auth finish")?;
     Ok(())
 }
@@ -326,10 +323,7 @@ async fn auth_v5(conn: &Connection, uuid: &str, password: &str) -> Result<()> {
     msg.extend_from_slice(&uuid_bytes);
     msg.extend_from_slice(&token);
     let mut uni = conn.open_uni().await.context("tuic open_uni auth v5")?;
-    {
-        use tokio::io::AsyncWriteExt;
-        uni.write_all(&msg).await?;
-    }
+    uni.write_all(&msg).await?;
     uni.finish().context("tuic auth finish")?;
     Ok(())
 }
@@ -439,9 +433,7 @@ impl AsyncWrite for TuicStream {
     ) -> Poll<Result<usize, std::io::Error>> {
         match Pin::new(&mut self.send).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
-            Poll::Ready(Err(e)) => {
-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
-            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -452,9 +444,7 @@ impl AsyncWrite for TuicStream {
     ) -> Poll<Result<(), std::io::Error>> {
         match Pin::new(&mut self.send).poll_flush(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => {
-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
-            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -465,9 +455,7 @@ impl AsyncWrite for TuicStream {
     ) -> Poll<Result<(), std::io::Error>> {
         match Pin::new(&mut self.send).poll_shutdown(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => {
-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
-            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
             Poll::Pending => Poll::Pending,
         }
     }

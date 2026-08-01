@@ -355,7 +355,7 @@ fn promote_positionals(
         type_name.to_ascii_lowercase().as_str(),
         "http" | "https" | "socks5" | "socks5-tls" | "trust-tunnel"
     ) {
-        if positional.len() >= 1 && !params.contains_key("username") {
+        if !positional.is_empty() && !params.contains_key("username") {
             params.insert("username".into(), positional[0].clone());
         }
         if positional.len() >= 2 && !params.contains_key("password") {

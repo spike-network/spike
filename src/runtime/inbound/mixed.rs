@@ -17,6 +17,7 @@ use super::http;
 use super::socks5;
 use super::InboundCtx;
 
+#[allow(clippy::too_many_arguments)] // inbound context bundle passed explicitly
 pub async fn handle_connection(
     mut client: TcpStream,
     peer: SocketAddr,

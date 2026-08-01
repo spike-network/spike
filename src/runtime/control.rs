@@ -36,7 +36,6 @@ pub struct ControlPlane {
     pub profile_path: PathBuf,
     /// CLI select overrides re-applied after reload
     pub initial_selects: Vec<(String, String)>,
-    pub listen: String,
 }
 
 impl ControlPlane {

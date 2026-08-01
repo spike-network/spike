@@ -1,7 +1,6 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
 use crate::runtime::control::{self, ControlPlane};
-use crate::runtime::general::GeneralSettings;
 use crate::runtime::inbound;
 use crate::runtime::listen::ListenPlan;
 use crate::runtime::stats::ConnectionLog;
@@ -70,7 +69,6 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         conn_log: Arc::clone(&conn_log),
         profile_path: opts.profile.clone(),
         initial_selects: opts.selects.clone(),
-        listen: opts.listen.clone(),
     });
 
     // Control API

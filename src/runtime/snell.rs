@@ -68,9 +68,7 @@ fn swap_padding(padding: &mut [u8], payload_cipher: &mut [u8]) {
     let limit = padding.len().min(payload_cipher.len());
     let mut i = 0;
     while i < limit {
-        let a = padding[i];
-        padding[i] = payload_cipher[i];
-        payload_cipher[i] = a;
+        std::mem::swap(&mut padding[i], &mut payload_cipher[i]);
         i += 2;
     }
 }
@@ -79,6 +77,7 @@ fn swap_padding(padding: &mut [u8], payload_cipher: &mut [u8]) {
 ///
 /// When `reuse=true`, idle connections are pooled (ConnectV2) and reused after
 /// the tunnel half-closes.
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge Snell schema
 pub async fn dial_snell(
     server: &str,
     port: u16,
@@ -204,7 +203,7 @@ impl Drop for PooledSnell {
     fn drop(&mut self) {
         if let (Some(mut conn), Some(key)) = (self.inner.take(), self.key.take()) {
             // Best-effort half-close then pool
-            let _ = tokio::task::block_in_place(|| {
+            tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let _ = conn.write_frame(&[], 0).await;
                 })
@@ -470,7 +469,7 @@ impl SnellConn {
                 self.r_plain = c;
                 Ok(())
             }
-            Err(e) => Err(io::Error::new(io::ErrorKind::Other, e)),
+            Err(e) => Err(io::Error::other(e)),
         }
     }
 }
@@ -488,7 +487,7 @@ impl AsyncRead for SnellConn {
             match fut.poll(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)));
+                    return Poll::Ready(Err(io::Error::other(e)));
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -514,7 +513,10 @@ impl AsyncRead for SnellConn {
 }
 
 impl SnellConn {
-    fn poll_fill_frame(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+    fn poll_fill_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
         // Use a boxed future stored? Simpler: read via tokio::io::ReadBuf on raw with internal buffer.
         // For MVP, use `futures` not available — implement frame read with internal byte buffer.
         // Easiest path that works: spawn blocking is wrong.
@@ -531,14 +533,6 @@ impl SnellConn {
         // Simpler approach used by many proxies: make SnellConn::read use async only
         // through copy_bidirectional which polls AsyncRead — we need poll_read to work.
 
-        // Minimal state machine:
-        enum Stage {
-            Salt,
-            Header,
-            Body { pad: usize, pay: usize },
-        }
-        // Store stage on self — add fields
-        let _ = cx;
         // Fallback: block_in_place for frame fill (runtime is multi-thread).
         match tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(this.fill_plain())
@@ -562,7 +556,7 @@ impl AsyncWrite for SnellConn {
             tokio::runtime::Handle::current().block_on(this.write_all_framed(buf))
         }) {
             Ok(()) => Poll::Ready(Ok(len)),
-            Err(e) => Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e))),
+            Err(e) => Poll::Ready(Err(io::Error::other(e))),
         }
     }
 

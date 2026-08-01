@@ -31,7 +31,7 @@ pub fn fragment(packet: &[u8], min_size: usize, max_size: usize) -> Result<Vec<V
         return Ok(vec![packet.to_vec()]);
     }
 
-    let min_size = min_size.max(32).min(2048);
+    let min_size = min_size.clamp(32, 2048);
     let max_size = max_size.max(min_size).min(2048);
 
     let mut rng = rand::thread_rng();
@@ -120,7 +120,7 @@ impl GeckoReassembler {
         let packed = packet[2];
         let chunk_idx = packed >> 4;
         let total = packed & 0x0f;
-        if total < MIN_CHUNKS || total > MAX_CHUNKS || chunk_idx >= total {
+        if !(MIN_CHUNKS..=MAX_CHUNKS).contains(&total) || chunk_idx >= total {
             bail!("gecko bad chunk meta");
         }
         let pad_len = u16::from_be_bytes([packet[3], packet[4]]) as usize;

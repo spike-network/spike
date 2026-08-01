@@ -44,7 +44,7 @@ impl MemberHealth {
             return false;
         }
         match self.checked_at {
-            Some(t) => t.elapsed() < FAIL_COOLDOWN.saturating_mul(self.fail_streak.max(1).min(4)),
+            Some(t) => t.elapsed() < FAIL_COOLDOWN.saturating_mul(self.fail_streak.clamp(1, 4)),
             None => false,
         }
     }
@@ -148,7 +148,7 @@ impl PolicyEngine {
         // underlying-proxy: first reach the proxy server via another policy.
         let transport = if let Some(und) = &leaf.underlying {
             let (srv, port) = leaf.outbound.proxy_endpoint().with_context(|| {
-                format!("underlying-proxy set but outbound has no remote endpoint")
+                "underlying-proxy set but outbound has no remote endpoint".to_string()
             })?;
             debug!(
                 underlying = %und,

@@ -256,6 +256,7 @@ impl AsyncWrite for TlsObfs {
 }
 
 impl AsyncRead for TlsObfs {
+    #[allow(clippy::only_used_in_recursion)] // cx only forwarded to inner.poll_read
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,

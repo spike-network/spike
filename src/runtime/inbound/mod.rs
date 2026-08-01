@@ -28,30 +28,6 @@ pub(crate) async fn resolve_policy_meta(
         .policy
 }
 
-/// Convenience: host/port only (TCP defaults).
-pub(crate) async fn resolve_policy(
-    general: &GeneralSettings,
-    router: &Router,
-    dns: &DnsResolver,
-    geoip: &GeoDb,
-    host: &str,
-    port: u16,
-) -> String {
-    resolve_policy_meta(
-        general,
-        router,
-        dns,
-        geoip,
-        RequestMeta {
-            host: host.to_string(),
-            port,
-            protocol: Some("TCP".into()),
-            ..Default::default()
-        },
-    )
-    .await
-}
-
 /// Build meta from peer + destination.
 pub(crate) fn base_meta(peer: SocketAddr, host: &str, port: u16, protocol: &str) -> RequestMeta {
     RequestMeta {

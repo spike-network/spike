@@ -16,7 +16,6 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info};
 
@@ -98,7 +97,6 @@ enum MatchRule {
     UrlRegex {
         re: Regex,
         policy: String,
-        raw: String,
     },
     ProcessName {
         pattern: String,
@@ -182,7 +180,6 @@ enum MatchCond {
     },
     UrlRegex {
         re: Regex,
-        raw: String,
     },
     ProcessName {
         pattern: String,
@@ -278,7 +275,7 @@ struct PortSet {
 impl PortSet {
     fn parse(s: &str) -> Option<Self> {
         let mut ranges = Vec::new();
-        for part in s.split(|c| c == ',' || c == '/' || c == ' ') {
+        for part in s.split([',', '/', ' ']) {
             let part = part.trim();
             if part.is_empty() {
                 continue;
@@ -309,6 +306,7 @@ impl PortSet {
 #[derive(Debug, Clone)]
 enum SubnetExpr {
     Ssid(String),
+    #[allow(dead_code)] // needs platform Wi-Fi API (Linux: SSID only)
     Bssid(String),
     Router(IpNet),
     TypeWifi,
@@ -421,11 +419,7 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
             policy,
         },
         "URL-REGEX" => match Regex::new(value) {
-            Ok(re) => MatchRule::UrlRegex {
-                re,
-                policy,
-                raw: value.to_string(),
-            },
+            Ok(re) => MatchRule::UrlRegex { re, policy },
             Err(e) => {
                 debug!(error = %e, pattern = %value, "bad URL-REGEX");
                 MatchRule::Skip
@@ -606,7 +600,7 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
             asn, no_resolve, ..
         } => MatchCond::IpAsn { asn, no_resolve },
         MatchRule::UserAgent { pattern, .. } => MatchCond::UserAgent { pattern },
-        MatchRule::UrlRegex { re, raw, .. } => MatchCond::UrlRegex { re, raw },
+        MatchRule::UrlRegex { re, .. } => MatchCond::UrlRegex { re },
         MatchRule::ProcessName { pattern, .. } => MatchCond::ProcessName { pattern },
         MatchRule::ProcessPath { pattern, .. } => MatchCond::ProcessPath { pattern },
         MatchRule::SrcIp { net, .. } => MatchCond::SrcIp { net },
@@ -1059,6 +1053,7 @@ fn rule_type_name(r: &MatchRule) -> &'static str {
 }
 
 impl Router {
+    #[allow(dead_code)] // used by unit tests
     pub fn from_profile(profile: &Profile, base_dir: PathBuf) -> Self {
         Self::from_expand_report(
             expand_profile_rules(
@@ -1123,23 +1118,9 @@ impl Router {
         self.rules.len()
     }
 
+    #[allow(dead_code)] // used by unit tests
     pub fn match_policy(&self, req: &RequestMeta) -> String {
         self.match_detail(req, None).policy
-    }
-
-    pub async fn match_policy_async(
-        &self,
-        host: &str,
-        port: u16,
-        dns: Option<&DnsResolver>,
-        geoip: Option<&GeoDb>,
-    ) -> String {
-        let mut meta = RequestMeta {
-            host: host.to_string(),
-            port,
-            ..Default::default()
-        };
-        self.match_detail_async(&mut meta, dns, geoip).await.policy
     }
 
     pub async fn match_detail_async(

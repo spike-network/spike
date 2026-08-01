@@ -43,6 +43,7 @@ pub async fn wrap_tls_alpn(
 }
 
 /// Dial a Trojan server and open a CONNECT tunnel to target.
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge Trojan schema
 pub async fn dial_trojan(
     server: &str,
     port: u16,
@@ -93,6 +94,7 @@ pub async fn dial_trojan_over(
 }
 
 /// Open a Trojan UDP ASSOCIATE tunnel (TLS, optional WebSocket).
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge Trojan schema
 pub async fn open_udp_tunnel(
     server: &str,
     port: u16,
@@ -184,6 +186,8 @@ pub async fn read_udp_packet(
 }
 
 /// One-shot Trojan UDP exchange (opens tunnel, one packet, one reply).
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge Trojan schema
+#[allow(dead_code)] // kept for the UDP relay path (not yet wired)
 pub async fn udp_exchange(
     server: &str,
     port: u16,
@@ -274,10 +278,6 @@ fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
     }
     out.extend_from_slice(&port.to_be_bytes());
     Ok(())
-}
-
-fn build_tls_config(skip_cert_verify: bool) -> Result<Arc<ClientConfig>> {
-    build_tls_config_alpn(skip_cert_verify, &[])
 }
 
 fn build_tls_config_alpn(skip_cert_verify: bool, alpn: &[Vec<u8>]) -> Result<Arc<ClientConfig>> {

@@ -153,10 +153,9 @@ pub fn parse_bandwidth_bps(s: &str) -> Option<u64> {
         (rest, 1_000_000)
     } else if let Some(rest) = t.strip_suffix('k') {
         (rest, 1_000)
-    } else if let Some(rest) = t.strip_suffix("bps").or_else(|| t.strip_suffix('b')) {
-        (rest, 1)
     } else {
-        return None;
+        let rest = t.strip_suffix("bps").or_else(|| t.strip_suffix('b'))?;
+        (rest, 1)
     };
     let n: f64 = num.parse().ok()?;
     Some((n * mul as f64) as u64)

@@ -183,7 +183,7 @@ async fn run_outbound_session(
     inbound: Arc<UdpSocket>,
     client: SocketAddr,
     outbound: Outbound,
-    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+    rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
 ) -> Result<()> {
     let opts = DialOptions::default();
     match outbound {
@@ -340,6 +340,7 @@ async fn run_outbound_session(
 }
 
 /// Per-destination VMess UDP (CMD=0x02) tunnels multiplexed on one policy session.
+#[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_vmess(
     inbound: Arc<UdpSocket>,
     client: SocketAddr,
@@ -502,6 +503,7 @@ async fn session_ss(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_socks5(
     inbound: Arc<UdpSocket>,
     client: SocketAddr,
@@ -599,6 +601,7 @@ async fn session_socks5(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_trojan(
     inbound: Arc<UdpSocket>,
     client: SocketAddr,

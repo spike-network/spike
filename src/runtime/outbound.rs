@@ -284,9 +284,9 @@ pub async fn dial_with_transport(
     match outbound {
         Outbound::Reject => bail!("rejected by policy"),
         Outbound::Direct => {
-            if transport.is_some() {
+            if let Some(t) = transport {
                 // underlying on DIRECT is unusual; treat transport as already the target.
-                return Ok(transport.unwrap());
+                return Ok(t);
             }
             let s = tcp_connect(target_host, target_port, opts)
                 .await

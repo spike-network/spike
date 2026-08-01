@@ -183,7 +183,7 @@ impl H2Session {
         }
         let req = builder.body(()).context("build CONNECT request")?;
 
-        let mut sender = self.sender.lock().await;
+        let sender = self.sender.lock().await;
         // Wait until ready
         let mut ready = sender.clone();
         drop(sender);
@@ -218,7 +218,7 @@ fn parse_headers(s: Option<&str>) -> Vec<(String, String)> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for part in s.split(|c| c == '|' || c == ';') {
+    for part in s.split(['|', ';']) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -303,7 +303,7 @@ impl AsyncRead for H2Tunnel {
                     }
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)));
+                    return Poll::Ready(Err(io::Error::other(e)));
                 }
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Pending => return Poll::Pending,
@@ -330,21 +330,21 @@ impl AsyncWrite for H2Tunnel {
                 let n = n.min(buf.len());
                 match send.send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false) {
                     Ok(()) => Poll::Ready(Ok(n)),
-                    Err(e) => Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e))),
+                    Err(e) => Poll::Ready(Err(io::Error::other(e))),
                 }
             }
             Poll::Ready(Some(Ok(_))) => {
                 // zero capacity — reserve
-                let _ = send.reserve_capacity(buf.len().min(16384));
+                send.reserve_capacity(buf.len().min(16384));
                 Poll::Pending
             }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Err(io::Error::other(e))),
             Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "h2 no capacity",
             ))),
             Poll::Pending => {
-                let _ = send.reserve_capacity(buf.len().min(16384));
+                send.reserve_capacity(buf.len().min(16384));
                 Poll::Pending
             }
         }

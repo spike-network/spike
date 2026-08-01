@@ -5,15 +5,12 @@
 use crate::runtime::stream::AnyStream;
 use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
 use aes::Aes128;
-use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes128Gcm, Nonce,
-};
+use aes_gcm::{aead::Aead, Aes128Gcm, Nonce};
 use anyhow::{bail, Context, Result};
 use chacha20poly1305::ChaCha20Poly1305;
 use md5::{Digest as Md5Digest, Md5};
 use rand::RngCore;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
@@ -54,6 +51,7 @@ impl VmessSecurity {
 }
 
 /// Dial VMess AEAD TCP tunnel (plain TCP, optional TLS, optional WebSocket).
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge VMess schema
 pub async fn dial_vmess(
     server: &str,
     port: u16,
@@ -91,6 +89,7 @@ pub async fn dial_vmess(
 /// Open a VMess UDP association (CMD=0x02) over TCP/TLS/WS.
 ///
 /// Each write = one UDP datagram payload; each read chunk = one reply datagram.
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge VMess schema
 pub async fn dial_vmess_udp(
     server: &str,
     port: u16,
@@ -125,6 +124,7 @@ pub async fn dial_vmess_udp(
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge VMess schema
 async fn dial_vmess_cmd(
     server: &str,
     port: u16,
@@ -424,7 +424,7 @@ impl AsyncWrite for VmessStream {
             })
         }) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(e) => Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e))),
+            Err(e) => Poll::Ready(Err(io::Error::other(e))),
         }
     }
 
@@ -437,7 +437,7 @@ impl AsyncWrite for VmessStream {
         let this = &mut *self;
         let _ = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                let mut frame = [0u8; 2];
+                let frame = [0u8; 2];
                 this.inner.write_all(&frame).await
             })
         });
@@ -448,7 +448,7 @@ impl AsyncWrite for VmessStream {
 impl AsyncRead for VmessStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
+        _cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
@@ -474,14 +474,9 @@ impl AsyncRead for VmessStream {
                     continue;
                 }
                 Err(e) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)));
+                    return Poll::Ready(Err(io::Error::other(e)));
                 }
             }
-        }
-        #[allow(unreachable_code)]
-        {
-            let _ = cx;
-            Poll::Pending
         }
     }
 }

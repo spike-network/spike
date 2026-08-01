@@ -78,34 +78,39 @@ impl Default for DnsConfig {
 impl DnsConfig {
     /// Build from profile + general settings.
     pub fn from_general(profile: &Profile, general: &GeneralSettings) -> Self {
-        let mut cfg = Self::default();
-        cfg.read_etc_hosts = general.read_etc_hosts;
-        cfg.ipv6 = general.ipv6;
-        cfg.skip_cert_verify = general.encrypted_dns_skip_cert_verify;
-        cfg.follow_outbound = general.encrypted_dns_follow_outbound_mode;
-        cfg.always_real_ip = general.always_real_ip.clone();
-        cfg.servers = parse_plain_dns_list(general.dns_server.as_deref());
-        cfg.encrypted = parse_encrypted_list(general.encrypted_dns_server.as_deref());
         let (static_hosts, domain_servers) = parse_host_section(profile);
-        cfg.static_hosts = static_hosts;
-        cfg.domain_servers = domain_servers;
-        cfg.hijack_binds = parse_hijack_binds(general.hijack_dns.as_deref());
+        let hijack_binds = parse_hijack_binds(general.hijack_dns.as_deref());
         // Fake-IP only meaningful when hijacking DNS for clients
-        cfg.fake_ip_enabled = !cfg.hijack_binds.is_empty();
-        cfg
+        let fake_ip_enabled = !hijack_binds.is_empty();
+        Self {
+            read_etc_hosts: general.read_etc_hosts,
+            ipv6: general.ipv6,
+            skip_cert_verify: general.encrypted_dns_skip_cert_verify,
+            follow_outbound: general.encrypted_dns_follow_outbound_mode,
+            always_real_ip: general.always_real_ip.clone(),
+            servers: parse_plain_dns_list(general.dns_server.as_deref()),
+            encrypted: parse_encrypted_list(general.encrypted_dns_server.as_deref()),
+            static_hosts,
+            domain_servers,
+            hijack_binds,
+            fake_ip_enabled,
+        }
     }
 
     /// Backward-compatible helper used by unit tests.
+    #[allow(dead_code)] // test-only constructor
     pub fn from_profile(
         profile: &Profile,
         read_etc_hosts: bool,
         ipv6: bool,
         dns_server: Option<&str>,
     ) -> Self {
-        let mut g = GeneralSettings::default();
-        g.read_etc_hosts = read_etc_hosts;
-        g.ipv6 = ipv6;
-        g.dns_server = dns_server.map(|s| s.to_string());
+        let g = GeneralSettings {
+            read_etc_hosts,
+            ipv6,
+            dns_server: dns_server.map(|s| s.to_string()),
+            ..Default::default()
+        };
         Self::from_general(profile, &g)
     }
 }
@@ -249,7 +254,7 @@ fn parse_host_section(
                 continue;
             }
             let mut ips = Vec::new();
-            for part in body.split(|c| c == ',' || c == ' ') {
+            for part in body.split([',', ' ']) {
                 let p = part.trim();
                 if let Ok(ip) = p.parse::<IpAddr>() {
                     ips.push(ip);
@@ -312,6 +317,7 @@ impl FakeIpPool {
         }
     }
 
+    #[allow(dead_code)] // reverse lookup used by fake_ip_domain below
     fn lookup_domain(&self, ip: IpAddr) -> Option<&str> {
         self.by_ip.get(&ip).map(|s| s.as_str())
     }
@@ -360,6 +366,7 @@ impl DnsResolver {
     }
 
     /// Reverse fake-IP → domain (for future dial-by-fake-ip).
+    #[allow(dead_code)] // kept for the future dial-by-fake-ip path
     pub async fn fake_ip_domain(&self, ip: IpAddr) -> Option<String> {
         self.fake
             .read()
@@ -678,10 +685,6 @@ pub struct HijackServers {
 }
 
 impl HijackServers {
-    pub fn empty() -> Self {
-        Self { aborts: Vec::new() }
-    }
-
     /// Abort all hijack listeners (safe under Arc — uses AbortHandle).
     pub fn abort(&self) {
         for a in &self.aborts {

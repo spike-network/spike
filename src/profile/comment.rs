@@ -15,19 +15,22 @@ pub fn strip_inline_comment(line: &str) -> (&str, Option<&str>) {
         // Note: `//!REQUIREMENT ...` is a special end-of-line requirement form
         // (older Surge clients treat it as a normal // comment). Do NOT strip it
         // here — `split_requirement` handles it.
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            if i > 0 && is_ascii_space(bytes[i - 1]) {
-                let rest = &line[i..];
-                if rest.len() >= 3
-                    && rest.as_bytes()[2] == b'!'
-                    && rest.to_ascii_lowercase().starts_with("//!requirement")
-                {
-                    i += 1;
-                    continue;
-                }
-                let code = line[..i].trim_end();
-                return (code, Some(line[i..].trim()));
+        if bytes[i] == b'/'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'/'
+            && i > 0
+            && is_ascii_space(bytes[i - 1])
+        {
+            let rest = &line[i..];
+            if rest.len() >= 3
+                && rest.as_bytes()[2] == b'!'
+                && rest.to_ascii_lowercase().starts_with("//!requirement")
+            {
+                i += 1;
+                continue;
             }
+            let code = line[..i].trim_end();
+            return (code, Some(line[i..].trim()));
         }
         // #
         // Do not treat `#!…` directives (REQUIREMENT / platform-only) as comments.

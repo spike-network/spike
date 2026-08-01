@@ -4,7 +4,7 @@
 //! `$SPIKE_GEOIP_DB` / cache path). Falls back to a small built-in CN
 //! private/special range set for offline unit tests (not full CN coverage).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use maxminddb::geoip2;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -15,20 +15,12 @@ use tracing::{info, warn};
 /// GeoIP database handle.
 pub struct GeoDb {
     reader: Option<maxminddb::Reader<Vec<u8>>>,
-    path: Option<PathBuf>,
 }
 
 impl GeoDb {
     /// Empty DB (only built-in private/test helpers).
     pub fn empty() -> Arc<Self> {
-        Arc::new(Self {
-            reader: None,
-            path: None,
-        })
-    }
-
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        Arc::new(Self { reader: None })
     }
 
     pub fn loaded(&self) -> bool {
@@ -43,7 +35,6 @@ impl GeoDb {
         info!(path = %path.display(), "geoip database loaded");
         Ok(Arc::new(Self {
             reader: Some(reader),
-            path: Some(path.to_path_buf()),
         }))
     }
 
@@ -80,7 +71,7 @@ impl GeoDb {
         let reader = self.reader.as_ref()?;
         // GeoLite2-ASN or Country DB may not have ASN; try Asn type.
         if let Ok(asn) = reader.lookup::<geoip2::Asn>(ip) {
-            return asn.autonomous_system_number.map(|n| n as u32);
+            return asn.autonomous_system_number;
         }
         None
     }

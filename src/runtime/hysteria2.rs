@@ -109,6 +109,7 @@ pub async fn dial_hysteria2(
 ///
 /// Wire UDPMessage: `session_id(u32) | pkt_id(u16) | frag_id(u8) | frag_count(u8)
 /// | varint(addr_len) | addr | payload`.
+#[allow(dead_code)] // kept for the UDP relay path (not yet wired)
 pub async fn udp_exchange(
     cfg: &Hy2Config,
     target_host: &str,
@@ -796,9 +797,7 @@ impl AsyncWrite for Hy2Stream {
     ) -> Poll<Result<usize, std::io::Error>> {
         match Pin::new(&mut self.send).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
-            Poll::Ready(Err(e)) => {
-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
-            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -809,9 +808,7 @@ impl AsyncWrite for Hy2Stream {
     ) -> Poll<Result<(), std::io::Error>> {
         match Pin::new(&mut self.send).poll_flush(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => {
-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
-            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -822,9 +819,7 @@ impl AsyncWrite for Hy2Stream {
     ) -> Poll<Result<(), std::io::Error>> {
         match Pin::new(&mut self.send).poll_shutdown(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => {
-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
-            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -870,6 +865,14 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 }
 
+/// Parse `28000-29000` style ranges.
+pub fn parse_port_hopping(s: &str) -> Option<(u16, u16)> {
+    let (a, b) = s.split_once('-')?;
+    let lo: u16 = a.trim().parse().ok()?;
+    let hi: u16 = b.trim().parse().ok()?;
+    Some((lo.min(hi), lo.max(hi)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,12 +898,4 @@ mod tests {
         let (lo, hi) = parse_port_hopping("28000-29000").unwrap();
         assert_eq!((lo, hi), (28000, 29000));
     }
-}
-
-/// Parse `28000-29000` style ranges.
-pub fn parse_port_hopping(s: &str) -> Option<(u16, u16)> {
-    let (a, b) = s.split_once('-')?;
-    let lo: u16 = a.trim().parse().ok()?;
-    let hi: u16 = b.trim().parse().ok()?;
-    Some((lo.min(hi), lo.max(hi)))
 }

@@ -229,6 +229,11 @@ fn b64_decode_std(input: &str) -> Result<String, ()> {
     String::from_utf8(bytes).map_err(|_| ())
 }
 
+#[allow(dead_code)]
+pub fn format_duration(d: Duration) -> String {
+    format!("{}ms", d.as_millis())
+}
+
 #[cfg(test)]
 mod auth_tests {
     use super::*;
@@ -247,9 +252,4 @@ mod auth_tests {
         let req = format!("GET /health HTTP/1.1\r\nAuthorization: Basic {encoded}\r\n\r\n");
         assert!(api_authorized(&req, "s3cret"));
     }
-}
-
-#[allow(dead_code)]
-pub fn format_duration(d: Duration) -> String {
-    format!("{}ms", d.as_millis())
 }
