@@ -138,11 +138,35 @@ jobs:
           esac
           echo "test-binary=${test_binary}" >> "${GITHUB_OUTPUT}"
 
-      - name: Exercise TUN lifecycle and TCP forwarding in a disposable network namespace
+      - name: Compile privileged TUN UDP test without running it in the host namespace
+        id: compile-udp
+        shell: bash
+        run: |
+          test_binary="$({
+            cargo test --locked --test tun_udp_linux --no-run --message-format=json
+          } | jq -er '
+            select(
+              .reason == "compiler-artifact"
+              and .target.name == "tun_udp_linux"
+              and .profile.test == true
+              and .executable != null
+            )
+            | .executable
+          ' | tail -n 1)"
+          test -n "${test_binary}"
+          test -x "${test_binary}"
+          case "${test_binary}" in
+            "${GITHUB_WORKSPACE}"/target/*) ;;
+            *) echo "unexpected test binary: ${test_binary}" >&2; exit 1 ;;
+          esac
+          echo "test-binary=${test_binary}" >> "${GITHUB_OUTPUT}"
+
+      - name: Exercise TUN lifecycle and TCP/UDP forwarding in a disposable network namespace
         shell: bash
         env:
           TEST_BINARY: ${{ steps.compile.outputs.test-binary }}
           TCP_TEST_BINARY: ${{ steps.compile-tcp.outputs.test-binary }}
+          UDP_TEST_BINARY: ${{ steps.compile-udp.outputs.test-binary }}
         run: |
           namespace="spike-tun-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if [[ ! "${namespace}" =~ ^spike-tun-[0-9]+-[0-9]+$ ]]; then
@@ -172,6 +196,12 @@ jobs:
             "${TCP_TEST_BINARY}" \
             --ignored --exact \
             privileged_tun_tcp_roundtrip_half_close_backpressure_and_cancellation \
+            --nocapture
+          sudo ip netns exec "${namespace}" env \
+            SPIKE_PRIVILEGED_TESTS=1 \
+            "${UDP_TEST_BINARY}" \
+            --ignored --exact \
+            privileged_tun_udp_datagram_dns_and_idle_recovery \
             --nocapture
 
   container:

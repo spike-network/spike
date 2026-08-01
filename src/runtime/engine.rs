@@ -6,6 +6,7 @@ use crate::runtime::listen::ListenPlan;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
+use crate::runtime::tun_udp::TunUdpRuntime;
 use crate::runtime::{ProxyAuth, RuntimeDirectories, RuntimeLimits, TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -37,7 +38,7 @@ pub struct RunOptions {
     pub directories: RuntimeDirectories,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
     pub proxy_auth: Option<ProxyAuth>,
-    /// Optional Linux TUN interface and IPv4 TCP forwarding loop.
+    /// Optional Linux TUN interface and IPv4 TCP/UDP forwarding loop.
     pub tun: Option<TunDeviceConfig>,
     pub limits: RuntimeLimits,
     /// Initial select overrides: `GroupName=MemberName`
@@ -140,6 +141,16 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         .transpose()?
         .map(|device| TunTcpRuntime::start(device, Arc::clone(&conn_sem)))
         .transpose()?;
+    let mut tun_udp_runtime = match tun_runtime.as_mut() {
+        Some(runtime) => Some(TunUdpRuntime::start(
+            runtime.take_udp_io()?,
+            Arc::clone(&state),
+            Arc::clone(&conn_log),
+            Arc::clone(&conn_sem),
+            opts.limits.udp_session_idle_timeout,
+        )),
+        None => None,
+    };
 
     {
         let plane_refresh = Arc::clone(&plane);
@@ -303,7 +314,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             }
             accepted = receive_tun_connection(&mut tun_runtime) => {
                 let Some(accepted) = accepted else {
-                    anyhow::bail!("Linux TUN TCP driver stopped unexpectedly");
+                    anyhow::bail!("Linux TUN driver stopped unexpectedly");
                 };
                 track_tun_connection(
                     &mut connection_tasks,
@@ -323,6 +334,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
 
     info!(signal, "shutdown signal received; stopping listeners");
     if let Some(runtime) = tun_runtime.as_mut() {
+        runtime.stop_accepting().await?;
+    }
+    if let Some(runtime) = tun_udp_runtime.as_mut() {
         runtime.stop_accepting().await?;
     }
     listener_tasks.abort_all();
@@ -361,6 +375,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         deadline_seconds = opts.limits.shutdown_deadline.as_secs(),
         "shutdown connection drain complete"
     );
+    if let Some(runtime) = tun_udp_runtime {
+        runtime.shutdown().await?;
+    }
     if let Some(runtime) = tun_runtime {
         runtime.shutdown().await?;
     }

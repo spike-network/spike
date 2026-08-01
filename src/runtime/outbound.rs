@@ -45,15 +45,30 @@ pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<Tcp
 }
 
 async fn tcp_connect_inner(host: &str, port: u16, opts: DialOptions) -> Result<TcpStream> {
+    let candidates = resolve_addresses(host, port, opts).await?;
+    let mut last_err = None;
+    for addr in candidates {
+        match TcpStream::connect(addr).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .map(|e| e.into())
+        .unwrap_or_else(|| anyhow::anyhow!("connect {host}:{port} failed")))
+}
+
+pub(crate) async fn resolve_addresses(
+    host: &str,
+    port: u16,
+    opts: DialOptions,
+) -> Result<Vec<SocketAddr>> {
     // Literal IPs: respect address family as written.
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         if !opts.ipv6 && ip.is_ipv6() {
             bail!("IPv6 address {host} blocked (ipv6=false)");
         }
-        let addr = SocketAddr::new(ip, port);
-        return TcpStream::connect(addr)
-            .await
-            .with_context(|| format!("connect {addr}"));
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
     let mut candidates: Vec<SocketAddr> = Vec::new();
@@ -79,16 +94,7 @@ async fn tcp_connect_inner(host: &str, port: u16, opts: DialOptions) -> Result<T
     if candidates.is_empty() {
         bail!("no usable addresses for {host}:{port} (ipv6={})", opts.ipv6);
     }
-    let mut last_err = None;
-    for addr in candidates {
-        match TcpStream::connect(addr).await {
-            Ok(s) => return Ok(s),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err
-        .map(|e| e.into())
-        .unwrap_or_else(|| anyhow::anyhow!("connect {host}:{port} failed")))
+    Ok(candidates)
 }
 
 /// Best-effort parse of the system hosts file.

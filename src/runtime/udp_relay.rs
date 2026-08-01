@@ -5,7 +5,7 @@
 //! packets (and many destinations) until the control channel closes or idle.
 //!
 //! Outbounds: DIRECT, SS AEAD-2017 / SS2022, SOCKS5 / SOCKS5-TLS, Trojan
-//! (+ optional WS), Hysteria2, TUIC.
+//! (+ optional WS), Hysteria2, TUIC, and VMess.
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
@@ -23,23 +23,80 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, info, warn};
 
 const MAX_SESSIONS_PER_ASSOCIATE: usize = 256;
 
 type SessionKey = (SocketAddr, String); // (client, policy)
+pub(crate) type UdpSessionPacket = (String, u16, Vec<u8>);
 
-struct SessionHandle {
-    tx: mpsc::Sender<(String, u16, Vec<u8>)>,
+pub(crate) struct UdpSessionHandle {
+    tx: mpsc::Sender<UdpSessionPacket>,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
 }
 
-struct UdpSessionRoute {
-    policy: String,
-    group: String,
-    rule: String,
-    leaf_name: String,
-    leaf: LeafPolicy,
+impl UdpSessionHandle {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub(crate) fn try_send(&self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
+        self.tx
+            .try_send((host, port, payload))
+            .map_err(|_| anyhow::anyhow!("udp session channel full or closed"))
+    }
+
+    pub(crate) async fn shutdown(self) {
+        let Self { tx, stop, task } = self;
+        drop(tx);
+        let _ = stop.send(());
+        let _ = task.await;
+    }
+}
+
+pub(crate) struct UdpSessionRoute {
+    pub policy: String,
+    pub group: String,
+    pub rule: String,
+    pub leaf_name: String,
+    pub leaf: LeafPolicy,
+}
+
+pub(crate) struct UdpSessionLog {
+    pub peer: String,
+    pub host: String,
+    pub port: u16,
+    pub kind: &'static str,
+}
+
+#[derive(Clone)]
+pub(crate) enum UdpReplySink {
+    Socks5 {
+        socket: Arc<UdpSocket>,
+        client: SocketAddr,
+    },
+    Channel(mpsc::Sender<UdpSessionPacket>),
+}
+
+impl UdpReplySink {
+    async fn send(&self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
+        match self {
+            Self::Socks5 { socket, client } => {
+                let packet = encode_socks5_udp(host, port, payload);
+                socket.send_to(&packet, client).await?;
+            }
+            Self::Channel(sender) => {
+                sender
+                    .send((host.to_string(), port, payload.to_vec()))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("udp reply channel closed"))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Handle SOCKS5 UDP ASSOCIATE after the TCP control channel is established.
@@ -62,7 +119,7 @@ where
     let mut control = control_tcp;
     let mut ctrl_buf = [0u8; 1];
     let mut buf = vec![0u8; 65535];
-    let mut sessions: HashMap<SessionKey, SessionHandle> = HashMap::new();
+    let mut sessions: HashMap<SessionKey, UdpSessionHandle> = HashMap::new();
     let mut client_source =
         (requested_udp_port != 0).then(|| SocketAddr::new(peer.ip(), requested_udp_port));
 
@@ -130,7 +187,7 @@ async fn handle_client_udp(
     ctx: &InboundCtx,
     engine: &Arc<PolicyEngine>,
     conn_log: &Arc<ConnectionLog>,
-    sessions: &mut HashMap<SessionKey, SessionHandle>,
+    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
     let route = resolve_policy_meta(
@@ -147,15 +204,23 @@ async fn handle_client_udp(
     let key = (from, format!("{policy}\0{leaf_name}"));
 
     // Prune closed sessions
-    sessions.retain(|_, h| !h.tx.is_closed());
+    sessions.retain(|_, handle| !handle.is_closed());
 
     if !sessions.contains_key(&key) {
         if sessions.len() >= MAX_SESSIONS_PER_ASSOCIATE {
             bail!("too many UDP sessions for this association");
         }
-        let handle = open_session(
-            sock.clone(),
-            from,
+        let handle = open_udp_session(
+            UdpReplySink::Socks5 {
+                socket: Arc::clone(sock),
+                client: from,
+            },
+            UdpSessionLog {
+                peer: from.to_string(),
+                host: leaf_name.clone(),
+                port: 0,
+                kind: "socks5-udp-session",
+            },
             UdpSessionRoute {
                 policy: policy.clone(),
                 group,
@@ -165,26 +230,27 @@ async fn handle_client_udp(
             },
             conn_log.clone(),
             ctx.udp_session_idle_timeout,
+            engine.dial_options(),
+            None,
         )
         .await?;
         sessions.insert(key.clone(), handle);
     }
 
     let handle = sessions.get(&key).unwrap();
-    handle
-        .tx
-        .try_send((host, port, payload.to_vec()))
-        .map_err(|_| anyhow::anyhow!("udp session channel full or closed"))?;
+    handle.try_send(host, port, payload.to_vec())?;
     Ok(())
 }
 
-async fn open_session(
-    inbound: Arc<UdpSocket>,
-    client: SocketAddr,
+pub(crate) async fn open_udp_session(
+    reply_sink: UdpReplySink,
+    log: UdpSessionLog,
     route: UdpSessionRoute,
     conn_log: Arc<ConnectionLog>,
     idle_timeout: Duration,
-) -> Result<SessionHandle> {
+    dial_options: DialOptions,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Result<UdpSessionHandle> {
     let UdpSessionRoute {
         policy,
         group,
@@ -198,15 +264,10 @@ async fn open_session(
     if leaf.outbound.is_reject() {
         bail!("udp rejected by policy `{policy}`");
     }
-    let (tx, rx) = mpsc::channel::<(String, u16, Vec<u8>)>(256);
+    let (tx, rx) = mpsc::channel::<UdpSessionPacket>(256);
+    let (stop, mut stopped) = oneshot::channel();
     let mut connection = conn_log
-        .start(
-            client.to_string(),
-            leaf_name.clone(),
-            0,
-            policy.clone(),
-            "socks5-udp-session",
-        )
+        .start(log.peer, log.host, log.port, policy.clone(), log.kind)
         .await;
     let cid = connection.id();
     let span = tracing::error_span!(
@@ -218,18 +279,23 @@ async fn open_session(
     );
 
     let outbound = leaf.outbound.clone();
-    tokio::spawn(
+    let task = tokio::spawn(
         async move {
-            info!(leaf = %leaf_name, "SOCKS5 UDP session");
-            let result = connection
-                .run(run_outbound_session(
-                    inbound,
-                    client,
-                    outbound,
-                    rx,
-                    idle_timeout,
-                ))
-                .await;
+            let _permit = permit;
+            info!(leaf = %leaf_name, kind = log.kind, "UDP session");
+            let operation = async move {
+                tokio::select! {
+                    result = run_outbound_session(
+                        outbound,
+                        reply_sink,
+                        rx,
+                        idle_timeout,
+                        dial_options,
+                    ) => result,
+                    _ = &mut stopped => Ok(()),
+                }
+            };
+            let result = connection.run(operation).await;
             let ok = result.is_ok();
             let err = result.err().map(|error| error.to_string());
             conn_log.finish(cid, ok, err).await;
@@ -237,19 +303,18 @@ async fn open_session(
         .instrument(span),
     );
 
-    Ok(SessionHandle { tx })
+    Ok(UdpSessionHandle { tx, stop, task })
 }
 
 async fn run_outbound_session(
-    inbound: Arc<UdpSocket>,
-    client: SocketAddr,
     outbound: Outbound,
-    rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+    reply_sink: UdpReplySink,
+    rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
+    opts: DialOptions,
 ) -> Result<()> {
-    let opts = DialOptions::default();
     match outbound {
-        Outbound::Direct => session_direct(inbound, client, rx, idle_timeout).await,
+        Outbound::Direct => session_direct(reply_sink, rx, idle_timeout, opts).await,
         Outbound::Reject => bail!("udp rejected"),
         Outbound::Shadowsocks {
             server,
@@ -259,8 +324,7 @@ async fn run_outbound_session(
             ..
         } => {
             session_ss(
-                inbound,
-                client,
+                reply_sink,
                 &server,
                 sport,
                 method,
@@ -280,8 +344,7 @@ async fn run_outbound_session(
             skip_cert_verify,
         } => {
             session_socks5(
-                inbound,
-                client,
+                reply_sink,
                 &server,
                 sport,
                 username.as_deref(),
@@ -305,8 +368,7 @@ async fn run_outbound_session(
             ws_headers,
         } => {
             session_trojan(
-                inbound,
-                client,
+                reply_sink,
                 &server,
                 sport,
                 &password,
@@ -352,7 +414,7 @@ async fn run_outbound_session(
                 download_bandwidth_bps: down,
                 upload_bandwidth_bps: up,
             };
-            session_hy2(inbound, client, cfg, opts, rx, idle_timeout).await
+            session_hy2(reply_sink, cfg, opts, rx, idle_timeout).await
         }
         Outbound::Tuic {
             server,
@@ -376,7 +438,7 @@ async fn run_outbound_session(
                 alpn,
                 port_hopping,
             };
-            session_tuic(inbound, client, cfg, opts, rx, idle_timeout).await
+            session_tuic(reply_sink, cfg, opts, rx, idle_timeout).await
         }
         Outbound::Vmess {
             server,
@@ -391,8 +453,7 @@ async fn run_outbound_session(
             ws_headers,
         } => {
             session_vmess(
-                inbound,
-                client,
+                reply_sink,
                 &server,
                 sport,
                 &uuid,
@@ -419,8 +480,7 @@ async fn run_outbound_session(
 /// Per-destination VMess UDP (CMD=0x02) tunnels multiplexed on one policy session.
 #[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_vmess(
-    inbound: Arc<UdpSocket>,
-    client: SocketAddr,
+    reply_sink: UdpReplySink,
     server: &str,
     sport: u16,
     uuid: &str,
@@ -432,7 +492,7 @@ async fn session_vmess(
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
     opts: DialOptions,
-    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -478,12 +538,11 @@ async fn session_vmess(
                     match tokio::time::timeout(
                         std::time::Duration::from_millis(500),
                         t.read(&mut buf),
-                    )
-                    .await
+                        )
+                        .await
                     {
                         Ok(Ok(n)) if n > 0 => {
-                            let out = encode_socks5_udp(&host, port, &buf[..n]);
-                            let _ = inbound.send_to(&out, client).await;
+                            reply_sink.send(&host, port, &buf[..n]).await?;
                         }
                         _ => {}
                     }
@@ -498,26 +557,52 @@ async fn session_vmess(
 }
 
 async fn session_direct(
-    inbound: Arc<UdpSocket>,
-    client: SocketAddr,
-    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+    reply_sink: UdpReplySink,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
+    opts: DialOptions,
 ) -> Result<()> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    let mut buf = vec![0u8; 65535];
+    let ipv4 = UdpSocket::bind("0.0.0.0:0").await?;
+    let ipv6 = if opts.ipv6 {
+        Some(UdpSocket::bind("[::]:0").await?)
+    } else {
+        None
+    };
+    let mut ipv4_buf = vec![0u8; 65535];
+    let mut ipv6_buf = vec![0u8; 65535];
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
-                let dest = format!("{host}:{port}");
-                if let Err(e) = sock.send_to(&payload, &dest).await {
+                let destinations = tokio::time::timeout(
+                    opts.timeout,
+                    crate::runtime::outbound::resolve_addresses(&host, port, opts),
+                )
+                .await
+                .with_context(|| format!("resolve {host}:{port} timed out"))??;
+                let Some(destination) = destinations.first() else {
+                    continue;
+                };
+                let socket = if destination.is_ipv4() {
+                    &ipv4
+                } else {
+                    ipv6.as_ref().context("IPv6 UDP socket is unavailable")?
+                };
+                if let Err(e) = socket.send_to(&payload, destination).await {
                     debug!(error = %e, "direct udp send");
                 }
             }
-            r = sock.recv_from(&mut buf) => {
+            r = ipv4.recv_from(&mut ipv4_buf) => {
                 let (n, src) = r?;
-                let out = encode_socks5_udp(&src.ip().to_string(), src.port(), &buf[..n]);
-                inbound.send_to(&out, client).await?;
+                reply_sink
+                    .send(&src.ip().to_string(), src.port(), &ipv4_buf[..n])
+                    .await?;
+            }
+            r = recv_optional_udp(ipv6.as_ref(), &mut ipv6_buf) => {
+                let (n, src) = r?;
+                reply_sink
+                    .send(&src.ip().to_string(), src.port(), &ipv6_buf[..n])
+                    .await?;
             }
             _ = tokio::time::sleep(idle_timeout) => {
                 if rx.is_empty() {
@@ -529,15 +614,24 @@ async fn session_direct(
     Ok(())
 }
 
+async fn recv_optional_udp(
+    socket: Option<&UdpSocket>,
+    buffer: &mut [u8],
+) -> Result<(usize, SocketAddr)> {
+    match socket {
+        Some(socket) => Ok(socket.recv_from(buffer).await?),
+        None => std::future::pending().await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_ss(
-    inbound: Arc<UdpSocket>,
-    client: SocketAddr,
+    reply_sink: UdpReplySink,
     server: &str,
     sport: u16,
     method: SsMethod,
     password: &str,
-    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
@@ -570,8 +664,7 @@ async fn session_ss(
                 };
                 match parsed {
                     Ok((h, p, data)) => {
-                        let out = encode_socks5_udp(&h, p, &data);
-                        inbound.send_to(&out, client).await?;
+                        reply_sink.send(&h, p, &data).await?;
                     }
                     Err(e) => debug!(error = %e, "ss udp open"),
                 }
@@ -586,8 +679,7 @@ async fn session_ss(
 
 #[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_socks5(
-    inbound: Arc<UdpSocket>,
-    client: SocketAddr,
+    reply_sink: UdpReplySink,
     server: &str,
     sport: u16,
     user: Option<&str>,
@@ -595,7 +687,7 @@ async fn session_socks5(
     tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
-    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     let tcp = tokio::net::TcpStream::connect((server, sport)).await?;
@@ -666,8 +758,7 @@ async fn session_socks5(
             r = sock.recv_from(&mut buf) => {
                 let (n, _) = r?;
                 if let Ok((h, p, data)) = parse_socks5_udp(&buf[..n]) {
-                    let out = encode_socks5_udp(&h, p, data);
-                    inbound.send_to(&out, client).await?;
+                    reply_sink.send(&h, p, data).await?;
                 }
             }
             r = control.read(&mut ctrl_buf) => {
@@ -685,8 +776,7 @@ async fn session_socks5(
 
 #[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_trojan(
-    inbound: Arc<UdpSocket>,
-    client: SocketAddr,
+    reply_sink: UdpReplySink,
     server: &str,
     sport: u16,
     password: &str,
@@ -696,7 +786,7 @@ async fn session_trojan(
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
     opts: DialOptions,
-    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     let stream = crate::runtime::trojan::open_udp_tunnel(
@@ -727,8 +817,7 @@ async fn session_trojan(
             r = crate::runtime::trojan::read_udp_packet(&mut rd) => {
                 match r {
                     Ok((h, p, data)) => {
-                        let out = encode_socks5_udp(&h, p, &data);
-                        inbound.send_to(&out, client).await?;
+                        reply_sink.send(&h, p, &data).await?;
                     }
                     Err(e) => {
                         debug!(error = %e, "trojan udp read");
@@ -745,11 +834,10 @@ async fn session_trojan(
 }
 
 async fn session_hy2(
-    inbound: Arc<UdpSocket>,
-    client: SocketAddr,
+    reply_sink: UdpReplySink,
     cfg: Hy2Config,
     opts: DialOptions,
-    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     let mut conn = Hy2UdpConn::connect(&cfg, opts).await?;
@@ -764,8 +852,7 @@ async fn session_hy2(
             r = conn.recv() => {
                 match r {
                     Ok((h, p, data)) => {
-                        let out = encode_socks5_udp(&h, p, &data);
-                        inbound.send_to(&out, client).await?;
+                        reply_sink.send(&h, p, &data).await?;
                     }
                     Err(e) => {
                         debug!(error = %e, "hy2 udp recv");
@@ -782,11 +869,10 @@ async fn session_hy2(
 }
 
 async fn session_tuic(
-    inbound: Arc<UdpSocket>,
-    client: SocketAddr,
+    reply_sink: UdpReplySink,
     cfg: TuicConfig,
     opts: DialOptions,
-    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     let mut conn = TuicUdpConn::connect(&cfg, opts).await?;
@@ -801,8 +887,7 @@ async fn session_tuic(
             r = conn.recv() => {
                 match r {
                     Ok((h, p, data)) => {
-                        let out = encode_socks5_udp(&h, p, &data);
-                        inbound.send_to(&out, client).await?;
+                        reply_sink.send(&h, p, &data).await?;
                     }
                     Err(e) => {
                         debug!(error = %e, "tuic udp recv");
@@ -971,14 +1056,18 @@ mod tests {
 
     #[tokio::test]
     async fn direct_session_uses_configured_idle_timeout() {
-        let inbound = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-        let client = inbound.local_addr().unwrap();
+        let (reply_sender, _reply_receiver) = mpsc::channel(1);
         let (_sender, receiver) = mpsc::channel(1);
         let started = tokio::time::Instant::now();
 
         tokio::time::timeout(
             Duration::from_secs(1),
-            session_direct(inbound, client, receiver, Duration::from_millis(25)),
+            session_direct(
+                UdpReplySink::Channel(reply_sender),
+                receiver,
+                Duration::from_millis(25),
+                DialOptions::default(),
+            ),
         )
         .await
         .unwrap()

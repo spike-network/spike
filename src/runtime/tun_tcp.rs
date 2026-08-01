@@ -1,4 +1,4 @@
-//! IPv4 TCP flow adaptation between a Linux TUN queue and async streams.
+//! IPv4 TCP/UDP flow adaptation around one Linux TUN queue.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::runtime::{TunDevice, TunDeviceConfig};
@@ -15,6 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -27,6 +28,7 @@ const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DEVICE_PACKET_QUEUE: usize = 256;
 const MAX_STACK_POLLS_PER_TURN: usize = 256;
 const MAX_DRIVER_SLEEP: Duration = Duration::from_secs(1);
+const UDP_PACKET_CHANNEL_SIZE: usize = 256;
 
 pub(crate) struct TunAcceptedConnection {
     pub stream: TunTcpStream,
@@ -35,15 +37,63 @@ pub(crate) struct TunAcceptedConnection {
     pub permit: OwnedSemaphorePermit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TunUdpFlow {
+    pub source: SocketAddrV4,
+    pub destination: SocketAddrV4,
+}
+
+#[derive(Debug)]
+pub(crate) struct TunUdpDatagram {
+    pub flow: TunUdpFlow,
+    pub payload: Vec<u8>,
+}
+
+pub(crate) struct TunUdpIo {
+    pub incoming: mpsc::Receiver<TunUdpDatagram>,
+    pub packet_sink: TunPacketSink,
+}
+
+#[derive(Clone)]
+pub(crate) struct TunPacketSink {
+    packets: mpsc::Sender<Vec<u8>>,
+    mtu: usize,
+    next_ipv4_id: Arc<AtomicU16>,
+}
+
+impl TunPacketSink {
+    pub(crate) async fn send_udp_reply(&self, flow: TunUdpFlow, payload: &[u8]) -> Result<()> {
+        let packet = encode_ipv4_udp_reply(
+            flow,
+            payload,
+            self.mtu,
+            self.next_ipv4_id.fetch_add(1, Ordering::Relaxed),
+        )?;
+        self.packets
+            .send(packet)
+            .await
+            .map_err(|_| anyhow::anyhow!("Linux TUN packet writer stopped"))
+    }
+}
+
 enum DriverCommand {
     StopAccepting(oneshot::Sender<()>),
     Shutdown,
+}
+
+#[cfg(target_os = "linux")]
+struct DriverChannels {
+    accepted: mpsc::UnboundedSender<TunAcceptedConnection>,
+    udp_incoming: mpsc::Sender<TunUdpDatagram>,
+    udp_outbound: mpsc::Receiver<Vec<u8>>,
+    commands: mpsc::UnboundedReceiver<DriverCommand>,
 }
 
 /// Owns the TUN queue task. New handshakes can be stopped independently from
 /// the driver so established streams continue to drain during runtime shutdown.
 pub(crate) struct TunTcpRuntime {
     accepted: mpsc::UnboundedReceiver<TunAcceptedConnection>,
+    udp_io: Option<TunUdpIo>,
     commands: mpsc::UnboundedSender<DriverCommand>,
     task: JoinHandle<Result<()>>,
     accepting: bool,
@@ -59,17 +109,31 @@ impl TunTcpRuntime {
             let config = device.config().clone();
             let shared = Arc::new(SharedStack::new(&config)?);
             let (accepted_tx, accepted) = mpsc::unbounded_channel();
+            let (udp_tx, udp_incoming) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
+            let (packet_tx, packet_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
             let (commands, command_rx) = mpsc::unbounded_channel();
             let task = tokio::spawn(run_linux_driver(
                 device,
                 shared,
                 semaphore,
-                accepted_tx,
-                command_rx,
+                DriverChannels {
+                    accepted: accepted_tx,
+                    udp_incoming: udp_tx,
+                    udp_outbound: packet_rx,
+                    commands: command_rx,
+                },
                 config.mtu as usize,
             ));
             Ok(Self {
                 accepted,
+                udp_io: Some(TunUdpIo {
+                    incoming: udp_incoming,
+                    packet_sink: TunPacketSink {
+                        packets: packet_tx,
+                        mtu: config.mtu as usize,
+                        next_ipv4_id: Arc::new(AtomicU16::new(rand::random())),
+                    },
+                }),
                 commands,
                 task,
                 accepting: true,
@@ -78,7 +142,7 @@ impl TunTcpRuntime {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (device, semaphore);
-            bail!("TUN TCP forwarding is supported only on Linux")
+            bail!("TUN forwarding is supported only on Linux")
         }
     }
 
@@ -92,6 +156,12 @@ impl TunTcpRuntime {
         self.accepted.try_recv()
     }
 
+    pub(crate) fn take_udp_io(&mut self) -> Result<TunUdpIo> {
+        self.udp_io
+            .take()
+            .context("Linux TUN UDP I/O was already attached")
+    }
+
     pub(crate) async fn stop_accepting(&mut self) -> Result<()> {
         if !self.accepting {
             return Ok(());
@@ -99,19 +169,17 @@ impl TunTcpRuntime {
         let (acknowledge, acknowledged) = oneshot::channel();
         self.commands
             .send(DriverCommand::StopAccepting(acknowledge))
-            .map_err(|_| anyhow::anyhow!("Linux TUN TCP driver stopped unexpectedly"))?;
+            .map_err(|_| anyhow::anyhow!("Linux TUN driver stopped unexpectedly"))?;
         acknowledged
             .await
-            .context("Linux TUN TCP driver stopped before quiescing handshakes")?;
+            .context("Linux TUN driver stopped before quiescing new flows")?;
         self.accepting = false;
         Ok(())
     }
 
     pub(crate) async fn shutdown(self) -> Result<()> {
         let _ = self.commands.send(DriverCommand::Shutdown);
-        self.task
-            .await
-            .context("join Linux TUN TCP driver task")??;
+        self.task.await.context("join Linux TUN driver task")??;
         Ok(())
     }
 }
@@ -527,6 +595,128 @@ struct ParsedTcpPacket {
     initial_syn: bool,
 }
 
+fn parse_ipv4_udp_packet(
+    packet: &[u8],
+) -> std::result::Result<Option<TunUdpDatagram>, &'static str> {
+    let Some(version_and_header_length) = packet.first().copied() else {
+        return Err("empty IP packet");
+    };
+    if version_and_header_length >> 4 != 4 {
+        return Ok(None);
+    }
+    if packet.len() < 20 {
+        return Err("IPv4 packet is shorter than its minimum header");
+    }
+    let ip_header_length = usize::from(version_and_header_length & 0x0f) * 4;
+    if ip_header_length < 20 || packet.len() < ip_header_length {
+        return Err("IPv4 header length is invalid");
+    }
+    let total_length = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_length < ip_header_length || total_length > packet.len() {
+        return Err("IPv4 total length is invalid");
+    }
+    let fragment = u16::from_be_bytes([packet[6], packet[7]]);
+    if fragment & 0x3fff != 0 || packet[9] != 17 {
+        return Ok(None);
+    }
+    if total_length < ip_header_length + 8 {
+        return Err("IPv4 total length does not contain a UDP header");
+    }
+    let udp = &packet[ip_header_length..total_length];
+    let udp_length = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+    if udp_length < 8 || udp_length != udp.len() {
+        return Err("UDP length is invalid");
+    }
+    let source_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let destination_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    let source_port = u16::from_be_bytes([udp[0], udp[1]]);
+    let destination_port = u16::from_be_bytes([udp[2], udp[3]]);
+    if !valid_unicast_endpoint(source_ip, source_port)
+        || !valid_unicast_endpoint(destination_ip, destination_port)
+    {
+        return Err("UDP flow endpoints must be unicast addresses and nonzero ports");
+    }
+    Ok(Some(TunUdpDatagram {
+        flow: TunUdpFlow {
+            source: SocketAddrV4::new(source_ip, source_port),
+            destination: SocketAddrV4::new(destination_ip, destination_port),
+        },
+        payload: udp[8..].to_vec(),
+    }))
+}
+
+fn encode_ipv4_udp_reply(
+    flow: TunUdpFlow,
+    payload: &[u8],
+    mtu: usize,
+    ipv4_id: u16,
+) -> Result<Vec<u8>> {
+    let total_length = 20usize
+        .checked_add(8)
+        .and_then(|length| length.checked_add(payload.len()))
+        .context("UDP reply length overflow")?;
+    if total_length > mtu {
+        bail!(
+            "UDP reply is {total_length} bytes, larger than TUN MTU {mtu}; IPv4 fragmentation is not supported"
+        );
+    }
+    let total_length_u16 = u16::try_from(total_length).context("UDP reply exceeds IPv4 length")?;
+    let udp_length = u16::try_from(8 + payload.len()).context("UDP reply exceeds UDP length")?;
+    let mut packet = vec![0u8; total_length];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&total_length_u16.to_be_bytes());
+    packet[4..6].copy_from_slice(&ipv4_id.to_be_bytes());
+    packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&flow.destination.ip().octets());
+    packet[16..20].copy_from_slice(&flow.source.ip().octets());
+    packet[20..22].copy_from_slice(&flow.destination.port().to_be_bytes());
+    packet[22..24].copy_from_slice(&flow.source.port().to_be_bytes());
+    packet[24..26].copy_from_slice(&udp_length.to_be_bytes());
+    packet[28..].copy_from_slice(payload);
+
+    let ip_checksum = internet_checksum(&[&packet[..20]]);
+    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+    let mut pseudo_header = [0u8; 12];
+    pseudo_header[..4].copy_from_slice(&flow.destination.ip().octets());
+    pseudo_header[4..8].copy_from_slice(&flow.source.ip().octets());
+    pseudo_header[9] = 17;
+    pseudo_header[10..12].copy_from_slice(&udp_length.to_be_bytes());
+    let udp_checksum = internet_checksum(&[&pseudo_header, &packet[20..]]);
+    packet[26..28].copy_from_slice(
+        &if udp_checksum == 0 {
+            u16::MAX
+        } else {
+            udp_checksum
+        }
+        .to_be_bytes(),
+    );
+    Ok(packet)
+}
+
+fn internet_checksum(parts: &[&[u8]]) -> u16 {
+    let mut sum = 0u32;
+    for part in parts {
+        let mut chunks = part.chunks_exact(2);
+        for chunk in &mut chunks {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        if let Some(byte) = chunks.remainder().first() {
+            sum += u32::from(*byte) << 8;
+        }
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn valid_unicast_endpoint(ip: Ipv4Addr, port: u16) -> bool {
+    port != 0 && !ip.is_unspecified() && !ip.is_multicast() && ip != Ipv4Addr::BROADCAST
+}
+
 fn parse_ipv4_tcp_packet(
     packet: &[u8],
 ) -> std::result::Result<Option<ParsedTcpPacket>, &'static str> {
@@ -563,14 +753,8 @@ fn parse_ipv4_tcp_packet(
     let destination_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
     let source_port = u16::from_be_bytes([tcp[0], tcp[1]]);
     let destination_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-    if source_port == 0
-        || destination_port == 0
-        || source_ip.is_unspecified()
-        || source_ip.is_multicast()
-        || source_ip == Ipv4Addr::BROADCAST
-        || destination_ip.is_unspecified()
-        || destination_ip.is_multicast()
-        || destination_ip == Ipv4Addr::BROADCAST
+    if !valid_unicast_endpoint(source_ip, source_port)
+        || !valid_unicast_endpoint(destination_ip, destination_port)
     {
         return Err("TCP flow endpoints must be unicast addresses and nonzero ports");
     }
@@ -629,9 +813,35 @@ fn poll_stack(shared: &Arc<SharedStack>) -> Result<(Vec<TunAcceptedConnection>, 
 fn enqueue_linux_packet(
     shared: &Arc<SharedStack>,
     semaphore: &Arc<Semaphore>,
+    udp_tx: &mpsc::Sender<TunUdpDatagram>,
     accepting: bool,
     packet: Vec<u8>,
 ) -> Result<()> {
+    match parse_ipv4_udp_packet(&packet) {
+        Ok(Some(datagram)) => {
+            if accepting {
+                match udp_tx.try_send(datagram) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(datagram)) => {
+                        tracing::debug!(
+                            source = %datagram.flow.source,
+                            destination = %datagram.flow.destination,
+                            "dropping TUN UDP datagram because the bounded ingress queue is full"
+                        );
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        tracing::debug!("dropping TUN UDP datagram because the relay stopped");
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            tracing::debug!(reason, "dropping malformed TUN UDP packet");
+            return Ok(());
+        }
+    }
     let parsed = match parse_ipv4_tcp_packet(&packet) {
         Ok(Some(parsed)) => parsed,
         Ok(None) => return Ok(()),
@@ -677,17 +887,23 @@ async fn run_linux_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,
     semaphore: Arc<Semaphore>,
-    accepted_tx: mpsc::UnboundedSender<TunAcceptedConnection>,
-    mut commands: mpsc::UnboundedReceiver<DriverCommand>,
+    channels: DriverChannels,
     mtu: usize,
 ) -> Result<()> {
     use tokio::io::unix::AsyncFd;
 
     let interface_name = device.name().to_string();
     let device = AsyncFd::new(device).context("register Linux TUN queue with Tokio")?;
+    let DriverChannels {
+        accepted: accepted_tx,
+        udp_incoming: udp_tx,
+        mut udp_outbound,
+        mut commands,
+    } = channels;
     let mut read_buffer = vec![0; mtu.saturating_add(64)];
     let mut accepting = true;
-    tracing::info!(interface = %interface_name, "Linux TUN IPv4 TCP forwarding started");
+    let mut udp_outbound_open = true;
+    tracing::info!(interface = %interface_name, "Linux TUN IPv4 forwarding started");
     loop {
         let (accepted, delay) = poll_stack(&shared)?;
         for connection in accepted {
@@ -707,8 +923,13 @@ async fn run_linux_driver(
             let state = shared.lock()?;
             state.device.rx.len() < MAX_DEVICE_PACKET_QUEUE
         };
+        let can_enqueue_udp_reply = {
+            let state = shared.lock()?;
+            state.device.tx.len() < MAX_DEVICE_PACKET_QUEUE
+        };
 
         tokio::select! {
+            biased;
             command = commands.recv() => {
                 match command {
                     Some(DriverCommand::StopAccepting(acknowledge)) => {
@@ -718,22 +939,6 @@ async fn run_linux_driver(
                         let _ = acknowledge.send(());
                     }
                     Some(DriverCommand::Shutdown) | None => break,
-                }
-            }
-            readiness = device.readable(), if can_read => {
-                let mut readiness = readiness.context("wait for Linux TUN packet")?;
-                match readiness.try_io(|inner| inner.get_ref().read_packet(&mut read_buffer)) {
-                    Ok(Ok(0)) => bail!("Linux TUN queue returned an empty read"),
-                    Ok(Ok(read)) => {
-                        enqueue_linux_packet(
-                            &shared,
-                            &semaphore,
-                            accepting,
-                            read_buffer[..read].to_vec(),
-                        )?;
-                    }
-                    Ok(Err(error)) => return Err(error).context("read Linux TUN packet"),
-                    Err(_) => {}
                 }
             }
             readiness = device.writable(), if outbound.is_some() => {
@@ -751,11 +956,34 @@ async fn run_linux_driver(
                     Err(_) => {}
                 }
             }
+            packet = udp_outbound.recv(), if udp_outbound_open && can_enqueue_udp_reply => {
+                match packet {
+                    Some(packet) => shared.lock()?.device.tx.push_back(packet),
+                    None => udp_outbound_open = false,
+                }
+            }
+            readiness = device.readable(), if can_read => {
+                let mut readiness = readiness.context("wait for Linux TUN packet")?;
+                match readiness.try_io(|inner| inner.get_ref().read_packet(&mut read_buffer)) {
+                    Ok(Ok(0)) => bail!("Linux TUN queue returned an empty read"),
+                    Ok(Ok(read)) => {
+                        enqueue_linux_packet(
+                            &shared,
+                            &semaphore,
+                            &udp_tx,
+                            accepting,
+                            read_buffer[..read].to_vec(),
+                        )?;
+                    }
+                    Ok(Err(error)) => return Err(error).context("read Linux TUN packet"),
+                    Err(_) => {}
+                }
+            }
             _ = shared.notify.notified() => {}
             _ = tokio::time::sleep(delay) => {}
         }
     }
-    tracing::info!(interface = %interface_name, "Linux TUN IPv4 TCP forwarding stopped");
+    tracing::info!(interface = %interface_name, "Linux TUN IPv4 forwarding stopped");
     Ok(())
 }
 
@@ -780,6 +1008,23 @@ mod tests {
         packet
     }
 
+    fn udp_packet(payload: &[u8]) -> Vec<u8> {
+        let total_length = 28 + payload.len();
+        let mut packet = vec![0u8; total_length];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(total_length as u16).to_be_bytes());
+        packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[192, 0, 2, 10]);
+        packet[16..20].copy_from_slice(&[198, 18, 0, 2]);
+        packet[20..22].copy_from_slice(&41_000u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet[28..].copy_from_slice(payload);
+        packet
+    }
+
     #[test]
     fn parses_initial_ipv4_tcp_syn_tuple() {
         let parsed = parse_ipv4_tcp_packet(&tcp_packet(0x02)).unwrap().unwrap();
@@ -792,6 +1037,50 @@ mod tests {
     fn recognizes_ack_as_an_existing_flow_packet() {
         let parsed = parse_ipv4_tcp_packet(&tcp_packet(0x10)).unwrap().unwrap();
         assert!(!parsed.initial_syn);
+    }
+
+    #[test]
+    fn parses_ipv4_udp_tuple_and_payload() {
+        let datagram = parse_ipv4_udp_packet(&udp_packet(b"query"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(datagram.flow.source, "192.0.2.10:41000".parse().unwrap());
+        assert_eq!(datagram.flow.destination, "198.18.0.2:53".parse().unwrap());
+        assert_eq!(datagram.payload, b"query");
+    }
+
+    #[test]
+    fn encodes_ipv4_udp_reply_with_valid_checksums() {
+        let flow = TunUdpFlow {
+            source: "192.0.2.10:41000".parse().unwrap(),
+            destination: "198.18.0.2:53".parse().unwrap(),
+        };
+        let packet = encode_ipv4_udp_reply(flow, b"response", 1500, 7).unwrap();
+        let reply = parse_ipv4_udp_packet(&packet).unwrap().unwrap();
+        assert_eq!(reply.flow.source, flow.destination);
+        assert_eq!(reply.flow.destination, flow.source);
+        assert_eq!(reply.payload, b"response");
+        assert_eq!(internet_checksum(&[&packet[..20]]), 0);
+
+        let mut pseudo_header = [0u8; 12];
+        pseudo_header[..4].copy_from_slice(&flow.destination.ip().octets());
+        pseudo_header[4..8].copy_from_slice(&flow.source.ip().octets());
+        pseudo_header[9] = 17;
+        pseudo_header[10..12].copy_from_slice(&packet[24..26]);
+        assert_eq!(internet_checksum(&[&pseudo_header, &packet[20..]]), 0);
+    }
+
+    #[test]
+    fn rejects_oversized_udp_reply_and_malformed_udp_length() {
+        let flow = TunUdpFlow {
+            source: "192.0.2.10:41000".parse().unwrap(),
+            destination: "198.18.0.2:53".parse().unwrap(),
+        };
+        assert!(encode_ipv4_udp_reply(flow, &[0; 1473], 1500, 0).is_err());
+
+        let mut invalid = udp_packet(b"query");
+        invalid[24..26].copy_from_slice(&8u16.to_be_bytes());
+        assert!(parse_ipv4_udp_packet(&invalid).is_err());
     }
 
     #[test]

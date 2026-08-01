@@ -366,7 +366,7 @@ struct RuntimeLimitArgs {
         default_value_t = DEFAULT_TCP_IDLE_TIMEOUT.as_secs()
     )]
     tcp_idle_timeout: u64,
-    /// Close an idle SOCKS5 UDP outbound session after this many seconds
+    /// Close an idle SOCKS5 or TUN UDP outbound session after this many seconds
     #[arg(
         long,
         value_name = "SECONDS",

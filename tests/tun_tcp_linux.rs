@@ -371,7 +371,7 @@ fn privileged_tun_tcp_roundtrip_half_close_backpressure_and_cancellation() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(logs.contains("Linux TUN IPv4 TCP forwarding started"));
-    assert!(logs.contains("Linux TUN IPv4 TCP forwarding stopped"));
+    assert!(logs.contains("Linux TUN IPv4 forwarding started"));
+    assert!(logs.contains("Linux TUN IPv4 forwarding stopped"));
     assert!(logs.contains("shutdown connection drain complete"));
 }

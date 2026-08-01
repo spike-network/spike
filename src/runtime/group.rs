@@ -102,6 +102,10 @@ impl PolicyEngine {
         &self.table
     }
 
+    pub(crate) fn dial_options(&self) -> outbound::DialOptions {
+        self.dial_opts
+    }
+
     pub(crate) fn canonical_selection(
         &self,
         group: &str,
