@@ -10,6 +10,7 @@ use crate::runtime::tuic::{self, TuicConfig};
 use crate::runtime::vmess::{self, VmessSecurity};
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, lookup_host};
 
@@ -20,6 +21,8 @@ pub struct DialOptions {
     pub ipv6: bool,
     /// Prefer OS hosts file mappings before DNS when true.
     pub read_etc_hosts: bool,
+    /// Maximum time allowed for TCP connect + handshake.
+    pub timeout: Duration,
 }
 
 impl Default for DialOptions {
@@ -27,12 +30,21 @@ impl Default for DialOptions {
         Self {
             ipv6: false,
             read_etc_hosts: true,
+            timeout: Duration::from_secs(10),
         }
     }
 }
 
 /// Connect to `host:port`, optionally filtering out IPv6 results.
 pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<TcpStream> {
+    let result = tokio::time::timeout(opts.timeout, tcp_connect_inner(host, port, opts)).await;
+    match result {
+        Ok(inner) => inner,
+        Err(_) => bail!("connect {host}:{port} timed out after {:?}", opts.timeout),
+    }
+}
+
+async fn tcp_connect_inner(host: &str, port: u16, opts: DialOptions) -> Result<TcpStream> {
     // Literal IPs: respect address family as written.
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         if !opts.ipv6 && ip.is_ipv6() {

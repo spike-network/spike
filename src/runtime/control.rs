@@ -127,6 +127,7 @@ pub async fn load_snapshot(
         crate::runtime::outbound::DialOptions {
             ipv6: general.ipv6,
             read_etc_hosts: general.read_etc_hosts,
+            ..Default::default()
         },
     );
     for (g, m) in &selects {
