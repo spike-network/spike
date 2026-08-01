@@ -529,10 +529,12 @@ impl DnsResolver {
         // A
         let q = build_query(name, 1)?;
         let resp = self.exchange_encrypted(up, &q).await?;
+        validate_dns_response(&q, &resp)?;
         ips.extend(parse_answers(&resp, 1)?);
         if self.cfg.ipv6 {
             let q6 = build_query(name, 28)?;
             let resp6 = self.exchange_encrypted(up, &q6).await?;
+            validate_dns_response(&q6, &resp6)?;
             ips.extend(parse_answers(&resp6, 28)?);
         }
         Ok(ips)
@@ -763,23 +765,39 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
     if req.len() < 12 {
         bail!("short query");
     }
+    let flags = u16::from_be_bytes([req[2], req[3]]);
+    if flags & 0x8000 != 0 || flags & 0x7800 != 0 {
+        bail!("unsupported DNS query flags");
+    }
+    if u16::from_be_bytes([req[4], req[5]]) != 1 {
+        bail!("DNS query must contain exactly one question");
+    }
     let id = &req[0..2];
     // parse qname + qtype from question
-    let (name, qtype, qend) = parse_question(req)?;
-    let ips = resolver.resolve_for_client(&name, qtype).await;
+    let question = parse_dns_question(req)?;
+    if question.qclass != 1 {
+        bail!("unsupported DNS question class {}", question.qclass);
+    }
+    let ips = if matches!(question.qtype, 1 | 28) {
+        resolver
+            .resolve_for_client(&question.name, question.qtype)
+            .await
+    } else {
+        Vec::new()
+    };
 
     // Build response: copy question, add answers
     let mut out = Vec::with_capacity(512);
     out.extend_from_slice(id);
     // flags: response, recursion available
-    let flags = 0x8180u16; // QR RD RA
-    out.extend_from_slice(&flags.to_be_bytes());
+    let response_flags = 0x8000u16 | (flags & 0x0100) | 0x0080; // QR + client RD + RA
+    out.extend_from_slice(&response_flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
     out.extend_from_slice(&(ips.len() as u16).to_be_bytes()); // ANCOUNT
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     // question
-    out.extend_from_slice(&req[12..qend]);
+    out.extend_from_slice(&req[12..question.end]);
     // answers
     for ip in ips {
         // name pointer to offset 12
@@ -802,40 +820,86 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
         }
     }
     // if no answers, set NXDOMAIN or empty NOERROR — use empty NOERROR
-    if out.len() == 12 + (qend - 12) {
+    if out.len() == question.end {
         // ANCOUNT already 0
     }
     Ok(out)
 }
 
-fn parse_question(msg: &[u8]) -> Result<(String, u16, usize)> {
-    let mut off = 12;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DnsQuestion {
+    name: String,
+    qtype: u16,
+    qclass: u16,
+    end: usize,
+}
+
+fn parse_dns_question(msg: &[u8]) -> Result<DnsQuestion> {
+    if msg.len() < 12 {
+        bail!("DNS message is too short");
+    }
+    let (name, end_of_name) = parse_dns_name(msg, 12)?;
+    if end_of_name + 4 > msg.len() {
+        bail!("DNS question is truncated");
+    }
+    Ok(DnsQuestion {
+        name,
+        qtype: u16::from_be_bytes([msg[end_of_name], msg[end_of_name + 1]]),
+        qclass: u16::from_be_bytes([msg[end_of_name + 2], msg[end_of_name + 3]]),
+        end: end_of_name + 4,
+    })
+}
+
+fn parse_dns_name(msg: &[u8], start: usize) -> Result<(String, usize)> {
+    let mut offset = start;
+    let mut next = None;
     let mut labels = Vec::new();
+    let mut jumps = 0usize;
+    let mut expanded_len = 0usize;
+    let mut visited = std::collections::HashSet::new();
+
     loop {
-        if off >= msg.len() {
-            bail!("bad qname");
+        if offset >= msg.len() {
+            bail!("DNS name exceeds message");
         }
-        let len = msg[off] as usize;
-        if len == 0 {
-            off += 1;
-            break;
+        let length = msg[offset];
+        if length == 0 {
+            let end = next.unwrap_or(offset + 1);
+            return Ok((labels.join(".").to_ascii_lowercase(), end));
         }
-        if len & 0xc0 == 0xc0 {
-            bail!("compressed qname in question unexpected");
+        if length & 0xc0 == 0xc0 {
+            if offset + 1 >= msg.len() {
+                bail!("truncated DNS name pointer");
+            }
+            let pointer = (((length & 0x3f) as usize) << 8) | msg[offset + 1] as usize;
+            if !visited.insert(pointer) {
+                bail!("cyclic DNS name pointer");
+            }
+            next.get_or_insert(offset + 2);
+            offset = pointer;
+            jumps += 1;
+            if jumps > 64 {
+                bail!("too many DNS name pointers");
+            }
+            continue;
         }
-        off += 1;
-        if off + len > msg.len() {
-            bail!("qname overflow");
+        if length & 0xc0 != 0 {
+            bail!("reserved DNS label encoding");
         }
-        labels.push(String::from_utf8_lossy(&msg[off..off + len]).into_owned());
-        off += len;
+        let length = length as usize;
+        offset += 1;
+        if offset + length > msg.len() {
+            bail!("DNS label exceeds message");
+        }
+        expanded_len = expanded_len.saturating_add(length + 1);
+        if expanded_len > 255 {
+            bail!("DNS name is too long");
+        }
+        let label =
+            std::str::from_utf8(&msg[offset..offset + length]).context("DNS label is not UTF-8")?;
+        labels.push(label.to_string());
+        offset += length;
     }
-    if off + 4 > msg.len() {
-        bail!("no qtype");
-    }
-    let qtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
-    off += 4; // type + class
-    Ok((labels.join("."), qtype, off))
 }
 
 // --- shared wire helpers ---
@@ -888,6 +952,7 @@ async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Vec<
     let n = tokio::time::timeout(QUERY_TIMEOUT, sock.recv(&mut buf))
         .await
         .context("dns timeout")??;
+    validate_dns_response(&q, &buf[..n])?;
     ips.extend(parse_answers(&buf[..n], 1)?);
     if want_v6 {
         let q6 = build_query(name, 28)?;
@@ -895,6 +960,7 @@ async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Vec<
         let n = tokio::time::timeout(QUERY_TIMEOUT, sock.recv(&mut buf))
             .await
             .context("dns aaaa timeout")??;
+        validate_dns_response(&q6, &buf[..n])?;
         ips.extend(parse_answers(&buf[..n], 28)?);
     }
     Ok(ips)
@@ -925,25 +991,74 @@ fn build_query(name: &str, qtype: u16) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn validate_dns_response(query: &[u8], response: &[u8]) -> Result<()> {
+    if query.len() < 12 || response.len() < 12 {
+        bail!("DNS query or response is too short");
+    }
+    if query[0..2] != response[0..2] {
+        bail!("DNS response transaction ID mismatch");
+    }
+
+    let query_flags = u16::from_be_bytes([query[2], query[3]]);
+    let response_flags = u16::from_be_bytes([response[2], response[3]]);
+    if query_flags & 0x8000 != 0 {
+        bail!("DNS query has the response bit set");
+    }
+    if response_flags & 0x8000 == 0 {
+        bail!("DNS response is missing the response bit");
+    }
+    if query_flags & 0x7800 != response_flags & 0x7800 {
+        bail!("DNS response opcode mismatch");
+    }
+    if response_flags & 0x0200 != 0 {
+        bail!("truncated DNS response is not supported");
+    }
+    let rcode = response_flags & 0x000f;
+    if rcode != 0 {
+        bail!("DNS response error code {rcode}");
+    }
+
+    let query_questions = u16::from_be_bytes([query[4], query[5]]);
+    let response_questions = u16::from_be_bytes([response[4], response[5]]);
+    if query_questions != 1 || response_questions != 1 {
+        bail!("DNS message must contain exactly one question");
+    }
+    let query_question = parse_dns_question(query)?;
+    let response_question = parse_dns_question(response)?;
+    if query_question.name != response_question.name
+        || query_question.qtype != response_question.qtype
+        || query_question.qclass != response_question.qclass
+    {
+        bail!("DNS response question mismatch");
+    }
+    Ok(())
+}
+
 fn parse_answers(msg: &[u8], want_type: u16) -> Result<Vec<IpAddr>> {
     if msg.len() < 12 {
         bail!("dns short");
     }
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]) as usize;
     let ancount = u16::from_be_bytes([msg[6], msg[7]]) as usize;
     let mut off = 12;
-    off = skip_name(msg, off)?;
-    off += 4;
+    for _ in 0..qdcount {
+        off = skip_name(msg, off)?;
+        if off + 4 > msg.len() {
+            bail!("truncated DNS question");
+        }
+        off += 4;
+    }
     let mut ips = Vec::new();
     for _ in 0..ancount {
         off = skip_name(msg, off)?;
         if off + 10 > msg.len() {
-            break;
+            bail!("truncated DNS answer header");
         }
         let rtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
         let rdlen = u16::from_be_bytes([msg[off + 8], msg[off + 9]]) as usize;
         off += 10;
         if off + rdlen > msg.len() {
-            break;
+            bail!("truncated DNS answer data");
         }
         if rtype == want_type {
             if want_type == 1 && rdlen == 4 {
@@ -975,9 +1090,19 @@ fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
             return Ok(off + 1);
         }
         if len & 0xc0 == 0xc0 {
+            if off + 1 >= msg.len() {
+                bail!("truncated DNS name pointer");
+            }
             return Ok(off + 2);
         }
-        off += 1 + len as usize;
+        if len & 0xc0 != 0 {
+            bail!("reserved DNS label encoding");
+        }
+        let next = off + 1 + len as usize;
+        if next > msg.len() {
+            bail!("DNS name exceeds message");
+        }
+        off = next;
         jumps += 1;
         if jumps > 64 {
             bail!("dns name loop");
@@ -989,6 +1114,13 @@ fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    fn empty_response(query: &[u8]) -> Vec<u8> {
+        let mut response = query.to_vec();
+        response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        response[6..12].fill(0);
+        response
+    }
 
     #[test]
     fn host_section_parsed() {
@@ -1048,6 +1180,46 @@ mod tests {
         let q = build_query("example.com", 1).unwrap();
         assert!(q.len() > 12);
         assert_eq!(&q[2..4], &0x0100u16.to_be_bytes());
+    }
+
+    #[test]
+    fn validates_dns_response_identity_and_question() {
+        let query = build_query("example.com", 1).unwrap();
+        let response = empty_response(&query);
+        assert!(validate_dns_response(&query, &response).is_ok());
+
+        let mut wrong_id = response.clone();
+        wrong_id[0] ^= 1;
+        assert!(validate_dns_response(&query, &wrong_id).is_err());
+
+        let mut not_a_response = response.clone();
+        not_a_response[2] &= 0x7f;
+        assert!(validate_dns_response(&query, &not_a_response).is_err());
+
+        let mut server_error = response.clone();
+        server_error[3] = (server_error[3] & 0xf0) | 2;
+        assert!(validate_dns_response(&query, &server_error).is_err());
+
+        let mut wrong_question = empty_response(&build_query("attacker.example", 1).unwrap());
+        wrong_question[0..2].copy_from_slice(&query[0..2]);
+        assert!(validate_dns_response(&query, &wrong_question).is_err());
+    }
+
+    #[test]
+    fn malformed_dns_answers_are_rejected() {
+        let query = build_query("example.com", 1).unwrap();
+        let mut response = empty_response(&query);
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[0xc0, 0x0c, 0, 1]);
+        assert!(parse_answers(&response, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn hijack_does_not_return_address_records_for_other_types() {
+        let resolver = DnsResolver::new(DnsConfig::default());
+        let query = build_query("example.com", 15).unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap();
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
     }
 
     #[test]
