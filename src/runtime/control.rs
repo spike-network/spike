@@ -5,10 +5,10 @@ use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
-use crate::runtime::policy::PolicyTable;
+use crate::runtime::policy::{PolicyPathReport, PolicyTable};
 use crate::runtime::router::Router;
 use crate::runtime::stats::ConnectionLog;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -120,6 +120,7 @@ pub async fn load_snapshot(
     for e in &report.errors {
         error!(%e, "policy-path error");
     }
+    ensure_policy_paths_complete(&table, &report)?;
 
     let engine = PolicyEngine::with_dial_opts(
         table,
@@ -170,6 +171,34 @@ pub async fn load_snapshot(
         loaded_at_unix,
         hijack,
     }))
+}
+
+fn ensure_policy_paths_complete(table: &PolicyTable, report: &PolicyPathReport) -> Result<()> {
+    if !report.errors.is_empty() {
+        bail!(
+            "policy-path loading failed with {} error(s): {}",
+            report.errors.len(),
+            report.errors.join("; ")
+        );
+    }
+    let mut empty_groups: Vec<&str> = table
+        .groups
+        .values()
+        .filter(|group| {
+            group.policy_path.is_some()
+                && group.members.is_empty()
+                && group.default_member.is_none()
+        })
+        .map(|group| group.name.as_str())
+        .collect();
+    empty_groups.sort_unstable();
+    if !empty_groups.is_empty() {
+        bail!(
+            "policy-path groups have no usable members: {}",
+            empty_groups.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Extended control API.
@@ -803,6 +832,19 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    fn table_with_external_group() -> PolicyTable {
+        let profile = parse_str(
+            "[Proxy Group]\nRemote = select, policy-path=https://example.test/list\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        PolicyTable::from_profile(&profile).unwrap()
+    }
 
     #[tokio::test]
     async fn reads_a_fragmented_control_request_body() {
@@ -864,5 +906,29 @@ mod tests {
             client.shutdown().await.unwrap();
             assert!(reader.await.unwrap().is_err());
         }
+    }
+
+    #[test]
+    fn incomplete_policy_paths_cannot_activate_a_snapshot() {
+        let table = table_with_external_group();
+        let empty_report = PolicyPathReport::default();
+        let error = ensure_policy_paths_complete(&table, &empty_report).unwrap_err();
+        assert!(error.to_string().contains("no usable members"));
+
+        let failed_report = PolicyPathReport {
+            errors: vec!["Remote: fetch failed".to_string()],
+            ..Default::default()
+        };
+        let error = ensure_policy_paths_complete(&table, &failed_report).unwrap_err();
+        assert!(error.to_string().contains("loading failed"));
+
+        let mut complete = table_with_external_group();
+        complete
+            .groups
+            .get_mut("Remote")
+            .unwrap()
+            .members
+            .push("DIRECT".to_string());
+        assert!(ensure_policy_paths_complete(&complete, &PolicyPathReport::default()).is_ok());
     }
 }
