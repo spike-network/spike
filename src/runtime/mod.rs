@@ -42,8 +42,10 @@ pub use compat::{
 };
 pub use auth::ProxyAuth;
 pub use control_client::{
-    CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth,
-    ControlClientError, ControlFailureKind, ControlReload, ControlStatus,
+    CONTROL_GROUP_SCHEMA_VERSION, CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION,
+    ControlApiClient, ControlAuth, ControlClientError, ControlFailureKind, ControlGroup,
+    ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroups, ControlReload,
+    ControlStatus,
 };
 pub use effective::{
     EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDns,

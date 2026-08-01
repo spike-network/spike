@@ -19,6 +19,14 @@ const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
 type UdpLeafFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, LeafPolicy)>> + Send + 'a>>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupProbeResult {
+    pub member: String,
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct MemberHealth {
     /// Last successful probe RTT in ms.
@@ -100,19 +108,18 @@ impl PolicyEngine {
             .table
             .find_group(group)
             .with_context(|| format!("unknown group `{group}`"))?;
-        let is_member = g.members.iter().any(|m| m.eq_ignore_ascii_case(member))
-            || g.default_member
-                .as_ref()
-                .is_some_and(|m| m.eq_ignore_ascii_case(member));
-        if !is_member {
-            bail!("`{member}` is not a member of group `{group}`");
-        }
+        let member = g
+            .members
+            .iter()
+            .chain(g.default_member.iter())
+            .find(|configured| configured.eq_ignore_ascii_case(member))
+            .cloned()
+            .with_context(|| format!("`{member}` is not a member of group `{group}`"))?;
         let mut st = self.state.write().await;
-        st.selected.insert(g.name.clone(), member.to_string());
+        st.selected.insert(g.name.clone(), member.clone());
         // Also pin url-test winner if user forces
         if g.kind == GroupKind::UrlTest {
-            st.url_test_winner
-                .insert(g.name.clone(), member.to_string());
+            st.url_test_winner.insert(g.name.clone(), member);
         }
         Ok(())
     }
@@ -134,6 +141,84 @@ impl PolicyEngine {
                 .or_else(|| g.members.first().cloned()),
             _ => g.members.first().cloned(),
         }
+    }
+
+    /// Probe every configured member in a group, or one named member.
+    pub(crate) async fn test_group(
+        self: &Arc<Self>,
+        group: &str,
+        member: Option<&str>,
+    ) -> Result<Vec<GroupProbeResult>> {
+        use tokio::task::JoinSet;
+
+        let group = self
+            .table
+            .find_group(group)
+            .cloned()
+            .with_context(|| format!("unknown group `{group}`"))?;
+        let testing_all = member.is_none();
+        let members = if let Some(member) = member {
+            vec![
+                group
+                    .members
+                    .iter()
+                    .chain(group.default_member.iter())
+                    .find(|configured| configured.eq_ignore_ascii_case(member))
+                    .cloned()
+                    .with_context(|| {
+                        format!("`{member}` is not a member of group `{}`", group.name)
+                    })?,
+            ]
+        } else {
+            let mut members = group.members.clone();
+            if let Some(default) = &group.default_member
+                && !members
+                    .iter()
+                    .any(|member| member.eq_ignore_ascii_case(default))
+            {
+                members.push(default.clone());
+            }
+            members
+        };
+        if members.is_empty() {
+            bail!("group `{}` has no members", group.name);
+        }
+
+        const MAX_INFLIGHT: usize = 4;
+        let mut pending = members.into_iter().enumerate();
+        let mut probes = JoinSet::new();
+        for _ in 0..MAX_INFLIGHT {
+            if let Some((index, member)) = pending.next() {
+                spawn_group_probe(&mut probes, self, &group, index, member);
+            }
+        }
+
+        let mut results = Vec::new();
+        while let Some(probe) = probes.join_next().await {
+            let result = probe.context("group probe task failed")?;
+            results.push(result);
+            if let Some((index, member)) = pending.next() {
+                spawn_group_probe(&mut probes, self, &group, index, member);
+            }
+        }
+        results.sort_by_key(|(index, _)| *index);
+
+        if testing_all {
+            let mut state = self.state.write().await;
+            state.last_eval.insert(group.name.clone(), Instant::now());
+            drop(state);
+            if group.kind == GroupKind::UrlTest
+                && let Some(winner) = self.url_test_dial_order(&group).await.first().cloned()
+            {
+                self.state
+                    .write()
+                    .await
+                    .url_test_winner
+                    .insert(group.name.clone(), winner);
+            }
+        }
+
+        Ok(results.into_iter().map(|(_, result)| result).collect())
     }
 
     /// Dial `policy` toward `target_host:target_port`, resolving groups as needed.
@@ -691,6 +776,50 @@ impl PolicyEngine {
         h.fail_streak = h.fail_streak.saturating_add(1);
         h.checked_at = Some(Instant::now());
     }
+}
+
+fn spawn_group_probe(
+    probes: &mut tokio::task::JoinSet<(usize, GroupProbeResult)>,
+    engine: &Arc<PolicyEngine>,
+    group: &GroupDef,
+    index: usize,
+    member: String,
+) {
+    let engine = Arc::clone(engine);
+    let group = group.clone();
+    probes.spawn(async move {
+        let started = Instant::now();
+        let outcome = engine.probe_member(&group, &member).await;
+        let result = match outcome {
+            Ok(latency_ms) => GroupProbeResult {
+                member,
+                ok: true,
+                latency_ms: Some(latency_ms),
+                error: None,
+            },
+            Err(error) => GroupProbeResult {
+                member,
+                ok: false,
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                error: Some(probe_error_detail(&error)),
+            },
+        };
+        (index, result)
+    });
+}
+
+fn probe_error_detail(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(512)
+        .collect()
 }
 
 fn health_key(group: &str, member: &str) -> String {

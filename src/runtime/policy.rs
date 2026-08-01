@@ -20,6 +20,18 @@ pub enum GroupKind {
     Other,
 }
 
+impl GroupKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::UrlTest => "url-test",
+            Self::Fallback => "fallback",
+            Self::LoadBalance => "load-balance",
+            Self::Other => "other",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GroupDef {
     pub name: String,

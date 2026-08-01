@@ -5,10 +5,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
 use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, ControlApiClient,
-    ControlAuth, ControlClientError, ControlFailureKind, ControlReload, ControlStatus,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
-    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, EffectiveConfigOptions, ProxyAuth,
-    RunOptions, RuntimeLimits, effective_config, run as runtime_run,
+    ControlAuth, ControlClientError, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
+    ControlGroups, ControlReload, ControlStatus, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
+    DEFAULT_UDP_SESSION_IDLE_TIMEOUT, EffectiveConfigOptions, ProxyAuth, RunOptions, RuntimeLimits,
+    effective_config, run as runtime_run,
 };
 use std::fmt;
 use std::path::PathBuf;
@@ -132,7 +133,7 @@ enum Commands {
         #[arg(long = "select", value_name = "GROUP=MEMBER")]
         selects: Vec<String>,
     },
-    /// List proxy groups from a profile
+    /// Inspect and control proxy groups
     Group {
         #[command(subcommand)]
         command: GroupCmd,
@@ -327,13 +328,47 @@ struct CompatDiagnosticCounts {
 
 #[derive(Subcommand, Debug)]
 enum GroupCmd {
-    /// List groups and members (loads policy-path)
+    /// List runtime groups, or inspect a profile offline with `--file`
     List {
-        #[arg(short = 'f', long = "file")]
-        file: PathBuf,
-        /// Force re-fetch remote policy-path
-        #[arg(long)]
+        /// Profile to inspect offline; omit to query a running instance
+        #[arg(
+            short = 'f',
+            long = "file",
+            conflicts_with_all = ["url", "bearer", "basic", "timeout"]
+        )]
+        file: Option<PathBuf>,
+        /// Force re-fetch remote policy-path in offline profile mode
+        #[arg(long, requires = "file")]
         refresh: bool,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print a stable JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Select one member in a running group
+    Select {
+        #[arg(value_name = "GROUP")]
+        group: String,
+        #[arg(value_name = "MEMBER")]
+        member: String,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print a stable JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Probe every member in a running group, or one optional member
+    Test {
+        #[arg(value_name = "GROUP")]
+        group: String,
+        #[arg(value_name = "MEMBER")]
+        member: Option<String>,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print a stable JSON object
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -558,82 +593,241 @@ fn run() -> Result<ExitCode> {
                 Err(error) => Ok(report_control_error(error)),
             }
         }
-        Commands::Group {
-            command: GroupCmd::List { file, refresh },
-        } => {
-            let profile = parse_file(
-                &file,
-                &ParseOptions {
-                    expand_includes: true,
-                    ..Default::default()
-                },
-            )?;
-            let base_dir = file
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("."));
-            let mut table = spike_core::runtime::PolicyTable::from_profile(&profile)?;
-            let rt = tokio::runtime::Runtime::new()?;
-            let report = rt.block_on(table.load_policy_paths(
-                &profile,
-                spike_core::runtime::PolicyPathLoadOptions {
-                    base_dir,
-                    force_refresh: refresh,
-                    ..Default::default()
-                },
-            ))?;
-            for s in &report.sources {
-                eprintln!("info: {s}");
-            }
-            for e in &report.errors {
-                eprintln!("error: {e}");
-            }
-            // stable order for display
-            let mut names: Vec<_> = table.groups.keys().cloned().collect();
-            names.sort();
-            for name in names {
-                let g = &table.groups[&name];
-                let path_note = g
-                    .policy_path
-                    .as_ref()
-                    .map(|p| {
-                        let display = if p.to_ascii_lowercase().starts_with("http://")
-                            || p.to_ascii_lowercase().starts_with("https://")
-                        {
-                            spike_core::runtime::redact_remote_url(p)
-                        } else {
-                            p.clone()
-                        };
-                        format!("  policy-path={display}")
-                    })
-                    .unwrap_or_default();
-                println!(
-                    "{name}  type={}  members={} [{}]{}",
-                    format!("{:?}", g.kind).to_ascii_lowercase(),
-                    g.members.len(),
-                    if g.members.len() > 8 {
-                        format!(
-                            "{}, … (+{} more)",
-                            g.members[..8].join(", "),
-                            g.members.len() - 8
-                        )
-                    } else {
-                        g.members.join(", ")
-                    },
-                    path_note
-                );
-            }
-            if table.groups.is_empty() {
-                eprintln!("(no proxy groups)");
-            }
-            eprintln!(
-                "leaves={}  policy-path proxies_added={}",
-                table.leaves.len(),
-                report.proxies_added
-            );
-            Ok(ExitCode::SUCCESS)
-        }
+        Commands::Group { command } => run_group_command(command),
     }
+}
+
+fn run_group_command(command: GroupCmd) -> Result<ExitCode> {
+    match command {
+        GroupCmd::List {
+            file: Some(file),
+            refresh,
+            json,
+            ..
+        } => list_profile_groups(file, refresh, json),
+        GroupCmd::List {
+            file: None,
+            client,
+            json,
+            ..
+        } => match client.into_client().and_then(|client| client.groups()) {
+            Ok(groups) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&groups)?);
+                } else {
+                    print_control_groups(&groups);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(error) => Ok(report_control_error(error)),
+        },
+        GroupCmd::Select {
+            group,
+            member,
+            client,
+            json,
+        } => match client
+            .into_client()
+            .and_then(|client| client.select_group(&group, &member))
+        {
+            Ok(selection) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&selection)?);
+                } else {
+                    print_control_group_selection(&selection);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(error) => Ok(report_control_error(error)),
+        },
+        GroupCmd::Test {
+            group,
+            member,
+            client,
+            json,
+        } => match client
+            .into_client()
+            .and_then(|client| client.test_group(&group, member.as_deref()))
+        {
+            Ok(test) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&test)?);
+                } else {
+                    print_control_group_test(&test);
+                }
+                Ok(if test.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                })
+            }
+            Err(error) => Ok(report_control_error(error)),
+        },
+    }
+}
+
+fn list_profile_groups(file: PathBuf, refresh: bool, json: bool) -> Result<ExitCode> {
+    let profile = parse_file(
+        &file,
+        &ParseOptions {
+            expand_includes: true,
+            ..Default::default()
+        },
+    )?;
+    let base_dir = file
+        .parent()
+        .map(|path| path.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut table = spike_core::runtime::PolicyTable::from_profile(&profile)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let report = runtime.block_on(table.load_policy_paths(
+        &profile,
+        spike_core::runtime::PolicyPathLoadOptions {
+            base_dir,
+            force_refresh: refresh,
+            ..Default::default()
+        },
+    ))?;
+    for source in &report.sources {
+        eprintln!("info: {source}");
+    }
+    for error in &report.errors {
+        eprintln!("error: {error}");
+    }
+
+    let mut names: Vec<_> = table.groups.keys().cloned().collect();
+    names.sort();
+    if json {
+        let groups: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let group = &table.groups[name];
+                serde_json::json!({
+                    "name": name,
+                    "kind": group.kind.as_str(),
+                    "members": group.members,
+                    "default_member": group.default_member,
+                    "policy_path": group.policy_path.as_deref().map(display_policy_path),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "ok": report.errors.is_empty(),
+                "source": file.display().to_string(),
+                "groups": groups,
+                "leaves": table.leaves.len(),
+                "policy_path_proxies_added": report.proxies_added,
+            }))?
+        );
+    } else {
+        for name in names {
+            let group = &table.groups[&name];
+            let path_note = group
+                .policy_path
+                .as_deref()
+                .map(display_policy_path)
+                .map(|path| format!("  policy-path={path}"))
+                .unwrap_or_default();
+            println!(
+                "{name}  type={}  members={} [{}]{}",
+                group.kind.as_str(),
+                group.members.len(),
+                display_members(&group.members),
+                path_note
+            );
+        }
+        if table.groups.is_empty() {
+            eprintln!("(no proxy groups)");
+        }
+        eprintln!(
+            "leaves={}  policy-path proxies_added={}",
+            table.leaves.len(),
+            report.proxies_added
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn display_policy_path(path: &str) -> String {
+    if path.to_ascii_lowercase().starts_with("http://")
+        || path.to_ascii_lowercase().starts_with("https://")
+    {
+        spike_core::runtime::redact_remote_url(path)
+    } else {
+        path.to_string()
+    }
+}
+
+fn display_members(members: &[String]) -> String {
+    if members.len() > 8 {
+        format!(
+            "{}, … (+{} more)",
+            members[..8].join(", "),
+            members.len() - 8
+        )
+    } else {
+        members.join(", ")
+    }
+}
+
+fn print_control_groups(groups: &ControlGroups) {
+    println!("revision: {}", groups.revision);
+    println!("groups: {}", groups.groups.len());
+    for group in &groups.groups {
+        println!(
+            "{}  type={}  selected={}  members={} [{}]",
+            group.name,
+            group.kind,
+            group.selected.as_deref().unwrap_or("-"),
+            group.members.len(),
+            display_members(&group.members)
+        );
+    }
+}
+
+fn print_control_group_selection(selection: &ControlGroupSelection) {
+    println!("revision: {}", selection.revision);
+    println!("group: {}", selection.group);
+    println!("selected: {}", selection.member);
+}
+
+fn print_control_group_test(test: &ControlGroupTest) {
+    println!("revision: {}", test.revision);
+    println!("group: {}", test.group);
+    println!("ok: {}", test.ok);
+    for result in &test.results {
+        println!(
+            "{}  status={}  latency_ms={}{}",
+            result.member,
+            if result.ok { "ok" } else { "failed" },
+            result
+                .latency_ms
+                .map(|latency| latency.to_string())
+                .unwrap_or_else(|| "-".into()),
+            result
+                .error
+                .as_deref()
+                .map(|error| format!("  error={}", single_line(error)))
+                .unwrap_or_default()
+        );
+    }
+}
+
+fn single_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(512)
+        .collect()
 }
 
 fn print_control_status(status: &ControlStatus) {

@@ -10,7 +10,6 @@ use crate::runtime::router::Router;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
-use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -102,33 +101,87 @@ impl ControlPlane {
         Ok(reload)
     }
 
-    pub async fn select_group(&self, group: &str, member: &str) -> Result<()> {
-        let snap = self.state.load();
-        snap.engine.select_member(group, member).await
+    pub async fn select_group(
+        &self,
+        group: &str,
+        member: &str,
+    ) -> Result<crate::runtime::ControlGroupSelection> {
+        let snap = self.state.load_full();
+        let definition = snap
+            .engine
+            .table()
+            .find_group(group)
+            .with_context(|| format!("unknown group `{group}`"))?;
+        let group = definition.name.clone();
+        let member = definition
+            .members
+            .iter()
+            .chain(definition.default_member.iter())
+            .find(|configured| configured.eq_ignore_ascii_case(member))
+            .cloned()
+            .with_context(|| format!("`{member}` is not a member of group `{group}`"))?;
+        snap.engine.select_member(&group, &member).await?;
+        Ok(crate::runtime::ControlGroupSelection {
+            schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            group,
+            member,
+        })
     }
 
-    pub async fn list_groups(&self) -> Vec<GroupInfo> {
-        let snap = self.state.load();
+    pub async fn list_groups(&self) -> crate::runtime::ControlGroups {
+        let snap = self.state.load_full();
         let mut out = Vec::new();
-        for (name, g) in &snap.engine.table().groups {
+        let mut groups: Vec<_> = snap.engine.table().groups.iter().collect();
+        groups.sort_by_key(|(name, _)| *name);
+        for (name, g) in groups {
             let selected = snap.engine.current_selection(name).await;
-            out.push(GroupInfo {
+            out.push(crate::runtime::ControlGroup {
                 name: name.clone(),
-                kind: format!("{:?}", g.kind),
+                kind: g.kind.as_str().into(),
                 members: g.members.clone(),
                 selected,
             });
         }
-        out
+        crate::runtime::ControlGroups {
+            schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            groups: out,
+        }
     }
-}
 
-#[derive(Debug, Serialize)]
-pub struct GroupInfo {
-    pub name: String,
-    pub kind: String,
-    pub members: Vec<String>,
-    pub selected: Option<String>,
+    pub async fn test_group(
+        &self,
+        group: &str,
+        member: Option<&str>,
+    ) -> Result<crate::runtime::ControlGroupTest> {
+        let snap = self.state.load_full();
+        let definition = snap
+            .engine
+            .table()
+            .find_group(group)
+            .with_context(|| format!("unknown group `{group}`"))?;
+        let group = definition.name.clone();
+        let results = snap.engine.test_group(&group, member).await?;
+        let results: Vec<_> = results
+            .into_iter()
+            .map(|result| crate::runtime::ControlGroupTestResult {
+                member: result.member,
+                ok: result.ok,
+                latency_ms: result.latency_ms,
+                error: result.error,
+            })
+            .collect();
+        Ok(crate::runtime::ControlGroupTest {
+            schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
+            ok: results.iter().all(|result| result.ok),
+            revision: snap.revision,
+            group,
+            results,
+        })
+    }
 }
 
 pub async fn load_snapshot(
@@ -677,7 +730,7 @@ async fn handle_request(
             (
                 200,
                 "application/json",
-                serde_json::json!({ "groups": groups }).to_string(),
+                serde_json::to_string(&groups).unwrap_or_else(|_| "{}".into()),
             )
         }
         ("POST", "/reload") | ("PUT", "/reload") => match plane.reload().await {
@@ -708,15 +761,42 @@ async fn handle_request(
                 );
             };
             match plane.select_group(name, &member).await {
-                Ok(()) => (
+                Ok(selection) => (
                     200,
                     "application/json",
-                    serde_json::json!({ "ok": true, "group": name, "member": member }).to_string(),
+                    serde_json::to_string(&selection).unwrap_or_else(|_| "{}".into()),
                 ),
                 Err(e) => (
                     400,
                     "application/json",
                     serde_json::json!({ "ok": false, "error": format!("{e:#}") }).to_string(),
+                ),
+            }
+        }
+        ("POST", "/groups/test") => {
+            let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let group = value
+                .get("group")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let member = value.get("member").and_then(|value| value.as_str());
+            if group.is_empty() {
+                return (
+                    400,
+                    "application/json",
+                    r#"{"ok":false,"error":"missing group"}"#.into(),
+                );
+            }
+            match plane.test_group(group, member).await {
+                Ok(test) => (
+                    200,
+                    "application/json",
+                    serde_json::to_string(&test).unwrap_or_else(|_| "{}".into()),
+                ),
+                Err(error) => (
+                    400,
+                    "application/json",
+                    serde_json::json!({ "ok": false, "error": format!("{error:#}") }).to_string(),
                 ),
             }
         }
@@ -733,10 +813,10 @@ async fn handle_request(
                 );
             }
             match plane.select_group(group, member).await {
-                Ok(()) => (
+                Ok(selection) => (
                     200,
                     "application/json",
-                    serde_json::json!({ "ok": true, "group": group, "member": member }).to_string(),
+                    serde_json::to_string(&selection).unwrap_or_else(|_| "{}".into()),
                 ),
                 Err(e) => (
                     400,

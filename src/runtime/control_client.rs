@@ -11,6 +11,7 @@ use std::time::Duration;
 
 pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -114,6 +115,48 @@ pub struct ControlReload {
     pub rules: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroup {
+    pub name: String,
+    pub kind: String,
+    pub members: Vec<String>,
+    pub selected: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroups {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub groups: Vec<ControlGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupSelection {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub group: String,
+    pub member: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupTestResult {
+    pub member: String,
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupTest {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub group: String,
+    pub results: Vec<ControlGroupTestResult>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlFailureKind {
     Unavailable,
@@ -143,6 +186,8 @@ pub enum ControlClientError {
     InvalidStatus(String),
     #[error("control API returned an incompatible reload payload: {0}")]
     InvalidReload(String),
+    #[error("control API returned an incompatible group payload: {0}")]
+    InvalidGroup(String),
 }
 
 impl ControlClientError {
@@ -155,7 +200,8 @@ impl ControlClientError {
             | Self::ResponseTooLarge { .. }
             | Self::InvalidJson { .. }
             | Self::InvalidStatus(_)
-            | Self::InvalidReload(_) => ControlFailureKind::Error,
+            | Self::InvalidReload(_)
+            | Self::InvalidGroup(_) => ControlFailureKind::Error,
         }
     }
 }
@@ -255,6 +301,56 @@ impl ControlApiClient {
         Ok(reload)
     }
 
+    pub fn groups(&self) -> Result<ControlGroups, ControlClientError> {
+        let groups: ControlGroups = self.get_json("groups")?;
+        validate_group_payload(groups.schema_version, groups.ok, "group list")?;
+        Ok(groups)
+    }
+
+    pub fn select_group(
+        &self,
+        group: &str,
+        member: &str,
+    ) -> Result<ControlGroupSelection, ControlClientError> {
+        let selection: ControlGroupSelection = self.post_json_body(
+            "select",
+            &serde_json::json!({ "group": group, "member": member }),
+        )?;
+        validate_group_payload(selection.schema_version, selection.ok, "group selection")?;
+        Ok(selection)
+    }
+
+    pub fn test_group(
+        &self,
+        group: &str,
+        member: Option<&str>,
+    ) -> Result<ControlGroupTest, ControlClientError> {
+        let test: ControlGroupTest = self.post_json_body(
+            "groups/test",
+            &serde_json::json!({ "group": group, "member": member }),
+        )?;
+        if test.schema_version != CONTROL_GROUP_SCHEMA_VERSION {
+            return Err(ControlClientError::InvalidGroup(format!(
+                "group test schema version {} is not supported (expected {CONTROL_GROUP_SCHEMA_VERSION})",
+                test.schema_version
+            )));
+        }
+        if test.results.is_empty()
+            || test.ok != test.results.iter().all(|result| result.ok)
+            || test.results.iter().any(|result| {
+                result.member.is_empty()
+                    || result.latency_ms.is_none()
+                    || (result.ok && result.error.is_some())
+                    || (!result.ok && result.error.is_none())
+            })
+        {
+            return Err(ControlClientError::InvalidGroup(
+                "group test result invariants are invalid".into(),
+            ));
+        }
+        Ok(test)
+    }
+
     pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {
         self.request_json(Method::GET, path)
     }
@@ -263,19 +359,42 @@ impl ControlApiClient {
         self.request_json(Method::POST, path)
     }
 
+    pub fn post_json_body<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<T, ControlClientError> {
+        let endpoint = self.endpoint(path)?;
+        let request = self
+            .client
+            .post(endpoint.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string());
+        self.execute_json(endpoint, request)
+    }
+
     fn request_json<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
     ) -> Result<T, ControlClientError> {
         let endpoint = self.endpoint(path)?;
-        let request = self.authorize(self.client.request(method, endpoint.clone()));
-        let response = request
-            .send()
-            .map_err(|error| ControlClientError::Unavailable {
-                endpoint: endpoint.to_string(),
-                detail: transport_error_detail(&error),
-            })?;
+        let request = self.client.request(method, endpoint.clone());
+        self.execute_json(endpoint, request)
+    }
+
+    fn execute_json<T: DeserializeOwned>(
+        &self,
+        endpoint: Url,
+        request: RequestBuilder,
+    ) -> Result<T, ControlClientError> {
+        let response =
+            self.authorize(request)
+                .send()
+                .map_err(|error| ControlClientError::Unavailable {
+                    endpoint: endpoint.to_string(),
+                    detail: transport_error_detail(&error),
+                })?;
         decode_json_response(response, &endpoint)
     }
 
@@ -300,6 +419,24 @@ impl ControlApiClient {
             None => request,
         }
     }
+}
+
+fn validate_group_payload(
+    schema_version: u32,
+    ok: bool,
+    operation: &str,
+) -> Result<(), ControlClientError> {
+    if schema_version != CONTROL_GROUP_SCHEMA_VERSION {
+        return Err(ControlClientError::InvalidGroup(format!(
+            "{operation} schema version {schema_version} is not supported (expected {CONTROL_GROUP_SCHEMA_VERSION})"
+        )));
+    }
+    if !ok {
+        return Err(ControlClientError::InvalidGroup(format!(
+            "server reported {operation} ok=false"
+        )));
+    }
+    Ok(())
 }
 
 fn decode_json_response<T: DeserializeOwned>(
