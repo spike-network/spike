@@ -2,7 +2,7 @@
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::http::relay;
-use crate::runtime::inbound::{resolve_policy, InboundCtx};
+use crate::runtime::inbound::{base_meta, resolve_policy_meta, InboundCtx};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{bail, Result};
 use std::net::SocketAddr;
@@ -54,13 +54,12 @@ pub async fn handle_socks5(
         0x01 => {
             // CONNECT
             let (host, port) = read_socks_addr(&mut client, req[3]).await?;
-            let policy_name = resolve_policy(
+            let policy_name = resolve_policy_meta(
                 &ctx.general,
                 &ctx.router,
                 &ctx.dns,
                 &ctx.geoip,
-                &host,
-                port,
+                base_meta(peer, &host, port, "TCP"),
             )
             .await;
             let cid = conn_log

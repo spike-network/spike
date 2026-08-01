@@ -1,7 +1,7 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
 use crate::runtime::group::PolicyEngine;
-use crate::runtime::inbound::{resolve_policy, InboundCtx};
+use crate::runtime::inbound::{base_meta, resolve_policy_meta, InboundCtx};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{bail, Context, Result};
 use std::net::SocketAddr;
@@ -56,17 +56,22 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             return Ok(());
         }
     }
-    let lines = header_lines.into_iter();
-
     if method == "CONNECT" {
         let (host, port) = split_host_port(&target, 443)?;
-        let policy_name = resolve_policy(
+        let mut meta = base_meta(peer, &host, port, "HTTPS");
+        for line in &header_lines {
+            if let Some(rest) = line.split_once(':') {
+                if rest.0.eq_ignore_ascii_case("user-agent") {
+                    meta.user_agent = Some(rest.1.trim().to_string());
+                }
+            }
+        }
+        let policy_name = resolve_policy_meta(
             &ctx.general,
             &ctx.router,
             &ctx.dns,
             &ctx.geoip,
-            &host,
-            port,
+            meta,
         )
         .await;
         let cid = conn_log
@@ -124,13 +129,21 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     }
 
     let (host, port, path) = parse_absolute_url(&target)?;
-    let policy_name = resolve_policy(
+    let mut meta = base_meta(peer, &host, port, if port == 443 { "HTTPS" } else { "HTTP" });
+    meta.url = Some(target.clone());
+    for line in header_text.split("\r\n").skip(1) {
+        if let Some(rest) = line.split_once(':') {
+            if rest.0.eq_ignore_ascii_case("user-agent") {
+                meta.user_agent = Some(rest.1.trim().to_string());
+            }
+        }
+    }
+    let policy_name = resolve_policy_meta(
         &ctx.general,
         &ctx.router,
         &ctx.dns,
         &ctx.geoip,
-        &host,
-        port,
+        meta,
     )
     .await;
     let cid = conn_log
@@ -161,7 +174,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             let mut out = format!("{method} {path} {version}\r\n");
             let mut has_host = false;
             let full_headers = ctx.general.preserve_http_headers(&host, port);
-            for line in lines {
+            for line in &header_lines {
                 if line.is_empty() {
                     continue;
                 }

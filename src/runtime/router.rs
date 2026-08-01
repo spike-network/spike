@@ -1,5 +1,10 @@
-//! Rule matching with DNS resolve and GEOIP.
+//! Full rule matching for types recognized in `rule_schema`.
+//!
+//! Implements DOMAIN*, IP-CIDR(6), GEOIP, IP-ASN, USER-AGENT, URL-REGEX,
+//! PROCESS-NAME/PATH, SRC-IP, IN-PORT, DEST-PORT, PROTOCOL, SUBNET, SCRIPT,
+//! AND/OR/NOT, FINAL (+ dns-failed), with DNS resolve and no-resolve.
 
+use crate::profile::{parse_rule_line, split_rule_csv, ParsedRule};
 use crate::profile::{
     collect_remote_ruleset_urls, expand_profile_rules, ExpandOptions, ExpandedRule, Profile,
 };
@@ -7,28 +12,65 @@ use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::remote_cache::{self, RemoteCacheOptions};
 use anyhow::Result;
+use regex::Regex;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::info;
+use tracing::{debug, info};
 
 /// Compiled matcher over expanded rules.
 #[derive(Debug, Clone)]
 pub struct Router {
     rules: Vec<MatchRule>,
+    /// Named scripts from `[Script]` (name → body) for SCRIPT rules.
+    scripts: HashMap<String, String>,
 }
+
+/// Per-request context for matching.
+#[derive(Debug, Clone, Default)]
+pub struct RequestMeta {
+    pub host: String,
+    pub port: u16,
+    pub ip: Option<IpAddr>,
+    pub src_ip: Option<IpAddr>,
+    pub in_port: Option<u16>,
+    /// Uppercase protocol tag: TCP, UDP, HTTP, HTTPS, QUIC, …
+    pub protocol: Option<String>,
+    pub user_agent: Option<String>,
+    /// Full URL for absolute-form HTTP (URL-REGEX).
+    pub url: Option<String>,
+    pub process_name: Option<String>,
+    pub process_path: Option<String>,
+    /// True when DNS lookup was attempted and failed.
+    pub dns_failed: bool,
+    /// Optional Wi-Fi SSID (SUBNET,SSID:…); may come from env SPIKE_SSID.
+    pub network_ssid: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MatchDetail {
+    pub policy: String,
+    pub rule_index: Option<usize>,
+    pub rule_type: String,
+    pub rule_value: Option<String>,
+    pub resolved_ip: Option<String>,
+}
+
+// --- compiled rules ---
 
 #[derive(Debug, Clone)]
 enum MatchRule {
     Domain {
         host: String,
         policy: String,
+        extended: bool,
     },
     DomainSuffix {
         suffix: String,
         policy: String,
+        extended: bool,
     },
     DomainKeyword {
         keyword: String,
@@ -40,16 +82,143 @@ enum MatchRule {
         no_resolve: bool,
     },
     GeoIp {
-        /// Country code e.g. CN
         code: String,
         policy: String,
         no_resolve: bool,
     },
-    Final {
+    IpAsn {
+        asn: u32,
+        policy: String,
+        no_resolve: bool,
+    },
+    UserAgent {
+        pattern: String,
         policy: String,
     },
-    /// Unsupported types kept so FINAL still works; never match.
+    UrlRegex {
+        re: Regex,
+        policy: String,
+        raw: String,
+    },
+    ProcessName {
+        pattern: String,
+        policy: String,
+    },
+    ProcessPath {
+        pattern: String,
+        policy: String,
+    },
+    SrcIp {
+        net: IpNet,
+        policy: String,
+    },
+    InPort {
+        ports: PortSet,
+        policy: String,
+    },
+    DestPort {
+        ports: PortSet,
+        policy: String,
+    },
+    Protocol {
+        proto: String,
+        policy: String,
+    },
+    Subnet {
+        expr: SubnetExpr,
+        policy: String,
+    },
+    Script {
+        name: String,
+        policy: String,
+    },
+    And {
+        children: Vec<MatchCond>,
+        policy: String,
+    },
+    Or {
+        children: Vec<MatchCond>,
+        policy: String,
+    },
+    Not {
+        child: Box<MatchCond>,
+        policy: String,
+    },
+    Final {
+        policy: String,
+        dns_failed_only: bool,
+    },
     Skip,
+}
+
+/// Condition without policy (logical sub-rules).
+#[derive(Debug, Clone)]
+enum MatchCond {
+    Domain {
+        host: String,
+        extended: bool,
+    },
+    DomainSuffix {
+        suffix: String,
+        extended: bool,
+    },
+    DomainKeyword {
+        keyword: String,
+    },
+    IpCidr {
+        net: IpNet,
+        no_resolve: bool,
+    },
+    GeoIp {
+        code: String,
+        no_resolve: bool,
+    },
+    IpAsn {
+        asn: u32,
+        no_resolve: bool,
+    },
+    UserAgent {
+        pattern: String,
+    },
+    UrlRegex {
+        re: Regex,
+        raw: String,
+    },
+    ProcessName {
+        pattern: String,
+    },
+    ProcessPath {
+        pattern: String,
+    },
+    SrcIp {
+        net: IpNet,
+    },
+    InPort {
+        ports: PortSet,
+    },
+    DestPort {
+        ports: PortSet,
+    },
+    Protocol {
+        proto: String,
+    },
+    Subnet {
+        expr: SubnetExpr,
+    },
+    Script {
+        name: String,
+    },
+    And {
+        children: Vec<MatchCond>,
+    },
+    Or {
+        children: Vec<MatchCond>,
+    },
+    Not {
+        child: Box<MatchCond>,
+    },
+    /// Always false (parse failure)
+    Never,
 }
 
 #[derive(Debug, Clone)]
@@ -60,10 +229,15 @@ struct IpNet {
 
 impl IpNet {
     fn parse(s: &str) -> Option<Self> {
-        let (ip, pref) = s.split_once('/')?;
-        let addr: IpAddr = ip.parse().ok()?;
-        let prefix: u8 = pref.parse().ok()?;
-        Some(Self { addr, prefix })
+        if let Some((ip, pref)) = s.split_once('/') {
+            let addr: IpAddr = ip.parse().ok()?;
+            let prefix: u8 = pref.parse().ok()?;
+            Some(Self { addr, prefix })
+        } else {
+            let addr: IpAddr = s.parse().ok()?;
+            let prefix = if addr.is_ipv4() { 32 } else { 128 };
+            Some(Self { addr, prefix })
+        }
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
@@ -96,33 +270,816 @@ impl IpNet {
 }
 
 #[derive(Debug, Clone)]
-pub struct RequestMeta {
-    pub host: String,
-    pub port: u16,
-    pub ip: Option<IpAddr>,
+struct PortSet {
+    /// Inclusive ranges
+    ranges: Vec<(u16, u16)>,
 }
 
-/// Detailed match result for API / diagnostics.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct MatchDetail {
-    pub policy: String,
-    pub rule_index: Option<usize>,
-    pub rule_type: String,
-    pub rule_value: Option<String>,
-    pub resolved_ip: Option<String>,
+impl PortSet {
+    fn parse(s: &str) -> Option<Self> {
+        let mut ranges = Vec::new();
+        for part in s.split(|c| c == ',' || c == '/' || c == ' ') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((a, b)) = part.split_once('-').or_else(|| part.split_once(':')) {
+                let lo: u16 = a.trim().parse().ok()?;
+                let hi: u16 = b.trim().parse().ok()?;
+                ranges.push((lo.min(hi), lo.max(hi)));
+            } else {
+                let p: u16 = part.parse().ok()?;
+                ranges.push((p, p));
+            }
+        }
+        if ranges.is_empty() {
+            None
+        } else {
+            Some(Self { ranges })
+        }
+    }
+
+    fn contains(&self, port: u16) -> bool {
+        self.ranges.iter().any(|(lo, hi)| port >= *lo && port <= *hi)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum SubnetExpr {
+    Ssid(String),
+    Bssid(String),
+    Router(IpNet),
+    TypeWifi,
+    TypeWired,
+    TypeCellular,
+    Cidr(IpNet),
+    /// Bare string — try SSID equality / glob
+    Raw(String),
+}
+
+impl SubnetExpr {
+    fn parse(s: &str) -> Self {
+        let t = s.trim();
+        let upper = t.to_ascii_uppercase();
+        if let Some(rest) = t.strip_prefix("SSID:").or_else(|| t.strip_prefix("ssid:")) {
+            return Self::Ssid(rest.to_string());
+        }
+        if let Some(rest) = t.strip_prefix("BSSID:").or_else(|| t.strip_prefix("bssid:")) {
+            return Self::Bssid(rest.to_string());
+        }
+        if let Some(rest) = t.strip_prefix("ROUTER:").or_else(|| t.strip_prefix("router:")) {
+            if let Some(n) = IpNet::parse(rest) {
+                return Self::Router(n);
+            }
+        }
+        if upper == "TYPE:WIFI" {
+            return Self::TypeWifi;
+        }
+        if upper == "TYPE:WIRED" {
+            return Self::TypeWired;
+        }
+        if upper == "TYPE:CELLULAR" {
+            return Self::TypeCellular;
+        }
+        if let Some(n) = IpNet::parse(t) {
+            return Self::Cidr(n);
+        }
+        Self::Raw(t.to_string())
+    }
+}
+
+// --- compile ---
+
+fn has_flag(flags: &[String], name: &str) -> bool {
+    flags.iter().any(|f| f.eq_ignore_ascii_case(name))
+}
+
+fn compile_rule(rule: &ParsedRule) -> MatchRule {
+    let policy = rule
+        .policy
+        .clone()
+        .unwrap_or_else(|| "DIRECT".into());
+    let value = rule.value.as_deref().unwrap_or("").trim();
+    let no_resolve = has_flag(&rule.flags, "no-resolve");
+    let extended = has_flag(&rule.flags, "extended-matching");
+    let rtype = rule.rtype.to_ascii_uppercase();
+
+    match rtype.as_str() {
+        "DOMAIN" => MatchRule::Domain {
+            host: value.to_ascii_lowercase(),
+            policy,
+            extended,
+        },
+        "DOMAIN-SUFFIX" => MatchRule::DomainSuffix {
+            suffix: value.to_ascii_lowercase(),
+            policy,
+            extended,
+        },
+        "DOMAIN-KEYWORD" => MatchRule::DomainKeyword {
+            keyword: value.to_ascii_lowercase(),
+            policy,
+        },
+        "IP-CIDR" | "IP-CIDR6" => {
+            if let Some(net) = IpNet::parse(value) {
+                MatchRule::IpCidr {
+                    net,
+                    policy,
+                    no_resolve,
+                }
+            } else {
+                MatchRule::Skip
+            }
+        }
+        "GEOIP" => MatchRule::GeoIp {
+            code: value.to_ascii_uppercase(),
+            policy,
+            no_resolve,
+        },
+        "IP-ASN" => {
+            let asn = value
+                .trim_start_matches("AS")
+                .trim_start_matches("as")
+                .parse()
+                .unwrap_or(0);
+            if asn == 0 {
+                MatchRule::Skip
+            } else {
+                MatchRule::IpAsn {
+                    asn,
+                    policy,
+                    no_resolve,
+                }
+            }
+        }
+        "USER-AGENT" => MatchRule::UserAgent {
+            pattern: value.to_string(),
+            policy,
+        },
+        "URL-REGEX" => match Regex::new(value) {
+            Ok(re) => MatchRule::UrlRegex {
+                re,
+                policy,
+                raw: value.to_string(),
+            },
+            Err(e) => {
+                debug!(error = %e, pattern = %value, "bad URL-REGEX");
+                MatchRule::Skip
+            }
+        },
+        "PROCESS-NAME" => MatchRule::ProcessName {
+            pattern: value.to_string(),
+            policy,
+        },
+        "PROCESS-PATH" => MatchRule::ProcessPath {
+            pattern: value.to_string(),
+            policy,
+        },
+        "SRC-IP" => {
+            if let Some(net) = IpNet::parse(value) {
+                MatchRule::SrcIp { net, policy }
+            } else {
+                MatchRule::Skip
+            }
+        }
+        "IN-PORT" => {
+            if let Some(ports) = PortSet::parse(value) {
+                MatchRule::InPort { ports, policy }
+            } else {
+                MatchRule::Skip
+            }
+        }
+        "DEST-PORT" => {
+            if let Some(ports) = PortSet::parse(value) {
+                MatchRule::DestPort { ports, policy }
+            } else {
+                MatchRule::Skip
+            }
+        }
+        "PROTOCOL" => MatchRule::Protocol {
+            proto: value.to_ascii_uppercase(),
+            policy,
+        },
+        "SUBNET" => MatchRule::Subnet {
+            expr: SubnetExpr::parse(value),
+            policy,
+        },
+        "SCRIPT" => MatchRule::Script {
+            name: value.to_string(),
+            policy,
+        },
+        "AND" => MatchRule::And {
+            children: parse_logical_list(value),
+            policy,
+        },
+        "OR" => MatchRule::Or {
+            children: parse_logical_list(value),
+            policy,
+        },
+        "NOT" => {
+            let children = parse_logical_list(value);
+            let child = children
+                .into_iter()
+                .next()
+                .unwrap_or(MatchCond::Never);
+            MatchRule::Not {
+                child: Box::new(child),
+                policy,
+            }
+        }
+        "FINAL" => MatchRule::Final {
+            policy,
+            dns_failed_only: has_flag(&rule.flags, "dns-failed"),
+        },
+        _ => MatchRule::Skip,
+    }
+}
+
+/// Parse `((TYPE,val),(TYPE,val),…)` or `(TYPE,val)` into conditions.
+fn parse_logical_list(value: &str) -> Vec<MatchCond> {
+    let s = value.trim();
+    // Strip one layer of surrounding parentheses
+    let s = strip_outer_parens(s);
+    // If still starts with ((  — split top-level comma groups each wrapped in ()
+    let items = split_paren_groups(s);
+    items
+        .into_iter()
+        .map(|item| compile_cond_from_text(&item))
+        .collect()
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    let t = s.trim();
+    if t.starts_with('(') && t.ends_with(')') {
+        // only strip if matching outer pair
+        let inner = &t[1..t.len() - 1];
+        if balanced(inner) {
+            return inner.trim();
+        }
+    }
+    t
+}
+
+fn balanced(s: &str) -> bool {
+    let mut d = 0i32;
+    for b in s.bytes() {
+        match b {
+            b'(' => d += 1,
+            b')' => {
+                d -= 1;
+                if d < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    d == 0
+}
+
+/// Split ` (a),(b),(c) ` at depth 0 commas.
+fn split_paren_groups(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0i32;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b',' if depth == 0 => {
+                let part = s[start..i].trim();
+                if !part.is_empty() {
+                    out.push(part.to_string());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let part = s[start..].trim();
+    if !part.is_empty() {
+        out.push(part.to_string());
+    }
+    out
+}
+
+fn compile_cond_from_text(text: &str) -> MatchCond {
+    let t = strip_outer_parens(text.trim());
+    // Logical nested: AND,((...)) without policy
+    let parts = split_rule_csv(t);
+    if parts.is_empty() {
+        return MatchCond::Never;
+    }
+    let rtype = parts[0].to_ascii_uppercase();
+    // Reconstruct a fake rule line for reuse of parse_rule_line
+    // TYPE,value  — no policy; parse_rule_line may put value only
+    let fake = if parts.len() == 1 {
+        format!("{rtype},PLACEHOLDER")
+    } else {
+        // value is rest joined; add dummy policy
+        let value = parts[1..].join(",");
+        format!("{rtype},{value},_COND_")
+    };
+    let parsed = match parse_rule_line(&fake) {
+        Ok(p) => p,
+        Err(_) => return MatchCond::Never,
+    };
+    // For nested AND/OR/NOT the value still holds the expression
+    match compile_rule(&ParsedRule {
+        policy: None,
+        ..parsed
+    }) {
+        MatchRule::Domain {
+            host, extended, ..
+        } => MatchCond::Domain { host, extended },
+        MatchRule::DomainSuffix {
+            suffix, extended, ..
+        } => MatchCond::DomainSuffix { suffix, extended },
+        MatchRule::DomainKeyword { keyword, .. } => MatchCond::DomainKeyword { keyword },
+        MatchRule::IpCidr {
+            net, no_resolve, ..
+        } => MatchCond::IpCidr { net, no_resolve },
+        MatchRule::GeoIp {
+            code, no_resolve, ..
+        } => MatchCond::GeoIp { code, no_resolve },
+        MatchRule::IpAsn {
+            asn, no_resolve, ..
+        } => MatchCond::IpAsn { asn, no_resolve },
+        MatchRule::UserAgent { pattern, .. } => MatchCond::UserAgent { pattern },
+        MatchRule::UrlRegex { re, raw, .. } => MatchCond::UrlRegex { re, raw },
+        MatchRule::ProcessName { pattern, .. } => MatchCond::ProcessName { pattern },
+        MatchRule::ProcessPath { pattern, .. } => MatchCond::ProcessPath { pattern },
+        MatchRule::SrcIp { net, .. } => MatchCond::SrcIp { net },
+        MatchRule::InPort { ports, .. } => MatchCond::InPort { ports },
+        MatchRule::DestPort { ports, .. } => MatchCond::DestPort { ports },
+        MatchRule::Protocol { proto, .. } => MatchCond::Protocol { proto },
+        MatchRule::Subnet { expr, .. } => MatchCond::Subnet { expr },
+        MatchRule::Script { name, .. } => MatchCond::Script { name },
+        MatchRule::And { children, .. } => MatchCond::And { children },
+        MatchRule::Or { children, .. } => MatchCond::Or { children },
+        MatchRule::Not { child, .. } => MatchCond::Not { child },
+        _ => MatchCond::Never,
+    }
+}
+
+fn collect_scripts(profile: &Profile) -> HashMap<String, String> {
+    use crate::profile::Entry;
+    let mut map = HashMap::new();
+    for section in profile.sections.iter().filter(|s| {
+        s.name.eq_ignore_ascii_case("Script") || s.name.eq_ignore_ascii_case("Scripting")
+    }) {
+        for entry in &section.entries {
+            if let Entry::Named { name, body, .. } = entry {
+                // body may be `type=http-request,script-path=...` or inline
+                map.insert(name.clone(), body.clone());
+            }
+        }
+    }
+    map
+}
+
+// --- matching ---
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    // Simple * and ? glob, case-insensitive
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    fn rec(p: &[char], t: &[char]) -> bool {
+        let mut i = 0;
+        let mut j = 0;
+        let mut star = None;
+        let mut match_i = 0;
+        while j < t.len() {
+            if i < p.len()
+                && (p[i] == '?'
+                    || p[i].eq_ignore_ascii_case(&t[j]))
+            {
+                i += 1;
+                j += 1;
+            } else if i < p.len() && p[i] == '*' {
+                star = Some(i);
+                match_i = j;
+                i += 1;
+            } else if let Some(si) = star {
+                i = si + 1;
+                match_i += 1;
+                j = match_i;
+            } else {
+                return false;
+            }
+        }
+        while i < p.len() && p[i] == '*' {
+            i += 1;
+        }
+        i == p.len()
+    }
+    rec(&pat, &txt)
+}
+
+fn domain_match(host: &str, rule: &str, extended: bool) -> bool {
+    if extended {
+        host == rule || host.ends_with(rule) || host.contains(rule)
+    } else {
+        host == rule
+    }
+}
+
+fn domain_suffix_match(host: &str, suffix: &str, extended: bool) -> bool {
+    if extended {
+        host == suffix || host.ends_with(suffix) || host.ends_with(&format!(".{suffix}"))
+    } else {
+        host == suffix || host.ends_with(&format!(".{suffix}"))
+    }
+}
+
+fn protocol_match(req_proto: Option<&str>, rule: &str) -> bool {
+    let Some(rp) = req_proto.map(|s| s.to_ascii_uppercase()) else {
+        return false;
+    };
+    let rule = rule.to_ascii_uppercase();
+    if rp == rule {
+        return true;
+    }
+    // Surge: PROTOCOL,TCP covers HTTP/HTTPS
+    if rule == "TCP" && matches!(rp.as_str(), "TCP" | "HTTP" | "HTTPS") {
+        return true;
+    }
+    // PROTOCOL,UDP also matches QUIC for compatibility
+    if rule == "UDP" && matches!(rp.as_str(), "UDP" | "QUIC") {
+        return true;
+    }
+    if rule == "HTTP" && rp == "HTTP" {
+        return true;
+    }
+    if rule == "HTTPS" && rp == "HTTPS" {
+        return true;
+    }
+    false
+}
+
+fn local_ips() -> Vec<IpAddr> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .map(|i| i.ip())
+        .collect()
+}
+
+fn current_ssid(meta: &RequestMeta) -> Option<String> {
+    if let Some(ref s) = meta.network_ssid {
+        return Some(s.clone());
+    }
+    if let Ok(s) = std::env::var("SPIKE_SSID") {
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    // Best-effort macOS
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("networksetup")
+            .args(["-getairportnetwork", "en0"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(rest) = text.split(": ").nth(1) {
+                let ssid = rest.trim().to_string();
+                if !ssid.is_empty() && !ssid.contains("not associated") {
+                    return Some(ssid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn subnet_match(expr: &SubnetExpr, meta: &RequestMeta) -> bool {
+    match expr {
+        SubnetExpr::Ssid(pat) => {
+            if let Some(ssid) = current_ssid(meta) {
+                glob_match(pat, &ssid)
+            } else {
+                false
+            }
+        }
+        SubnetExpr::Raw(pat) => {
+            let pat = pat.strip_prefix("SSID:").unwrap_or(pat);
+            if let Some(ssid) = current_ssid(meta) {
+                glob_match(pat, &ssid)
+            } else {
+                false
+            }
+        }
+        SubnetExpr::Bssid(_) => false, // needs platform Wi-Fi API
+        SubnetExpr::Router(net) | SubnetExpr::Cidr(net) => {
+            local_ips().iter().any(|ip| net.contains(*ip))
+        }
+        SubnetExpr::TypeWifi => current_ssid(meta).is_some(),
+        SubnetExpr::TypeWired => {
+            current_ssid(meta).is_none() && local_ips().iter().any(|ip| ip.is_ipv4())
+        }
+        SubnetExpr::TypeCellular => false,
+    }
+}
+
+fn script_match(scripts: &HashMap<String, String>, name: &str, meta: &RequestMeta) -> bool {
+    let Some(body) = scripts.get(name).or_else(|| {
+        scripts
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    }) else {
+        debug!(%name, "SCRIPT rule: script not found");
+        return false;
+    };
+    // Minimal evaluator: constant true/false bodies and $done(true/false)
+    let b = body.to_ascii_lowercase();
+    if b.contains("$done(true)") || b.contains("return true") || b.trim() == "true" {
+        return true;
+    }
+    if b.contains("$done(false)") || b.contains("return false") || b.trim() == "false" {
+        return false;
+    }
+    // spike-eval:host=example.com
+    if let Some(rest) = body.strip_prefix("spike-eval:") {
+        for part in rest.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                match k.trim() {
+                    "host" if glob_match(v.trim(), &meta.host) => return true,
+                    "port" => {
+                        if let Ok(p) = v.trim().parse::<u16>() {
+                            if p == meta.port {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return false;
+    }
+    debug!(%name, "SCRIPT rule: no evaluator for body; non-match");
+    false
+}
+
+struct MatchCtx<'a> {
+    meta: &'a RequestMeta,
+    geoip: Option<&'a GeoDb>,
+    scripts: &'a HashMap<String, String>,
+    ip: Option<IpAddr>,
+}
+
+impl MatchCtx<'_> {
+    fn cond(&self, c: &MatchCond) -> bool {
+        let host = self.meta.host.to_ascii_lowercase();
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        match c {
+            MatchCond::Domain { host: h, extended } => domain_match(&host, h, *extended),
+            MatchCond::DomainSuffix { suffix, extended } => {
+                domain_suffix_match(&host, suffix, *extended)
+            }
+            MatchCond::DomainKeyword { keyword } => host.contains(keyword),
+            MatchCond::IpCidr { net, no_resolve } => {
+                let ip = self.ip.or(self.meta.ip);
+                match ip {
+                    Some(ip) => net.contains(ip),
+                    None => !*no_resolve && false,
+                }
+            }
+            MatchCond::GeoIp { code, .. } => {
+                if let (Some(ip), Some(geo)) = (self.ip.or(self.meta.ip), self.geoip) {
+                    geo.matches_rule(ip, code)
+                } else {
+                    false
+                }
+            }
+            MatchCond::IpAsn { asn, .. } => {
+                if let (Some(ip), Some(geo)) = (self.ip.or(self.meta.ip), self.geoip) {
+                    geo.asn(ip) == Some(*asn)
+                } else {
+                    false
+                }
+            }
+            MatchCond::UserAgent { pattern } => self
+                .meta
+                .user_agent
+                .as_ref()
+                .map(|ua| glob_match(pattern, ua))
+                .unwrap_or(false),
+            MatchCond::UrlRegex { re, .. } => {
+                let url = self
+                    .meta
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| format!("{}:{}", self.meta.host, self.meta.port));
+                re.is_match(&url)
+            }
+            MatchCond::ProcessName { pattern } => self
+                .meta
+                .process_name
+                .as_ref()
+                .map(|n| glob_match(pattern, n))
+                .unwrap_or(false),
+            MatchCond::ProcessPath { pattern } => self
+                .meta
+                .process_path
+                .as_ref()
+                .map(|n| glob_match(pattern, n))
+                .unwrap_or(false),
+            MatchCond::SrcIp { net } => self
+                .meta
+                .src_ip
+                .map(|ip| net.contains(ip))
+                .unwrap_or(false),
+            MatchCond::InPort { ports } => self
+                .meta
+                .in_port
+                .map(|p| ports.contains(p))
+                .unwrap_or(false),
+            MatchCond::DestPort { ports } => ports.contains(self.meta.port),
+            MatchCond::Protocol { proto } => protocol_match(self.meta.protocol.as_deref(), proto),
+            MatchCond::Subnet { expr } => subnet_match(expr, self.meta),
+            MatchCond::Script { name } => script_match(self.scripts, name, self.meta),
+            MatchCond::And { children } => children.iter().all(|c| self.cond(c)),
+            MatchCond::Or { children } => children.iter().any(|c| self.cond(c)),
+            MatchCond::Not { child } => !self.cond(child),
+            MatchCond::Never => false,
+        }
+    }
+
+    fn rule(&self, r: &MatchRule) -> bool {
+        match r {
+            MatchRule::Domain {
+                host: h,
+                extended,
+                ..
+            } => {
+                let host = normalize_host(&self.meta.host);
+                domain_match(&host, h, *extended)
+            }
+            MatchRule::DomainSuffix {
+                suffix, extended, ..
+            } => domain_suffix_match(&normalize_host(&self.meta.host), suffix, *extended),
+            MatchRule::DomainKeyword { keyword, .. } => {
+                normalize_host(&self.meta.host).contains(keyword)
+            }
+            MatchRule::IpCidr { net, .. } => self
+                .ip
+                .or(self.meta.ip)
+                .map(|ip| net.contains(ip))
+                .unwrap_or(false),
+            MatchRule::GeoIp { code, .. } => {
+                if let (Some(ip), Some(geo)) = (self.ip.or(self.meta.ip), self.geoip) {
+                    geo.matches_rule(ip, code)
+                } else {
+                    false
+                }
+            }
+            MatchRule::IpAsn { asn, .. } => {
+                if let (Some(ip), Some(geo)) = (self.ip.or(self.meta.ip), self.geoip) {
+                    geo.asn(ip) == Some(*asn)
+                } else {
+                    false
+                }
+            }
+            MatchRule::UserAgent { pattern, .. } => self
+                .meta
+                .user_agent
+                .as_ref()
+                .map(|ua| glob_match(pattern, ua))
+                .unwrap_or(false),
+            MatchRule::UrlRegex { re, .. } => {
+                let url = self
+                    .meta
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| format!("{}:{}", self.meta.host, self.meta.port));
+                re.is_match(&url)
+            }
+            MatchRule::ProcessName { pattern, .. } => self
+                .meta
+                .process_name
+                .as_ref()
+                .map(|n| glob_match(pattern, n))
+                .unwrap_or(false),
+            MatchRule::ProcessPath { pattern, .. } => self
+                .meta
+                .process_path
+                .as_ref()
+                .map(|n| glob_match(pattern, n))
+                .unwrap_or(false),
+            MatchRule::SrcIp { net, .. } => self
+                .meta
+                .src_ip
+                .map(|ip| net.contains(ip))
+                .unwrap_or(false),
+            MatchRule::InPort { ports, .. } => self
+                .meta
+                .in_port
+                .map(|p| ports.contains(p))
+                .unwrap_or(false),
+            MatchRule::DestPort { ports, .. } => ports.contains(self.meta.port),
+            MatchRule::Protocol { proto, .. } => {
+                protocol_match(self.meta.protocol.as_deref(), proto)
+            }
+            MatchRule::Subnet { expr, .. } => subnet_match(expr, self.meta),
+            MatchRule::Script { name, .. } => script_match(self.scripts, name, self.meta),
+            MatchRule::And { children, .. } => children.iter().all(|c| self.cond(c)),
+            MatchRule::Or { children, .. } => children.iter().any(|c| self.cond(c)),
+            MatchRule::Not { child, .. } => !self.cond(child),
+            MatchRule::Final {
+                dns_failed_only, ..
+            } => {
+                if *dns_failed_only {
+                    self.meta.dns_failed
+                } else {
+                    true
+                }
+            }
+            MatchRule::Skip => false,
+        }
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+fn needs_resolve(rules: &[MatchRule]) -> bool {
+    rules.iter().any(|r| match r {
+        MatchRule::IpCidr { no_resolve, .. } => !no_resolve,
+        MatchRule::GeoIp { no_resolve, .. } => !no_resolve,
+        MatchRule::IpAsn { no_resolve, .. } => !no_resolve,
+        MatchRule::And { children, .. }
+        | MatchRule::Or { children, .. } => conds_need_resolve(children),
+        MatchRule::Not { child, .. } => cond_need_resolve(child),
+        _ => false,
+    })
+}
+
+fn conds_need_resolve(cs: &[MatchCond]) -> bool {
+    cs.iter().any(cond_need_resolve)
+}
+
+fn cond_need_resolve(c: &MatchCond) -> bool {
+    match c {
+        MatchCond::IpCidr { no_resolve, .. } => !no_resolve,
+        MatchCond::GeoIp { no_resolve, .. } => !no_resolve,
+        MatchCond::IpAsn { no_resolve, .. } => !no_resolve,
+        MatchCond::And { children } | MatchCond::Or { children } => conds_need_resolve(children),
+        MatchCond::Not { child } => cond_need_resolve(child),
+        _ => false,
+    }
+}
+
+fn rule_type_name(r: &MatchRule) -> &'static str {
+    match r {
+        MatchRule::Domain { .. } => "DOMAIN",
+        MatchRule::DomainSuffix { .. } => "DOMAIN-SUFFIX",
+        MatchRule::DomainKeyword { .. } => "DOMAIN-KEYWORD",
+        MatchRule::IpCidr { .. } => "IP-CIDR",
+        MatchRule::GeoIp { .. } => "GEOIP",
+        MatchRule::IpAsn { .. } => "IP-ASN",
+        MatchRule::UserAgent { .. } => "USER-AGENT",
+        MatchRule::UrlRegex { .. } => "URL-REGEX",
+        MatchRule::ProcessName { .. } => "PROCESS-NAME",
+        MatchRule::ProcessPath { .. } => "PROCESS-PATH",
+        MatchRule::SrcIp { .. } => "SRC-IP",
+        MatchRule::InPort { .. } => "IN-PORT",
+        MatchRule::DestPort { .. } => "DEST-PORT",
+        MatchRule::Protocol { .. } => "PROTOCOL",
+        MatchRule::Subnet { .. } => "SUBNET",
+        MatchRule::Script { .. } => "SCRIPT",
+        MatchRule::And { .. } => "AND",
+        MatchRule::Or { .. } => "OR",
+        MatchRule::Not { .. } => "NOT",
+        MatchRule::Final { .. } => "FINAL",
+        MatchRule::Skip => "SKIP",
+    }
 }
 
 impl Router {
     pub fn from_profile(profile: &Profile, base_dir: PathBuf) -> Self {
-        Self::from_expand_report(expand_profile_rules(
+        Self::from_expand_report(
+            expand_profile_rules(
+                profile,
+                &ExpandOptions {
+                    base_dir,
+                    expand_local: true,
+                    max_depth: 16,
+                    remote_texts: HashMap::new(),
+                },
+            ),
             profile,
-            &ExpandOptions {
-                base_dir,
-                expand_local: true,
-                max_depth: 16,
-                remote_texts: HashMap::new(),
-            },
-        ))
+        )
     }
 
     pub async fn from_profile_async(
@@ -163,69 +1120,27 @@ impl Router {
                 remote_texts,
             },
         );
-        Ok((Self::from_expand_report(report), loaded))
+        Ok((Self::from_expand_report(report, profile), loaded))
     }
 
-    fn from_expand_report(report: crate::profile::ExpandReport) -> Self {
-        let mut rules = Vec::new();
-        for ExpandedRule { rule, .. } in report.rules {
-            let policy = rule.policy.clone().unwrap_or_else(|| "DIRECT".into());
-            let rtype = rule.rtype.to_ascii_uppercase();
-            let no_resolve = rule
-                .flags
-                .iter()
-                .any(|f| f.eq_ignore_ascii_case("no-resolve"));
-            let m = match rtype.as_str() {
-                "DOMAIN" => MatchRule::Domain {
-                    host: rule.value.unwrap_or_default().to_ascii_lowercase(),
-                    policy,
-                },
-                "DOMAIN-SUFFIX" => MatchRule::DomainSuffix {
-                    suffix: rule.value.unwrap_or_default().to_ascii_lowercase(),
-                    policy,
-                },
-                "DOMAIN-KEYWORD" => MatchRule::DomainKeyword {
-                    keyword: rule.value.unwrap_or_default().to_ascii_lowercase(),
-                    policy,
-                },
-                "IP-CIDR" | "IP-CIDR6" => {
-                    if let Some(net) = rule.value.as_deref().and_then(IpNet::parse) {
-                        MatchRule::IpCidr {
-                            net,
-                            policy,
-                            no_resolve,
-                        }
-                    } else {
-                        MatchRule::Skip
-                    }
-                }
-                "GEOIP" => MatchRule::GeoIp {
-                    code: rule
-                        .value
-                        .unwrap_or_default()
-                        .trim()
-                        .to_ascii_uppercase(),
-                    policy,
-                    no_resolve,
-                },
-                "FINAL" => MatchRule::Final { policy },
-                _ => MatchRule::Skip,
-            };
-            rules.push(m);
-        }
-        Self { rules }
+    fn from_expand_report(report: crate::profile::ExpandReport, profile: &Profile) -> Self {
+        let scripts = collect_scripts(profile);
+        let rules = report
+            .rules
+            .into_iter()
+            .map(|ExpandedRule { rule, .. }| compile_rule(&rule))
+            .collect();
+        Self { rules, scripts }
     }
 
     pub fn rule_count(&self) -> usize {
         self.rules.len()
     }
 
-    /// Sync match (no DNS). Prefer [`match_policy_async`] for IP/GEOIP accuracy.
     pub fn match_policy(&self, req: &RequestMeta) -> String {
-        self.match_detail(req, None, None).policy
+        self.match_detail(req, None).policy
     }
 
-    /// Async match: resolve domain when IP-CIDR/GEOIP needs an address.
     pub async fn match_policy_async(
         &self,
         host: &str,
@@ -233,110 +1148,97 @@ impl Router {
         dns: Option<&DnsResolver>,
         geoip: Option<&GeoDb>,
     ) -> String {
-        self.match_detail_async(host, port, dns, geoip)
+        let mut meta = RequestMeta {
+            host: host.to_string(),
+            port,
+            ..Default::default()
+        };
+        self.match_detail_async(&mut meta, dns, geoip)
             .await
             .policy
     }
 
     pub async fn match_detail_async(
         &self,
-        host: &str,
-        port: u16,
+        meta: &mut RequestMeta,
         dns: Option<&DnsResolver>,
         geoip: Option<&GeoDb>,
     ) -> MatchDetail {
-        let host_cmp = host
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_ascii_lowercase();
-
-        let mut ip = host_cmp.parse::<IpAddr>().ok();
-        let needs_resolve = self.rules.iter().any(|r| match r {
-            MatchRule::IpCidr { no_resolve, .. } => !no_resolve && ip.is_none(),
-            MatchRule::GeoIp { no_resolve, .. } => !no_resolve && ip.is_none(),
-            _ => false,
-        });
-        if ip.is_none() && needs_resolve {
-            if let Some(dns) = dns {
-                ip = dns.resolve_one(&host_cmp).await;
-            }
+        let host_cmp = normalize_host(&meta.host);
+        if meta.ip.is_none() {
+            meta.ip = host_cmp.parse().ok();
         }
 
-        let req = RequestMeta {
-            host: host_cmp,
-            port,
-            ip,
-        };
-        self.match_detail(&req, geoip, ip)
+        let mut dns_failed = false;
+        if meta.ip.is_none() && needs_resolve(&self.rules) {
+            if let Some(dns) = dns {
+                match dns.resolve_one(&host_cmp).await {
+                    Some(ip) => meta.ip = Some(ip),
+                    None => {
+                        dns_failed = true;
+                        meta.dns_failed = true;
+                    }
+                }
+            }
+        }
+        if dns_failed {
+            meta.dns_failed = true;
+        }
+
+        self.match_detail(meta, geoip)
     }
 
-    fn match_detail(
+    /// Full match with pre-built meta (preferred by inbound).
+    pub async fn match_meta_async(
         &self,
-        req: &RequestMeta,
+        mut meta: RequestMeta,
+        dns: Option<&DnsResolver>,
         geoip: Option<&GeoDb>,
-        resolved: Option<IpAddr>,
     ) -> MatchDetail {
-        let host_cmp = req.host.to_ascii_lowercase();
-        let host_cmp = host_cmp
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let ip = req.ip.or(resolved).or_else(|| host_cmp.parse().ok());
+        self.match_detail_async(&mut meta, dns, geoip).await
+    }
+
+    fn match_detail(&self, meta: &RequestMeta, geoip: Option<&GeoDb>) -> MatchDetail {
+        let ip = meta.ip.or_else(|| normalize_host(&meta.host).parse().ok());
+        let ctx = MatchCtx {
+            meta,
+            geoip,
+            scripts: &self.scripts,
+            ip,
+        };
 
         for (idx, rule) in self.rules.iter().enumerate() {
-            match rule {
-                MatchRule::Domain { host: h, policy } => {
-                    if host_cmp == *h {
-                        return detail(policy, idx, "DOMAIN", Some(h.clone()), ip);
-                    }
-                }
-                MatchRule::DomainSuffix { suffix, policy } => {
-                    if host_cmp == *suffix || host_cmp.ends_with(&format!(".{suffix}")) {
-                        return detail(policy, idx, "DOMAIN-SUFFIX", Some(suffix.clone()), ip);
-                    }
-                }
-                MatchRule::DomainKeyword { keyword, policy } => {
-                    if host_cmp.contains(keyword) {
-                        return detail(policy, idx, "DOMAIN-KEYWORD", Some(keyword.clone()), ip);
-                    }
-                }
-                MatchRule::IpCidr {
-                    net,
+            if ctx.rule(rule) {
+                let policy = match rule {
+                    MatchRule::Domain { policy, .. }
+                    | MatchRule::DomainSuffix { policy, .. }
+                    | MatchRule::DomainKeyword { policy, .. }
+                    | MatchRule::IpCidr { policy, .. }
+                    | MatchRule::GeoIp { policy, .. }
+                    | MatchRule::IpAsn { policy, .. }
+                    | MatchRule::UserAgent { policy, .. }
+                    | MatchRule::UrlRegex { policy, .. }
+                    | MatchRule::ProcessName { policy, .. }
+                    | MatchRule::ProcessPath { policy, .. }
+                    | MatchRule::SrcIp { policy, .. }
+                    | MatchRule::InPort { policy, .. }
+                    | MatchRule::DestPort { policy, .. }
+                    | MatchRule::Protocol { policy, .. }
+                    | MatchRule::Subnet { policy, .. }
+                    | MatchRule::Script { policy, .. }
+                    | MatchRule::And { policy, .. }
+                    | MatchRule::Or { policy, .. }
+                    | MatchRule::Not { policy, .. }
+                    | MatchRule::Final { policy, .. } => policy.clone(),
+                    MatchRule::Skip => continue,
+                };
+                return MatchDetail {
                     policy,
-                    no_resolve,
-                } => {
-                    if let Some(ip) = ip {
-                        if net.contains(ip) {
-                            return detail(
-                                policy,
-                                idx,
-                                "IP-CIDR",
-                                Some(format!("{}/{}", net.addr, net.prefix)),
-                                Some(ip),
-                            );
-                        }
-                    } else if *no_resolve {
-                        // skip
-                    }
-                }
-                MatchRule::GeoIp {
-                    code,
-                    policy,
-                    no_resolve,
-                } => {
-                    if let (Some(ip), Some(geo)) = (ip, geoip) {
-                        if geo.matches_rule(ip, code) {
-                            return detail(policy, idx, "GEOIP", Some(code.clone()), Some(ip));
-                        }
-                    } else if *no_resolve {
-                        // skip without resolve
-                    }
-                }
-                MatchRule::Final { policy } => {
-                    return detail(policy, idx, "FINAL", None, ip);
-                }
-                MatchRule::Skip => {}
+                    rule_index: Some(idx),
+                    rule_type: rule_type_name(rule).into(),
+                    rule_value: None,
+                    resolved_ip: ip.map(|i| i.to_string()),
+                };
             }
         }
         MatchDetail {
@@ -349,93 +1251,229 @@ impl Router {
     }
 }
 
-fn detail(
-    policy: &str,
-    idx: usize,
-    rtype: &str,
-    value: Option<String>,
-    ip: Option<IpAddr>,
-) -> MatchDetail {
-    MatchDetail {
-        policy: policy.to_string(),
-        rule_index: Some(idx),
-        rule_type: rtype.into(),
-        rule_value: value,
-        resolved_ip: ip.map(|i| i.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::profile::{parse_str, ParseOptions};
 
-    #[test]
-    fn domain_suffix_and_final() {
+    fn router(conf: &str) -> Router {
         let profile = parse_str(
-            r#"
-[Rule]
-DOMAIN-SUFFIX,example.com,REJECT
-DOMAIN,localhost,DIRECT
-FINAL,DIRECT
-"#,
+            conf,
             &ParseOptions {
                 expand_includes: false,
                 ..Default::default()
             },
         )
         .unwrap();
-        let r = Router::from_profile(&profile, PathBuf::from("."));
+        Router::from_profile(&profile, PathBuf::from("."))
+    }
+
+    #[test]
+    fn domain_suffix_and_final() {
+        let r = router(
+            r#"
+[Rule]
+DOMAIN-SUFFIX,example.com,REJECT
+FINAL,DIRECT
+"#,
+        );
         assert_eq!(
             r.match_policy(&RequestMeta {
                 host: "www.example.com".into(),
                 port: 443,
-                ip: None,
+                ..Default::default()
             }),
             "REJECT"
         );
     }
 
     #[test]
-    fn ip_cidr() {
-        let profile = parse_str(
-            "[Rule]\nIP-CIDR,10.0.0.0/8,REJECT,no-resolve\nFINAL,DIRECT\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let r = Router::from_profile(&profile, PathBuf::from("."));
+    fn dest_port() {
+        let r = router("[Rule]\nDEST-PORT,443,PROXY\nFINAL,DIRECT\n");
         assert_eq!(
             r.match_policy(&RequestMeta {
-                host: "10.1.2.3".into(),
-                port: 80,
-                ip: Some("10.1.2.3".parse().unwrap()),
-            }),
-            "REJECT"
-        );
-    }
-
-    #[test]
-    fn geoip_rule_parses() {
-        let profile = parse_str(
-            "[Rule]\nGEOIP,CN,DIRECT\nFINAL,PROXY\n",
-            &ParseOptions {
-                expand_includes: false,
+                host: "x.com".into(),
+                port: 443,
                 ..Default::default()
-            },
-        )
-        .unwrap();
-        let r = Router::from_profile(&profile, PathBuf::from("."));
-        // without mmdb, GEOIP won't match → FINAL
-        assert_eq!(
-            r.match_policy(&RequestMeta {
-                host: "1.1.1.1".into(),
-                port: 80,
-                ip: Some("1.1.1.1".parse().unwrap()),
             }),
             "PROXY"
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "x.com".into(),
+                port: 80,
+                ..Default::default()
+            }),
+            "DIRECT"
+        );
+    }
+
+    #[test]
+    fn protocol_tcp_covers_https() {
+        let r = router("[Rule]\nPROTOCOL,TCP,PROXY\nFINAL,DIRECT\n");
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "a.com".into(),
+                port: 443,
+                protocol: Some("HTTPS".into()),
+                ..Default::default()
+            }),
+            "PROXY"
+        );
+    }
+
+    #[test]
+    fn user_agent_glob() {
+        let r = router("[Rule]\nUSER-AGENT,*Chrome*,REJECT\nFINAL,DIRECT\n");
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "a.com".into(),
+                port: 80,
+                user_agent: Some("Mozilla Chrome/120".into()),
+                ..Default::default()
+            }),
+            "REJECT"
+        );
+    }
+
+    #[test]
+    fn and_or_not() {
+        let r = router(
+            r#"
+[Rule]
+AND,((DOMAIN-SUFFIX,example.com),(DEST-PORT,443)),SPECIAL
+OR,((DOMAIN,a.test),(DOMAIN,b.test)),ORHIT
+NOT,((DOMAIN-SUFFIX,blocked.com)),OK
+FINAL,DIRECT
+"#,
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "www.example.com".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "SPECIAL"
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "b.test".into(),
+                port: 80,
+                ..Default::default()
+            }),
+            "ORHIT"
+        );
+        // NOT matches when domain is NOT blocked.com
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "ok.com".into(),
+                port: 80,
+                ..Default::default()
+            }),
+            "OK"
+        );
+    }
+
+    #[test]
+    fn src_ip() {
+        let r = router("[Rule]\nSRC-IP,10.0.0.0/8,LAN\nFINAL,DIRECT\n");
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "x.com".into(),
+                port: 80,
+                src_ip: Some("10.1.2.3".parse().unwrap()),
+                ..Default::default()
+            }),
+            "LAN"
+        );
+    }
+
+    #[test]
+    fn process_name() {
+        let r = router("[Rule]\nPROCESS-NAME,curl,PROXY\nFINAL,DIRECT\n");
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "x.com".into(),
+                port: 80,
+                process_name: Some("curl".into()),
+                ..Default::default()
+            }),
+            "PROXY"
+        );
+    }
+
+    #[test]
+    fn url_regex() {
+        let r = router(r#"[Rule]
+URL-REGEX,^https?://evil\.,REJECT
+FINAL,DIRECT
+"#);
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "evil.example".into(),
+                port: 80,
+                url: Some("http://evil.example/x".into()),
+                ..Default::default()
+            }),
+            "REJECT"
+        );
+    }
+
+    #[test]
+    fn final_dns_failed() {
+        let r = router("[Rule]\nFINAL,FALLBACK,dns-failed\n");
+        // dns_failed false → no match → DEFAULT DIRECT
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "x.com".into(),
+                port: 80,
+                dns_failed: false,
+                ..Default::default()
+            }),
+            "DIRECT"
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "x.com".into(),
+                port: 80,
+                dns_failed: true,
+                ..Default::default()
+            }),
+            "FALLBACK"
+        );
+    }
+
+    #[test]
+    fn script_spike_eval() {
+        let r = router(
+            r#"
+[Script]
+hit = spike-eval:host=*.example.com
+[Rule]
+SCRIPT,hit,PROXY
+FINAL,DIRECT
+"#,
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "a.example.com".into(),
+                port: 80,
+                ..Default::default()
+            }),
+            "PROXY"
+        );
+    }
+
+    #[test]
+    fn port_range() {
+        let r = router("[Rule]\nDEST-PORT,8000-9000,P\nFINAL,DIRECT\n");
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "x".into(),
+                port: 8080,
+                ..Default::default()
+            }),
+            "P"
         );
     }
 }

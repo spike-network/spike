@@ -9,7 +9,7 @@
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
-use crate::runtime::inbound::{resolve_policy, InboundCtx};
+use crate::runtime::inbound::{base_meta, resolve_policy_meta, InboundCtx};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::ss::{self, Ss2022UdpSession, SsMethod};
 use crate::runtime::stats::ConnectionLog;
@@ -95,13 +95,12 @@ async fn handle_client_udp(
     sessions: &mut HashMap<SessionKey, SessionHandle>,
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
-    let policy = resolve_policy(
+    let policy = resolve_policy_meta(
         &ctx.general,
         &ctx.router,
         &ctx.dns,
         &ctx.geoip,
-        &host,
-        port,
+        base_meta(from, &host, port, "UDP"),
     )
     .await;
     let key = (from, policy.clone());

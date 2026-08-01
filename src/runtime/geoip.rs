@@ -74,6 +74,16 @@ impl GeoDb {
             None => false,
         }
     }
+
+    /// Autonomous System Number for `IP-ASN` rules (needs ASN-capable MMDB).
+    pub fn asn(&self, ip: IpAddr) -> Option<u32> {
+        let reader = self.reader.as_ref()?;
+        // GeoLite2-ASN or Country DB may not have ASN; try Asn type.
+        if let Ok(asn) = reader.lookup::<geoip2::Asn>(ip) {
+            return asn.autonomous_system_number.map(|n| n as u32);
+        }
+        None
+    }
 }
 
 fn is_privateish(ip: IpAddr) -> bool {

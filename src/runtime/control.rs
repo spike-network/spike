@@ -388,9 +388,15 @@ async fn handle_request(
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(443);
             let snap = plane.current();
+            let mut meta = crate::runtime::router::RequestMeta {
+                host: host.to_string(),
+                port,
+                protocol: Some("TCP".into()),
+                ..Default::default()
+            };
             let detail = snap
                 .router
-                .match_detail_async(host, port, Some(&snap.dns), Some(&snap.geoip))
+                .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
                 .await;
             (
                 200,
@@ -454,6 +460,20 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
         "IP-CIDR",
         "IP-CIDR6",
         "GEOIP",
+        "IP-ASN",
+        "USER-AGENT",
+        "URL-REGEX",
+        "PROCESS-NAME",
+        "PROCESS-PATH",
+        "SRC-IP",
+        "IN-PORT",
+        "DEST-PORT",
+        "PROTOCOL",
+        "SUBNET",
+        "SCRIPT",
+        "AND",
+        "OR",
+        "NOT",
         "FINAL",
         "RULE-SET",
         "DOMAIN-SET",
