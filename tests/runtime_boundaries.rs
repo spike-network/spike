@@ -1,0 +1,186 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+struct ChildGuard {
+    child: Child,
+    profile: PathBuf,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.profile);
+    }
+}
+
+fn reserve_ports(count: usize) -> Vec<u16> {
+    let listeners: Vec<_> = (0..count)
+        .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .collect();
+    listeners
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect()
+}
+
+fn temp_profile() -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "spike-runtime-boundaries-{}-{}.conf",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(
+        &path,
+        "[General]\nloglevel = error\n\
+         [Proxy Group]\nG = select, DIRECT, REJECT\n\
+         [Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    path
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+async fn wait_for_listener(port: u16) {
+    for _ in 0..100 {
+        if TcpStream::connect(loopback(port)).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("listener on port {port} did not become ready");
+}
+
+async fn read_to_end_with_timeout(stream: &mut TcpStream) -> Vec<u8> {
+    let mut response = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+        .await
+        .expect("response timed out");
+    if let Err(error) = result {
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    response
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_enforces_inbound_and_control_boundaries() {
+    let ports = reserve_ports(3);
+    let [http_port, socks_port, api_port] = ports.as_slice() else {
+        unreachable!();
+    };
+    let (http_port, socks_port, api_port) = (*http_port, *socks_port, *api_port);
+    let profile = temp_profile();
+    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "run",
+            "--file",
+            profile.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1",
+            "--http-port",
+            &http_port.to_string(),
+            "--socks-port",
+            &socks_port.to_string(),
+            "--api-port",
+            &api_port.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _child = ChildGuard { child, profile };
+
+    wait_for_listener(http_port).await;
+    wait_for_listener(socks_port).await;
+    wait_for_listener(api_port).await;
+
+    // A fixed HTTP listener must not silently become an unauthenticated SOCKS endpoint.
+    let mut http = TcpStream::connect(loopback(http_port)).await.unwrap();
+    http.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    http.shutdown().await.unwrap();
+    let response = read_to_end_with_timeout(&mut http).await;
+    assert_ne!(response.as_slice(), &[0x05, 0x00]);
+
+    // A fixed SOCKS listener must not sniff and accept HTTP.
+    let mut socks = TcpStream::connect(loopback(socks_port)).await.unwrap();
+    socks
+        .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .unwrap();
+    socks.shutdown().await.unwrap();
+    let response = read_to_end_with_timeout(&mut socks).await;
+    assert!(!response.starts_with(b"HTTP/1.1 200"));
+
+    // Fragmented control headers/body and Expect: 100-continue must be handled exactly.
+    let body = br#"{"group":"G","member":"REJECT"}"#;
+    let head = format!(
+        "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+        body.len()
+    );
+    let mut api = TcpStream::connect(loopback(api_port)).await.unwrap();
+    api.write_all(&head.as_bytes()[..19]).await.unwrap();
+    tokio::task::yield_now().await;
+    api.write_all(&head.as_bytes()[19..]).await.unwrap();
+    let mut interim = vec![0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    api.read_exact(&mut interim).await.unwrap();
+    assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    api.write_all(&body[..7]).await.unwrap();
+    tokio::task::yield_now().await;
+    api.write_all(&body[7..]).await.unwrap();
+    let response = read_to_end_with_timeout(&mut api).await;
+    let response = String::from_utf8(response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.contains(r#""member":"REJECT""#), "{response}");
+
+    // The second absolute-form request must not cross the first request's authority boundary.
+    let first_upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let first_port = first_upstream.local_addr().unwrap().port();
+    let second_upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let second_port = second_upstream.local_addr().unwrap().port();
+    let first_server = tokio::spawn(async move {
+        let (mut socket, _) = first_upstream.accept().await.unwrap();
+        let mut request = Vec::new();
+        socket.read_to_end(&mut request).await.unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            .await
+            .unwrap();
+        request
+    });
+
+    let mut proxy = TcpStream::connect(loopback(http_port)).await.unwrap();
+    let pipelined = format!(
+        "GET http://127.0.0.1:{first_port}/first HTTP/1.1\r\nHost: first.invalid\r\n\r\n\
+         GET http://127.0.0.1:{second_port}/second HTTP/1.1\r\nHost: second.invalid\r\n\r\n"
+    );
+    proxy.write_all(pipelined.as_bytes()).await.unwrap();
+    proxy.shutdown().await.unwrap();
+    let response = read_to_end_with_timeout(&mut proxy).await;
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+    let first_request = tokio::time::timeout(Duration::from_secs(3), first_server)
+        .await
+        .unwrap()
+        .unwrap();
+    let first_request = String::from_utf8(first_request).unwrap();
+    assert!(first_request.starts_with("GET /first HTTP/1.1\r\n"));
+    assert!(first_request.contains(&format!("Host: 127.0.0.1:{first_port}\r\n")));
+    assert!(!first_request.contains("/second"));
+    assert!(!first_request.contains("second.invalid"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), second_upstream.accept())
+            .await
+            .is_err()
+    );
+}
