@@ -7,9 +7,11 @@ use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
 use crate::runtime::router::Router;
+use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +30,15 @@ pub struct RuntimeSnapshot {
     pub loaded_at_unix: u64,
     /// hijack-dns listeners; aborted on reload when this snapshot is replaced.
     pub hijack: HijackServers,
+    pub(crate) selection_warnings: Vec<SelectionWarning>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SelectionWarning {
+    source: &'static str,
+    group: Option<String>,
+    member: Option<String>,
+    detail: String,
 }
 
 /// Handle shared by accept loops and control API.
@@ -35,8 +46,7 @@ pub struct ControlPlane {
     pub state: Arc<ArcSwap<RuntimeSnapshot>>,
     pub conn_log: Arc<ConnectionLog>,
     pub profile_path: PathBuf,
-    /// CLI select overrides re-applied after reload
-    pub initial_selects: Vec<(String, String)>,
+    selection_store: Arc<SelectionStore>,
     reload_lock: tokio::sync::Mutex<()>,
 }
 
@@ -45,13 +55,13 @@ impl ControlPlane {
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         conn_log: Arc<ConnectionLog>,
         profile_path: PathBuf,
-        initial_selects: Vec<(String, String)>,
+        selection_store: Arc<SelectionStore>,
     ) -> Self {
         Self {
             state,
             conn_log,
             profile_path,
-            initial_selects,
+            selection_store,
             reload_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -67,9 +77,13 @@ impl ControlPlane {
             .revision
             .checked_add(1)
             .context("runtime revision exhausted")?;
-        let snap =
-            load_snapshot_at_revision(&self.profile_path, self.initial_selects.clone(), revision)
-                .await?;
+        let snap = load_snapshot_at_revision(
+            &self.profile_path,
+            Vec::new(),
+            revision,
+            &self.selection_store,
+        )
+        .await?;
         let reload = crate::runtime::ControlReload {
             schema_version: crate::runtime::CONTROL_RELOAD_SCHEMA_VERSION,
             ok: true,
@@ -90,6 +104,7 @@ impl ControlPlane {
         // Abort previous hijack listeners so :53 can re-bind.
         let prev = self.state.swap(snap);
         prev.hijack.abort();
+        log_selection_warnings(&self.current());
         info!(
             revision = reload.revision,
             profile = %reload.profile,
@@ -106,20 +121,13 @@ impl ControlPlane {
         group: &str,
         member: &str,
     ) -> Result<crate::runtime::ControlGroupSelection> {
+        let _reload_guard = self.reload_lock.lock().await;
         let snap = self.state.load_full();
-        let definition = snap
-            .engine
-            .table()
-            .find_group(group)
-            .with_context(|| format!("unknown group `{group}`"))?;
-        let group = definition.name.clone();
-        let member = definition
-            .members
-            .iter()
-            .chain(definition.default_member.iter())
-            .find(|configured| configured.eq_ignore_ascii_case(member))
-            .cloned()
-            .with_context(|| format!("`{member}` is not a member of group `{group}`"))?;
+        let (group, member) = snap.engine.canonical_selection(group, member)?;
+        self.selection_store
+            .set(group.clone(), member.clone())
+            .await
+            .context("persist group selection")?;
         snap.engine.select_member(&group, &member).await?;
         Ok(crate::runtime::ControlGroupSelection {
             schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
@@ -226,14 +234,16 @@ impl ControlPlane {
 pub async fn load_snapshot(
     profile_path: &Path,
     selects: Vec<(String, String)>,
+    selection_store: &SelectionStore,
 ) -> Result<Arc<RuntimeSnapshot>> {
-    load_snapshot_at_revision(profile_path, selects, 1).await
+    load_snapshot_at_revision(profile_path, selects, 1, selection_store).await
 }
 
 async fn load_snapshot_at_revision(
     profile_path: &Path,
     selects: Vec<(String, String)>,
     revision: u64,
+    selection_store: &SelectionStore,
 ) -> Result<Arc<RuntimeSnapshot>> {
     let profile = parse_file(
         profile_path,
@@ -272,11 +282,6 @@ async fn load_snapshot_at_revision(
             ..Default::default()
         },
     );
-    for (g, m) in &selects {
-        if let Err(e) = engine.select_member(g, m).await {
-            warn!(group = %g, member = %m, error = %e, "select failed");
-        }
-    }
 
     let remote_opts = crate::runtime::remote_cache::RemoteCacheOptions {
         cache_dir: crate::runtime::remote_cache::default_cache_root(),
@@ -299,6 +304,10 @@ async fn load_snapshot_at_revision(
     )
     .await;
 
+    // Apply and persist selections only after every fallible snapshot dependency
+    // has loaded, so a failed reload cannot mutate the state used by the next one.
+    let selection_warnings = apply_group_selections(&engine, selection_store, selects).await;
+
     let loaded_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -314,7 +323,78 @@ async fn load_snapshot_at_revision(
         profile_path: profile_path.to_path_buf(),
         loaded_at_unix,
         hijack,
+        selection_warnings,
     }))
+}
+
+async fn apply_group_selections(
+    engine: &Arc<PolicyEngine>,
+    selection_store: &SelectionStore,
+    startup_selects: Vec<(String, String)>,
+) -> Vec<SelectionWarning> {
+    let mut warnings = Vec::new();
+    if let Some(detail) = selection_store.take_load_warning() {
+        warnings.push(SelectionWarning {
+            source: "state-file",
+            group: None,
+            member: None,
+            detail,
+        });
+    }
+
+    let persisted = selection_store.snapshot().await;
+    let mut valid = BTreeMap::new();
+    for (group, member) in &persisted {
+        match engine.select_member(group, member).await {
+            Ok((group, member)) => {
+                valid.insert(group, member);
+            }
+            Err(error) => warnings.push(SelectionWarning {
+                source: "persisted",
+                group: Some(group.clone()),
+                member: Some(member.clone()),
+                detail: error.to_string(),
+            }),
+        }
+    }
+
+    for (group, member) in startup_selects {
+        match engine.select_member(&group, &member).await {
+            Ok((group, member)) => {
+                valid.insert(group, member);
+            }
+            Err(error) => warnings.push(SelectionWarning {
+                source: "cli",
+                group: Some(group),
+                member: Some(member),
+                detail: error.to_string(),
+            }),
+        }
+    }
+
+    if valid != persisted
+        && let Err(error) = selection_store.replace(valid).await
+    {
+        warnings.push(SelectionWarning {
+            source: "state-write",
+            group: None,
+            member: None,
+            detail: error.to_string(),
+        });
+    }
+    warnings
+}
+
+pub(crate) fn log_selection_warnings(snapshot: &RuntimeSnapshot) {
+    for warning in &snapshot.selection_warnings {
+        warn!(
+            source = warning.source,
+            group = warning.group.as_deref().unwrap_or(""),
+            member = warning.member.as_deref().unwrap_or(""),
+            error = %warning.detail,
+            "group selection state ignored; using profile fallback"
+        );
+    }
 }
 
 fn ensure_policy_paths_complete(table: &PolicyTable, report: &PolicyPathReport) -> Result<()> {

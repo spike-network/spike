@@ -102,26 +102,39 @@ impl PolicyEngine {
         &self.table
     }
 
-    /// Manually select a configured member for a group.
-    pub async fn select_member(&self, group: &str, member: &str) -> Result<()> {
-        let g = self
+    pub(crate) fn canonical_selection(
+        &self,
+        group: &str,
+        member: &str,
+    ) -> Result<(String, String)> {
+        let group = self
             .table
             .find_group(group)
             .with_context(|| format!("unknown group `{group}`"))?;
-        let member = g
+        let member = group
             .members
             .iter()
-            .chain(g.default_member.iter())
+            .chain(group.default_member.iter())
             .find(|configured| configured.eq_ignore_ascii_case(member))
             .cloned()
-            .with_context(|| format!("`{member}` is not a member of group `{group}`"))?;
+            .with_context(|| format!("`{member}` is not a member of group `{}`", group.name))?;
+        Ok((group.name.clone(), member))
+    }
+
+    /// Manually select a configured member for a group.
+    pub async fn select_member(&self, group: &str, member: &str) -> Result<(String, String)> {
+        let (group, member) = self.canonical_selection(group, member)?;
         let mut st = self.state.write().await;
-        st.selected.insert(g.name.clone(), member.clone());
+        st.selected.insert(group.clone(), member.clone());
         // Also pin url-test winner if user forces
-        if g.kind == GroupKind::UrlTest {
-            st.url_test_winner.insert(g.name.clone(), member);
+        if self
+            .table
+            .find_group(&group)
+            .is_some_and(|group| group.kind == GroupKind::UrlTest)
+        {
+            st.url_test_winner.insert(group.clone(), member.clone());
         }
-        Ok(())
+        Ok((group, member))
     }
 
     pub async fn current_selection(&self, group: &str) -> Option<String> {

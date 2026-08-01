@@ -82,6 +82,7 @@ impl Drop for ProbeServer {
 struct RunningSpike {
     child: Child,
     profile: PathBuf,
+    state_root: PathBuf,
     base_url: String,
 }
 
@@ -104,6 +105,7 @@ impl RunningSpike {
                 .unwrap()
                 .as_nanos()
         ));
+        let state_root = profile.with_extension("state");
         std::fs::write(
             &profile,
             format!(
@@ -129,6 +131,7 @@ impl RunningSpike {
                 "--api-port",
                 &api_port.to_string(),
             ])
+            .env("XDG_STATE_HOME", &state_root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -138,6 +141,7 @@ impl RunningSpike {
         let mut runtime = Self {
             child,
             profile,
+            state_root,
             base_url: format!("http://{address}"),
         };
         for _ in 0..200 {
@@ -173,6 +177,7 @@ impl Drop for RunningSpike {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.profile);
+        let _ = std::fs::remove_dir_all(&self.state_root);
     }
 }
 

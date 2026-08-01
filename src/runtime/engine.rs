@@ -3,6 +3,7 @@
 use crate::runtime::control::{self, ControlPlane, RuntimeSnapshot};
 use crate::runtime::inbound;
 use crate::runtime::listen::ListenPlan;
+use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::{ProxyAuth, RuntimeLimits};
 use anyhow::{Context, Result};
@@ -55,7 +56,9 @@ struct DrainStats {
 pub async fn run(opts: RunOptions) -> Result<()> {
     opts.limits.validate()?;
     // Initial load (also sets up tracing)
-    let snap = control::load_snapshot(&opts.profile, opts.selects.clone()).await?;
+    let selection_store = SelectionStore::open(&opts.profile).await;
+    let snap =
+        control::load_snapshot(&opts.profile, opts.selects.clone(), &selection_store).await?;
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(snap.general.loglevel.env_filter()));
@@ -82,6 +85,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         log_format = ?opts.log_format,
         "general settings loaded"
     );
+    control::log_selection_warnings(&snap);
     snap.general.log_deferred();
     info!(
         revision = snap.revision,
@@ -116,7 +120,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         Arc::clone(&state),
         Arc::clone(&conn_log),
         opts.profile.clone(),
-        opts.selects.clone(),
+        selection_store,
     ));
 
     // Control API
