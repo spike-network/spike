@@ -90,6 +90,7 @@ arc-swap = "1"
 notify = "6"
 regex = "1"
 if-addrs = "0.13"
+libc = "0.2"
 
 [dev-dependencies]
 pretty_assertions = "1"

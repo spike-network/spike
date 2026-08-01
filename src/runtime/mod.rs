@@ -37,6 +37,7 @@ mod stats;
 mod stream;
 mod trojan;
 mod tuic;
+mod tun;
 pub(crate) mod udp_relay;
 mod vmess;
 mod ws;
@@ -83,3 +84,7 @@ pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use policy_path::PolicyPathLoadOptions;
 pub use remote_cache::redact_remote_url;
 pub use remote_include::{load_profile, load_profile_with_cache};
+pub use tun::{
+    DEFAULT_TUN_ADDRESS, DEFAULT_TUN_MTU, DEFAULT_TUN_NAME, TunDevice, TunDeviceConfig,
+    TunIpv4Address,
+};

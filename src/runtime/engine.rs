@@ -5,7 +5,7 @@ use crate::runtime::inbound;
 use crate::runtime::listen::ListenPlan;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
-use crate::runtime::{ProxyAuth, RuntimeDirectories, RuntimeLimits};
+use crate::runtime::{ProxyAuth, RuntimeDirectories, RuntimeLimits, TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use std::net::SocketAddr;
@@ -36,6 +36,8 @@ pub struct RunOptions {
     pub directories: RuntimeDirectories,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
     pub proxy_auth: Option<ProxyAuth>,
+    /// Optional Linux TUN interface held for the lifetime of the runtime.
+    pub tun: Option<TunDeviceConfig>,
     pub limits: RuntimeLimits,
     /// Initial select overrides: `GroupName=MemberName`
     pub selects: Vec<(String, String)>,
@@ -120,6 +122,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.socks_port,
         opts.api_port,
     );
+    // P2-02 owns only the device. No packet reader or route mutation is
+    // started until the following capture backlog items are implemented.
+    let _tun_device = opts.tun.clone().map(TunDevice::open).transpose()?;
 
     let conn_log = ConnectionLog::new(200);
     let state = Arc::new(ArcSwap::from(snap));

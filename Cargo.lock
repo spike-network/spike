@@ -1824,6 +1824,7 @@ dependencies = [
  "hmac",
  "http",
  "if-addrs",
+ "libc",
  "maxminddb",
  "md-5",
  "notify",

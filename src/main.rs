@@ -11,7 +11,8 @@ use spike_core::runtime::{
     DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
     DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides, DoctorOptions, DoctorReport,
     EffectiveConfigOptions, LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits,
-    doctor, effective_config, load_profile_with_cache, run as runtime_run,
+    TunDeviceConfig, TunIpv4Address, doctor, effective_config, load_profile_with_cache,
+    run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -193,6 +194,18 @@ enum Commands {
         /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
         #[arg(long, value_name = "USERNAME:PASSWORD")]
         proxy_auth: Option<ProxyAuth>,
+        /// Create or attach a Linux TUN device without installing routes
+        #[arg(long)]
+        tun: bool,
+        /// TUN interface name (default: spike0)
+        #[arg(long, value_name = "NAME", requires = "tun")]
+        tun_name: Option<String>,
+        /// TUN MTU (default: 1500)
+        #[arg(long, value_name = "BYTES", requires = "tun")]
+        tun_mtu: Option<u32>,
+        /// TUN IPv4 interface address (default: 198.18.0.1/15)
+        #[arg(long, value_name = "CIDR", requires = "tun")]
+        tun_address: Option<TunIpv4Address>,
         #[command(flatten)]
         limits: RuntimeLimitArgs,
         /// Select group member at start: `--select PROXY=HK` (repeatable)
@@ -775,11 +788,31 @@ fn run() -> Result<ExitCode> {
             api_port,
             log_format,
             proxy_auth,
+            tun,
+            tun_name,
+            tun_mtu,
+            tun_address,
             limits,
             selects,
         } => {
             // Tracing is initialised inside runtime after reading [General] loglevel.
             let parsed_selects = parse_selects(selects)?;
+            let tun = if tun {
+                let mut config = TunDeviceConfig::default();
+                if let Some(name) = tun_name {
+                    config.name = name;
+                }
+                if let Some(mtu) = tun_mtu {
+                    config.mtu = mtu;
+                }
+                if let Some(address) = tun_address {
+                    config.ipv4_address = address;
+                }
+                config.validate().map_err(anyhow::Error::msg)?;
+                Some(config)
+            } else {
+                None
+            };
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(runtime_run(RunOptions {
@@ -792,6 +825,7 @@ fn run() -> Result<ExitCode> {
                 log_format: log_format.into(),
                 directories,
                 proxy_auth,
+                tun,
                 limits: limits.into_limits()?,
                 selects: parsed_selects,
             }))?;

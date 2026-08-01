@@ -71,6 +71,79 @@ jobs:
           test "$("${extracted}/spike-v${version}-${target}/spike" --version)" = "spike ${version}"
           grep -Fx "commit=${commit}" "${extracted}/spike-v${version}-${target}/VERSION"
 
+  tun-device:
+    name: Privileged TUN device lifecycle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Verify runner TUN prerequisites
+        run: |
+          test -c /dev/net/tun
+          command -v ip
+          command -v jq
+
+      - name: Compile privileged test without running it in the host namespace
+        id: compile
+        shell: bash
+        run: |
+          test_binary="$({
+            cargo test --locked --test tun_device_linux --no-run --message-format=json
+          } | jq -er '
+            select(
+              .reason == "compiler-artifact"
+              and .target.name == "tun_device_linux"
+              and .profile.test == true
+              and .executable != null
+            )
+            | .executable
+          ' | tail -n 1)"
+          test -n "${test_binary}"
+          test -x "${test_binary}"
+          case "${test_binary}" in
+            "${GITHUB_WORKSPACE}"/target/*) ;;
+            *) echo "unexpected test binary: ${test_binary}" >&2; exit 1 ;;
+          esac
+          echo "test-binary=${test_binary}" >> "${GITHUB_OUTPUT}"
+
+      - name: Exercise TUN lifecycle in a disposable network namespace
+        shell: bash
+        env:
+          TEST_BINARY: ${{ steps.compile.outputs.test-binary }}
+        run: |
+          namespace="spike-tun-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ ! "${namespace}" =~ ^spike-tun-[0-9]+-[0-9]+$ ]]; then
+            echo "unsafe namespace name: ${namespace}" >&2
+            exit 1
+          fi
+          if sudo ip netns list | awk '{ print $1 }' | grep -Fxq "${namespace}"; then
+            echo "network namespace already exists: ${namespace}" >&2
+            exit 1
+          fi
+          namespace_created=0
+          cleanup() {
+            if [[ "${namespace_created}" == 1 ]] && \
+              sudo ip netns list | awk '{ print $1 }' | grep -Fxq "${namespace}"; then
+              sudo ip netns delete "${namespace}"
+            fi
+          }
+          trap cleanup EXIT
+          sudo ip netns add "${namespace}"
+          namespace_created=1
+          sudo ip netns exec "${namespace}" env \
+            SPIKE_PRIVILEGED_TESTS=1 \
+            "${TEST_BINARY}" \
+            --ignored --exact privileged_tun_device_lifecycle --nocapture
+
   container:
     name: Non-root read-only container
     runs-on: ubuntu-24.04
