@@ -671,33 +671,37 @@ async fn query_dot(addr: SocketAddr, sni: &str, query: &[u8], skip_cert: bool) -
     use rustls_pki_types::ServerName;
     use tokio_rustls::TlsConnector;
 
-    let tcp = tokio::net::TcpStream::connect(addr)
-        .await
-        .with_context(|| format!("DoT connect {addr}"))?;
-    let config = build_tls_client(skip_cert)?;
-    let connector = TlsConnector::from(config);
-    let name =
-        ServerName::try_from(sni.to_string()).map_err(|e| anyhow::anyhow!("DoT SNI: {e}"))?;
-    let mut tls = connector
-        .connect(name, tcp)
-        .await
-        .context("DoT handshake")?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .with_context(|| format!("DoT connect {addr}"))?;
+        let config = build_tls_client(skip_cert)?;
+        let connector = TlsConnector::from(config);
+        let name =
+            ServerName::try_from(sni.to_string()).map_err(|e| anyhow::anyhow!("DoT SNI: {e}"))?;
+        let mut tls = connector
+            .connect(name, tcp)
+            .await
+            .context("DoT handshake")?;
 
-    // DNS over TLS: 2-byte length prefix
-    let len = query.len() as u16;
-    tls.write_all(&len.to_be_bytes()).await?;
-    tls.write_all(query).await?;
-    tls.flush().await?;
+        // DNS over TLS: 2-byte length prefix
+        let len = query.len() as u16;
+        tls.write_all(&len.to_be_bytes()).await?;
+        tls.write_all(query).await?;
+        tls.flush().await?;
 
-    let mut len_buf = [0u8; 2];
-    tls.read_exact(&mut len_buf).await?;
-    let rlen = u16::from_be_bytes(len_buf) as usize;
-    if rlen > 65535 {
-        bail!("DoT response too large");
+        let mut len_buf = [0u8; 2];
+        tls.read_exact(&mut len_buf).await?;
+        let rlen = u16::from_be_bytes(len_buf) as usize;
+        let mut resp = vec![0u8; rlen];
+        tls.read_exact(&mut resp).await?;
+        Ok(resp)
+    })
+    .await;
+    match result {
+        Ok(inner) => inner,
+        Err(_) => bail!("DoT query to {addr} timed out"),
     }
-    let mut resp = vec![0u8; rlen];
-    tls.read_exact(&mut resp).await?;
-    Ok(resp)
 }
 
 fn build_tls_client(skip_cert: bool) -> Result<Arc<rustls::ClientConfig>> {
