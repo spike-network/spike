@@ -1,0 +1,2 @@
+#Type Path       Mode User Group Age Argument
+d     /etc/spike 0750 root spike -   -

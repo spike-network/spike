@@ -108,3 +108,104 @@ jobs:
       - name: Remove smoke-test container
         if: always()
         run: docker rm --force --volumes "${SPIKE_CONTAINER_NAME}" || true
+
+  systemd:
+    name: Hardened systemd service
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Install systemd packaging in the runner
+        run: |
+          sudo install -Dm0644 packaging/systemd/spike.sysusers /usr/local/lib/sysusers.d/spike.conf
+          sudo systemd-sysusers /usr/local/lib/sysusers.d/spike.conf
+          sudo install -Dm0644 packaging/systemd/spike.tmpfiles /usr/local/lib/tmpfiles.d/spike.conf
+          sudo systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/spike.conf
+          sudo install -Dm0755 target/release/spike /usr/local/bin/spike
+          sudo install -m0640 -o root -g spike testdata/fixtures/synthetic/run-mvp.conf /etc/spike/profile.conf
+          sudo install -Dm0644 packaging/systemd/spike.service /etc/systemd/system/spike.service
+          sudo systemctl daemon-reload
+
+      - name: Validate unit syntax and hardening
+        run: |
+          systemd-analyze verify --recursive-errors=yes /etc/systemd/system/spike.service
+          systemd-analyze security --offline=yes --threshold=5.0 --no-pager /etc/systemd/system/spike.service
+          test "$(stat -c '%a:%U:%G' /etc/spike)" = "750:root:spike"
+
+      - name: Exercise start, reload, restart, and stop
+        shell: bash
+        run: |
+          sudo systemctl enable --now spike.service
+          sudo systemctl is-enabled --quiet spike.service
+          sudo systemctl is-active --quiet spike.service
+
+          for _ in $(seq 1 40); do
+            if ss --listening --tcp --numeric 'sport = :6152' | grep -F '127.0.0.1:6152' > /dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          ss --listening --tcp --numeric 'sport = :6152' | grep -F '127.0.0.1:6152' > /dev/null
+
+          initial_pid="$(sudo systemctl show --property MainPID --value spike.service)"
+          test -n "${initial_pid}"
+          test "${initial_pid}" != "0"
+          test "$(ps -o user= -p "${initial_pid}" | xargs)" = "spike"
+          test "$(sudo awk '/^CapEff:/ { print $2 }' "/proc/${initial_pid}/status")" = "0000000000000000"
+          test "$(sudo stat -c '%a:%U:%G' /var/cache/spike)" = "700:spike:spike"
+          test "$(sudo stat -c '%a:%U:%G' /var/lib/spike)" = "700:spike:spike"
+          test "$(sudo stat -c '%a:%U:%G' /run/spike)" = "700:spike:spike"
+
+          sudo systemctl reload spike.service
+          test "$(sudo systemctl show --property MainPID --value spike.service)" = "${initial_pid}"
+          for _ in $(seq 1 40); do
+            if sudo journalctl --unit spike.service --no-pager --output cat | grep -F 'SIGHUP received' > /dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          sudo journalctl --unit spike.service --no-pager --output cat | grep -F 'SIGHUP received' > /dev/null
+
+          sudo systemctl restart spike.service
+          restarted_pid="$(sudo systemctl show --property MainPID --value spike.service)"
+          test -n "${restarted_pid}"
+          test "${restarted_pid}" != "0"
+          test "${restarted_pid}" != "${initial_pid}"
+          sudo systemctl is-active --quiet spike.service
+
+          sudo kill -KILL "${restarted_pid}"
+          for _ in $(seq 1 40); do
+            recovered_pid="$(sudo systemctl show --property MainPID --value spike.service)"
+            if [[ "${recovered_pid}" != "0" && "${recovered_pid}" != "${restarted_pid}" ]]; then
+              break
+            fi
+            sleep 0.25
+          done
+          test "${recovered_pid}" != "0"
+          test "${recovered_pid}" != "${restarted_pid}"
+          sudo systemctl is-active --quiet spike.service
+
+          sudo systemctl stop spike.service
+          ! sudo systemctl is-active --quiet spike.service
+          test ! -e /run/spike
+          test -d /var/cache/spike
+          test -d /var/lib/spike
+
+      - name: Show service logs and disable test unit
+        if: always()
+        run: |
+          sudo systemctl status spike.service --no-pager || true
+          sudo journalctl --unit spike.service --no-pager || true
+          sudo systemctl disable --now spike.service || true
