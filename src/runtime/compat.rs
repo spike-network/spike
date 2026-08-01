@@ -139,9 +139,9 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("skip-proxy", CapabilityStatus::Active),
     registered("exclude-simple-hostnames", CapabilityStatus::Active),
     registered("bypass-system", CapabilityStatus::ParseOnly),
-    registered("bypass-tun", CapabilityStatus::ParseOnly),
-    registered("tun-excluded-routes", CapabilityStatus::ParseOnly),
-    registered("tun-included-routes", CapabilityStatus::ParseOnly),
+    registered("bypass-tun", CapabilityStatus::Partial),
+    registered("tun-excluded-routes", CapabilityStatus::Partial),
+    registered("tun-included-routes", CapabilityStatus::Partial),
     registered("replica", CapabilityStatus::ParseOnly),
     registered("force-http-engine-hosts", CapabilityStatus::Partial),
     registered("always-raw-tcp-hosts", CapabilityStatus::Partial),
@@ -501,8 +501,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "Linux TUN is opt-in and does not manage routes; tproxy, gateway, and MITM are absent"
-                .into(),
+            "Linux TUN route management requires --tun-auto-route; loop exclusion, tproxy, gateway, and MITM are absent".into(),
         ],
     }
 }
@@ -792,13 +791,14 @@ fn general_key_classification(name: &str) -> Classification {
                 "only affects the existing explicit HTTP path without TUN or MITM semantics",
             )
         }
+        "bypass-tun" | "tun-excluded-routes" | "tun-included-routes" => classified(
+            CapabilityStatus::Partial,
+            "applies to IPv4 policy routes only when run uses --tun-auto-route",
+        ),
         "encrypted-dns-follow-outbound-mode"
         | "block-quic"
         | "udp-policy-not-supported-behaviour"
         | "proxy-test-udp"
-        | "bypass-tun"
-        | "tun-excluded-routes"
-        | "tun-included-routes"
         | "replica"
         | "http-api-tls"
         | "ipv6-vif"
@@ -1009,5 +1009,30 @@ enabled = true
         assert_eq!(proxy.name, "ss");
         assert_eq!(proxy.status, CapabilityStatus::Unsupported);
         assert!(proxy.reason.contains("unsupported shadowsocks method"));
+    }
+
+    #[test]
+    fn tun_route_keys_are_partial_for_opt_in_ipv4_routing() {
+        let profile = parse_str(
+            "[General]\n\
+             bypass-tun = 10.0.0.0/8\n\
+             tun-excluded-routes = 192.168.0.0/16\n\
+             tun-included-routes = 192.168.1.0/24\n\
+             ipv6-vif = off\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        for key in ["bypass-tun", "tun-excluded-routes", "tun-included-routes"] {
+            let finding = findings.iter().find(|finding| finding.name == key).unwrap();
+            assert_eq!(finding.status, CapabilityStatus::Partial);
+            assert!(finding.reason.contains("--tun-auto-route"));
+        }
+        let ipv6 = findings
+            .iter()
+            .find(|finding| finding.name == "ipv6-vif")
+            .unwrap();
+        assert_eq!(ipv6.status, CapabilityStatus::ParseOnly);
     }
 }

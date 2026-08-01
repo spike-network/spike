@@ -2,17 +2,20 @@
 
 use crate::runtime::control::{self, ControlPlane, RuntimeSnapshot};
 use crate::runtime::inbound;
+use crate::runtime::linux_route::LinuxRouteManager;
 use crate::runtime::listen::ListenPlan;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
 use crate::runtime::tun_udp::TunUdpRuntime;
-use crate::runtime::{ProxyAuth, RuntimeDirectories, RuntimeLimits, TunDevice, TunDeviceConfig};
+use crate::runtime::{
+    LinuxRouteConfig, ProxyAuth, RuntimeDirectories, RuntimeLimits, TunDevice, TunDeviceConfig,
+};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::OwnedSemaphorePermit;
@@ -40,6 +43,8 @@ pub struct RunOptions {
     pub proxy_auth: Option<ProxyAuth>,
     /// Optional Linux TUN interface and IPv4 TCP/UDP forwarding loop.
     pub tun: Option<TunDeviceConfig>,
+    /// Optional transactional Linux policy-route lifecycle for the TUN.
+    pub routes: Option<LinuxRouteConfig>,
     pub limits: RuntimeLimits,
     /// Initial select overrides: `GroupName=MemberName`
     pub selects: Vec<(String, String)>,
@@ -56,6 +61,44 @@ struct AcceptedConnection {
 struct DrainStats {
     drained: usize,
     aborted: usize,
+}
+
+struct LinuxRouteCleanup {
+    manager: Option<Arc<StdMutex<LinuxRouteManager>>>,
+}
+
+impl LinuxRouteCleanup {
+    fn new(manager: Option<Arc<StdMutex<LinuxRouteManager>>>) -> Self {
+        Self { manager }
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        let Some(manager) = self.manager.as_ref() else {
+            return Ok(());
+        };
+        manager
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Linux route manager lock is poisoned"))?
+            .rollback()?;
+        self.manager = None;
+        Ok(())
+    }
+}
+
+impl Drop for LinuxRouteCleanup {
+    fn drop(&mut self) {
+        let Some(manager) = self.manager.take() else {
+            return;
+        };
+        match manager.lock() {
+            Ok(mut manager) => {
+                if let Err(error) = manager.rollback() {
+                    error!(error = %error, "best-effort Linux route rollback failed");
+                }
+            }
+            Err(_) => error!("best-effort Linux route rollback skipped: manager lock is poisoned"),
+        }
+    }
 }
 
 pub async fn run(opts: RunOptions) -> Result<()> {
@@ -104,7 +147,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         "runtime directories ready"
     );
     control::log_selection_warnings(&snap);
-    snap.general.log_deferred();
+    snap.general.log_deferred(opts.routes.is_some());
     info!(
         revision = snap.revision,
         groups = snap.engine.table().groups.len(),
@@ -126,13 +169,6 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     );
     let conn_log = ConnectionLog::new(200);
     let state = Arc::new(ArcSwap::from(snap));
-    let plane = Arc::new(ControlPlane::new(
-        Arc::clone(&state),
-        Arc::clone(&conn_log),
-        opts.profile.clone(),
-        opts.directories.clone(),
-        selection_store,
-    ));
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
     let mut tun_runtime = opts
         .tun
@@ -151,6 +187,26 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         )),
         None => None,
     };
+    let linux_routes = match (opts.routes, opts.tun.clone()) {
+        (Some(config), Some(tun)) => Some(Arc::new(StdMutex::new(LinuxRouteManager::activate(
+            &opts.profile,
+            &opts.directories.state_dir,
+            &state.load().profile,
+            tun,
+            config,
+        )?))),
+        (Some(_), None) => anyhow::bail!("TUN auto-route requires --tun"),
+        (None, _) => None,
+    };
+    let mut linux_route_cleanup = LinuxRouteCleanup::new(linux_routes.clone());
+    let plane = Arc::new(ControlPlane::new(
+        Arc::clone(&state),
+        Arc::clone(&conn_log),
+        opts.profile.clone(),
+        opts.directories.clone(),
+        selection_store,
+        linux_routes,
+    ));
 
     {
         let plane_refresh = Arc::clone(&plane);
@@ -333,6 +389,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     };
 
     info!(signal, "shutdown signal received; stopping listeners");
+    let route_rollback = linux_route_cleanup.rollback();
     if let Some(runtime) = tun_runtime.as_mut() {
         runtime.stop_accepting().await?;
     }
@@ -381,6 +438,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     if let Some(runtime) = tun_runtime {
         runtime.shutdown().await?;
     }
+    route_rollback?;
     Ok(())
 }
 

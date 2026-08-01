@@ -623,7 +623,7 @@ impl GeneralSettings {
     }
 
     /// Log which deferred / platform-noop options were seen (startup).
-    pub fn log_deferred(&self) {
+    pub fn log_deferred(&self, tun_routes_active: bool) {
         if !self.platform_noop_keys.is_empty() {
             tracing::info!(
                 keys = ?self.platform_noop_keys,
@@ -641,9 +641,10 @@ impl GeneralSettings {
             deferred.push("proxy-test-udp");
         }
         // dns-server / encrypted-dns / always-real-ip / hijack-dns / geoip are active
-        if self.bypass_tun.is_some()
-            || self.tun_excluded_routes.is_some()
-            || self.tun_included_routes.is_some()
+        if !tun_routes_active
+            && (self.bypass_tun.is_some()
+                || self.tun_excluded_routes.is_some()
+                || self.tun_included_routes.is_some())
         {
             deferred.push("tun-routes");
         }

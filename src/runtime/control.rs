@@ -5,6 +5,7 @@ use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::linux_route::LinuxRouteManager;
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
 use crate::runtime::provider_refresh::{
     ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL, retry_backoff,
@@ -17,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{error, info, warn};
@@ -57,6 +58,7 @@ pub struct ControlPlane {
     provider_refresh_state: ProviderRefreshState,
     provider_refresh_notify: tokio::sync::Notify,
     reload_lock: tokio::sync::Mutex<()>,
+    linux_routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
 }
 
 impl ControlPlane {
@@ -66,6 +68,7 @@ impl ControlPlane {
         profile_path: PathBuf,
         directories: crate::runtime::RuntimeDirectories,
         selection_store: Arc<SelectionStore>,
+        linux_routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
     ) -> Self {
         let provider_refresh = state.load().provider_refresh;
         Self {
@@ -77,6 +80,7 @@ impl ControlPlane {
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
             provider_refresh_notify: tokio::sync::Notify::new(),
             reload_lock: tokio::sync::Mutex::new(()),
+            linux_routes,
         }
     }
 
@@ -135,6 +139,13 @@ impl ControlPlane {
             leaves: snap.engine.table().leaves.len(),
             rules: snap.router.rule_count(),
         };
+        if let Some(routes) = &self.linux_routes {
+            routes
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Linux route manager lock is poisoned"))?
+                .reconcile(&snap.profile)
+                .context("apply reloaded Linux route plan")?;
+        }
         // Abort previous hijack listeners so :53 can re-bind.
         let prev = self.state.swap(snap);
         prev.hijack.abort();

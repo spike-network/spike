@@ -20,6 +20,7 @@ mod h2_connect;
 pub(crate) mod hysteria2;
 mod inbound;
 mod limits;
+mod linux_route;
 mod listen;
 mod outbound;
 mod policy;
@@ -81,6 +82,7 @@ pub use limits::{
     DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, MAX_CONFIGURED_CONNECTIONS,
     MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
 };
+pub use linux_route::{DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE, LinuxRouteConfig};
 pub use listen::ListenPlan;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use policy_path::PolicyPathLoadOptions;

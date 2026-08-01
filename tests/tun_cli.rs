@@ -66,6 +66,23 @@ fn tun_device_options_require_tun_mode() {
 }
 
 #[test]
+fn tun_route_options_require_explicit_auto_route_mode() {
+    let root = TempRoot::new();
+    let output = root
+        .command()
+        .args(["run", "--file"])
+        .arg(root.profile())
+        .args(["--tun", "--tun-route-table", "22000"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--tun-route-table"), "{stderr}");
+    assert!(stderr.contains("--tun-auto-route"), "{stderr}");
+}
+
+#[test]
 fn invalid_tun_config_fails_before_device_access() {
     let root = TempRoot::new();
     let output = root
@@ -96,7 +113,10 @@ fn run_help_documents_device_only_tun_options() {
         "--tun-name <NAME>",
         "--tun-mtu <BYTES>",
         "--tun-address <CIDR>",
-        "without installing routes",
+        "--tun-auto-route",
+        "--tun-route-table <TABLE>",
+        "--tun-route-priority <PRIORITY>",
+        "Transactionally install",
     ] {
         assert!(
             stdout.contains(expected),

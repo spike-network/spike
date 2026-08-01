@@ -142,7 +142,7 @@ impl TunDevice {
                 mtu = config.mtu,
                 address = %config.ipv4_address,
                 created,
-                "Linux TUN device ready; route management remains disabled"
+                "Linux TUN device ready"
             );
             Ok(Self {
                 config,

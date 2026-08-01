@@ -7,12 +7,12 @@ use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CapturePlanReport, CompatReport,
     ControlApiClient, ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections,
     ControlDnsFlush, ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
-    ControlGroups, ControlReload, ControlStatus, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
-    DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides, DoctorOptions, DoctorReport,
-    EffectiveConfigOptions, LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits,
-    TunDeviceConfig, TunIpv4Address, doctor, effective_config, load_profile_with_cache,
-    run as runtime_run,
+    ControlGroups, ControlReload, ControlStatus, DEFAULT_LINUX_ROUTE_PRIORITY,
+    DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
+    DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+    DirectoryOverrides, DoctorOptions, DoctorReport, EffectiveConfigOptions, LinuxRouteConfig,
+    LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
+    TunIpv4Address, doctor, effective_config, load_profile_with_cache, run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -194,7 +194,7 @@ enum Commands {
         /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
         #[arg(long, value_name = "USERNAME:PASSWORD")]
         proxy_auth: Option<ProxyAuth>,
-        /// Create or attach a Linux TUN device without installing routes
+        /// Create or attach a Linux TUN device
         #[arg(long)]
         tun: bool,
         /// TUN interface name (default: spike0)
@@ -206,6 +206,15 @@ enum Commands {
         /// TUN IPv4 interface address (default: 198.18.0.1/15)
         #[arg(long, value_name = "CIDR", requires = "tun")]
         tun_address: Option<TunIpv4Address>,
+        /// Transactionally install the capture plan in a dedicated Linux route table
+        #[arg(long, requires = "tun")]
+        tun_auto_route: bool,
+        /// Dedicated Linux route table used by --tun-auto-route
+        #[arg(long, value_name = "TABLE", requires = "tun_auto_route")]
+        tun_route_table: Option<u32>,
+        /// First Linux policy-rule priority used by --tun-auto-route
+        #[arg(long, value_name = "PRIORITY", requires = "tun_auto_route")]
+        tun_route_priority: Option<u32>,
         #[command(flatten)]
         limits: RuntimeLimitArgs,
         /// Select group member at start: `--select PROXY=HK` (repeatable)
@@ -792,6 +801,9 @@ fn run() -> Result<ExitCode> {
             tun_name,
             tun_mtu,
             tun_address,
+            tun_auto_route,
+            tun_route_table,
+            tun_route_priority,
             limits,
             selects,
         } => {
@@ -813,6 +825,16 @@ fn run() -> Result<ExitCode> {
             } else {
                 None
             };
+            let routes = tun_auto_route
+                .then(|| LinuxRouteConfig {
+                    table: tun_route_table.unwrap_or(DEFAULT_LINUX_ROUTE_TABLE),
+                    priority: tun_route_priority.unwrap_or(DEFAULT_LINUX_ROUTE_PRIORITY),
+                })
+                .map(|config| {
+                    config.validate()?;
+                    Ok::<_, anyhow::Error>(config)
+                })
+                .transpose()?;
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(runtime_run(RunOptions {
@@ -826,6 +848,7 @@ fn run() -> Result<ExitCode> {
                 directories,
                 proxy_auth,
                 tun,
+                routes,
                 limits: limits.into_limits()?,
                 selects: parsed_selects,
             }))?;
