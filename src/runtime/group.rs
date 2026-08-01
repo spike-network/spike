@@ -224,10 +224,10 @@ impl PolicyEngine {
                         order.push(m.clone());
                     }
                 }
-                if let Some(d) = &group.default_member {
-                    if !order.iter().any(|m| m.eq_ignore_ascii_case(d)) {
-                        order.push(d.clone());
-                    }
+                if let Some(d) = &group.default_member
+                    && !order.iter().any(|m| m.eq_ignore_ascii_case(d))
+                {
+                    order.push(d.clone());
                 }
                 debug!(group = %group.name, ?order, "group select/other try order");
                 let mut last_err = None;
@@ -379,10 +379,10 @@ impl PolicyEngine {
         }
         // Prefer known-alive in list order, then retry dead
         alive.extend(dead);
-        if alive.is_empty() {
-            if let Some(d) = &group.default_member {
-                alive.push(d.clone());
-            }
+        if alive.is_empty()
+            && let Some(d) = &group.default_member
+        {
+            alive.push(d.clone());
         }
         alive
     }
@@ -406,23 +406,21 @@ impl PolicyEngine {
             }
         }
         // sticky winner within tolerance
-        if let Some((_, best)) = good.iter().min_by_key(|(_, r)| *r).cloned() {
-            if let Some(cur) = st.url_test_winner.get(&group.name) {
-                if let Some((_, cur_rtt)) = good.iter().find(|(m, _)| m == cur) {
-                    if *cur_rtt <= best.saturating_add(group.tolerance_ms) {
-                        let mut out = vec![cur.clone()];
-                        good.sort_by_key(|(_, r)| *r);
-                        for (m, _) in &good {
-                            if m != cur {
-                                out.push(m.clone());
-                            }
-                        }
-                        out.extend(unknown);
-                        out.extend(cooling);
-                        return out;
-                    }
+        if let Some((_, best)) = good.iter().min_by_key(|(_, r)| *r).cloned()
+            && let Some(cur) = st.url_test_winner.get(&group.name)
+            && let Some((_, cur_rtt)) = good.iter().find(|(m, _)| m == cur)
+            && *cur_rtt <= best.saturating_add(group.tolerance_ms)
+        {
+            let mut out = vec![cur.clone()];
+            good.sort_by_key(|(_, r)| *r);
+            for (m, _) in &good {
+                if m != cur {
+                    out.push(m.clone());
                 }
             }
+            out.extend(unknown);
+            out.extend(cooling);
+            return out;
         }
         drop(st);
         good.sort_by_key(|(_, r)| *r);
@@ -451,10 +449,10 @@ impl PolicyEngine {
         if group.persistent {
             let sticky_key = format!("{}\\0{}", group.name, host.to_ascii_lowercase());
             let st = self.state.read().await;
-            if let Some(m) = st.sticky.get(&sticky_key) {
-                if pool.iter().any(|p| p.eq_ignore_ascii_case(m)) {
-                    return m.clone();
-                }
+            if let Some(m) = st.sticky.get(&sticky_key)
+                && pool.iter().any(|p| p.eq_ignore_ascii_case(m))
+            {
+                return m.clone();
             }
             drop(st);
             // hash host into pool
@@ -651,22 +649,21 @@ async fn probe_outbound(ob: &Outbound, test_url: &str) -> Result<()> {
         sni,
         skip_cert_verify,
     } = ob
+        && !is_https_url
     {
-        if !is_https_url {
-            return probe_http_proxy_absolute(
-                server,
-                *pport,
-                username.as_deref(),
-                password.as_deref(),
-                *tls,
-                sni.as_deref(),
-                *skip_cert_verify,
-                test_url,
-                &host,
-                &path,
-            )
-            .await;
-        }
+        return probe_http_proxy_absolute(
+            server,
+            *pport,
+            username.as_deref(),
+            password.as_deref(),
+            *tls,
+            sni.as_deref(),
+            *skip_cert_verify,
+            test_url,
+            &host,
+            &path,
+        )
+        .await;
     }
     let mut stream = outbound::dial(ob, &host, port, outbound::DialOptions::default()).await?;
     let req = format!(
@@ -748,15 +745,15 @@ fn parse_http_url_ex(url: &str) -> Result<(String, u16, String, bool)> {
         None => (rest, "/"),
     };
     let default_port = if is_https { 443 } else { 80 };
-    if let Some((h, p)) = hostport.rsplit_once(':') {
-        if p.chars().all(|c| c.is_ascii_digit()) {
-            return Ok((
-                h.to_string(),
-                p.parse().unwrap_or(default_port),
-                path.to_string(),
-                is_https,
-            ));
-        }
+    if let Some((h, p)) = hostport.rsplit_once(':')
+        && p.chars().all(|c| c.is_ascii_digit())
+    {
+        return Ok((
+            h.to_string(),
+            p.parse().unwrap_or(default_port),
+            path.to_string(),
+            is_https,
+        ));
     }
     Ok((
         hostport.to_string(),

@@ -149,24 +149,25 @@ impl ListenPlan {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut push = |host: &str, port: u16, kind: &'static str| {
-            if let Ok(a) = format!("{host}:{port}").parse::<SocketAddr>() {
-                if seen.insert(a) {
-                    out.push((a, kind));
-                }
+            if let Ok(a) = format!("{host}:{port}").parse::<SocketAddr>()
+                && seen.insert(a)
+            {
+                out.push((a, kind));
             }
         };
         if let Some(p) = self.mixed_port {
             push(&self.host, p, "mixed");
         }
-        if let Some(p) = self.http_port {
-            if self.mixed_port != Some(p) {
-                push(&self.host, p, "http");
-            }
+        if let Some(p) = self.http_port
+            && self.mixed_port != Some(p)
+        {
+            push(&self.host, p, "http");
         }
-        if let Some(p) = self.socks_port {
-            if self.mixed_port != Some(p) && self.http_port != Some(p) {
-                push(&self.host, p, "socks");
-            }
+        if let Some(p) = self.socks_port
+            && self.mixed_port != Some(p)
+            && self.http_port != Some(p)
+        {
+            push(&self.host, p, "socks");
         }
         // Wi‑Fi / LAN share always binds 0.0.0.0 so other devices can reach us.
         if let Some(p) = self.wifi_http_port {
@@ -181,10 +182,10 @@ impl ListenPlan {
 
 fn split_listen(v: &str) -> Option<(String, u16)> {
     // host:port or 0.0.0.0:6152
-    if let Some((h, p)) = v.rsplit_once(':') {
-        if let Ok(port) = p.parse() {
-            return Some((h.to_string(), port));
-        }
+    if let Some((h, p)) = v.rsplit_once(':')
+        && let Ok(port) = p.parse()
+    {
+        return Some((h.to_string(), port));
     }
     None
 }

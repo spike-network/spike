@@ -121,18 +121,19 @@ async fn get_or_create_session(
         list.retain(|w| w.strong_count() > 0);
         // Prefer newest session with free capacity
         for w in list.iter().rev() {
-            if let Some(s) = w.upgrade() {
-                if s.alive() && s.stream_count() < MAX_STREAMS_PER_SESSION {
-                    return Ok(s);
-                }
+            if let Some(s) = w.upgrade()
+                && s.alive()
+                && s.stream_count() < MAX_STREAMS_PER_SESSION
+            {
+                return Ok(s);
             }
         }
         if list.len() >= MAX_SESSIONS_PER_KEY {
             for w in list.iter().rev() {
-                if let Some(s) = w.upgrade() {
-                    if s.alive() {
-                        return Ok(s);
-                    }
+                if let Some(s) = w.upgrade()
+                    && s.alive()
+                {
+                    return Ok(s);
                 }
             }
         }
@@ -408,16 +409,16 @@ fn dispatch(
             bail!("anytls alert: {msg}");
         }
         CMD_SYNACK => {
-            if let Ok(mut p) = pending.lock() {
-                if let Some(pend) = p.remove(&sid) {
-                    if data.is_empty() {
-                        let _ = pend.tx.send(Ok(()));
-                    } else {
-                        let _ = pend.tx.send(Err(anyhow::anyhow!(
-                            "anytls SYNACK error: {}",
-                            String::from_utf8_lossy(&data)
-                        )));
-                    }
+            if let Ok(mut p) = pending.lock()
+                && let Some(pend) = p.remove(&sid)
+            {
+                if data.is_empty() {
+                    let _ = pend.tx.send(Ok(()));
+                } else {
+                    let _ = pend.tx.send(Err(anyhow::anyhow!(
+                        "anytls SYNACK error: {}",
+                        String::from_utf8_lossy(&data)
+                    )));
                 }
             }
             Ok(())
@@ -425,23 +426,23 @@ fn dispatch(
         CMD_SETTINGS | CMD_SERVER_SETTINGS => Ok(()),
         CMD_PSH => {
             // Early data can substitute for SYNACK on v1 servers
-            if let Ok(mut p) = pending.lock() {
-                if let Some(pend) = p.remove(&sid) {
-                    let _ = pend.tx.send(Ok(()));
-                }
+            if let Ok(mut p) = pending.lock()
+                && let Some(pend) = p.remove(&sid)
+            {
+                let _ = pend.tx.send(Ok(()));
             }
-            if let Ok(s) = streams.lock() {
-                if let Some(ent) = s.get(&sid) {
-                    let _ = ent.tx.send(StreamMsg::Data(data));
-                }
+            if let Ok(s) = streams.lock()
+                && let Some(ent) = s.get(&sid)
+            {
+                let _ = ent.tx.send(StreamMsg::Data(data));
             }
             Ok(())
         }
         CMD_FIN => {
-            if let Ok(s) = streams.lock() {
-                if let Some(ent) = s.get(&sid) {
-                    let _ = ent.tx.send(StreamMsg::Fin);
-                }
+            if let Ok(s) = streams.lock()
+                && let Some(ent) = s.get(&sid)
+            {
+                let _ = ent.tx.send(StreamMsg::Fin);
             }
             Ok(())
         }

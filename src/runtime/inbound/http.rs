@@ -44,26 +44,26 @@ pub async fn handle_http(
 
     // Collect remaining header lines (need auth check before consuming).
     let header_lines: Vec<&str> = lines.collect();
-    if let Some((user, pass)) = &ctx.http_proxy_auth {
-        if !proxy_basic_ok(&header_lines, user, pass) {
-            client
-                .write_all(
-                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+    if let Some((user, pass)) = &ctx.http_proxy_auth
+        && !proxy_basic_ok(&header_lines, user, pass)
+    {
+        client
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
 Proxy-Authenticate: Basic realm=\"spike\"\r\n\
 Content-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await?;
-            return Ok(());
-        }
+            )
+            .await?;
+        return Ok(());
     }
     if method == "CONNECT" {
         let (host, port) = split_host_port(&target, 443)?;
         let mut meta = base_meta(peer, &host, port, "HTTPS");
         for line in &header_lines {
-            if let Some(rest) = line.split_once(':') {
-                if rest.0.eq_ignore_ascii_case("user-agent") {
-                    meta.user_agent = Some(rest.1.trim().to_string());
-                }
+            if let Some(rest) = line.split_once(':')
+                && rest.0.eq_ignore_ascii_case("user-agent")
+            {
+                meta.user_agent = Some(rest.1.trim().to_string());
             }
         }
         let policy_name =
@@ -129,10 +129,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     );
     meta.url = Some(target.clone());
     for line in header_text.split("\r\n").skip(1) {
-        if let Some(rest) = line.split_once(':') {
-            if rest.0.eq_ignore_ascii_case("user-agent") {
-                meta.user_agent = Some(rest.1.trim().to_string());
-            }
+        if let Some(rest) = line.split_once(':')
+            && rest.0.eq_ignore_ascii_case("user-agent")
+        {
+            meta.user_agent = Some(rest.1.trim().to_string());
         }
     }
     let policy_name =
@@ -262,10 +262,10 @@ fn proxy_basic_ok(headers: &[&str], user: &str, pass: &str) -> bool {
         else {
             continue;
         };
-        if let Ok(decoded) = b64_decode_std(b64.trim()) {
-            if let Some((u, p)) = decoded.split_once(':') {
-                return u == user && p == pass;
-            }
+        if let Ok(decoded) = b64_decode_std(b64.trim())
+            && let Some((u, p)) = decoded.split_once(':')
+        {
+            return u == user && p == pass;
         }
     }
     false
@@ -346,21 +346,22 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn split_host_port(target: &str, default_port: u16) -> Result<(String, u16)> {
-    if let Some(rest) = target.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            let host = rest[..end].to_string();
-            let port = if rest[end + 1..].starts_with(':') {
-                rest[end + 2..].parse().unwrap_or(default_port)
-            } else {
-                default_port
-            };
-            return Ok((host, port));
-        }
+    if let Some(rest) = target.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let host = rest[..end].to_string();
+        let port = if rest[end + 1..].starts_with(':') {
+            rest[end + 2..].parse().unwrap_or(default_port)
+        } else {
+            default_port
+        };
+        return Ok((host, port));
     }
-    if let Some((h, p)) = target.rsplit_once(':') {
-        if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
-            return Ok((h.to_string(), p.parse().unwrap_or(default_port)));
-        }
+    if let Some((h, p)) = target.rsplit_once(':')
+        && !h.is_empty()
+        && p.chars().all(|c| c.is_ascii_digit())
+    {
+        return Ok((h.to_string(), p.parse().unwrap_or(default_port)));
     }
     Ok((target.to_string(), default_port))
 }

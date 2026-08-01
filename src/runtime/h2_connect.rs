@@ -166,14 +166,14 @@ impl H2Session {
         let authority = format!("{host}:{port}");
         let mut builder = Request::builder().method(Method::CONNECT).uri(&authority);
         // HTTP/2 CONNECT uses :authority; http crate maps host from URI
-        if self.trust_tunnel || self.username.is_some() {
-            if let (Some(u), p) = (
+        if (self.trust_tunnel || self.username.is_some())
+            && let (Some(u), p) = (
                 self.username.as_deref(),
                 self.password.as_deref().unwrap_or(""),
-            ) {
-                let token = base64_basic(&format!("{u}:{p}"));
-                builder = builder.header("proxy-authorization", format!("Basic {token}"));
-            }
+            )
+        {
+            let token = base64_basic(&format!("{u}:{p}"));
+            builder = builder.header("proxy-authorization", format!("Basic {token}"));
         }
         if self.trust_tunnel {
             builder = builder.header("user-agent", "spike trust-tunnel");

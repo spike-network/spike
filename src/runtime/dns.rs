@@ -435,10 +435,10 @@ impl DnsResolver {
 
         {
             let c = self.cache.read().await;
-            if let Some(e) = c.get(&host) {
-                if e.expires > Instant::now() {
-                    return e.ips.clone();
-                }
+            if let Some(e) = c.get(&host)
+                && e.expires > Instant::now()
+            {
+                return e.ips.clone();
             }
         }
 
@@ -453,15 +453,15 @@ impl DnsResolver {
         }
 
         // Per-domain DNS from [Host] server: (exact, then longest suffix)
-        if ips.is_empty() {
-            if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host) {
-                for server in servers {
-                    if let Ok(found) = query_udp(*server, &host, self.cfg.ipv6).await {
-                        if !found.is_empty() {
-                            ips = found;
-                            break;
-                        }
-                    }
+        if ips.is_empty()
+            && let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host)
+        {
+            for server in servers {
+                if let Ok(found) = query_udp(*server, &host, self.cfg.ipv6).await
+                    && !found.is_empty()
+                {
+                    ips = found;
+                    break;
                 }
             }
         }
@@ -495,15 +495,15 @@ impl DnsResolver {
         }
 
         // System
-        if ips.is_empty() {
-            if let Ok(iter) = tokio::net::lookup_host((host.as_str(), 0)).await {
-                for sa in iter {
-                    let ip = sa.ip();
-                    if !self.cfg.ipv6 && ip.is_ipv6() {
-                        continue;
-                    }
-                    ips.push(ip);
+        if ips.is_empty()
+            && let Ok(iter) = tokio::net::lookup_host((host.as_str(), 0)).await
+        {
+            for sa in iter {
+                let ip = sa.ip();
+                if !self.cfg.ipv6 && ip.is_ipv6() {
+                    continue;
                 }
+                ips.push(ip);
             }
         }
 

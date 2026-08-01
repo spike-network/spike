@@ -55,28 +55,28 @@ pub struct ExternalProxy {
 /// Parse policy-path text into proxy definitions.
 pub fn parse_policy_list(text: &str) -> Vec<ExternalProxy> {
     // Full profile with [Proxy]?
-    if text.contains("[Proxy]") || text.contains("[proxy]") {
-        if let Ok(profile) = parse_str(
+    if (text.contains("[Proxy]") || text.contains("[proxy]"))
+        && let Ok(profile) = parse_str(
             text,
             &ParseOptions {
                 expand_includes: false,
                 ..Default::default()
             },
-        ) {
-            let mut out = Vec::new();
-            for section in profile.sections_named("Proxy") {
-                for entry in &section.entries {
-                    if let crate::profile::Entry::Named { name, body, .. } = entry {
-                        out.push(ExternalProxy {
-                            name: name.clone(),
-                            body: body.clone(),
-                        });
-                    }
+        )
+    {
+        let mut out = Vec::new();
+        for section in profile.sections_named("Proxy") {
+            for entry in &section.entries {
+                if let crate::profile::Entry::Named { name, body, .. } = entry {
+                    out.push(ExternalProxy {
+                        name: name.clone(),
+                        body: body.clone(),
+                    });
                 }
             }
-            if !out.is_empty() {
-                return out;
-            }
+        }
+        if !out.is_empty() {
+            return out;
         }
     }
 
@@ -134,10 +134,10 @@ pub fn apply_external_modifiers(
     modifier: Option<&str>,
 ) -> (String, String) {
     let mut name = name.to_string();
-    if let Some(p) = name_prefix {
-        if !p.is_empty() {
-            name = format!("{p}{name}");
-        }
+    if let Some(p) = name_prefix
+        && !p.is_empty()
+    {
+        name = format!("{p}{name}");
     }
     let mut body = body.to_string();
     if let Some(m) = modifier {
@@ -232,18 +232,16 @@ async fn fetch_url_cached(
         .with_context(|| format!("create cache dir {}", opts.cache_dir.display()))?;
     let cache_path = cache_file_for_url(&opts.cache_dir, url);
 
-    if !opts.force_refresh && cache_path.is_file() {
-        if let Ok(meta) = fs::metadata(&cache_path) {
-            if let Ok(modified) = meta.modified() {
-                if let Ok(age) = SystemTime::now().duration_since(modified) {
-                    if age < update_interval {
-                        debug!(%url, age_secs = age.as_secs(), "policy-path cache hit");
-                        let text = fs::read_to_string(&cache_path)?;
-                        return Ok((text, cache_path));
-                    }
-                }
-            }
-        }
+    if !opts.force_refresh
+        && cache_path.is_file()
+        && let Ok(meta) = fs::metadata(&cache_path)
+        && let Ok(modified) = meta.modified()
+        && let Ok(age) = SystemTime::now().duration_since(modified)
+        && age < update_interval
+    {
+        debug!(%url, age_secs = age.as_secs(), "policy-path cache hit");
+        let text = fs::read_to_string(&cache_path)?;
+        return Ok((text, cache_path));
     }
 
     info!(%url, "fetching policy-path");

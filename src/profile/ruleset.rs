@@ -119,10 +119,10 @@ fn expand_one(
 ) {
     let mut rule = rule.clone();
     // Inherit policy when expanding set body lines
-    if rule.policy.is_none() {
-        if let Some(p) = parent_policy {
-            rule.policy = Some(p.to_string());
-        }
+    if rule.policy.is_none()
+        && let Some(p) = parent_policy
+    {
+        rule.policy = Some(p.to_string());
     }
     // Merge flags from parent RULE-SET line
     for f in parent_flags {
@@ -536,10 +536,11 @@ pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
             {
                 continue;
             }
-            if let Some(v) = &parsed.value {
-                if looks_like_url(v) && !urls.iter().any(|u: &String| u == v) {
-                    urls.push(v.clone());
-                }
+            if let Some(v) = &parsed.value
+                && looks_like_url(v)
+                && !urls.iter().any(|u: &String| u == v)
+            {
+                urls.push(v.clone());
             }
         }
     }

@@ -40,12 +40,11 @@ impl GeoDb {
 
     /// ISO country code uppercase, e.g. `CN`, `US`.
     pub fn country_code(&self, ip: IpAddr) -> Option<String> {
-        if let Some(ref reader) = self.reader {
-            if let Ok(country) = reader.lookup::<geoip2::Country>(ip) {
-                if let Some(c) = country.country.and_then(|c| c.iso_code) {
-                    return Some(c.to_ascii_uppercase());
-                }
-            }
+        if let Some(ref reader) = self.reader
+            && let Ok(country) = reader.lookup::<geoip2::Country>(ip)
+            && let Some(c) = country.country.and_then(|c| c.iso_code)
+        {
+            return Some(c.to_ascii_uppercase());
         }
         // Built-in: private/loopback → no country (match neither CN nor foreign)
         if is_privateish(ip) {
@@ -106,18 +105,17 @@ pub async fn load_geoip(maxmind_url: Option<&str>, disable_auto_update: bool) ->
         }
     }
 
-    if !disable_auto_update {
-        if let Some(url) = maxmind_url {
-            if !url.is_empty() {
-                match download_db(url, &path).await {
-                    Ok(()) => {
-                        if let Ok(db) = GeoDb::open(&path) {
-                            return db;
-                        }
-                    }
-                    Err(e) => warn!(error = %e, %url, "geoip download failed"),
+    if !disable_auto_update
+        && let Some(url) = maxmind_url
+        && !url.is_empty()
+    {
+        match download_db(url, &path).await {
+            Ok(()) => {
+                if let Ok(db) = GeoDb::open(&path) {
+                    return db;
                 }
             }
+            Err(e) => warn!(error = %e, %url, "geoip download failed"),
         }
     }
 

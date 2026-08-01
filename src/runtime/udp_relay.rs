@@ -163,12 +163,11 @@ fn resolve_leaf(engine: &PolicyEngine, policy: &str) -> Result<crate::runtime::p
     if let Some(leaf) = engine.table().find_leaf(policy) {
         return Ok(leaf.clone());
     }
-    if let Some(g) = engine.table().find_group(policy) {
-        if let Some(m) = g.members.first() {
-            if let Some(leaf) = engine.table().find_leaf(m) {
-                return Ok(leaf.clone());
-            }
-        }
+    if let Some(g) = engine.table().find_group(policy)
+        && let Some(m) = g.members.first()
+        && let Some(leaf) = engine.table().find_leaf(m)
+    {
+        return Ok(leaf.clone());
     }
     if policy.eq_ignore_ascii_case("DIRECT") {
         return Ok(crate::runtime::policy::LeafPolicy {

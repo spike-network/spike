@@ -131,14 +131,14 @@ impl Context {
 
             // Full-line comments (# / ; / //) — not #! directives
             if is_full_line_comment(trimmed) {
-                if self.options.keep_comments {
-                    if let Some(sec) = current.as_mut() {
-                        sec.entries.push(Entry::Comment {
-                            text: trimmed.to_string(),
-                            line: line_no,
-                            file: Some(file_owned.clone()),
-                        });
-                    }
+                if self.options.keep_comments
+                    && let Some(sec) = current.as_mut()
+                {
+                    sec.entries.push(Entry::Comment {
+                        text: trimmed.to_string(),
+                        line: line_no,
+                        file: Some(file_owned.clone()),
+                    });
                 }
                 continue;
             }
@@ -169,11 +169,11 @@ impl Context {
             }
 
             // Top-level module metadata: #!name= / #!desc= / …
-            if current.is_none() {
-                if let Some(meta) = parse_meta_directive(code_part, line_no, &file_owned) {
-                    profile.meta.push(meta);
-                    continue;
-                }
+            if current.is_none()
+                && let Some(meta) = parse_meta_directive(code_part, line_no, &file_owned)
+            {
+                profile.meta.push(meta);
+                continue;
             }
 
             // #!include inside a section

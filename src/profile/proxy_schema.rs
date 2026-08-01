@@ -583,23 +583,21 @@ fn validate_one_proxy(
     }
 
     // WireGuard section cross-ref
-    if schema.name == "wireguard" {
-        if let Some(sec) = parsed
+    if schema.name == "wireguard"
+        && let Some(sec) = parsed
             .params
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("section-name"))
             .map(|(_, v)| v.as_str())
-        {
-            if !wg_sections.contains(sec) {
-                diags.push(Diagnostic {
-                    severity: Severity::Error,
-                    message: format!("proxy `{name}` references missing [WireGuard {sec}]"),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Proxy".into()),
-                });
-            }
-        }
+        && !wg_sections.contains(sec)
+    {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!("proxy `{name}` references missing [WireGuard {sec}]"),
+            line: Some(line),
+            file: file.clone(),
+            section: Some("Proxy".into()),
+        });
     }
 
     // Bool-like flags light check
@@ -615,12 +613,11 @@ fn validate_one_proxy(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(flag))
             .map(|(_, v)| v.as_str())
+            && !is_boolish(v)
         {
-            if !is_boolish(v) {
-                diags.push(err(format!(
-                    "proxy `{name}`: parameter `{flag}` expects boolean, got `{v}`"
-                )));
-            }
+            diags.push(err(format!(
+                "proxy `{name}`: parameter `{flag}` expects boolean, got `{v}`"
+            )));
         }
     }
 }

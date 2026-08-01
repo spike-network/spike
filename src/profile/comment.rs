@@ -150,10 +150,10 @@ fn find_trailing_marker(s: &str, marker: &str) -> Option<usize> {
     // case-sensitive search first for //! forms; for #! use ascii case-insensitive
     let lower_s = s.to_ascii_lowercase();
     let lower_m = marker.to_ascii_lowercase();
-    if let Some(idx) = lower_s.rfind(&lower_m) {
-        if idx == 0 || is_ascii_space(bytes[idx - 1]) {
-            return Some(idx);
-        }
+    if let Some(idx) = lower_s.rfind(&lower_m)
+        && (idx == 0 || is_ascii_space(bytes[idx - 1]))
+    {
+        return Some(idx);
     }
     None
 }

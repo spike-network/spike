@@ -176,30 +176,29 @@ fn api_authorized(req: &str, password: &str) -> bool {
             let rest = rest.trim();
             if let Some(token) = rest.strip_prefix("bearer ") {
                 // compare against original line for case-sensitive password
-                if let Some(orig) = line.split_once(':').map(|(_, v)| v.trim()) {
-                    if let Some(t) = orig
+                if let Some(orig) = line.split_once(':').map(|(_, v)| v.trim())
+                    && let Some(t) = orig
                         .strip_prefix("Bearer ")
                         .or_else(|| orig.strip_prefix("bearer "))
-                    {
-                        return t == password;
-                    }
+                {
+                    return t == password;
                 }
                 let _ = token;
             }
-            if let Some(b64) = rest.strip_prefix("basic ") {
-                if let Some(orig) = line.split_once(':').map(|(_, v)| v.trim()) {
-                    let b64 = orig
-                        .strip_prefix("Basic ")
-                        .or_else(|| orig.strip_prefix("basic "))
-                        .unwrap_or(b64);
-                    if let Ok(decoded) = b64_decode_std(b64.trim()) {
-                        // user:pass — accept if password part matches
-                        if let Some((_, pass)) = decoded.split_once(':') {
-                            return pass == password;
-                        }
-                        // bare password
-                        return decoded == password;
+            if let Some(b64) = rest.strip_prefix("basic ")
+                && let Some(orig) = line.split_once(':').map(|(_, v)| v.trim())
+            {
+                let b64 = orig
+                    .strip_prefix("Basic ")
+                    .or_else(|| orig.strip_prefix("basic "))
+                    .unwrap_or(b64);
+                if let Ok(decoded) = b64_decode_std(b64.trim()) {
+                    // user:pass — accept if password part matches
+                    if let Some((_, pass)) = decoded.split_once(':') {
+                        return pass == password;
                     }
+                    // bare password
+                    return decoded == password;
                 }
             }
         }

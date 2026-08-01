@@ -97,23 +97,21 @@ pub async fn dial_snell(
         obfs_host: obfs_host.unwrap_or("").to_string(),
     };
 
-    if reuse {
-        if let Some(mut snell) = pool_take(&key) {
-            match snell
-                .write_connect_header(target_host, target_port, true)
-                .await
-            {
-                Ok(()) => match snell.read_reply().await {
-                    Ok(()) => {
-                        return Ok(AnyStream::new(PooledSnell {
-                            inner: Some(snell),
-                            key: Some(key),
-                        }));
-                    }
-                    Err(_) => { /* drop dead conn */ }
-                },
-                Err(_) => { /* drop */ }
-            }
+    if reuse && let Some(mut snell) = pool_take(&key) {
+        match snell
+            .write_connect_header(target_host, target_port, true)
+            .await
+        {
+            Ok(()) => match snell.read_reply().await {
+                Ok(()) => {
+                    return Ok(AnyStream::new(PooledSnell {
+                        inner: Some(snell),
+                        key: Some(key),
+                    }));
+                }
+                Err(_) => { /* drop dead conn */ }
+            },
+            Err(_) => { /* drop */ }
         }
     }
 

@@ -200,10 +200,10 @@ impl PolicyTable {
                         match leaf_from_proxy_body(&body) {
                             Ok(ob) => {
                                 self.leaves.insert(name.clone(), ob);
-                                if let Some(g) = self.groups.get_mut(&group_name) {
-                                    if !g.members.iter().any(|m| m.eq_ignore_ascii_case(&name)) {
-                                        g.members.push(name.clone());
-                                    }
+                                if let Some(g) = self.groups.get_mut(&group_name)
+                                    && !g.members.iter().any(|m| m.eq_ignore_ascii_case(&name))
+                                {
+                                    g.members.push(name.clone());
                                 }
                                 added += 1;
                             }
@@ -344,10 +344,10 @@ fn group_def_from_parsed(
             if members.iter().any(|m| m.eq_ignore_ascii_case(ln)) {
                 continue;
             }
-            if let Some(re) = filter {
-                if !simple_regex_match(re, ln) {
-                    continue;
-                }
+            if let Some(re) = filter
+                && !simple_regex_match(re, ln)
+            {
+                continue;
             }
             members.push(ln.clone());
         }

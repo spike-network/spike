@@ -82,18 +82,16 @@ async fn fetch_url_cached(
             .with_context(|| format!("create cache dir {}", parent.display()))?;
     }
 
-    if !opts.force_refresh && cache_path.is_file() {
-        if let Ok(meta) = fs::metadata(&cache_path) {
-            if let Ok(modified) = meta.modified() {
-                if let Ok(age) = SystemTime::now().duration_since(modified) {
-                    if age < update_interval {
-                        debug!(%url, age_secs = age.as_secs(), %namespace, "remote cache hit");
-                        let text = fs::read_to_string(&cache_path)?;
-                        return Ok((text, cache_path));
-                    }
-                }
-            }
-        }
+    if !opts.force_refresh
+        && cache_path.is_file()
+        && let Ok(meta) = fs::metadata(&cache_path)
+        && let Ok(modified) = meta.modified()
+        && let Ok(age) = SystemTime::now().duration_since(modified)
+        && age < update_interval
+    {
+        debug!(%url, age_secs = age.as_secs(), %namespace, "remote cache hit");
+        let text = fs::read_to_string(&cache_path)?;
+        return Ok((text, cache_path));
     }
 
     info!(%url, %namespace, "fetching remote resource");

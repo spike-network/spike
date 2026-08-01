@@ -64,13 +64,12 @@ impl SkipPattern {
             return None;
         }
         // CIDR
-        if let Some((ip, pref)) = t.split_once('/') {
-            if let (Ok(addr), Ok(prefix)) = (ip.trim().parse::<IpAddr>(), pref.trim().parse::<u8>())
-            {
-                let max = if addr.is_ipv4() { 32 } else { 128 };
-                if prefix <= max {
-                    return Some(Self::Cidr { addr, prefix });
-                }
+        if let Some((ip, pref)) = t.split_once('/')
+            && let (Ok(addr), Ok(prefix)) = (ip.trim().parse::<IpAddr>(), pref.trim().parse::<u8>())
+        {
+            let max = if addr.is_ipv4() { 32 } else { 128 };
+            if prefix <= max {
+                return Some(Self::Cidr { addr, prefix });
             }
         }
         // Bare IP
@@ -197,10 +196,11 @@ impl HostListEntry {
     }
 
     pub fn matches_host_port(&self, host: &str, port: u16) -> bool {
-        if let Some(p) = self.port {
-            if p != 0 && p != port {
-                return false;
-            }
+        if let Some(p) = self.port
+            && p != 0
+            && p != port
+        {
+            return false;
         }
         match &self.pattern {
             SkipPattern::Exact(e) if e == "*" => true,
@@ -606,10 +606,10 @@ impl GeneralSettings {
             }
         }
         // If only internet-test-url is set, use it as proxy_test_url.
-        if s.proxy_test_url.contains("gstatic") {
-            if let Some(ref u) = s.internet_test_url {
-                s.proxy_test_url = u.clone();
-            }
+        if s.proxy_test_url.contains("gstatic")
+            && let Some(ref u) = s.internet_test_url
+        {
+            s.proxy_test_url = u.clone();
         }
         s
     }
@@ -762,10 +762,11 @@ pub(crate) fn parse_duration_secs(v: &str) -> Option<Duration> {
         return Some(Duration::from_secs(secs));
     }
     // fractional seconds (e.g. test-timeout = 0.5)
-    if let Ok(f) = t.parse::<f64>() {
-        if f >= 0.0 && f.is_finite() {
-            return Some(Duration::from_secs_f64(f));
-        }
+    if let Ok(f) = t.parse::<f64>()
+        && f >= 0.0
+        && f.is_finite()
+    {
+        return Some(Duration::from_secs_f64(f));
     }
     None
 }

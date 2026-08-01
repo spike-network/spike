@@ -333,10 +333,9 @@ impl SubnetExpr {
         if let Some(rest) = t
             .strip_prefix("ROUTER:")
             .or_else(|| t.strip_prefix("router:"))
+            && let Some(n) = IpNet::parse(rest)
         {
-            if let Some(n) = IpNet::parse(rest) {
-                return Self::Router(n);
-            }
+            return Self::Router(n);
         }
         if upper == "TYPE:WIFI" {
             return Self::TypeWifi;
@@ -721,10 +720,10 @@ fn current_ssid(meta: &RequestMeta) -> Option<String> {
     if let Some(ref s) = meta.network_ssid {
         return Some(s.clone());
     }
-    if let Ok(s) = std::env::var("SPIKE_SSID") {
-        if !s.is_empty() {
-            return Some(s);
-        }
+    if let Ok(s) = std::env::var("SPIKE_SSID")
+        && !s.is_empty()
+    {
+        return Some(s);
     }
     // Best-effort macOS
     #[cfg(target_os = "macos")]
@@ -799,10 +798,10 @@ fn script_match(scripts: &HashMap<String, String>, name: &str, meta: &RequestMet
                 match k.trim() {
                     "host" if glob_match(v.trim(), &meta.host) => return true,
                     "port" => {
-                        if let Ok(p) = v.trim().parse::<u16>() {
-                            if p == meta.port {
-                                return true;
-                            }
+                        if let Ok(p) = v.trim().parse::<u16>()
+                            && p == meta.port
+                        {
+                            return true;
                         }
                     }
                     _ => {}
@@ -1136,14 +1135,15 @@ impl Router {
         }
 
         let mut dns_failed = false;
-        if meta.ip.is_none() && needs_resolve(&self.rules) {
-            if let Some(dns) = dns {
-                match dns.resolve_one(&host_cmp).await {
-                    Some(ip) => meta.ip = Some(ip),
-                    None => {
-                        dns_failed = true;
-                        meta.dns_failed = true;
-                    }
+        if meta.ip.is_none()
+            && needs_resolve(&self.rules)
+            && let Some(dns) = dns
+        {
+            match dns.resolve_one(&host_cmp).await {
+                Some(ip) => meta.ip = Some(ip),
+                None => {
+                    dns_failed = true;
+                    meta.dns_failed = true;
                 }
             }
         }

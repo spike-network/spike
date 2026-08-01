@@ -200,12 +200,12 @@ pub async fn serve_control_api(
                 Ok(n) => n,
             };
             let req = String::from_utf8_lossy(&buf[..n]);
-            if let Some(ref pw) = password {
-                if !crate::runtime::stats::api_authorized_pub(&req, pw) {
-                    let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"spike\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    return;
-                }
+            if let Some(ref pw) = password
+                && !crate::runtime::stats::api_authorized_pub(&req, pw)
+            {
+                let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"spike\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                return;
             }
 
             let (method, path_q) = parse_request_line(&req);
@@ -251,10 +251,10 @@ fn extract_body(req: &str) -> &str {
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for part in query.split('&') {
-        if let Some((k, v)) = part.split_once('=') {
-            if k == key {
-                return Some(v);
-            }
+        if let Some((k, v)) = part.split_once('=')
+            && k == key
+        {
+            return Some(v);
         }
     }
     None
@@ -406,10 +406,10 @@ async fn handle_request(
 }
 
 fn parse_member_body(body: &str) -> Option<String> {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(m) = v.get("member").and_then(|x| x.as_str()) {
-            return Some(m.to_string());
-        }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+        && let Some(m) = v.get("member").and_then(|x| x.as_str())
+    {
+        return Some(m.to_string());
     }
     // plain text
     let t = body.trim();

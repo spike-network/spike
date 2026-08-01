@@ -409,18 +409,17 @@ fn validate_parsed_rule(
             file: file.clone(),
             section: Some("Rule".into()),
         });
-        if check_policies {
-            if let Some(p) = &rule.policy {
-                if !policy_exists(policies, p) {
-                    diags.push(Diagnostic {
-                        severity: Severity::Error,
-                        message: format!("rule references undefined policy `{p}`"),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Rule".into()),
-                    });
-                }
-            }
+        if check_policies
+            && let Some(p) = &rule.policy
+            && !policy_exists(policies, p)
+        {
+            diags.push(Diagnostic {
+                severity: Severity::Error,
+                message: format!("rule references undefined policy `{p}`"),
+                line: Some(line),
+                file: file.clone(),
+                section: Some("Rule".into()),
+            });
         }
         return;
     };
@@ -551,18 +550,17 @@ fn validate_parsed_rule(
         });
     }
 
-    if check_policies {
-        if let Some(p) = &rule.policy {
-            if !policy_exists(policies, p) {
-                diags.push(Diagnostic {
-                    severity: Severity::Error,
-                    message: format!("rule references undefined policy `{p}`"),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Rule".into()),
-                });
-            }
-        }
+    if check_policies
+        && let Some(p) = &rule.policy
+        && !policy_exists(policies, p)
+    {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!("rule references undefined policy `{p}`"),
+            line: Some(line),
+            file: file.clone(),
+            section: Some("Rule".into()),
+        });
     }
 }
 
@@ -574,10 +572,9 @@ pub fn collect_rules(profile: &Profile) -> Vec<(ParsedRule, usize, Option<PathBu
             if let Entry::List {
                 value, line, file, ..
             } = entry
+                && let Ok(rule) = parse_rule_line(value)
             {
-                if let Ok(rule) = parse_rule_line(value) {
-                    out.push((rule, *line, file.clone()));
-                }
+                out.push((rule, *line, file.clone()));
             }
         }
     }
