@@ -529,6 +529,9 @@ impl PolicyEngine {
             let idx = fnv_hash(host) as usize % pool.len();
             let chosen = pool[idx].clone();
             let mut st = self.state.write().await;
+            if st.sticky.len() > 10_000 {
+                st.sticky.clear();
+            }
             st.sticky.insert(sticky_key, chosen.clone());
             return Ok(chosen);
         }
