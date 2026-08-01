@@ -85,19 +85,25 @@ fn is_privateish(ip: IpAddr) -> bool {
     }
 }
 
-/// Default cache path for GeoLite2-Country.mmdb
-pub fn default_db_path() -> PathBuf {
+/// Resolve the GeoIP database path from its file override or the configured cache root.
+pub fn db_path(cache_root: &Path) -> PathBuf {
     if let Ok(p) = std::env::var("SPIKE_GEOIP_DB") {
-        return PathBuf::from(p);
+        let path = PathBuf::from(p);
+        if path.is_absolute() {
+            return path;
+        }
+        warn!("ignoring relative SPIKE_GEOIP_DB; file override must be absolute");
     }
-    directories::ProjectDirs::from("dev", "spike", "spike")
-        .map(|d| d.cache_dir().join("GeoLite2-Country.mmdb"))
-        .unwrap_or_else(|| PathBuf::from("GeoLite2-Country.mmdb"))
+    cache_root.join("GeoLite2-Country.mmdb")
 }
 
 /// Load geoip: env path → cache path → optional download from URL.
-pub async fn load_geoip(maxmind_url: Option<&str>, disable_auto_update: bool) -> Arc<GeoDb> {
-    let path = default_db_path();
+pub async fn load_geoip(
+    maxmind_url: Option<&str>,
+    disable_auto_update: bool,
+    cache_root: &Path,
+) -> Arc<GeoDb> {
+    let path = db_path(cache_root);
     if path.is_file() {
         match GeoDb::open(&path) {
             Ok(db) => return db,
@@ -127,7 +133,7 @@ pub async fn load_geoip(maxmind_url: Option<&str>, disable_auto_update: bool) ->
 
 async fn download_db(url: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::runtime::directories::ensure_private_directory(parent)?;
     }
     info!(%url, path = %dest.display(), "downloading geoip database");
     let client = reqwest::Client::builder()

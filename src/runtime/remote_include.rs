@@ -42,6 +42,15 @@ struct LoadedDocument {
 
 /// Parse a Profile and expand local plus safely fetched remote includes.
 pub async fn load_profile(path: &Path, options: &ParseOptions) -> Result<Profile> {
+    load_profile_with_cache(path, options, &remote_cache::default_cache_root()).await
+}
+
+/// Parse a Profile using an explicit application cache root for remote includes.
+pub async fn load_profile_with_cache(
+    path: &Path,
+    options: &ParseOptions,
+    cache_root: &Path,
+) -> Result<Profile> {
     let discovered =
         parse_file(path, options).with_context(|| format!("parse {}", path.display()))?;
     if !options.expand_includes {
@@ -68,7 +77,7 @@ pub async fn load_profile(path: &Path, options: &ParseOptions) -> Result<Profile
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let remote_options = RemoteCacheOptions {
-        cache_dir: remote_cache::default_cache_root(),
+        cache_dir: cache_root.to_path_buf(),
         ..Default::default()
     };
     let mut loaded = HashMap::<String, LoadedDocument>::new();

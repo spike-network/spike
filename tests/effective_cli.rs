@@ -8,11 +8,25 @@ use std::process::Command;
 fn effective_command_outputs_redacted_stable_json() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("testdata/fixtures/synthetic/effective-config.conf");
+    let writable = std::env::temp_dir().join("spike-effective-directories");
+    let cache = writable.join("cache");
+    let state = writable.join("state");
+    let runtime = writable.join("runtime");
     let output = Command::new(env!("CARGO_BIN_EXE_spike"))
-        .arg("effective")
-        .arg("-f")
+        .args(["effective", "-f"])
         .arg(fixture)
-        .args(["--mixed-port", "6300", "--select", "Main=Direct"])
+        .args([
+            "--mixed-port",
+            "6300",
+            "--select",
+            "Main=Direct",
+            "--cache-dir",
+        ])
+        .arg(&cache)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--runtime-dir")
+        .arg(&runtime)
         .output()
         .unwrap();
     assert!(
@@ -22,7 +36,13 @@ fn effective_command_outputs_redacted_stable_json() {
     );
 
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["schema_version"], 2);
+    assert_eq!(json["schema_version"], 3);
+    assert_eq!(json["directories"]["cache"], cache.display().to_string());
+    assert_eq!(json["directories"]["state"], state.display().to_string());
+    assert_eq!(
+        json["directories"]["runtime"],
+        runtime.display().to_string()
+    );
     assert_eq!(json["listeners"][0]["address"], "127.0.0.1:6300");
     assert_eq!(json["groups"][0]["selected_member"], "Direct");
 
@@ -116,4 +136,21 @@ fn effective_command_rejects_runtime_limits_outside_boundaries() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn directory_overrides_must_be_absolute() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/fixtures/synthetic/effective-config.conf");
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args(["effective", "-f"])
+        .arg(fixture)
+        .args(["--cache-dir", "relative-cache"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("cache directory override must be an absolute path")
+    );
 }

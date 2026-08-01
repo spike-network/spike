@@ -344,6 +344,103 @@ fn runtime_uses_listener_settings_from_a_remote_general_include() {
     wait_for_listener(&mut runtime, mixed_port);
 }
 
+#[cfg(unix)]
+#[test]
+fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempRoot::new("read-only-profile");
+    let config = root.path().join("config");
+    let writable = root.path().join("writable");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&writable).unwrap();
+    let profile = config.join("profile.conf");
+    let mixed_port = reserve_port();
+    let server = IncludeServer::start(&[
+        ("/proxy.conf", "[Proxy]\nRemote = http, 127.0.0.1, 8080\n"),
+        ("/policies", "Provider = http, 127.0.0.1, 8081\n"),
+        ("/rules", "DOMAIN,blocked.example\n"),
+    ]);
+    std::fs::write(
+        &profile,
+        format!(
+            "[General]\nmixed-port = {mixed_port}\n\
+             [Proxy]\n#!include {}\n\
+             [Proxy Group]\nMain = select, DIRECT, Remote, policy-path={}\n\
+             [Rule]\nRULE-SET,{},REJECT\nFINAL,Main\n",
+            server.url("/proxy.conf"),
+            server.url("/policies"),
+            server.url("/rules")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let cache = writable.join("cache");
+    let state = writable.join("state");
+    let runtime_dir = writable.join("runtime");
+    {
+        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(["run", "-f"])
+            .arg(&profile)
+            .args(["--select", "Main=DIRECT", "--cache-dir"])
+            .arg(&cache)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--runtime-dir")
+            .arg(&runtime_dir)
+            .env("XDG_CACHE_HOME", &config)
+            .env("XDG_STATE_HOME", &config)
+            .env("XDG_RUNTIME_DIR", &config)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env_remove("RUST_LOG")
+            .env_remove("SPIKE_GEOIP_DB")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut spike = ChildGuard(child);
+        wait_for_listener(&mut spike, mixed_port);
+
+        assert!(cache.join("include").is_dir());
+        assert!(state.join("selections").is_dir());
+        assert!(runtime_dir.is_dir());
+        for path in [&cache, &state, &runtime_dir] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        for directory in [
+            cache.join("include"),
+            cache.join("policy-path"),
+            cache.join("ruleset"),
+            state.join("selections"),
+        ] {
+            let files: Vec<_> = std::fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(files.len(), 1, "unexpected files in {directory:?}");
+            assert_eq!(
+                std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let config_entries: Vec<_> = std::fs::read_dir(&config)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(config_entries, [std::ffi::OsString::from("profile.conf")]);
+    }
+
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
 #[test]
 fn remote_include_cycles_are_detected_without_leaking_queries() {
     const ROOT_SECRET: &str = "cycle-root-secret";

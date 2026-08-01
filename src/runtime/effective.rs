@@ -9,14 +9,14 @@ use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
 use crate::runtime::general::{GeneralSettings, HostList, LogLevel, SkipPattern};
 use crate::runtime::listen::ListenPlan;
 use crate::runtime::policy::{GroupDef, GroupKind, group_def_from_parsed};
-use crate::runtime::{ProxyAuth, RuntimeLimits, outbound, remote_cache};
+use crate::runtime::{ProxyAuth, RuntimeDirectories, RuntimeLimits, outbound, remote_cache};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
 
-pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 3;
 const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone)]
@@ -29,6 +29,7 @@ pub struct EffectiveConfigOptions {
     pub proxy_auth: Option<ProxyAuth>,
     pub limits: RuntimeLimits,
     pub selects: Vec<(String, String)>,
+    pub directories: RuntimeDirectories,
 }
 
 impl Default for EffectiveConfigOptions {
@@ -42,6 +43,7 @@ impl Default for EffectiveConfigOptions {
             proxy_auth: None,
             limits: RuntimeLimits::default(),
             selects: Vec::new(),
+            directories: RuntimeDirectories::default(),
         }
     }
 }
@@ -50,6 +52,7 @@ impl Default for EffectiveConfigOptions {
 pub struct EffectiveConfig {
     pub schema_version: u32,
     pub profile: String,
+    pub directories: EffectiveDirectories,
     pub listeners: Vec<EffectiveListener>,
     pub dns: EffectiveDns,
     pub outbounds: Vec<EffectiveOutbound>,
@@ -57,6 +60,13 @@ pub struct EffectiveConfig {
     pub rules: Vec<EffectiveRule>,
     pub providers: EffectiveProviders,
     pub runtime: EffectiveRuntime,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveDirectories {
+    pub cache: String,
+    pub state: String,
+    pub runtime: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -217,6 +227,11 @@ pub fn effective_config(
     Ok(EffectiveConfig {
         schema_version: EFFECTIVE_CONFIG_SCHEMA_VERSION,
         profile: path.display().to_string(),
+        directories: EffectiveDirectories {
+            cache: options.directories.cache_dir.display().to_string(),
+            state: options.directories.state_dir.display().to_string(),
+            runtime: options.directories.runtime_dir.display().to_string(),
+        },
         listeners: effective_listeners(&plan, options.proxy_auth.is_some()),
         dns: effective_dns(&dns),
         outbounds: effective_outbounds(profile)?,
@@ -838,6 +853,11 @@ mod tests {
             &fixture,
             &EffectiveConfigOptions {
                 selects: vec![("Main".into(), "Direct".into())],
+                directories: RuntimeDirectories {
+                    cache_dir: PathBuf::from("/var/cache/spike"),
+                    state_dir: PathBuf::from("/var/lib/spike"),
+                    runtime_dir: PathBuf::from("/run/spike"),
+                },
                 ..Default::default()
             },
         )

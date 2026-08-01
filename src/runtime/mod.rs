@@ -6,6 +6,7 @@ mod brutal;
 mod compat;
 mod control;
 mod control_client;
+mod directories;
 mod dns;
 mod effective;
 mod engine;
@@ -52,9 +53,10 @@ pub use control_client::{
     ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroups,
     ControlProviderRefresh, ControlReload, ControlStatus,
 };
+pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use effective::{
-    EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDns,
-    EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,
+    EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDirectories,
+    EffectiveDns, EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,
     EffectivePolicyProvider, EffectiveProviders, EffectiveRule, EffectiveRuleProvider,
     EffectiveRuntime, effective_config,
 };
@@ -70,4 +72,4 @@ pub use listen::ListenPlan;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use policy_path::PolicyPathLoadOptions;
 pub use remote_cache::redact_remote_url;
-pub use remote_include::load_profile;
+pub use remote_include::{load_profile, load_profile_with_cache};

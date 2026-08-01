@@ -36,16 +36,7 @@ impl Default for RemoteCacheOptions {
 }
 
 pub fn default_cache_root() -> PathBuf {
-    if let Some(root) = std::env::var_os("XDG_CACHE_HOME") {
-        let root = PathBuf::from(root);
-        if root.is_absolute() {
-            return root.join("spike");
-        }
-    }
-    if let Some(proj) = directories::ProjectDirs::from("dev", "spike", "spike") {
-        return proj.cache_dir().to_path_buf();
-    }
-    std::env::temp_dir().join("spike-cache")
+    crate::runtime::RuntimeDirectories::default().cache_dir
 }
 
 pub fn looks_like_url(s: &str) -> bool {
@@ -128,7 +119,7 @@ async fn fetch_url_cached(
     let cache_path = cache_file(&opts.cache_dir, namespace, url);
     let mut cache_writable = true;
     if let Some(parent) = cache_path.parent()
-        && let Err(error) = fs::create_dir_all(parent)
+        && let Err(error) = crate::runtime::directories::ensure_private_directory(parent)
     {
         cache_writable = false;
         warn!(error = %error, path = %parent.display(), "failed to create remote cache directory");

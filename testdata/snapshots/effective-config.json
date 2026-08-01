@@ -1,6 +1,11 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "profile": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
+  "directories": {
+    "cache": "/var/cache/spike",
+    "state": "/var/lib/spike",
+    "runtime": "/run/spike"
+  },
   "listeners": [
     {
       "kind": "mixed",

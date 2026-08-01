@@ -52,6 +52,7 @@ pub struct ControlPlane {
     pub state: Arc<ArcSwap<RuntimeSnapshot>>,
     pub conn_log: Arc<ConnectionLog>,
     pub profile_path: PathBuf,
+    directories: crate::runtime::RuntimeDirectories,
     selection_store: Arc<SelectionStore>,
     provider_refresh_state: ProviderRefreshState,
     provider_refresh_notify: tokio::sync::Notify,
@@ -63,6 +64,7 @@ impl ControlPlane {
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         conn_log: Arc<ConnectionLog>,
         profile_path: PathBuf,
+        directories: crate::runtime::RuntimeDirectories,
         selection_store: Arc<SelectionStore>,
     ) -> Self {
         let provider_refresh = state.load().provider_refresh;
@@ -70,6 +72,7 @@ impl ControlPlane {
             state,
             conn_log,
             profile_path,
+            directories,
             selection_store,
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
             provider_refresh_notify: tokio::sync::Notify::new(),
@@ -110,6 +113,7 @@ impl ControlPlane {
             Vec::new(),
             revision,
             &self.selection_store,
+            &self.directories,
             !scheduled_provider_refresh,
             force_provider_refresh,
         )
@@ -339,8 +343,18 @@ pub async fn load_snapshot(
     profile_path: &Path,
     selects: Vec<(String, String)>,
     selection_store: &SelectionStore,
+    directories: &crate::runtime::RuntimeDirectories,
 ) -> Result<Arc<RuntimeSnapshot>> {
-    load_snapshot_at_revision(profile_path, selects, 1, selection_store, true, false).await
+    load_snapshot_at_revision(
+        profile_path,
+        selects,
+        1,
+        selection_store,
+        directories,
+        true,
+        false,
+    )
+    .await
 }
 
 async fn load_snapshot_at_revision(
@@ -348,15 +362,17 @@ async fn load_snapshot_at_revision(
     selects: Vec<(String, String)>,
     revision: u64,
     selection_store: &SelectionStore,
+    directories: &crate::runtime::RuntimeDirectories,
     allow_stale_on_error: bool,
     force_provider_refresh: bool,
 ) -> Result<Arc<RuntimeSnapshot>> {
-    let profile = crate::runtime::remote_include::load_profile(
+    let profile = crate::runtime::remote_include::load_profile_with_cache(
         profile_path,
         &ParseOptions {
             expand_includes: true,
             ..Default::default()
         },
+        &directories.cache_dir,
     )
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;
@@ -370,6 +386,7 @@ async fn load_snapshot_at_revision(
     let mut table = PolicyTable::from_profile(&profile)?;
     let load_opts = crate::runtime::policy_path::PolicyPathLoadOptions {
         base_dir: base_dir.clone(),
+        cache_dir: directories.cache_dir.join("policy-path"),
         allow_stale_on_error,
         force_refresh: force_provider_refresh,
         ..Default::default()
@@ -393,7 +410,7 @@ async fn load_snapshot_at_revision(
     );
 
     let remote_opts = crate::runtime::remote_cache::RemoteCacheOptions {
-        cache_dir: crate::runtime::remote_cache::default_cache_root(),
+        cache_dir: directories.cache_dir.clone(),
         allow_stale_on_error,
         force_refresh: force_provider_refresh,
         ..Default::default()
@@ -403,7 +420,8 @@ async fn load_snapshot_at_revision(
             .await
             .context("load rulesets")?;
     info!(rulesets_loaded, "remote ruleset load finished");
-    let provider_refresh = ProviderRefreshPlan::from_profile(&profile, engine.table());
+    let provider_refresh =
+        ProviderRefreshPlan::from_profile(&profile, engine.table(), &directories.cache_dir);
 
     let dns_cfg = DnsConfig::from_general(&profile, &general);
     let dns = DnsResolver::new(dns_cfg);
@@ -413,6 +431,7 @@ async fn load_snapshot_at_revision(
     let geoip = geoip::load_geoip(
         general.geoip_maxmind_url.as_deref(),
         general.disable_geoip_db_auto_update,
+        &directories.cache_dir,
     )
     .await;
 

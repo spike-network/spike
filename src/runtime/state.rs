@@ -26,8 +26,8 @@ pub(crate) struct SelectionStore {
 }
 
 impl SelectionStore {
-    pub(crate) async fn open(profile: &Path) -> Arc<Self> {
-        Self::open_at(profile, default_state_root()).await
+    pub(crate) async fn open(profile: &Path, state_root: &Path) -> Arc<Self> {
+        Self::open_at(profile, state_root.to_path_buf()).await
     }
 
     async fn open_at(profile: &Path, state_root: PathBuf) -> Arc<Self> {
@@ -72,22 +72,6 @@ impl SelectionStore {
         *state = next;
         Ok(())
     }
-}
-
-fn default_state_root() -> PathBuf {
-    if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
-        let root = PathBuf::from(root);
-        if root.is_absolute() {
-            return root.join("spike");
-        }
-    }
-    if let Some(project) = directories::ProjectDirs::from("dev", "spike", "spike") {
-        if let Some(state) = project.state_dir() {
-            return state.to_path_buf();
-        }
-        return project.data_local_dir().join("state");
-    }
-    PathBuf::from(".spike-state")
 }
 
 fn selection_state_path(profile: &Path, state_root: &Path) -> PathBuf {
@@ -144,15 +128,7 @@ fn write_selection_state_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .context("selection state path has no parent directory")?;
-    let mut directory = std::fs::DirBuilder::new();
-    directory.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
-    }
-    directory
-        .create(parent)
+    crate::runtime::directories::ensure_private_directory(parent)
         .with_context(|| format!("create selection state directory {}", parent.display()))?;
 
     let filename = path

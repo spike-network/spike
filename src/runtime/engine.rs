@@ -5,7 +5,7 @@ use crate::runtime::inbound;
 use crate::runtime::listen::ListenPlan;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
-use crate::runtime::{ProxyAuth, RuntimeLimits};
+use crate::runtime::{ProxyAuth, RuntimeDirectories, RuntimeLimits};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use std::net::SocketAddr;
@@ -33,6 +33,7 @@ pub struct RunOptions {
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
     pub log_format: LogFormat,
+    pub directories: RuntimeDirectories,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
     pub proxy_auth: Option<ProxyAuth>,
     pub limits: RuntimeLimits,
@@ -55,10 +56,16 @@ struct DrainStats {
 
 pub async fn run(opts: RunOptions) -> Result<()> {
     opts.limits.validate()?;
+    opts.directories.prepare()?;
     // Initial load (also sets up tracing)
-    let selection_store = SelectionStore::open(&opts.profile).await;
-    let snap =
-        control::load_snapshot(&opts.profile, opts.selects.clone(), &selection_store).await?;
+    let selection_store = SelectionStore::open(&opts.profile, &opts.directories.state_dir).await;
+    let snap = control::load_snapshot(
+        &opts.profile,
+        opts.selects.clone(),
+        &selection_store,
+        &opts.directories,
+    )
+    .await?;
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(snap.general.loglevel.env_filter()));
@@ -84,6 +91,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         loglevel = ?snap.general.loglevel,
         log_format = ?opts.log_format,
         "general settings loaded"
+    );
+    info!(
+        cache_dir = %opts.directories.cache_dir.display(),
+        state_dir = %opts.directories.state_dir.display(),
+        runtime_dir = %opts.directories.runtime_dir.display(),
+        "runtime directories ready"
     );
     control::log_selection_warnings(&snap);
     snap.general.log_deferred();
@@ -113,6 +126,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         Arc::clone(&state),
         Arc::clone(&conn_log),
         opts.profile.clone(),
+        opts.directories.clone(),
         selection_store,
     ));
 

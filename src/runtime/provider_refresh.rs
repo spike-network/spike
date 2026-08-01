@@ -23,8 +23,11 @@ pub(crate) struct ProviderRefreshPlan {
 }
 
 impl ProviderRefreshPlan {
-    pub(crate) fn from_profile(profile: &Profile, table: &PolicyTable) -> Self {
-        let cache_root = remote_cache::default_cache_root();
+    pub(crate) fn from_profile(
+        profile: &Profile,
+        table: &PolicyTable,
+        cache_root: &std::path::Path,
+    ) -> Self {
         let policy_cache = cache_root.join("policy-path");
         let mut plan = Self::default();
 
@@ -44,8 +47,7 @@ impl ProviderRefreshPlan {
 
         for url in collect_remote_ruleset_urls(profile) {
             let interval = RULESET_REFRESH_INTERVAL;
-            let remaining =
-                remote_cache::next_refresh_after(&cache_root, "ruleset", &url, interval);
+            let remaining = remote_cache::next_refresh_after(cache_root, "ruleset", &url, interval);
             plan.ruleset_providers += 1;
             plan.consider(remaining, interval);
         }
@@ -247,7 +249,8 @@ mod tests {
         .unwrap();
         let table = PolicyTable::from_profile(&profile).unwrap();
 
-        let plan = ProviderRefreshPlan::from_profile(&profile, &table);
+        let cache_root = std::env::temp_dir().join("spike-provider-refresh-plan-test");
+        let plan = ProviderRefreshPlan::from_profile(&profile, &table, &cache_root);
 
         assert!(plan.enabled());
         assert_eq!(plan.policy_providers, 1);

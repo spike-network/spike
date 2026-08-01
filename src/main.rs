@@ -9,8 +9,9 @@ use spike_core::runtime::{
     ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest, ControlGroups,
     ControlReload, ControlStatus, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
     DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-    EffectiveConfigOptions, LogFormat, ProxyAuth, RunOptions, RuntimeLimits, effective_config,
-    load_profile as runtime_load_profile, run as runtime_run,
+    DirectoryOverrides, EffectiveConfigOptions, LogFormat, ProxyAuth, RunOptions,
+    RuntimeDirectories, RuntimeLimits, effective_config, load_profile_with_cache,
+    run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -30,8 +31,33 @@ const CONTROL_EXIT_ERROR: u8 = 5;
     about = "Linux headless runtime for Surge profiles"
 )]
 struct Cli {
+    #[command(flatten)]
+    directories: DirectoryArgs,
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+struct DirectoryArgs {
+    /// Writable Spike cache root (must be absolute)
+    #[arg(long, global = true, value_name = "PATH")]
+    cache_dir: Option<PathBuf>,
+    /// Writable Spike persistent-state root (must be absolute)
+    #[arg(long, global = true, value_name = "PATH")]
+    state_dir: Option<PathBuf>,
+    /// Writable Spike transient/runtime root (must be absolute)
+    #[arg(long, global = true, value_name = "PATH")]
+    runtime_dir: Option<PathBuf>,
+}
+
+impl DirectoryArgs {
+    fn resolve(self) -> Result<RuntimeDirectories> {
+        RuntimeDirectories::resolve(DirectoryOverrides {
+            cache_dir: self.cache_dir,
+            state_dir: self.state_dir,
+            runtime_dir: self.runtime_dir,
+        })
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -499,6 +525,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
+    let directories = cli.directories.resolve()?;
     match cli.command {
         Commands::Parse {
             file,
@@ -510,7 +537,7 @@ fn run() -> Result<ExitCode> {
                 keep_comments,
                 ..Default::default()
             };
-            let profile = load_profile_sync(&file, &opts)?;
+            let profile = load_profile_sync(&file, &opts, &directories.cache_dir)?;
             println!("{}", serde_json::to_string_pretty(&profile)?);
             Ok(ExitCode::SUCCESS)
         }
@@ -534,7 +561,7 @@ fn run() -> Result<ExitCode> {
                 expand_includes: !no_includes,
                 ..Default::default()
             };
-            let profile = match load_profile_sync(&file, &opts) {
+            let profile = match load_profile_sync(&file, &opts, &directories.cache_dir) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("{}: parse error: {e}", file.display());
@@ -621,6 +648,7 @@ fn run() -> Result<ExitCode> {
                     expand_includes: true,
                     ..Default::default()
                 },
+                &directories.cache_dir,
             )?;
             let config = effective_config(
                 &profile,
@@ -634,6 +662,7 @@ fn run() -> Result<ExitCode> {
                     proxy_auth,
                     limits: limits.into_limits()?,
                     selects: parse_selects(selects)?,
+                    directories: directories.clone(),
                 },
             )?;
             println!("{}", serde_json::to_string_pretty(&config)?);
@@ -663,6 +692,7 @@ fn run() -> Result<ExitCode> {
                 socks_port,
                 api_port,
                 log_format: log_format.into(),
+                directories,
                 proxy_auth,
                 limits: limits.into_limits()?,
                 selects: parsed_selects,
@@ -706,19 +736,19 @@ fn run() -> Result<ExitCode> {
             }
         }
         Commands::Connection { command } => run_connection_command(command),
-        Commands::Group { command } => run_group_command(command),
+        Commands::Group { command } => run_group_command(command, &directories),
         Commands::Dns { command } => run_dns_command(command),
     }
 }
 
-fn run_group_command(command: GroupCmd) -> Result<ExitCode> {
+fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Result<ExitCode> {
     match command {
         GroupCmd::List {
             file: Some(file),
             refresh,
             json,
             ..
-        } => list_profile_groups(file, refresh, json),
+        } => list_profile_groups(file, refresh, json, directories),
         GroupCmd::List {
             file: None,
             client,
@@ -979,14 +1009,20 @@ fn print_control_dns_flush(flushed: &ControlDnsFlush) {
     );
 }
 
-fn list_profile_groups(file: PathBuf, refresh: bool, json: bool) -> Result<ExitCode> {
+fn list_profile_groups(
+    file: PathBuf,
+    refresh: bool,
+    json: bool,
+    directories: &RuntimeDirectories,
+) -> Result<ExitCode> {
     let runtime = tokio::runtime::Runtime::new()?;
-    let profile = runtime.block_on(runtime_load_profile(
+    let profile = runtime.block_on(load_profile_with_cache(
         &file,
         &ParseOptions {
             expand_includes: true,
             ..Default::default()
         },
+        &directories.cache_dir,
     ))?;
     let base_dir = file
         .parent()
@@ -997,6 +1033,7 @@ fn list_profile_groups(file: PathBuf, refresh: bool, json: bool) -> Result<ExitC
         &profile,
         spike_core::runtime::PolicyPathLoadOptions {
             base_dir,
+            cache_dir: directories.cache_dir.join("policy-path"),
             force_refresh: refresh,
             ..Default::default()
         },
@@ -1064,10 +1101,14 @@ fn list_profile_groups(file: PathBuf, refresh: bool, json: bool) -> Result<ExitC
     Ok(ExitCode::SUCCESS)
 }
 
-fn load_profile_sync(file: &std::path::Path, options: &ParseOptions) -> Result<Profile> {
+fn load_profile_sync(
+    file: &std::path::Path,
+    options: &ParseOptions,
+    cache_dir: &std::path::Path,
+) -> Result<Profile> {
     let runtime = tokio::runtime::Runtime::new()?;
     runtime
-        .block_on(runtime_load_profile(file, options))
+        .block_on(load_profile_with_cache(file, options, cache_dir))
         .with_context(|| format!("load {}", file.display()))
 }
 
