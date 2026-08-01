@@ -50,6 +50,10 @@ h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http = "1"
 bytes = "1"
+blake3 = "1"
+aes = "0.8"
+crc32fast = "1"
+hmac = "0.12"
 
 [dev-dependencies]
 pretty_assertions = "1"

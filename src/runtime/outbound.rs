@@ -6,6 +6,8 @@ use crate::runtime::snell;
 use crate::runtime::ss::{self, SsMethod};
 use crate::runtime::stream::AnyStream;
 use crate::runtime::trojan;
+use crate::runtime::tuic::{self, TuicConfig};
+use crate::runtime::vmess::{self, VmessSecurity};
 use anyhow::{bail, Context, Result};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -168,6 +170,9 @@ pub enum Outbound {
         /// version 4 or 5 (wire format same for TCP).
         version: u8,
         reuse: bool,
+        /// simple-obfs: `http` | `tls`
+        obfs: Option<String>,
+        obfs_host: Option<String>,
     },
     AnyTls {
         server: String,
@@ -185,6 +190,27 @@ pub enum Outbound {
         /// Inclusive port range for hopping.
         port_hopping: Option<(u16, u16)>,
     },
+    Vmess {
+        server: String,
+        port: u16,
+        uuid: String,
+        security: VmessSecurity,
+        /// Wrap with TLS when true (sni present or explicit).
+        tls: bool,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+    },
+    Tuic {
+        server: String,
+        port: u16,
+        token: Option<String>,
+        uuid: Option<String>,
+        password: Option<String>,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+        alpn: Vec<String>,
+        port_hopping: Option<(u16, u16)>,
+    },
 }
 
 impl Outbound {
@@ -197,8 +223,12 @@ impl Outbound {
             | Outbound::Shadowsocks { server, port, .. }
             | Outbound::Trojan { server, port, .. }
             | Outbound::Snell { server, port, .. }
-            | Outbound::AnyTls { server, port, .. } => Some((server.as_str(), *port)),
-            Outbound::Hysteria2 { .. } | Outbound::Direct | Outbound::Reject => None,
+            | Outbound::AnyTls { server, port, .. }
+            | Outbound::Vmess { server, port, .. } => Some((server.as_str(), *port)),
+            Outbound::Hysteria2 { .. }
+            | Outbound::Tuic { .. }
+            | Outbound::Direct
+            | Outbound::Reject => None,
         }
     }
 
@@ -389,9 +419,19 @@ pub async fn dial_with_transport(
             port,
             psk,
             reuse,
+            obfs,
+            obfs_host,
             ..
         } => {
             if let Some(t) = transport {
+                let host = obfs_host.as_deref().unwrap_or(server);
+                let t = crate::runtime::simple_obfs::wrap_obfs(
+                    t,
+                    obfs.as_deref(),
+                    host,
+                    *port,
+                )
+                .await?;
                 snell::dial_snell_over(t, psk, *reuse, target_host, target_port).await
             } else {
                 snell::dial_snell(
@@ -399,6 +439,8 @@ pub async fn dial_with_transport(
                     *port,
                     psk,
                     *reuse,
+                    obfs.as_deref(),
+                    obfs_host.as_deref(),
                     target_host,
                     target_port,
                     opts,
@@ -451,6 +493,63 @@ pub async fn dial_with_transport(
                 port_hopping: *port_hopping,
             };
             hysteria2::dial_hysteria2(&cfg, target_host, target_port, opts).await
+        }
+        Outbound::Vmess {
+            server,
+            port,
+            uuid,
+            security,
+            tls,
+            sni,
+            skip_cert_verify,
+        } => {
+            if let Some(t) = transport {
+                if *tls {
+                    bail!("vmess+tls over underlying-proxy not supported");
+                }
+                vmess::dial_vmess_over(t, uuid, *security, target_host, target_port).await
+            } else {
+                vmess::dial_vmess(
+                    server,
+                    *port,
+                    uuid,
+                    *security,
+                    *tls,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                    target_host,
+                    target_port,
+                    opts,
+                )
+                .await
+            }
+        }
+        Outbound::Tuic {
+            server,
+            port,
+            token,
+            uuid,
+            password,
+            sni,
+            skip_cert_verify,
+            alpn,
+            port_hopping,
+        } => {
+            if transport.is_some() {
+                bail!("tuic cannot use underlying-proxy (requires QUIC/UDP)");
+            }
+            let cfg = TuicConfig {
+                server: server.clone(),
+                port: *port,
+                token: token.clone(),
+                uuid: uuid.clone(),
+                password: password.clone(),
+                sni: sni.clone(),
+                skip_cert_verify: *skip_cert_verify,
+                alpn: alpn.clone(),
+                port_hopping: *port_hopping,
+            };
+            tuic::dial_tuic(&cfg, target_host, target_port, opts).await
         }
     }
 }

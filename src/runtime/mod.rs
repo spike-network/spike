@@ -12,11 +12,14 @@ mod remote_cache;
 mod router;
 mod anytls;
 pub(crate) mod hysteria2;
+mod simple_obfs;
 mod snell;
 mod ss;
 mod stats;
 mod stream;
 mod trojan;
+mod tuic;
+mod vmess;
 
 pub use engine::{run, RunOptions};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};

@@ -1,0 +1,345 @@
+//! TUIC client (v4 token / v5 UUID+password) over QUIC.
+//!
+//! - Surge `token=...` → protocol v4: Authenticate with BLAKE3(token)
+//! - `uuid=` + `password=` → protocol v5: Authenticate with TLS exporter token
+//!
+//! Spec v5: https://github.com/tuic-protocol/tuic/blob/master/SPEC.md
+
+use crate::runtime::stream::AnyStream;
+use anyhow::{bail, Context, Result};
+use quinn::crypto::rustls::QuicClientConfig;
+use quinn::{ClientConfig, Connection, Endpoint};
+use rustls::ClientConfig as RustlsClientConfig;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tracing::debug;
+
+const VER4: u8 = 0x04;
+const VER5: u8 = 0x05;
+const CMD_AUTH: u8 = 0x00;
+const CMD_CONNECT: u8 = 0x01;
+const ADDR_DOMAIN: u8 = 0x00;
+const ADDR_IPV4: u8 = 0x01;
+const ADDR_IPV6: u8 = 0x02;
+
+#[derive(Debug, Clone)]
+pub struct TuicConfig {
+    pub server: String,
+    pub port: u16,
+    /// Surge-style token (v4).
+    pub token: Option<String>,
+    /// v5 uuid
+    pub uuid: Option<String>,
+    /// v5 password
+    pub password: Option<String>,
+    pub sni: Option<String>,
+    pub skip_cert_verify: bool,
+    pub alpn: Vec<String>,
+    pub port_hopping: Option<(u16, u16)>,
+}
+
+pub async fn dial_tuic(
+    cfg: &TuicConfig,
+    target_host: &str,
+    target_port: u16,
+    dial_opts: crate::runtime::outbound::DialOptions,
+) -> Result<AnyStream> {
+    let port = if let Some((lo, hi)) = cfg.port_hopping {
+        let lo = lo.min(hi);
+        let hi = lo.max(hi);
+        if lo == hi {
+            lo
+        } else {
+            rand::thread_rng().gen_range(lo..=hi)
+        }
+    } else {
+        cfg.port
+    };
+
+    let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
+    let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
+    debug!(%addr, sni = %server_name, "tuic quic dial");
+
+    let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+    let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
+        vec![b"h3".to_vec()]
+    } else {
+        cfg.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
+    };
+    endpoint.set_default_client_config(make_client_config(cfg.skip_cert_verify, &alpn)?);
+
+    let conn = endpoint
+        .connect(addr, server_name)
+        .context("tuic connect setup")?
+        .await
+        .context("tuic quic handshake")?;
+
+    // Authenticate on uni stream
+    if let Some(token) = &cfg.token {
+        auth_v4(&conn, token).await?;
+    } else if let (Some(uuid), Some(password)) = (&cfg.uuid, &cfg.password) {
+        auth_v5(&conn, uuid, password).await?;
+    } else {
+        bail!("tuic requires token= (v4) or uuid=+password= (v5)");
+    }
+
+    // TCP Connect on bi stream
+    let (mut send, recv) = conn.open_bi().await.context("tuic open_bi")?;
+    let mut hdr = Vec::new();
+    if cfg.token.is_some() {
+        hdr.push(VER4);
+    } else {
+        hdr.push(VER5);
+    }
+    hdr.push(CMD_CONNECT);
+    append_addr(&mut hdr, target_host, target_port)?;
+    {
+        use tokio::io::AsyncWriteExt as _;
+        send.write_all(&hdr).await.context("tuic write Connect")?;
+    }
+
+    Ok(AnyStream::new(TuicStream {
+        send,
+        recv,
+        _conn: conn,
+        _endpoint: endpoint,
+    }))
+}
+
+async fn auth_v4(conn: &Connection, token: &str) -> Result<()> {
+    let tkn = blake3::hash(token.as_bytes());
+    let mut msg = Vec::with_capacity(2 + 32);
+    msg.push(VER4);
+    msg.push(CMD_AUTH);
+    msg.extend_from_slice(tkn.as_bytes());
+    let mut uni = conn.open_uni().await.context("tuic open_uni auth")?;
+    {
+        use tokio::io::AsyncWriteExt;
+        uni.write_all(&msg).await?;
+    }
+    uni.finish().context("tuic auth finish")?;
+    Ok(())
+}
+
+async fn auth_v5(conn: &Connection, uuid: &str, password: &str) -> Result<()> {
+    let uuid_bytes = parse_uuid(uuid)?;
+    // TOKEN = TLS exporter(label=UUID, context=password, 32 bytes)
+    let mut token = [0u8; 32];
+    conn.export_keying_material(&mut token, &uuid_bytes, password.as_bytes())
+        .map_err(|e| anyhow::anyhow!("tuic export_keying_material: {e:?}"))?;
+
+    let mut msg = Vec::with_capacity(2 + 16 + 32);
+    msg.push(VER5);
+    msg.push(CMD_AUTH);
+    msg.extend_from_slice(&uuid_bytes);
+    msg.extend_from_slice(&token);
+    let mut uni = conn.open_uni().await.context("tuic open_uni auth v5")?;
+    {
+        use tokio::io::AsyncWriteExt;
+        uni.write_all(&msg).await?;
+    }
+    uni.finish().context("tuic auth finish")?;
+    Ok(())
+}
+
+fn append_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        out.push(ADDR_IPV4);
+        out.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        out.push(ADDR_IPV6);
+        out.extend_from_slice(&ip.octets());
+    } else {
+        let b = host.as_bytes();
+        if b.len() > 255 {
+            bail!("hostname too long");
+        }
+        out.push(ADDR_DOMAIN);
+        out.push(b.len() as u8);
+        out.extend_from_slice(b);
+    }
+    out.extend_from_slice(&port.to_be_bytes());
+    Ok(())
+}
+
+fn parse_uuid(s: &str) -> Result<[u8; 16]> {
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 {
+        bail!("invalid uuid `{s}`");
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| anyhow::anyhow!("invalid uuid hex"))?;
+    }
+    Ok(out)
+}
+
+async fn resolve_addr(
+    host: &str,
+    port: u16,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<SocketAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !opts.ipv6 && ip.is_ipv6() {
+            bail!("IPv6 blocked");
+        }
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+    let filtered: Vec<_> = if opts.ipv6 {
+        addrs
+    } else {
+        addrs.into_iter().filter(|a| a.is_ipv4()).collect()
+    };
+    filtered
+        .into_iter()
+        .next()
+        .with_context(|| format!("no address for {host}:{port}"))
+}
+
+fn make_client_config(skip_cert_verify: bool, alpn: &[Vec<u8>]) -> Result<ClientConfig> {
+    let mut tls = if skip_cert_verify {
+        let provider = rustls::crypto::ring::default_provider();
+        RustlsClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipVerify))
+            .with_no_client_auth()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = rustls::crypto::ring::default_provider();
+        RustlsClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    tls.alpn_protocols = alpn.to_vec();
+    let quic_tls = QuicClientConfig::try_from(tls).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(ClientConfig::new(Arc::new(quic_tls)))
+}
+
+struct TuicStream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    _conn: Connection,
+    _endpoint: Endpoint,
+}
+
+impl AsyncRead for TuicStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TuicStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        match Pin::new(&mut self.send).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
+            Poll::Ready(Err(e)) => {
+                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        match Pin::new(&mut self.send).poll_flush(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => {
+                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        match Pin::new(&mut self.send).poll_shutdown(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => {
+                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SkipVerify;
+
+impl rustls::client::danger::ServerCertVerifier for SkipVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+// need Rng for port hop
+use rand::Rng;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_parse() {
+        let u = parse_uuid("2DD61D93-75D8-4DA4-AC0E-6AECE7EAC365").unwrap();
+        assert_eq!(u[0], 0x2d);
+    }
+
+    #[test]
+    fn blake3_token_len() {
+        let t = blake3::hash(b"pwd");
+        assert_eq!(t.as_bytes().len(), 32);
+    }
+}

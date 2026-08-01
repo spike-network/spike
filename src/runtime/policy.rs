@@ -612,6 +612,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 psk,
                 version,
                 reuse,
+                obfs: param_str(p, "obfs"),
+                obfs_host: param_str(p, "obfs-host"),
             })
         }
         "anytls" => {
@@ -651,6 +653,68 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 port_hopping,
             })
         }
+        "vmess" => {
+            let uuid = param_str(p, "username")
+                .ok_or_else(|| anyhow::anyhow!("vmess missing username (uuid)"))?;
+            let security = crate::runtime::vmess::VmessSecurity::parse(
+                param_str(p, "encrypt-method")
+                    .as_deref()
+                    .unwrap_or("auto"),
+            );
+            let sni = param_str(p, "sni");
+            // TLS when sni set or explicit tls=true
+            let tls = sni.is_some() || param_bool(p, &["tls"]);
+            Ok(Outbound::Vmess {
+                server: p
+                    .server
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                uuid,
+                security,
+                tls,
+                sni,
+                skip_cert_verify: param_bool(
+                    p,
+                    &["skip-cert-verify", "skip-server-cert-verify"],
+                ),
+            })
+        }
+        "tuic" => {
+            let token = param_str(p, "token");
+            let uuid = param_str(p, "uuid").or_else(|| param_str(p, "username"));
+            let password = param_str(p, "password");
+            if token.is_none() && (uuid.is_none() || password.is_none()) {
+                bail!("tuic requires token= (v4) or uuid=+password= (v5)");
+            }
+            let alpn = param_str(p, "alpn")
+                .map(|s| {
+                    s.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let port_hopping = param_str(p, "port-hopping")
+                .and_then(|s| crate::runtime::hysteria2::parse_port_hopping(&s));
+            Ok(Outbound::Tuic {
+                server: p
+                    .server
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                token,
+                uuid,
+                password,
+                sni: param_str(p, "sni"),
+                skip_cert_verify: param_bool(
+                    p,
+                    &["skip-cert-verify", "skip-server-cert-verify"],
+                ),
+                alpn,
+                port_hopping,
+            })
+        }
         other => bail!("runtime does not support proxy type `{other}` yet"),
     }
 }
@@ -672,6 +736,54 @@ pub fn unique_members(members: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::profile::{parse_str, ParseOptions};
+
+    #[test]
+    fn vmess_parsed() {
+        let leaf = leaf_from_proxy_body(
+            "vmess, 1.2.3.4, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, encrypt-method=auto, sni=www.example.com, skip-cert-verify=true",
+        )
+        .unwrap();
+        match leaf.outbound {
+            Outbound::Vmess {
+                server,
+                port,
+                uuid,
+                tls,
+                sni,
+                skip_cert_verify,
+                ..
+            } => {
+                assert_eq!(server, "1.2.3.4");
+                assert_eq!(port, 443);
+                assert!(uuid.contains("0233d11c"));
+                assert!(tls);
+                assert_eq!(sni.as_deref(), Some("www.example.com"));
+                assert!(skip_cert_verify);
+            }
+            _ => panic!("expected vmess"),
+        }
+    }
+
+    #[test]
+    fn tuic_token_parsed() {
+        let leaf = leaf_from_proxy_body(
+            "tuic, 1.2.3.4, 443, token=secret, alpn=h3, skip-cert-verify=true",
+        )
+        .unwrap();
+        match leaf.outbound {
+            Outbound::Tuic {
+                token,
+                alpn,
+                skip_cert_verify,
+                ..
+            } => {
+                assert_eq!(token.as_deref(), Some("secret"));
+                assert_eq!(alpn, vec!["h3".to_string()]);
+                assert!(skip_cert_verify);
+            }
+            _ => panic!("expected tuic"),
+        }
+    }
 
     #[test]
     fn hysteria2_parsed() {
@@ -725,7 +837,7 @@ mod tests {
     #[test]
     fn snell_parsed() {
         let leaf = leaf_from_proxy_body(
-            "snell, 1.2.3.4, 11280, psk=secret, version=5, reuse=true",
+            "snell, 1.2.3.4, 11280, psk=secret, version=5, reuse=true, obfs=http, obfs-host=cdn.example.com",
         )
         .unwrap();
         match leaf.outbound {
@@ -735,12 +847,16 @@ mod tests {
                 psk,
                 version,
                 reuse,
+                obfs,
+                obfs_host,
             } => {
                 assert_eq!(server, "1.2.3.4");
                 assert_eq!(port, 11280);
                 assert_eq!(psk, "secret");
                 assert_eq!(version, 5);
                 assert!(reuse);
+                assert_eq!(obfs.as_deref(), Some("http"));
+                assert_eq!(obfs_host.as_deref(), Some("cdn.example.com"));
             }
             _ => panic!("expected snell"),
         }
