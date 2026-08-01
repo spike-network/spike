@@ -6,7 +6,7 @@
 //! Spec v5: https://github.com/tuic-protocol/tuic/blob/master/SPEC.md
 
 use crate::runtime::stream::AnyStream;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
 use rustls::ClientConfig as RustlsClientConfig;
@@ -188,7 +188,7 @@ impl TuicUdpConn {
         let assoc_id = *self
             .assocs
             .entry(key)
-            .or_insert_with(|| rand::thread_rng().gen());
+            .or_insert_with(|| rand::thread_rng().r#gen());
         let pkt_id = self.next_pkt;
         self.next_pkt = self.next_pkt.wrapping_add(1);
         let mut msg = Vec::with_capacity(32 + payload.len());

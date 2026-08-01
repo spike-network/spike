@@ -8,7 +8,7 @@
 //! flags=0x80 | msgID | (chunkIdx<<4|totalChunks) | padLen_be16 | padding | chunk
 //! ```
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use rand::Rng;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ pub fn fragment(packet: &[u8], min_size: usize, max_size: usize) -> Result<Vec<V
 
     let mut rng = rand::thread_rng();
     let n = rng.gen_range(MIN_CHUNKS..=MAX_CHUNKS) as usize;
-    let msg_id: u8 = rng.gen();
+    let msg_id: u8 = rng.r#gen();
 
     // Split into n roughly equal chunks
     let mut chunks = Vec::with_capacity(n);

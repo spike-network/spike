@@ -15,7 +15,7 @@
 
 use crate::runtime::gecko::{self, GeckoReassembler};
 use crate::runtime::stream::AnyStream;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use bytes::BufMut;
 use http::{Method, Request};
 use quinn::crypto::rustls::QuicClientConfig;
@@ -166,7 +166,7 @@ impl Hy2UdpConn {
         let sid = *self
             .sessions
             .entry(key)
-            .or_insert_with(|| rand::thread_rng().gen());
+            .or_insert_with(|| rand::thread_rng().r#gen());
         let pkt_id = self.next_pkt;
         self.next_pkt = self.next_pkt.wrapping_add(1);
         let addr_str = format!("{host}:{port}");
