@@ -89,15 +89,17 @@ impl PolicyEngine {
         &self.table
     }
 
-    /// Manually select a member for a `select` group (and soft-override others).
+    /// Manually select a configured member for a group.
     pub async fn select_member(&self, group: &str, member: &str) -> Result<()> {
         let g = self
             .table
             .find_group(group)
             .with_context(|| format!("unknown group `{group}`"))?;
-        if !g.members.iter().any(|m| m.eq_ignore_ascii_case(member))
-            && !self.table.has_policy(member)
-        {
+        let is_member = g.members.iter().any(|m| m.eq_ignore_ascii_case(member))
+            || g.default_member
+                .as_ref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(member));
+        if !is_member {
             bail!("`{member}` is not a member of group `{group}`");
         }
         let mut st = self.state.write().await;
@@ -114,10 +116,11 @@ impl PolicyEngine {
         let g = self.table.find_group(group)?;
         let st = self.state.read().await;
         match g.kind {
-            GroupKind::Select => st
+            GroupKind::Select | GroupKind::Other => st
                 .selected
                 .get(&g.name)
                 .cloned()
+                .or_else(|| g.default_member.clone())
                 .or_else(|| g.members.first().cloned()),
             GroupKind::UrlTest => st
                 .url_test_winner
@@ -214,42 +217,21 @@ impl PolicyEngine {
 
         match group.kind {
             GroupKind::Select | GroupKind::Other => {
-                // Prefer manual/default selection, then fall through other members on
-                // failure. (Strict Surge select never auto-falls through; MVP does so
-                // a dead first url-test child does not black-hole the whole select.)
-                let primary = self.pick_select_or_heuristic(&group).await;
-                let mut order = vec![primary.clone()];
-                for m in &group.members {
-                    if !m.eq_ignore_ascii_case(&primary) {
-                        order.push(m.clone());
-                    }
-                }
-                if let Some(d) = &group.default_member
-                    && !order.iter().any(|m| m.eq_ignore_ascii_case(d))
-                {
-                    order.push(d.clone());
-                }
-                debug!(group = %group.name, ?order, "group select/other try order");
-                let mut last_err = None;
-                for member in order {
-                    match self
-                        .dial_inner(&member, target_host, target_port, depth + 1)
-                        .await
-                    {
-                        Ok(s) => return Ok(s),
-                        Err(e) => {
-                            debug!(
-                                group = %group.name,
-                                %member,
-                                error = %e,
-                                "select member failed; trying next"
-                            );
-                            last_err = Some(e);
-                        }
-                    }
-                }
-                Err(last_err.unwrap_or_else(|| anyhow::anyhow!("select group empty")))
-                    .with_context(|| format!("select group `{}`", group.name))
+                // Selection groups are strict: a failed selected member must not
+                // silently change the configured policy (especially to DIRECT).
+                let member = self
+                    .pick_select_or_heuristic(&group)
+                    .await
+                    .with_context(|| format!("selection group `{}`", group.name))?;
+                debug!(group = %group.name, %member, "selection group member");
+                self.dial_inner(&member, target_host, target_port, depth + 1)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "selection group `{}` selected member `{member}`",
+                            group.name
+                        )
+                    })
             }
             GroupKind::Fallback => {
                 // Do not block on health probes — try members immediately.
@@ -321,7 +303,10 @@ impl PolicyEngine {
             }
             GroupKind::LoadBalance => {
                 self.kick_background_probes(&group);
-                let member = self.pick_load_balance(&group, target_host).await;
+                let member = self
+                    .pick_load_balance(&group, target_host)
+                    .await
+                    .with_context(|| format!("load-balance group `{}`", group.name))?;
                 debug!(group = %group.name, %member, host = %target_host, "load-balance");
                 match self
                     .dial_inner(&member, target_host, target_port, depth + 1)
@@ -348,20 +333,20 @@ impl PolicyEngine {
         }
     }
 
-    async fn pick_select_or_heuristic(&self, group: &GroupDef) -> String {
+    async fn pick_select_or_heuristic(&self, group: &GroupDef) -> Result<String> {
         let st = self.state.read().await;
         if let Some(sel) = st.selected.get(&group.name) {
-            return sel.clone();
+            return Ok(sel.clone());
         }
         drop(st);
         if let Some(d) = &group.default_member {
-            return d.clone();
+            return Ok(d.clone());
         }
         group
             .members
             .first()
             .cloned()
-            .unwrap_or_else(|| "DIRECT".into())
+            .with_context(|| format!("policy group `{}` has no members", group.name))
     }
 
     async fn fallback_order(&self, group: &GroupDef) -> Vec<String> {
@@ -433,7 +418,7 @@ impl PolicyEngine {
         out
     }
 
-    async fn pick_load_balance(&self, group: &GroupDef, host: &str) -> String {
+    async fn pick_load_balance(&self, group: &GroupDef, host: &str) -> Result<String> {
         let alive = self.alive_members(group).await;
         let pool = if alive.is_empty() {
             group.members.clone()
@@ -444,7 +429,7 @@ impl PolicyEngine {
             return group
                 .default_member
                 .clone()
-                .unwrap_or_else(|| "DIRECT".into());
+                .with_context(|| format!("policy group `{}` has no members", group.name));
         }
         if group.persistent {
             let sticky_key = format!("{}\\0{}", group.name, host.to_ascii_lowercase());
@@ -452,7 +437,7 @@ impl PolicyEngine {
             if let Some(m) = st.sticky.get(&sticky_key)
                 && pool.iter().any(|p| p.eq_ignore_ascii_case(m))
             {
-                return m.clone();
+                return Ok(m.clone());
             }
             drop(st);
             // hash host into pool
@@ -460,11 +445,11 @@ impl PolicyEngine {
             let chosen = pool[idx].clone();
             let mut st = self.state.write().await;
             st.sticky.insert(sticky_key, chosen.clone());
-            return chosen;
+            return Ok(chosen);
         }
         let idx =
             (Instant::now().elapsed().as_nanos() as usize).wrapping_mul(2654435761) % pool.len();
-        pool[idx].clone()
+        Ok(pool[idx].clone())
     }
 
     async fn alive_members(&self, group: &GroupDef) -> Vec<String> {
@@ -786,6 +771,20 @@ pub fn sticky_index(host: &str, n: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    use tokio::net::TcpListener;
+
+    fn engine_from_profile(source: &str) -> Arc<PolicyEngine> {
+        let profile = parse_str(
+            source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    }
 
     #[test]
     fn rtt_order() {
@@ -807,5 +806,53 @@ mod tests {
         let i1 = sticky_index("example.com", 3);
         let i2 = sticky_index("example.com", 3);
         assert_eq!(i1, i2);
+    }
+
+    #[tokio::test]
+    async fn select_does_not_fall_through_to_another_member() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let engine = engine_from_profile(
+            r#"
+[Proxy Group]
+G = select, REJECT, DIRECT
+"#,
+        );
+
+        let err = match engine.dial("G", "127.0.0.1", port).await {
+            Ok(_) => panic!("selected REJECT unexpectedly fell through to DIRECT"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("selected member `REJECT`"));
+    }
+
+    #[tokio::test]
+    async fn empty_external_groups_do_not_default_to_direct() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        for kind in ["select", "load-balance"] {
+            let source =
+                format!("[Proxy Group]\nG = {kind}, policy-path=https://example.invalid/list\n");
+            let engine = engine_from_profile(&source);
+            let err = match engine.dial("G", "127.0.0.1", port).await {
+                Ok(_) => panic!("empty {kind} group unexpectedly used DIRECT"),
+                Err(err) => err,
+            };
+            assert!(format!("{err:#}").contains("has no members"));
+        }
+    }
+
+    #[tokio::test]
+    async fn selection_rejects_policies_outside_the_group() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy Group]
+G = select, DIRECT
+"#,
+        );
+
+        let err = engine.select_member("G", "REJECT").await.unwrap_err();
+        assert!(err.to_string().contains("is not a member"));
     }
 }
