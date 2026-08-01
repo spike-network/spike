@@ -77,8 +77,8 @@ impl Controller for Brutal {
         if sample > Duration::ZERO {
             // EWMA
             let alpha = 0.125;
-            let srtt_ns = self.srtt.as_nanos() as f64 * (1.0 - alpha)
-                + sample.as_nanos() as f64 * alpha;
+            let srtt_ns =
+                self.srtt.as_nanos() as f64 * (1.0 - alpha) + sample.as_nanos() as f64 * alpha;
             self.srtt = Duration::from_nanos(srtt_ns as u64);
         }
         let _ = sent;

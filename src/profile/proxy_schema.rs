@@ -428,10 +428,7 @@ pub fn validate_proxies(
                     );
                 }
                 Entry::List {
-                    value,
-                    line,
-                    file,
-                    ..
+                    value, line, file, ..
                 } => {
                     diags.push(Diagnostic {
                         severity: Severity::Warning,
@@ -494,10 +491,7 @@ fn validate_one_proxy(
         };
         diags.push(Diagnostic {
             severity: sev,
-            message: format!(
-                "proxy `{name}` has unknown type `{}`",
-                parsed.type_name
-            ),
+            message: format!("proxy `{name}` has unknown type `{}`", parsed.type_name),
             line: Some(line),
             file: file.clone(),
             section: Some("Proxy".into()),
@@ -540,11 +534,7 @@ fn validate_one_proxy(
 
     // Required params
     for req in schema.required_params {
-        if !parsed
-            .params
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case(req))
-        {
+        if !parsed.params.keys().any(|k| k.eq_ignore_ascii_case(req)) {
             // ssh: username required but password OR private-key
             if schema.name == "ssh" && *req == "username" {
                 // still required
@@ -558,7 +548,10 @@ fn validate_one_proxy(
 
     // ssh special: need password or private-key
     if schema.name == "ssh" {
-        let has_pw = parsed.params.keys().any(|k| k.eq_ignore_ascii_case("password"));
+        let has_pw = parsed
+            .params
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("password"));
         let has_key = parsed
             .params
             .keys()
@@ -600,9 +593,7 @@ fn validate_one_proxy(
             if !wg_sections.contains(sec) {
                 diags.push(Diagnostic {
                     severity: Severity::Error,
-                    message: format!(
-                        "proxy `{name}` references missing [WireGuard {sec}]"
-                    ),
+                    message: format!("proxy `{name}` references missing [WireGuard {sec}]"),
                     line: Some(line),
                     file: file.clone(),
                     section: Some("Proxy".into()),
@@ -612,7 +603,13 @@ fn validate_one_proxy(
     }
 
     // Bool-like flags light check
-    for flag in ["udp-relay", "reuse", "ws", "vmess-aead", "always-use-connect"] {
+    for flag in [
+        "udp-relay",
+        "reuse",
+        "ws",
+        "vmess-aead",
+        "always-use-connect",
+    ] {
         if let Some(v) = parsed
             .params
             .iter()
@@ -646,7 +643,10 @@ mod tests {
         assert_eq!(p.type_name, "http");
         assert_eq!(p.server.as_deref(), Some("1.2.3.4"));
         assert_eq!(p.port, Some(443));
-        assert_eq!(p.params.get("username").map(String::as_str), Some("username"));
+        assert_eq!(
+            p.params.get("username").map(String::as_str),
+            Some("username")
+        );
     }
 
     #[test]
@@ -658,7 +658,9 @@ mod tests {
         assert_eq!(p.params.get("password").map(String::as_str), Some("abcd"));
         let schema = lookup_proxy_type("ss").unwrap();
         for req in schema.required_params {
-            assert!(p.params.contains_key(*req) || p.params.keys().any(|k| k.eq_ignore_ascii_case(req)));
+            assert!(
+                p.params.contains_key(*req) || p.params.keys().any(|k| k.eq_ignore_ascii_case(req))
+            );
         }
     }
 

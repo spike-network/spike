@@ -78,11 +78,7 @@ pub async fn handle_socks5(
                     socks_reply(&mut client, 0x00).await?;
                     let r = relay(client, remote).await;
                     conn_log
-                        .finish(
-                            cid,
-                            r.is_ok(),
-                            r.as_ref().err().map(|e| e.to_string()),
-                        )
+                        .finish(cid, r.is_ok(), r.as_ref().err().map(|e| e.to_string()))
                         .await;
                     r?;
                 }
@@ -106,12 +102,7 @@ pub async fn handle_socks5(
             socks_reply_addr(&mut client, 0x00, local).await?;
             info!(%peer, %local, "SOCKS5 UDP ASSOCIATE");
             crate::runtime::udp_relay::run_socks5_udp_associate(
-                client,
-                peer,
-                udp,
-                ctx,
-                engine,
-                conn_log,
+                client, peer, udp, ctx, engine, conn_log,
             )
             .await?;
         }

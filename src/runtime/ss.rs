@@ -203,10 +203,8 @@ async fn dial_ss2022_over(
     if echo_salt != salt.as_slice() {
         bail!("ss2022 response salt mismatch");
     }
-    let first_plen = u16::from_be_bytes([
-        resp_hdr[9 + salt_len],
-        resp_hdr[9 + salt_len + 1],
-    ]) as usize;
+    let first_plen =
+        u16::from_be_bytes([resp_hdr[9 + salt_len], resp_hdr[9 + salt_len + 1]]) as usize;
 
     // First payload chunk follows immediately (length from header)
     let mut first_ct = vec![0u8; first_plen + TAG_LEN];
@@ -276,7 +274,10 @@ fn blake3_session_subkey(psk: &[u8], salt: &[u8]) -> [u8; 32] {
 
 fn b64_decode(input: &str) -> Result<Vec<u8>> {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let s: String = input.chars().filter(|c| *c != '=' && !c.is_whitespace()).collect();
+    let s: String = input
+        .chars()
+        .filter(|c| *c != '=' && !c.is_whitespace())
+        .collect();
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -287,7 +288,15 @@ fn b64_decode(input: &str) -> Result<Vec<u8>> {
             let v = T
                 .iter()
                 .position(|&x| x == c)
-                .or_else(|| if c == b'-' { Some(62) } else if c == b'_' { Some(63) } else { None })
+                .or_else(|| {
+                    if c == b'-' {
+                        Some(62)
+                    } else if c == b'_' {
+                        Some(63)
+                    } else {
+                        None
+                    }
+                })
                 .ok_or_else(|| anyhow::anyhow!("bad base64"))? as u32;
             n = (n << 6) | v;
         }
@@ -946,12 +955,14 @@ pub fn seal_aead2017_udp(
     let nonce = [0u8; 12];
     let ct = match method {
         SsMethod::Aes128Gcm => {
-            let c = aes_gcm::Aes128Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let c =
+                aes_gcm::Aes128Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
             c.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice())
                 .map_err(|_| anyhow::anyhow!("ss udp seal"))?
         }
         SsMethod::Aes256Gcm => {
-            let c = aes_gcm::Aes256Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let c =
+                aes_gcm::Aes256Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
             c.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice())
                 .map_err(|_| anyhow::anyhow!("ss udp seal"))?
         }
@@ -989,12 +1000,14 @@ pub fn open_aead2017_udp(
     let nonce = [0u8; 12];
     let plain = match method {
         SsMethod::Aes128Gcm => {
-            let c = aes_gcm::Aes128Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let c =
+                aes_gcm::Aes128Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
             c.decrypt(aes_gcm::Nonce::from_slice(&nonce), ct)
                 .map_err(|_| anyhow::anyhow!("ss udp open"))?
         }
         SsMethod::Aes256Gcm => {
-            let c = aes_gcm::Aes256Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let c =
+                aes_gcm::Aes256Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
             c.decrypt(aes_gcm::Nonce::from_slice(&nonce), ct)
                 .map_err(|_| anyhow::anyhow!("ss udp open"))?
         }

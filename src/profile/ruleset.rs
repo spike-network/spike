@@ -67,10 +67,7 @@ pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> Expan
     for section in profile.sections_named("Rule") {
         for entry in &section.entries {
             let Entry::List {
-                value,
-                line,
-                file,
-                ..
+                value, line, file, ..
             } = entry
             else {
                 continue;
@@ -195,10 +192,7 @@ fn expand_one(
             if depth >= options.max_depth {
                 report.diagnostics.push(Diagnostic {
                     severity: Severity::Error,
-                    message: format!(
-                        "{} expansion depth exceeded for `{ref_name}`",
-                        rule.rtype
-                    ),
+                    message: format!("{} expansion depth exceeded for `{ref_name}`", rule.rtype),
                     line: Some(line),
                     file: file.map(|p| p.to_path_buf()),
                     section: Some("Rule".into()),
@@ -242,10 +236,7 @@ fn expand_one(
             stack.remove(&key);
             report.diagnostics.push(Diagnostic {
                 severity: Severity::Info,
-                message: format!(
-                    "{} remote expanded: {ref_name}",
-                    rule.rtype
-                ),
+                message: format!("{} remote expanded: {ref_name}", rule.rtype),
                 line: Some(line),
                 file: file.map(|p| p.to_path_buf()),
                 section: Some("Rule".into()),
@@ -254,10 +245,7 @@ fn expand_one(
         }
         report.diagnostics.push(Diagnostic {
             severity: Severity::Info,
-            message: format!(
-                "{} remote ref not fetched: {ref_name}",
-                rule.rtype
-            ),
+            message: format!("{} remote ref not fetched: {ref_name}", rule.rtype),
             line: Some(line),
             file: file.map(|p| p.to_path_buf()),
             section: Some("Rule".into()),
@@ -284,10 +272,7 @@ fn expand_one(
     if depth >= options.max_depth {
         report.diagnostics.push(Diagnostic {
             severity: Severity::Error,
-            message: format!(
-                "{} expansion depth exceeded for `{ref_name}`",
-                rule.rtype
-            ),
+            message: format!("{} expansion depth exceeded for `{ref_name}`", rule.rtype),
             line: Some(line),
             file: file.map(|p| p.to_path_buf()),
             section: Some("Rule".into()),
@@ -489,20 +474,12 @@ fn find_inline_ruleset(profile: &Profile, name: &str) -> Option<Vec<(usize, Stri
             let mut lines = Vec::new();
             for entry in &section.entries {
                 match entry {
-                    Entry::List {
-                        value, line, ..
-                    } => lines.push((*line, value.clone())),
+                    Entry::List { value, line, .. } => lines.push((*line, value.clone())),
                     Entry::KeyValue {
-                        key,
-                        value,
-                        line,
-                        ..
+                        key, value, line, ..
                     } => lines.push((*line, format!("{key} = {value}"))),
                     Entry::Named {
-                        name,
-                        body,
-                        line,
-                        ..
+                        name, body, line, ..
                     } => lines.push((*line, format!("{name} = {body}"))),
                     _ => {}
                 }
@@ -613,7 +590,11 @@ mod tests {
     fn expand_local_ruleset() {
         let dir = tempfile_dir();
         let set_path = dir.join("ads.list");
-        fs::write(&set_path, "DOMAIN-SUFFIX,ads.example\nDOMAIN,tracker.test\n").unwrap();
+        fs::write(
+            &set_path,
+            "DOMAIN-SUFFIX,ads.example\nDOMAIN,tracker.test\n",
+        )
+        .unwrap();
 
         let conf = dir.join("main.conf");
         let mut f = fs::File::create(&conf).unwrap();
@@ -639,7 +620,10 @@ mod tests {
             },
         );
         assert!(
-            report.diagnostics.iter().all(|d| d.severity != Severity::Error),
+            report
+                .diagnostics
+                .iter()
+                .all(|d| d.severity != Severity::Error),
             "{:?}",
             report.diagnostics
         );
@@ -657,11 +641,7 @@ mod tests {
         let set_path = dir.join("dom.txt");
         fs::write(&set_path, ".google.com\nexample.com\n").unwrap();
         let conf = dir.join("main.conf");
-        fs::write(
-            &conf,
-            "[Rule]\nDOMAIN-SET,dom.txt,DIRECT\nFINAL,DIRECT\n",
-        )
-        .unwrap();
+        fs::write(&conf, "[Rule]\nDOMAIN-SET,dom.txt,DIRECT\nFINAL,DIRECT\n").unwrap();
         let profile = parse_file(&conf, &ParseOptions::default()).unwrap();
         let report = expand_profile_rules(
             &profile,

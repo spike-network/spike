@@ -183,15 +183,7 @@ impl Context {
                 })?;
 
                 if self.options.expand_includes {
-                    self.expand_include(
-                        sec,
-                        &paths,
-                        file,
-                        line_no,
-                        depth,
-                        &file_owned,
-                        code_part,
-                    )?;
+                    self.expand_include(sec, &paths, file, line_no, depth, &file_owned, code_part)?;
                 } else {
                     sec.entries.push(Entry::Include {
                         paths,
@@ -215,15 +207,7 @@ impl Context {
                     ParseError::at(file, line_no, "#!include outside of any section")
                 })?;
                 if self.options.expand_includes {
-                    self.expand_include(
-                        sec,
-                        &paths,
-                        file,
-                        line_no,
-                        depth,
-                        &file_owned,
-                        code_part,
-                    )?;
+                    self.expand_include(sec, &paths, file, line_no, depth, &file_owned, code_part)?;
                 } else {
                     sec.entries.push(Entry::Include {
                         paths,
@@ -305,7 +289,11 @@ impl Context {
                 return Err(ParseError::at(
                     parent_file,
                     line_no,
-                    format!("include not found: {} (resolved {})", path_str, resolved.display()),
+                    format!(
+                        "include not found: {} (resolved {})",
+                        path_str,
+                        resolved.display()
+                    ),
                 ));
             }
 
@@ -320,9 +308,7 @@ impl Context {
             // Per Surge docs: included file contains section declaration(s).
             let mut matched = false;
             for inc_sec in included.sections {
-                if inc_sec.name.eq_ignore_ascii_case(&section.name)
-                    && inc_sec.arg == section.arg
-                {
+                if inc_sec.name.eq_ignore_ascii_case(&section.name) && inc_sec.arg == section.arg {
                     section.entries.extend(inc_sec.entries);
                     matched = true;
                 } else if inc_sec.name.eq_ignore_ascii_case(&section.name) {

@@ -90,12 +90,18 @@ pub fn split_requirement(line: &str) -> (String, Option<String>) {
     // Trailing //!REQUIREMENT … (older clients treat //! as // comment)
     if let Some(idx) = find_trailing_marker(trimmed, "//!REQUIREMENT") {
         let code = trimmed[..idx].trim_end().to_string();
-        let req = format!("#!REQUIREMENT {}", trimmed[idx + "//!REQUIREMENT".len()..].trim());
+        let req = format!(
+            "#!REQUIREMENT {}",
+            trimmed[idx + "//!REQUIREMENT".len()..].trim()
+        );
         return (code, Some(req));
     }
     if let Some(idx) = find_trailing_marker(trimmed, "//!requirement") {
         let code = trimmed[..idx].trim_end().to_string();
-        let req = format!("#!REQUIREMENT {}", trimmed[idx + "//!requirement".len()..].trim());
+        let req = format!(
+            "#!REQUIREMENT {}",
+            trimmed[idx + "//!requirement".len()..].trim()
+        );
         return (code, Some(req));
     }
 
@@ -220,7 +226,8 @@ mod tests {
 
     #[test]
     fn url_not_comment() {
-        let (code, c) = strip_inline_comment("proxy-test-url = http://www.gstatic.com/generate_204");
+        let (code, c) =
+            strip_inline_comment("proxy-test-url = http://www.gstatic.com/generate_204");
         assert!(c.is_none());
         assert!(code.contains("http://"));
     }

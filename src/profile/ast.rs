@@ -206,13 +206,8 @@ pub fn classify_section(name: &str) -> SectionKind {
     match name.to_ascii_lowercase().as_str() {
         "general" | "replica" | "mitm" | "mtproto" => SectionKind::KeyValue,
         "proxy" | "proxy group" | "host" | "script" | "panel" | "keystore" => SectionKind::Named,
-        "rule"
-        | "url rewrite"
-        | "header rewrite"
-        | "body rewrite"
-        | "map local"
-        | "ssid setting"
-        | "ruleset" => SectionKind::Ordered,
+        "rule" | "url rewrite" | "header rewrite" | "body rewrite" | "map local"
+        | "ssid setting" | "ruleset" => SectionKind::Ordered,
         "wireguard" => SectionKind::KeyValue,
         _ => SectionKind::Unknown,
     }
@@ -246,7 +241,14 @@ pub fn normalize_section_name(name: &str) -> String {
 pub fn split_section_header(raw: &str) -> (String, Option<String>) {
     let raw = raw.trim();
     // Known multi-word section names first.
-    let multi = ["Proxy Group", "URL Rewrite", "Header Rewrite", "Body Rewrite", "Map Local", "SSID Setting"];
+    let multi = [
+        "Proxy Group",
+        "URL Rewrite",
+        "Header Rewrite",
+        "Body Rewrite",
+        "Map Local",
+        "SSID Setting",
+    ];
     for m in multi {
         if raw.eq_ignore_ascii_case(m) {
             return (normalize_section_name(m), None);

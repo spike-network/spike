@@ -147,12 +147,9 @@ impl PolicyEngine {
     ) -> Result<AnyStream> {
         // underlying-proxy: first reach the proxy server via another policy.
         let transport = if let Some(und) = &leaf.underlying {
-            let (srv, port) = leaf
-                .outbound
-                .proxy_endpoint()
-                .with_context(|| {
-                    format!("underlying-proxy set but outbound has no remote endpoint")
-                })?;
+            let (srv, port) = leaf.outbound.proxy_endpoint().with_context(|| {
+                format!("underlying-proxy set but outbound has no remote endpoint")
+            })?;
             debug!(
                 underlying = %und,
                 proxy = %srv,
@@ -467,8 +464,8 @@ impl PolicyEngine {
             st.sticky.insert(sticky_key, chosen.clone());
             return chosen;
         }
-        let idx = (Instant::now().elapsed().as_nanos() as usize).wrapping_mul(2654435761)
-            % pool.len();
+        let idx =
+            (Instant::now().elapsed().as_nanos() as usize).wrapping_mul(2654435761) % pool.len();
         pool[idx].clone()
     }
 
@@ -628,10 +625,7 @@ fn health_key(group: &str, member: &str) -> String {
 }
 
 fn group_test_url(group: &GroupDef, global: &str) -> String {
-    group
-        .test_url
-        .clone()
-        .unwrap_or_else(|| global.to_string())
+    group.test_url.clone().unwrap_or_else(|| global.to_string())
 }
 
 fn fnv_hash(s: &str) -> u64 {

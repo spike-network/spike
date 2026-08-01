@@ -172,9 +172,7 @@ impl AsyncRead for HttpObfs {
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
 // ---------- TLS simple-obfs (fake ClientHello framing) ----------
@@ -268,9 +266,8 @@ impl AsyncRead for TlsObfs {
             let want = this.remain.min(buf.remaining());
             let mut tmp = vec![0u8; want];
             return match tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    this.inner.read_exact(&mut tmp).await
-                })
+                tokio::runtime::Handle::current()
+                    .block_on(async { this.inner.read_exact(&mut tmp).await })
             }) {
                 Ok(_) => {
                     this.remain -= want;

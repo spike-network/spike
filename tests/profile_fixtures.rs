@@ -29,8 +29,7 @@ fn official_composed_profiles_parse() {
         .filter(|p| {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             // include-proxy.dconf is a fragment, loaded via include
-            p.extension().and_then(|s| s.to_str()) == Some("conf")
-                || name.ends_with(".sgmodule")
+            p.extension().and_then(|s| s.to_str()) == Some("conf") || name.ends_with(".sgmodule")
         })
         .collect();
     confs.sort();
@@ -53,8 +52,7 @@ fn official_composed_profiles_parse() {
 
 #[test]
 fn quick_start_shape() {
-    let path = fixtures_root()
-        .join("official/composed/quick-start.conf");
+    let path = fixtures_root().join("official/composed/quick-start.conf");
     let profile = parse_file(&path, &parse_opts()).unwrap();
     assert_eq!(profile.sections.len(), 4);
     assert!(profile.first_section("General").is_some());
@@ -84,8 +82,7 @@ fn quick_start_shape() {
 
 #[test]
 fn include_expands_proxy() {
-    let path = fixtures_root()
-        .join("official/composed/include-main.conf");
+    let path = fixtures_root().join("official/composed/include-main.conf");
     let profile = parse_file(&path, &parse_opts()).unwrap();
     assert!(
         profile.proxy_names().contains_key("ProxyA"),
@@ -96,8 +93,7 @@ fn include_expands_proxy() {
 
 #[test]
 fn module_meta() {
-    let path = fixtures_root()
-        .join("official/composed/mitm-all.sgmodule");
+    let path = fixtures_root().join("official/composed/mitm-all.sgmodule");
     let profile = parse_file(&path, &parse_opts()).unwrap();
     assert!(profile.meta.iter().any(|m| m.key == "name"));
     assert!(profile.meta.iter().any(|m| m.key == "desc"));
@@ -107,8 +103,7 @@ fn module_meta() {
 
 #[test]
 fn comments_and_requirements() {
-    let path = fixtures_root()
-        .join("official/composed/comments-requirements.conf");
+    let path = fixtures_root().join("official/composed/comments-requirements.conf");
     let profile = parse_file(&path, &parse_opts()).unwrap();
 
     // dns-server line should not lose value to comments
@@ -127,9 +122,7 @@ fn comments_and_requirements() {
         .iter()
         .find_map(|e| match e {
             Entry::List {
-                value,
-                requirement,
-                ..
+                value, requirement, ..
             } if value.starts_with("DOMAIN,reject.com") => Some(requirement.clone()),
             _ => None,
         })
@@ -139,18 +132,14 @@ fn comments_and_requirements() {
 
 #[test]
 fn inline_url_not_comment() {
-    let path = fixtures_root()
-        .join("synthetic/inline-url-not-comment.conf");
+    let path = fixtures_root().join("synthetic/inline-url-not-comment.conf");
     let profile = parse_file(&path, &parse_opts()).unwrap();
     let general = profile.first_section("General").unwrap();
     let url = general.entries.iter().find_map(|e| match e {
         Entry::KeyValue { key, value, .. } if key == "proxy-test-url" => Some(value.clone()),
         _ => None,
     });
-    assert_eq!(
-        url.as_deref(),
-        Some("http://www.gstatic.com/generate_204")
-    );
+    assert_eq!(url.as_deref(), Some("http://www.gstatic.com/generate_204"));
 }
 
 #[test]
@@ -279,8 +268,7 @@ fn wireguard_fixture_links_section() {
 
 #[test]
 fn http_processing_sections_present() {
-    let path = fixtures_root()
-        .join("official/composed/http-processing.conf");
+    let path = fixtures_root().join("official/composed/http-processing.conf");
     let profile = parse_file(&path, &parse_opts()).unwrap();
     for name in [
         "URL Rewrite",
@@ -380,10 +368,19 @@ fn proxy_schema_bad_fixture() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(joined.contains("password"), "{joined}");
-    assert!(joined.contains("missing port") || joined.contains("port"), "{joined}");
+    assert!(
+        joined.contains("missing port") || joined.contains("port"),
+        "{joined}"
+    );
     assert!(joined.contains("totally-unknown"), "{joined}");
-    assert!(joined.contains("not-a-protocol") || joined.contains("unknown type"), "{joined}");
-    assert!(joined.contains("no-such-section") || joined.contains("WireGuard"), "{joined}");
+    assert!(
+        joined.contains("not-a-protocol") || joined.contains("unknown type"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("no-such-section") || joined.contains("WireGuard"),
+        "{joined}"
+    );
 }
 
 #[test]

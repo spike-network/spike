@@ -55,7 +55,8 @@ pub fn fragment(packet: &[u8], min_size: usize, max_size: usize) -> Result<Vec<V
         // Header overhead: 1+1+1+2 = 5 + pad + chunk
         let overhead = 5 + chunk.len();
         let target = if max_size > overhead {
-            rng.gen_range(min_size.min(max_size)..=max_size).max(overhead)
+            rng.gen_range(min_size.min(max_size)..=max_size)
+                .max(overhead)
         } else {
             overhead
         };

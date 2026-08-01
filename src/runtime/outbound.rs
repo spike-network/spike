@@ -307,9 +307,7 @@ pub async fn dial_with_transport(
             // already reached via underlying-proxy — typical chain is plain CONNECT).
             if let Some(mut stream) = transport {
                 if *tls {
-                    tracing::debug!(
-                        "https proxy over underlying-proxy: plain CONNECT on tunnel"
-                    );
+                    tracing::debug!("https proxy over underlying-proxy: plain CONNECT on tunnel");
                 }
                 http_connect_handshake(
                     &mut stream,
@@ -397,13 +395,8 @@ pub async fn dial_with_transport(
         } => {
             if let Some(t) = transport {
                 let host = obfs_host.as_deref().unwrap_or(server);
-                let t = crate::runtime::simple_obfs::wrap_obfs(
-                    t,
-                    obfs.as_deref(),
-                    host,
-                    *port,
-                )
-                .await?;
+                let t =
+                    crate::runtime::simple_obfs::wrap_obfs(t, obfs.as_deref(), host, *port).await?;
                 ss::dial_ss_over(t, *method, password, target_host, target_port).await
             } else {
                 ss::dial_ss(
@@ -474,13 +467,8 @@ pub async fn dial_with_transport(
         } => {
             if let Some(t) = transport {
                 let host = obfs_host.as_deref().unwrap_or(server);
-                let t = crate::runtime::simple_obfs::wrap_obfs(
-                    t,
-                    obfs.as_deref(),
-                    host,
-                    *port,
-                )
-                .await?;
+                let t =
+                    crate::runtime::simple_obfs::wrap_obfs(t, obfs.as_deref(), host, *port).await?;
                 snell::dial_snell_over(t, psk, *reuse, target_host, target_port).await
             } else {
                 snell::dial_snell(

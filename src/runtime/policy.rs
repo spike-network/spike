@@ -1,8 +1,6 @@
 //! Runtime policy table: leaf outbounds + proxy groups.
 
-use crate::profile::{
-    parse_group_body, parse_proxy_body, Entry, Profile,
-};
+use crate::profile::{parse_group_body, parse_proxy_body, Entry, Profile};
 use crate::runtime::outbound::Outbound;
 use crate::runtime::ss::SsMethod;
 use anyhow::{bail, Context, Result};
@@ -78,8 +76,8 @@ impl PolicyTable {
         for section in profile.sections_named("Proxy") {
             for entry in &section.entries {
                 if let Entry::Named { name, body, .. } = entry {
-                    let leaf = leaf_from_proxy_body(body)
-                        .with_context(|| format!("proxy `{name}`"))?;
+                    let leaf =
+                        leaf_from_proxy_body(body).with_context(|| format!("proxy `{name}`"))?;
                     leaves.insert(name.clone(), leaf);
                 }
             }
@@ -154,8 +152,8 @@ impl PolicyTable {
         opts: crate::runtime::policy_path::PolicyPathLoadOptions,
     ) -> Result<PolicyPathReport> {
         use crate::runtime::policy_path::{
-            apply_external_modifiers, load_policy_path_text, name_matches_filter, parse_policy_list,
-            uniquify_name,
+            apply_external_modifiers, load_policy_path_text, name_matches_filter,
+            parse_policy_list, uniquify_name,
         };
 
         let mut report = PolicyPathReport::default();
@@ -177,10 +175,7 @@ impl PolicyTable {
                     let list = parse_policy_list(&text);
                     let mut added = 0usize;
                     for ext in list {
-                        if !name_matches_filter(
-                            &ext.name,
-                            gdef.policy_regex_filter.as_deref(),
-                        ) {
+                        if !name_matches_filter(&ext.name, gdef.policy_regex_filter.as_deref()) {
                             continue;
                         }
                         let (mut name, body) = apply_external_modifiers(
@@ -456,12 +451,8 @@ fn param<'a>(params: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str>
 }
 
 fn param_true(params: &BTreeMap<String, String>, key: &str) -> bool {
-    param(params, key).is_some_and(|v| {
-        matches!(
-            v.to_ascii_lowercase().as_str(),
-            "true" | "yes" | "on" | "1"
-        )
-    })
+    param(params, key)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
 }
 
 /// Extremely small subset: `^...` prefix / contains / full match without a regex crate.
@@ -475,13 +466,16 @@ fn simple_regex_match(pattern: &str, text: &str) -> bool {
         return text.eq_ignore_ascii_case(inner);
     }
     if let Some(inner) = p.strip_prefix('^') {
-        return text.to_ascii_lowercase().starts_with(&inner.to_ascii_lowercase());
+        return text
+            .to_ascii_lowercase()
+            .starts_with(&inner.to_ascii_lowercase());
     }
     if let Some(inner) = p.strip_suffix('$') {
-        return text.to_ascii_lowercase().ends_with(&inner.to_ascii_lowercase());
+        return text
+            .to_ascii_lowercase()
+            .ends_with(&inner.to_ascii_lowercase());
     }
-    text.to_ascii_lowercase()
-        .contains(&p.to_ascii_lowercase())
+    text.to_ascii_lowercase().contains(&p.to_ascii_lowercase())
 }
 
 /// Parse proxy body into leaf (outbound + optional underlying-proxy).
@@ -509,12 +503,7 @@ fn param_bool(p: &crate::profile::ParsedProxy, keys: &[&str]) -> bool {
     p.params
         .iter()
         .find(|(k, _)| keys.iter().any(|x| k.eq_ignore_ascii_case(x)))
-        .map(|(_, v)| {
-            matches!(
-                v.to_ascii_lowercase().as_str(),
-                "true" | "1" | "yes" | "on"
-            )
-        })
+        .map(|(_, v)| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
         .unwrap_or(false)
 }
 
@@ -541,10 +530,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 password: param_str(p, "password").or_else(|| p.positional.get(1).cloned()),
                 tls,
                 sni: param_str(p, "sni"),
-                skip_cert_verify: param_bool(
-                    p,
-                    &["skip-cert-verify", "skip-server-cert-verify"],
-                ),
+                skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
             })
         }
         "socks5" | "socks5-tls" => {
@@ -559,17 +545,14 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 password: param_str(p, "password").or_else(|| p.positional.get(1).cloned()),
                 tls,
                 sni: param_str(p, "sni"),
-                skip_cert_verify: param_bool(
-                    p,
-                    &["skip-cert-verify", "skip-common-name-verify"],
-                ),
+                skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-common-name-verify"]),
             })
         }
         "ss" => {
             let method = param_str(p, "encrypt-method")
                 .ok_or_else(|| anyhow::anyhow!("ss missing encrypt-method"))?;
-            let password = param_str(p, "password")
-                .ok_or_else(|| anyhow::anyhow!("ss missing password"))?;
+            let password =
+                param_str(p, "password").ok_or_else(|| anyhow::anyhow!("ss missing password"))?;
             Ok(Outbound::Shadowsocks {
                 server: p
                     .server
@@ -594,10 +577,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
                 password,
                 sni: param_str(p, "sni"),
-                skip_cert_verify: param_bool(
-                    p,
-                    &["skip-cert-verify", "skip-server-cert-verify"],
-                ),
+                skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 ws,
                 ws_path: param_str(p, "ws-path"),
                 ws_headers: param_str(p, "ws-headers"),
@@ -633,10 +613,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
                 password,
                 sni: param_str(p, "sni"),
-                skip_cert_verify: param_bool(
-                    p,
-                    &["skip-cert-verify", "skip-server-cert-verify"],
-                ),
+                skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 reuse: param_bool(p, &["reuse"]),
             })
         }
@@ -653,10 +630,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
                 password,
                 sni: param_str(p, "sni"),
-                skip_cert_verify: param_bool(
-                    p,
-                    &["skip-cert-verify", "skip-server-cert-verify"],
-                ),
+                skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 port_hopping,
                 salamander: param_str(p, "salamander-password"),
                 gecko: param_str(p, "gecko-password"),
@@ -675,10 +649,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 username: param_str(p, "username"),
                 password: param_str(p, "password"),
                 sni: param_str(p, "sni"),
-                skip_cert_verify: param_bool(
-                    p,
-                    &["skip-cert-verify", "skip-server-cert-verify"],
-                ),
+                skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 headers: param_str(p, "headers"),
                 max_streams: crate::runtime::h2_connect::parse_max_streams(
                     param_str(p, "max-streams").as_deref(),
@@ -690,9 +661,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             let uuid = param_str(p, "username")
                 .ok_or_else(|| anyhow::anyhow!("vmess missing username (uuid)"))?;
             let security = crate::runtime::vmess::VmessSecurity::parse(
-                param_str(p, "encrypt-method")
-                    .as_deref()
-                    .unwrap_or("auto"),
+                param_str(p, "encrypt-method").as_deref().unwrap_or("auto"),
             );
             let sni = param_str(p, "sni");
             let ws = param_bool(p, &["ws"]);
@@ -708,10 +677,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 security,
                 tls,
                 sni,
-                skip_cert_verify: param_bool(
-                    p,
-                    &["skip-cert-verify", "skip-server-cert-verify"],
-                ),
+                skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 ws,
                 ws_path: param_str(p, "ws-path"),
                 ws_headers: param_str(p, "ws-headers"),
@@ -744,10 +710,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 uuid,
                 password,
                 sni: param_str(p, "sni"),
-                skip_cert_verify: param_bool(
-                    p,
-                    &["skip-cert-verify", "skip-server-cert-verify"],
-                ),
+                skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 alpn,
                 port_hopping,
             })

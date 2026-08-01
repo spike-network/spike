@@ -542,10 +542,7 @@ impl AsyncWrite for MuxStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if !self.fin_sent {
             let _ = self.session.send_frame(CMD_FIN, self.sid, &[]);
             self.fin_sent = true;

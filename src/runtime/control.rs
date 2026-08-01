@@ -45,11 +45,7 @@ impl ControlPlane {
     }
 
     pub async fn reload(&self) -> Result<String> {
-        let snap = load_snapshot(
-            &self.profile_path,
-            self.initial_selects.clone(),
-        )
-        .await?;
+        let snap = load_snapshot(&self.profile_path, self.initial_selects.clone()).await?;
         let msg = format!(
             "reloaded {} groups={} leaves={} rules={}",
             snap.profile_path.display(),
@@ -142,14 +138,10 @@ pub async fn load_snapshot(
         cache_dir: crate::runtime::remote_cache::default_cache_root(),
         ..Default::default()
     };
-    let (router, rulesets_loaded) = Router::from_profile_async(
-        &profile,
-        base_dir,
-        remote_opts,
-        Duration::from_secs(86400),
-    )
-    .await
-    .context("load rulesets")?;
+    let (router, rulesets_loaded) =
+        Router::from_profile_async(&profile, base_dir, remote_opts, Duration::from_secs(86400))
+            .await
+            .context("load rulesets")?;
     info!(rulesets_loaded, "remote ruleset load finished");
 
     let dns_cfg = DnsConfig::from_general(&profile, &general);
@@ -406,7 +398,11 @@ async fn handle_request(
                 serde_json::to_string(&detail).unwrap_or_else(|_| "{}".into()),
             )
         }
-        _ => (404, "application/json", r#"{"ok":false,"error":"not found"}"#.into()),
+        _ => (
+            404,
+            "application/json",
+            r#"{"ok":false,"error":"not found"}"#.into(),
+        ),
     }
 }
 

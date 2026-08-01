@@ -148,9 +148,7 @@ pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
         }
         let lower = t.to_ascii_lowercase();
         if lower.starts_with("https://") || lower.starts_with("http://") {
-            out.push(EncryptedUpstream::Doh {
-                url: t.to_string(),
-            });
+            out.push(EncryptedUpstream::Doh { url: t.to_string() });
         } else if lower.starts_with("tls://") {
             let rest = t[4..].trim(); // after "tls:"
             let rest = rest.strip_prefix("//").unwrap_or(rest);
@@ -221,7 +219,10 @@ fn parse_hijack_binds(raw: Option<&str>) -> Vec<SocketAddr> {
 
 fn parse_host_section(
     profile: &Profile,
-) -> (HashMap<String, Vec<IpAddr>>, HashMap<String, Vec<SocketAddr>>) {
+) -> (
+    HashMap<String, Vec<IpAddr>>,
+    HashMap<String, Vec<SocketAddr>>,
+) {
     let mut static_hosts = HashMap::new();
     let mut domain_servers = HashMap::new();
     for section in profile
@@ -360,7 +361,11 @@ impl DnsResolver {
 
     /// Reverse fake-IP → domain (for future dial-by-fake-ip).
     pub async fn fake_ip_domain(&self, ip: IpAddr) -> Option<String> {
-        self.fake.read().await.lookup_domain(ip).map(|s| s.to_string())
+        self.fake
+            .read()
+            .await
+            .lookup_domain(ip)
+            .map(|s| s.to_string())
     }
 
     /// Whether this host must use real IP (always-real-ip list or static mapping).
@@ -368,7 +373,11 @@ impl DnsResolver {
         if host.parse::<IpAddr>().is_ok() {
             return true;
         }
-        if self.cfg.static_hosts.contains_key(&host.to_ascii_lowercase()) {
+        if self
+            .cfg
+            .static_hosts
+            .contains_key(&host.to_ascii_lowercase())
+        {
             return true;
         }
         self.cfg.always_real_ip.matches(host, port)
@@ -508,11 +517,7 @@ impl DnsResolver {
         ips
     }
 
-    async fn query_encrypted(
-        &self,
-        up: &EncryptedUpstream,
-        name: &str,
-    ) -> Result<Vec<IpAddr>> {
+    async fn query_encrypted(&self, up: &EncryptedUpstream, name: &str) -> Result<Vec<IpAddr>> {
         let mut ips = Vec::new();
         // A
         let q = build_query(name, 1)?;
@@ -526,11 +531,7 @@ impl DnsResolver {
         Ok(ips)
     }
 
-    async fn exchange_encrypted(
-        &self,
-        up: &EncryptedUpstream,
-        query: &[u8],
-    ) -> Result<Vec<u8>> {
+    async fn exchange_encrypted(&self, up: &EncryptedUpstream, query: &[u8]) -> Result<Vec<u8>> {
         match up {
             EncryptedUpstream::Doh { url } => {
                 let resp = self
@@ -568,12 +569,7 @@ impl DnsResolver {
     }
 }
 
-async fn query_dot(
-    addr: SocketAddr,
-    sni: &str,
-    query: &[u8],
-    skip_cert: bool,
-) -> Result<Vec<u8>> {
+async fn query_dot(addr: SocketAddr, sni: &str, query: &[u8], skip_cert: bool) -> Result<Vec<u8>> {
     use rustls_pki_types::ServerName;
     use tokio_rustls::TlsConnector;
 
@@ -582,8 +578,8 @@ async fn query_dot(
         .with_context(|| format!("DoT connect {addr}"))?;
     let config = build_tls_client(skip_cert)?;
     let connector = TlsConnector::from(config);
-    let name = ServerName::try_from(sni.to_string())
-        .map_err(|e| anyhow::anyhow!("DoT SNI: {e}"))?;
+    let name =
+        ServerName::try_from(sni.to_string()).map_err(|e| anyhow::anyhow!("DoT SNI: {e}"))?;
     let mut tls = connector
         .connect(name, tcp)
         .await
@@ -867,7 +863,9 @@ fn lookup_etc_hosts(host: &str) -> Vec<IpAddr> {
         }
         let mut parts = line.split_whitespace();
         let Some(ip_s) = parts.next() else { continue };
-        let Ok(ip) = ip_s.parse::<IpAddr>() else { continue };
+        let Ok(ip) = ip_s.parse::<IpAddr>() else {
+            continue;
+        };
         for name in parts {
             if name.to_ascii_lowercase() == host_l {
                 out.push(ip);

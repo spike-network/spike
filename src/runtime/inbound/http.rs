@@ -66,14 +66,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 }
             }
         }
-        let policy_name = resolve_policy_meta(
-            &ctx.general,
-            &ctx.router,
-            &ctx.dns,
-            &ctx.geoip,
-            meta,
-        )
-        .await;
+        let policy_name =
+            resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
         let cid = conn_log
             .start(
                 peer.to_string(),
@@ -87,7 +81,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
             // CONNECT cannot deliver an HTML body after tunnel setup; close with 403.
             let _ = client
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             conn_log
                 .finish(cid, false, Some("rejected by policy".into()))
@@ -102,11 +98,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 let _ = rest;
                 let r = relay(client, remote).await;
                 conn_log
-                    .finish(
-                        cid,
-                        r.is_ok(),
-                        r.as_ref().err().map(|e| e.to_string()),
-                    )
+                    .finish(cid, r.is_ok(), r.as_ref().err().map(|e| e.to_string()))
                     .await;
                 r?;
             }
@@ -129,7 +121,12 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     }
 
     let (host, port, path) = parse_absolute_url(&target)?;
-    let mut meta = base_meta(peer, &host, port, if port == 443 { "HTTPS" } else { "HTTP" });
+    let mut meta = base_meta(
+        peer,
+        &host,
+        port,
+        if port == 443 { "HTTPS" } else { "HTTP" },
+    );
     meta.url = Some(target.clone());
     for line in header_text.split("\r\n").skip(1) {
         if let Some(rest) = line.split_once(':') {
@@ -138,14 +135,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             }
         }
     }
-    let policy_name = resolve_policy_meta(
-        &ctx.general,
-        &ctx.router,
-        &ctx.dns,
-        &ctx.geoip,
-        meta,
-    )
-    .await;
+    let policy_name =
+        resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
     let cid = conn_log
         .start(
             peer.to_string(),
@@ -215,11 +206,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             }
             let r = relay(client, remote).await;
             conn_log
-                .finish(
-                    cid,
-                    r.is_ok(),
-                    r.as_ref().err().map(|e| e.to_string()),
-                )
+                .finish(cid, r.is_ok(), r.as_ref().err().map(|e| e.to_string()))
                 .await;
             r?;
         }
@@ -285,8 +272,7 @@ fn proxy_basic_ok(headers: &[&str], user: &str, pass: &str) -> bool {
 }
 
 fn b64_decode_std(input: &str) -> Result<String, ()> {
-    const T: &[u8] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bytes = Vec::new();
     let mut buf = 0u32;
     let mut bits = 0u32;
@@ -336,9 +322,8 @@ async fn write_error_response(
         );
         client.write_all(resp.as_bytes()).await?;
     } else {
-        let resp = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
+        let resp =
+            format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         client.write_all(resp.as_bytes()).await?;
     }
     Ok(())

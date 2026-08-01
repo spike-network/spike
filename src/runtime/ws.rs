@@ -64,7 +64,10 @@ Sec-WebSocket-Version: 13\r\n"
                 .map(|l| l.contains("101"))
                 .unwrap_or(false);
             if !status_ok {
-                bail!("websocket upgrade failed: {}", header.lines().next().unwrap_or(""));
+                bail!(
+                    "websocket upgrade failed: {}",
+                    header.lines().next().unwrap_or("")
+                );
             }
             // leftover body (should be empty normally) becomes pending WS data
             let leftover = acc[idx..].to_vec();
@@ -159,9 +162,7 @@ impl WsStream {
                     self.fill_pending().await?;
                 }
                 let mut b = [0u8; 8];
-                b.copy_from_slice(
-                    &self.pending[self.pending_pos + 2..self.pending_pos + 10],
-                );
+                b.copy_from_slice(&self.pending[self.pending_pos + 2..self.pending_pos + 10]);
                 len = u64::from_be_bytes(b) as usize;
                 hdr = 10;
             }
@@ -279,9 +280,7 @@ impl AsyncRead for WsStream {
                     buf.remaining(),
                     self.read_frame_buf.len() - self.read_frame_pos,
                 );
-                buf.put_slice(
-                    &self.read_frame_buf[self.read_frame_pos..self.read_frame_pos + n],
-                );
+                buf.put_slice(&self.read_frame_buf[self.read_frame_pos..self.read_frame_pos + n]);
                 self.read_frame_pos += n;
                 return Poll::Ready(Ok(()));
             }
@@ -302,9 +301,7 @@ impl AsyncRead for WsStream {
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
 fn b64_std(input: &[u8]) -> String {

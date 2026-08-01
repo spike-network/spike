@@ -184,8 +184,7 @@ fn simple_match(pattern: &str, text: &str) -> bool {
             .to_ascii_lowercase()
             .ends_with(&inner.to_ascii_lowercase());
     }
-    text.to_ascii_lowercase()
-        .contains(&p.to_ascii_lowercase())
+    text.to_ascii_lowercase().contains(&p.to_ascii_lowercase())
 }
 
 /// Load text from local path or remote URL, with disk cache for URLs.

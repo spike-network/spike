@@ -1,11 +1,16 @@
 //! Minimal data-plane: mixed inbound + rule match + basic outbounds.
 
+mod anytls;
+mod brutal;
 mod control;
 mod dns;
 mod engine;
+mod gecko;
 mod general;
 mod geoip;
 mod group;
+mod h2_connect;
+pub(crate) mod hysteria2;
 mod inbound;
 mod listen;
 mod outbound;
@@ -13,11 +18,6 @@ mod policy;
 mod policy_path;
 mod remote_cache;
 mod router;
-mod anytls;
-mod brutal;
-mod gecko;
-mod h2_connect;
-pub(crate) mod hysteria2;
 mod salamander;
 mod simple_obfs;
 mod snell;

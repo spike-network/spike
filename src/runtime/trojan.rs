@@ -66,15 +66,9 @@ pub async fn dial_trojan(
     if ws {
         let path = ws_path.unwrap_or("/");
         let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
-        stream = crate::runtime::ws::upgrade_websocket(
-            stream,
-            server_name,
-            port,
-            path,
-            &headers,
-        )
-        .await
-        .context("trojan websocket upgrade")?;
+        stream = crate::runtime::ws::upgrade_websocket(stream, server_name, port, path, &headers)
+            .await
+            .context("trojan websocket upgrade")?;
     }
     dial_trojan_over(stream, password, target_host, target_port).await
 }

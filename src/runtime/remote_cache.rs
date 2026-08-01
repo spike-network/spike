@@ -66,8 +66,7 @@ pub async fn load_text(
         return fetch_url_cached(path_or_url, namespace, update_interval, opts).await;
     }
     let path = resolve_local(base_dir, path_or_url);
-    let text = fs::read_to_string(&path)
-        .with_context(|| format!("read {}", path.display()))?;
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     Ok((text, path))
 }
 
@@ -119,7 +118,10 @@ async fn fetch_url_cached(
         }
         bail!("{url} HTTP {}", resp.status());
     }
-    let text = resp.text().await.with_context(|| format!("read body {url}"))?;
+    let text = resp
+        .text()
+        .await
+        .with_context(|| format!("read body {url}"))?;
     if let Err(e) = fs::write(&cache_path, &text) {
         warn!(error = %e, path = %cache_path.display(), "failed to write cache");
     }

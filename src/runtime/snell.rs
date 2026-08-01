@@ -39,7 +39,8 @@ const INITIAL_PAD_SPAN: usize = 0x100;
 
 fn snell_kdf(psk: &[u8], salt: &[u8]) -> Result<[u8; 16]> {
     // Argon2id t=3, m=8 KiB, p=1 → 32 bytes, take first 16 for AES-128-GCM
-    let params = Params::new(8, 3, 1, Some(32)).map_err(|e| anyhow::anyhow!("argon2 params: {e}"))?;
+    let params =
+        Params::new(8, 3, 1, Some(32)).map_err(|e| anyhow::anyhow!("argon2 params: {e}"))?;
     let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = [0u8; 32];
     a2.hash_password_into(psk, salt, &mut out)
@@ -181,11 +182,7 @@ fn snell_pool() -> &'static std::sync::Mutex<
 }
 
 fn pool_take(key: &PoolKey) -> Option<SnellConn> {
-    snell_pool()
-        .lock()
-        .ok()?
-        .get_mut(key)?
-        .pop_front()
+    snell_pool().lock().ok()?.get_mut(key)?.pop_front()
 }
 
 fn pool_put(key: PoolKey, conn: SnellConn) {
@@ -252,19 +249,13 @@ impl AsyncWrite for PooledSnell {
             ))),
         }
     }
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         match self.inner.as_mut() {
             Some(c) => Pin::new(c).poll_flush(cx),
             None => Poll::Ready(Ok(())),
         }
     }
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         match self.inner.as_mut() {
             Some(c) => Pin::new(c).poll_shutdown(cx),
             None => Poll::Ready(Ok(())),
@@ -312,12 +303,7 @@ impl SnellConn {
         })
     }
 
-    async fn write_connect_header(
-        &mut self,
-        host: &str,
-        port: u16,
-        reuse: bool,
-    ) -> Result<()> {
+    async fn write_connect_header(&mut self, host: &str, port: u16, reuse: bool) -> Result<()> {
         if host.len() > 255 {
             bail!("snell host too long");
         }
@@ -528,10 +514,7 @@ impl AsyncRead for SnellConn {
 }
 
 impl SnellConn {
-    fn poll_fill_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_fill_frame(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         // Use a boxed future stored? Simpler: read via tokio::io::ReadBuf on raw with internal buffer.
         // For MVP, use `futures` not available — implement frame read with internal byte buffer.
         // Easiest path that works: spawn blocking is wrong.

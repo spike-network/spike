@@ -162,7 +162,10 @@ pub fn split_group_csv(body: &str) -> Vec<String> {
 }
 
 fn allowed_params(schema: &GroupTypeSchema) -> BTreeSet<String> {
-    let mut set: BTreeSet<String> = COMMON_GROUP_PARAMS.iter().map(|s| (*s).to_string()).collect();
+    let mut set: BTreeSet<String> = COMMON_GROUP_PARAMS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     for p in schema.params {
         set.insert((*p).to_string());
     }
@@ -213,10 +216,7 @@ pub fn validate_groups(
                     &mut diags,
                 ),
                 Entry::List {
-                    value,
-                    line,
-                    file,
-                    ..
+                    value, line, file, ..
                 } => {
                     diags.push(Diagnostic {
                         severity: Severity::Warning,
@@ -286,9 +286,7 @@ fn validate_one_group(
                 if !policy_exists(policies, m) {
                     diags.push(Diagnostic {
                         severity: Severity::Error,
-                        message: format!(
-                            "proxy group `{name}` references undefined policy `{m}`"
-                        ),
+                        message: format!("proxy group `{name}` references undefined policy `{m}`"),
                         line: Some(line),
                         file: file.clone(),
                         section: Some("Proxy Group".into()),
@@ -347,7 +345,10 @@ fn validate_one_group(
                     });
                 }
             }
-            "evaluate-before-use" | "persistent" | "include-all-proxies" | "hidden"
+            "evaluate-before-use"
+            | "persistent"
+            | "include-all-proxies"
+            | "hidden"
             | "no-alert" => {
                 if !is_boolish(val) {
                     diags.push(Diagnostic {
@@ -411,11 +412,11 @@ fn validate_one_group(
     }
 
     // url-test should not be confused: tolerance only on url-test/smart/url
-    if parsed.params.keys().any(|k| k.eq_ignore_ascii_case("tolerance"))
-        && !matches!(
-            schema.name,
-            "url-test" | "smart" | "url"
-        )
+    if parsed
+        .params
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("tolerance"))
+        && !matches!(schema.name, "url-test" | "smart" | "url")
     {
         diags.push(Diagnostic {
             severity: Severity::Warning,
@@ -453,9 +454,7 @@ fn validate_one_group(
             if !policy_exists(policies, m) {
                 diags.push(Diagnostic {
                     severity: Severity::Error,
-                    message: format!(
-                        "proxy group `{name}` references undefined policy `{m}`"
-                    ),
+                    message: format!("proxy group `{name}` references undefined policy `{m}`"),
                     line: Some(line),
                     file: file.clone(),
                     section: Some("Proxy Group".into()),
@@ -528,10 +527,9 @@ mod tests {
 
     #[test]
     fn parse_url_test() {
-        let g = parse_group_body(
-            "url-test, ProxyA, ProxyB, interval=600, tolerance=100, timeout=5",
-        )
-        .unwrap();
+        let g =
+            parse_group_body("url-test, ProxyA, ProxyB, interval=600, tolerance=100, timeout=5")
+                .unwrap();
         assert_eq!(g.type_name, "url-test");
         assert_eq!(g.members, vec!["ProxyA", "ProxyB"]);
         assert_eq!(g.params.get("tolerance").map(String::as_str), Some("100"));
@@ -581,13 +579,7 @@ FINAL,G
             },
         )
         .unwrap();
-        let diags = validate_groups(
-            &profile,
-            &policies_from(&profile),
-            false,
-            true,
-            true,
-        );
+        let diags = validate_groups(&profile, &policies_from(&profile), false, true, true);
         assert!(
             !diags
                 .iter()
@@ -606,13 +598,7 @@ FINAL,G
             },
         )
         .unwrap();
-        let diags = validate_groups(
-            &profile,
-            &policies_from(&profile),
-            false,
-            true,
-            true,
-        );
+        let diags = validate_groups(&profile, &policies_from(&profile), false, true, true);
         assert!(diags.iter().any(|d| d.message.contains("not-real-param")));
     }
 
@@ -626,13 +612,7 @@ FINAL,G
             },
         )
         .unwrap();
-        let diags = validate_groups(
-            &profile,
-            &policies_from(&profile),
-            false,
-            true,
-            true,
-        );
+        let diags = validate_groups(&profile, &policies_from(&profile), false, true, true);
         assert!(diags.iter().any(|d| d.message.contains("Missing")));
     }
 }

@@ -94,13 +94,9 @@ impl SkipPattern {
             Self::Exact(e) => host.eq_ignore_ascii_case(e),
             Self::DomainSuffix(suf) => {
                 let h = host.to_ascii_lowercase();
-                h == *suf
-                    || h.ends_with(&format!(".{suf}"))
+                h == *suf || h.ends_with(&format!(".{suf}"))
             }
-            Self::Ip(ip) => host
-                .parse::<IpAddr>()
-                .map(|h| h == *ip)
-                .unwrap_or(false),
+            Self::Ip(ip) => host.parse::<IpAddr>().map(|h| h == *ip).unwrap_or(false),
             Self::Cidr { addr, prefix } => host
                 .parse::<IpAddr>()
                 .map(|h| ip_in_cidr(h, *addr, *prefix))
@@ -127,11 +123,7 @@ fn ip_in_cidr(host: IpAddr, network: IpAddr, prefix: u8) -> bool {
                 return true;
             }
             let shift = 128 - prefix.min(128) as u32;
-            let mask = if shift == 128 {
-                0
-            } else {
-                u128::MAX << shift
-            };
+            let mask = if shift == 128 { 0 } else { u128::MAX << shift };
             (h & mask) == (n & mask)
         }
         _ => false,
@@ -175,9 +167,7 @@ impl HostListEntry {
             if let Some(end) = rest.find(']') {
                 let host = &rest[..end];
                 let after = &rest[end + 1..];
-                let port = after
-                    .strip_prefix(':')
-                    .and_then(|p| p.parse().ok());
+                let port = after.strip_prefix(':').and_then(|p| p.parse().ok());
                 (host, port)
             } else {
                 (t, None)
@@ -228,10 +218,7 @@ pub struct HostList {
 
 impl HostList {
     pub fn parse(v: &str) -> Self {
-        let entries = v
-            .split(',')
-            .filter_map(HostListEntry::parse)
-            .collect();
+        let entries = v.split(',').filter_map(HostListEntry::parse).collect();
         Self { entries }
     }
 
@@ -411,9 +398,7 @@ impl Default for GeneralSettings {
 impl GeneralSettings {
     /// Effective control API endpoint: `http-api` wins over `external-controller-access`.
     pub fn controller(&self) -> Option<&ControllerAccess> {
-        self.http_api
-            .as_ref()
-            .or(self.external_controller.as_ref())
+        self.http_api.as_ref().or(self.external_controller.as_ref())
     }
 }
 
@@ -737,9 +722,8 @@ fn is_lan_or_loopback(ip: IpAddr) -> bool {
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unique_local()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local
+            v6.is_loopback() || v6.is_unique_local() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            // link-local
         }
     }
 }
@@ -758,9 +742,7 @@ fn is_simple_hostname(host: &str) -> bool {
 }
 
 fn parse_skip_proxy_list(v: &str) -> Vec<SkipPattern> {
-    v.split(',')
-        .filter_map(SkipPattern::parse)
-        .collect()
+    v.split(',').filter_map(SkipPattern::parse).collect()
 }
 
 /// Shared helpers for duration/bool parsing used by later General options.

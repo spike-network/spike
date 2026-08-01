@@ -53,12 +53,7 @@ pub(crate) async fn resolve_policy(
 }
 
 /// Build meta from peer + destination.
-pub(crate) fn base_meta(
-    peer: SocketAddr,
-    host: &str,
-    port: u16,
-    protocol: &str,
-) -> RequestMeta {
+pub(crate) fn base_meta(peer: SocketAddr, host: &str, port: u16, protocol: &str) -> RequestMeta {
     RequestMeta {
         host: host.to_string(),
         port,

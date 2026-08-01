@@ -159,10 +159,7 @@ async fn open_session(
     Ok(SessionHandle { tx })
 }
 
-fn resolve_leaf(
-    engine: &PolicyEngine,
-    policy: &str,
-) -> Result<crate::runtime::policy::LeafPolicy> {
+fn resolve_leaf(engine: &PolicyEngine, policy: &str) -> Result<crate::runtime::policy::LeafPolicy> {
     if let Some(leaf) = engine.table().find_leaf(policy) {
         return Ok(leaf.clone());
     }
@@ -813,10 +810,7 @@ fn parse_socks_addr_at(buf: &[u8], atyp: u8) -> Result<(String, u16, &[u8])> {
     }
 }
 
-async fn read_socks_addr_stream(
-    stream: &mut AnyStream,
-    atyp: u8,
-) -> Result<(String, u16)> {
+async fn read_socks_addr_stream(stream: &mut AnyStream, atyp: u8) -> Result<(String, u16)> {
     match atyp {
         0x01 => {
             let mut b = [0u8; 4];

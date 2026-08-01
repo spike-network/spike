@@ -519,10 +519,7 @@ pub fn validate_general_keys(
                     ..
                 } => (name.as_str(), body.as_str(), *line, file.clone()),
                 Entry::List {
-                    value,
-                    line,
-                    file,
-                    ..
+                    value, line, file, ..
                 } => {
                     diags.push(Diagnostic {
                         severity: Severity::Warning,

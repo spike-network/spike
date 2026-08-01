@@ -2,9 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use spike_core::profile::{
-    parse_file, validate, ParseOptions, Severity, ValidateOptions,
-};
+use spike_core::profile::{parse_file, validate, ParseOptions, Severity, ValidateOptions};
 use spike_core::runtime::{run as runtime_run, RunOptions};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -130,8 +128,8 @@ fn run() -> Result<ExitCode> {
                 keep_comments,
                 ..Default::default()
             };
-            let profile = parse_file(&file, &opts)
-                .with_context(|| format!("parse {}", file.display()))?;
+            let profile =
+                parse_file(&file, &opts).with_context(|| format!("parse {}", file.display()))?;
             println!("{}", serde_json::to_string_pretty(&profile)?);
             Ok(ExitCode::SUCCESS)
         }

@@ -106,10 +106,7 @@ pub fn default_db_path() -> PathBuf {
 }
 
 /// Load geoip: env path → cache path → optional download from URL.
-pub async fn load_geoip(
-    maxmind_url: Option<&str>,
-    disable_auto_update: bool,
-) -> Arc<GeoDb> {
+pub async fn load_geoip(maxmind_url: Option<&str>, disable_auto_update: bool) -> Arc<GeoDb> {
     let path = default_db_path();
     if path.is_file() {
         match GeoDb::open(&path) {

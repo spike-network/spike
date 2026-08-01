@@ -4,10 +4,10 @@
 //! PROCESS-NAME/PATH, SRC-IP, IN-PORT, DEST-PORT, PROTOCOL, SUBNET, SCRIPT,
 //! AND/OR/NOT, FINAL (+ dns-failed), with DNS resolve and no-resolve.
 
-use crate::profile::{parse_rule_line, split_rule_csv, ParsedRule};
 use crate::profile::{
     collect_remote_ruleset_urls, expand_profile_rules, ExpandOptions, ExpandedRule, Profile,
 };
+use crate::profile::{parse_rule_line, split_rule_csv, ParsedRule};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::remote_cache::{self, RemoteCacheOptions};
@@ -300,7 +300,9 @@ impl PortSet {
     }
 
     fn contains(&self, port: u16) -> bool {
-        self.ranges.iter().any(|(lo, hi)| port >= *lo && port <= *hi)
+        self.ranges
+            .iter()
+            .any(|(lo, hi)| port >= *lo && port <= *hi)
     }
 }
 
@@ -324,10 +326,16 @@ impl SubnetExpr {
         if let Some(rest) = t.strip_prefix("SSID:").or_else(|| t.strip_prefix("ssid:")) {
             return Self::Ssid(rest.to_string());
         }
-        if let Some(rest) = t.strip_prefix("BSSID:").or_else(|| t.strip_prefix("bssid:")) {
+        if let Some(rest) = t
+            .strip_prefix("BSSID:")
+            .or_else(|| t.strip_prefix("bssid:"))
+        {
             return Self::Bssid(rest.to_string());
         }
-        if let Some(rest) = t.strip_prefix("ROUTER:").or_else(|| t.strip_prefix("router:")) {
+        if let Some(rest) = t
+            .strip_prefix("ROUTER:")
+            .or_else(|| t.strip_prefix("router:"))
+        {
             if let Some(n) = IpNet::parse(rest) {
                 return Self::Router(n);
             }
@@ -355,10 +363,7 @@ fn has_flag(flags: &[String], name: &str) -> bool {
 }
 
 fn compile_rule(rule: &ParsedRule) -> MatchRule {
-    let policy = rule
-        .policy
-        .clone()
-        .unwrap_or_else(|| "DIRECT".into());
+    let policy = rule.policy.clone().unwrap_or_else(|| "DIRECT".into());
     let value = rule.value.as_deref().unwrap_or("").trim();
     let no_resolve = has_flag(&rule.flags, "no-resolve");
     let extended = has_flag(&rule.flags, "extended-matching");
@@ -477,10 +482,7 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
         },
         "NOT" => {
             let children = parse_logical_list(value);
-            let child = children
-                .into_iter()
-                .next()
-                .unwrap_or(MatchCond::Never);
+            let child = children.into_iter().next().unwrap_or(MatchCond::Never);
             MatchRule::Not {
                 child: Box::new(child),
                 policy,
@@ -589,9 +591,7 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
         policy: None,
         ..parsed
     }) {
-        MatchRule::Domain {
-            host, extended, ..
-        } => MatchCond::Domain { host, extended },
+        MatchRule::Domain { host, extended, .. } => MatchCond::Domain { host, extended },
         MatchRule::DomainSuffix {
             suffix, extended, ..
         } => MatchCond::DomainSuffix { suffix, extended },
@@ -650,10 +650,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         let mut star = None;
         let mut match_i = 0;
         while j < t.len() {
-            if i < p.len()
-                && (p[i] == '?'
-                    || p[i].eq_ignore_ascii_case(&t[j]))
-            {
+            if i < p.len() && (p[i] == '?' || p[i].eq_ignore_ascii_case(&t[j])) {
                 i += 1;
                 j += 1;
             } else if i < p.len() && p[i] == '*' {
@@ -891,11 +888,9 @@ impl MatchCtx<'_> {
                 .as_ref()
                 .map(|n| glob_match(pattern, n))
                 .unwrap_or(false),
-            MatchCond::SrcIp { net } => self
-                .meta
-                .src_ip
-                .map(|ip| net.contains(ip))
-                .unwrap_or(false),
+            MatchCond::SrcIp { net } => {
+                self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false)
+            }
             MatchCond::InPort { ports } => self
                 .meta
                 .in_port
@@ -915,9 +910,7 @@ impl MatchCtx<'_> {
     fn rule(&self, r: &MatchRule) -> bool {
         match r {
             MatchRule::Domain {
-                host: h,
-                extended,
-                ..
+                host: h, extended, ..
             } => {
                 let host = normalize_host(&self.meta.host);
                 domain_match(&host, h, *extended)
@@ -973,11 +966,9 @@ impl MatchCtx<'_> {
                 .as_ref()
                 .map(|n| glob_match(pattern, n))
                 .unwrap_or(false),
-            MatchRule::SrcIp { net, .. } => self
-                .meta
-                .src_ip
-                .map(|ip| net.contains(ip))
-                .unwrap_or(false),
+            MatchRule::SrcIp { net, .. } => {
+                self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false)
+            }
             MatchRule::InPort { ports, .. } => self
                 .meta
                 .in_port
@@ -1018,8 +1009,9 @@ fn needs_resolve(rules: &[MatchRule]) -> bool {
         MatchRule::IpCidr { no_resolve, .. } => !no_resolve,
         MatchRule::GeoIp { no_resolve, .. } => !no_resolve,
         MatchRule::IpAsn { no_resolve, .. } => !no_resolve,
-        MatchRule::And { children, .. }
-        | MatchRule::Or { children, .. } => conds_need_resolve(children),
+        MatchRule::And { children, .. } | MatchRule::Or { children, .. } => {
+            conds_need_resolve(children)
+        }
         MatchRule::Not { child, .. } => cond_need_resolve(child),
         _ => false,
     })
@@ -1092,14 +1084,8 @@ impl Router {
         let mut remote_texts = HashMap::new();
         let mut loaded = 0usize;
         for url in urls {
-            match remote_cache::load_text(
-                &url,
-                &base_dir,
-                "ruleset",
-                update_interval,
-                &remote_opts,
-            )
-            .await
+            match remote_cache::load_text(&url, &base_dir, "ruleset", update_interval, &remote_opts)
+                .await
             {
                 Ok((text, path)) => {
                     info!(%url, path = %path.display(), "ruleset loaded");
@@ -1153,9 +1139,7 @@ impl Router {
             port,
             ..Default::default()
         };
-        self.match_detail_async(&mut meta, dns, geoip)
-            .await
-            .policy
+        self.match_detail_async(&mut meta, dns, geoip).await.policy
     }
 
     pub async fn match_detail_async(
@@ -1404,10 +1388,12 @@ FINAL,DIRECT
 
     #[test]
     fn url_regex() {
-        let r = router(r#"[Rule]
+        let r = router(
+            r#"[Rule]
 URL-REGEX,^https?://evil\.,REJECT
 FINAL,DIRECT
-"#);
+"#,
+        );
         assert_eq!(
             r.match_policy(&RequestMeta {
                 host: "evil.example".into(),

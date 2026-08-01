@@ -68,10 +68,7 @@ pub async fn dial_hysteria2(
     debug!(%addr, sni = %server_name, "hysteria2 quic dial");
 
     let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref())?;
-    let client_cfg = make_client_config(
-        cfg.skip_cert_verify,
-        cfg.upload_bandwidth_bps,
-    )?;
+    let client_cfg = make_client_config(cfg.skip_cert_verify, cfg.upload_bandwidth_bps)?;
     endpoint.set_default_client_config(client_cfg);
 
     let connecting = endpoint
@@ -85,10 +82,7 @@ pub async fn dial_hysteria2(
     auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
 
     // Open proxy stream
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .context("hysteria2 open_bi")?;
+    let (mut send, mut recv) = conn.open_bi().await.context("hysteria2 open_bi")?;
 
     let addr_str = format!("{target_host}:{target_port}");
     let req = encode_tcp_request(&addr_str);
@@ -239,10 +233,7 @@ fn decode_varint_at(buf: &[u8], off: usize) -> Result<(u64, usize)> {
             if off + 2 > buf.len() {
                 bail!("varint short");
             }
-            Ok((
-                (u64::from(b & 0x3f) << 8) | u64::from(buf[off + 1]),
-                2,
-            ))
+            Ok(((u64::from(b & 0x3f) << 8) | u64::from(buf[off + 1]), 2))
         }
         2 => {
             if off + 4 > buf.len() {
@@ -350,13 +341,9 @@ fn make_endpoint(salamander: Option<&str>, gecko: Option<&str>) -> Result<Endpoi
         inner
     };
 
-    let mut endpoint = Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        None,
-        socket,
-        runtime,
-    )
-    .context("create quinn endpoint")?;
+    let mut endpoint =
+        Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), None, socket, runtime)
+            .context("create quinn endpoint")?;
     let _ = &mut endpoint;
     Ok(endpoint)
 }
@@ -592,10 +579,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
     }
 }
 
-fn make_client_config(
-    skip_cert_verify: bool,
-    upload_bps: Option<u64>,
-) -> Result<ClientConfig> {
+fn make_client_config(skip_cert_verify: bool, upload_bps: Option<u64>) -> Result<ClientConfig> {
     let mut tls = if skip_cert_verify {
         let provider = rustls::crypto::ring::default_provider();
         RustlsClientConfig::builder_with_provider(Arc::new(provider))
@@ -616,29 +600,22 @@ fn make_client_config(
     };
     tls.alpn_protocols = vec![b"h3".to_vec()];
     // Hysteria masquerades as HTTP/3
-    let quic_tls = QuicClientConfig::try_from(tls)
-        .map_err(|e| anyhow::anyhow!("quic tls config: {e}"))?;
+    let quic_tls =
+        QuicClientConfig::try_from(tls).map_err(|e| anyhow::anyhow!("quic tls config: {e}"))?;
     let mut client = ClientConfig::new(Arc::new(quic_tls));
     if let Some(bps) = upload_bps {
         let mut transport = quinn::TransportConfig::default();
-        transport.congestion_controller_factory(Arc::new(
-            crate::runtime::brutal::BrutalFactory { bps },
-        ));
+        transport
+            .congestion_controller_factory(Arc::new(crate::runtime::brutal::BrutalFactory { bps }));
         client.transport_config(Arc::new(transport));
     }
     Ok(client)
 }
 
 /// HTTP/3 POST /auth — status must be 233.
-async fn auth_h3(
-    conn: &Connection,
-    password: &str,
-    download_bps: Option<u64>,
-) -> Result<()> {
+async fn auth_h3(conn: &Connection, password: &str, download_bps: Option<u64>) -> Result<()> {
     let h3_conn = h3_quinn::Connection::new(conn.clone());
-    let (mut driver, mut send_request) = h3::client::new(h3_conn)
-        .await
-        .context("h3 client new")?;
+    let (mut driver, mut send_request) = h3::client::new(h3_conn).await.context("h3 client new")?;
 
     let drive = tokio::spawn(async move {
         // Drive the connection until closed/error

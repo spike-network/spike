@@ -29,9 +29,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     // Initial load (also sets up tracing)
     let snap = control::load_snapshot(&opts.profile, opts.selects.clone()).await?;
 
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new(snap.general.loglevel.env_filter())
-    });
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(snap.general.loglevel.env_filter()));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -83,9 +82,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         let password = plan.api_password.clone();
         let dashboard = plan.api_web_dashboard;
         tokio::spawn(async move {
-            if let Err(e) =
-                control::serve_control_api(plane_api, addr, password, dashboard).await
-            {
+            if let Err(e) = control::serve_control_api(plane_api, addr, password, dashboard).await {
                 error!(error = %e, "control API exited");
             }
         });

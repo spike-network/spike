@@ -99,11 +99,9 @@ async fn get_or_create_session(
     let session = Arc::new(session);
     {
         let mut map = pool().lock().unwrap();
-        map.entry(key)
-            .or_default()
-            .push_back(PoolEntry {
-                session: session.clone(),
-            });
+        map.entry(key).or_default().push_back(PoolEntry {
+            session: session.clone(),
+        });
     }
     Ok(session)
 }
@@ -137,9 +135,7 @@ impl H2Session {
         .await
         .context("h2-connect TLS")?;
 
-        let (sender, conn) = h2::client::handshake(tls)
-            .await
-            .context("h2 handshake")?;
+        let (sender, conn) = h2::client::handshake(tls).await.context("h2 handshake")?;
         let driver = tokio::spawn(async move {
             if let Err(e) = conn.await {
                 debug!(error = %e, "h2 connection closed");
@@ -168,13 +164,13 @@ impl H2Session {
 
     async fn open_tunnel(&self, host: &str, port: u16) -> Result<AnyStream> {
         let authority = format!("{host}:{port}");
-        let mut builder = Request::builder()
-            .method(Method::CONNECT)
-            .uri(&authority);
+        let mut builder = Request::builder().method(Method::CONNECT).uri(&authority);
         // HTTP/2 CONNECT uses :authority; http crate maps host from URI
         if self.trust_tunnel || self.username.is_some() {
-            if let (Some(u), p) = (self.username.as_deref(), self.password.as_deref().unwrap_or(""))
-            {
+            if let (Some(u), p) = (
+                self.username.as_deref(),
+                self.password.as_deref().unwrap_or(""),
+            ) {
                 let token = base64_basic(&format!("{u}:{p}"));
                 builder = builder.header("proxy-authorization", format!("Basic {token}"));
             }
@@ -191,9 +187,7 @@ impl H2Session {
         // Wait until ready
         let mut ready = sender.clone();
         drop(sender);
-        let (response, send) = ready
-            .send_request(req, false)
-            .context("h2 send CONNECT")?;
+        let (response, send) = ready.send_request(req, false).context("h2 send CONNECT")?;
         // store updated sender
         {
             let mut g = self.sender.lock().await;
@@ -344,9 +338,7 @@ impl AsyncWrite for H2Tunnel {
                 let _ = send.reserve_capacity(buf.len().min(16384));
                 Poll::Pending
             }
-            Poll::Ready(Some(Err(e))) => {
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)))
-            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e))),
             Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "h2 no capacity",

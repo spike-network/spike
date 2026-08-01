@@ -104,17 +104,12 @@ impl ListenPlan {
         let (api_host, api_port, api_password) = if let Some(port) = cli_api {
             let ctrl = general.controller();
             (
-                ctrl.map(|c| c.host.clone())
-                    .unwrap_or_else(|| host.clone()),
+                ctrl.map(|c| c.host.clone()).unwrap_or_else(|| host.clone()),
                 Some(port),
                 ctrl.and_then(|c| c.password.clone()),
             )
         } else if let Some(ctrl) = general.controller() {
-            (
-                ctrl.host.clone(),
-                Some(ctrl.port),
-                ctrl.password.clone(),
-            )
+            (ctrl.host.clone(), Some(ctrl.port), ctrl.password.clone())
         } else {
             (host.clone(), None, None)
         };
@@ -274,7 +269,9 @@ mod tests {
         assert_eq!(plan.wifi_http_port, Some(2080));
         assert_eq!(plan.wifi_socks_port, Some(6153));
         let addrs = plan.data_addrs();
-        assert!(addrs.iter().any(|(a, k)| *k == "wifi-http" && a.port() == 2080));
+        assert!(addrs
+            .iter()
+            .any(|(a, k)| *k == "wifi-http" && a.port() == 2080));
         assert!(addrs
             .iter()
             .any(|(a, k)| *k == "wifi-socks" && a.port() == 6153));

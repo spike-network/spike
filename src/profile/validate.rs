@@ -140,8 +140,7 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
         };
         diags.push(Diagnostic {
             severity: sev,
-            message: "[Rule] section has no FINAL rule (Surge requires a FINAL rule)"
-                .into(),
+            message: "[Rule] section has no FINAL rule (Surge requires a FINAL rule)".into(),
             line: profile.first_section("Rule").map(|s| s.line),
             file: profile
                 .first_section("Rule")
@@ -321,11 +320,7 @@ FINAL,G
         )
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
-        assert!(
-            report.ok(),
-            "expected OK, got: {:?}",
-            report.diagnostics
-        );
+        assert!(report.ok(), "expected OK, got: {:?}", report.diagnostics);
         assert!(report
             .diagnostics
             .iter()
@@ -352,11 +347,7 @@ FINAL,Media
         )
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
-        assert!(
-            report.ok(),
-            "expected OK, got: {:?}",
-            report.diagnostics
-        );
+        assert!(report.ok(), "expected OK, got: {:?}", report.diagnostics);
     }
 
     #[test]

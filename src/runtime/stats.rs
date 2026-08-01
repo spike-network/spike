@@ -177,7 +177,10 @@ fn api_authorized(req: &str, password: &str) -> bool {
             if let Some(token) = rest.strip_prefix("bearer ") {
                 // compare against original line for case-sensitive password
                 if let Some(orig) = line.split_once(':').map(|(_, v)| v.trim()) {
-                    if let Some(t) = orig.strip_prefix("Bearer ").or_else(|| orig.strip_prefix("bearer ")) {
+                    if let Some(t) = orig
+                        .strip_prefix("Bearer ")
+                        .or_else(|| orig.strip_prefix("bearer "))
+                    {
                         return t == password;
                     }
                 }
@@ -206,8 +209,7 @@ fn api_authorized(req: &str, password: &str) -> bool {
 
 /// Minimal standard base64 decode (no padding required).
 fn b64_decode_std(input: &str) -> Result<String, ()> {
-    const T: &[u8] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bytes = Vec::new();
     let mut buf = 0u32;
     let mut bits = 0u32;

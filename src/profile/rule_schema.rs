@@ -197,9 +197,7 @@ pub fn split_rule_csv(value: &str) -> Vec<&str> {
 }
 
 fn is_flag_modifier(token: &str) -> bool {
-    FLAG_MODIFIERS
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(token))
+    FLAG_MODIFIERS.iter().any(|m| m.eq_ignore_ascii_case(token))
 }
 
 /// Strip surrounding double quotes from a policy / token name.
@@ -278,10 +276,7 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
                 // For URL-REGEX value might be complex — use first as value, last as policy,
                 // middle joined if any.
                 if core.len() == 2 {
-                    (
-                        Some(core[0].to_string()),
-                        Some(unquote_token(core[1])),
-                    )
+                    (Some(core[0].to_string()), Some(unquote_token(core[1])))
                 } else {
                     let policy = core.last().map(|s| unquote_token(s));
                     let value = core[..core.len() - 1].join(",");
@@ -337,46 +332,41 @@ pub fn validate_rules(
         for entry in &section.entries {
             match entry {
                 Entry::List {
-                    value,
-                    line,
-                    file,
-                    ..
-                } => {
-                    match parse_rule_line(value) {
-                        Ok(rule) => {
-                            if rule.rtype.eq_ignore_ascii_case("FINAL") {
-                                saw_final = true;
-                            }
-                            validate_parsed_rule(
-                                &rule,
-                                *line,
-                                file,
-                                policies,
-                                check_policies,
-                                unknown_type_as_error,
-                                schema_as_error,
-                                &mut diags,
-                            );
+                    value, line, file, ..
+                } => match parse_rule_line(value) {
+                    Ok(rule) => {
+                        if rule.rtype.eq_ignore_ascii_case("FINAL") {
+                            saw_final = true;
                         }
-                        Err(msg) => {
-                            diags.push(Diagnostic {
-                                severity: Severity::Error,
-                                message: format!("invalid rule: {msg} ({value})"),
-                                line: Some(*line),
-                                file: file.clone(),
-                                section: Some("Rule".into()),
-                            });
-                        }
+                        validate_parsed_rule(
+                            &rule,
+                            *line,
+                            file,
+                            policies,
+                            check_policies,
+                            unknown_type_as_error,
+                            schema_as_error,
+                            &mut diags,
+                        );
                     }
-                }
-                Entry::Include { paths, line, file, .. } => {
+                    Err(msg) => {
+                        diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            message: format!("invalid rule: {msg} ({value})"),
+                            line: Some(*line),
+                            file: file.clone(),
+                            section: Some("Rule".into()),
+                        });
+                    }
+                },
+                Entry::Include {
+                    paths, line, file, ..
+                } => {
                     for p in paths {
                         if p.starts_with("http://") || p.starts_with("https://") {
                             diags.push(Diagnostic {
                                 severity: Severity::Info,
-                                message: format!(
-                                    "remote include not expanded during parse: {p}"
-                                ),
+                                message: format!("remote include not expanded during parse: {p}"),
                                 line: Some(*line),
                                 file: file.clone(),
                                 section: Some("Rule".into()),
@@ -442,8 +432,7 @@ fn validate_parsed_rule(
             if rule.policy.is_none() {
                 diags.push(Diagnostic {
                     severity: Severity::Warning,
-                    message: "FINAL rule without policy (defaults to ambiguous behavior)"
-                        .into(),
+                    message: "FINAL rule without policy (defaults to ambiguous behavior)".into(),
                     line: Some(line),
                     file: file.clone(),
                     section: Some("Rule".into()),
@@ -536,10 +525,7 @@ fn validate_parsed_rule(
             });
         } else if !known_type && flag.eq_ignore_ascii_case("no-resolve") {
             // no-resolve on pure domain rules is unusual
-            if matches!(
-                schema.name,
-                "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD"
-            ) {
+            if matches!(schema.name, "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD") {
                 diags.push(Diagnostic {
                     severity: Severity::Info,
                     message: format!(
@@ -586,10 +572,7 @@ pub fn collect_rules(profile: &Profile) -> Vec<(ParsedRule, usize, Option<PathBu
     for section in profile.sections_named("Rule") {
         for entry in &section.entries {
             if let Entry::List {
-                value,
-                line,
-                file,
-                ..
+                value, line, file, ..
             } = entry
             {
                 if let Ok(rule) = parse_rule_line(value) {
@@ -636,10 +619,12 @@ mod tests {
 
     #[test]
     fn parse_pre_matching_flag() {
-        let r = parse_rule_line("IP-CIDR,10.0.0.0/8,REJECT-DROP,pre-matching,no-resolve")
-            .unwrap();
+        let r = parse_rule_line("IP-CIDR,10.0.0.0/8,REJECT-DROP,pre-matching,no-resolve").unwrap();
         assert_eq!(r.policy.as_deref(), Some("REJECT-DROP"));
-        assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("pre-matching")));
+        assert!(r
+            .flags
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("pre-matching")));
         assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("no-resolve")));
     }
 

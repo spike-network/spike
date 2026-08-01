@@ -40,9 +40,7 @@ pub enum VmessSecurity {
 impl VmessSecurity {
     pub fn parse(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
-            "chacha20-poly1305" | "chacha20-ietf-poly1305" | "chacha20" => {
-                Self::Chacha20Poly1305
-            }
+            "chacha20-poly1305" | "chacha20-ietf-poly1305" | "chacha20" => Self::Chacha20Poly1305,
             _ => Self::Aes128Gcm, // auto / aes-128-gcm / default
         }
     }
@@ -231,10 +229,13 @@ async fn dial_vmess_over_cmd(
     );
     let len_aead = Aes128Gcm::new_from_slice(&len_key).map_err(|e| anyhow::anyhow!("{e}"))?;
     let len_ct = len_aead
-        .encrypt(Nonce::from_slice(&len_iv), aes_gcm::aead::Payload {
-            msg: &len_be,
-            aad: &auth_id,
-        })
+        .encrypt(
+            Nonce::from_slice(&len_iv),
+            aes_gcm::aead::Payload {
+                msg: &len_be,
+                aad: &auth_id,
+            },
+        )
         .map_err(|e| anyhow::anyhow!("vmess len seal: {e}"))?;
 
     // Header AEAD
@@ -248,10 +249,13 @@ async fn dial_vmess_over_cmd(
     );
     let hdr_aead = Aes128Gcm::new_from_slice(&hdr_key).map_err(|e| anyhow::anyhow!("{e}"))?;
     let hdr_ct = hdr_aead
-        .encrypt(Nonce::from_slice(&hdr_iv), aes_gcm::aead::Payload {
-            msg: &header,
-            aad: &auth_id,
-        })
+        .encrypt(
+            Nonce::from_slice(&hdr_iv),
+            aes_gcm::aead::Payload {
+                msg: &header,
+                aad: &auth_id,
+            },
+        )
         .map_err(|e| anyhow::anyhow!("vmess header seal: {e}"))?;
 
     let mut req = Vec::with_capacity(16 + 18 + 8 + hdr_ct.len());
@@ -341,8 +345,8 @@ impl VmessStream {
         self.write_count = self.write_count.wrapping_add(1);
         let ct = match self.security {
             VmessSecurity::Aes128Gcm => {
-                let aead = Aes128Gcm::new_from_slice(&self.req_key)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let aead =
+                    Aes128Gcm::new_from_slice(&self.req_key).map_err(|e| anyhow::anyhow!("{e}"))?;
                 aead.encrypt(Nonce::from_slice(&nonce), data)
                     .map_err(|e| anyhow::anyhow!("vmess seal: {e}"))?
             }
@@ -352,8 +356,8 @@ impl VmessStream {
                 let mut key32 = [0u8; 32];
                 key32[..16].copy_from_slice(&self.req_key);
                 key32[16..].copy_from_slice(&self.req_key);
-                let aead = ChaCha20Poly1305::new_from_slice(&key32)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let aead =
+                    ChaCha20Poly1305::new_from_slice(&key32).map_err(|e| anyhow::anyhow!("{e}"))?;
                 aead.encrypt(Nonce::from_slice(&nonce), data)
                     .map_err(|e| anyhow::anyhow!("vmess seal: {e}"))?
             }
@@ -390,8 +394,8 @@ impl VmessStream {
                 let mut key32 = [0u8; 32];
                 key32[..16].copy_from_slice(&self.resp_key);
                 key32[16..].copy_from_slice(&self.resp_key);
-                let aead = ChaCha20Poly1305::new_from_slice(&key32)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let aead =
+                    ChaCha20Poly1305::new_from_slice(&key32).map_err(|e| anyhow::anyhow!("{e}"))?;
                 aead.decrypt(Nonce::from_slice(&nonce), ct.as_ref())
                     .map_err(|e| anyhow::anyhow!("vmess open: {e}"))?
             }
