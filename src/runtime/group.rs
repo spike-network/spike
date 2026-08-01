@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 // AsyncReadExt used by read_http_status_line
 use tokio::sync::RwLock;
 use tokio::time::timeout;
@@ -784,16 +784,42 @@ async fn probe_http_proxy_absolute(
 
 async fn read_http_status_line<S>(stream: &mut S) -> Result<()>
 where
-    S: AsyncReadExt + Unpin,
+    S: AsyncRead + Unpin,
 {
-    let mut buf = [0u8; 256];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
-        bail!("empty probe response");
+    const MAX_STATUS_LINE: usize = 1024;
+    let mut line = Vec::with_capacity(64);
+    loop {
+        let mut byte = [0u8; 1];
+        let read = stream.read(&mut byte).await?;
+        if read == 0 {
+            bail!("probe response ended before status line");
+        }
+        line.push(byte[0]);
+        if line.len() > MAX_STATUS_LINE {
+            bail!("probe HTTP status line too large");
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
     }
-    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
-    if !head.starts_with("HTTP/") && head.is_empty() {
-        bail!("non-http probe response");
+
+    let line = std::str::from_utf8(&line).context("probe status line is not UTF-8")?;
+    validate_http_status_line(line)
+}
+
+fn validate_http_status_line(line: &str) -> Result<()> {
+    let mut parts = line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let version = parts.next().context("probe status line missing version")?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        bail!("invalid probe HTTP version `{version}`");
+    }
+    let raw_status = parts.next().context("probe status line missing status")?;
+    if raw_status.len() != 3 || !raw_status.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid probe HTTP status `{raw_status}`");
+    }
+    let status: u16 = raw_status.parse()?;
+    if !(200..400).contains(&status) {
+        bail!("probe HTTP status {status}");
     }
     Ok(())
 }
@@ -889,6 +915,15 @@ mod tests {
         let i1 = sticky_index("example.com", 3);
         let i2 = sticky_index("example.com", 3);
         assert_eq!(i1, i2);
+    }
+
+    #[test]
+    fn probe_requires_a_successful_http_status() {
+        assert!(validate_http_status_line("HTTP/1.1 204 No Content\r\n").is_ok());
+        assert!(validate_http_status_line("HTTP/1.0 302 Found\r\n").is_ok());
+        assert!(validate_http_status_line("HTTP/1.1 503 Unavailable\r\n").is_err());
+        assert!(validate_http_status_line("not http\r\n").is_err());
+        assert!(validate_http_status_line("HTTP/1.1 nope\r\n").is_err());
     }
 
     #[tokio::test]
