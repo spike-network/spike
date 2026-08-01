@@ -250,7 +250,16 @@ async fn run_outbound_session(
             port_hopping,
             salamander,
             gecko,
+            download_bandwidth,
+            upload_bandwidth,
         } => {
+            let down = download_bandwidth
+                .as_deref()
+                .and_then(crate::runtime::brutal::parse_bandwidth_bps);
+            let up = upload_bandwidth
+                .as_deref()
+                .and_then(crate::runtime::brutal::parse_bandwidth_bps)
+                .or(down);
             let cfg = Hy2Config {
                 server,
                 port: sport,
@@ -260,6 +269,8 @@ async fn run_outbound_session(
                 port_hopping,
                 salamander,
                 gecko,
+                download_bandwidth_bps: down,
+                upload_bandwidth_bps: up,
             };
             session_hy2(inbound, client, cfg, opts, rx).await
         }
@@ -287,11 +298,120 @@ async fn run_outbound_session(
             };
             session_tuic(inbound, client, cfg, opts, rx).await
         }
+        Outbound::Vmess {
+            server,
+            port: sport,
+            uuid,
+            security,
+            tls,
+            sni,
+            skip_cert_verify,
+            ws,
+            ws_path,
+            ws_headers,
+        } => {
+            session_vmess(
+                inbound,
+                client,
+                &server,
+                sport,
+                &uuid,
+                security,
+                tls,
+                sni.as_deref(),
+                skip_cert_verify,
+                ws,
+                ws_path.as_deref(),
+                ws_headers.as_deref(),
+                opts,
+                rx,
+            )
+            .await
+        }
         other => bail!(
             "udp relay not implemented for {:?}",
             std::mem::discriminant(&other)
         ),
     }
+}
+
+/// Per-destination VMess UDP (CMD=0x02) tunnels multiplexed on one policy session.
+async fn session_vmess(
+    inbound: Arc<UdpSocket>,
+    client: SocketAddr,
+    server: &str,
+    sport: u16,
+    uuid: &str,
+    security: crate::runtime::vmess::VmessSecurity,
+    use_tls: bool,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<(String, u16, Vec<u8>)>,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // dest → open VMess UDP stream
+    let mut tunnels: HashMap<(String, u16), AnyStream> = HashMap::new();
+    let mut buf = vec![0u8; 65535];
+
+    loop {
+        // Also poll all tunnels for replies — simplified: only process outbound
+        // and try non-blocking read after each send / with timeout select on one active.
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some((host, port, payload)) = msg else { break; };
+                let key = (host.clone(), port);
+                if !tunnels.contains_key(&key) {
+                    let t = crate::runtime::vmess::dial_vmess_udp(
+                        server,
+                        sport,
+                        uuid,
+                        security,
+                        use_tls,
+                        sni,
+                        skip_cert_verify,
+                        ws,
+                        ws_path,
+                        ws_headers,
+                        &host,
+                        port,
+                        opts,
+                    )
+                    .await?;
+                    tunnels.insert(key.clone(), t);
+                }
+                if let Some(t) = tunnels.get_mut(&key) {
+                    // Write as one VMess data chunk (= one UDP datagram)
+                    if let Err(e) = t.write_all(&payload).await {
+                        debug!(error = %e, "vmess-udp write");
+                        tunnels.remove(&key);
+                        continue;
+                    }
+                    let _ = t.flush().await;
+                    // Try short read for reply
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        t.read(&mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) if n > 0 => {
+                            let out = encode_socks5_udp(&host, port, &buf[..n]);
+                            let _ = inbound.send_to(&out, client).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ = tokio::time::sleep(SESSION_IDLE) => {
+                if rx.is_empty() { break; }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn session_direct(

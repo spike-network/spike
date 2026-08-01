@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const CMD_TCP: u8 = 0x01;
+const CMD_UDP: u8 = 0x02;
 const ADDR_IPV4: u8 = 0x01;
 const ADDR_DOMAIN: u8 = 0x02;
 const ADDR_IPV6: u8 = 0x03;
@@ -54,7 +55,7 @@ impl VmessSecurity {
     }
 }
 
-/// Dial VMess AEAD (plain TCP, optional TLS, optional WebSocket).
+/// Dial VMess AEAD TCP tunnel (plain TCP, optional TLS, optional WebSocket).
 pub async fn dial_vmess(
     server: &str,
     port: u16,
@@ -68,6 +69,78 @@ pub async fn dial_vmess(
     ws_headers: Option<&str>,
     target_host: &str,
     target_port: u16,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<AnyStream> {
+    dial_vmess_cmd(
+        server,
+        port,
+        uuid,
+        security,
+        use_tls,
+        sni,
+        skip_cert_verify,
+        ws,
+        ws_path,
+        ws_headers,
+        target_host,
+        target_port,
+        CMD_TCP,
+        opts,
+    )
+    .await
+}
+
+/// Open a VMess UDP association (CMD=0x02) over TCP/TLS/WS.
+///
+/// Each write = one UDP datagram payload; each read chunk = one reply datagram.
+pub async fn dial_vmess_udp(
+    server: &str,
+    port: u16,
+    uuid: &str,
+    security: VmessSecurity,
+    use_tls: bool,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<AnyStream> {
+    dial_vmess_cmd(
+        server,
+        port,
+        uuid,
+        security,
+        use_tls,
+        sni,
+        skip_cert_verify,
+        ws,
+        ws_path,
+        ws_headers,
+        target_host,
+        target_port,
+        CMD_UDP,
+        opts,
+    )
+    .await
+}
+
+async fn dial_vmess_cmd(
+    server: &str,
+    port: u16,
+    uuid: &str,
+    security: VmessSecurity,
+    use_tls: bool,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+    cmd: u8,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
     let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
@@ -90,15 +163,26 @@ pub async fn dial_vmess(
             .await
             .context("vmess websocket upgrade")?;
     }
-    dial_vmess_over(stream, uuid, security, target_host, target_port).await
+    dial_vmess_over_cmd(stream, uuid, security, target_host, target_port, cmd).await
 }
 
 pub async fn dial_vmess_over(
+    stream: AnyStream,
+    uuid: &str,
+    security: VmessSecurity,
+    target_host: &str,
+    target_port: u16,
+) -> Result<AnyStream> {
+    dial_vmess_over_cmd(stream, uuid, security, target_host, target_port, CMD_TCP).await
+}
+
+async fn dial_vmess_over_cmd(
     mut stream: AnyStream,
     uuid: &str,
     security: VmessSecurity,
     target_host: &str,
     target_port: u16,
+    cmd: u8,
 ) -> Result<AnyStream> {
     let uuid_bytes = parse_uuid(uuid)?;
     let cmd_key = cmd_key(&uuid_bytes);
@@ -119,7 +203,7 @@ pub async fn dial_vmess_over(
     let padding_len = (rand::random::<u8>() & 0x0f) as usize;
     header.push(((padding_len as u8) << 4) | security.code());
     header.push(0); // reserved
-    header.push(CMD_TCP);
+    header.push(cmd);
     header.extend_from_slice(&target_port.to_be_bytes());
     append_addr(&mut header, target_host)?;
     let mut pad = vec![0u8; padding_len];
