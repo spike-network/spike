@@ -194,6 +194,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         /// Inclusive port range for hopping.
         port_hopping: Option<(u16, u16)>,
+        salamander: Option<String>,
     },
     Vmess {
         server: String,
@@ -512,6 +513,7 @@ pub async fn dial_with_transport(
             sni,
             skip_cert_verify,
             port_hopping,
+            salamander,
         } => {
             if transport.is_some() {
                 bail!("hysteria2 cannot use underlying-proxy (requires QUIC/UDP)");
@@ -523,6 +525,7 @@ pub async fn dial_with_transport(
                 sni: sni.clone(),
                 skip_cert_verify: *skip_cert_verify,
                 port_hopping: *port_hopping,
+                salamander: salamander.clone(),
             };
             hysteria2::dial_hysteria2(&cfg, target_host, target_port, opts).await
         }

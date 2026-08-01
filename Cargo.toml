@@ -54,6 +54,7 @@ blake3 = "1"
 aes = "0.8"
 crc32fast = "1"
 hmac = "0.12"
+blake2 = "0.10"
 
 [dev-dependencies]
 pretty_assertions = "1"

@@ -657,6 +657,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     &["skip-cert-verify", "skip-server-cert-verify"],
                 ),
                 port_hopping,
+                salamander: param_str(p, "salamander-password"),
             })
         }
         "vmess" => {
@@ -809,6 +810,7 @@ mod tests {
                 sni,
                 skip_cert_verify,
                 port_hopping,
+                ..
             } => {
                 assert_eq!(server, "1.2.3.4");
                 assert_eq!(port, 28000);

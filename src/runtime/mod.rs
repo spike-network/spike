@@ -12,6 +12,7 @@ mod remote_cache;
 mod router;
 mod anytls;
 pub(crate) mod hysteria2;
+mod salamander;
 mod simple_obfs;
 mod snell;
 mod ss;
