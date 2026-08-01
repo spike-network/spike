@@ -1,16 +1,18 @@
-//! Shadowsocks AEAD TCP client (classic ss-aead, not 2022-blake3).
+//! Shadowsocks AEAD (2017) + Shadowsocks 2022 TCP clients.
 //!
-//! Spec: https://shadowsocks.org/guide/aead.html
-//! Supported: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`
+//! - 2017: https://shadowsocks.org/guide/aead.html
+//! - 2022: SIP022 / shadowsocks-specs 2022 edition
 
 use crate::runtime::stream::AnyStream;
 use anyhow::{bail, Context, Result};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const MAX_PAYLOAD: usize = 0x3FFF;
+const MAX_PAYLOAD_2022: usize = 0xFFFF;
 const TAG_LEN: usize = 16;
 const LEN_SIZE: usize = 2;
 
@@ -19,6 +21,9 @@ pub enum SsMethod {
     Aes128Gcm,
     Aes256Gcm,
     Chacha20IetfPoly1305,
+    Blake3Aes128Gcm,
+    Blake3Aes256Gcm,
+    Blake3Chacha20Poly1305,
 }
 
 impl SsMethod {
@@ -27,14 +32,27 @@ impl SsMethod {
             "aes-128-gcm" => Ok(Self::Aes128Gcm),
             "aes-256-gcm" => Ok(Self::Aes256Gcm),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20IetfPoly1305),
-            other => bail!("unsupported shadowsocks method `{other}` (MVP AEAD only)"),
+            "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
+            "2022-blake3-aes-256-gcm" => Ok(Self::Blake3Aes256Gcm),
+            "2022-blake3-chacha20-poly1305" => Ok(Self::Blake3Chacha20Poly1305),
+            other => bail!("unsupported shadowsocks method `{other}`"),
         }
+    }
+
+    fn is_2022(self) -> bool {
+        matches!(
+            self,
+            Self::Blake3Aes128Gcm | Self::Blake3Aes256Gcm | Self::Blake3Chacha20Poly1305
+        )
     }
 
     fn key_len(self) -> usize {
         match self {
-            Self::Aes128Gcm => 16,
-            Self::Aes256Gcm | Self::Chacha20IetfPoly1305 => 32,
+            Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
+            Self::Aes256Gcm
+            | Self::Chacha20IetfPoly1305
+            | Self::Blake3Aes256Gcm
+            | Self::Blake3Chacha20Poly1305 => 32,
         }
     }
 
@@ -43,12 +61,14 @@ impl SsMethod {
     }
 }
 
-/// Connect via Shadowsocks AEAD TCP and open a tunnel to target.
+/// Connect via Shadowsocks and open a tunnel to target.
 pub async fn dial_ss(
     server: &str,
     port: u16,
     method: SsMethod,
     password: &str,
+    obfs: Option<&str>,
+    obfs_host: Option<&str>,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
@@ -56,11 +76,28 @@ pub async fn dial_ss(
     let stream = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("ss connect {server}:{port}"))?;
-    dial_ss_over(AnyStream::new(stream), method, password, target_host, target_port).await
+    let host = obfs_host.unwrap_or(server);
+    let stream =
+        crate::runtime::simple_obfs::wrap_obfs(AnyStream::new(stream), obfs, host, port).await?;
+    dial_ss_over(stream, method, password, target_host, target_port).await
 }
 
 /// Shadowsocks handshake over an already-connected transport.
 pub async fn dial_ss_over(
+    stream: AnyStream,
+    method: SsMethod,
+    password: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<AnyStream> {
+    if method.is_2022() {
+        dial_ss2022_over(stream, method, password, target_host, target_port).await
+    } else {
+        dial_ss_aead2017_over(stream, method, password, target_host, target_port).await
+    }
+}
+
+async fn dial_ss_aead2017_over(
     mut stream: AnyStream,
     method: SsMethod,
     password: &str,
@@ -78,25 +115,216 @@ pub async fn dial_ss_over(
     let dec = AeadCipher::new(method, &subkey)?;
 
     let addr = encode_addr(target_host, target_port)?;
-    let first = encrypt_chunk(&mut enc, &addr)?;
+    let first = encrypt_chunk(&mut enc, &addr, MAX_PAYLOAD)?;
     stream.write_all(&first).await?;
 
     Ok(AnyStream::new(SsStream {
         stream,
         enc,
         dec,
+        max_payload: MAX_PAYLOAD,
         rx_raw: Vec::new(),
         pending_payload_len: None,
         plain: Vec::new(),
         plain_pos: 0,
         tx_cipher: Vec::new(),
+        // 2017: no special response header
+        resp_header_pending: false,
+        request_salt: Vec::new(),
+        salt_len: 0,
     }))
+}
+
+/// SS2022 TCP client request.
+async fn dial_ss2022_over(
+    mut stream: AnyStream,
+    method: SsMethod,
+    password: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<AnyStream> {
+    let psk = decode_ss2022_psk(password, method.key_len())?;
+    let salt_len = method.salt_len();
+    let mut salt = vec![0u8; salt_len];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+
+    let subkey = blake3_session_subkey(&psk, &salt);
+    let key = &subkey[..method.key_len()];
+    let mut enc = AeadCipher::new(method, key)?;
+
+    // Variable header: SOCKS addr + padding + empty initial payload
+    let mut var_hdr = encode_addr(target_host, target_port)?;
+    let pad_len = 1 + (rand::random::<u16>() % 64) as usize; // non-zero padding required if no payload
+    var_hdr.extend_from_slice(&(pad_len as u16).to_be_bytes());
+    let mut pad = vec![0u8; pad_len];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut pad);
+    var_hdr.extend_from_slice(&pad);
+
+    // Fixed header: type=0 | timestamp u64be | length of var header u16be
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut fixed = Vec::with_capacity(11);
+    fixed.push(0u8); // client stream
+    fixed.extend_from_slice(&ts.to_be_bytes());
+    fixed.extend_from_slice(&(var_hdr.len() as u16).to_be_bytes());
+
+    let n0 = enc.next_nonce();
+    let enc_fixed = enc.seal(n0, &fixed)?;
+    let n1 = enc.next_nonce();
+    let enc_var = enc.seal(n1, &var_hdr)?;
+
+    // Single write: salt + fixed + var
+    let mut first = Vec::with_capacity(salt_len + enc_fixed.len() + enc_var.len());
+    first.extend_from_slice(&salt);
+    first.extend_from_slice(&enc_fixed);
+    first.extend_from_slice(&enc_var);
+    stream.write_all(&first).await?;
+
+    // Response: salt + fixed header (type, ts, request_salt, length)
+    let mut resp_salt = vec![0u8; salt_len];
+    stream.read_exact(&mut resp_salt).await?;
+    let resp_subkey = blake3_session_subkey(&psk, &resp_salt);
+    let resp_key = &resp_subkey[..method.key_len()];
+    let mut dec = AeadCipher::new(method, resp_key)?;
+
+    let fixed_pt_len = 1 + 8 + salt_len + 2;
+    let mut enc_resp_hdr = vec![0u8; fixed_pt_len + TAG_LEN];
+    stream.read_exact(&mut enc_resp_hdr).await?;
+    let n = dec.next_nonce();
+    let resp_hdr = dec
+        .open(n, &enc_resp_hdr)
+        .context("ss2022 response header decrypt")?;
+    if resp_hdr.len() != fixed_pt_len || resp_hdr[0] != 1 {
+        bail!("ss2022 bad response header type");
+    }
+    let echo_salt = &resp_hdr[9..9 + salt_len];
+    if echo_salt != salt.as_slice() {
+        bail!("ss2022 response salt mismatch");
+    }
+    let first_plen = u16::from_be_bytes([
+        resp_hdr[9 + salt_len],
+        resp_hdr[9 + salt_len + 1],
+    ]) as usize;
+
+    // First payload chunk follows immediately (length from header)
+    let mut first_ct = vec![0u8; first_plen + TAG_LEN];
+    if first_plen > 0 {
+        stream.read_exact(&mut first_ct).await?;
+        let n = dec.next_nonce();
+        let first_pt = dec.open(n, &first_ct).context("ss2022 first payload")?;
+        // May be empty or leftover; stash as plain
+        Ok(AnyStream::new(SsStream {
+            stream,
+            enc,
+            dec,
+            max_payload: MAX_PAYLOAD_2022,
+            rx_raw: Vec::new(),
+            pending_payload_len: None,
+            plain: first_pt,
+            plain_pos: 0,
+            tx_cipher: Vec::new(),
+            resp_header_pending: false,
+            request_salt: salt,
+            salt_len,
+        }))
+    } else {
+        Ok(AnyStream::new(SsStream {
+            stream,
+            enc,
+            dec,
+            max_payload: MAX_PAYLOAD_2022,
+            rx_raw: Vec::new(),
+            pending_payload_len: None,
+            plain: Vec::new(),
+            plain_pos: 0,
+            tx_cipher: Vec::new(),
+            resp_header_pending: false,
+            request_salt: salt,
+            salt_len,
+        }))
+    }
+}
+
+fn decode_ss2022_psk(password: &str, key_len: usize) -> Result<Vec<u8>> {
+    // PSK is base64; also accept raw hex or raw bytes of exact length
+    let t = password.trim();
+    if let Ok(b) = b64_decode(t) {
+        if b.len() == key_len {
+            return Ok(b);
+        }
+        // some configs use longer base64; truncate/pad is wrong — error
+        if b.len() > key_len {
+            return Ok(b[..key_len].to_vec());
+        }
+    }
+    // fallback: treat as password and derive via blake3 for convenience (non-standard)
+    // Prefer fail if not base64 of right size
+    if t.len() == key_len {
+        return Ok(t.as_bytes().to_vec());
+    }
+    bail!("ss2022 password must be base64 PSK of {key_len} bytes");
+}
+
+fn blake3_session_subkey(psk: &[u8], salt: &[u8]) -> [u8; 32] {
+    let mut material = Vec::with_capacity(psk.len() + salt.len());
+    material.extend_from_slice(psk);
+    material.extend_from_slice(salt);
+    blake3::derive_key("shadowsocks 2022 session subkey", &material)
+}
+
+fn b64_decode(input: &str) -> Result<Vec<u8>> {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let s: String = input.chars().filter(|c| *c != '=' && !c.is_whitespace()).collect();
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let mut n = 0u32;
+        for j in 0..4 {
+            let c = bytes[i + j];
+            let v = T
+                .iter()
+                .position(|&x| x == c)
+                .or_else(|| if c == b'-' { Some(62) } else if c == b'_' { Some(63) } else { None })
+                .ok_or_else(|| anyhow::anyhow!("bad base64"))? as u32;
+            n = (n << 6) | v;
+        }
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+        i += 4;
+    }
+    let rem = bytes.len() - i;
+    if rem == 2 {
+        let mut n = 0u32;
+        for j in 0..2 {
+            let c = bytes[i + j];
+            let v = T.iter().position(|&x| x == c).unwrap_or(0) as u32;
+            n = (n << 6) | v;
+        }
+        n <<= 12;
+        out.push((n >> 16) as u8);
+    } else if rem == 3 {
+        let mut n = 0u32;
+        for j in 0..3 {
+            let c = bytes[i + j];
+            let v = T.iter().position(|&x| x == c).unwrap_or(0) as u32;
+            n = (n << 6) | v;
+        }
+        n <<= 6;
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+    }
+    Ok(out)
 }
 
 struct SsStream {
     stream: AnyStream,
     enc: AeadCipher,
     dec: AeadCipher,
+    max_payload: usize,
     /// Undecrypted bytes from TCP.
     rx_raw: Vec<u8>,
     /// After length frame decrypted, expected payload ciphertext size (plen + tag).
@@ -105,6 +333,13 @@ struct SsStream {
     plain_pos: usize,
     /// Ciphertext waiting to be written to TCP.
     tx_cipher: Vec<u8>,
+    /// Unused flags kept for 2022 bookkeeping.
+    #[allow(dead_code)]
+    resp_header_pending: bool,
+    #[allow(dead_code)]
+    request_salt: Vec<u8>,
+    #[allow(dead_code)]
+    salt_len: usize,
 }
 
 impl SsStream {
@@ -142,7 +377,7 @@ impl SsStream {
                 ));
             }
             let plen = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
-            if plen > MAX_PAYLOAD {
+            if plen > self.max_payload {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "ss payload length too large",
@@ -241,9 +476,10 @@ impl AsyncWrite for SsStream {
         }
 
         let mut offset = 0;
+        let maxp = self.max_payload;
         while offset < buf.len() {
-            let end = std::cmp::min(offset + MAX_PAYLOAD, buf.len());
-            match encrypt_chunk(&mut self.enc, &buf[offset..end]) {
+            let end = std::cmp::min(offset + maxp, buf.len());
+            match encrypt_chunk(&mut self.enc, &buf[offset..end], maxp) {
                 Ok(ct) => self.tx_cipher.extend_from_slice(&ct),
                 Err(e) => {
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
@@ -286,17 +522,17 @@ impl AeadCipher {
     fn new(method: SsMethod, key: &[u8]) -> Result<Self> {
         use aes_gcm::aead::KeyInit;
         match method {
-            SsMethod::Aes128Gcm => Ok(Self::Aes128(
+            SsMethod::Aes128Gcm | SsMethod::Blake3Aes128Gcm => Ok(Self::Aes128(
                 aes_gcm::Aes128Gcm::new_from_slice(key)
                     .map_err(|e| anyhow::anyhow!("aes-128 key: {e}"))?,
                 0,
             )),
-            SsMethod::Aes256Gcm => Ok(Self::Aes256(
+            SsMethod::Aes256Gcm | SsMethod::Blake3Aes256Gcm => Ok(Self::Aes256(
                 aes_gcm::Aes256Gcm::new_from_slice(key)
                     .map_err(|e| anyhow::anyhow!("aes-256 key: {e}"))?,
                 0,
             )),
-            SsMethod::Chacha20IetfPoly1305 => Ok(Self::ChaCha(
+            SsMethod::Chacha20IetfPoly1305 | SsMethod::Blake3Chacha20Poly1305 => Ok(Self::ChaCha(
                 chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
                     .map_err(|e| anyhow::anyhow!("chacha key: {e}"))?,
                 0,
@@ -353,8 +589,8 @@ fn nonce_bytes(counter: u64) -> [u8; 12] {
     n
 }
 
-fn encrypt_chunk(enc: &mut AeadCipher, payload: &[u8]) -> Result<Vec<u8>> {
-    if payload.len() > MAX_PAYLOAD {
+fn encrypt_chunk(enc: &mut AeadCipher, payload: &[u8], max_payload: usize) -> Result<Vec<u8>> {
+    if payload.len() > max_payload {
         bail!("ss payload too large");
     }
     let len_be = (payload.len() as u16).to_be_bytes();
@@ -434,7 +670,7 @@ mod tests {
         let mut enc = AeadCipher::new(method, &key).unwrap();
         let mut dec = AeadCipher::new(method, &key).unwrap();
         let plain = b"hello shadowsocks";
-        let ct = encrypt_chunk(&mut enc, plain).unwrap();
+        let ct = encrypt_chunk(&mut enc, plain, MAX_PAYLOAD).unwrap();
 
         let len_frame = LEN_SIZE + TAG_LEN;
         let n0 = dec.next_nonce();

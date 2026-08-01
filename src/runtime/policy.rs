@@ -578,6 +578,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
                 method: SsMethod::parse(&method)?,
                 password,
+                obfs: param_str(p, "obfs"),
+                obfs_host: param_str(p, "obfs-host"),
             })
         }
         "trojan" => {

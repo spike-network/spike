@@ -155,6 +155,8 @@ pub enum Outbound {
         port: u16,
         method: SsMethod,
         password: String,
+        obfs: Option<String>,
+        obfs_host: Option<String>,
     },
     Trojan {
         server: String,
@@ -373,8 +375,18 @@ pub async fn dial_with_transport(
             port,
             method,
             password,
+            obfs,
+            obfs_host,
         } => {
             if let Some(t) = transport {
+                let host = obfs_host.as_deref().unwrap_or(server);
+                let t = crate::runtime::simple_obfs::wrap_obfs(
+                    t,
+                    obfs.as_deref(),
+                    host,
+                    *port,
+                )
+                .await?;
                 ss::dial_ss_over(t, *method, password, target_host, target_port).await
             } else {
                 ss::dial_ss(
@@ -382,6 +394,8 @@ pub async fn dial_with_transport(
                     *port,
                     *method,
                     password,
+                    obfs.as_deref(),
+                    obfs_host.as_deref(),
                     target_host,
                     target_port,
                     opts,
