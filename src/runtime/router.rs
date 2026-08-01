@@ -5,13 +5,14 @@
 //! AND/OR/NOT, FINAL (+ dns-failed), with DNS resolve and no-resolve.
 
 use crate::profile::{
-    ExpandOptions, ExpandedRule, Profile, collect_remote_ruleset_urls, expand_profile_rules,
+    ExpandOptions, ExpandedRule, Profile, Severity, collect_remote_ruleset_urls,
+    expand_profile_rules,
 };
 use crate::profile::{ParsedRule, parse_rule_line, split_rule_csv};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::remote_cache::{self, RemoteCacheOptions};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use regex::Regex;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -1077,6 +1078,7 @@ impl Router {
     ) -> Result<(Self, usize)> {
         let urls = collect_remote_ruleset_urls(profile);
         let mut remote_texts = HashMap::new();
+        let mut load_errors = Vec::new();
         let mut loaded = 0usize;
         for url in urls {
             match remote_cache::load_text(&url, &base_dir, "ruleset", update_interval, &remote_opts)
@@ -1089,9 +1091,19 @@ impl Router {
                 }
                 Err(e) => {
                     tracing::error!(%url, error = %e, "ruleset load failed");
+                    load_errors.push(format!("{url}: {e:#}"));
                 }
             }
         }
+        if !load_errors.is_empty() {
+            bail!(
+                "failed to load {} remote ruleset(s): {}",
+                load_errors.len(),
+                load_errors.join("; ")
+            );
+        }
+
+        let loaded_urls: std::collections::HashSet<String> = remote_texts.keys().cloned().collect();
         let report = expand_profile_rules(
             profile,
             &ExpandOptions {
@@ -1101,6 +1113,43 @@ impl Router {
                 remote_texts,
             },
         );
+
+        let missing_remote: Vec<&str> = report
+            .remote_refs
+            .iter()
+            .map(String::as_str)
+            .filter(|url| !loaded_urls.contains(*url))
+            .collect();
+        if !missing_remote.is_empty() {
+            bail!(
+                "ruleset expansion referenced {} unfetched remote source(s): {}",
+                missing_remote.len(),
+                missing_remote.join(", ")
+            );
+        }
+
+        let expansion_errors: Vec<String> = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(|diagnostic| {
+                let location = match (&diagnostic.file, diagnostic.line) {
+                    (Some(file), Some(line)) => format!("{}:{line}: ", file.display()),
+                    (Some(file), None) => format!("{}: ", file.display()),
+                    (None, Some(line)) => format!("line {line}: "),
+                    (None, None) => String::new(),
+                };
+                format!("{location}{}", diagnostic.message)
+            })
+            .collect();
+        if !expansion_errors.is_empty() {
+            bail!(
+                "ruleset expansion failed with {} error(s): {}",
+                expansion_errors.len(),
+                expansion_errors.join("; ")
+            );
+        }
+
         Ok((Self::from_expand_report(report, profile), loaded))
     }
 
@@ -1443,5 +1492,56 @@ FINAL,DIRECT
             }),
             "P"
         );
+    }
+
+    #[tokio::test]
+    async fn async_router_rejects_missing_local_ruleset() {
+        let profile = parse_str(
+            "[Rule]\nRULE-SET,missing.list,REJECT\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let result = Router::from_profile_async(
+            &profile,
+            std::env::temp_dir().join("spike-router-missing-ruleset"),
+            RemoteCacheOptions::default(),
+            Duration::from_secs(60),
+        )
+        .await;
+        let err = match result {
+            Ok(_) => panic!("router accepted a missing ruleset"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("local path not found"));
+    }
+
+    #[tokio::test]
+    async fn async_router_rejects_remote_fetch_failure() {
+        let profile = parse_str(
+            "[Rule]\nDOMAIN-SET,http://,REJECT\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let opts = RemoteCacheOptions {
+            cache_dir: std::env::temp_dir().join("spike-router-remote-cache-test"),
+            timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+
+        let result =
+            Router::from_profile_async(&profile, PathBuf::from("."), opts, Duration::from_secs(60))
+                .await;
+        let err = match result {
+            Ok(_) => panic!("router accepted an unfetched remote domain set"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("failed to load 1 remote ruleset"));
     }
 }
