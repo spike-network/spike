@@ -5,10 +5,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
 use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, ControlApiClient,
-    ControlAuth, ControlClientError, ControlFailureKind, ControlStatus, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
-    DEFAULT_UDP_SESSION_IDLE_TIMEOUT, EffectiveConfigOptions, ProxyAuth, RunOptions, RuntimeLimits,
-    effective_config, run as runtime_run,
+    ControlAuth, ControlClientError, ControlFailureKind, ControlReload, ControlStatus,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
+    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, EffectiveConfigOptions, ProxyAuth,
+    RunOptions, RuntimeLimits, effective_config, run as runtime_run,
 };
 use std::fmt;
 use std::path::PathBuf;
@@ -142,6 +142,14 @@ enum Commands {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable status object as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Transactionally reload a running Spike instance
+    Reload {
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print the stable reload result as JSON
         #[arg(long)]
         json: bool,
     },
@@ -524,6 +532,19 @@ fn run() -> Result<ExitCode> {
                 Err(error) => Ok(report_control_error(error)),
             }
         }
+        Commands::Reload { client, json } => {
+            match client.into_client().and_then(|client| client.reload()) {
+                Ok(reload) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&reload)?);
+                    } else {
+                        print_control_reload(&reload);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error) => Ok(report_control_error(error)),
+            }
+        }
         Commands::Connections { mut client } => {
             client.url = legacy_endpoint_base_url(&client.url, "connections");
             match client
@@ -617,6 +638,9 @@ fn run() -> Result<ExitCode> {
 
 fn print_control_status(status: &ControlStatus) {
     println!("status: running");
+    if let Some(revision) = status.revision {
+        println!("revision: {revision}");
+    }
     println!("profile: {}", status.profile);
     println!("loaded_at_unix: {}", status.loaded_at_unix);
     println!("groups: {}", status.groups);
@@ -631,6 +655,16 @@ fn print_control_status(status: &ControlStatus) {
             status.dns_servers.join(", ")
         }
     );
+}
+
+fn print_control_reload(reload: &ControlReload) {
+    println!("reload: ok");
+    println!("revision: {}", reload.revision);
+    println!("profile: {}", reload.profile);
+    println!("loaded_at_unix: {}", reload.loaded_at_unix);
+    println!("groups: {}", reload.groups);
+    println!("leaves: {}", reload.leaves);
+    println!("rules: {}", reload.rules);
 }
 
 fn report_control_error(error: ControlClientError) -> ExitCode {

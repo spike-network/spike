@@ -58,6 +58,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     info!(loglevel = ?snap.general.loglevel, "general settings loaded");
     snap.general.log_deferred();
     info!(
+        revision = snap.revision,
         groups = snap.engine.table().groups.len(),
         leaves = snap.engine.table().leaves.len(),
         rules = snap.router.rule_count(),
@@ -85,12 +86,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
 
     let conn_log = ConnectionLog::new(200);
     let state = Arc::new(ArcSwap::from(snap));
-    let plane = Arc::new(ControlPlane {
-        state: Arc::clone(&state),
-        conn_log: Arc::clone(&conn_log),
-        profile_path: opts.profile.clone(),
-        initial_selects: opts.selects.clone(),
-    });
+    let plane = Arc::new(ControlPlane::new(
+        Arc::clone(&state),
+        Arc::clone(&conn_log),
+        opts.profile.clone(),
+        opts.selects.clone(),
+    ));
 
     // Control API
     if let Some(api) = plan.api_port {

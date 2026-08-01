@@ -2,7 +2,7 @@
 
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::HeaderValue;
-use reqwest::{StatusCode, Url};
+use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -10,6 +10,7 @@ use std::io::Read;
 use std::time::Duration;
 
 pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -88,6 +89,8 @@ impl fmt::Debug for ControlAuth {
 pub struct ControlStatus {
     pub schema_version: u32,
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     pub profile: String,
     pub loaded_at_unix: u64,
     pub groups: usize,
@@ -95,6 +98,20 @@ pub struct ControlStatus {
     pub rules: usize,
     pub geoip_loaded: bool,
     pub dns_servers: Vec<String>,
+}
+
+/// Stable successful `/reload` response consumed by `spike reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReload {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub message: String,
+    pub revision: u64,
+    pub profile: String,
+    pub loaded_at_unix: u64,
+    pub groups: usize,
+    pub leaves: usize,
+    pub rules: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +141,8 @@ pub enum ControlClientError {
     InvalidJson { endpoint: String, detail: String },
     #[error("control API returned an incompatible status payload: {0}")]
     InvalidStatus(String),
+    #[error("control API returned an incompatible reload payload: {0}")]
+    InvalidReload(String),
 }
 
 impl ControlClientError {
@@ -135,7 +154,8 @@ impl ControlClientError {
             | Self::Api { .. }
             | Self::ResponseTooLarge { .. }
             | Self::InvalidJson { .. }
-            | Self::InvalidStatus(_) => ControlFailureKind::Error,
+            | Self::InvalidStatus(_)
+            | Self::InvalidReload(_) => ControlFailureKind::Error,
         }
     }
 }
@@ -219,9 +239,37 @@ impl ControlApiClient {
         Ok(status)
     }
 
+    pub fn reload(&self) -> Result<ControlReload, ControlClientError> {
+        let reload: ControlReload = self.post_json("reload")?;
+        if reload.schema_version != CONTROL_RELOAD_SCHEMA_VERSION {
+            return Err(ControlClientError::InvalidReload(format!(
+                "reload schema version {} is not supported (expected {CONTROL_RELOAD_SCHEMA_VERSION})",
+                reload.schema_version
+            )));
+        }
+        if !reload.ok {
+            return Err(ControlClientError::InvalidReload(
+                "server reported reload ok=false".into(),
+            ));
+        }
+        Ok(reload)
+    }
+
     pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {
+        self.request_json(Method::GET, path)
+    }
+
+    pub fn post_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {
+        self.request_json(Method::POST, path)
+    }
+
+    fn request_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> Result<T, ControlClientError> {
         let endpoint = self.endpoint(path)?;
-        let request = self.authorize(self.client.get(endpoint.clone()));
+        let request = self.authorize(self.client.request(method, endpoint.clone()));
         let response = request
             .send()
             .map_err(|error| ControlClientError::Unavailable {

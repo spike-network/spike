@@ -19,6 +19,7 @@ use tracing::{error, info, warn};
 
 /// Immutable snapshot swapped on reload.
 pub struct RuntimeSnapshot {
+    pub revision: u64,
     pub general: Arc<GeneralSettings>,
     pub router: Arc<Router>,
     pub engine: Arc<PolicyEngine>,
@@ -37,27 +38,68 @@ pub struct ControlPlane {
     pub profile_path: PathBuf,
     /// CLI select overrides re-applied after reload
     pub initial_selects: Vec<(String, String)>,
+    reload_lock: tokio::sync::Mutex<()>,
 }
 
 impl ControlPlane {
+    pub fn new(
+        state: Arc<ArcSwap<RuntimeSnapshot>>,
+        conn_log: Arc<ConnectionLog>,
+        profile_path: PathBuf,
+        initial_selects: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            state,
+            conn_log,
+            profile_path,
+            initial_selects,
+            reload_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
     pub fn current(&self) -> arc_swap::Guard<Arc<RuntimeSnapshot>> {
         self.state.load()
     }
 
-    pub async fn reload(&self) -> Result<String> {
-        let snap = load_snapshot(&self.profile_path, self.initial_selects.clone()).await?;
-        let msg = format!(
-            "reloaded {} groups={} leaves={} rules={}",
-            snap.profile_path.display(),
-            snap.engine.table().groups.len(),
-            snap.engine.table().leaves.len(),
-            snap.router.rule_count(),
-        );
+    pub async fn reload(&self) -> Result<crate::runtime::ControlReload> {
+        let _reload_guard = self.reload_lock.lock().await;
+        let revision = self
+            .current()
+            .revision
+            .checked_add(1)
+            .context("runtime revision exhausted")?;
+        let snap =
+            load_snapshot_at_revision(&self.profile_path, self.initial_selects.clone(), revision)
+                .await?;
+        let reload = crate::runtime::ControlReload {
+            schema_version: crate::runtime::CONTROL_RELOAD_SCHEMA_VERSION,
+            ok: true,
+            message: format!(
+                "reloaded {} groups={} leaves={} rules={}",
+                snap.profile_path.display(),
+                snap.engine.table().groups.len(),
+                snap.engine.table().leaves.len(),
+                snap.router.rule_count(),
+            ),
+            revision: snap.revision,
+            profile: snap.profile_path.display().to_string(),
+            loaded_at_unix: snap.loaded_at_unix,
+            groups: snap.engine.table().groups.len(),
+            leaves: snap.engine.table().leaves.len(),
+            rules: snap.router.rule_count(),
+        };
         // Abort previous hijack listeners so :53 can re-bind.
         let prev = self.state.swap(snap);
         prev.hijack.abort();
-        info!(%msg, "runtime reloaded");
-        Ok(msg)
+        info!(
+            revision = reload.revision,
+            profile = %reload.profile,
+            groups = reload.groups,
+            leaves = reload.leaves,
+            rules = reload.rules,
+            "runtime reloaded"
+        );
+        Ok(reload)
     }
 
     pub async fn select_group(&self, group: &str, member: &str) -> Result<()> {
@@ -92,6 +134,14 @@ pub struct GroupInfo {
 pub async fn load_snapshot(
     profile_path: &Path,
     selects: Vec<(String, String)>,
+) -> Result<Arc<RuntimeSnapshot>> {
+    load_snapshot_at_revision(profile_path, selects, 1).await
+}
+
+async fn load_snapshot_at_revision(
+    profile_path: &Path,
+    selects: Vec<(String, String)>,
+    revision: u64,
 ) -> Result<Arc<RuntimeSnapshot>> {
     let profile = parse_file(
         profile_path,
@@ -163,6 +213,7 @@ pub async fn load_snapshot(
         .unwrap_or(0);
 
     Ok(Arc::new(RuntimeSnapshot {
+        revision,
         general: Arc::new(general),
         router: Arc::new(router),
         engine,
@@ -591,6 +642,7 @@ async fn handle_request(
             let status = crate::runtime::ControlStatus {
                 schema_version: crate::runtime::CONTROL_STATUS_SCHEMA_VERSION,
                 ok: true,
+                revision: Some(snap.revision),
                 profile: snap.profile_path.display().to_string(),
                 loaded_at_unix: snap.loaded_at_unix,
                 groups: snap.engine.table().groups.len(),
@@ -629,10 +681,10 @@ async fn handle_request(
             )
         }
         ("POST", "/reload") | ("PUT", "/reload") => match plane.reload().await {
-            Ok(msg) => (
+            Ok(reload) => (
                 200,
                 "application/json",
-                serde_json::json!({ "ok": true, "message": msg }).to_string(),
+                serde_json::to_string(&reload).unwrap_or_else(|_| "{}".into()),
             ),
             Err(e) => (
                 500,
