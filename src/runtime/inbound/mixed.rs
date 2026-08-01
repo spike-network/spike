@@ -29,6 +29,7 @@ pub async fn handle_connection(
     geoip: Arc<GeoDb>,
     listener_kind: &str,
 ) -> Result<()> {
+    let in_port = client.local_addr()?.port();
     let mut first = [0u8; 1];
     let n = client.read(&mut first).await?;
     if n == 0 {
@@ -46,6 +47,7 @@ pub async fn handle_connection(
         dns,
         geoip,
         http_proxy_auth,
+        in_port,
     };
 
     match protocol_for_listener(listener_kind, first[0])? {

@@ -126,7 +126,7 @@ async fn handle_client_udp(
         &ctx.router,
         &ctx.dns,
         &ctx.geoip,
-        base_meta(from, &host, port, "UDP"),
+        base_meta(from, ctx.in_port, &host, port, "UDP"),
     )
     .await;
     let (leaf_name, leaf) = engine.resolve_udp_leaf(&policy, &host).await?;

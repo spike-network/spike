@@ -51,7 +51,7 @@ pub async fn handle_socks5(
                 &ctx.router,
                 &ctx.dns,
                 &ctx.geoip,
-                base_meta(peer, &host, port, "TCP"),
+                base_meta(peer, ctx.in_port, &host, port, "TCP"),
             )
             .await;
             let cid = conn_log

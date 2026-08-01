@@ -600,8 +600,8 @@ fn rule_classification(name: &str) -> Classification {
             "current explicit inbounds do not collect process metadata",
         ),
         "IN-PORT" => classified(
-            CapabilityStatus::ParseOnly,
-            "current explicit inbounds do not populate the local listen port",
+            CapabilityStatus::Active,
+            "matches the local HTTP, SOCKS5, mixed, or LAN listener port",
         ),
         _ if lookup_rule_type(name).is_some() => classified(
             CapabilityStatus::ParseOnly,

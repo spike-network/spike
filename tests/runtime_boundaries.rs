@@ -47,6 +47,36 @@ fn temp_profile() -> PathBuf {
     path
 }
 
+fn in_port_profile(listener_ports: &[u16], wifi_http: u16, wifi_socks: u16) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "spike-in-port-{}-{}.conf",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let rules = listener_ports
+        .iter()
+        .map(|port| format!("IN-PORT,{port},REJECT\n"))
+        .collect::<String>();
+    std::fs::write(
+        &path,
+        format!(
+            "[General]\n\
+             loglevel = error\n\
+             allow-wifi-access = true\n\
+             wifi-access-http-port = {wifi_http}\n\
+             wifi-access-socks5-port = {wifi_socks}\n\
+             [Rule]\n\
+             {rules}\
+             FINAL,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
@@ -70,6 +100,124 @@ async fn read_to_end_with_timeout(stream: &mut TcpStream) -> Vec<u8> {
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
     }
     response
+}
+
+async fn assert_http_in_port_rejected(listener_port: u16, upstream_port: u16) {
+    let mut stream = TcpStream::connect(loopback(listener_port)).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{upstream_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let response = read_to_end_with_timeout(&mut stream).await;
+    assert!(
+        response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"),
+        "listener {listener_port} did not match IN-PORT: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+async fn assert_socks_in_port_rejected(listener_port: u16, upstream_port: u16) {
+    let mut stream = TcpStream::connect(loopback(listener_port)).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut greeting = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut greeting))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(greeting, [0x05, 0x00]);
+
+    let [port_hi, port_lo] = upstream_port.to_be_bytes();
+    stream
+        .write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, port_hi, port_lo])
+        .await
+        .unwrap();
+    let mut response = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        response[1], 0x05,
+        "listener {listener_port} did not match IN-PORT"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_port_matches_every_explicit_listener_kind() {
+    let ports = reserve_ports(5);
+    let [
+        http_port,
+        socks_port,
+        mixed_port,
+        wifi_http_port,
+        wifi_socks_port,
+    ] = ports.as_slice()
+    else {
+        unreachable!();
+    };
+    let (http_port, socks_port, mixed_port, wifi_http_port, wifi_socks_port) = (
+        *http_port,
+        *socks_port,
+        *mixed_port,
+        *wifi_http_port,
+        *wifi_socks_port,
+    );
+
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = upstream.accept().await {
+            drop(socket);
+        }
+    });
+
+    let listener_ports = [
+        http_port,
+        socks_port,
+        mixed_port,
+        wifi_http_port,
+        wifi_socks_port,
+    ];
+    let profile = in_port_profile(&listener_ports, wifi_http_port, wifi_socks_port);
+    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "run",
+            "--file",
+            profile.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1",
+            "--http-port",
+            &http_port.to_string(),
+            "--socks-port",
+            &socks_port.to_string(),
+            "--mixed-port",
+            &mixed_port.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _child = ChildGuard { child, profile };
+
+    for port in listener_ports {
+        wait_for_listener(port).await;
+    }
+
+    assert_http_in_port_rejected(http_port, upstream_port).await;
+    assert_socks_in_port_rejected(socks_port, upstream_port).await;
+    assert_http_in_port_rejected(mixed_port, upstream_port).await;
+    assert_socks_in_port_rejected(mixed_port, upstream_port).await;
+    assert_http_in_port_rejected(wifi_http_port, upstream_port).await;
+    assert_socks_in_port_rejected(wifi_socks_port, upstream_port).await;
+
+    upstream_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

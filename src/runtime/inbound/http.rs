@@ -80,7 +80,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             return Ok(());
         }
         let (host, port) = split_host_port(&target, 443)?;
-        let mut meta = base_meta(peer, &host, port, "HTTPS");
+        let mut meta = base_meta(peer, ctx.in_port, &host, port, "HTTPS");
         meta.user_agent = headers.first_value("user-agent").map(str::to_string);
         let policy_name =
             resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
@@ -160,6 +160,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     };
     let mut meta = base_meta(
         peer,
+        ctx.in_port,
         &host,
         port,
         if port == 443 { "HTTPS" } else { "HTTP" },
