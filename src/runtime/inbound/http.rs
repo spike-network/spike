@@ -704,6 +704,9 @@ async fn write_error_response(
         } else {
             "Proxy error"
         };
+        let host = escape_html(host);
+        let policy = escape_html(policy);
+        let detail = escape_html(detail);
         let body = format!(
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
 <body style=\"font-family:system-ui;padding:2rem\">\
@@ -724,6 +727,21 @@ async fn write_error_response(
         client.write_all(resp.as_bytes()).await?;
     }
     Ok(())
+}
+
+fn escape_html(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 pub async fn relay<A, B>(mut a: A, mut b: B) -> Result<()>
@@ -907,5 +925,13 @@ mod tests {
         assert!(parse_absolute_url("https://example.com/").is_err());
         assert!(parse_absolute_url("http://user@example.com/").is_err());
         assert!(split_host_port("example.com:99999", 443).is_err());
+    }
+
+    #[test]
+    fn error_page_values_are_html_escaped() {
+        assert_eq!(
+            escape_html(r#"<img src=x onerror="alert('x')">&"#),
+            "&lt;img src=x onerror=&quot;alert(&#39;x&#39;)&quot;&gt;&amp;"
+        );
     }
 }
