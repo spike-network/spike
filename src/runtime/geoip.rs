@@ -133,13 +133,17 @@ async fn download_db(url: &str, dest: &Path) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()?;
-    let bytes = client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let resp = client.get(url).send().await?.error_for_status()?;
+    const MAX_GEOIP_SIZE: u64 = 100 * 1024 * 1024; // 100 MiB
+    if let Some(len) = resp.content_length() {
+        if len > MAX_GEOIP_SIZE {
+            anyhow::bail!("geoip download too large: {len} bytes (max {MAX_GEOIP_SIZE})");
+        }
+    }
+    let bytes = resp.bytes().await?;
+    if bytes.len() as u64 > MAX_GEOIP_SIZE {
+        anyhow::bail!("geoip download exceeded size limit");
+    }
     // Accept raw mmdb or gzip — MaxMind often serves .mmdb or .tar.gz
     if url.ends_with(".gz") || bytes.starts_with(&[0x1f, 0x8b]) {
         bail_gzip_hint(dest, &bytes)?;
