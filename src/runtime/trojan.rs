@@ -39,6 +39,9 @@ pub async fn dial_trojan(
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
@@ -49,7 +52,21 @@ pub async fn dial_trojan(
 
     let server_name = sni.unwrap_or(server);
     let tls = wrap_tls(tcp, server_name, skip_cert_verify).await?;
-    dial_trojan_over(AnyStream::new(tls), password, target_host, target_port).await
+    let mut stream = AnyStream::new(tls);
+    if ws {
+        let path = ws_path.unwrap_or("/");
+        let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
+        stream = crate::runtime::ws::upgrade_websocket(
+            stream,
+            server_name,
+            port,
+            path,
+            &headers,
+        )
+        .await
+        .context("trojan websocket upgrade")?;
+    }
+    dial_trojan_over(stream, password, target_host, target_port).await
 }
 
 /// Write Trojan CONNECT header over an already TLS (or tunnel) stream.

@@ -20,6 +20,7 @@ mod stream;
 mod trojan;
 mod tuic;
 mod vmess;
+mod ws;
 
 pub use engine::{run, RunOptions};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};

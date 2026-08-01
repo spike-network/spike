@@ -54,7 +54,7 @@ impl VmessSecurity {
     }
 }
 
-/// Dial VMess AEAD (plain TCP, or TLS when `use_tls`).
+/// Dial VMess AEAD (plain TCP, optional TLS, optional WebSocket).
 pub async fn dial_vmess(
     server: &str,
     port: u16,
@@ -63,6 +63,9 @@ pub async fn dial_vmess(
     use_tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
@@ -70,7 +73,7 @@ pub async fn dial_vmess(
     let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("vmess connect {server}:{port}"))?;
-    let stream = if use_tls {
+    let mut stream = if use_tls {
         let name = sni.unwrap_or(server);
         let tls = crate::runtime::trojan::wrap_tls(tcp, name, skip_cert_verify)
             .await
@@ -79,6 +82,14 @@ pub async fn dial_vmess(
     } else {
         AnyStream::new(tcp)
     };
+    if ws {
+        let path = ws_path.unwrap_or("/");
+        let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
+        let host = sni.unwrap_or(server);
+        stream = crate::runtime::ws::upgrade_websocket(stream, host, port, path, &headers)
+            .await
+            .context("vmess websocket upgrade")?;
+    }
     dial_vmess_over(stream, uuid, security, target_host, target_port).await
 }
 

@@ -583,6 +583,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
         "trojan" => {
             let password = param_str(p, "password")
                 .ok_or_else(|| anyhow::anyhow!("trojan missing password"))?;
+            let ws = param_bool(p, &["ws"]);
             Ok(Outbound::Trojan {
                 server: p
                     .server
@@ -595,6 +596,9 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     p,
                     &["skip-cert-verify", "skip-server-cert-verify"],
                 ),
+                ws,
+                ws_path: param_str(p, "ws-path"),
+                ws_headers: param_str(p, "ws-headers"),
             })
         }
         "snell" => {
@@ -662,8 +666,9 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     .unwrap_or("auto"),
             );
             let sni = param_str(p, "sni");
-            // TLS when sni set or explicit tls=true
-            let tls = sni.is_some() || param_bool(p, &["tls"]);
+            let ws = param_bool(p, &["ws"]);
+            // TLS when sni set, explicit tls=true, or ws=true (common wss path)
+            let tls = sni.is_some() || param_bool(p, &["tls"]) || ws;
             Ok(Outbound::Vmess {
                 server: p
                     .server
@@ -678,6 +683,9 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     p,
                     &["skip-cert-verify", "skip-server-cert-verify"],
                 ),
+                ws,
+                ws_path: param_str(p, "ws-path"),
+                ws_headers: param_str(p, "ws-headers"),
             })
         }
         "tuic" => {

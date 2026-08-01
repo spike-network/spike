@@ -162,6 +162,9 @@ pub enum Outbound {
         password: String,
         sni: Option<String>,
         skip_cert_verify: bool,
+        ws: bool,
+        ws_path: Option<String>,
+        ws_headers: Option<String>,
     },
     Snell {
         server: String,
@@ -199,6 +202,9 @@ pub enum Outbound {
         tls: bool,
         sni: Option<String>,
         skip_cert_verify: bool,
+        ws: bool,
+        ws_path: Option<String>,
+        ws_headers: Option<String>,
     },
     Tuic {
         server: String,
@@ -389,17 +395,26 @@ pub async fn dial_with_transport(
             password,
             sni,
             skip_cert_verify,
+            ws,
+            ws_path,
+            ws_headers,
         } => {
             if let Some(t) = transport {
-                // Trojan needs TLS; over underlying use plain trojan header if tunnel already secure,
-                // or require direct dial. Prefer writing trojan over tunnel without re-TLS when chained.
-                trojan::dial_trojan_over(
-                    t,
-                    password,
-                    target_host,
-                    target_port,
-                )
-                .await
+                // Chained: assume transport is already TLS (or plain tunnel).
+                let mut stream = t;
+                if *ws {
+                    let path = ws_path.as_deref().unwrap_or("/");
+                    let headers = crate::runtime::ws::parse_ws_headers(ws_headers.as_deref());
+                    stream = crate::runtime::ws::upgrade_websocket(
+                        stream,
+                        sni.as_deref().unwrap_or(server),
+                        *port,
+                        path,
+                        &headers,
+                    )
+                    .await?;
+                }
+                trojan::dial_trojan_over(stream, password, target_host, target_port).await
             } else {
                 trojan::dial_trojan(
                     server,
@@ -407,6 +422,9 @@ pub async fn dial_with_transport(
                     password,
                     sni.as_deref(),
                     *skip_cert_verify,
+                    *ws,
+                    ws_path.as_deref(),
+                    ws_headers.as_deref(),
                     target_host,
                     target_port,
                     opts,
@@ -502,10 +520,25 @@ pub async fn dial_with_transport(
             tls,
             sni,
             skip_cert_verify,
+            ws,
+            ws_path,
+            ws_headers,
         } => {
-            if let Some(t) = transport {
+            if let Some(mut t) = transport {
                 if *tls {
                     bail!("vmess+tls over underlying-proxy not supported");
+                }
+                if *ws {
+                    let path = ws_path.as_deref().unwrap_or("/");
+                    let headers = crate::runtime::ws::parse_ws_headers(ws_headers.as_deref());
+                    t = crate::runtime::ws::upgrade_websocket(
+                        t,
+                        sni.as_deref().unwrap_or(server),
+                        *port,
+                        path,
+                        &headers,
+                    )
+                    .await?;
                 }
                 vmess::dial_vmess_over(t, uuid, *security, target_host, target_port).await
             } else {
@@ -517,6 +550,9 @@ pub async fn dial_with_transport(
                     *tls,
                     sni.as_deref(),
                     *skip_cert_verify,
+                    *ws,
+                    ws_path.as_deref(),
+                    ws_headers.as_deref(),
                     target_host,
                     target_port,
                     opts,
