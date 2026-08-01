@@ -43,3 +43,68 @@ jobs:
 
       - name: Check release build
         run: cargo check --release --all-targets --all-features
+
+  container:
+    name: Non-root read-only container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SPIKE_CONTAINER_NAME: spike-ci-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Build pinned multi-stage image
+        run: >-
+          docker build
+          --build-arg REVISION=${GITHUB_SHA}
+          --tag spike:ci
+          .
+
+      - name: Validate image metadata
+        run: |
+          test "$(docker image inspect --format '{{.Config.User}}' spike:ci)" = "65532:65532"
+          test "$(docker image inspect --format '{{json .Config.Healthcheck.Test}}' spike:ci)" != "null"
+          test "$(docker image inspect --format '{{.Config.StopSignal}}' spike:ci)" = "SIGTERM"
+
+      - name: Start with a read-only root filesystem
+        run: >-
+          docker run --detach
+          --name "${SPIKE_CONTAINER_NAME}"
+          --read-only
+          --cap-drop ALL
+          --security-opt no-new-privileges=true
+          --mount type=bind,src="${GITHUB_WORKSPACE}/testdata/fixtures/synthetic/run-mvp.conf",dst=/config/profile.conf,readonly
+          spike:ci
+
+      - name: Verify health and writable boundaries
+        shell: bash
+        run: |
+          for attempt in $(seq 1 30); do
+            health="$(docker inspect --format '{{.State.Health.Status}}' "${SPIKE_CONTAINER_NAME}")"
+            if [[ "${health}" == "healthy" ]]; then
+              break
+            fi
+            if [[ "${health}" == "unhealthy" ]]; then
+              docker inspect --format '{{json .State.Health}}' "${SPIKE_CONTAINER_NAME}"
+              exit 1
+            fi
+            sleep 1
+          done
+
+          test "$(docker inspect --format '{{.State.Health.Status}}' "${SPIKE_CONTAINER_NAME}")" = "healthy"
+          test "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "${SPIKE_CONTAINER_NAME}")" = "true"
+          test "$(docker exec "${SPIKE_CONTAINER_NAME}" id -u)" = "65532"
+          ! docker exec "${SPIKE_CONTAINER_NAME}" touch /tmp/spike-rootfs-write
+          docker exec "${SPIKE_CONTAINER_NAME}" /bin/sh -ec '
+            for directory in /var/cache/spike /var/lib/spike /run/spike; do
+              probe="${directory}/.container-write-probe"
+              : > "${probe}"
+              rm "${probe}"
+            done
+          '
+
+      - name: Remove smoke-test container
+        if: always()
+        run: docker rm --force --volumes "${SPIKE_CONTAINER_NAME}" || true

@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+
+# Multi-platform Docker Official Image indexes, pinned by digest.
+ARG RUST_IMAGE=docker.io/library/rust:1.97.1-slim-bookworm@sha256:99e09cb2284e2ddbb73a995deee3e91783fd04d177602ccf6eab326d778ee777
+ARG RUNTIME_IMAGE=docker.io/library/debian:bookworm-20260713-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818
+
+FROM ${RUST_IMAGE} AS builder
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --locked --release \
+    && strip target/release/spike
+
+FROM ${RUNTIME_IMAGE} AS runtime
+
+ARG VERSION=0.1.0
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="Spike" \
+      org.opencontainers.image.description="Linux headless runtime for Surge profiles" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.source="https://github.com/spike-network/spike" \
+      org.opencontainers.image.licenses="MIT"
+
+RUN groupadd --gid 65532 spike \
+    && useradd --uid 65532 --gid 65532 --no-create-home \
+        --home-dir /nonexistent --shell /usr/sbin/nologin \
+        --key UID_MAX=65532 spike \
+    && install -d -o spike -g spike -m 0700 \
+        /var/cache/spike /var/lib/spike /run/spike \
+    && install -d -o root -g spike -m 0750 /config
+
+COPY --from=builder --chmod=0755 /build/target/release/spike /usr/local/bin/spike
+
+ENV HOME=/nonexistent \
+    XDG_CACHE_HOME=/var/cache \
+    XDG_STATE_HOME=/var/lib \
+    XDG_RUNTIME_DIR=/run
+
+VOLUME ["/var/cache/spike", "/var/lib/spike", "/run/spike"]
+WORKDIR /var/lib/spike
+USER 65532:65532
+
+EXPOSE 6152/tcp
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/bin/sh", "-ec", "test \"$(readlink /proc/1/exe)\" = /usr/local/bin/spike"]
+
+ENTRYPOINT ["/usr/local/bin/spike"]
+CMD ["run", "--file", "/config/profile.conf", "--listen", "0.0.0.0"]
