@@ -5,6 +5,7 @@ mod auth;
 mod brutal;
 mod compat;
 mod control;
+mod control_client;
 mod dns;
 mod effective;
 mod engine;
@@ -40,6 +41,10 @@ pub use compat::{
     capability_inventory, capability_registry, compat_report,
 };
 pub use auth::ProxyAuth;
+pub use control_client::{
+    CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth, ControlClientError,
+    ControlFailureKind, ControlStatus,
+};
 pub use effective::{
     EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDns,
     EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,

@@ -4,14 +4,21 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
 use spike_core::runtime::{
-    CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, DEFAULT_MAX_CONNECTIONS,
+    CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, ControlApiClient,
+    ControlAuth, ControlClientError, ControlFailureKind, ControlStatus, DEFAULT_MAX_CONNECTIONS,
     DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
     DEFAULT_UDP_SESSION_IDLE_TIMEOUT, EffectiveConfigOptions, ProxyAuth, RunOptions, RuntimeLimits,
     effective_config, run as runtime_run,
 };
+use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::Duration;
+
+const CONTROL_EXIT_UNAVAILABLE: u8 = 3;
+const CONTROL_EXIT_AUTHENTICATION: u8 = 4;
+const CONTROL_EXIT_ERROR: u8 = 5;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -130,12 +137,116 @@ enum Commands {
         #[command(subcommand)]
         command: GroupCmd,
     },
+    /// Show status from a running Spike control API
+    Status {
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print the stable status object as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Fetch live/recent connections from a running spike API
     Connections {
-        /// API base URL (default http://127.0.0.1:6153)
-        #[arg(long, default_value = "http://127.0.0.1:6153")]
-        url: String,
+        #[command(flatten)]
+        client: ControlClientArgs,
     },
+}
+
+#[derive(Args, Clone, Debug)]
+struct ControlClientArgs {
+    /// Control API base URL
+    #[arg(
+        long,
+        visible_alias = "api-url",
+        value_name = "URL",
+        default_value = "http://127.0.0.1:6153"
+    )]
+    url: String,
+    /// Authenticate with an HTTP Bearer token
+    #[arg(long, value_name = "TOKEN", conflicts_with = "basic")]
+    bearer: Option<SecretValue>,
+    /// Authenticate with HTTP Basic (`USERNAME:PASSWORD`)
+    #[arg(long, value_name = "USERNAME:PASSWORD", conflicts_with = "bearer")]
+    basic: Option<BasicCredentials>,
+    /// Request timeout in whole seconds
+    #[arg(long, value_name = "SECONDS", default_value_t = 5)]
+    timeout: u64,
+}
+
+impl ControlClientArgs {
+    fn into_client(self) -> Result<ControlApiClient, ControlClientError> {
+        let auth = match (self.bearer, self.basic) {
+            (Some(token), None) => Some(ControlAuth::bearer(token.0)),
+            (None, Some(credentials)) => Some(ControlAuth::basic(
+                credentials.username,
+                credentials.password,
+            )),
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                return Err(ControlClientError::Configuration(
+                    "Bearer and Basic authentication are mutually exclusive".into(),
+                ));
+            }
+        };
+        ControlApiClient::new(&self.url, auth, Duration::from_secs(self.timeout))
+    }
+}
+
+#[derive(Clone)]
+struct SecretValue(String);
+
+impl FromStr for SecretValue {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.is_empty() {
+            Err("value must not be empty".into())
+        } else {
+            Ok(Self(value.to_string()))
+        }
+    }
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+#[derive(Clone)]
+struct BasicCredentials {
+    username: String,
+    password: String,
+}
+
+impl FromStr for BasicCredentials {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (username, password) = value
+            .split_once(':')
+            .ok_or_else(|| "expected USERNAME:PASSWORD".to_string())?;
+        if username.is_empty() {
+            return Err("Basic username must not be empty".into());
+        }
+        if password.is_empty() {
+            return Err("Basic password must not be empty".into());
+        }
+        Ok(Self {
+            username: username.to_string(),
+            password: password.to_string(),
+        })
+    }
+}
+
+impl fmt::Debug for BasicCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BasicCredentials")
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Args, Clone, Copy, Debug)]
@@ -400,22 +511,31 @@ fn run() -> Result<ExitCode> {
             }))?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Connections { url } => {
-            let endpoint = if url.contains("/connections") {
-                url
-            } else {
-                format!("{}/connections", url.trim_end_matches('/'))
-            };
-            let body = reqwest::blocking::get(&endpoint)
-                .with_context(|| format!("GET {endpoint}"))?
-                .error_for_status()?
-                .text()?;
-            // pretty-print if JSON
-            match serde_json::from_str::<serde_json::Value>(&body) {
-                Ok(v) => println!("{}", serde_json::to_string_pretty(&v)?),
-                Err(_) => println!("{body}"),
+        Commands::Status { client, json } => {
+            match client.into_client().and_then(|client| client.status()) {
+                Ok(status) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&status)?);
+                    } else {
+                        print_control_status(&status);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error) => Ok(report_control_error(error)),
             }
-            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Connections { mut client } => {
+            client.url = legacy_endpoint_base_url(&client.url, "connections");
+            match client
+                .into_client()
+                .and_then(|client| client.get_json::<serde_json::Value>("connections"))
+            {
+                Ok(connections) => {
+                    println!("{}", serde_json::to_string_pretty(&connections)?);
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error) => Ok(report_control_error(error)),
+            }
         }
         Commands::Group {
             command: GroupCmd::List { file, refresh },
@@ -493,6 +613,38 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn print_control_status(status: &ControlStatus) {
+    println!("status: running");
+    println!("profile: {}", status.profile);
+    println!("loaded_at_unix: {}", status.loaded_at_unix);
+    println!("groups: {}", status.groups);
+    println!("leaves: {}", status.leaves);
+    println!("rules: {}", status.rules);
+    println!("geoip_loaded: {}", status.geoip_loaded);
+    println!(
+        "dns_servers: {}",
+        if status.dns_servers.is_empty() {
+            "-".to_string()
+        } else {
+            status.dns_servers.join(", ")
+        }
+    );
+}
+
+fn report_control_error(error: ControlClientError) -> ExitCode {
+    eprintln!("error: {error}");
+    ExitCode::from(match error.kind() {
+        ControlFailureKind::Unavailable => CONTROL_EXIT_UNAVAILABLE,
+        ControlFailureKind::Authentication => CONTROL_EXIT_AUTHENTICATION,
+        ControlFailureKind::Error => CONTROL_EXIT_ERROR,
+    })
+}
+
+fn legacy_endpoint_base_url(url: &str, endpoint: &str) -> String {
+    let suffix = format!("/{endpoint}");
+    url.strip_suffix(&suffix).unwrap_or(url).to_string()
 }
 
 fn parse_selects(selects: Vec<String>) -> Result<Vec<(String, String)>> {

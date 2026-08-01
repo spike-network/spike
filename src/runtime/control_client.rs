@@ -1,0 +1,431 @@
+//! Reusable blocking client for Spike's control API.
+
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::header::HeaderValue;
+use reqwest::{StatusCode, Url};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::io::Read;
+use std::time::Duration;
+
+pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
+const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Authentication attached to every control API request.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ControlAuth {
+    Bearer(String),
+    Basic { username: String, password: String },
+}
+
+impl ControlAuth {
+    pub fn bearer(token: impl Into<String>) -> Self {
+        Self::Bearer(token.into())
+    }
+
+    pub fn basic(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self::Basic {
+            username: username.into(),
+            password: password.into(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), ControlClientError> {
+        match self {
+            Self::Bearer(token) => {
+                if token.is_empty() || token.chars().any(char::is_whitespace) {
+                    return Err(ControlClientError::Configuration(
+                        "Bearer token must be non-empty and contain no whitespace".into(),
+                    ));
+                }
+                if HeaderValue::from_str(token).is_err() {
+                    return Err(ControlClientError::Configuration(
+                        "Bearer token contains invalid HTTP header bytes".into(),
+                    ));
+                }
+            }
+            Self::Basic { username, password } => {
+                if username.is_empty() {
+                    return Err(ControlClientError::Configuration(
+                        "Basic username must be non-empty".into(),
+                    ));
+                }
+                if username.contains(':') {
+                    return Err(ControlClientError::Configuration(
+                        "Basic username must not contain `:`".into(),
+                    ));
+                }
+                if password.is_empty() {
+                    return Err(ControlClientError::Configuration(
+                        "Basic password must be non-empty".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for ControlAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bearer(_) => formatter
+                .debug_tuple("Bearer")
+                .field(&"<redacted>")
+                .finish(),
+            Self::Basic { .. } => formatter
+                .debug_struct("Basic")
+                .field("username", &"<redacted>")
+                .field("password", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// Stable `/status` response consumed by `spike status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlStatus {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub profile: String,
+    pub loaded_at_unix: u64,
+    pub groups: usize,
+    pub leaves: usize,
+    pub rules: usize,
+    pub geoip_loaded: bool,
+    pub dns_servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlFailureKind {
+    Unavailable,
+    Authentication,
+    Error,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControlClientError {
+    #[error("invalid control API configuration: {0}")]
+    Configuration(String),
+    #[error("control API unavailable at {endpoint}: {detail}")]
+    Unavailable { endpoint: String, detail: String },
+    #[error("control API authentication failed at {endpoint}")]
+    Authentication { endpoint: String },
+    #[error("control API request to {endpoint} failed with HTTP {status}: {detail}")]
+    Api {
+        endpoint: String,
+        status: u16,
+        detail: String,
+    },
+    #[error("control API returned more than {limit} bytes from {endpoint}")]
+    ResponseTooLarge { endpoint: String, limit: usize },
+    #[error("control API returned invalid JSON from {endpoint}: {detail}")]
+    InvalidJson { endpoint: String, detail: String },
+    #[error("control API returned an incompatible status payload: {0}")]
+    InvalidStatus(String),
+}
+
+impl ControlClientError {
+    pub fn kind(&self) -> ControlFailureKind {
+        match self {
+            Self::Unavailable { .. } => ControlFailureKind::Unavailable,
+            Self::Authentication { .. } => ControlFailureKind::Authentication,
+            Self::Configuration(_)
+            | Self::Api { .. }
+            | Self::ResponseTooLarge { .. }
+            | Self::InvalidJson { .. }
+            | Self::InvalidStatus(_) => ControlFailureKind::Error,
+        }
+    }
+}
+
+/// Shared request policy for all control CLI subcommands.
+pub struct ControlApiClient {
+    base_url: Url,
+    auth: Option<ControlAuth>,
+    client: Client,
+}
+
+impl ControlApiClient {
+    pub fn new(
+        base_url: &str,
+        auth: Option<ControlAuth>,
+        timeout: Duration,
+    ) -> Result<Self, ControlClientError> {
+        if timeout.is_zero() {
+            return Err(ControlClientError::Configuration(
+                "timeout must be at least one millisecond".into(),
+            ));
+        }
+        if let Some(auth) = &auth {
+            auth.validate()?;
+        }
+
+        let mut base_url = Url::parse(base_url).map_err(|error| {
+            ControlClientError::Configuration(format!("invalid base URL: {error}"))
+        })?;
+        if !matches!(base_url.scheme(), "http" | "https") || base_url.host_str().is_none() {
+            return Err(ControlClientError::Configuration(
+                "base URL must be an absolute HTTP(S) URL".into(),
+            ));
+        }
+        if !base_url.username().is_empty() || base_url.password().is_some() {
+            return Err(ControlClientError::Configuration(
+                "base URL must not contain credentials; use an auth option".into(),
+            ));
+        }
+        if base_url.query().is_some() || base_url.fragment().is_some() {
+            return Err(ControlClientError::Configuration(
+                "base URL must not contain a query or fragment".into(),
+            ));
+        }
+        if !base_url.path().ends_with('/') {
+            let path = format!("{}/", base_url.path());
+            base_url.set_path(&path);
+        }
+
+        let client = Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .user_agent(concat!("spike/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|error| ControlClientError::Configuration(error.to_string()))?;
+        Ok(Self {
+            base_url,
+            auth,
+            client,
+        })
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    pub fn status(&self) -> Result<ControlStatus, ControlClientError> {
+        let status: ControlStatus = self.get_json("status")?;
+        if status.schema_version != CONTROL_STATUS_SCHEMA_VERSION {
+            return Err(ControlClientError::InvalidStatus(format!(
+                "schema version {} is not supported (expected {CONTROL_STATUS_SCHEMA_VERSION})",
+                status.schema_version
+            )));
+        }
+        if !status.ok {
+            return Err(ControlClientError::InvalidStatus(
+                "server reported ok=false".into(),
+            ));
+        }
+        Ok(status)
+    }
+
+    pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {
+        let endpoint = self.endpoint(path)?;
+        let request = self.authorize(self.client.get(endpoint.clone()));
+        let response = request
+            .send()
+            .map_err(|error| ControlClientError::Unavailable {
+                endpoint: endpoint.to_string(),
+                detail: transport_error_detail(&error),
+            })?;
+        decode_json_response(response, &endpoint)
+    }
+
+    fn endpoint(&self, path: &str) -> Result<Url, ControlClientError> {
+        let path = path.trim_start_matches('/');
+        if path.is_empty() {
+            return Err(ControlClientError::Configuration(
+                "control API path must not be empty".into(),
+            ));
+        }
+        self.base_url.join(path).map_err(|error| {
+            ControlClientError::Configuration(format!("invalid control API path: {error}"))
+        })
+    }
+
+    fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
+        match &self.auth {
+            Some(ControlAuth::Bearer(token)) => request.bearer_auth(token),
+            Some(ControlAuth::Basic { username, password }) => {
+                request.basic_auth(username, Some(password))
+            }
+            None => request,
+        }
+    }
+}
+
+fn decode_json_response<T: DeserializeOwned>(
+    response: Response,
+    endpoint: &Url,
+) -> Result<T, ControlClientError> {
+    let status = response.status();
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return Err(ControlClientError::Authentication {
+            endpoint: endpoint.to_string(),
+        });
+    }
+    if matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        return Err(ControlClientError::Unavailable {
+            endpoint: endpoint.to_string(),
+            detail: format!("HTTP {status}"),
+        });
+    }
+    let body = read_response_body(response, endpoint)?;
+    if !status.is_success() {
+        return Err(ControlClientError::Api {
+            endpoint: endpoint.to_string(),
+            status: status.as_u16(),
+            detail: response_error_detail(&body),
+        });
+    }
+    serde_json::from_slice(&body).map_err(|error| ControlClientError::InvalidJson {
+        endpoint: endpoint.to_string(),
+        detail: error.to_string(),
+    })
+}
+
+fn read_response_body(response: Response, endpoint: &Url) -> Result<Vec<u8>, ControlClientError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_CONTROL_RESPONSE_BYTES as u64)
+    {
+        return Err(ControlClientError::ResponseTooLarge {
+            endpoint: endpoint.to_string(),
+            limit: MAX_CONTROL_RESPONSE_BYTES,
+        });
+    }
+    let mut body = Vec::new();
+    response
+        .take((MAX_CONTROL_RESPONSE_BYTES + 1) as u64)
+        .read_to_end(&mut body)
+        .map_err(|error| ControlClientError::Unavailable {
+            endpoint: endpoint.to_string(),
+            detail: format!("response read failed: {error}"),
+        })?;
+    if body.len() > MAX_CONTROL_RESPONSE_BYTES {
+        return Err(ControlClientError::ResponseTooLarge {
+            endpoint: endpoint.to_string(),
+            limit: MAX_CONTROL_RESPONSE_BYTES,
+        });
+    }
+    Ok(body)
+}
+
+fn transport_error_detail(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "request timed out".into()
+    } else if error.is_connect() {
+        "connection failed".into()
+    } else {
+        "request failed".into()
+    }
+}
+
+fn response_error_detail(body: &[u8]) -> String {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(error) = value.get("error").and_then(|value| value.as_str())
+    {
+        return truncate_error(error);
+    }
+    let text = String::from_utf8_lossy(body);
+    if text.trim().is_empty() {
+        "empty response".into()
+    } else {
+        truncate_error(text.trim())
+    }
+}
+
+fn truncate_error(value: &str) -> String {
+    let mut output: String = value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(512)
+        .collect();
+    if value.chars().count() > 512 {
+        output.push('…');
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_base_url_and_rejects_embedded_credentials() {
+        let client = ControlApiClient::new(
+            "http://127.0.0.1:6153/control",
+            None,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(client.base_url().as_str(), "http://127.0.0.1:6153/control/");
+
+        let error =
+            ControlApiClient::new("http://secret@127.0.0.1:6153", None, Duration::from_secs(1))
+                .err()
+                .unwrap();
+        assert_eq!(error.kind(), ControlFailureKind::Error);
+        assert!(!error.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn authentication_debug_output_is_redacted() {
+        for auth in [
+            ControlAuth::bearer("bearer-secret"),
+            ControlAuth::basic("admin", "basic-secret"),
+        ] {
+            let debug = format!("{auth:?}");
+            assert!(!debug.contains("bearer-secret"));
+            assert!(!debug.contains("basic-secret"));
+            assert!(!debug.contains("admin"));
+            assert!(debug.contains("<redacted>"));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_authentication_values_as_configuration_errors() {
+        for auth in [
+            ControlAuth::bearer("invalid\0token"),
+            ControlAuth::basic("", "password"),
+        ] {
+            let error =
+                ControlApiClient::new("http://127.0.0.1:6153", Some(auth), Duration::from_secs(1))
+                    .err()
+                    .unwrap();
+            assert_eq!(error.kind(), ControlFailureKind::Error);
+        }
+    }
+
+    #[test]
+    fn error_kinds_are_stable() {
+        assert_eq!(
+            ControlClientError::Unavailable {
+                endpoint: "http://localhost/status".into(),
+                detail: "connection failed".into(),
+            }
+            .kind(),
+            ControlFailureKind::Unavailable
+        );
+        assert_eq!(
+            ControlClientError::Authentication {
+                endpoint: "http://localhost/status".into(),
+            }
+            .kind(),
+            ControlFailureKind::Authentication
+        );
+        assert_eq!(
+            ControlClientError::InvalidStatus("bad".into()).kind(),
+            ControlFailureKind::Error
+        );
+    }
+}

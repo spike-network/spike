@@ -588,20 +588,27 @@ async fn handle_request(
         ),
         ("GET", "/") | ("GET", "/status") => {
             let snap = plane.current();
+            let status = crate::runtime::ControlStatus {
+                schema_version: crate::runtime::CONTROL_STATUS_SCHEMA_VERSION,
+                ok: true,
+                profile: snap.profile_path.display().to_string(),
+                loaded_at_unix: snap.loaded_at_unix,
+                groups: snap.engine.table().groups.len(),
+                leaves: snap.engine.table().leaves.len(),
+                rules: snap.router.rule_count(),
+                geoip_loaded: snap.geoip.loaded(),
+                dns_servers: snap
+                    .dns
+                    .config()
+                    .servers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            };
             (
                 200,
                 "application/json",
-                serde_json::json!({
-                    "ok": true,
-                    "profile": snap.profile_path.display().to_string(),
-                    "loaded_at_unix": snap.loaded_at_unix,
-                    "groups": snap.engine.table().groups.len(),
-                    "leaves": snap.engine.table().leaves.len(),
-                    "rules": snap.router.rule_count(),
-                    "geoip_loaded": snap.geoip.loaded(),
-                    "dns_servers": snap.dns.config().servers.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                })
-                .to_string(),
+                serde_json::to_string(&status).unwrap_or_else(|_| "{}".into()),
             )
         }
         ("GET", "/health") => (200, "application/json", r#"{"ok":true}"#.into()),
