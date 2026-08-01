@@ -7,12 +7,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::Read;
+use std::net::IpAddr;
 use std::time::Duration;
 
 pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -196,6 +198,36 @@ pub struct ControlConnectionKill {
     pub already_requested: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDnsStep {
+    pub stage: String,
+    pub status: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDnsQuery {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub name: String,
+    pub qtype: String,
+    pub mode: String,
+    pub source: String,
+    pub cached: bool,
+    pub addresses: Vec<String>,
+    pub steps: Vec<ControlDnsStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDnsFlush {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub cache_entries_removed: usize,
+    pub fake_ip_entries_removed: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlFailureKind {
     Unavailable,
@@ -229,6 +261,8 @@ pub enum ControlClientError {
     InvalidGroup(String),
     #[error("control API returned an incompatible connection payload: {0}")]
     InvalidConnection(String),
+    #[error("control API returned an incompatible DNS payload: {0}")]
+    InvalidDns(String),
 }
 
 impl ControlClientError {
@@ -243,7 +277,8 @@ impl ControlClientError {
             | Self::InvalidStatus(_)
             | Self::InvalidReload(_)
             | Self::InvalidGroup(_)
-            | Self::InvalidConnection(_) => ControlFailureKind::Error,
+            | Self::InvalidConnection(_)
+            | Self::InvalidDns(_) => ControlFailureKind::Error,
         }
     }
 }
@@ -415,6 +450,71 @@ impl ControlApiClient {
             ));
         }
         Ok(killed)
+    }
+
+    pub fn query_dns(
+        &self,
+        name: &str,
+        qtype: &str,
+        client_mode: bool,
+    ) -> Result<ControlDnsQuery, ControlClientError> {
+        let qtype = if qtype.eq_ignore_ascii_case("A") {
+            "A"
+        } else if qtype.eq_ignore_ascii_case("AAAA") {
+            "AAAA"
+        } else {
+            return Err(ControlClientError::Configuration(
+                "DNS query type must be A or AAAA".into(),
+            ));
+        };
+        let expected_name = name
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let query: ControlDnsQuery = self.post_json_body(
+            "dns/query",
+            &serde_json::json!({
+                "name": name,
+                "qtype": qtype,
+                "client": client_mode,
+            }),
+        )?;
+        if query.schema_version != CONTROL_DNS_SCHEMA_VERSION
+            || query.name != expected_name
+            || !query.qtype.eq_ignore_ascii_case(qtype)
+            || query.mode != if client_mode { "client" } else { "real" }
+            || query.source.is_empty()
+            || query.ok != !query.addresses.is_empty()
+            || query.steps.is_empty()
+            || query.steps.iter().any(|step| {
+                step.stage.is_empty()
+                    || step.status.is_empty()
+                    || step.stage.chars().any(char::is_control)
+                    || step.status.chars().any(char::is_control)
+            })
+            || query.addresses.iter().any(|address| {
+                address.parse::<IpAddr>().map_or(true, |address| {
+                    (qtype == "A" && !address.is_ipv4()) || (qtype == "AAAA" && !address.is_ipv6())
+                })
+            })
+        {
+            return Err(ControlClientError::InvalidDns(
+                "DNS query response does not match the request".into(),
+            ));
+        }
+        Ok(query)
+    }
+
+    pub fn flush_dns(&self) -> Result<ControlDnsFlush, ControlClientError> {
+        let flushed: ControlDnsFlush = self.post_json("dns/flush")?;
+        if flushed.schema_version != CONTROL_DNS_SCHEMA_VERSION || !flushed.ok {
+            return Err(ControlClientError::InvalidDns(
+                "DNS flush response schema/ok is invalid".into(),
+            ));
+        }
+        Ok(flushed)
     }
 
     pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {

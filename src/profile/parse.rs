@@ -290,10 +290,7 @@ impl Context {
                 return Err(ParseError::at(
                     parent_file,
                     line_no,
-                    format!(
-                        "include escapes base directory: {}",
-                        resolved.display()
-                    ),
+                    format!("include escapes base directory: {}", resolved.display()),
                 ));
             }
 

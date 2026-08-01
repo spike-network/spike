@@ -5,11 +5,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
 use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, ControlApiClient,
-    ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections, ControlFailureKind,
-    ControlGroupSelection, ControlGroupTest, ControlGroups, ControlReload, ControlStatus,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
-    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, EffectiveConfigOptions, ProxyAuth,
-    RunOptions, RuntimeLimits, effective_config, run as runtime_run,
+    ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections, ControlDnsFlush,
+    ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest, ControlGroups,
+    ControlReload, ControlStatus, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
+    DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+    EffectiveConfigOptions, ProxyAuth, RunOptions, RuntimeLimits, effective_config,
+    run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -164,6 +165,11 @@ enum Commands {
     Connection {
         #[command(subcommand)]
         command: ConnectionCmd,
+    },
+    /// Query or clear DNS state in a running instance
+    Dns {
+        #[command(subcommand)]
+        command: DnsCmd,
     },
 }
 
@@ -419,6 +425,49 @@ enum ConnectionCmd {
     },
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DnsRecordType {
+    A,
+    Aaaa,
+}
+
+impl DnsRecordType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::Aaaa => "AAAA",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum DnsCmd {
+    /// Resolve a name through the running instance and show each safe stage
+    Query {
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// DNS record type
+        #[arg(long = "type", value_enum, default_value = "a", ignore_case = true)]
+        qtype: DnsRecordType,
+        /// Apply the client-facing fake-IP behavior used by DNS hijack
+        #[arg(long = "client")]
+        client_mode: bool,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print the stable DNS query result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the running instance's DNS cache and fake-IP mappings
+    Flush {
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print the stable DNS flush result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -639,6 +688,7 @@ fn run() -> Result<ExitCode> {
         }
         Commands::Connection { command } => run_connection_command(command),
         Commands::Group { command } => run_group_command(command),
+        Commands::Dns { command } => run_dns_command(command),
     }
 }
 
@@ -777,6 +827,48 @@ fn run_connection_command(command: ConnectionCmd) -> Result<ExitCode> {
     }
 }
 
+fn run_dns_command(command: DnsCmd) -> Result<ExitCode> {
+    match command {
+        DnsCmd::Query {
+            name,
+            qtype,
+            client_mode,
+            client,
+            json,
+        } => match client
+            .into_client()
+            .and_then(|client| client.query_dns(&name, qtype.as_str(), client_mode))
+        {
+            Ok(query) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&query)?);
+                } else {
+                    print_control_dns_query(&query);
+                }
+                Ok(if query.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                })
+            }
+            Err(error) => Ok(report_control_error(error)),
+        },
+        DnsCmd::Flush { client, json } => {
+            match client.into_client().and_then(|client| client.flush_dns()) {
+                Ok(flushed) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&flushed)?);
+                    } else {
+                        print_control_dns_flush(&flushed);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error) => Ok(report_control_error(error)),
+            }
+        }
+    }
+}
+
 fn print_control_connections(connections: &ControlConnections) {
     println!("sequence: {}", connections.sequence);
     println!("live: {}", connections.live.len());
@@ -831,6 +923,40 @@ fn print_control_connection_kill(killed: &ControlConnectionKill) {
         } else {
             "requested"
         }
+    );
+}
+
+fn print_control_dns_query(query: &ControlDnsQuery) {
+    println!("revision: {}", query.revision);
+    println!("name: {}", query.name);
+    println!("type: {}", query.qtype);
+    println!("mode: {}", query.mode);
+    println!("ok: {}", query.ok);
+    println!("source: {}", query.source);
+    println!("cached: {}", query.cached);
+    println!(
+        "addresses: {}",
+        if query.addresses.is_empty() {
+            "-".into()
+        } else {
+            query.addresses.join(", ")
+        }
+    );
+    for step in &query.steps {
+        println!(
+            "step: {}  status={}  latency_ms={}",
+            step.stage, step.status, step.latency_ms
+        );
+    }
+}
+
+fn print_control_dns_flush(flushed: &ControlDnsFlush) {
+    println!("revision: {}", flushed.revision);
+    println!("flush: ok");
+    println!("cache_entries_removed: {}", flushed.cache_entries_removed);
+    println!(
+        "fake_ip_entries_removed: {}",
+        flushed.fake_ip_entries_removed
     );
 }
 

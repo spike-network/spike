@@ -13,6 +13,7 @@
 //! `hijack-dns`: spawn UDP DNS server answering via this resolver.
 
 use crate::profile::{Entry, Profile};
+use crate::runtime::control_client::ControlDnsStep;
 use crate::runtime::general::{GeneralSettings, HostList};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -336,6 +337,19 @@ impl FakeIpPool {
         self.alloc_at(name, Instant::now())
     }
 
+    fn contains_name(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    fn clear(&mut self) -> usize {
+        let removed = self.by_name.len();
+        self.next = FAKE_IP_RANGE_START;
+        self.by_ip.clear();
+        self.by_name.clear();
+        self.expires.clear();
+        removed
+    }
+
     fn alloc_at(&mut self, name: &str, now: Instant) -> Option<IpAddr> {
         if let Some(ip) = self.by_name.get(name) {
             self.expires.insert(name.to_string(), now + self.lease);
@@ -401,6 +415,26 @@ impl FakeIpPool {
         }
         self.by_ip.get(&ip).map(|s| s.as_str())
     }
+}
+
+pub(crate) struct DnsQueryDiagnostic {
+    pub name: String,
+    pub source: String,
+    pub cached: bool,
+    pub addresses: Vec<IpAddr>,
+    pub steps: Vec<ControlDnsStep>,
+}
+
+pub(crate) struct DnsFlushResult {
+    pub cache_entries_removed: usize,
+    pub fake_ip_entries_removed: usize,
+}
+
+struct RealResolution {
+    ips: Vec<IpAddr>,
+    source: &'static str,
+    cached: bool,
+    steps: Vec<ControlDnsStep>,
 }
 
 /// Shared DNS resolver.
@@ -511,87 +545,325 @@ impl DnsResolver {
         }
     }
 
-    async fn resolve_inner(&self, host: &str, _allow_fake: bool) -> Vec<IpAddr> {
-        let host = normalize_name(host);
-        if host.is_empty() {
-            return Vec::new();
+    pub(crate) async fn query_diagnostic(
+        &self,
+        name: &str,
+        qtype: u16,
+        client_mode: bool,
+    ) -> Result<DnsQueryDiagnostic> {
+        if !matches!(qtype, 1 | 28) {
+            bail!("DNS query type must be A or AAAA");
         }
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return vec![ip];
+        let name = validate_query_name(name)?;
+        if client_mode && !self.must_real_ip(&name, 0) && self.cfg.fake_ip_enabled {
+            if qtype == 28 {
+                return Ok(DnsQueryDiagnostic {
+                    name,
+                    source: "none".into(),
+                    cached: false,
+                    addresses: Vec::new(),
+                    steps: vec![ControlDnsStep {
+                        stage: "fake-ip".into(),
+                        status: "aaaa-suppressed".into(),
+                        latency_ms: 0,
+                    }],
+                });
+            }
+
+            let mut resolution = self.resolve_real_with_trace(&name, true).await;
+            resolution.ips.retain(IpAddr::is_ipv4);
+            let started = Instant::now();
+            let mut fake = self.fake.write().await;
+            let existed = fake.contains_name(&name);
+            if let Some(address) = fake.alloc(&name) {
+                record_dns_step(
+                    &mut resolution.steps,
+                    true,
+                    "fake-ip",
+                    if existed { "hit" } else { "allocated" },
+                    started,
+                );
+                resolution.ips = vec![address];
+                resolution.source = "fake-ip";
+            } else {
+                record_dns_step(&mut resolution.steps, true, "fake-ip", "pool-full", started);
+            }
+            return Ok(DnsQueryDiagnostic {
+                name,
+                source: if resolution.ips.is_empty() {
+                    "none".into()
+                } else {
+                    resolution.source.into()
+                },
+                cached: resolution.cached,
+                addresses: resolution.ips,
+                steps: resolution.steps,
+            });
         }
 
+        let mut resolution = self.resolve_real_with_trace(&name, true).await;
+        if qtype == 1 {
+            resolution.ips.retain(IpAddr::is_ipv4);
+        } else {
+            resolution.ips.retain(IpAddr::is_ipv6);
+        }
+        if client_mode {
+            resolution.steps.push(ControlDnsStep {
+                stage: "fake-ip".into(),
+                status: "bypassed".into(),
+                latency_ms: 0,
+            });
+        }
+        Ok(DnsQueryDiagnostic {
+            name,
+            source: if resolution.ips.is_empty() {
+                "none".into()
+            } else {
+                resolution.source.into()
+            },
+            cached: resolution.cached,
+            addresses: resolution.ips,
+            steps: resolution.steps,
+        })
+    }
+
+    pub(crate) async fn flush(&self) -> DnsFlushResult {
+        let cache_entries_removed = {
+            let mut cache = self.cache.write().await;
+            let removed = cache.len();
+            cache.clear();
+            removed
+        };
+        let fake_ip_entries_removed = self.fake.write().await.clear();
+        DnsFlushResult {
+            cache_entries_removed,
+            fake_ip_entries_removed,
+        }
+    }
+
+    async fn resolve_inner(&self, host: &str, _allow_fake: bool) -> Vec<IpAddr> {
+        self.resolve_real_with_trace(host, false).await.ips
+    }
+
+    async fn resolve_real_with_trace(&self, host: &str, trace: bool) -> RealResolution {
+        let host = normalize_name(host);
+        let mut steps = Vec::new();
+        if host.is_empty() {
+            record_dns_step(&mut steps, trace, "input", "invalid", Instant::now());
+            return RealResolution {
+                ips: Vec::new(),
+                source: "none",
+                cached: false,
+                steps,
+            };
+        }
+        let started = Instant::now();
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            record_dns_step(&mut steps, trace, "literal", "hit", started);
+            return RealResolution {
+                ips: vec![ip],
+                source: "literal",
+                cached: false,
+                steps,
+            };
+        }
+        record_dns_step(&mut steps, trace, "literal", "miss", started);
+
+        let started = Instant::now();
         {
-            let c = self.cache.read().await;
-            if let Some(e) = c.get(&host)
-                && e.expires > Instant::now()
+            let cache = self.cache.read().await;
+            if let Some(entry) = cache.get(&host)
+                && entry.expires > Instant::now()
             {
-                return e.ips.clone();
+                record_dns_step(&mut steps, trace, "cache", "hit", started);
+                return RealResolution {
+                    ips: entry.ips.clone(),
+                    source: "cache",
+                    cached: true,
+                    steps,
+                };
             }
         }
+        record_dns_step(&mut steps, trace, "cache", "miss", started);
 
         let mut ips = Vec::new();
+        let mut source = "none";
 
-        if let Some(v) = self.cfg.static_hosts.get(&host) {
-            ips.extend(v.iter().copied());
+        let started = Instant::now();
+        if let Some(addresses) = self.cfg.static_hosts.get(&host) {
+            ips.extend(addresses.iter().copied());
+            source = "static-host";
         }
+        record_dns_step(
+            &mut steps,
+            trace,
+            "static-host",
+            if ips.is_empty() { "miss" } else { "hit" },
+            started,
+        );
 
-        if ips.is_empty() && self.cfg.read_etc_hosts {
-            ips.extend(lookup_etc_hosts(&host));
+        let started = Instant::now();
+        if ips.is_empty() {
+            if self.cfg.read_etc_hosts {
+                ips.extend(lookup_etc_hosts(&host));
+                if !ips.is_empty() {
+                    source = "etc-hosts";
+                }
+                record_dns_step(
+                    &mut steps,
+                    trace,
+                    "etc-hosts",
+                    if ips.is_empty() { "miss" } else { "hit" },
+                    started,
+                );
+            } else {
+                record_dns_step(&mut steps, trace, "etc-hosts", "disabled", started);
+            }
+        } else {
+            record_dns_step(&mut steps, trace, "etc-hosts", "skipped", started);
         }
 
         // Per-domain DNS from [Host] server: (exact, then longest suffix)
-        if ips.is_empty()
-            && let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host)
-        {
-            for server in servers {
-                if let Ok(found) = query_udp(*server, &host, self.cfg.ipv6).await
-                    && !found.is_empty()
-                {
-                    ips = found;
-                    break;
+        let started = Instant::now();
+        if ips.is_empty() {
+            if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host) {
+                let mut failed = false;
+                for server in servers {
+                    match query_udp(*server, &host, self.cfg.ipv6).await {
+                        Ok(found) if !found.is_empty() => {
+                            ips = found;
+                            source = "domain-server";
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => failed = true,
+                    }
                 }
+                record_dns_step(
+                    &mut steps,
+                    trace,
+                    "domain-server",
+                    if !ips.is_empty() {
+                        "success"
+                    } else if failed {
+                        "failed"
+                    } else {
+                        "miss"
+                    },
+                    started,
+                );
+            } else {
+                record_dns_step(&mut steps, trace, "domain-server", "skipped", started);
             }
+        } else {
+            record_dns_step(&mut steps, trace, "domain-server", "skipped", started);
         }
 
         // Encrypted DNS first when configured
-        if ips.is_empty() && !self.cfg.encrypted.is_empty() {
-            for up in &self.cfg.encrypted {
-                match self.query_encrypted(up, &host).await {
-                    Ok(found) if !found.is_empty() => {
-                        ips = found;
-                        break;
+        let started = Instant::now();
+        if ips.is_empty() {
+            if self.cfg.encrypted.is_empty() {
+                record_dns_step(&mut steps, trace, "encrypted", "skipped", started);
+            } else {
+                let mut failed = false;
+                for upstream in &self.cfg.encrypted {
+                    match self.query_encrypted(upstream, &host).await {
+                        Ok(found) if !found.is_empty() => {
+                            ips = found;
+                            source = "encrypted";
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            failed = true;
+                            debug!(%error, "encrypted dns query failed");
+                        }
                     }
-                    Ok(_) => {}
-                    Err(e) => debug!(error = %e, "encrypted dns query failed"),
                 }
+                record_dns_step(
+                    &mut steps,
+                    trace,
+                    "encrypted",
+                    if !ips.is_empty() {
+                        "success"
+                    } else if failed {
+                        "failed"
+                    } else {
+                        "miss"
+                    },
+                    started,
+                );
             }
+        } else {
+            record_dns_step(&mut steps, trace, "encrypted", "skipped", started);
         }
 
         // Plain dns-server
-        if ips.is_empty() && !self.cfg.servers.is_empty() {
-            for server in &self.cfg.servers {
-                match query_udp(*server, &host, self.cfg.ipv6).await {
-                    Ok(found) if !found.is_empty() => {
-                        ips = found;
-                        break;
+        let started = Instant::now();
+        if ips.is_empty() {
+            if self.cfg.servers.is_empty() {
+                record_dns_step(&mut steps, trace, "plain", "skipped", started);
+            } else {
+                let mut failed = false;
+                for server in &self.cfg.servers {
+                    match query_udp(*server, &host, self.cfg.ipv6).await {
+                        Ok(found) if !found.is_empty() => {
+                            ips = found;
+                            source = "plain";
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            failed = true;
+                            debug!(%server, %error, "dns query failed");
+                        }
                     }
-                    Ok(_) => {}
-                    Err(e) => debug!(%server, error = %e, "dns query failed"),
                 }
+                record_dns_step(
+                    &mut steps,
+                    trace,
+                    "plain",
+                    if !ips.is_empty() {
+                        "success"
+                    } else if failed {
+                        "failed"
+                    } else {
+                        "miss"
+                    },
+                    started,
+                );
             }
+        } else {
+            record_dns_step(&mut steps, trace, "plain", "skipped", started);
         }
 
         // System
-        if ips.is_empty()
-            && let Ok(iter) = tokio::net::lookup_host((host.as_str(), 0)).await
-        {
-            for sa in iter {
-                let ip = sa.ip();
-                if !self.cfg.ipv6 && ip.is_ipv6() {
-                    continue;
+        let started = Instant::now();
+        if ips.is_empty() {
+            match tokio::net::lookup_host((host.as_str(), 0)).await {
+                Ok(addresses) => {
+                    for address in addresses {
+                        let ip = address.ip();
+                        if !self.cfg.ipv6 && ip.is_ipv6() {
+                            continue;
+                        }
+                        ips.push(ip);
+                    }
+                    if !ips.is_empty() {
+                        source = "system";
+                    }
+                    record_dns_step(
+                        &mut steps,
+                        trace,
+                        "system",
+                        if ips.is_empty() { "miss" } else { "success" },
+                        started,
+                    );
                 }
-                ips.push(ip);
+                Err(_) => record_dns_step(&mut steps, trace, "system", "failed", started),
             }
+        } else {
+            record_dns_step(&mut steps, trace, "system", "skipped", started);
         }
 
         if !self.cfg.ipv6 {
@@ -599,9 +871,9 @@ impl DnsResolver {
         }
 
         if !ips.is_empty() {
-            let mut c = self.cache.write().await;
+            let mut cache = self.cache.write().await;
             insert_cache_entry(
-                &mut c,
+                &mut cache,
                 host,
                 CacheEntry {
                     ips: ips.clone(),
@@ -610,7 +882,12 @@ impl DnsResolver {
                 MAX_DNS_CACHE_ENTRIES,
             );
         }
-        ips
+        RealResolution {
+            source: if ips.is_empty() { "none" } else { source },
+            ips,
+            cached: false,
+            steps,
+        }
     }
 
     async fn query_encrypted(&self, up: &EncryptedUpstream, name: &str) -> Result<Vec<IpAddr>> {
@@ -1015,6 +1292,51 @@ fn normalize_name(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn validate_query_name(name: &str) -> Result<String> {
+    let name = normalize_name(name);
+    if name.is_empty() {
+        bail!("DNS query name must not be empty");
+    }
+    if name.parse::<IpAddr>().is_ok() {
+        return Ok(name);
+    }
+    if name.len() > 253 {
+        bail!("DNS query name is too long");
+    }
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            bail!("DNS query name contains an invalid label length");
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            bail!("DNS query name contains an invalid label");
+        }
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            bail!("DNS query name contains unsupported characters");
+        }
+    }
+    Ok(name)
+}
+
+fn record_dns_step(
+    steps: &mut Vec<ControlDnsStep>,
+    enabled: bool,
+    stage: &str,
+    status: &str,
+    started: Instant,
+) {
+    if !enabled {
+        return;
+    }
+    steps.push(ControlDnsStep {
+        stage: stage.into(),
+        status: status.into(),
+        latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    });
+}
+
 fn lookup_etc_hosts(host: &str) -> Vec<IpAddr> {
     let path = if cfg!(windows) {
         Path::new(r"C:\Windows\System32\drivers\etc\hosts")
@@ -1366,6 +1688,121 @@ mod tests {
         assert!(!cache.contains_key("one"));
         assert!(cache.contains_key("two"));
         assert!(cache.contains_key("three"));
+    }
+
+    #[tokio::test]
+    async fn diagnostic_reports_static_host_then_cache_without_upstream_details() {
+        let mut config = DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config
+            .static_hosts
+            .insert("cached.test".into(), vec!["203.0.113.7".parse().unwrap()]);
+        config.servers.push("192.0.2.53:53".parse().unwrap());
+        let resolver = DnsResolver::new(config);
+
+        let first = resolver
+            .query_diagnostic("CACHED.TEST.", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(first.name, "cached.test");
+        assert_eq!(first.source, "static-host");
+        assert!(!first.cached);
+        assert_eq!(
+            first.addresses,
+            vec!["203.0.113.7".parse::<IpAddr>().unwrap()]
+        );
+        assert!(
+            first
+                .steps
+                .iter()
+                .any(|step| step.stage == "static-host" && step.status == "hit")
+        );
+        let serialized_steps = serde_json::to_string(&first.steps).unwrap();
+        assert!(!serialized_steps.contains("192.0.2.53"));
+
+        let second = resolver
+            .query_diagnostic("cached.test", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(second.source, "cache");
+        assert!(second.cached);
+        assert!(
+            second
+                .steps
+                .iter()
+                .any(|step| step.stage == "cache" && step.status == "hit")
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_clears_dns_cache_and_fake_ip_mappings() {
+        let resolver = DnsResolver::new(DnsConfig {
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        });
+        resolver.cache.write().await.insert(
+            "fake.test".into(),
+            CacheEntry {
+                ips: vec!["203.0.113.8".parse().unwrap()],
+                expires: Instant::now() + DEFAULT_TTL,
+            },
+        );
+
+        let query = resolver
+            .query_diagnostic("fake.test", 1, true)
+            .await
+            .unwrap();
+        assert_eq!(query.source, "fake-ip");
+        assert_eq!(
+            query.addresses,
+            vec!["198.18.0.2".parse::<IpAddr>().unwrap()]
+        );
+        let fake = query.addresses[0];
+        assert_eq!(
+            resolver.fake_ip_domain(fake).await.as_deref(),
+            Some("fake.test")
+        );
+
+        let flushed = resolver.flush().await;
+        assert_eq!(flushed.cache_entries_removed, 1);
+        assert_eq!(flushed.fake_ip_entries_removed, 1);
+        assert!(resolver.fake_ip_domain(fake).await.is_none());
+        assert!(resolver.cache.read().await.is_empty());
+
+        let aaaa = resolver
+            .query_diagnostic("fake.test", 28, true)
+            .await
+            .unwrap();
+        assert!(aaaa.addresses.is_empty());
+        assert_eq!(aaaa.steps[0].stage, "fake-ip");
+        assert_eq!(aaaa.steps[0].status, "aaaa-suppressed");
+    }
+
+    #[test]
+    fn diagnostic_query_name_validation_is_bounded_and_single_line() {
+        assert_eq!(
+            validate_query_name(" Example.COM. ").unwrap(),
+            "example.com"
+        );
+        assert_eq!(validate_query_name("[2001:db8::1]").unwrap(), "2001:db8::1");
+        for invalid in [
+            "",
+            ".",
+            "bad/name.test",
+            "bad\nname.test",
+            "-bad.test",
+            "bad-.test",
+        ] {
+            assert!(
+                validate_query_name(invalid).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+        assert!(validate_query_name(&format!("{}.test", "a".repeat(64))).is_err());
+        assert!(validate_query_name(&format!("{}.test", "a".repeat(250))).is_err());
     }
 
     #[tokio::test]

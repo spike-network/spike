@@ -35,16 +35,17 @@ pub(crate) mod udp_relay;
 mod vmess;
 mod ws;
 
-pub use compat::{
-    COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding,
-    CapabilityInventoryEntry, CapabilityStatus, CapabilitySummary, CompatReport,
-    capability_inventory, capability_registry, compat_report,
-};
 pub use auth::ProxyAuth;
+pub use compat::{
+    COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,
+    CapabilityStatus, CapabilitySummary, CompatReport, capability_inventory, capability_registry,
+    compat_report,
+};
 pub use control_client::{
-    CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_GROUP_SCHEMA_VERSION, CONTROL_RELOAD_SCHEMA_VERSION,
-    CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth, ControlClientError,
-    ControlConnection, ControlConnectionKill, ControlConnections, ControlFailureKind, ControlGroup,
+    CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION, CONTROL_GROUP_SCHEMA_VERSION,
+    CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth,
+    ControlClientError, ControlConnection, ControlConnectionKill, ControlConnections,
+    ControlDnsFlush, ControlDnsQuery, ControlDnsStep, ControlFailureKind, ControlGroup,
     ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroups, ControlReload,
     ControlStatus,
 };

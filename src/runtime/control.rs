@@ -182,6 +182,45 @@ impl ControlPlane {
             results,
         })
     }
+
+    pub async fn query_dns(
+        &self,
+        name: &str,
+        qtype: u16,
+        client_mode: bool,
+    ) -> Result<crate::runtime::ControlDnsQuery> {
+        let snap = self.state.load_full();
+        let diagnostic = snap.dns.query_diagnostic(name, qtype, client_mode).await?;
+        let addresses = diagnostic
+            .addresses
+            .into_iter()
+            .map(|address| address.to_string())
+            .collect::<Vec<_>>();
+        Ok(crate::runtime::ControlDnsQuery {
+            schema_version: crate::runtime::CONTROL_DNS_SCHEMA_VERSION,
+            ok: !addresses.is_empty(),
+            revision: snap.revision,
+            name: diagnostic.name,
+            qtype: if qtype == 1 { "A" } else { "AAAA" }.into(),
+            mode: if client_mode { "client" } else { "real" }.into(),
+            source: diagnostic.source,
+            cached: diagnostic.cached,
+            addresses,
+            steps: diagnostic.steps,
+        })
+    }
+
+    pub async fn flush_dns(&self) -> crate::runtime::ControlDnsFlush {
+        let snap = self.state.load_full();
+        let result = snap.dns.flush().await;
+        crate::runtime::ControlDnsFlush {
+            schema_version: crate::runtime::CONTROL_DNS_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            cache_entries_removed: result.cache_entries_removed,
+            fake_ip_entries_removed: result.fake_ip_entries_removed,
+        }
+    }
 }
 
 pub async fn load_snapshot(
@@ -781,6 +820,85 @@ async fn handle_request(
                 200,
                 "application/json",
                 serde_json::to_string(&groups).unwrap_or_else(|_| "{}".into()),
+            )
+        }
+        ("POST", "/dns/query") => {
+            let value: serde_json::Value = match serde_json::from_str(body) {
+                Ok(value) => value,
+                Err(_) => {
+                    return (
+                        400,
+                        "application/json",
+                        r#"{"ok":false,"error":"invalid JSON body"}"#.into(),
+                    );
+                }
+            };
+            let name = match value.get("name").and_then(|value| value.as_str()) {
+                Some(name) => name,
+                None => {
+                    return (
+                        400,
+                        "application/json",
+                        r#"{"ok":false,"error":"name must be a string"}"#.into(),
+                    );
+                }
+            };
+            let qtype_name = match value.get("qtype") {
+                Some(value) => match value.as_str() {
+                    Some(value) => value,
+                    None => {
+                        return (
+                            400,
+                            "application/json",
+                            r#"{"ok":false,"error":"qtype must be a string"}"#.into(),
+                        );
+                    }
+                },
+                None => "A",
+            };
+            let qtype = if qtype_name.eq_ignore_ascii_case("A") {
+                1
+            } else if qtype_name.eq_ignore_ascii_case("AAAA") {
+                28
+            } else {
+                return (
+                    400,
+                    "application/json",
+                    r#"{"ok":false,"error":"qtype must be A or AAAA"}"#.into(),
+                );
+            };
+            let client_mode = match value.get("client") {
+                Some(value) => match value.as_bool() {
+                    Some(value) => value,
+                    None => {
+                        return (
+                            400,
+                            "application/json",
+                            r#"{"ok":false,"error":"client must be a boolean"}"#.into(),
+                        );
+                    }
+                },
+                None => false,
+            };
+            match plane.query_dns(name, qtype, client_mode).await {
+                Ok(query) => (
+                    200,
+                    "application/json",
+                    serde_json::to_string(&query).unwrap_or_else(|_| "{}".into()),
+                ),
+                Err(error) => (
+                    400,
+                    "application/json",
+                    serde_json::json!({ "ok": false, "error": format!("{error:#}") }).to_string(),
+                ),
+            }
+        }
+        ("POST", "/dns/flush") => {
+            let flushed = plane.flush_dns().await;
+            (
+                200,
+                "application/json",
+                serde_json::to_string(&flushed).unwrap_or_else(|_| "{}".into()),
             )
         }
         ("POST", "/reload") | ("PUT", "/reload") => match plane.reload().await {
