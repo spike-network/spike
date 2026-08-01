@@ -234,6 +234,6 @@
     "Counts describe capability uses in this profile, not unique names",
     "GEOIP and IP-ASN require compatible MaxMind databases",
     "Listener addresses still require a process restart to change",
-    "Linux TUN route management requires --tun-auto-route; loop exclusion, tproxy, gateway, and MITM are absent"
+    "Linux TUN policy routes and effective-UID loop exclusion require --tun-auto-route; tproxy, gateway, and MITM are absent"
   ]
 }

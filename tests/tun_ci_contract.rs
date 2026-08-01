@@ -12,6 +12,7 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "cargo test --locked --test tun_udp_linux --no-run",
         "cargo test --locked --test tun_dns_linux --no-run",
         "cargo test --locked --test tun_route_linux --no-run",
+        "cargo test --locked --test tun_loop_linux --no-run",
         "sudo ip netns add",
         "sudo ip -n \"${namespace}\" link set lo up",
         "sudo ip netns exec",
@@ -21,6 +22,10 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "privileged_tun_udp_datagram_dns_and_idle_recovery",
         "privileged_tun_dns_udp_tcp_real_fake_and_truncation",
         "privileged_tun_routes_reload_rollback_and_crash_recovery",
+        "privileged_loop_peer_services",
+        "privileged_tun_outbound_loop_exclusion",
+        "type veth peer",
+        "SPIKE_LOOP_PEER_INTERFACE",
         "trap cleanup EXIT",
         "sudo ip netns delete",
     ] {
@@ -32,4 +37,5 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
     assert!(!WORKFLOW.contains("cargo test --test tun_udp_linux -- --ignored"));
     assert!(!WORKFLOW.contains("cargo test --test tun_dns_linux -- --ignored"));
     assert!(!WORKFLOW.contains("cargo test --test tun_route_linux -- --ignored"));
+    assert!(!WORKFLOW.contains("cargo test --test tun_loop_linux -- --ignored"));
 }

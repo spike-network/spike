@@ -207,7 +207,30 @@ jobs:
           esac
           echo "test-binary=${test_binary}" >> "${GITHUB_OUTPUT}"
 
-      - name: Exercise TUN lifecycle, routing, and TCP/UDP/DNS forwarding in a disposable network namespace
+      - name: Compile privileged TUN loop-exclusion test without running it in the host namespace
+        id: compile-loop
+        shell: bash
+        run: |
+          test_binary="$({
+            cargo test --locked --test tun_loop_linux --no-run --message-format=json
+          } | jq -er '
+            select(
+              .reason == "compiler-artifact"
+              and .target.name == "tun_loop_linux"
+              and .profile.test == true
+              and .executable != null
+            )
+            | .executable
+          ' | tail -n 1)"
+          test -n "${test_binary}"
+          test -x "${test_binary}"
+          case "${test_binary}" in
+            "${GITHUB_WORKSPACE}"/target/*) ;;
+            *) echo "unexpected test binary: ${test_binary}" >&2; exit 1 ;;
+          esac
+          echo "test-binary=${test_binary}" >> "${GITHUB_OUTPUT}"
+
+      - name: Exercise TUN lifecycle, routing, loop exclusion, and TCP/UDP/DNS forwarding in disposable namespaces
         shell: bash
         env:
           TEST_BINARY: ${{ steps.compile.outputs.test-binary }}
@@ -215,27 +238,70 @@ jobs:
           UDP_TEST_BINARY: ${{ steps.compile-udp.outputs.test-binary }}
           DNS_TEST_BINARY: ${{ steps.compile-dns.outputs.test-binary }}
           ROUTE_TEST_BINARY: ${{ steps.compile-route.outputs.test-binary }}
+          LOOP_TEST_BINARY: ${{ steps.compile-loop.outputs.test-binary }}
         run: |
           namespace="spike-tun-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          peer_namespace="${namespace}-peer"
+          client_link="spike-veth0"
+          peer_link="spike-veth1"
+          client_address="10.200.0.1/30"
+          peer_address="10.200.0.2"
+          ready_file="${RUNNER_TEMP:?}/spike-loop-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.ready"
+          refresh_file="${RUNNER_TEMP:?}/spike-loop-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.refresh"
           if [[ ! "${namespace}" =~ ^spike-tun-[0-9]+-[0-9]+$ ]]; then
             echo "unsafe namespace name: ${namespace}" >&2
             exit 1
           fi
-          if sudo ip netns list | awk '{ print $1 }' | grep -Fxq "${namespace}"; then
-            echo "network namespace already exists: ${namespace}" >&2
-            exit 1
-          fi
-          namespace_created=0
+          for candidate in "${namespace}" "${peer_namespace}"; do
+            if sudo ip netns list | awk '{ print $1 }' | grep -Fxq "${candidate}"; then
+              echo "network namespace already exists: ${candidate}" >&2
+              exit 1
+            fi
+          done
+          for link in "${client_link}" "${peer_link}"; do
+            if sudo ip link show dev "${link}" >/dev/null 2>&1; then
+              echo "network link already exists: ${link}" >&2
+              exit 1
+            fi
+          done
+          client_namespace_created=0
+          peer_namespace_created=0
+          peer_pid=""
           cleanup() {
-            if [[ "${namespace_created}" == 1 ]] && \
+            if [[ -n "${peer_pid}" ]] && kill -0 "${peer_pid}" 2>/dev/null; then
+              sudo kill -TERM "${peer_pid}" 2>/dev/null || true
+              wait "${peer_pid}" || true
+            fi
+            rm -f "${ready_file}" "${refresh_file}"
+            for link in "${client_link}" "${peer_link}"; do
+              if sudo ip link show dev "${link}" >/dev/null 2>&1; then
+                sudo ip link delete dev "${link}" || true
+              fi
+            done
+            if [[ "${peer_namespace_created}" == 1 ]] && \
+              sudo ip netns list | awk '{ print $1 }' | grep -Fxq "${peer_namespace}"; then
+              sudo ip netns delete "${peer_namespace}" || true
+            fi
+            if [[ "${client_namespace_created}" == 1 ]] && \
               sudo ip netns list | awk '{ print $1 }' | grep -Fxq "${namespace}"; then
-              sudo ip netns delete "${namespace}"
+              sudo ip netns delete "${namespace}" || true
             fi
           }
           trap cleanup EXIT
+          rm -f "${ready_file}" "${refresh_file}"
           sudo ip netns add "${namespace}"
-          namespace_created=1
+          client_namespace_created=1
+          sudo ip netns add "${peer_namespace}"
+          peer_namespace_created=1
           sudo ip -n "${namespace}" link set lo up
+          sudo ip -n "${peer_namespace}" link set lo up
+          sudo ip link add "${client_link}" type veth peer name "${peer_link}"
+          sudo ip link set "${client_link}" netns "${namespace}"
+          sudo ip link set "${peer_link}" netns "${peer_namespace}"
+          sudo ip -n "${namespace}" address add "${client_address}" dev "${client_link}"
+          sudo ip -n "${peer_namespace}" address add "${peer_address}/30" dev "${peer_link}"
+          sudo ip -n "${namespace}" link set "${client_link}" up
+          sudo ip -n "${peer_namespace}" link set "${peer_link}" up
           sudo ip netns exec "${namespace}" env \
             SPIKE_PRIVILEGED_TESTS=1 \
             "${TEST_BINARY}" \
@@ -264,6 +330,35 @@ jobs:
             --ignored --exact \
             privileged_tun_routes_reload_rollback_and_crash_recovery \
             --nocapture
+          sudo ip netns exec "${peer_namespace}" env \
+            SPIKE_PRIVILEGED_TESTS=1 \
+            SPIKE_LOOP_PEER_ADDRESS="${peer_address}" \
+            SPIKE_LOOP_ADVERTISE_ADDRESS="${peer_address}" \
+            SPIKE_LOOP_READY_FILE="${ready_file}" \
+            SPIKE_LOOP_REFRESH_FILE="${refresh_file}" \
+            "${LOOP_TEST_BINARY}" \
+            --ignored --exact privileged_loop_peer_services --nocapture &
+          peer_pid=$!
+          for _ in $(seq 1 200); do
+            if [[ -f "${ready_file}" ]]; then
+              break
+            fi
+            if ! kill -0 "${peer_pid}" 2>/dev/null; then
+              wait "${peer_pid}"
+              exit 1
+            fi
+            sleep 0.05
+          done
+          test -f "${ready_file}"
+          sudo ip netns exec "${namespace}" env \
+            SPIKE_PRIVILEGED_TESTS=1 \
+            SPIKE_LOOP_PEER_ADDRESS="${peer_address}" \
+            SPIKE_LOOP_PEER_INTERFACE="${client_link}" \
+            SPIKE_LOOP_REFRESH_FILE="${refresh_file}" \
+            "${LOOP_TEST_BINARY}" \
+            --ignored --exact privileged_tun_outbound_loop_exclusion --nocapture
+          wait "${peer_pid}"
+          peer_pid=""
 
   container:
     name: Non-root read-only container

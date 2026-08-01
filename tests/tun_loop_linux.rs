@@ -1,0 +1,682 @@
+//! Privileged Linux TUN outbound loop-exclusion checks with a peer namespace.
+
+#![cfg(target_os = "linux")]
+
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
+const PEER_ADDRESS_ENV: &str = "SPIKE_LOOP_PEER_ADDRESS";
+const ADVERTISE_ADDRESS_ENV: &str = "SPIKE_LOOP_ADVERTISE_ADDRESS";
+const PEER_INTERFACE_ENV: &str = "SPIKE_LOOP_PEER_INTERFACE";
+const READY_FILE_ENV: &str = "SPIKE_LOOP_READY_FILE";
+const REFRESH_FILE_ENV: &str = "SPIKE_LOOP_REFRESH_FILE";
+const PROXY_PORT: u16 = 18_080;
+const PROVIDER_PORT: u16 = 18_081;
+const DNS_PORT: u16 = 15_353;
+const SPIKE_ROUTE_PROTOCOL: &str = "242";
+const TUNNEL_PAYLOAD: &[u8] = b"spike-loop-exclusion-round-trip";
+
+struct TempRoot(PathBuf);
+
+struct RemoveFile(PathBuf);
+
+impl Drop for RemoveFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl TempRoot {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "spike-tun-loop-{}-{}",
+            std::process::id(),
+            reserve_port()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn profile(&self) -> PathBuf {
+        self.0.join("Profile.conf")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.0.join("state")
+    }
+
+    fn write_profile(&self, peer: Ipv4Addr) {
+        std::fs::write(
+            self.profile(),
+            format!(
+                "[General]\n\
+                 loglevel = info\n\
+                 read-etc-hosts = false\n\
+                 dns-server = {peer}:{DNS_PORT}\n\
+                 [Proxy Group]\n\
+                 Remote = select, policy-path=http://{peer}:{PROVIDER_PORT}/policies, update-interval=1\n\
+                 [Rule]\n\
+                 FINAL,Remote\n"
+            ),
+        )
+        .unwrap();
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct RuntimeChild {
+    child: Option<Child>,
+    base_url: String,
+    mixed_port: u16,
+}
+
+impl RuntimeChild {
+    fn spawn(root: &TempRoot, tun_name: &str, table: u32, priority: u32) -> Self {
+        let mixed_port = reserve_port();
+        let api_port = reserve_port();
+        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .arg("--cache-dir")
+            .arg(root.0.join("cache"))
+            .arg("--state-dir")
+            .arg(root.state())
+            .arg("--runtime-dir")
+            .arg(root.0.join("runtime"))
+            .args(["run", "--file"])
+            .arg(root.profile())
+            .args([
+                "--listen",
+                "127.0.0.1",
+                "--mixed-port",
+                &mixed_port.to_string(),
+                "--api-port",
+                &api_port.to_string(),
+                "--tun",
+                "--tun-name",
+                tun_name,
+                "--tun-address",
+                "198.20.0.1/30",
+                "--tun-auto-route",
+                "--tun-route-table",
+                &table.to_string(),
+                "--tun-route-priority",
+                &priority.to_string(),
+                "--shutdown-deadline",
+                "2",
+            ])
+            .env("NO_COLOR", "1")
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut runtime = Self {
+            child: Some(child),
+            base_url: format!("http://127.0.0.1:{api_port}"),
+            mixed_port,
+        };
+        runtime.wait_for_api(api_port);
+        runtime
+    }
+
+    fn wait_for_api(&mut self, port: u16) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
+                return;
+            }
+            self.assert_running("control API startup");
+            assert!(Instant::now() < deadline, "Spike control API did not start");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn assert_running(&mut self, operation: &str) {
+        if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+            let output = self.child.take().unwrap().wait_with_output().unwrap();
+            panic!(
+                "Spike exited during {operation}: {status}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    fn control_json(&self, command: &[&str]) -> Value {
+        let mut arguments = command.to_vec();
+        arguments.extend_from_slice(&["--url", &self.base_url, "--json"]);
+        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "control command failed ({}): stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn terminate(mut self) -> Output {
+        let child = self.child.as_ref().unwrap();
+        // SAFETY: the PID belongs to the live child held by this guard.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        self.child.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for RuntimeChild {
+    fn drop(&mut self) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        // SAFETY: the PID belongs to this child.
+        let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut force_kill = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    force_kill = true;
+                    break;
+                }
+            }
+        }
+        if force_kill {
+            let _ = child.kill();
+        }
+        let output = self.child.take().unwrap().wait_with_output();
+        if std::thread::panicking()
+            && let Ok(output) = output
+        {
+            eprintln!(
+                "Spike failure logs: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+fn reserve_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn required_path(variable: &str) -> PathBuf {
+    let path =
+        PathBuf::from(std::env::var_os(variable).unwrap_or_else(|| panic!("set {variable}")));
+    assert!(path.is_absolute(), "{variable} must be absolute");
+    path
+}
+
+fn required_peer() -> Ipv4Addr {
+    std::env::var(PEER_ADDRESS_ENV)
+        .unwrap_or_else(|_| panic!("set {PEER_ADDRESS_ENV}"))
+        .parse()
+        .unwrap()
+}
+
+fn advertised_peer(bind: Ipv4Addr) -> Ipv4Addr {
+    std::env::var(ADVERTISE_ADDRESS_ENV)
+        .map(|value| value.parse().unwrap())
+        .unwrap_or(bind)
+}
+
+fn assert_privileged_environment() {
+    assert_eq!(
+        std::env::var(PRIVILEGED_TEST_ENV).as_deref(),
+        Ok("1"),
+        "set {PRIVILEGED_TEST_ENV}=1 only inside disposable network namespaces"
+    );
+}
+
+fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = stream.read(&mut buffer).unwrap();
+        assert!(read > 0, "HTTP peer closed before the request head");
+        bytes.extend_from_slice(&buffer[..read]);
+        assert!(bytes.len() <= 16 * 1024, "HTTP request head is too large");
+    }
+    bytes
+}
+
+fn provider_server(
+    bind: Ipv4Addr,
+    advertised: Ipv4Addr,
+    refresh_gate: PathBuf,
+    stop: Arc<AtomicBool>,
+    refreshed: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<()> {
+    let listener = TcpListener::bind((bind, PROVIDER_PORT)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let request = read_http_head(&mut stream);
+                    assert!(
+                        String::from_utf8_lossy(&request).starts_with("GET /policies "),
+                        "unexpected provider request: {}",
+                        String::from_utf8_lossy(&request)
+                    );
+                    let after_route = refresh_gate.exists();
+                    let member = if after_route {
+                        refreshed.fetch_add(1, Ordering::Relaxed);
+                        "Provider-B"
+                    } else {
+                        "Provider-A"
+                    };
+                    let body = format!("{member} = http, {advertised}, {PROXY_PORT}\n");
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("provider accept failed: {error}"),
+            }
+        }
+    })
+}
+
+fn proxy_server(
+    peer: Ipv4Addr,
+    stop: Arc<AtomicBool>,
+    completed: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<()> {
+    let listener = TcpListener::bind((peer, PROXY_PORT)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let request = read_http_head(&mut stream);
+                    assert!(
+                        String::from_utf8_lossy(&request)
+                            .starts_with("CONNECT loop-target.invalid:443 "),
+                        "unexpected proxy request: {}",
+                        String::from_utf8_lossy(&request)
+                    );
+                    stream
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .unwrap();
+                    let mut payload = vec![0_u8; TUNNEL_PAYLOAD.len()];
+                    stream.read_exact(&mut payload).unwrap();
+                    assert_eq!(payload, TUNNEL_PAYLOAD);
+                    stream.write_all(&payload).unwrap();
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("proxy accept failed: {error}"),
+            }
+        }
+    })
+}
+
+fn dns_server(
+    peer: Ipv4Addr,
+    stop: Arc<AtomicBool>,
+    completed: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<()> {
+    let socket = UdpSocket::bind((peer, DNS_PORT)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let mut buffer = [0_u8; 2048];
+        while !stop.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buffer) {
+                Ok((read, source)) => {
+                    let query = &buffer[..read];
+                    assert!(query.len() > 16, "short DNS query");
+                    assert_eq!(&query[4..6], &[0, 1]);
+                    let question_end = dns_question_end(query);
+                    let mut response = Vec::with_capacity(question_end + 16);
+                    response.extend_from_slice(&query[..2]);
+                    response.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                    response.extend_from_slice(&query[12..question_end]);
+                    response.extend_from_slice(&[
+                        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 203, 0, 113, 9,
+                    ]);
+                    socket.send_to(&response, source).unwrap();
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("DNS receive failed: {error}"),
+            }
+        }
+    })
+}
+
+fn dns_question_end(query: &[u8]) -> usize {
+    let mut cursor = 12;
+    loop {
+        let length = usize::from(*query.get(cursor).expect("DNS question name ended early"));
+        cursor += 1;
+        if length == 0 {
+            break;
+        }
+        assert!(length <= 63, "invalid DNS label length");
+        cursor = cursor.checked_add(length).unwrap();
+        assert!(cursor <= query.len(), "DNS label exceeded query");
+    }
+    let end = cursor.checked_add(4).unwrap();
+    assert!(end <= query.len(), "DNS question type/class ended early");
+    end
+}
+
+#[test]
+#[ignore = "runs as the reference endpoint inside a disposable peer network namespace"]
+fn privileged_loop_peer_services() {
+    assert_privileged_environment();
+    let peer = required_peer();
+    let advertised = advertised_peer(peer);
+    let ready_file = required_path(READY_FILE_ENV);
+    let _ready_cleanup = RemoveFile(ready_file.clone());
+    let refresh_gate = required_path(REFRESH_FILE_ENV);
+    assert!(!refresh_gate.exists(), "refresh gate must start absent");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let proxy_completed = Arc::new(AtomicU64::new(0));
+    let dns_completed = Arc::new(AtomicU64::new(0));
+    let provider_refreshed = Arc::new(AtomicU64::new(0));
+    let provider = provider_server(
+        peer,
+        advertised,
+        refresh_gate,
+        Arc::clone(&stop),
+        Arc::clone(&provider_refreshed),
+    );
+    let proxy = proxy_server(peer, Arc::clone(&stop), Arc::clone(&proxy_completed));
+    let dns = dns_server(peer, Arc::clone(&stop), Arc::clone(&dns_completed));
+    std::fs::write(&ready_file, b"ready\n").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while proxy_completed.load(Ordering::Relaxed) == 0
+        || dns_completed.load(Ordering::Relaxed) == 0
+        || provider_refreshed.load(Ordering::Relaxed) == 0
+    {
+        assert!(Instant::now() < deadline, "peer services timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::Relaxed);
+    provider.join().unwrap();
+    proxy.join().unwrap();
+    dns.join().unwrap();
+}
+
+fn group_members(groups: &Value) -> Vec<String> {
+    groups["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["name"] == "Remote")
+        .unwrap()["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member.as_str().unwrap().to_string())
+        .collect()
+}
+
+fn wait_for_provider_refresh(runtime: &mut RuntimeChild) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let groups = runtime.control_json(&["group", "list"]);
+        if group_members(&groups) == ["Provider-B"] {
+            let status = runtime.control_json(&["status"]);
+            assert!(
+                status["provider_refresh"]["successes_total"]
+                    .as_u64()
+                    .is_some_and(|count| count >= 1)
+            );
+            return;
+        }
+        runtime.assert_running("provider refresh");
+        assert!(Instant::now() < deadline, "provider did not refresh");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn assert_uid_bypass_rule(priority: u32) {
+    let rules: Vec<Value> =
+        serde_json::from_slice(&ip_ok(&["-json", "-4", "rule", "show"]).stdout).unwrap();
+    // SAFETY: geteuid has no preconditions and does not mutate process state.
+    let uid = unsafe { libc::geteuid() };
+    assert!(rules.iter().any(|rule| {
+        number(rule.get("priority")) == Some(priority)
+            && number(rule.get("uid_start")) == Some(uid)
+            && number(rule.get("uid_end")) == Some(uid)
+            && table(rule.get("table")) == Some(254)
+            && rule.get("protocol").and_then(Value::as_str) == Some(SPIKE_ROUTE_PROTOCOL)
+    }));
+}
+
+fn assert_peer_uses_main_route(peer: Ipv4Addr, interface: &str) {
+    let routes: Vec<Value> =
+        serde_json::from_slice(&ip_ok(&["-json", "-4", "route", "get", &peer.to_string()]).stdout)
+            .unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["dev"], interface);
+}
+
+fn query_dns(runtime: &RuntimeChild) {
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "dns",
+            "query",
+            "loop-exclusion.invalid",
+            "--type",
+            "A",
+            "--url",
+            &runtime.base_url,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "DNS query failed ({}): stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["addresses"], serde_json::json!(["203.0.113.9"]));
+    assert_eq!(response["source"], "plain");
+}
+
+fn proxy_round_trip(runtime: &RuntimeChild) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, runtime.mixed_port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(
+            b"CONNECT loop-target.invalid:443 HTTP/1.1\r\nHost: loop-target.invalid:443\r\n\r\n",
+        )
+        .unwrap();
+    let response = read_http_head(&mut stream);
+    assert!(
+        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"),
+        "unexpected Spike CONNECT response: {}",
+        String::from_utf8_lossy(&response)
+    );
+    stream.write_all(TUNNEL_PAYLOAD).unwrap();
+    let mut echoed = vec![0_u8; TUNNEL_PAYLOAD.len()];
+    stream.read_exact(&mut echoed).unwrap();
+    assert_eq!(echoed, TUNNEL_PAYLOAD);
+}
+
+fn ip(arguments: &[&str]) -> Output {
+    Command::new("ip")
+        .env("LC_ALL", "C")
+        .args(arguments)
+        .output()
+        .unwrap_or_else(|error| panic!("run `ip {}`: {error}", arguments.join(" ")))
+}
+
+fn ip_ok(arguments: &[&str]) -> Output {
+    let output = ip(arguments);
+    assert!(
+        output.status.success(),
+        "`ip {}` failed ({}): stdout={} stderr={}",
+        arguments.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn number(value: Option<&Value>) -> Option<u32> {
+    value.and_then(|value| match value {
+        Value::Number(number) => number.as_u64().and_then(|number| number.try_into().ok()),
+        Value::String(value) => value.parse().ok(),
+        _ => None,
+    })
+}
+
+fn table(value: Option<&Value>) -> Option<u32> {
+    match value? {
+        Value::String(value) if value == "main" => Some(254),
+        value => number(Some(value)),
+    }
+}
+
+fn wait_for_route_cleanup(table_id: u32, priority: u32, state: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let table_empty = {
+            let output = ip(&[
+                "-json",
+                "-4",
+                "route",
+                "show",
+                "table",
+                &table_id.to_string(),
+            ]);
+            output.status.success() && output.stdout == b"[]\n"
+                || output.status.code() == Some(2)
+                    && String::from_utf8_lossy(&output.stderr).contains("FIB table does not exist")
+        };
+        let rules: Vec<Value> =
+            serde_json::from_slice(&ip_ok(&["-json", "-4", "rule", "show"]).stdout).unwrap();
+        let rules_empty = !rules.iter().any(|rule| {
+            number(rule.get("priority")).is_some_and(|value| value >= priority)
+                && rule.get("protocol").and_then(Value::as_str) == Some(SPIKE_ROUTE_PROTOCOL)
+        });
+        let journals_empty = match std::fs::read_dir(state.join("linux-routes")) {
+            Ok(entries) => !entries.map(|entry| entry.unwrap().path()).any(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => panic!("read Linux route state: {error}"),
+        };
+        if table_empty && rules_empty && journals_empty {
+            return;
+        }
+        assert!(Instant::now() < deadline, "route state did not clean up");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "requires a TUN-capable namespace connected by veth to privileged_loop_peer_services"]
+fn privileged_tun_outbound_loop_exclusion() {
+    assert_privileged_environment();
+    assert!(Path::new("/dev/net/tun").exists());
+    let peer = required_peer();
+    let peer_interface =
+        std::env::var(PEER_INTERFACE_ENV).unwrap_or_else(|_| panic!("set {PEER_INTERFACE_ENV}"));
+    let refresh_gate = required_path(REFRESH_FILE_ENV);
+    assert!(!refresh_gate.exists(), "refresh gate must start absent");
+    let _refresh_cleanup = RemoveFile(refresh_gate.clone());
+
+    let process = std::process::id();
+    let table_id = 23_000 + process % 1000;
+    let priority = 18_000 + (process % 400) * 10;
+    let tun_name = format!("spl{process:x}");
+    assert!(tun_name.len() <= 15);
+    let root = TempRoot::new();
+    root.write_profile(peer);
+    let mut runtime = RuntimeChild::spawn(&root, &tun_name, table_id, priority);
+
+    assert_eq!(
+        group_members(&runtime.control_json(&["group", "list"])),
+        ["Provider-A"]
+    );
+    assert_uid_bypass_rule(priority);
+    assert_peer_uses_main_route(peer, &peer_interface);
+
+    std::fs::write(&refresh_gate, b"route-active\n").unwrap();
+    wait_for_provider_refresh(&mut runtime);
+    query_dns(&runtime);
+    proxy_round_trip(&runtime);
+
+    let output = runtime.terminate();
+    assert!(
+        output.status.success(),
+        "Spike SIGTERM failed ({}): stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(logs.contains("Linux TUN route plan applied"), "{logs}");
+    assert!(logs.contains("Linux TUN route plan rolled back"), "{logs}");
+    wait_for_route_cleanup(table_id, priority, &root.state());
+}

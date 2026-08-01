@@ -61,7 +61,12 @@ struct ManagedRoutePlan {
 }
 
 impl ManagedRoutePlan {
-    fn compile(profile: &Profile, tun: &TunDeviceConfig, config: LinuxRouteConfig) -> Result<Self> {
+    fn compile(
+        profile: &Profile,
+        tun: &TunDeviceConfig,
+        config: LinuxRouteConfig,
+        effective_uid: u32,
+    ) -> Result<Self> {
         config.validate()?;
         ensure!(
             !tun.name.starts_with('-'),
@@ -104,13 +109,14 @@ impl ManagedRoutePlan {
                 .then_with(|| left_table.cmp(right_table))
         });
         ensure!(
-            specific.len() < MAX_MANAGED_RULES,
+            specific.len().saturating_add(2) <= MAX_MANAGED_RULES,
             "TUN auto-route supports at most {} specific included/excluded prefixes",
-            MAX_MANAGED_RULES - 1
+            MAX_MANAGED_RULES - 2
         );
         let last_priority = config
             .priority
             .checked_add(specific.len() as u32)
+            .and_then(|priority| priority.checked_add(1))
             .context("TUN route priority range overflow")?;
         ensure!(
             last_priority <= LAST_POLICY_PRIORITY,
@@ -119,16 +125,23 @@ impl ManagedRoutePlan {
             last_priority
         );
 
-        let mut objects = Vec::with_capacity(specific.len() + 2);
+        let mut objects = Vec::with_capacity(specific.len() + 3);
         objects.push(ManagedObject::Route {
             table: config.table,
             destination: Ipv4Prefix::DEFAULT.to_string(),
             interface: tun.name.clone(),
             protocol: SPIKE_ROUTE_PROTOCOL,
         });
+        objects.push(ManagedObject::UidRule {
+            priority: config.priority,
+            uid_start: effective_uid,
+            uid_end: effective_uid,
+            lookup: MAIN_ROUTE_TABLE,
+            protocol: SPIKE_ROUTE_PROTOCOL,
+        });
         for (offset, (destination, lookup)) in specific.into_iter().enumerate() {
             objects.push(ManagedObject::Rule {
-                priority: config.priority + offset as u32,
+                priority: config.priority + 1 + offset as u32,
                 destination: destination.to_string(),
                 lookup,
                 protocol: SPIKE_ROUTE_PROTOCOL,
@@ -156,6 +169,13 @@ enum ManagedObject {
     Rule {
         priority: u32,
         destination: String,
+        lookup: u32,
+        protocol: u8,
+    },
+    UidRule {
+        priority: u32,
+        uid_start: u32,
+        uid_end: u32,
         lookup: u32,
         protocol: u8,
     },
@@ -210,6 +230,27 @@ impl ManagedObject {
                 ensure!(
                     destination.parse::<Ipv4Prefix>()?.to_string() == *destination,
                     "route journal contains a non-canonical destination"
+                );
+            }
+            Self::UidRule {
+                priority,
+                uid_start,
+                uid_end,
+                lookup,
+                protocol,
+            } => {
+                ensure!(
+                    (1..=LAST_POLICY_PRIORITY).contains(priority),
+                    "route journal contains an invalid rule priority"
+                );
+                ensure!(uid_start == uid_end, "route journal contains a UID range");
+                ensure!(
+                    *lookup == MAIN_ROUTE_TABLE,
+                    "route journal UID rule does not target the main table"
+                );
+                ensure!(
+                    *protocol == SPIKE_ROUTE_PROTOCOL,
+                    "route journal contains a foreign rule protocol"
                 );
             }
         }
@@ -324,7 +365,12 @@ impl LinuxRouteManager {
                 _state_lock: Some(state_lock),
             };
             manager.recover_stale()?;
-            let plan = ManagedRoutePlan::compile(profile, &manager.tun, manager.config)?;
+            let plan = ManagedRoutePlan::compile(
+                profile,
+                &manager.tun,
+                manager.config,
+                manager.effective_uid,
+            )?;
             manager.apply_initial(plan)?;
             tracing::info!(
                 interface = %manager.tun.name,
@@ -334,12 +380,17 @@ impl LinuxRouteManager {
                 journal = %manager.state_path.display(),
                 "Linux TUN route plan applied"
             );
+            tracing::warn!(
+                uid = manager.effective_uid,
+                "Linux TUN loop exclusion bypasses capture for every IPv4 socket owned by the effective UID"
+            );
             Ok(manager)
         }
     }
 
     pub(crate) fn reconcile(&mut self, profile: &Profile) -> Result<()> {
-        let desired = ManagedRoutePlan::compile(profile, &self.tun, self.config)?;
+        let desired =
+            ManagedRoutePlan::compile(profile, &self.tun, self.config, self.effective_uid)?;
         if self.current.as_ref() == Some(&desired) {
             return Ok(());
         }
@@ -451,6 +502,15 @@ impl LinuxRouteManager {
         );
         for object in &journal.objects {
             object.validate()?;
+            if let ManagedObject::UidRule {
+                uid_start, uid_end, ..
+            } = object
+            {
+                ensure!(
+                    *uid_start == self.effective_uid && *uid_end == self.effective_uid,
+                    "route recovery journal contains a foreign UID rule"
+                );
+            }
         }
         self.delete_objects(&journal.objects)
             .with_context(|| format!("recover stale routes from {}", self.state_path.display()))?;
@@ -708,7 +768,7 @@ impl RouteOps for IpRouteOps {
     ) -> Result<()> {
         let table = desired.iter().find_map(|object| match object {
             ManagedObject::Route { table, .. } => Some(*table),
-            ManagedObject::Rule { .. } => None,
+            ManagedObject::Rule { .. } | ManagedObject::UidRule { .. } => None,
         });
         if let Some(table) = table {
             for route in list_routes(table)? {
@@ -721,7 +781,9 @@ impl RouteOps for IpRouteOps {
         let priorities = desired
             .iter()
             .filter_map(|object| match object {
-                ManagedObject::Rule { priority, .. } => Some(*priority),
+                ManagedObject::Rule { priority, .. } | ManagedObject::UidRule { priority, .. } => {
+                    Some(*priority)
+                }
                 ManagedObject::Route { .. } => None,
             })
             .collect::<BTreeSet<_>>();
@@ -768,7 +830,9 @@ fn object_exists(object: &ManagedObject) -> Result<bool> {
         ManagedObject::Route { table, .. } => Ok(list_routes(*table)?
             .iter()
             .any(|route| route.matches(object))),
-        ManagedObject::Rule { .. } => Ok(list_rules()?.iter().any(|rule| rule.matches(object))),
+        ManagedObject::Rule { .. } | ManagedObject::UidRule { .. } => {
+            Ok(list_rules()?.iter().any(|rule| rule.matches(object)))
+        }
     }
 }
 
@@ -805,6 +869,25 @@ fn add_arguments(object: &ManagedObject) -> Vec<String> {
             priority.to_string(),
             "to".into(),
             destination.clone(),
+            "lookup".into(),
+            lookup.to_string(),
+            "protocol".into(),
+            protocol.to_string(),
+        ],
+        ManagedObject::UidRule {
+            priority,
+            uid_start,
+            uid_end,
+            lookup,
+            protocol,
+        } => vec![
+            "-4".into(),
+            "rule".into(),
+            "add".into(),
+            "priority".into(),
+            priority.to_string(),
+            "uidrange".into(),
+            format!("{uid_start}-{uid_end}"),
             "lookup".into(),
             lookup.to_string(),
             "protocol".into(),
@@ -848,6 +931,15 @@ fn display_object(object: &ManagedObject) -> String {
         } => {
             format!("rule priority {priority} to {destination} lookup {lookup} protocol {protocol}")
         }
+        ManagedObject::UidRule {
+            priority,
+            uid_start,
+            uid_end,
+            lookup,
+            protocol,
+        } => format!(
+            "rule priority {priority} uidrange {uid_start}-{uid_end} lookup {lookup} protocol {protocol}"
+        ),
     }
 }
 
@@ -969,6 +1061,8 @@ fn list_routes(table: u32) -> Result<Vec<KernelRoute>> {
 struct KernelRule {
     priority: u32,
     destination: String,
+    uid_start: Option<u32>,
+    uid_end: Option<u32>,
     lookup: Option<u32>,
     protocol: Option<u32>,
 }
@@ -976,18 +1070,35 @@ struct KernelRule {
 #[cfg(target_os = "linux")]
 impl KernelRule {
     fn matches(&self, object: &ManagedObject) -> bool {
-        matches!(
-            object,
+        match object {
             ManagedObject::Rule {
                 priority,
                 destination,
                 lookup,
                 protocol,
-            } if self.priority == *priority
-                && self.destination == *destination
-                && self.lookup == Some(*lookup)
-                && self.protocol == Some(u32::from(*protocol))
-        )
+            } => {
+                self.priority == *priority
+                    && self.destination == *destination
+                    && self.uid_start.is_none()
+                    && self.uid_end.is_none()
+                    && self.lookup == Some(*lookup)
+                    && self.protocol == Some(u32::from(*protocol))
+            }
+            ManagedObject::UidRule {
+                priority,
+                uid_start,
+                uid_end,
+                lookup,
+                protocol,
+            } => {
+                self.priority == *priority
+                    && self.uid_start == Some(*uid_start)
+                    && self.uid_end == Some(*uid_end)
+                    && self.lookup == Some(*lookup)
+                    && self.protocol == Some(u32::from(*protocol))
+            }
+            ManagedObject::Route { .. } => false,
+        }
     }
 }
 
@@ -1001,6 +1112,8 @@ fn list_rules() -> Result<Vec<KernelRule>> {
             Some(KernelRule {
                 priority: numeric_value(value.get("priority"))?,
                 destination: rule_destination(&value),
+                uid_start: numeric_value(value.get("uid_start")),
+                uid_end: numeric_value(value.get("uid_end")),
                 lookup: table_value(value.get("table")),
                 protocol: numeric_value(value.get("protocol")),
             })
@@ -1136,7 +1249,12 @@ mod tests {
             _state_lock: None,
         };
         manager.recover_stale()?;
-        let plan = ManagedRoutePlan::compile(profile, &manager.tun, manager.config)?;
+        let plan = ManagedRoutePlan::compile(
+            profile,
+            &manager.tun,
+            manager.config,
+            manager.effective_uid,
+        )?;
         manager.apply_initial(plan)?;
         Ok(manager)
     }
@@ -1150,9 +1268,20 @@ mod tests {
             ),
             &TunDeviceConfig::default(),
             LinuxRouteConfig::default(),
+            1000,
         )
         .unwrap();
         assert!(matches!(plan.objects[0], ManagedObject::Route { .. }));
+        assert!(matches!(
+            plan.objects[1],
+            ManagedObject::UidRule {
+                priority: DEFAULT_LINUX_ROUTE_PRIORITY,
+                uid_start: 1000,
+                uid_end: 1000,
+                lookup: MAIN_ROUTE_TABLE,
+                ..
+            }
+        ));
         let rules = plan
             .objects
             .iter()
@@ -1162,7 +1291,7 @@ mod tests {
                     lookup,
                     ..
                 } => Some((destination.as_str(), *lookup)),
-                ManagedObject::Route { .. } => None,
+                ManagedObject::Route { .. } | ManagedObject::UidRule { .. } => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -1174,6 +1303,20 @@ mod tests {
                 ("0.0.0.0/0", DEFAULT_LINUX_ROUTE_TABLE),
             ]
         );
+    }
+
+    #[test]
+    fn route_journal_rejects_uid_rule_for_a_foreign_table() {
+        let error = ManagedObject::UidRule {
+            priority: DEFAULT_LINUX_ROUTE_PRIORITY,
+            uid_start: 1000,
+            uid_end: 1000,
+            lookup: DEFAULT_LINUX_ROUTE_TABLE,
+            protocol: SPIKE_ROUTE_PROTOCOL,
+        }
+        .validate()
+        .unwrap_err();
+        assert!(error.to_string().contains("main table"));
     }
 
     #[test]

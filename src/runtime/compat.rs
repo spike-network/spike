@@ -501,7 +501,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "Linux TUN route management requires --tun-auto-route; loop exclusion, tproxy, gateway, and MITM are absent".into(),
+            "Linux TUN policy routes and effective-UID loop exclusion require --tun-auto-route; tproxy, gateway, and MITM are absent".into(),
         ],
     }
 }
@@ -793,7 +793,7 @@ fn general_key_classification(name: &str) -> Classification {
         }
         "bypass-tun" | "tun-excluded-routes" | "tun-included-routes" => classified(
             CapabilityStatus::Partial,
-            "applies to IPv4 policy routes only when run uses --tun-auto-route",
+            "applies to opt-in IPv4 policy routes with effective-UID loop exclusion under --tun-auto-route",
         ),
         "encrypted-dns-follow-outbound-mode"
         | "block-quic"

@@ -349,10 +349,13 @@ fn managed_rule_signatures(priority: u32) -> Vec<String> {
                 && numeric(rule.get("priority")).is_some_and(|value| value >= priority)
         })
         .map(|rule| {
+            let selector = match (numeric(rule.get("uid_start")), numeric(rule.get("uid_end"))) {
+                (Some(start), Some(end)) => format!("uid:{start}-{end}"),
+                _ => rule_destination(&rule),
+            };
             format!(
-                "{}:{}:{}",
+                "{}:{selector}:{}",
                 numeric(rule.get("priority")).unwrap(),
-                rule_destination(&rule),
                 table(rule.get("table")).unwrap()
             )
         })
@@ -362,12 +365,17 @@ fn managed_rule_signatures(priority: u32) -> Vec<String> {
 }
 
 fn expected_signatures(priority: u32, entries: &[(&str, u32)]) -> Vec<String> {
-    entries
-        .iter()
-        .enumerate()
-        .map(|(offset, (destination, lookup))| {
-            format!("{}:{destination}:{lookup}", priority + offset as u32)
-        })
+    // SAFETY: geteuid only reads the process credentials.
+    let uid = unsafe { libc::geteuid() };
+    std::iter::once(format!("{priority}:uid:{uid}-{uid}:254"))
+        .chain(
+            entries
+                .iter()
+                .enumerate()
+                .map(|(offset, (destination, lookup))| {
+                    format!("{}:{destination}:{lookup}", priority + 1 + offset as u32)
+                }),
+        )
         .collect()
 }
 
@@ -505,7 +513,7 @@ fn privileged_tun_routes_reload_rollback_and_crash_recovery() {
     wait_for_plan(&mut runtime, table_id, priority, &reloaded);
     let stable_revision = wait_for_revision(&runtime, 2);
 
-    let conflicting_priority = priority + 3;
+    let conflicting_priority = priority + 4;
     ip_ok(&[
         "-4",
         "rule",
