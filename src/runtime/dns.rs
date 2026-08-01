@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tracing::{debug, info, warn};
 
 const DEFAULT_TTL: Duration = Duration::from_secs(300);
@@ -32,6 +32,7 @@ const MAX_FAKE_IP_ENTRIES: usize = 65_536;
 const FAKE_IP_LEASE: Duration = Duration::from_secs(60 * 60);
 const FAKE_IP_RANGE_START: u32 = 0xC6_12_00_02; // 198.18.0.2
 const FAKE_IP_RANGE_END: u32 = 0xC6_13_FF_FF; // 198.19.255.255
+const MAX_HIJACK_INFLIGHT: usize = 256;
 
 /// Encrypted upstream endpoint.
 #[derive(Debug, Clone)]
@@ -831,14 +832,20 @@ async fn run_hijack_udp(bind: SocketAddr, resolver: Arc<DnsResolver>) -> Result<
             .await
             .with_context(|| format!("bind hijack-dns {bind}"))?,
     );
+    let permits = Arc::new(Semaphore::new(MAX_HIJACK_INFLIGHT));
     info!(%bind, "dns hijack listening (UDP)");
     let mut buf = [0u8; 1500];
     loop {
         let (n, peer) = sock.recv_from(&mut buf).await?;
+        let Some(permit) = try_hijack_permit(&permits) else {
+            debug!(%peer, "drop hijack DNS query at concurrency limit");
+            continue;
+        };
         let req = buf[..n].to_vec();
         let resolver = Arc::clone(&resolver);
         let sock = Arc::clone(&sock);
         tokio::spawn(async move {
+            let _permit = permit;
             match answer_query(&resolver, &req).await {
                 Ok(resp) => {
                     let _ = sock.send_to(&resp, peer).await;
@@ -847,6 +854,10 @@ async fn run_hijack_udp(bind: SocketAddr, resolver: Arc<DnsResolver>) -> Result<
             }
         });
     }
+}
+
+fn try_hijack_permit(permits: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+    Arc::clone(permits).try_acquire_owned().ok()
 }
 
 async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
@@ -1261,6 +1272,15 @@ mod tests {
         let b = parse_hijack_binds(Some("true"));
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].port(), 53);
+    }
+
+    #[test]
+    fn hijack_concurrency_slots_are_bounded_and_released() {
+        let permits = Arc::new(Semaphore::new(1));
+        let first = try_hijack_permit(&permits).unwrap();
+        assert!(try_hijack_permit(&permits).is_none());
+        drop(first);
+        assert!(try_hijack_permit(&permits).is_some());
     }
 
     #[test]
