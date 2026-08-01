@@ -5,6 +5,7 @@ mod brutal;
 mod compat;
 mod control;
 mod dns;
+mod effective;
 mod engine;
 mod gecko;
 mod general;
@@ -34,6 +35,12 @@ mod ws;
 pub use compat::{
     COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityStatus,
     CapabilitySummary, CompatReport, capability_registry, compat_report,
+};
+pub use effective::{
+    EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDns,
+    EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,
+    EffectivePolicyProvider, EffectiveProviders, EffectiveRule, EffectiveRuleProvider,
+    EffectiveRuntime, effective_config,
 };
 pub use engine::{RunOptions, run};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};

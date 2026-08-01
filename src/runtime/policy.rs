@@ -325,7 +325,7 @@ impl PolicyPathReport {
     }
 }
 
-fn group_def_from_parsed(
+pub(super) fn group_def_from_parsed(
     name: &str,
     g: &crate::profile::ParsedGroup,
     leaf_names: &[String],

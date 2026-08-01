@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
 use spike_core::runtime::{
-    CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, RunOptions,
-    run as runtime_run,
+    CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, EffectiveConfigOptions,
+    RunOptions, effective_config, run as runtime_run,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -65,6 +65,29 @@ enum Commands {
         /// How partial runtime capabilities affect diagnostics and the exit code
         #[arg(long, value_enum, default_value_t = CompatPartialPolicy::Ignore)]
         compat_partial: CompatPartialPolicy,
+    },
+    /// Print the redacted effective runtime configuration as JSON
+    Effective {
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Listen address (default 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        listen: String,
+        /// Mixed port override
+        #[arg(long)]
+        mixed_port: Option<u16>,
+        /// HTTP proxy port override
+        #[arg(long)]
+        http_port: Option<u16>,
+        /// SOCKS5 port override
+        #[arg(long)]
+        socks_port: Option<u16>,
+        /// Control API port override
+        #[arg(long)]
+        api_port: Option<u16>,
+        /// Select group member: `--select PROXY=HK` (repeatable)
+        #[arg(long = "select", value_name = "GROUP=MEMBER")]
+        selects: Vec<String>,
     },
     /// Run the headless proxy runtime using a profile
     Run {
@@ -251,6 +274,38 @@ fn run() -> Result<ExitCode> {
                 Ok(ExitCode::from(1))
             }
         }
+        Commands::Effective {
+            file,
+            listen,
+            mixed_port,
+            http_port,
+            socks_port,
+            api_port,
+            selects,
+        } => {
+            let profile = parse_file(
+                &file,
+                &ParseOptions {
+                    expand_includes: true,
+                    ..Default::default()
+                },
+            )
+            .with_context(|| format!("parse {}", file.display()))?;
+            let config = effective_config(
+                &profile,
+                &file,
+                &EffectiveConfigOptions {
+                    listen,
+                    mixed_port,
+                    http_port,
+                    socks_port,
+                    api_port,
+                    selects: parse_selects(selects)?,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&config)?);
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Run {
             file,
             listen,
@@ -261,13 +316,7 @@ fn run() -> Result<ExitCode> {
             selects,
         } => {
             // Tracing is initialised inside runtime after reading [General] loglevel.
-            let mut parsed_selects = Vec::new();
-            for s in selects {
-                let (g, m) = s
-                    .split_once('=')
-                    .with_context(|| format!("--select expects GROUP=MEMBER, got `{s}`"))?;
-                parsed_selects.push((g.trim().to_string(), m.trim().to_string()));
-            }
+            let parsed_selects = parse_selects(selects)?;
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(runtime_run(RunOptions {
@@ -374,6 +423,18 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn parse_selects(selects: Vec<String>) -> Result<Vec<(String, String)>> {
+    selects
+        .into_iter()
+        .map(|select| {
+            let (group, member) = select
+                .split_once('=')
+                .with_context(|| format!("--select expects GROUP=MEMBER, got `{select}`"))?;
+            Ok((group.trim().to_string(), member.trim().to_string()))
+        })
+        .collect()
 }
 
 fn emit_compat_diagnostics(

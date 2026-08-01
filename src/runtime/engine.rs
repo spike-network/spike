@@ -12,6 +12,8 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing::{error, info};
 
+pub(super) const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub profile: PathBuf,
@@ -148,7 +150,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
 
     let mut set = tokio::task::JoinSet::new();
-    let conn_sem = Arc::new(tokio::sync::Semaphore::new(4096));
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     for (listener, kind) in listeners {
         let state = Arc::clone(&state);
         let conn_log = Arc::clone(&conn_log);

@@ -1,0 +1,271 @@
+{
+  "schema_version": 1,
+  "profile": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
+  "listeners": [
+    {
+      "kind": "mixed",
+      "address": "127.0.0.1:6200",
+      "authentication": "none"
+    },
+    {
+      "kind": "http",
+      "address": "127.0.0.1:6202",
+      "authentication": "none"
+    },
+    {
+      "kind": "socks",
+      "address": "127.0.0.1:6205",
+      "authentication": "none"
+    },
+    {
+      "kind": "wifi-http",
+      "address": "0.0.0.0:6203",
+      "authentication": "basic"
+    },
+    {
+      "kind": "wifi-socks",
+      "address": "0.0.0.0:6204",
+      "authentication": "none"
+    },
+    {
+      "kind": "control-api",
+      "address": "127.0.0.1:6201",
+      "authentication": "password"
+    }
+  ],
+  "dns": {
+    "plain_servers": [
+      "1.1.1.1:53",
+      "8.8.8.8:53"
+    ],
+    "encrypted_servers": [
+      {
+        "kind": "doh",
+        "endpoint": "https://dns.example/%3Credacted%3E?%3Credacted%3E"
+      }
+    ],
+    "skip_certificate_verification": true,
+    "follow_outbound": false,
+    "read_etc_hosts": true,
+    "ipv6": false,
+    "static_hosts": {
+      "internal.example": [
+        "10.0.0.8"
+      ]
+    },
+    "domain_servers": {
+      "corp.example": [
+        "9.9.9.9:53"
+      ]
+    },
+    "always_real_ip": [
+      "*.internal.example"
+    ],
+    "fake_ip_enabled": true,
+    "hijack_listeners": [
+      "127.0.0.1:6253"
+    ]
+  },
+  "outbounds": [
+    {
+      "name": "Direct",
+      "type": "direct",
+      "runtime_status": "active",
+      "authentication": "none",
+      "parameters": {}
+    },
+    {
+      "name": "Http",
+      "type": "http",
+      "runtime_status": "partial",
+      "server": "proxy.example",
+      "port": 8080,
+      "authentication": "configured",
+      "parameters": {
+        "headers": "<redacted>",
+        "password": "<redacted>",
+        "username": "proxy-user"
+      }
+    },
+    {
+      "name": "SS",
+      "type": "ss",
+      "runtime_status": "partial",
+      "server": "ss.example",
+      "port": 8388,
+      "authentication": "configured",
+      "parameters": {
+        "encrypt-method": "chacha20-ietf-poly1305",
+        "password": "<redacted>"
+      }
+    },
+    {
+      "name": "Shell",
+      "type": "ssh",
+      "runtime_status": "parse-only",
+      "server": "shell.example",
+      "port": 22,
+      "authentication": "configured",
+      "parameters": {
+        "private-key": "<redacted>",
+        "username": "root"
+      }
+    },
+    {
+      "name": "Snell",
+      "type": "snell",
+      "runtime_status": "partial",
+      "server": "snell.example",
+      "port": 443,
+      "authentication": "configured",
+      "parameters": {
+        "psk": "<redacted>",
+        "version": "4"
+      }
+    },
+    {
+      "name": "Tuic",
+      "type": "tuic",
+      "runtime_status": "partial",
+      "server": "tuic.example",
+      "port": 443,
+      "authentication": "configured",
+      "parameters": {
+        "token": "<redacted>"
+      }
+    },
+    {
+      "name": "VMess",
+      "type": "vmess",
+      "runtime_status": "partial",
+      "server": "vmess.example",
+      "port": 443,
+      "authentication": "configured",
+      "parameters": {
+        "username": "<redacted>",
+        "vmess-aead": "true"
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Main",
+      "type": "select",
+      "members": [
+        "SS",
+        "Direct"
+      ],
+      "selected_member": "Direct",
+      "interval_ms": 600000,
+      "timeout_ms": 5000,
+      "tolerance_ms": 100,
+      "evaluate_before_use": false,
+      "persistent": false
+    }
+  ],
+  "rules": [
+    {
+      "index": 1,
+      "type": "DOMAIN",
+      "value": "inline.example",
+      "policy": "Main",
+      "flags": [],
+      "parameters": {},
+      "origin": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
+      "source": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
+      "line": 36
+    },
+    {
+      "index": 2,
+      "type": "DOMAIN-SUFFIX",
+      "value": "local.example",
+      "policy": "Main",
+      "flags": [],
+      "parameters": {},
+      "origin": "<workspace>/testdata/fixtures/synthetic/effective-rules.list",
+      "source": "<workspace>/testdata/fixtures/synthetic/effective-rules.list",
+      "line": 1
+    },
+    {
+      "index": 3,
+      "type": "RULE-SET",
+      "value": "https://rules.example/%3Credacted%3E",
+      "policy": "Main",
+      "flags": [],
+      "parameters": {},
+      "origin": "remote:https://rules.example/%3Credacted%3E",
+      "source": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
+      "line": 41
+    },
+    {
+      "index": 4,
+      "type": "FINAL",
+      "policy": "Direct",
+      "flags": [],
+      "parameters": {},
+      "origin": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
+      "source": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
+      "line": 42
+    }
+  ],
+  "providers": {
+    "policy": [
+      {
+        "group": "Main",
+        "source_kind": "remote",
+        "source": "https://provider.example/%3Credacted%3E?%3Credacted%3E",
+        "update_interval_ms": 3600000,
+        "name_prefix": "Remote-",
+        "modifier_configured": true,
+        "load": "startup-or-reload"
+      }
+    ],
+    "rules": [
+      {
+        "type": "RULE-SET",
+        "source_kind": "inline",
+        "source": "Inline",
+        "policy": "Main",
+        "load": "expanded"
+      },
+      {
+        "type": "RULE-SET",
+        "source_kind": "local",
+        "source": "effective-rules.list",
+        "policy": "Main",
+        "load": "expanded"
+      },
+      {
+        "type": "RULE-SET",
+        "source_kind": "remote",
+        "source": "https://rules.example/%3Credacted%3E",
+        "policy": "Main",
+        "load": "startup-or-reload"
+      }
+    ]
+  },
+  "runtime": {
+    "log_level": "info",
+    "ipv6": false,
+    "read_etc_hosts": true,
+    "max_connections": 4096,
+    "dial_timeout_ms": 10000,
+    "proxy_restricted_to_lan": false,
+    "gateway_restricted_to_lan": false,
+    "exclude_simple_hostnames": false,
+    "skip_proxy": [
+      "localhost",
+      "*.lan"
+    ],
+    "show_error_page": false,
+    "show_error_page_for_reject": false,
+    "full_header_mode": true,
+    "always_raw_tcp_hosts": [],
+    "always_raw_tcp_keywords": [],
+    "force_http_engine_hosts": [],
+    "proxy_test_url": "http://www.gstatic.com/%3Credacted%3E",
+    "test_timeout_ms": 5000,
+    "geoip_database": "https://geo.example/%3Credacted%3E?%3Credacted%3E",
+    "geoip_auto_update": true
+  }
+}

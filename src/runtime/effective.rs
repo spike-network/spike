@@ -1,0 +1,850 @@
+//! Stable, redacted view of the configuration consumed by the runtime.
+
+use crate::profile::{
+    BUILTIN_RULESETS, Entry, ExpandOptions, Profile, Severity, expand_profile_rules,
+    parse_group_body, parse_proxy_body, parse_rule_line,
+};
+use crate::runtime::compat::{CapabilityCategory, CapabilityStatus, capability_registry};
+use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
+use crate::runtime::general::{GeneralSettings, HostList, LogLevel, SkipPattern};
+use crate::runtime::listen::ListenPlan;
+use crate::runtime::policy::{GroupDef, GroupKind, group_def_from_parsed};
+use crate::runtime::{engine, outbound, remote_cache};
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
+use std::path::Path;
+
+pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 1;
+const REDACTED: &str = "<redacted>";
+
+#[derive(Debug, Clone)]
+pub struct EffectiveConfigOptions {
+    pub listen: String,
+    pub mixed_port: Option<u16>,
+    pub http_port: Option<u16>,
+    pub socks_port: Option<u16>,
+    pub api_port: Option<u16>,
+    pub selects: Vec<(String, String)>,
+}
+
+impl Default for EffectiveConfigOptions {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1".into(),
+            mixed_port: None,
+            http_port: None,
+            socks_port: None,
+            api_port: None,
+            selects: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveConfig {
+    pub schema_version: u32,
+    pub profile: String,
+    pub listeners: Vec<EffectiveListener>,
+    pub dns: EffectiveDns,
+    pub outbounds: Vec<EffectiveOutbound>,
+    pub groups: Vec<EffectiveGroup>,
+    pub rules: Vec<EffectiveRule>,
+    pub providers: EffectiveProviders,
+    pub runtime: EffectiveRuntime,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveListener {
+    pub kind: String,
+    pub address: String,
+    pub authentication: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveDns {
+    pub plain_servers: Vec<String>,
+    pub encrypted_servers: Vec<EffectiveEncryptedDns>,
+    pub skip_certificate_verification: bool,
+    pub follow_outbound: bool,
+    pub read_etc_hosts: bool,
+    pub ipv6: bool,
+    pub static_hosts: BTreeMap<String, Vec<String>>,
+    pub domain_servers: BTreeMap<String, Vec<String>>,
+    pub always_real_ip: Vec<String>,
+    pub fake_ip_enabled: bool,
+    pub hijack_listeners: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveEncryptedDns {
+    pub kind: String,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveOutbound {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub runtime_status: CapabilityStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub authentication: String,
+    pub parameters: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveGroup {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub members: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_member: Option<String>,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub tolerance_ms: u64,
+    pub evaluate_before_use: bool,
+    pub persistent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveRule {
+    pub index: usize,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    pub flags: Vec<String>,
+    pub parameters: BTreeMap<String, String>,
+    pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveProviders {
+    pub policy: Vec<EffectivePolicyProvider>,
+    pub rules: Vec<EffectiveRuleProvider>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectivePolicyProvider {
+    pub group: String,
+    pub source_kind: String,
+    pub source: String,
+    pub update_interval_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_prefix: Option<String>,
+    pub modifier_configured: bool,
+    pub load: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveRuleProvider {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub source_kind: String,
+    pub source: String,
+    pub policy: String,
+    pub load: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveRuntime {
+    pub log_level: String,
+    pub ipv6: bool,
+    pub read_etc_hosts: bool,
+    pub max_connections: usize,
+    pub dial_timeout_ms: u64,
+    pub proxy_restricted_to_lan: bool,
+    pub gateway_restricted_to_lan: bool,
+    pub exclude_simple_hostnames: bool,
+    pub skip_proxy: Vec<String>,
+    pub show_error_page: bool,
+    pub show_error_page_for_reject: bool,
+    pub full_header_mode: bool,
+    pub always_raw_tcp_hosts: Vec<String>,
+    pub always_raw_tcp_keywords: Vec<String>,
+    pub force_http_engine_hosts: Vec<String>,
+    pub proxy_test_url: String,
+    pub test_timeout_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geoip_database: Option<String>,
+    pub geoip_auto_update: bool,
+}
+
+pub fn effective_config(
+    profile: &Profile,
+    path: &Path,
+    options: &EffectiveConfigOptions,
+) -> Result<EffectiveConfig> {
+    let general = GeneralSettings::from_profile(profile);
+    let plan = ListenPlan::from_profile_and_cli(
+        profile,
+        &options.listen,
+        options.mixed_port,
+        options.http_port,
+        options.socks_port,
+        options.api_port,
+    );
+    let dns = DnsConfig::from_general(profile, &general);
+    let groups = compile_groups(profile)?;
+    validate_selections(&groups, &options.selects)?;
+    let rule_report = expand_rules(profile, path)?;
+
+    Ok(EffectiveConfig {
+        schema_version: EFFECTIVE_CONFIG_SCHEMA_VERSION,
+        profile: path.display().to_string(),
+        listeners: effective_listeners(&plan),
+        dns: effective_dns(&dns),
+        outbounds: effective_outbounds(profile)?,
+        groups: effective_groups(&groups, &options.selects),
+        rules: effective_rules(&rule_report),
+        providers: EffectiveProviders {
+            policy: effective_policy_providers(&groups),
+            rules: effective_rule_providers(profile),
+        },
+        runtime: effective_runtime(&general),
+    })
+}
+
+fn effective_listeners(plan: &ListenPlan) -> Vec<EffectiveListener> {
+    let mut listeners: Vec<_> = plan
+        .data_addrs()
+        .into_iter()
+        .map(|(address, kind)| EffectiveListener {
+            kind: kind.into(),
+            address: address.to_string(),
+            authentication: if kind == "wifi-http" && plan.wifi_http_auth.is_some() {
+                "basic"
+            } else {
+                "none"
+            }
+            .into(),
+        })
+        .collect();
+    if let Some(port) = plan.api_port {
+        listeners.push(EffectiveListener {
+            kind: "control-api".into(),
+            address: format_host_port(&plan.api_host, port),
+            authentication: if plan.api_password.is_some() {
+                "password"
+            } else {
+                "none"
+            }
+            .into(),
+        });
+    }
+    listeners
+}
+
+fn effective_dns(config: &DnsConfig) -> EffectiveDns {
+    let mut plain_servers: Vec<_> = config.servers.iter().map(ToString::to_string).collect();
+    plain_servers.sort();
+    let encrypted_servers = config
+        .encrypted
+        .iter()
+        .map(|server| match server {
+            EncryptedUpstream::Doh { url } => EffectiveEncryptedDns {
+                kind: "doh".into(),
+                endpoint: redact_url(url),
+            },
+            EncryptedUpstream::Dot { addr, sni } => EffectiveEncryptedDns {
+                kind: "dot".into(),
+                endpoint: format!(
+                    "tls://{}",
+                    format_host_port(&redact_endpoint(sni), addr.port())
+                ),
+            },
+        })
+        .collect();
+    let static_hosts = config
+        .static_hosts
+        .iter()
+        .map(|(host, addresses)| {
+            let mut addresses: Vec<_> = addresses.iter().map(ToString::to_string).collect();
+            addresses.sort();
+            (host.clone(), addresses)
+        })
+        .collect();
+    let domain_servers = config
+        .domain_servers
+        .iter()
+        .map(|(host, servers)| {
+            let mut servers: Vec<_> = servers.iter().map(ToString::to_string).collect();
+            servers.sort();
+            (host.clone(), servers)
+        })
+        .collect();
+    let mut hijack_listeners: Vec<_> = config
+        .hijack_binds
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    hijack_listeners.sort();
+
+    EffectiveDns {
+        plain_servers,
+        encrypted_servers,
+        skip_certificate_verification: config.skip_cert_verify,
+        follow_outbound: config.follow_outbound,
+        read_etc_hosts: config.read_etc_hosts,
+        ipv6: config.ipv6,
+        static_hosts,
+        domain_servers,
+        always_real_ip: host_list_strings(&config.always_real_ip),
+        fake_ip_enabled: config.fake_ip_enabled,
+        hijack_listeners,
+    }
+}
+
+fn effective_outbounds(profile: &Profile) -> Result<Vec<EffectiveOutbound>> {
+    let statuses: HashMap<String, CapabilityStatus> = capability_registry(profile)
+        .into_iter()
+        .filter(|finding| finding.category == CapabilityCategory::ProxyType)
+        .filter_map(|finding| finding.subject.map(|subject| (subject, finding.status)))
+        .collect();
+    let mut outbounds = Vec::new();
+    for section in profile.sections_named("Proxy") {
+        for entry in &section.entries {
+            let Entry::Named { name, body, .. } = entry else {
+                continue;
+            };
+            let parsed = parse_proxy_body(body)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("proxy `{name}`"))?;
+            let mut parameters = BTreeMap::new();
+            let mut has_credentials = false;
+            if let Some(username) = parsed.positional.first() {
+                let username = redact_parameter("username", username);
+                has_credentials |= username == REDACTED;
+                parameters.insert("username".into(), username);
+            }
+            if parsed.positional.len() > 1 {
+                parameters.insert("password".into(), REDACTED.into());
+                has_credentials = true;
+            }
+            if parsed.positional.len() > 2 {
+                parameters.insert("additional-positional".into(), REDACTED.into());
+                has_credentials = true;
+            }
+            for (key, value) in parsed.params {
+                let key = key.to_ascii_lowercase();
+                if is_sensitive_value(&key, &value) {
+                    has_credentials = true;
+                }
+                parameters.insert(key.clone(), redact_parameter(&key, &value));
+            }
+            outbounds.push(EffectiveOutbound {
+                name: name.clone(),
+                type_name: parsed.type_name.to_ascii_lowercase(),
+                runtime_status: statuses
+                    .get(name)
+                    .copied()
+                    .unwrap_or(CapabilityStatus::Unsupported),
+                server: parsed.server.map(|server| redact_endpoint(&server)),
+                port: parsed.port,
+                authentication: if has_credentials {
+                    "configured"
+                } else {
+                    "none"
+                }
+                .into(),
+                parameters,
+            });
+        }
+    }
+    outbounds.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(outbounds)
+}
+
+fn compile_groups(profile: &Profile) -> Result<HashMap<String, GroupDef>> {
+    let leaf_names: Vec<_> = profile.proxy_names().into_keys().collect();
+    let mut groups = HashMap::new();
+    for section in profile.sections_named("Proxy Group") {
+        for entry in &section.entries {
+            let Entry::Named { name, body, .. } = entry else {
+                continue;
+            };
+            let parsed = parse_group_body(body)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("proxy group `{name}`"))?;
+            let group = group_def_from_parsed(name, &parsed, &leaf_names, &groups)?;
+            groups.insert(name.clone(), group);
+        }
+    }
+    Ok(groups)
+}
+
+fn validate_selections(
+    groups: &HashMap<String, GroupDef>,
+    selections: &[(String, String)],
+) -> Result<()> {
+    for (group_name, member) in selections {
+        let group = groups
+            .values()
+            .find(|group| group.name.eq_ignore_ascii_case(group_name))
+            .with_context(|| format!("unknown group `{group_name}`"))?;
+        if !group
+            .members
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(member))
+            && !group
+                .default_member
+                .as_ref()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(member))
+        {
+            bail!("`{member}` is not a member of group `{group_name}`");
+        }
+    }
+    Ok(())
+}
+
+fn effective_groups(
+    groups: &HashMap<String, GroupDef>,
+    selections: &[(String, String)],
+) -> Vec<EffectiveGroup> {
+    let mut groups: Vec<_> = groups
+        .values()
+        .map(|group| {
+            let override_member = selections
+                .iter()
+                .rev()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&group.name))
+                .map(|(_, member)| member.clone());
+            let selected_member = match group.kind {
+                GroupKind::Select | GroupKind::Other | GroupKind::UrlTest => override_member
+                    .or_else(|| group.default_member.clone())
+                    .or_else(|| group.members.first().cloned()),
+                GroupKind::Fallback | GroupKind::LoadBalance => group.members.first().cloned(),
+            };
+            EffectiveGroup {
+                name: group.name.clone(),
+                type_name: group_kind_name(group.kind).into(),
+                members: group.members.clone(),
+                selected_member,
+                interval_ms: duration_ms(group.interval),
+                timeout_ms: duration_ms(group.timeout),
+                tolerance_ms: group.tolerance_ms,
+                evaluate_before_use: group.evaluate_before_use,
+                persistent: group.persistent,
+                test_url: group.test_url.as_deref().map(redact_if_url),
+            }
+        })
+        .collect();
+    groups.sort_by(|left, right| left.name.cmp(&right.name));
+    groups
+}
+
+fn expand_rules(profile: &Profile, path: &Path) -> Result<crate::profile::ExpandReport> {
+    let base_dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let report = expand_profile_rules(
+        profile,
+        &ExpandOptions {
+            base_dir: base_dir.to_path_buf(),
+            expand_local: true,
+            max_depth: 16,
+            remote_texts: HashMap::new(),
+        },
+    );
+    let remote_redactions: Vec<_> = report
+        .remote_refs
+        .iter()
+        .map(|url| (url.as_str(), redact_url(url)))
+        .collect();
+    let errors: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| {
+            let mut message = diagnostic.message.clone();
+            for (raw, redacted) in &remote_redactions {
+                message = message.replace(raw, redacted);
+            }
+            message
+        })
+        .collect();
+    if !errors.is_empty() {
+        bail!("effective rule expansion failed: {}", errors.join("; "));
+    }
+    Ok(report)
+}
+
+fn effective_rules(report: &crate::profile::ExpandReport) -> Vec<EffectiveRule> {
+    report
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(index, expanded)| {
+            let rule = &expanded.rule;
+            let mut parameters = BTreeMap::new();
+            for (key, value) in &rule.params {
+                let key = key.to_ascii_lowercase();
+                parameters.insert(key.clone(), redact_parameter(&key, value));
+            }
+            EffectiveRule {
+                index: index + 1,
+                type_name: rule.rtype.to_ascii_uppercase(),
+                value: rule
+                    .value
+                    .as_deref()
+                    .map(|value| redact_rule_value(&rule.rtype, value)),
+                policy: rule.policy.clone(),
+                flags: rule.flags.clone(),
+                parameters,
+                origin: redact_origin(&expanded.origin),
+                source: expanded.file.as_ref().map(display_path),
+                line: expanded.line,
+            }
+        })
+        .collect()
+}
+
+fn effective_policy_providers(groups: &HashMap<String, GroupDef>) -> Vec<EffectivePolicyProvider> {
+    let mut providers: Vec<_> = groups
+        .values()
+        .filter_map(|group| {
+            let source = group.policy_path.as_deref()?;
+            Some(EffectivePolicyProvider {
+                group: group.name.clone(),
+                source_kind: if remote_cache::looks_like_url(source) {
+                    "remote"
+                } else {
+                    "local"
+                }
+                .into(),
+                source: redact_if_url(source),
+                update_interval_ms: duration_ms(group.policy_path_update_interval),
+                filter: group.policy_regex_filter.clone(),
+                name_prefix: group.external_policy_name_prefix.clone(),
+                modifier_configured: group.external_policy_modifier.is_some(),
+                load: "startup-or-reload".into(),
+            })
+        })
+        .collect();
+    providers.sort_by(|left, right| left.group.cmp(&right.group));
+    providers
+}
+
+fn effective_rule_providers(profile: &Profile) -> Vec<EffectiveRuleProvider> {
+    let inline_names: BTreeSet<_> = profile
+        .sections_named("Ruleset")
+        .filter_map(|section| section.arg.as_deref())
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut providers = Vec::new();
+    for section in profile.sections_named("Rule") {
+        for entry in &section.entries {
+            let Entry::List { value, .. } = entry else {
+                continue;
+            };
+            let Ok(rule) = parse_rule_line(value) else {
+                continue;
+            };
+            if !matches!(
+                rule.rtype.to_ascii_uppercase().as_str(),
+                "RULE-SET" | "DOMAIN-SET"
+            ) {
+                continue;
+            }
+            let Some(source) = rule.value else {
+                continue;
+            };
+            let (source_kind, load) = if remote_cache::looks_like_url(&source) {
+                ("remote", "startup-or-reload")
+            } else if BUILTIN_RULESETS
+                .iter()
+                .any(|builtin| builtin.eq_ignore_ascii_case(&source))
+            {
+                ("builtin", "builtin")
+            } else if inline_names.contains(&source.to_ascii_lowercase()) {
+                ("inline", "expanded")
+            } else {
+                ("local", "expanded")
+            };
+            providers.push(EffectiveRuleProvider {
+                type_name: rule.rtype.to_ascii_uppercase(),
+                source_kind: source_kind.into(),
+                source: redact_if_url(&source),
+                policy: rule.policy.unwrap_or_default(),
+                load: load.into(),
+            });
+        }
+    }
+    providers
+}
+
+fn effective_runtime(general: &GeneralSettings) -> EffectiveRuntime {
+    let dial = outbound::DialOptions::default();
+    EffectiveRuntime {
+        log_level: log_level_name(general.loglevel).into(),
+        ipv6: general.ipv6,
+        read_etc_hosts: general.read_etc_hosts,
+        max_connections: engine::MAX_CONCURRENT_CONNECTIONS,
+        dial_timeout_ms: duration_ms(dial.timeout),
+        proxy_restricted_to_lan: general.proxy_restricted_to_lan,
+        gateway_restricted_to_lan: general.gateway_restricted_to_lan,
+        exclude_simple_hostnames: general.exclude_simple_hostnames,
+        skip_proxy: general.skip_proxy.iter().map(skip_pattern_string).collect(),
+        show_error_page: general.show_error_page,
+        show_error_page_for_reject: general.show_error_page_for_reject,
+        full_header_mode: general.full_header_mode,
+        always_raw_tcp_hosts: host_list_strings(&general.always_raw_tcp_hosts),
+        always_raw_tcp_keywords: general.always_raw_tcp_keywords.clone(),
+        force_http_engine_hosts: host_list_strings(&general.force_http_engine_hosts),
+        proxy_test_url: redact_if_url(general.effective_proxy_test_url()),
+        test_timeout_ms: duration_ms(general.test_timeout),
+        geoip_database: general.geoip_maxmind_url.as_deref().map(redact_if_url),
+        geoip_auto_update: !general.disable_geoip_db_auto_update,
+    }
+}
+
+fn group_kind_name(kind: GroupKind) -> &'static str {
+    match kind {
+        GroupKind::Select => "select",
+        GroupKind::UrlTest => "url-test",
+        GroupKind::Fallback => "fallback",
+        GroupKind::LoadBalance => "load-balance",
+        GroupKind::Other => "other",
+    }
+}
+
+fn log_level_name(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Verbose => "verbose",
+        LogLevel::Info => "info",
+        LogLevel::Notify => "notify",
+        LogLevel::Warning => "warning",
+    }
+}
+
+fn host_list_strings(list: &HostList) -> Vec<String> {
+    list.entries
+        .iter()
+        .map(|entry| {
+            let mut value = skip_pattern_string(&entry.pattern);
+            if entry.exclude {
+                value.insert(0, '-');
+            }
+            if let Some(port) = entry.port {
+                value = if value.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
+                    format!("[{value}]:{port}")
+                } else {
+                    format!("{value}:{port}")
+                };
+            }
+            value
+        })
+        .collect()
+}
+
+fn skip_pattern_string(pattern: &SkipPattern) -> String {
+    match pattern {
+        SkipPattern::Exact(value) => value.clone(),
+        SkipPattern::DomainSuffix(value) => format!("*.{value}"),
+        SkipPattern::Cidr { addr, prefix } => format!("{addr}/{prefix}"),
+        SkipPattern::Ip(value) => value.to_string(),
+    }
+}
+
+fn redact_parameter(key: &str, value: &str) -> String {
+    if is_sensitive_value(key, value) {
+        REDACTED.into()
+    } else {
+        redact_if_url(value)
+    }
+}
+
+fn is_sensitive_value(key: &str, value: &str) -> bool {
+    is_sensitive_key(key) || looks_like_uuid(value) || contains_inline_secret(value)
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace('_', "-");
+    key.contains("password")
+        || key == "psk"
+        || key.ends_with("-psk")
+        || key.contains("token")
+        || key.contains("private-key")
+        || key.contains("secret")
+        || key == "uuid"
+        || key.contains("headers")
+        || key.contains("authorization")
+        || key.contains("cookie")
+        || key == "args"
+        || key.ends_with("-auth")
+}
+
+fn contains_inline_secret(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    [
+        "token=",
+        "password=",
+        "passwd=",
+        "psk=",
+        "private-key=",
+        "authorization:",
+        "bearer ",
+        "cookie:",
+    ]
+    .iter()
+    .any(|marker| value.contains(marker))
+}
+
+fn looks_like_uuid(value: &str) -> bool {
+    let value = value.trim();
+    value.len() == 36
+        && value.as_bytes().get(8) == Some(&b'-')
+        && value.as_bytes().get(13) == Some(&b'-')
+        && value.as_bytes().get(18) == Some(&b'-')
+        && value.as_bytes().get(23) == Some(&b'-')
+        && value
+            .chars()
+            .all(|character| character == '-' || character.is_ascii_hexdigit())
+}
+
+fn redact_rule_value(rule_type: &str, value: &str) -> String {
+    if rule_type.eq_ignore_ascii_case("URL-REGEX")
+        || contains_inline_secret(value)
+        || looks_like_uuid(value)
+    {
+        REDACTED.into()
+    } else {
+        redact_if_url(value)
+    }
+}
+
+fn redact_endpoint(value: &str) -> String {
+    if value.contains('@') || contains_inline_secret(value) || looks_like_uuid(value) {
+        REDACTED.into()
+    } else {
+        redact_if_url(value)
+    }
+}
+
+fn redact_if_url(value: &str) -> String {
+    if remote_cache::looks_like_url(value) {
+        redact_url(value)
+    } else {
+        value.to_string()
+    }
+}
+
+fn redact_url(value: &str) -> String {
+    remote_cache::redact_remote_url(value)
+}
+
+fn redact_origin(origin: &str) -> String {
+    origin
+        .strip_prefix("remote:")
+        .map(|url| format!("remote:{}", redact_url(url)))
+        .unwrap_or_else(|| origin.to_string())
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let host = host.trim_matches(['[', ']']);
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn duration_ms(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn display_path(path: impl AsRef<Path>) -> String {
+    path.as_ref().display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_file};
+    use std::path::PathBuf;
+
+    #[test]
+    fn sensitive_keys_are_redacted() {
+        for key in [
+            "password",
+            "shadow-tls-password",
+            "psk",
+            "token",
+            "private-key",
+            "uuid",
+            "ws-headers",
+            "args",
+        ] {
+            assert_eq!(redact_parameter(key, "top-secret"), REDACTED);
+        }
+        assert_eq!(
+            redact_parameter("username", "0233d11c-15a4-47d3-ade3-48ffca0ce119"),
+            REDACTED
+        );
+        assert_eq!(
+            redact_parameter("ws-path", "/socket?token=top-secret"),
+            REDACTED
+        );
+    }
+
+    #[test]
+    fn effective_configuration_matches_redacted_snapshot() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/fixtures/synthetic/effective-config.conf");
+        let profile = parse_file(&fixture, &ParseOptions::default()).unwrap();
+        let config = effective_config(
+            &profile,
+            &fixture,
+            &EffectiveConfigOptions {
+                selects: vec![("Main".into(), "Direct".into())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let actual = serde_json::to_string_pretty(&config).unwrap();
+        for secret in [
+            "control-secret",
+            "wifi-secret",
+            "dns-user",
+            "dns-password",
+            "dns-token",
+            "geoip-token",
+            "positional-secret",
+            "ss-secret",
+            "snell-secret",
+            "tuic-secret",
+            "private-secret",
+            "header-secret",
+            "0233d11c-15a4-47d3-ade3-48ffca0ce119",
+            "provider-password",
+            "provider-token",
+            "modifier-secret",
+            "rules-password",
+            "rules-token",
+        ] {
+            assert!(!actual.contains(secret), "effective JSON leaked `{secret}`");
+        }
+        assert!(actual.contains(REDACTED));
+
+        let normalized = actual.replace(env!("CARGO_MANIFEST_DIR"), "<workspace>");
+        let expected = include_str!("../../testdata/snapshots/effective-config.json").trim();
+        assert_eq!(normalized, expected);
+    }
+}
