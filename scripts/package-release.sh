@@ -79,6 +79,7 @@ install -m 0644 \
   "${project_root}/docs/surge-compatibility.md" \
   "${project_root}/docs/protocol-maturity.md" \
   "${project_root}/docs/container.md" \
+  "${project_root}/docs/linux-capture.md" \
   "${project_root}/docs/release.md" \
   "${project_root}/docs/systemd.md" \
   "${package_dir}/docs/"

@@ -4,14 +4,14 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Profile, Severity, ValidateOptions, validate};
 use spike_core::runtime::{
-    CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, ControlApiClient,
-    ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections, ControlDnsFlush,
-    ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest, ControlGroups,
-    ControlReload, ControlStatus, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
-    DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-    DirectoryOverrides, DoctorOptions, DoctorReport, EffectiveConfigOptions, LogFormat, ProxyAuth,
-    RunOptions, RuntimeDirectories, RuntimeLimits, doctor, effective_config,
-    load_profile_with_cache, run as runtime_run,
+    CapabilityCategory, CapabilityFinding, CapabilityStatus, CapturePlanReport, CompatReport,
+    ControlApiClient, ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections,
+    ControlDnsFlush, ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
+    ControlGroups, ControlReload, ControlStatus, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
+    DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides, DoctorOptions, DoctorReport,
+    EffectiveConfigOptions, LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits,
+    doctor, effective_config, load_profile_with_cache, run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -104,6 +104,14 @@ enum Commands {
         /// How partial runtime capabilities affect diagnostics and the exit code
         #[arg(long, value_enum, default_value_t = CompatPartialPolicy::Ignore)]
         compat_partial: CompatPartialPolicy,
+    },
+    /// Compile Profile TUN and gateway settings without changing the host
+    CapturePlan {
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Print the stable capture-plan report as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Diagnose local prerequisites for a Linux runtime deployment
     Doctor {
@@ -660,6 +668,34 @@ fn run() -> Result<ExitCode> {
                 Ok(ExitCode::from(1))
             }
         }
+        Commands::CapturePlan { file, json } => {
+            directories.validate_for_profile(&file)?;
+            let profile = match load_profile_sync(
+                &file,
+                &ParseOptions {
+                    expand_includes: true,
+                    ..Default::default()
+                },
+                &directories.cache_dir,
+            ) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    eprintln!("{}: parse error: {error}", file.display());
+                    return Ok(ExitCode::from(1));
+                }
+            };
+            let report = CapturePlanReport::compile(&profile);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_capture_plan_report(&report);
+            }
+            Ok(if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
         Commands::Doctor {
             file,
             listen,
@@ -1008,6 +1044,24 @@ fn print_doctor_report(report: &DoctorReport) {
         for remediation in &check.remediation {
             println!("  fix: {remediation}");
         }
+    }
+}
+
+fn print_capture_plan_report(report: &CapturePlanReport) {
+    if let Some(plan) = &report.plan {
+        println!("capture-plan: OK");
+        for detail in plan.summary_lines() {
+            println!("  {detail}");
+        }
+        return;
+    }
+
+    println!("capture-plan: FAILED ({} error(s))", report.issues.len());
+    for issue in &report.issues {
+        println!(
+            "[ERROR] {} line {} value={}: {}",
+            issue.key, issue.line, issue.value, issue.message
+        );
     }
 }
 

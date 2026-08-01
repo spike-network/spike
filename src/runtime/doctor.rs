@@ -1,6 +1,7 @@
 //! Read-only diagnostics for Linux headless deployments.
 
 use crate::profile::{Entry, ParseOptions, Profile, ValidateOptions, parse_str, validate};
+use crate::runtime::capture::CapturePlanReport;
 use crate::runtime::compat::compat_report;
 use crate::runtime::directories::{RuntimeDirectories, probe_writable_directory};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
@@ -15,7 +16,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 
 /// Version of the machine-readable `spike doctor --json` contract.
-pub const DOCTOR_SCHEMA_VERSION: u32 = 1;
+pub const DOCTOR_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct DoctorOptions {
@@ -116,6 +117,8 @@ pub struct DoctorReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     pub gateway: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_plan: Option<CapturePlanReport>,
     pub summary: DoctorSummary,
     pub checks: Vec<DoctorCheck>,
 }
@@ -131,6 +134,7 @@ pub async fn doctor(options: DoctorOptions) -> DoctorReport {
         &mut checks,
     );
     let loaded_profile = load_and_check_profile(&options, profile_separated, &mut checks).await;
+    let profile_available = options.profile.is_none() || loaded_profile.is_some();
     let fallback = minimal_profile();
     let profile = loaded_profile.as_ref().unwrap_or(&fallback);
     let general = GeneralSettings::from_profile(profile);
@@ -143,6 +147,7 @@ pub async fn doctor(options: DoctorOptions) -> DoctorReport {
         options.socks_port,
         options.api_port,
     );
+    let capture_plan = check_capture_plan(profile, profile_available, &options, &mut checks);
 
     let privileged_ports = check_ports(&plan, &dns, &mut checks);
     check_dns(&general, &dns, &options, &mut checks);
@@ -164,9 +169,78 @@ pub async fn doctor(options: DoctorOptions) -> DoctorReport {
             .as_ref()
             .map(|path| path.display().to_string()),
         gateway: options.gateway,
+        capture_plan,
         summary,
         checks,
     }
+}
+
+fn check_capture_plan(
+    profile: &Profile,
+    profile_available: bool,
+    options: &DoctorOptions,
+    checks: &mut Vec<DoctorCheck>,
+) -> Option<CapturePlanReport> {
+    if !options.gateway {
+        checks.push(DoctorCheck::new(
+            "linux.capture-plan",
+            "linux",
+            DoctorStatus::Skipped,
+            "capture-plan compilation was not requested",
+        ));
+        return None;
+    }
+    if !profile_available {
+        checks.push(DoctorCheck::new(
+            "linux.capture-plan",
+            "linux",
+            DoctorStatus::Skipped,
+            "capture-plan compilation skipped because Profile loading failed",
+        ));
+        return None;
+    }
+
+    let report = CapturePlanReport::compile(profile);
+    if let Some(plan) = &report.plan {
+        checks.push(
+            DoctorCheck::new(
+                "linux.capture-plan",
+                "linux",
+                DoctorStatus::Pass,
+                "TUN and gateway settings compile into a valid dry-run plan",
+            )
+            .details(plan.summary_lines()),
+        );
+    } else {
+        let details = report.issues.iter().map(|issue| {
+            format!(
+                "{} line {} value={}: {}",
+                issue.key, issue.line, issue.value, issue.message
+            )
+        });
+        let mut remediation = vec![
+            "use IP addresses or CIDR prefixes in tun-included-routes, tun-excluded-routes, and bypass-tun"
+                .into(),
+            "remove exact prefixes that occur in both included and excluded route lists".into(),
+        ];
+        if let Some(path) = &options.profile {
+            remediation.push(format!("spike capture-plan -f {}", shell_quote(path)));
+        }
+        checks.push(
+            DoctorCheck::new(
+                "linux.capture-plan",
+                "linux",
+                DoctorStatus::Fail,
+                format!(
+                    "TUN and gateway settings contain {} capture-plan error(s)",
+                    report.issues.len()
+                ),
+            )
+            .details(details)
+            .remediation(remediation),
+        );
+    }
+    Some(report)
 }
 
 fn check_platform(gateway: bool) -> DoctorCheck {

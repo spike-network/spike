@@ -80,7 +80,7 @@ fn doctor_json_has_stable_checks_and_actionable_concerns() {
     );
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["schema_version"], 2);
     assert_eq!(report["ok"], true);
     assert_eq!(report["gateway"], false);
     let checks = report["checks"].as_array().unwrap();
@@ -101,6 +101,7 @@ fn doctor_json_has_stable_checks_and_actionable_concerns() {
         "certificate.trust-roots",
         "certificate.verification",
         "api.security",
+        "linux.capture-plan",
         "linux.tun",
         "linux.cap-net-bind-service",
         "linux.cap-net-admin",

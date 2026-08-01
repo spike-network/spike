@@ -63,6 +63,7 @@ fn packager_emits_deterministic_self_describing_archives() {
         "VERSION",
         "docs/surge-compatibility.md",
         "docs/protocol-maturity.md",
+        "docs/linux-capture.md",
         "docs/release.md",
         "docs/systemd.md",
         "packaging/systemd/spike.service",

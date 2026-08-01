@@ -3,6 +3,7 @@
 mod anytls;
 mod auth;
 mod brutal;
+mod capture;
 mod compat;
 mod control;
 mod control_client;
@@ -41,6 +42,10 @@ mod vmess;
 mod ws;
 
 pub use auth::ProxyAuth;
+pub use capture::{
+    CAPTURE_PLAN_SCHEMA_VERSION, CaptureGatewayPlan, CaptureIpv4Plan, CaptureIpv6Mode,
+    CaptureIpv6Plan, CaptureNetworkScope, CapturePlan, CapturePlanIssue, CapturePlanReport,
+};
 pub use compat::{
     COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,
     CapabilityStatus, CapabilitySummary, CompatReport, capability_inventory, capability_registry,
