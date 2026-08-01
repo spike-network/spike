@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
-use std::net::{Ipv4Addr, TcpStream};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -9,6 +10,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 struct ChildGuard {
     child: Child,
     profile: PathBuf,
+}
+
+impl ChildGuard {
+    fn read_logs(&mut self) -> String {
+        let mut logs = String::new();
+        self.child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut logs)
+            .unwrap();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut logs)
+            .unwrap();
+        logs
+    }
 }
 
 impl Drop for ChildGuard {
@@ -36,7 +56,7 @@ fn temp_profile() -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::write(&path, "[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n").unwrap();
+    std::fs::write(&path, "[General]\nloglevel = info\n[Rule]\nFINAL,DIRECT\n").unwrap();
     path
 }
 
@@ -53,8 +73,8 @@ fn start_runtime(port: u16) -> ChildGuard {
             &port.to_string(),
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     ChildGuard { child, profile }
@@ -122,6 +142,41 @@ fn wait_for_listener_to_close(port: u16) {
     }
 }
 
+fn open_connect_tunnel(proxy_port: u16, target_port: u16) -> TcpStream {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        stream,
+        "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+    )
+    .unwrap();
+
+    let mut response = Vec::new();
+    let mut buf = [0u8; 256];
+    while !response.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = stream.read(&mut buf).unwrap();
+        assert!(read > 0, "proxy closed before the CONNECT response");
+        response.extend_from_slice(&buf[..read]);
+    }
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "CONNECT failed: {}",
+        String::from_utf8_lossy(&response)
+    );
+    stream
+}
+
+fn assert_drain_counts_logged(logs: &str) {
+    assert!(
+        logs.contains("shutdown connection drain complete"),
+        "missing drain completion log:\n{logs}"
+    );
+    assert!(logs.contains("drained="), "missing drained count:\n{logs}");
+    assert!(logs.contains("aborted="), "missing aborted count:\n{logs}");
+}
+
 #[test]
 fn unix_signals_reload_or_shutdown_as_documented() {
     let sigint_port = reserve_port();
@@ -131,6 +186,8 @@ fn unix_signals_reload_or_shutdown_as_documented() {
     let status = wait_for_exit(&mut sigint_runtime.child);
     assert!(status.success(), "SIGINT exit was not successful: {status}");
     wait_for_listener_to_close(sigint_port);
+    let logs = sigint_runtime.read_logs();
+    assert_drain_counts_logged(&logs);
 
     let sigterm_port = reserve_port();
     let mut sigterm_runtime = start_runtime(sigterm_port);
@@ -143,11 +200,24 @@ fn unix_signals_reload_or_shutdown_as_documented() {
     );
     wait_for_listener(&mut sigterm_runtime, sigterm_port);
 
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let tunnel = open_connect_tunnel(sigterm_port, upstream_port);
+    let (upstream, _) = upstream_listener.accept().unwrap();
+
     send_signal(&sigterm_runtime.child, "TERM");
+    wait_for_listener_to_close(sigterm_port);
+    assert!(
+        sigterm_runtime.child.try_wait().unwrap().is_none(),
+        "SIGTERM exited before the active connection drained"
+    );
+    drop(tunnel);
+    drop(upstream);
     let status = wait_for_exit(&mut sigterm_runtime.child);
     assert!(
         status.success(),
         "SIGTERM exit was not successful: {status}"
     );
-    wait_for_listener_to_close(sigterm_port);
+    let logs = sigterm_runtime.read_logs();
+    assert_drain_counts_logged(&logs);
 }

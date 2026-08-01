@@ -1,19 +1,23 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
 use crate::runtime::ProxyAuth;
-use crate::runtime::control::{self, ControlPlane};
+use crate::runtime::control::{self, ControlPlane, RuntimeSnapshot};
 use crate::runtime::inbound;
 use crate::runtime::listen::ListenPlan;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::task::JoinSet;
 use tracing::{error, info};
 
 pub(super) const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
+pub(super) const DEFAULT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -27,6 +31,19 @@ pub struct RunOptions {
     pub proxy_auth: Option<ProxyAuth>,
     /// Initial select overrides: `GroupName=MemberName`
     pub selects: Vec<(String, String)>,
+}
+
+struct AcceptedConnection {
+    socket: TcpStream,
+    peer: SocketAddr,
+    kind: String,
+    permit: OwnedSemaphorePermit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DrainStats {
+    drained: usize,
+    aborted: usize,
 }
 
 pub async fn run(opts: RunOptions) -> Result<()> {
@@ -152,15 +169,14 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         listeners.push((listener, kind));
     }
 
-    let mut set = tokio::task::JoinSet::new();
+    let mut listener_tasks = JoinSet::new();
+    let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let proxy_auth = opts.proxy_auth.clone();
     for (listener, kind) in listeners {
-        let state = Arc::clone(&state);
-        let conn_log = Arc::clone(&conn_log);
         let sem = Arc::clone(&conn_sem);
-        let proxy_auth = proxy_auth.clone();
-        set.spawn(async move {
+        let accepted_tx = accepted_tx.clone();
+        listener_tasks.spawn(async move {
             let mut err_count = 0u32;
             loop {
                 let (socket, peer) = match listener.accept().await {
@@ -181,48 +197,146 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     tracing::warn!(%peer, "connection limit reached, dropping");
                     continue;
                 };
-                let state = Arc::clone(&state);
-                let conn_log = Arc::clone(&conn_log);
-                let kind = kind.to_string();
-                let proxy_auth = proxy_auth.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let snap = state.load_full();
-                    let allowed = if kind.starts_with("wifi-") {
-                        snap.general.allow_wifi_client(peer)
-                    } else {
-                        snap.general.allow_client(peer)
-                    };
-                    if !allowed {
-                        tracing::warn!(%peer, listener = %kind, "reject non-LAN client");
-                        return;
-                    }
-                    if let Err(e) = inbound::handle_connection(
+                if accepted_tx
+                    .send(AcceptedConnection {
                         socket,
                         peer,
-                        Arc::clone(&snap.router),
-                        Arc::clone(&snap.engine),
-                        conn_log,
-                        Arc::clone(&snap.general),
-                        Arc::clone(&snap.dns),
-                        Arc::clone(&snap.geoip),
-                        &kind,
-                        proxy_auth,
-                    )
-                    .await
-                    {
-                        error!(%peer, error = %e, "connection error");
-                    }
-                });
+                        kind: kind.to_string(),
+                        permit,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
             }
         });
     }
+    drop(accepted_tx);
 
-    let signal = shutdown_signal().await?;
+    let mut connection_tasks = JoinSet::new();
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let signal = loop {
+        tokio::select! {
+            result = &mut shutdown => break result?,
+            accepted = accepted_rx.recv() => {
+                let Some(accepted) = accepted else {
+                    anyhow::bail!("all data listeners stopped unexpectedly");
+                };
+                track_connection(
+                    &mut connection_tasks,
+                    accepted,
+                    &state,
+                    &conn_log,
+                    &proxy_auth,
+                );
+            }
+            completed = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
+                if let Some(result) = completed {
+                    log_connection_result(result);
+                }
+            }
+        }
+    };
+
     info!(signal, "shutdown signal received; stopping listeners");
-    set.abort_all();
-    while set.join_next().await.is_some() {}
+    listener_tasks.abort_all();
+    while listener_tasks.join_next().await.is_some() {}
+
+    while let Ok(accepted) = accepted_rx.try_recv() {
+        track_connection(
+            &mut connection_tasks,
+            accepted,
+            &state,
+            &conn_log,
+            &proxy_auth,
+        );
+    }
+
+    let active = connection_tasks.len();
+    let stats = drain_connection_tasks(&mut connection_tasks, DEFAULT_SHUTDOWN_DEADLINE).await;
+    info!(
+        signal,
+        active,
+        drained = stats.drained,
+        aborted = stats.aborted,
+        deadline_seconds = DEFAULT_SHUTDOWN_DEADLINE.as_secs(),
+        "shutdown connection drain complete"
+    );
     Ok(())
+}
+
+fn track_connection(
+    tasks: &mut JoinSet<()>,
+    accepted: AcceptedConnection,
+    state: &Arc<ArcSwap<RuntimeSnapshot>>,
+    conn_log: &Arc<ConnectionLog>,
+    proxy_auth: &Option<ProxyAuth>,
+) {
+    let state = Arc::clone(state);
+    let conn_log = Arc::clone(conn_log);
+    let proxy_auth = proxy_auth.clone();
+    tasks.spawn(async move {
+        let AcceptedConnection {
+            socket,
+            peer,
+            kind,
+            permit,
+        } = accepted;
+        let _permit = permit;
+        let snap = state.load_full();
+        let allowed = if kind.starts_with("wifi-") {
+            snap.general.allow_wifi_client(peer)
+        } else {
+            snap.general.allow_client(peer)
+        };
+        if !allowed {
+            tracing::warn!(%peer, listener = %kind, "reject non-LAN client");
+            return;
+        }
+        if let Err(e) = inbound::handle_connection(
+            socket,
+            peer,
+            Arc::clone(&snap.router),
+            Arc::clone(&snap.engine),
+            conn_log,
+            Arc::clone(&snap.general),
+            Arc::clone(&snap.dns),
+            Arc::clone(&snap.geoip),
+            &kind,
+            proxy_auth,
+        )
+        .await
+        {
+            error!(%peer, error = %e, "connection error");
+        }
+    });
+}
+
+fn log_connection_result(result: std::result::Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        error!(error = %error, "connection task exited unexpectedly");
+    }
+}
+
+async fn drain_connection_tasks(tasks: &mut JoinSet<()>, deadline: Duration) -> DrainStats {
+    let tracked = tasks.len();
+    let deadline = tokio::time::Instant::now() + deadline;
+    while !tasks.is_empty() {
+        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+            Ok(Some(result)) => log_connection_result(result),
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+
+    let aborted = tasks.len();
+    let drained = tracked - aborted;
+    if aborted > 0 {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    DrainStats { drained, aborted }
 }
 
 #[cfg(unix)]
@@ -299,4 +413,64 @@ async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_connections_that_finish_before_deadline() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async {});
+        tasks.spawn(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        });
+
+        let stats = drain_connection_tasks(&mut tasks, Duration::from_secs(1)).await;
+
+        assert_eq!(
+            stats,
+            DrainStats {
+                drained: 2,
+                aborted: 0
+            }
+        );
+        assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn drain_aborts_connections_left_at_deadline() {
+        let mut tasks = JoinSet::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task_dropped = Arc::clone(&dropped);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _drop_flag = DropFlag(task_dropped);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+
+        let stats = drain_connection_tasks(&mut tasks, Duration::from_millis(10)).await;
+
+        assert_eq!(
+            stats,
+            DrainStats {
+                drained: 0,
+                aborted: 1
+            }
+        );
+        assert!(tasks.is_empty());
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }
