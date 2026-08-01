@@ -73,7 +73,7 @@ enum Commands {
         /// SOCKS5 port override (also reads conf `socks-port`)
         #[arg(long)]
         socks_port: Option<u16>,
-        /// Control API port for /connections (default: data_port+1)
+        /// Control API port (disabled unless CLI or profile enables it)
         #[arg(long)]
         api_port: Option<u16>,
         /// Select group member at start: `--select PROXY=HK` (repeatable)
