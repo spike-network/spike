@@ -167,22 +167,36 @@ fn validate_remote_url(raw: &str) -> Result<reqwest::Url> {
 
 fn remote_url_allowed(url: &reqwest::Url) -> bool {
     match url.scheme() {
-        "https" | "http" => url.host_str().is_some_and(allowed_host),
+        "https" => url.host_str().is_some_and(|h| !is_dangerous_host(h)),
+        "http" => url.host_str().is_some_and(is_local_http_host),
         _ => false,
     }
 }
 
-fn allowed_host(host: &str) -> bool {
+fn is_dangerous_host(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host);
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => !is_dangerous_v4(ip),
-        Ok(IpAddr::V6(ip)) => !is_dangerous_v6(ip),
-        // Hostnames are allowed; DNS-rebinding protection would require
-        // resolved-IP checks at connect time (out of scope here).
-        Err(_) => true,
+        Ok(IpAddr::V4(ip)) => is_dangerous_v4(ip),
+        Ok(IpAddr::V6(ip)) => is_dangerous_v6(ip),
+        Err(_) => false,
+    }
+}
+
+fn is_local_http_host(host: &str) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00 == 0xfc00),
+        Err(_) => false,
     }
 }
 
