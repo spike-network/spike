@@ -154,9 +154,8 @@ async fn handle_client_udp(
     let handle = sessions.get(&key).unwrap();
     handle
         .tx
-        .send((host, port, payload.to_vec()))
-        .await
-        .map_err(|_| anyhow::anyhow!("udp session closed"))?;
+        .try_send((host, port, payload.to_vec()))
+        .map_err(|_| anyhow::anyhow!("udp session channel full or closed"))?;
     Ok(())
 }
 
