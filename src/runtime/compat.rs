@@ -132,7 +132,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
         "encrypted-dns-follow-outbound-mode",
         CapabilityStatus::ParseOnly,
     ),
-    registered("hijack-dns", CapabilityStatus::Partial),
+    registered("hijack-dns", CapabilityStatus::Active),
     registered("always-real-ip", CapabilityStatus::Active),
     registered("allow-dns-svcb", CapabilityStatus::ParseOnly),
     registered("use-local-host-item-for-proxy", CapabilityStatus::ParseOnly),
@@ -501,7 +501,8 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "No Linux TUN, tproxy, gateway, or MITM runtime yet".into(),
+            "Linux TUN is opt-in and does not manage routes; tproxy, gateway, and MITM are absent"
+                .into(),
         ],
     }
 }
@@ -774,8 +775,8 @@ fn general_key_classification(name: &str) -> Classification {
             "consults the operating system hosts file during resolution",
         ),
         "hijack-dns" => classified(
-            CapabilityStatus::Partial,
-            "starts UDP DNS hijack only; TCP and transparent capture are absent",
+            CapabilityStatus::Active,
+            "serves bounded UDP/TCP DNS and intercepts matching IPv4 TUN destinations",
         ),
         "gateway-restricted-to-lan" => classified(
             CapabilityStatus::Partial,

@@ -147,6 +147,48 @@ fn doctor_text_fails_for_an_occupied_port_and_prints_a_fix() {
 }
 
 #[test]
+fn doctor_fails_when_the_dns_tcp_half_of_a_pair_is_occupied() {
+    let root = TempRoot::new("dns-tcp-occupied");
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let profile = root.path().join("config/Profile.conf");
+    fs::write(
+        &profile,
+        format!(
+            "[General]\n\
+             mixed-port = 0\n\
+             hijack-dns = 127.0.0.1:{port}\n\
+             [Rule]\n\
+             FINAL,DIRECT\n"
+        ),
+    )
+    .unwrap();
+
+    let output = doctor_command(&root)
+        .arg("--json")
+        .arg("-f")
+        .arg(profile)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let dns = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "port.dns")
+        .unwrap();
+    assert_eq!(dns["status"], "fail");
+    assert!(
+        dns["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|detail| detail.as_str().unwrap().contains("dns tcp://"))
+    );
+}
+
+#[test]
 fn doctor_json_reports_a_missing_profile_without_aborting_the_report() {
     let root = TempRoot::new("missing");
     let missing = root.path().join("config/missing.conf");

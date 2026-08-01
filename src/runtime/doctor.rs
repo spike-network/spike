@@ -634,7 +634,7 @@ fn check_ports(plan: &ListenPlan, dns: &DnsConfig, checks: &mut Vec<DoctorCheck>
             privileged.insert(address.port());
         }
     }
-    check_udp_ports(&dns.hijack_binds, checks);
+    check_dns_ports(&dns.hijack_binds, checks);
     drop(data_listeners);
     privileged.into_iter().collect()
 }
@@ -711,7 +711,7 @@ fn check_tcp_ports(
     held
 }
 
-fn check_udp_ports(addresses: &[SocketAddr], checks: &mut Vec<DoctorCheck>) {
+fn check_dns_ports(addresses: &[SocketAddr], checks: &mut Vec<DoctorCheck>) {
     if addresses.is_empty() {
         checks.push(DoctorCheck::new(
             "port.dns",
@@ -721,15 +721,27 @@ fn check_udp_ports(addresses: &[SocketAddr], checks: &mut Vec<DoctorCheck>) {
         ));
         return;
     }
-    let mut held = Vec::new();
+    let mut held_udp = Vec::new();
+    let mut held_tcp = Vec::new();
     let mut failures = Vec::new();
     let mut remediation = Vec::new();
     let mut details = Vec::new();
     for address in addresses {
         match UdpSocket::bind(address) {
             Ok(socket) => {
-                details.push(format!("dns udp://{address}"));
-                held.push(socket);
+                let local = socket.local_addr().unwrap_or(*address);
+                details.push(format!("dns udp://{local}"));
+                held_udp.push(socket);
+                match TcpListener::bind(local) {
+                    Ok(listener) => {
+                        details.push(format!("dns tcp://{local}"));
+                        held_tcp.push(listener);
+                    }
+                    Err(error) => {
+                        failures.push(format!("dns tcp://{local}: {error}"));
+                        remediation.extend(port_remediation(local, error.kind(), "tcp"));
+                    }
+                }
             }
             Err(error) => {
                 failures.push(format!("dns udp://{address}: {error}"));
@@ -737,7 +749,8 @@ fn check_udp_ports(addresses: &[SocketAddr], checks: &mut Vec<DoctorCheck>) {
             }
         }
     }
-    drop(held);
+    drop(held_tcp);
+    drop(held_udp);
     if failures.is_empty() {
         checks.push(
             DoctorCheck::new(

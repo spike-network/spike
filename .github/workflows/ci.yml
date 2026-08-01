@@ -72,7 +72,7 @@ jobs:
           grep -Fx "commit=${commit}" "${extracted}/spike-v${version}-${target}/VERSION"
 
   tun-device:
-    name: Privileged TUN lifecycle and TCP
+    name: Privileged TUN lifecycle and IPv4 data plane
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -161,12 +161,36 @@ jobs:
           esac
           echo "test-binary=${test_binary}" >> "${GITHUB_OUTPUT}"
 
-      - name: Exercise TUN lifecycle and TCP/UDP forwarding in a disposable network namespace
+      - name: Compile privileged TUN DNS test without running it in the host namespace
+        id: compile-dns
+        shell: bash
+        run: |
+          test_binary="$({
+            cargo test --locked --test tun_dns_linux --no-run --message-format=json
+          } | jq -er '
+            select(
+              .reason == "compiler-artifact"
+              and .target.name == "tun_dns_linux"
+              and .profile.test == true
+              and .executable != null
+            )
+            | .executable
+          ' | tail -n 1)"
+          test -n "${test_binary}"
+          test -x "${test_binary}"
+          case "${test_binary}" in
+            "${GITHUB_WORKSPACE}"/target/*) ;;
+            *) echo "unexpected test binary: ${test_binary}" >&2; exit 1 ;;
+          esac
+          echo "test-binary=${test_binary}" >> "${GITHUB_OUTPUT}"
+
+      - name: Exercise TUN lifecycle and TCP/UDP/DNS forwarding in a disposable network namespace
         shell: bash
         env:
           TEST_BINARY: ${{ steps.compile.outputs.test-binary }}
           TCP_TEST_BINARY: ${{ steps.compile-tcp.outputs.test-binary }}
           UDP_TEST_BINARY: ${{ steps.compile-udp.outputs.test-binary }}
+          DNS_TEST_BINARY: ${{ steps.compile-dns.outputs.test-binary }}
         run: |
           namespace="spike-tun-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if [[ ! "${namespace}" =~ ^spike-tun-[0-9]+-[0-9]+$ ]]; then
@@ -187,6 +211,7 @@ jobs:
           trap cleanup EXIT
           sudo ip netns add "${namespace}"
           namespace_created=1
+          sudo ip -n "${namespace}" link set lo up
           sudo ip netns exec "${namespace}" env \
             SPIKE_PRIVILEGED_TESTS=1 \
             "${TEST_BINARY}" \
@@ -202,6 +227,12 @@ jobs:
             "${UDP_TEST_BINARY}" \
             --ignored --exact \
             privileged_tun_udp_datagram_dns_and_idle_recovery \
+            --nocapture
+          sudo ip netns exec "${namespace}" env \
+            SPIKE_PRIVILEGED_TESTS=1 \
+            "${DNS_TEST_BINARY}" \
+            --ignored --exact \
+            privileged_tun_dns_udp_tcp_real_fake_and_truncation \
             --nocapture
 
   container:

@@ -4,8 +4,8 @@
   "parsed": true,
   "summary": {
     "total": 24,
-    "active": 6,
-    "partial": 7,
+    "active": 7,
+    "partial": 6,
     "parse_only": 8,
     "unsupported": 3
   },
@@ -64,8 +64,8 @@
     {
       "category": "general-key",
       "name": "hijack-dns",
-      "status": "partial",
-      "reason": "starts UDP DNS hijack only; TCP and transparent capture are absent",
+      "status": "active",
+      "reason": "serves bounded UDP/TCP DNS and intercepts matching IPv4 TUN destinations",
       "source": "<string>",
       "line": 5
     },
@@ -234,6 +234,6 @@
     "Counts describe capability uses in this profile, not unique names",
     "GEOIP and IP-ASN require compatible MaxMind databases",
     "Listener addresses still require a process restart to change",
-    "No Linux TUN, tproxy, gateway, or MITM runtime yet"
+    "Linux TUN is opt-in and does not manage routes; tproxy, gateway, and MITM are absent"
   ]
 }

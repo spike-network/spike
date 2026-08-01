@@ -527,6 +527,9 @@ async fn handle_tun_tcp(
     geoip: Arc<crate::runtime::geoip::GeoDb>,
     tcp_idle_timeout: Duration,
 ) -> Result<()> {
+    if dns.should_hijack(destination) {
+        return handle_tun_dns_tcp(client, source, destination, conn_log, dns).await;
+    }
     let fake_domain = dns.fake_ip_domain(destination.ip()).await;
     let host = fake_domain
         .clone()
@@ -583,6 +586,50 @@ async fn handle_tun_tcp(
             )
             .await
         })
+        .await;
+    let killed = connection.kill_requested();
+    conn_log
+        .finish(
+            connection_id,
+            result.is_ok(),
+            result.as_ref().err().map(|error| error.to_string()),
+        )
+        .await;
+    if !killed {
+        result?;
+    }
+    Ok(())
+}
+
+async fn handle_tun_dns_tcp(
+    client: crate::runtime::tun_tcp::TunTcpStream,
+    source: SocketAddr,
+    destination: SocketAddr,
+    conn_log: Arc<ConnectionLog>,
+    dns: Arc<crate::runtime::dns::DnsResolver>,
+) -> Result<()> {
+    let mut connection = conn_log
+        .start(
+            source.to_string(),
+            destination.ip().to_string(),
+            destination.port(),
+            "DNS".into(),
+            "tun-dns-tcp",
+        )
+        .await;
+    let connection_id = connection.id();
+    let span = tracing::Span::current();
+    span.record("connection", connection_id);
+    span.record("policy", "DNS");
+    span.record("rule", "DNS");
+    info!(
+        peer = %source,
+        target = %destination,
+        id = connection_id,
+        "TUN DNS TCP flow"
+    );
+    let result = connection
+        .run(crate::runtime::dns::serve_hijack_tcp_stream(client, &dns))
         .await;
     let killed = connection.kill_requested();
     conn_log

@@ -10,7 +10,7 @@
 //! 7. System resolver
 //!
 //! `always-real-ip`: hosts that must never use fake-IP answers (hijack path).
-//! `hijack-dns`: spawn UDP DNS server answering via this resolver.
+//! `hijack-dns`: serve UDP/TCP DNS and intercept matching captured flows.
 
 use crate::profile::{Entry, Profile};
 use crate::runtime::control_client::ControlDnsStep;
@@ -21,8 +21,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tracing::{Instrument, debug, info, warn};
 
@@ -33,7 +33,30 @@ const MAX_FAKE_IP_ENTRIES: usize = 65_536;
 const FAKE_IP_LEASE: Duration = Duration::from_secs(60 * 60);
 const FAKE_IP_RANGE_START: u32 = 0xC6_12_00_02; // 198.18.0.2
 const FAKE_IP_RANGE_END: u32 = 0xC6_13_FF_FF; // 198.19.255.255
-const MAX_HIJACK_INFLIGHT: usize = 256;
+pub(crate) const MAX_HIJACK_INFLIGHT: usize = 256;
+const MAX_DNS_MESSAGE_SIZE: usize = u16::MAX as usize;
+const MAX_UDP_DNS_PAYLOAD: usize = 4096;
+const DNS_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DnsHijackRule {
+    Any { port: u16 },
+    Exact(SocketAddr),
+}
+
+impl DnsHijackRule {
+    fn matches(self, destination: SocketAddr) -> bool {
+        match self {
+            Self::Any { port } => destination.port() == port,
+            Self::Exact(address) => address == destination,
+        }
+    }
+}
+
+struct HijackConfig {
+    binds: Vec<SocketAddr>,
+    rules: Vec<DnsHijackRule>,
+}
 
 /// Encrypted upstream endpoint.
 #[derive(Debug, Clone)]
@@ -62,6 +85,8 @@ pub struct DnsConfig {
     pub fake_ip_enabled: bool,
     /// Bind addresses for hijack-dns (empty = disabled).
     pub hijack_binds: Vec<SocketAddr>,
+    /// Captured destinations answered by the in-process resolver.
+    pub(crate) hijack_rules: Vec<DnsHijackRule>,
 }
 
 impl Default for DnsConfig {
@@ -78,6 +103,7 @@ impl Default for DnsConfig {
             always_real_ip: HostList::default(),
             fake_ip_enabled: false,
             hijack_binds: Vec::new(),
+            hijack_rules: Vec::new(),
         }
     }
 }
@@ -86,9 +112,9 @@ impl DnsConfig {
     /// Build from profile + general settings.
     pub fn from_general(profile: &Profile, general: &GeneralSettings) -> Self {
         let (static_hosts, domain_servers) = parse_host_section(profile);
-        let hijack_binds = parse_hijack_binds(general.hijack_dns.as_deref());
+        let hijack = parse_hijack_config(general.hijack_dns.as_deref());
         // Fake-IP only meaningful when hijacking DNS for clients
-        let fake_ip_enabled = !hijack_binds.is_empty();
+        let fake_ip_enabled = !hijack.rules.is_empty();
         Self {
             read_etc_hosts: general.read_etc_hosts,
             ipv6: general.ipv6,
@@ -99,7 +125,8 @@ impl DnsConfig {
             encrypted: parse_encrypted_list(general.encrypted_dns_server.as_deref()),
             static_hosts,
             domain_servers,
-            hijack_binds,
+            hijack_binds: hijack.binds,
+            hijack_rules: hijack.rules,
             fake_ip_enabled,
         }
     }
@@ -200,33 +227,78 @@ pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
     out
 }
 
-fn parse_hijack_binds(raw: Option<&str>) -> Vec<SocketAddr> {
+fn parse_hijack_config(raw: Option<&str>) -> HijackConfig {
+    let mut config = HijackConfig {
+        binds: Vec::new(),
+        rules: Vec::new(),
+    };
     let Some(raw) = raw else {
-        return Vec::new();
+        return config;
     };
     let t = raw.trim();
     if t.is_empty() || t.eq_ignore_ascii_case("false") || t == "0" {
-        return Vec::new();
+        return config;
     }
     if t.eq_ignore_ascii_case("true") || t == "1" || t.eq_ignore_ascii_case("on") {
-        // default: all interfaces port 53 (may need root/CAP_NET_BIND_SERVICE)
-        return vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53)];
+        add_hijack_entry(
+            &mut config,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53),
+            DnsHijackRule::Any { port: 53 },
+        );
+        return config;
     }
-    let mut out = Vec::new();
     for part in t.split(',') {
         let p = part.trim();
         if p.is_empty() {
             continue;
         }
-        if let Ok(sa) = p.parse::<SocketAddr>() {
-            out.push(sa);
+        if p == "*" {
+            add_hijack_entry(
+                &mut config,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53),
+                DnsHijackRule::Any { port: 53 },
+            );
+        } else if let Some(port) = p.strip_prefix("*:").and_then(|port| port.parse().ok()) {
+            add_hijack_entry(
+                &mut config,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                DnsHijackRule::Any { port },
+            );
+        } else if let Ok(address) = p.parse::<SocketAddr>() {
+            let rule = if address.ip().is_unspecified() {
+                DnsHijackRule::Any {
+                    port: address.port(),
+                }
+            } else {
+                DnsHijackRule::Exact(address)
+            };
+            add_hijack_entry(&mut config, address, rule);
         } else if let Ok(ip) = p.parse::<IpAddr>() {
-            out.push(SocketAddr::new(ip, 53));
+            let address = SocketAddr::new(ip, 53);
+            let rule = if ip.is_unspecified() {
+                DnsHijackRule::Any { port: 53 }
+            } else {
+                DnsHijackRule::Exact(address)
+            };
+            add_hijack_entry(&mut config, address, rule);
         } else if let Ok(port) = p.parse::<u16>() {
-            out.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
+            add_hijack_entry(
+                &mut config,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                DnsHijackRule::Any { port },
+            );
         }
     }
-    out
+    config
+}
+
+fn add_hijack_entry(config: &mut HijackConfig, bind: SocketAddr, rule: DnsHijackRule) {
+    if !config.binds.contains(&bind) {
+        config.binds.push(bind);
+    }
+    if !config.rules.contains(&rule) {
+        config.rules.push(rule);
+    }
 }
 
 fn parse_host_section(
@@ -477,6 +549,13 @@ impl DnsResolver {
 
     pub fn config(&self) -> &DnsConfig {
         &self.cfg
+    }
+
+    pub(crate) fn should_hijack(&self, destination: SocketAddr) -> bool {
+        self.cfg
+            .hijack_rules
+            .iter()
+            .any(|rule| rule.matches(destination))
     }
 
     /// Reverse fake-IP → domain for transparent data-plane routing.
@@ -1050,7 +1129,7 @@ impl rustls::client::danger::ServerCertVerifier for SkipVerify {
 
 // --- hijack DNS server ---
 
-/// Owns hijack UDP abort handles; `abort()` frees binds so reload can re-listen.
+/// Owns hijack UDP/TCP abort handles; `abort()` frees binds for reload.
 pub struct HijackServers {
     aborts: Vec<tokio::task::AbortHandle>,
 }
@@ -1070,14 +1149,14 @@ impl Drop for HijackServers {
     }
 }
 
-/// Spawn UDP DNS listeners for `hijack-dns`.
+/// Spawn paired UDP/TCP DNS listeners for `hijack-dns`.
 pub fn spawn_hijack_servers(resolver: Arc<DnsResolver>) -> HijackServers {
     let mut aborts = Vec::new();
     for bind in &resolver.cfg.hijack_binds {
         let bind = *bind;
         let resolver = Arc::clone(&resolver);
         let handle = tokio::spawn(async move {
-            if let Err(e) = run_hijack_udp(bind, resolver).await {
+            if let Err(e) = run_hijack_pair(bind, resolver).await {
                 warn!(%bind, error = %e, "dns hijack listener exited");
             }
         });
@@ -1106,49 +1185,177 @@ fn domain_servers_for<'a>(
     None
 }
 
-async fn run_hijack_udp(bind: SocketAddr, resolver: Arc<DnsResolver>) -> Result<()> {
-    let sock = Arc::new(
-        UdpSocket::bind(bind)
-            .await
-            .with_context(|| format!("bind hijack-dns {bind}"))?,
-    );
+async fn run_hijack_pair(bind: SocketAddr, resolver: Arc<DnsResolver>) -> Result<()> {
+    let udp = UdpSocket::bind(bind)
+        .await
+        .with_context(|| format!("bind UDP hijack-dns {bind}"))?;
+    let local = udp.local_addr()?;
+    let tcp = TcpListener::bind(local)
+        .await
+        .with_context(|| format!("bind TCP hijack-dns {local}"))?;
     let permits = Arc::new(Semaphore::new(MAX_HIJACK_INFLIGHT));
-    info!(%bind, "dns hijack listening (UDP)");
-    let mut buf = [0u8; 1500];
+    info!(configured = %bind, %local, "dns hijack listening (UDP/TCP)");
+    tokio::try_join!(
+        run_hijack_udp(udp, Arc::clone(&resolver), Arc::clone(&permits)),
+        run_hijack_tcp(tcp, resolver, permits),
+    )?;
+    Ok(())
+}
+
+async fn run_hijack_udp(
+    sock: UdpSocket,
+    resolver: Arc<DnsResolver>,
+    permits: Arc<Semaphore>,
+) -> Result<()> {
+    let sock = Arc::new(sock);
+    let mut buf = vec![0u8; MAX_DNS_MESSAGE_SIZE];
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
-        let (n, peer) = sock.recv_from(&mut buf).await?;
-        let span = tracing::error_span!(
-            "data_plane",
-            connection = 0_u64,
-            group = "",
-            policy = "DNS",
-            rule = "DNS",
-            %peer
-        );
-        let Some(permit) = try_hijack_permit(&permits) else {
-            span.in_scope(|| debug!("drop hijack DNS query at concurrency limit"));
-            continue;
-        };
-        let req = buf[..n].to_vec();
-        let resolver = Arc::clone(&resolver);
-        let sock = Arc::clone(&sock);
-        tokio::spawn(
-            async move {
-                let _permit = permit;
-                match answer_query(&resolver, &req).await {
-                    Ok(resp) => {
-                        let _ = sock.send_to(&resp, peer).await;
+        tokio::select! {
+            received = sock.recv_from(&mut buf) => {
+                let (n, peer) = received?;
+                let span = tracing::error_span!(
+                    "data_plane",
+                    connection = 0_u64,
+                    group = "",
+                    policy = "DNS",
+                    rule = "DNS",
+                    %peer
+                );
+                let Some(permit) = try_hijack_permit(&permits) else {
+                    span.in_scope(|| debug!("drop hijack DNS query at concurrency limit"));
+                    continue;
+                };
+                let req = buf[..n].to_vec();
+                let resolver = Arc::clone(&resolver);
+                let sock = Arc::clone(&sock);
+                tasks.spawn(
+                    async move {
+                        let _permit = permit;
+                        match answer_udp_query(&resolver, &req, MAX_UDP_DNS_PAYLOAD).await {
+                            Ok(resp) => {
+                                let _ = sock.send_to(&resp, peer).await;
+                            }
+                            Err(e) => debug!(error = %e, "hijack dns answer failed"),
+                        }
                     }
-                    Err(e) => debug!(error = %e, "hijack dns answer failed"),
+                    .instrument(span),
+                );
+            }
+            completed = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    debug!(%error, "hijack DNS UDP task failed");
                 }
             }
-            .instrument(span),
-        );
+        }
+    }
+}
+
+async fn run_hijack_tcp(
+    listener: TcpListener,
+    resolver: Arc<DnsResolver>,
+    permits: Arc<Semaphore>,
+) -> Result<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted?;
+                let span = tracing::error_span!(
+                    "data_plane",
+                    connection = 0_u64,
+                    group = "",
+                    policy = "DNS",
+                    rule = "DNS",
+                    %peer
+                );
+                let Some(permit) = try_hijack_permit(&permits) else {
+                    span.in_scope(|| debug!("drop hijack DNS TCP connection at concurrency limit"));
+                    drop(stream);
+                    continue;
+                };
+                let resolver = Arc::clone(&resolver);
+                tasks.spawn(
+                    async move {
+                        let _permit = permit;
+                        if let Err(error) = serve_hijack_tcp_stream(stream, &resolver).await {
+                            debug!(%error, "hijack DNS TCP connection failed");
+                        }
+                    }
+                    .instrument(span),
+                );
+            }
+            completed = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    debug!(%error, "hijack DNS TCP task failed");
+                }
+            }
+        }
     }
 }
 
 fn try_hijack_permit(permits: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
     Arc::clone(permits).try_acquire_owned().ok()
+}
+
+pub(crate) async fn serve_hijack_tcp_stream<S>(mut stream: S, resolver: &DnsResolver) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        let Some(request) = read_dns_tcp_frame(&mut stream).await? else {
+            stream.shutdown().await?;
+            return Ok(());
+        };
+        let response = answer_query(resolver, &request).await?;
+        let length =
+            u16::try_from(response.len()).context("DNS TCP response exceeds 65535 bytes")?;
+        tokio::time::timeout(DNS_TCP_IDLE_TIMEOUT, async {
+            stream.write_all(&length.to_be_bytes()).await?;
+            stream.write_all(&response).await?;
+            stream.flush().await
+        })
+        .await
+        .context("DNS TCP response write timed out")??;
+    }
+}
+
+async fn read_dns_tcp_frame<S>(stream: &mut S) -> Result<Option<Vec<u8>>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut length = [0u8; 2];
+    let first = tokio::time::timeout(DNS_TCP_IDLE_TIMEOUT, stream.read(&mut length[..1]))
+        .await
+        .context("DNS TCP connection idle timeout")??;
+    if first == 0 {
+        return Ok(None);
+    }
+    tokio::time::timeout(DNS_TCP_IDLE_TIMEOUT, stream.read_exact(&mut length[1..]))
+        .await
+        .context("DNS TCP length prefix timed out")??;
+    let length = usize::from(u16::from_be_bytes(length));
+    if length == 0 {
+        bail!("DNS TCP query has an empty frame");
+    }
+    let mut request = vec![0u8; length];
+    tokio::time::timeout(DNS_TCP_IDLE_TIMEOUT, stream.read_exact(&mut request))
+        .await
+        .context("DNS TCP query body timed out")??;
+    Ok(Some(request))
+}
+
+pub(crate) async fn answer_udp_query(
+    resolver: &DnsResolver,
+    request: &[u8],
+    transport_limit: usize,
+) -> Result<Vec<u8>> {
+    let response = answer_query(resolver, request).await?;
+    let limit = dns_udp_payload_limit(request)?.min(transport_limit);
+    if response.len() <= limit {
+        return Ok(response);
+    }
+    truncate_dns_response(&response)
 }
 
 async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
@@ -1183,7 +1390,8 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
     let response_flags = 0x8000u16 | (flags & 0x0100) | 0x0080; // QR + client RD + RA
     out.extend_from_slice(&response_flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
-    out.extend_from_slice(&(ips.len() as u16).to_be_bytes()); // ANCOUNT
+    let answer_count = u16::try_from(ips.len()).context("too many DNS answers")?;
+    out.extend_from_slice(&answer_count.to_be_bytes()); // ANCOUNT
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     // question
@@ -1209,11 +1417,71 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
             }
         }
     }
-    // if no answers, set NXDOMAIN or empty NOERROR — use empty NOERROR
-    if out.len() == question.end {
-        // ANCOUNT already 0
+    if out.len() > MAX_DNS_MESSAGE_SIZE {
+        bail!("DNS response exceeds 65535 bytes");
     }
     Ok(out)
+}
+
+fn dns_udp_payload_limit(message: &[u8]) -> Result<usize> {
+    if message.len() < 12 {
+        bail!("short query");
+    }
+    let question_count = usize::from(u16::from_be_bytes([message[4], message[5]]));
+    let answer_count = usize::from(u16::from_be_bytes([message[6], message[7]]));
+    let authority_count = usize::from(u16::from_be_bytes([message[8], message[9]]));
+    let additional_count = usize::from(u16::from_be_bytes([message[10], message[11]]));
+    let mut offset = 12;
+    for _ in 0..question_count {
+        offset = skip_name(message, offset)?;
+        if offset + 4 > message.len() {
+            bail!("truncated DNS question");
+        }
+        offset += 4;
+    }
+    for _ in 0..answer_count.saturating_add(authority_count) {
+        offset = skip_dns_record(message, offset)?.0;
+    }
+
+    let mut limit = 512usize;
+    for _ in 0..additional_count {
+        let (next, record_type, class) = skip_dns_record(message, offset)?;
+        if record_type == 41 {
+            limit = usize::from(class).clamp(512, MAX_UDP_DNS_PAYLOAD);
+        }
+        offset = next;
+    }
+    Ok(limit)
+}
+
+fn skip_dns_record(message: &[u8], offset: usize) -> Result<(usize, u16, u16)> {
+    let header = skip_name(message, offset)?;
+    if header + 10 > message.len() {
+        bail!("truncated DNS resource record");
+    }
+    let record_type = u16::from_be_bytes([message[header], message[header + 1]]);
+    let class = u16::from_be_bytes([message[header + 2], message[header + 3]]);
+    let data_length = usize::from(u16::from_be_bytes([
+        message[header + 8],
+        message[header + 9],
+    ]));
+    let next = header
+        .checked_add(10)
+        .and_then(|offset| offset.checked_add(data_length))
+        .context("DNS resource record length overflow")?;
+    if next > message.len() {
+        bail!("truncated DNS resource record data");
+    }
+    Ok((next, record_type, class))
+}
+
+fn truncate_dns_response(response: &[u8]) -> Result<Vec<u8>> {
+    let question = parse_dns_question(response)?;
+    let mut truncated = response[..question.end].to_vec();
+    let flags = u16::from_be_bytes([truncated[2], truncated[3]]) | 0x0200;
+    truncated[2..4].copy_from_slice(&flags.to_be_bytes());
+    truncated[6..12].fill(0);
+    Ok(truncated)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1605,9 +1873,35 @@ mod tests {
 
     #[test]
     fn hijack_true_binds_53() {
-        let b = parse_hijack_binds(Some("true"));
-        assert_eq!(b.len(), 1);
-        assert_eq!(b[0].port(), 53);
+        let config = parse_hijack_config(Some("true"));
+        assert_eq!(config.binds.len(), 1);
+        assert_eq!(config.binds[0].port(), 53);
+        assert!(config.rules[0].matches("8.8.8.8:53".parse().unwrap()));
+        assert!(!config.rules[0].matches("8.8.8.8:853".parse().unwrap()));
+    }
+
+    #[test]
+    fn hijack_wildcard_and_exact_destinations_are_distinct() {
+        let config = parse_hijack_config(Some("*:53,1.1.1.1:5353"));
+        assert_eq!(config.binds.len(), 2);
+        assert!(
+            config
+                .rules
+                .iter()
+                .any(|rule| rule.matches("9.9.9.9:53".parse().unwrap()))
+        );
+        assert!(
+            config
+                .rules
+                .iter()
+                .any(|rule| rule.matches("1.1.1.1:5353".parse().unwrap()))
+        );
+        assert!(
+            !config
+                .rules
+                .iter()
+                .any(|rule| rule.matches("9.9.9.9:5353".parse().unwrap()))
+        );
     }
 
     #[test]
@@ -1619,11 +1913,150 @@ mod tests {
         assert!(try_hijack_permit(&permits).is_some());
     }
 
+    #[tokio::test]
+    async fn tcp_hijack_rejects_connections_at_the_limit_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let permits = Arc::new(Semaphore::new(1));
+        let mut config = DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "limit.test".into(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9))],
+        );
+        let resolver = DnsResolver::new(config);
+        let server = tokio::spawn(run_hijack_tcp(
+            listener,
+            Arc::clone(&resolver),
+            Arc::clone(&permits),
+        ));
+
+        let first = tokio::net::TcpStream::connect(address).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while permits.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut overflow = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut byte = [0u8; 1];
+        let overflow_read = tokio::time::timeout(
+            Duration::from_secs(1),
+            AsyncReadExt::read(&mut overflow, &mut byte),
+        )
+        .await
+        .expect("over-limit DNS connection remained open");
+        assert!(
+            matches!(overflow_read, Ok(0))
+                || overflow_read.is_err_and(|error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                    )
+                })
+        );
+
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while permits.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut recovered = tokio::net::TcpStream::connect(address).await.unwrap();
+        let query = build_query("limit.test", 1).unwrap();
+        recovered
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        recovered.write_all(&query).await.unwrap();
+        let response_length = recovered.read_u16().await.unwrap() as usize;
+        let mut response = vec![0u8; response_length];
+        recovered.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response[response.len() - 4..], &[192, 0, 2, 9]);
+
+        drop(recovered);
+        server.abort();
+        let _ = server.await;
+    }
+
     #[test]
     fn build_query_has_header() {
         let q = build_query("example.com", 1).unwrap();
         assert!(q.len() > 12);
         assert_eq!(&q[2..4], &0x0100u16.to_be_bytes());
+    }
+
+    fn large_static_resolver() -> Arc<DnsResolver> {
+        let mut config = DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "large.test".into(),
+            (1..=80)
+                .map(|last| IpAddr::V4(Ipv4Addr::new(203, 0, 113, last)))
+                .collect(),
+        );
+        DnsResolver::new(config)
+    }
+
+    fn add_edns(mut query: Vec<u8>, payload_size: u16) -> Vec<u8> {
+        query[10..12].copy_from_slice(&1u16.to_be_bytes());
+        query.push(0);
+        query.extend_from_slice(&41u16.to_be_bytes());
+        query.extend_from_slice(&payload_size.to_be_bytes());
+        query.extend_from_slice(&0u32.to_be_bytes());
+        query.extend_from_slice(&0u16.to_be_bytes());
+        query
+    }
+
+    #[tokio::test]
+    async fn udp_hijack_truncates_large_legacy_answers_but_honors_edns() {
+        let resolver = large_static_resolver();
+        let query = build_query("large.test", 1).unwrap();
+        let truncated = answer_udp_query(&resolver, &query, MAX_UDP_DNS_PAYLOAD)
+            .await
+            .unwrap();
+        assert!(truncated.len() <= 512);
+        assert_ne!(u16::from_be_bytes([truncated[2], truncated[3]]) & 0x0200, 0);
+        assert_eq!(u16::from_be_bytes([truncated[6], truncated[7]]), 0);
+
+        let edns = add_edns(query, MAX_UDP_DNS_PAYLOAD as u16);
+        let full = answer_udp_query(&resolver, &edns, MAX_UDP_DNS_PAYLOAD)
+            .await
+            .unwrap();
+        assert!(full.len() > 512);
+        assert_eq!(u16::from_be_bytes([full[2], full[3]]) & 0x0200, 0);
+        assert_eq!(u16::from_be_bytes([full[6], full[7]]), 80);
+    }
+
+    #[tokio::test]
+    async fn tcp_hijack_frames_large_responses_and_reuses_connection() {
+        let resolver = large_static_resolver();
+        let (mut client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move { serve_hijack_tcp_stream(server, &resolver).await });
+        let query = build_query("large.test", 1).unwrap();
+        for _ in 0..2 {
+            client
+                .write_all(&(query.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            client.write_all(&query).await.unwrap();
+            let length = client.read_u16().await.unwrap() as usize;
+            let mut response = vec![0u8; length];
+            client.read_exact(&mut response).await.unwrap();
+            assert!(response.len() > 512);
+            assert_eq!(u16::from_be_bytes([response[6], response[7]]), 80);
+        }
+        client.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[test]

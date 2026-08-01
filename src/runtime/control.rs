@@ -425,7 +425,7 @@ async fn load_snapshot_at_revision(
 
     let dns_cfg = DnsConfig::from_general(&profile, &general);
     let dns = DnsResolver::new(dns_cfg);
-    // hijack-dns UDP listeners (may require CAP_NET_BIND_SERVICE for :53)
+    // hijack-dns UDP/TCP listeners (may require CAP_NET_BIND_SERVICE for :53)
     let hijack = crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns));
 
     let geoip = geoip::load_geoip(

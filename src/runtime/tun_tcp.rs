@@ -62,6 +62,10 @@ pub(crate) struct TunPacketSink {
 }
 
 impl TunPacketSink {
+    pub(crate) fn max_udp_payload(&self) -> usize {
+        self.mtu.saturating_sub(28)
+    }
+
     pub(crate) async fn send_udp_reply(&self, flow: TunUdpFlow, payload: &[u8]) -> Result<()> {
         let packet = encode_ipv4_udp_reply(
             flow,

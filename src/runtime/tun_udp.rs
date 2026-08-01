@@ -13,6 +13,7 @@ use crate::runtime::udp_relay::{
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use std::collections::{HashMap, hash_map::Entry};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -122,6 +123,7 @@ async fn run_manager(
     } = io;
     let mut sessions = HashMap::<TunUdpFlow, ManagedSession>::new();
     let mut reapers = JoinSet::new();
+    let dns_permits = Arc::new(Semaphore::new(crate::runtime::dns::MAX_HIJACK_INFLIGHT));
     let mut accepting = true;
     tracing::info!("Linux TUN IPv4 UDP session manager started");
 
@@ -141,9 +143,46 @@ async fn run_manager(
                 let Some(datagram) = datagram else {
                     break Err(anyhow::anyhow!("Linux TUN UDP ingress stopped unexpectedly"));
                 };
+                let snapshot = state.load_full();
+                if snapshot
+                    .dns
+                    .should_hijack(SocketAddr::V4(datagram.flow.destination))
+                {
+                    let permit = match Arc::clone(&dns_permits).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            tracing::debug!(
+                                source = %datagram.flow.source,
+                                destination = %datagram.flow.destination,
+                                "dropping TUN DNS query at concurrency limit"
+                            );
+                            continue;
+                        }
+                    };
+                    let resolver = Arc::clone(&snapshot.dns);
+                    let sink = packet_sink.clone();
+                    reapers.spawn(async move {
+                        let _permit = permit;
+                        match crate::runtime::dns::answer_udp_query(
+                            &resolver,
+                            &datagram.payload,
+                            sink.max_udp_payload(),
+                        ).await {
+                            Ok(response) => {
+                                if let Err(error) = sink.send_udp_reply(datagram.flow, &response).await {
+                                    tracing::debug!(error = %error, "dropping TUN DNS reply");
+                                }
+                            }
+                            Err(error) => {
+                                tracing::debug!(error = %error, "dropping malformed TUN DNS query");
+                            }
+                        }
+                    });
+                    continue;
+                }
                 if let Err(error) = handle_datagram(
                     datagram,
-                    &state,
+                    snapshot,
                     &conn_log,
                     &semaphore,
                     idle_timeout,
@@ -177,7 +216,7 @@ async fn run_manager(
 #[allow(clippy::too_many_arguments)]
 async fn handle_datagram(
     datagram: TunUdpDatagram,
-    state: &Arc<ArcSwap<RuntimeSnapshot>>,
+    snapshot: Arc<RuntimeSnapshot>,
     conn_log: &Arc<ConnectionLog>,
     semaphore: &Arc<Semaphore>,
     idle_timeout: Duration,
@@ -195,7 +234,6 @@ async fn handle_datagram(
         }
     }
 
-    let snapshot = state.load_full();
     let destination = datagram.flow.destination;
     let fake_domain = snapshot
         .dns
