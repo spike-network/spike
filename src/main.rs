@@ -1,9 +1,12 @@
 //! Spike CLI.
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Severity, ValidateOptions, parse_file, validate};
-use spike_core::runtime::{RunOptions, run as runtime_run};
+use spike_core::runtime::{
+    CapabilityCategory, CapabilityFinding, CapabilityStatus, CompatReport, RunOptions,
+    run as runtime_run,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -56,6 +59,12 @@ enum Commands {
         /// Print runtime compatibility report (what runs vs parse-only)
         #[arg(long)]
         compat: bool,
+        /// Fail when the effective profile uses parse-only or unsupported capabilities
+        #[arg(long)]
+        compat_strict: bool,
+        /// How partial runtime capabilities affect diagnostics and the exit code
+        #[arg(long, value_enum, default_value_t = CompatPartialPolicy::Ignore)]
+        compat_partial: CompatPartialPolicy,
     },
     /// Run the headless proxy runtime using a profile
     Run {
@@ -91,6 +100,25 @@ enum Commands {
         #[arg(long, default_value = "http://127.0.0.1:6153")]
         url: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CompatPartialPolicy {
+    Ignore,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CompatDiagnosticSeverity {
+    Warning,
+    Error,
+}
+
+#[derive(Default)]
+struct CompatDiagnosticCounts {
+    warning_count: usize,
+    error_count: usize,
 }
 
 #[derive(Subcommand, Debug)]
@@ -146,6 +174,8 @@ fn run() -> Result<ExitCode> {
             soft_proxy_schema,
             dump,
             compat,
+            compat_strict,
+            compat_partial,
         } => {
             let opts = ParseOptions {
                 expand_includes: !no_includes,
@@ -187,17 +217,23 @@ fn run() -> Result<ExitCode> {
                 eprintln!("{loc}{tag}: {}", d.message);
             }
 
-            if compat {
-                let cr = spike_core::runtime::compat_report(&profile, &file);
-                println!("{}", serde_json::to_string_pretty(&cr)?);
+            let compat_report =
+                (compat || compat_strict || compat_partial != CompatPartialPolicy::Ignore)
+                    .then(|| spike_core::runtime::compat_report(&profile, &file));
+            let compat_counts = compat_report
+                .as_ref()
+                .map(|report| emit_compat_diagnostics(report, compat_strict, compat_partial))
+                .unwrap_or_default();
+
+            if compat && let Some(report) = &compat_report {
+                println!("{}", serde_json::to_string_pretty(report)?);
             }
 
-            if report.ok() {
-                eprintln!(
-                    "{}: OK ({} warning(s))",
-                    file.display(),
-                    report.warning_count
-                );
+            let error_count = report.error_count + compat_counts.error_count;
+            let warning_count = report.warning_count + compat_counts.warning_count;
+
+            if error_count == 0 {
+                eprintln!("{}: OK ({} warning(s))", file.display(), warning_count);
                 if dump {
                     println!("{}", serde_json::to_string_pretty(&profile)?);
                 }
@@ -206,8 +242,8 @@ fn run() -> Result<ExitCode> {
                 eprintln!(
                     "{}: FAILED ({} error(s), {} warning(s))",
                     file.display(),
-                    report.error_count,
-                    report.warning_count
+                    error_count,
+                    warning_count
                 );
                 if dump {
                     println!("{}", serde_json::to_string_pretty(&profile)?);
@@ -338,4 +374,65 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn emit_compat_diagnostics(
+    report: &CompatReport,
+    strict: bool,
+    partial: CompatPartialPolicy,
+) -> CompatDiagnosticCounts {
+    let mut counts = CompatDiagnosticCounts::default();
+    for finding in &report.capabilities {
+        let severity = match finding.status {
+            CapabilityStatus::ParseOnly | CapabilityStatus::Unsupported if strict => {
+                Some(CompatDiagnosticSeverity::Error)
+            }
+            CapabilityStatus::Partial => match partial {
+                CompatPartialPolicy::Ignore => None,
+                CompatPartialPolicy::Warn => Some(CompatDiagnosticSeverity::Warning),
+                CompatPartialPolicy::Error => Some(CompatDiagnosticSeverity::Error),
+            },
+            _ => None,
+        };
+        let Some(severity) = severity else {
+            continue;
+        };
+
+        match severity {
+            CompatDiagnosticSeverity::Warning => counts.warning_count += 1,
+            CompatDiagnosticSeverity::Error => counts.error_count += 1,
+        }
+        print_compat_diagnostic(finding, severity);
+    }
+    counts
+}
+
+fn print_compat_diagnostic(finding: &CapabilityFinding, severity: CompatDiagnosticSeverity) {
+    let location = match (&finding.source, finding.line) {
+        (Some(source), Some(line)) => format!("{source}:{line}: "),
+        (Some(source), None) => format!("{source}: "),
+        (None, Some(line)) => format!("{line}: "),
+        (None, None) => String::new(),
+    };
+    let severity = match severity {
+        CompatDiagnosticSeverity::Warning => "warning",
+        CompatDiagnosticSeverity::Error => "error",
+    };
+    let category = match finding.category {
+        CapabilityCategory::Directive => "directive",
+        CapabilityCategory::Section => "section",
+        CapabilityCategory::GeneralKey => "General key",
+        CapabilityCategory::Rule => "rule",
+        CapabilityCategory::Group => "group",
+        CapabilityCategory::ProxyType => "proxy type",
+    };
+    let subject = finding
+        .subject
+        .as_deref()
+        .map(|subject| format!(" ({subject})"))
+        .unwrap_or_default();
+    eprintln!(
+        "{location}compat {severity}: {category} `{}`{subject}: {}",
+        finding.name, finding.reason
+    );
 }
