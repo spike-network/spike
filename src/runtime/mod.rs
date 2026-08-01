@@ -2,6 +2,7 @@
 
 mod anytls;
 mod brutal;
+mod compat;
 mod control;
 mod dns;
 mod engine;
@@ -30,7 +31,10 @@ pub(crate) mod udp_relay;
 mod vmess;
 mod ws;
 
-pub use control::compat_report;
+pub use compat::{
+    COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityStatus,
+    CapabilitySummary, CompatReport, capability_registry, compat_report,
+};
 pub use engine::{RunOptions, run};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};
 pub use group::PolicyEngine;

@@ -1,6 +1,6 @@
 //! Shared runtime state + control API (reload, select, rule match).
 
-use crate::profile::{ParseOptions, Profile, parse_file};
+use crate::profile::{ParseOptions, parse_file};
 use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
@@ -727,107 +727,6 @@ fn parse_member_body(body: &str) -> Option<String> {
         return Some(t.to_string());
     }
     None
-}
-
-/// Compatibility report for `spike check --compat`.
-#[derive(Debug, Serialize)]
-pub struct CompatReport {
-    pub profile: String,
-    pub parsed: bool,
-    pub runtime_supported_proxies: usize,
-    pub runtime_unsupported_proxies: Vec<String>,
-    pub rule_types: Vec<String>,
-    pub skipped_rule_types: Vec<String>,
-    pub notes: Vec<String>,
-}
-
-pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
-    use crate::profile::Entry;
-    use crate::runtime::policy::outbound_from_proxy_body;
-
-    let mut unsupported = Vec::new();
-    let mut supported = 0usize;
-    if let Some(sec) = profile.first_section("Proxy") {
-        for e in &sec.entries {
-            if let Entry::Named { name, body, .. } = e {
-                match outbound_from_proxy_body(body) {
-                    Ok(_) => supported += 1,
-                    Err(err) => unsupported.push(format!("{name}: {err}")),
-                }
-            }
-        }
-    }
-
-    let mut rule_types = std::collections::BTreeSet::new();
-    let mut skipped = std::collections::BTreeSet::new();
-    let supported_rules = [
-        "DOMAIN",
-        "DOMAIN-SUFFIX",
-        "DOMAIN-KEYWORD",
-        "IP-CIDR",
-        "IP-CIDR6",
-        "GEOIP",
-        "IP-ASN",
-        "USER-AGENT",
-        "URL-REGEX",
-        "PROCESS-NAME",
-        "PROCESS-PATH",
-        "SRC-IP",
-        "IN-PORT",
-        "DEST-PORT",
-        "PROTOCOL",
-        "SUBNET",
-        "SCRIPT",
-        "AND",
-        "OR",
-        "NOT",
-        "FINAL",
-        "RULE-SET",
-        "DOMAIN-SET",
-    ];
-    if let Some(sec) = profile.first_section("Rule") {
-        for e in &sec.entries {
-            if let Entry::List { value, .. } = e {
-                let rtype = value
-                    .split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_uppercase();
-                if rtype.is_empty() {
-                    continue;
-                }
-                rule_types.insert(rtype.clone());
-                if !supported_rules.iter().any(|s| *s == rtype) {
-                    skipped.insert(rtype);
-                }
-            }
-        }
-    }
-
-    let mut notes = vec![
-        "DNS: dns-server + DoH/DoT + [Host] + always-real-ip + hijack-dns + etc/hosts".into(),
-        "GEOIP: requires MMDB (SPIKE_GEOIP_DB or geoip-maxmind-url)".into(),
-        "Control API: /reload /groups /select /rules/match /connections".into(),
-        "Hot reload: POST /reload or SIGHUP".into(),
-        "No TUN / system-proxy auto / MITM yet".into(),
-    ];
-    if !unsupported.is_empty() {
-        notes.push(format!(
-            "{} proxy line(s) not runnable at runtime",
-            unsupported.len()
-        ));
-    }
-
-    CompatReport {
-        profile: path.display().to_string(),
-        parsed: true,
-        runtime_supported_proxies: supported,
-        runtime_unsupported_proxies: unsupported,
-        rule_types: rule_types.into_iter().collect(),
-        skipped_rule_types: skipped.into_iter().collect(),
-        notes,
-    }
 }
 
 #[cfg(test)]

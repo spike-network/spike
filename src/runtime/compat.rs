@@ -1,0 +1,748 @@
+//! Effective Surge profile capability classification.
+
+use crate::profile::{
+    Entry, Profile, SectionKind, lookup_general_key, lookup_group_type, lookup_proxy_type,
+    lookup_rule_type, parse_group_body, parse_proxy_body, parse_rule_line,
+};
+use crate::runtime::policy::outbound_from_proxy_body;
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+/// Version of the machine-readable compatibility report shape.
+pub const COMPAT_REPORT_SCHEMA_VERSION: u32 = 1;
+
+/// Kind of profile capability found in the user's effective profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CapabilityCategory {
+    Directive,
+    Section,
+    GeneralKey,
+    Rule,
+    Group,
+    ProxyType,
+}
+
+/// Runtime effect of a parsed profile capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CapabilityStatus {
+    Active,
+    Partial,
+    ParseOnly,
+    Unsupported,
+}
+
+/// One actual capability use in a parsed profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CapabilityFinding {
+    pub category: CapabilityCategory,
+    pub name: String,
+    pub status: CapabilityStatus,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
+
+/// Counts capability uses, rather than unique capability names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CapabilitySummary {
+    pub total: usize,
+    pub active: usize,
+    pub partial: usize,
+    pub parse_only: usize,
+    pub unsupported: usize,
+}
+
+impl CapabilitySummary {
+    fn from_findings(findings: &[CapabilityFinding]) -> Self {
+        let mut summary = Self {
+            total: findings.len(),
+            ..Self::default()
+        };
+        for finding in findings {
+            match finding.status {
+                CapabilityStatus::Active => summary.active += 1,
+                CapabilityStatus::Partial => summary.partial += 1,
+                CapabilityStatus::ParseOnly => summary.parse_only += 1,
+                CapabilityStatus::Unsupported => summary.unsupported += 1,
+            }
+        }
+        summary
+    }
+}
+
+/// Compatibility report for `spike check --compat`.
+#[derive(Debug, Serialize)]
+pub struct CompatReport {
+    pub schema_version: u32,
+    pub profile: String,
+    pub parsed: bool,
+    pub summary: CapabilitySummary,
+    pub capabilities: Vec<CapabilityFinding>,
+    // Legacy summary fields retained while consumers move to `capabilities`.
+    pub runtime_supported_proxies: usize,
+    pub runtime_unsupported_proxies: Vec<String>,
+    pub rule_types: Vec<String>,
+    pub skipped_rule_types: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Classification {
+    status: CapabilityStatus,
+    reason: &'static str,
+}
+
+const fn classified(status: CapabilityStatus, reason: &'static str) -> Classification {
+    Classification { status, reason }
+}
+
+/// Scan only capabilities that are present in the effective parsed profile.
+pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
+    let mut findings = Vec::new();
+
+    for meta in &profile.meta {
+        findings.push(CapabilityFinding {
+            category: CapabilityCategory::Directive,
+            name: format!("#!{}", meta.key),
+            status: CapabilityStatus::ParseOnly,
+            reason: "module metadata is preserved but does not drive installation or merging"
+                .into(),
+            subject: None,
+            source: meta.file.as_ref().map(display_path),
+            line: Some(meta.line),
+        });
+    }
+
+    for include in &profile.expanded_includes {
+        findings.push(CapabilityFinding {
+            category: CapabilityCategory::Directive,
+            name: "#!include (local)".into(),
+            status: CapabilityStatus::Active,
+            reason: "local include was expanded into the effective profile".into(),
+            subject: Some(display_path(include)),
+            source: None,
+            line: None,
+        });
+    }
+
+    for section in &profile.sections {
+        push_classified(
+            &mut findings,
+            CapabilityCategory::Section,
+            section.name.clone(),
+            section_classification(&section.name, section.kind),
+            Some(section.raw_name.clone()),
+            section.file.as_ref().map(display_path),
+            Some(section.line),
+        );
+
+        for entry in &section.entries {
+            if let Some(requirement) = entry.requirement() {
+                let name = if requirement
+                    .to_ascii_lowercase()
+                    .starts_with("#!requirement")
+                {
+                    "#!REQUIREMENT".to_string()
+                } else {
+                    requirement.to_ascii_uppercase()
+                };
+                findings.push(CapabilityFinding {
+                    category: CapabilityCategory::Directive,
+                    name,
+                    status: CapabilityStatus::ParseOnly,
+                    reason: "condition is preserved but runtime evaluation is intentionally frozen"
+                        .into(),
+                    subject: None,
+                    source: entry.file().map(display_path),
+                    line: Some(entry.line()),
+                });
+            }
+
+            if let Entry::Include { paths, .. } = entry {
+                for path in paths {
+                    let remote = looks_like_url(path);
+                    findings.push(CapabilityFinding {
+                        category: CapabilityCategory::Directive,
+                        name: if remote {
+                            "#!include (remote)".into()
+                        } else {
+                            "#!include (local)".into()
+                        },
+                        status: if remote {
+                            CapabilityStatus::ParseOnly
+                        } else {
+                            CapabilityStatus::Active
+                        },
+                        reason: if remote {
+                            "remote include is preserved but is not fetched or merged"
+                        } else {
+                            "local include is supported and expands when include loading is enabled"
+                        }
+                        .into(),
+                        subject: Some(if remote {
+                            super::remote_cache::redact_remote_url(path)
+                        } else {
+                            path.clone()
+                        }),
+                        source: entry.file().map(display_path),
+                        line: Some(entry.line()),
+                    });
+                }
+                continue;
+            }
+
+            match section.name.to_ascii_lowercase().as_str() {
+                "general" => scan_general_entry(&mut findings, entry),
+                "proxy" => scan_proxy_entry(&mut findings, entry),
+                "proxy group" => scan_group_entry(&mut findings, entry),
+                "rule" => scan_rule_entry(&mut findings, entry),
+                _ => {}
+            }
+        }
+    }
+
+    findings
+}
+
+/// Build the machine-readable report and legacy summary from one registry scan.
+pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
+    let capabilities = capability_registry(profile);
+    let summary = CapabilitySummary::from_findings(&capabilities);
+
+    let runtime_supported_proxies = capabilities
+        .iter()
+        .filter(|finding| finding.category == CapabilityCategory::ProxyType)
+        .filter(|finding| {
+            matches!(
+                finding.status,
+                CapabilityStatus::Active | CapabilityStatus::Partial
+            )
+        })
+        .count();
+    let runtime_unsupported_proxies = capabilities
+        .iter()
+        .filter(|finding| finding.category == CapabilityCategory::ProxyType)
+        .filter(|finding| {
+            matches!(
+                finding.status,
+                CapabilityStatus::ParseOnly | CapabilityStatus::Unsupported
+            )
+        })
+        .map(|finding| {
+            let subject = finding.subject.as_deref().unwrap_or(&finding.name);
+            format!("{subject} ({}): {}", finding.name, finding.reason)
+        })
+        .collect();
+
+    let rule_types: BTreeSet<String> = capabilities
+        .iter()
+        .filter(|finding| finding.category == CapabilityCategory::Rule)
+        .map(|finding| finding.name.clone())
+        .collect();
+    let skipped_rule_types: BTreeSet<String> = capabilities
+        .iter()
+        .filter(|finding| finding.category == CapabilityCategory::Rule)
+        .filter(|finding| finding.status == CapabilityStatus::Unsupported)
+        .map(|finding| finding.name.clone())
+        .collect();
+
+    CompatReport {
+        schema_version: COMPAT_REPORT_SCHEMA_VERSION,
+        profile: path.display().to_string(),
+        parsed: true,
+        summary,
+        capabilities,
+        runtime_supported_proxies,
+        runtime_unsupported_proxies,
+        rule_types: rule_types.into_iter().collect(),
+        skipped_rule_types: skipped_rule_types.into_iter().collect(),
+        notes: vec![
+            "Counts describe capability uses in this profile, not unique names".into(),
+            "GEOIP and IP-ASN require compatible MaxMind databases".into(),
+            "Listener addresses still require a process restart to change".into(),
+            "No Linux TUN, tproxy, gateway, or MITM runtime yet".into(),
+        ],
+    }
+}
+
+fn scan_general_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
+    let Entry::KeyValue { key, .. } = entry else {
+        return;
+    };
+    push_classified(
+        findings,
+        CapabilityCategory::GeneralKey,
+        key.to_ascii_lowercase(),
+        general_key_classification(key),
+        None,
+        entry.file().map(display_path),
+        Some(entry.line()),
+    );
+}
+
+fn scan_proxy_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
+    let Entry::Named { name, body, .. } = entry else {
+        return;
+    };
+    let parsed = match parse_proxy_body(body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            push_dynamic(
+                findings,
+                CapabilityCategory::ProxyType,
+                body.split(',').next().unwrap_or("").trim(),
+                CapabilityStatus::Unsupported,
+                format!("invalid proxy definition: {error}"),
+                Some(name.clone()),
+                entry,
+            );
+            return;
+        }
+    };
+    let type_name = parsed.type_name.to_ascii_lowercase();
+    let base = proxy_type_classification(&type_name);
+    if matches!(
+        base.status,
+        CapabilityStatus::Active | CapabilityStatus::Partial
+    ) && let Err(error) = outbound_from_proxy_body(body)
+    {
+        push_dynamic(
+            findings,
+            CapabilityCategory::ProxyType,
+            type_name,
+            CapabilityStatus::Unsupported,
+            format!("runtime rejected definition: {error}"),
+            Some(name.clone()),
+            entry,
+        );
+        return;
+    }
+    push_classified(
+        findings,
+        CapabilityCategory::ProxyType,
+        type_name,
+        base,
+        Some(name.clone()),
+        entry.file().map(display_path),
+        Some(entry.line()),
+    );
+}
+
+fn scan_group_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
+    let Entry::Named { name, body, .. } = entry else {
+        return;
+    };
+    match parse_group_body(body) {
+        Ok(group) => push_classified(
+            findings,
+            CapabilityCategory::Group,
+            group.type_name.to_ascii_lowercase(),
+            group_classification(&group.type_name),
+            Some(name.clone()),
+            entry.file().map(display_path),
+            Some(entry.line()),
+        ),
+        Err(error) => push_dynamic(
+            findings,
+            CapabilityCategory::Group,
+            body.split(',').next().unwrap_or("").trim(),
+            CapabilityStatus::Unsupported,
+            format!("invalid proxy group definition: {error}"),
+            Some(name.clone()),
+            entry,
+        ),
+    }
+}
+
+fn scan_rule_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
+    let Entry::List { value, .. } = entry else {
+        return;
+    };
+    match parse_rule_line(value) {
+        Ok(rule) => push_classified(
+            findings,
+            CapabilityCategory::Rule,
+            rule.rtype.to_ascii_uppercase(),
+            rule_classification(&rule.rtype),
+            None,
+            entry.file().map(display_path),
+            Some(entry.line()),
+        ),
+        Err(error) => push_dynamic(
+            findings,
+            CapabilityCategory::Rule,
+            value.split(',').next().unwrap_or("").trim(),
+            CapabilityStatus::Unsupported,
+            format!("invalid rule definition: {error}"),
+            None,
+            entry,
+        ),
+    }
+}
+
+fn push_classified(
+    findings: &mut Vec<CapabilityFinding>,
+    category: CapabilityCategory,
+    name: String,
+    classification: Classification,
+    subject: Option<String>,
+    source: Option<String>,
+    line: Option<usize>,
+) {
+    findings.push(CapabilityFinding {
+        category,
+        name,
+        status: classification.status,
+        reason: classification.reason.into(),
+        subject,
+        source,
+        line,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_dynamic(
+    findings: &mut Vec<CapabilityFinding>,
+    category: CapabilityCategory,
+    name: impl Into<String>,
+    status: CapabilityStatus,
+    reason: String,
+    subject: Option<String>,
+    entry: &Entry,
+) {
+    findings.push(CapabilityFinding {
+        category,
+        name: name.into(),
+        status,
+        reason,
+        subject,
+        source: entry.file().map(display_path),
+        line: Some(entry.line()),
+    });
+}
+
+fn section_classification(name: &str, kind: SectionKind) -> Classification {
+    match name.to_ascii_lowercase().as_str() {
+        "general" => classified(
+            CapabilityStatus::Partial,
+            "only the documented runtime key subset affects execution",
+        ),
+        "proxy" => classified(
+            CapabilityStatus::Partial,
+            "runtime support depends on each proxy type and its parameters",
+        ),
+        "proxy group" => classified(
+            CapabilityStatus::Partial,
+            "core group types run while advanced groups and parameters degrade",
+        ),
+        "rule" => classified(
+            CapabilityStatus::Partial,
+            "rule behavior depends on metadata available from the current inbound",
+        ),
+        "host" => classified(
+            CapabilityStatus::Partial,
+            "static addresses and per-domain DNS servers are implemented",
+        ),
+        "ruleset" => classified(
+            CapabilityStatus::Active,
+            "inline rulesets are expanded when referenced by a rule",
+        ),
+        "script" => classified(
+            CapabilityStatus::Partial,
+            "only the minimal SCRIPT rule evaluator runs; JavaScript does not",
+        ),
+        "url rewrite" | "header rewrite" | "body rewrite" | "map local" | "mitm" | "panel"
+        | "keystore" | "wireguard" | "ssid setting" | "replica" | "mtproto" => classified(
+            CapabilityStatus::ParseOnly,
+            "section is preserved but has no runtime executor",
+        ),
+        _ if kind == SectionKind::Unknown => classified(
+            CapabilityStatus::ParseOnly,
+            "unknown section is preserved for diagnostics and ignored at runtime",
+        ),
+        _ => classified(
+            CapabilityStatus::Unsupported,
+            "section has no registered runtime capability",
+        ),
+    }
+}
+
+fn general_key_classification(name: &str) -> Classification {
+    match name.to_ascii_lowercase().as_str() {
+        "mixed-port" | "port" | "http-port" | "http-listen" | "http-listen-port" | "socks-port"
+        | "socks5-port" | "socks5-listen" | "socks-listen-port" => classified(
+            CapabilityStatus::Active,
+            "configures an explicit proxy listener at process start",
+        ),
+        "loglevel" => classified(
+            CapabilityStatus::Active,
+            "sets the logging filter when the process starts",
+        ),
+        "ipv6" => classified(
+            CapabilityStatus::Active,
+            "controls IPv6 use in DNS and outbound connection resolution",
+        ),
+        "dns-server" => classified(
+            CapabilityStatus::Active,
+            "configures plain UDP DNS upstreams",
+        ),
+        "encrypted-dns-server" | "doh-server" => {
+            classified(CapabilityStatus::Active, "configures DoH or DoT upstreams")
+        }
+        "encrypted-dns-skip-cert-verification" => classified(
+            CapabilityStatus::Active,
+            "controls certificate verification for encrypted DNS",
+        ),
+        "always-real-ip" => classified(
+            CapabilityStatus::Active,
+            "excludes matching domains from fake-IP allocation",
+        ),
+        "skip-proxy" | "exclude-simple-hostnames" => classified(
+            CapabilityStatus::Active,
+            "selects DIRECT before ordered rule matching",
+        ),
+        "proxy-test-url" | "internet-test-url" | "test-timeout" => classified(
+            CapabilityStatus::Active,
+            "configures proxy-group health probes",
+        ),
+        "http-api" | "external-controller-access" | "http-api-web-dashboard" => classified(
+            CapabilityStatus::Active,
+            "configures the opt-in control API at process start",
+        ),
+        "proxy-restricted-to-lan" => classified(
+            CapabilityStatus::Active,
+            "restricts explicit proxy clients to loopback and private networks",
+        ),
+        "show-error-page" | "show-error-page-for-reject" => classified(
+            CapabilityStatus::Active,
+            "controls explicit HTTP proxy error bodies",
+        ),
+        "geoip-maxmind-url" | "disable-geoip-db-auto-update" => classified(
+            CapabilityStatus::Active,
+            "configures MaxMind database loading",
+        ),
+        "allow-wifi-access"
+        | "wifi-access-http-port"
+        | "wifi-access-socks5-port"
+        | "wifi-access-http-auth" => classified(
+            CapabilityStatus::Active,
+            "configures extra LAN-facing explicit proxy listeners",
+        ),
+        "read-etc-hosts" => classified(
+            CapabilityStatus::Active,
+            "consults the operating system hosts file during resolution",
+        ),
+        "hijack-dns" => classified(
+            CapabilityStatus::Partial,
+            "starts UDP DNS hijack only; TCP and transparent capture are absent",
+        ),
+        "gateway-restricted-to-lan" => classified(
+            CapabilityStatus::Partial,
+            "reuses client filtering on explicit inbounds; gateway mode is absent",
+        ),
+        "full-header-mode" => classified(
+            CapabilityStatus::Partial,
+            "affects plain absolute-form HTTP only",
+        ),
+        "always-raw-tcp-hosts" | "always-raw-tcp-keywords" | "force-http-engine-hosts" => {
+            classified(
+                CapabilityStatus::Partial,
+                "only affects the existing explicit HTTP path without TUN or MITM semantics",
+            )
+        }
+        _ if lookup_general_key(name).is_some() => classified(
+            CapabilityStatus::ParseOnly,
+            "known schema key is accepted but not consumed by the runtime",
+        ),
+        _ => classified(
+            CapabilityStatus::Unsupported,
+            "unknown General key is ignored by the runtime",
+        ),
+    }
+}
+
+fn rule_classification(name: &str) -> Classification {
+    match name.to_ascii_uppercase().as_str() {
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR" | "IP-CIDR6" | "SRC-IP"
+        | "DEST-PORT" | "PROTOCOL" | "AND" | "OR" | "NOT" | "FINAL" => classified(
+            CapabilityStatus::Active,
+            "matched by the current ordered router",
+        ),
+        "GEOIP" | "IP-ASN" => classified(
+            CapabilityStatus::Partial,
+            "matcher is active but requires a compatible MaxMind database",
+        ),
+        "USER-AGENT" | "URL-REGEX" => classified(
+            CapabilityStatus::Partial,
+            "full metadata is available only for explicit HTTP requests",
+        ),
+        "SUBNET" => classified(
+            CapabilityStatus::Partial,
+            "supports local interface CIDRs and optional SPIKE_SSID but not all network metadata",
+        ),
+        "SCRIPT" => classified(
+            CapabilityStatus::Partial,
+            "uses the minimal built-in evaluator rather than JavaScript",
+        ),
+        "RULE-SET" | "DOMAIN-SET" => classified(
+            CapabilityStatus::Partial,
+            "inline, local, and cached remote sets load at startup or reload only",
+        ),
+        "PROCESS-NAME" | "PROCESS-PATH" => classified(
+            CapabilityStatus::ParseOnly,
+            "current explicit inbounds do not collect process metadata",
+        ),
+        "IN-PORT" => classified(
+            CapabilityStatus::ParseOnly,
+            "current explicit inbounds do not populate the local listen port",
+        ),
+        _ if lookup_rule_type(name).is_some() => classified(
+            CapabilityStatus::ParseOnly,
+            "known rule is parsed but has no effective runtime context",
+        ),
+        _ => classified(
+            CapabilityStatus::Unsupported,
+            "unknown rule type is skipped by the runtime",
+        ),
+    }
+}
+
+fn group_classification(name: &str) -> Classification {
+    match name.to_ascii_lowercase().as_str() {
+        "select" => classified(
+            CapabilityStatus::Active,
+            "selects the configured or first available member",
+        ),
+        "url-test" | "url" => classified(
+            CapabilityStatus::Partial,
+            "HTTP HEAD health selection is implemented without persistent health state",
+        ),
+        "fallback" => classified(
+            CapabilityStatus::Partial,
+            "ordered health fallback is implemented without persistent health state",
+        ),
+        "load-balance" => classified(
+            CapabilityStatus::Partial,
+            "round-robin and bounded host persistence are implemented",
+        ),
+        "subnet" | "ssid" | "smart" => classified(
+            CapabilityStatus::ParseOnly,
+            "advanced group currently degrades to its default or first member",
+        ),
+        _ if lookup_group_type(name).is_some() => classified(
+            CapabilityStatus::ParseOnly,
+            "known group type has no complete runtime selector",
+        ),
+        _ => classified(
+            CapabilityStatus::Unsupported,
+            "unknown group type has no runtime selector",
+        ),
+    }
+}
+
+fn proxy_type_classification(name: &str) -> Classification {
+    match name.to_ascii_lowercase().as_str() {
+        "direct" => classified(
+            CapabilityStatus::Active,
+            "direct TCP and UDP forwarding are implemented",
+        ),
+        "http" | "https" | "socks5" | "socks5-tls" | "ss" | "trojan" | "snell" | "anytls"
+        | "hysteria2" | "tuic" | "vmess" | "h2-connect" | "trust-tunnel" => classified(
+            CapabilityStatus::Partial,
+            "runtime dialer exists with documented protocol and parameter limits",
+        ),
+        "ssh" | "wireguard" | "tailscale" | "external" => classified(
+            CapabilityStatus::ParseOnly,
+            "proxy schema is accepted but no runtime dialer exists",
+        ),
+        _ if lookup_proxy_type(name).is_some() => classified(
+            CapabilityStatus::ParseOnly,
+            "known proxy schema has no runtime dialer",
+        ),
+        _ => classified(
+            CapabilityStatus::Unsupported,
+            "unknown proxy type has no runtime dialer",
+        ),
+    }
+}
+
+fn looks_like_url(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn display_path(path: impl AsRef<Path>) -> String {
+    path.as_ref().display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn compatibility_report_matches_snapshot() {
+        let profile = parse_str(
+            r#"#!name=Compatibility fixture
+[General]
+#!include local.conf, https://token@example.test/general.conf?secret=value
+mixed-port = 6152 #!REQUIREMENT CORE_VERSION>=22
+hijack-dns = *:53
+block-quic = all
+future-key = value
+[Proxy]
+Local = direct
+Upstream = http, 127.0.0.1, 8080
+Shell = ssh, host.example, 22, username=root, password=secret
+Future = future-proxy, host.example, 443
+[Proxy Group]
+Default = select, Local
+Adaptive = smart, Local
+[Rule]
+DOMAIN,example.com,Default
+GEOIP,US,Default
+PROCESS-NAME,curl,Default
+FUTURE-RULE,value,Default #!MACOS-ONLY
+[MITM]
+enabled = true
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let report = compat_report(&profile, Path::new("compat-fixture.conf"));
+        let actual = serde_json::to_string_pretty(&report).unwrap();
+        let expected = include_str!("../../testdata/snapshots/compat-report.json").trim();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn invalid_runnable_proxy_is_reported_as_unsupported() {
+        let profile = parse_str(
+            "[Proxy]\nBad = ss, 127.0.0.1, 8388, encrypt-method=none, password=x\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+        let proxy = findings
+            .iter()
+            .find(|finding| finding.category == CapabilityCategory::ProxyType)
+            .unwrap();
+        assert_eq!(proxy.name, "ss");
+        assert_eq!(proxy.status, CapabilityStatus::Unsupported);
+        assert!(proxy.reason.contains("unsupported shadowsocks method"));
+    }
+}

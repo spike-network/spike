@@ -1,0 +1,239 @@
+{
+  "schema_version": 1,
+  "profile": "compat-fixture.conf",
+  "parsed": true,
+  "summary": {
+    "total": 24,
+    "active": 5,
+    "partial": 7,
+    "parse_only": 9,
+    "unsupported": 3
+  },
+  "capabilities": [
+    {
+      "category": "directive",
+      "name": "#!name",
+      "status": "parse-only",
+      "reason": "module metadata is preserved but does not drive installation or merging",
+      "source": "<string>",
+      "line": 1
+    },
+    {
+      "category": "section",
+      "name": "General",
+      "status": "partial",
+      "reason": "only the documented runtime key subset affects execution",
+      "subject": "General",
+      "source": "<string>",
+      "line": 2
+    },
+    {
+      "category": "directive",
+      "name": "#!include (local)",
+      "status": "active",
+      "reason": "local include is supported and expands when include loading is enabled",
+      "subject": "local.conf",
+      "source": "<string>",
+      "line": 3
+    },
+    {
+      "category": "directive",
+      "name": "#!include (remote)",
+      "status": "parse-only",
+      "reason": "remote include is preserved but is not fetched or merged",
+      "subject": "https://example.test/%3Credacted%3E?%3Credacted%3E",
+      "source": "<string>",
+      "line": 3
+    },
+    {
+      "category": "directive",
+      "name": "#!REQUIREMENT",
+      "status": "parse-only",
+      "reason": "condition is preserved but runtime evaluation is intentionally frozen",
+      "source": "<string>",
+      "line": 4
+    },
+    {
+      "category": "general-key",
+      "name": "mixed-port",
+      "status": "active",
+      "reason": "configures an explicit proxy listener at process start",
+      "source": "<string>",
+      "line": 4
+    },
+    {
+      "category": "general-key",
+      "name": "hijack-dns",
+      "status": "partial",
+      "reason": "starts UDP DNS hijack only; TCP and transparent capture are absent",
+      "source": "<string>",
+      "line": 5
+    },
+    {
+      "category": "general-key",
+      "name": "block-quic",
+      "status": "parse-only",
+      "reason": "known schema key is accepted but not consumed by the runtime",
+      "source": "<string>",
+      "line": 6
+    },
+    {
+      "category": "general-key",
+      "name": "future-key",
+      "status": "unsupported",
+      "reason": "unknown General key is ignored by the runtime",
+      "source": "<string>",
+      "line": 7
+    },
+    {
+      "category": "section",
+      "name": "Proxy",
+      "status": "partial",
+      "reason": "runtime support depends on each proxy type and its parameters",
+      "subject": "Proxy",
+      "source": "<string>",
+      "line": 8
+    },
+    {
+      "category": "proxy-type",
+      "name": "direct",
+      "status": "active",
+      "reason": "direct TCP and UDP forwarding are implemented",
+      "subject": "Local",
+      "source": "<string>",
+      "line": 9
+    },
+    {
+      "category": "proxy-type",
+      "name": "http",
+      "status": "partial",
+      "reason": "runtime dialer exists with documented protocol and parameter limits",
+      "subject": "Upstream",
+      "source": "<string>",
+      "line": 10
+    },
+    {
+      "category": "proxy-type",
+      "name": "ssh",
+      "status": "parse-only",
+      "reason": "proxy schema is accepted but no runtime dialer exists",
+      "subject": "Shell",
+      "source": "<string>",
+      "line": 11
+    },
+    {
+      "category": "proxy-type",
+      "name": "future-proxy",
+      "status": "unsupported",
+      "reason": "unknown proxy type has no runtime dialer",
+      "subject": "Future",
+      "source": "<string>",
+      "line": 12
+    },
+    {
+      "category": "section",
+      "name": "Proxy Group",
+      "status": "partial",
+      "reason": "core group types run while advanced groups and parameters degrade",
+      "subject": "Proxy Group",
+      "source": "<string>",
+      "line": 13
+    },
+    {
+      "category": "group",
+      "name": "select",
+      "status": "active",
+      "reason": "selects the configured or first available member",
+      "subject": "Default",
+      "source": "<string>",
+      "line": 14
+    },
+    {
+      "category": "group",
+      "name": "smart",
+      "status": "parse-only",
+      "reason": "advanced group currently degrades to its default or first member",
+      "subject": "Adaptive",
+      "source": "<string>",
+      "line": 15
+    },
+    {
+      "category": "section",
+      "name": "Rule",
+      "status": "partial",
+      "reason": "rule behavior depends on metadata available from the current inbound",
+      "subject": "Rule",
+      "source": "<string>",
+      "line": 16
+    },
+    {
+      "category": "rule",
+      "name": "DOMAIN",
+      "status": "active",
+      "reason": "matched by the current ordered router",
+      "source": "<string>",
+      "line": 17
+    },
+    {
+      "category": "rule",
+      "name": "GEOIP",
+      "status": "partial",
+      "reason": "matcher is active but requires a compatible MaxMind database",
+      "source": "<string>",
+      "line": 18
+    },
+    {
+      "category": "rule",
+      "name": "PROCESS-NAME",
+      "status": "parse-only",
+      "reason": "current explicit inbounds do not collect process metadata",
+      "source": "<string>",
+      "line": 19
+    },
+    {
+      "category": "directive",
+      "name": "#!MACOS-ONLY",
+      "status": "parse-only",
+      "reason": "condition is preserved but runtime evaluation is intentionally frozen",
+      "source": "<string>",
+      "line": 20
+    },
+    {
+      "category": "rule",
+      "name": "FUTURE-RULE",
+      "status": "unsupported",
+      "reason": "unknown rule type is skipped by the runtime",
+      "source": "<string>",
+      "line": 20
+    },
+    {
+      "category": "section",
+      "name": "MITM",
+      "status": "parse-only",
+      "reason": "section is preserved but has no runtime executor",
+      "subject": "MITM",
+      "source": "<string>",
+      "line": 21
+    }
+  ],
+  "runtime_supported_proxies": 2,
+  "runtime_unsupported_proxies": [
+    "Shell (ssh): proxy schema is accepted but no runtime dialer exists",
+    "Future (future-proxy): unknown proxy type has no runtime dialer"
+  ],
+  "rule_types": [
+    "DOMAIN",
+    "FUTURE-RULE",
+    "GEOIP",
+    "PROCESS-NAME"
+  ],
+  "skipped_rule_types": [
+    "FUTURE-RULE"
+  ],
+  "notes": [
+    "Counts describe capability uses in this profile, not unique names",
+    "GEOIP and IP-ASN require compatible MaxMind databases",
+    "Listener addresses still require a process restart to change",
+    "No Linux TUN, tproxy, gateway, or MITM runtime yet"
+  ]
+}
