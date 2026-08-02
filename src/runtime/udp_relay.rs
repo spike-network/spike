@@ -1782,7 +1782,7 @@ Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRE
         )
         .await
         .unwrap();
-        let socket = PolicyUdpSocket::new(datagram, "127.0.0.1".to_string(), peer.port(), peer);
+        let socket = PolicyUdpSocket::new(datagram, "127.0.0.1".to_string(), peer);
         socket
             .try_send(&quinn::udp::Transmit {
                 destination: peer,

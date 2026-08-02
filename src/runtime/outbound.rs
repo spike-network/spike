@@ -2,6 +2,7 @@
 
 use crate::runtime::anytls;
 use crate::runtime::hysteria2::{self, Hy2Config};
+use crate::runtime::port_hopping::PortHoppingConfig;
 use crate::runtime::snell;
 use crate::runtime::ss::{self, SsMethod};
 use crate::runtime::stream::AnyStream;
@@ -217,7 +218,7 @@ pub enum Outbound {
         sni: Option<String>,
         skip_cert_verify: bool,
         /// Inclusive port range for hopping.
-        port_hopping: Option<(u16, u16)>,
+        port_hopping: Option<PortHoppingConfig>,
         salamander: Option<String>,
         gecko: Option<String>,
         download_bandwidth: Option<String>,
@@ -256,7 +257,7 @@ pub enum Outbound {
         sni: Option<String>,
         skip_cert_verify: bool,
         alpn: Vec<String>,
-        port_hopping: Option<(u16, u16)>,
+        port_hopping: Option<PortHoppingConfig>,
     },
 }
 
@@ -310,7 +311,7 @@ fn hysteria2_config(outbound: &Outbound) -> Hy2Config {
         password: password.clone(),
         sni: sni.clone(),
         skip_cert_verify: *skip_cert_verify,
-        port_hopping: *port_hopping,
+        port_hopping: port_hopping.clone(),
         salamander: salamander.clone(),
         gecko: gecko.clone(),
         download_bandwidth_bps,
@@ -345,7 +346,7 @@ fn tuic_config(outbound: &Outbound) -> TuicConfig {
         sni: sni.clone(),
         skip_cert_verify: *skip_cert_verify,
         alpn: alpn.clone(),
-        port_hopping: *port_hopping,
+        port_hopping: port_hopping.clone(),
     }
 }
 

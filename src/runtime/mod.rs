@@ -29,6 +29,7 @@ mod listen;
 mod outbound;
 mod policy;
 mod policy_path;
+mod port_hopping;
 mod provider_refresh;
 mod quinn_datagram;
 mod remote_cache;

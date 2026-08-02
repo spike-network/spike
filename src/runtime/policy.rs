@@ -668,8 +668,15 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
         "hysteria2" => {
             let password = param_str(p, "password")
                 .ok_or_else(|| anyhow::anyhow!("hysteria2 missing password"))?;
+            let hopping_interval = param_str(p, "port-hopping-interval");
             let port_hopping = param_str(p, "port-hopping")
-                .and_then(|s| crate::runtime::hysteria2::parse_port_hopping(&s));
+                .map(|value| {
+                    crate::runtime::port_hopping::PortHoppingConfig::parse(
+                        &value,
+                        hopping_interval.as_deref(),
+                    )
+                })
+                .transpose()?;
             Ok(Outbound::Hysteria2 {
                 server: p
                     .server
@@ -746,8 +753,15 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let hopping_interval = param_str(p, "port-hopping-interval");
             let port_hopping = param_str(p, "port-hopping")
-                .and_then(|s| crate::runtime::hysteria2::parse_port_hopping(&s));
+                .map(|value| {
+                    crate::runtime::port_hopping::PortHoppingConfig::parse(
+                        &value,
+                        hopping_interval.as_deref(),
+                    )
+                })
+                .transpose()?;
             Ok(Outbound::Tuic {
                 server: p
                     .server
@@ -836,7 +850,7 @@ mod tests {
     #[test]
     fn hysteria2_parsed() {
         let leaf = leaf_from_proxy_body(
-            "hysteria2, 1.2.3.4, 28000, password=secret, skip-cert-verify=true, sni=www.example.com, port-hopping=28000-29000",
+            "hysteria2, 1.2.3.4, 443, password=secret, skip-cert-verify=true, sni=www.example.com, port-hopping=28000;29000-29001, port-hopping-interval=15",
         )
         .unwrap();
         match leaf.outbound {
@@ -850,11 +864,13 @@ mod tests {
                 ..
             } => {
                 assert_eq!(server, "1.2.3.4");
-                assert_eq!(port, 28000);
+                assert_eq!(port, 443);
                 assert_eq!(password, "secret");
                 assert_eq!(sni.as_deref(), Some("www.example.com"));
                 assert!(skip_cert_verify);
-                assert_eq!(port_hopping, Some((28000, 29000)));
+                let port_hopping = port_hopping.expect("port hopping");
+                assert_eq!(port_hopping.ports(), &[28000, 29000, 29001]);
+                assert_eq!(port_hopping.interval(), Duration::from_secs(15));
             }
             _ => panic!("expected hysteria2"),
         }

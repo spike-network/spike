@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 /// to a driver task. That task is the sole owner of the policy datagram and
 /// concurrently forwards replies back into `poll_recv`.
 pub(crate) struct PolicyUdpSocket {
-    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+    outgoing: mpsc::UnboundedSender<(u16, Vec<u8>)>,
     incoming: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
     driver_error: Arc<Mutex<Option<String>>>,
     peer: SocketAddr,
@@ -25,13 +25,8 @@ pub(crate) struct PolicyUdpSocket {
 }
 
 impl PolicyUdpSocket {
-    pub(crate) fn new(
-        mut datagram: PolicyDatagram,
-        server: String,
-        port: u16,
-        peer: SocketAddr,
-    ) -> Arc<Self> {
-        let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    pub(crate) fn new(mut datagram: PolicyDatagram, server: String, peer: SocketAddr) -> Arc<Self> {
+        let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel::<(u16, Vec<u8>)>();
         let (incoming_tx, incoming) = mpsc::unbounded_channel::<Vec<u8>>();
         let driver_error = Arc::new(Mutex::new(None));
         let task_error = Arc::clone(&driver_error);
@@ -40,8 +35,8 @@ impl PolicyUdpSocket {
                 loop {
                     tokio::select! {
                         packet = outgoing_rx.recv() => {
-                            let Some(packet) = packet else { break; };
-                            datagram.send(server.clone(), port, packet).await?;
+                            let Some((destination_port, packet)) = packet else { break; };
+                            datagram.send(server.clone(), destination_port, packet).await?;
                         }
                         reply = datagram.recv() => {
                             let (_host, _port, packet) = reply?;
@@ -100,7 +95,7 @@ impl AsyncUdpSocket for PolicyUdpSocket {
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
-        if transmit.destination != self.peer {
+        if transmit.destination.ip() != self.peer.ip() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -113,12 +108,12 @@ impl AsyncUdpSocket for PolicyUdpSocket {
         if let Some(segment_size) = transmit.segment_size {
             for segment in transmit.contents.chunks(segment_size) {
                 self.outgoing
-                    .send(segment.to_vec())
+                    .send((transmit.destination.port(), segment.to_vec()))
                     .map_err(|_| self.closed_error())?;
             }
         } else {
             self.outgoing
-                .send(transmit.contents.to_vec())
+                .send((transmit.destination.port(), transmit.contents.to_vec()))
                 .map_err(|_| self.closed_error())?;
         }
         Ok(())

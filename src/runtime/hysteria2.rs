@@ -14,6 +14,7 @@
 //! (`gecko-password`) obfuscation are supported.
 
 use crate::runtime::gecko::{self, GeckoReassembler};
+use crate::runtime::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp};
 use crate::runtime::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::PolicyDatagram;
@@ -44,7 +45,7 @@ pub struct Hy2Config {
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
     /// Inclusive range for port hopping, e.g. `(28000, 29000)`.
-    pub port_hopping: Option<(u16, u16)>,
+    pub port_hopping: Option<PortHoppingConfig>,
     /// Salamander obfuscation PSK (`salamander-password=`).
     pub salamander: Option<String>,
     /// Gecko long-header fragmentation PSK (`gecko-password=`); implies Salamander.
@@ -82,7 +83,11 @@ async fn dial_hysteria2_inner(
     dial_opts: crate::runtime::outbound::DialOptions,
     datagram: Option<PolicyDatagram>,
 ) -> Result<AnyStream> {
-    let port = pick_port(cfg);
+    let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
+    let port = hopping
+        .as_ref()
+        .map(PortHoppingSchedule::current_port)
+        .unwrap_or(cfg.port);
     let (server_name, disable_sni) =
         crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
 
@@ -92,10 +97,16 @@ async fn dial_hysteria2_inner(
 
     let socket = datagram.map(|datagram| {
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
-            PolicyUdpSocket::new(datagram, cfg.server.clone(), port, addr);
+            PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
         socket
     });
-    let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref(), socket)?;
+    let mut endpoint = make_endpoint(
+        cfg.salamander.as_deref(),
+        cfg.gecko.as_deref(),
+        socket,
+        addr,
+        hopping,
+    )?;
     let client_cfg =
         make_client_config(cfg.skip_cert_verify, cfg.upload_bandwidth_bps, disable_sni)?;
     endpoint.set_default_client_config(client_cfg);
@@ -184,16 +195,26 @@ impl Hy2UdpConn {
         dial_opts: crate::runtime::outbound::DialOptions,
         datagram: Option<PolicyDatagram>,
     ) -> Result<Self> {
-        let port = pick_port(cfg);
+        let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
+        let port = hopping
+            .as_ref()
+            .map(PortHoppingSchedule::current_port)
+            .unwrap_or(cfg.port);
         let (server_name, disable_sni) =
             crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
         let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
-                PolicyUdpSocket::new(datagram, cfg.server.clone(), port, addr);
+                PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
             socket
         });
-        let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref(), socket)?;
+        let mut endpoint = make_endpoint(
+            cfg.salamander.as_deref(),
+            cfg.gecko.as_deref(),
+            socket,
+            addr,
+            hopping,
+        )?;
         endpoint.set_default_client_config(make_client_config(
             cfg.skip_cert_verify,
             cfg.upload_bandwidth_bps,
@@ -313,19 +334,6 @@ fn decode_varint_at(buf: &[u8], off: usize) -> Result<(u64, usize)> {
     }
 }
 
-fn pick_port(cfg: &Hy2Config) -> u16 {
-    if let Some((lo, hi)) = cfg.port_hopping {
-        let lo = lo.min(hi);
-        let hi = lo.max(hi);
-        if lo == hi {
-            return lo;
-        }
-        rand::thread_rng().gen_range(lo..=hi)
-    } else {
-        cfg.port
-    }
-}
-
 async fn resolve_udp_addr(
     host: &str,
     port: u16,
@@ -356,6 +364,8 @@ fn make_endpoint(
     salamander: Option<&str>,
     gecko: Option<&str>,
     transport: Option<Arc<dyn quinn::AsyncUdpSocket>>,
+    peer: SocketAddr,
+    hopping: Option<PortHoppingSchedule>,
 ) -> Result<Endpoint> {
     let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
     let inner = match transport {
@@ -368,6 +378,7 @@ fn make_endpoint(
                 .context("wrap udp socket")?
         }
     };
+    let inner = PortHoppingUdp::wrap(inner, peer, hopping);
 
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(gpsk) = gecko {
         if gpsk.len() < 4 {
@@ -934,14 +945,6 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 }
 
-/// Parse `28000-29000` style ranges.
-pub fn parse_port_hopping(s: &str) -> Option<(u16, u16)> {
-    let (a, b) = s.split_once('-')?;
-    let lo: u16 = a.trim().parse().ok()?;
-    let hi: u16 = b.trim().parse().ok()?;
-    Some((lo.min(hi), lo.max(hi)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,11 +963,5 @@ mod tests {
         let enc = encode_tcp_request("example.com:443");
         // first varint is 0x401
         assert_eq!(enc[0] & 0xc0, 0x40);
-    }
-
-    #[test]
-    fn parse_port_range() {
-        let (lo, hi) = parse_port_hopping("28000-29000").unwrap();
-        assert_eq!((lo, hi), (28000, 29000));
     }
 }

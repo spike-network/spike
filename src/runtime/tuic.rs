@@ -5,6 +5,7 @@
 //!
 //! Spec v5: https://github.com/tuic-protocol/tuic/blob/master/SPEC.md
 
+use crate::runtime::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp};
 use crate::runtime::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::PolicyDatagram;
@@ -41,7 +42,7 @@ pub struct TuicConfig {
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
     pub alpn: Vec<String>,
-    pub port_hopping: Option<(u16, u16)>,
+    pub port_hopping: Option<PortHoppingConfig>,
 }
 
 pub async fn dial_tuic(
@@ -70,17 +71,11 @@ async fn dial_tuic_inner(
     dial_opts: crate::runtime::outbound::DialOptions,
     datagram: Option<PolicyDatagram>,
 ) -> Result<AnyStream> {
-    let port = if let Some((lo, hi)) = cfg.port_hopping {
-        let lo = lo.min(hi);
-        let hi = lo.max(hi);
-        if lo == hi {
-            lo
-        } else {
-            rand::thread_rng().gen_range(lo..=hi)
-        }
-    } else {
-        cfg.port
-    };
+    let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
+    let port = hopping
+        .as_ref()
+        .map(PortHoppingSchedule::current_port)
+        .unwrap_or(cfg.port);
 
     let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
     let (server_name, disable_sni) =
@@ -89,10 +84,10 @@ async fn dial_tuic_inner(
 
     let socket = datagram.map(|datagram| {
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
-            PolicyUdpSocket::new(datagram, cfg.server.clone(), port, addr);
+            PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
         socket
     });
-    let mut endpoint = make_endpoint(socket)?;
+    let mut endpoint = make_endpoint(socket, addr, hopping)?;
     let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
         vec![b"h3".to_vec()]
     } else {
@@ -188,26 +183,20 @@ impl TuicUdpConn {
         dial_opts: crate::runtime::outbound::DialOptions,
         datagram: Option<PolicyDatagram>,
     ) -> Result<Self> {
-        let port = if let Some((lo, hi)) = cfg.port_hopping {
-            let lo = lo.min(hi);
-            let hi = lo.max(hi);
-            if lo == hi {
-                lo
-            } else {
-                rand::thread_rng().gen_range(lo..=hi)
-            }
-        } else {
-            cfg.port
-        };
+        let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
+        let port = hopping
+            .as_ref()
+            .map(PortHoppingSchedule::current_port)
+            .unwrap_or(cfg.port);
         let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
         let (server_name, disable_sni) =
             crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
-                PolicyUdpSocket::new(datagram, cfg.server.clone(), port, addr);
+                PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
             socket
         });
-        let mut endpoint = make_endpoint(socket)?;
+        let mut endpoint = make_endpoint(socket, addr, hopping)?;
         let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
             vec![b"h3".to_vec()]
         } else {
@@ -286,20 +275,25 @@ impl TuicUdpConn {
     }
 }
 
-fn make_endpoint(socket: Option<Arc<dyn quinn::AsyncUdpSocket>>) -> Result<Endpoint> {
-    match socket {
-        Some(socket) => {
-            let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
-            Endpoint::new_with_abstract_socket(
-                quinn::EndpointConfig::default(),
-                None,
-                socket,
-                runtime,
-            )
-            .context("create TUIC quinn endpoint")
+fn make_endpoint(
+    socket: Option<Arc<dyn quinn::AsyncUdpSocket>>,
+    peer: SocketAddr,
+    hopping: Option<PortHoppingSchedule>,
+) -> Result<Endpoint> {
+    let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
+    let socket = match socket {
+        Some(socket) => socket,
+        None => {
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").context("bind UDP for TUIC")?;
+            socket.set_nonblocking(true)?;
+            runtime
+                .wrap_udp_socket(socket)
+                .context("wrap TUIC UDP socket")?
         }
-        None => Endpoint::client("0.0.0.0:0".parse()?).context("create TUIC client endpoint"),
-    }
+    };
+    let socket = PortHoppingUdp::wrap(socket, peer, hopping);
+    Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), None, socket, runtime)
+        .context("create TUIC quinn endpoint")
 }
 
 fn parse_tuic_packet_full(buf: &[u8], ver: u8) -> Result<(String, u16, Vec<u8>)> {
