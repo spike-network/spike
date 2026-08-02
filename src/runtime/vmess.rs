@@ -124,6 +124,46 @@ pub async fn dial_vmess_udp(
     .await
 }
 
+/// Open a VMess UDP association over an already-connected transport.
+///
+/// The supplied stream reaches the VMess server through an arbitrary TCP
+/// policy chain. VMess's TLS and optional WebSocket layers are then applied on
+/// top before the UDP command header is written.
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge VMess schema
+pub async fn dial_vmess_udp_over(
+    stream: AnyStream,
+    server: &str,
+    port: u16,
+    uuid: &str,
+    security: VmessSecurity,
+    use_tls: bool,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+) -> Result<AnyStream> {
+    dial_vmess_over_transport_cmd(
+        stream,
+        server,
+        port,
+        uuid,
+        security,
+        use_tls,
+        sni,
+        skip_cert_verify,
+        ws,
+        ws_path,
+        ws_headers,
+        target_host,
+        target_port,
+        CMD_UDP,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)] // dial params mirror the Surge VMess schema
 async fn dial_vmess_cmd(
     server: &str,
@@ -144,14 +184,49 @@ async fn dial_vmess_cmd(
     let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("vmess connect {server}:{port}"))?;
+    dial_vmess_over_transport_cmd(
+        AnyStream::new(tcp),
+        server,
+        port,
+        uuid,
+        security,
+        use_tls,
+        sni,
+        skip_cert_verify,
+        ws,
+        ws_path,
+        ws_headers,
+        target_host,
+        target_port,
+        cmd,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge VMess schema
+async fn dial_vmess_over_transport_cmd(
+    stream: AnyStream,
+    server: &str,
+    port: u16,
+    uuid: &str,
+    security: VmessSecurity,
+    use_tls: bool,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+    cmd: u8,
+) -> Result<AnyStream> {
     let mut stream = if use_tls {
         let name = sni.unwrap_or(server);
-        let tls = crate::runtime::trojan::wrap_tls(tcp, name, skip_cert_verify)
+        crate::runtime::trojan::wrap_tls_stream(stream, name, skip_cert_verify)
             .await
-            .context("vmess TLS")?;
-        AnyStream::new(tls)
+            .context("vmess TLS")?
     } else {
-        AnyStream::new(tcp)
+        stream
     };
     if ws {
         let path = ws_path.unwrap_or("/");
@@ -712,6 +787,7 @@ fn append_addr(out: &mut Vec<u8>, host: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn uuid_parse() {
@@ -742,5 +818,31 @@ mod tests {
             hex::encode(out),
             "53e9d7e1bd7bd25022b71ead07d8a596efc8a845c7888652fd684b4903dc8892"
         );
+    }
+
+    #[tokio::test]
+    async fn udp_can_start_over_an_existing_transport() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let _stream = dial_vmess_udp_over(
+            AnyStream::new(client),
+            "vmess.test",
+            443,
+            "0233d11c-15a4-47d3-ade3-48ffca0ce119",
+            VmessSecurity::Aes128Gcm,
+            false,
+            None,
+            false,
+            false,
+            None,
+            None,
+            "origin.test",
+            53,
+        )
+        .await
+        .unwrap();
+
+        let mut header = [0u8; 256];
+        let length = server.read(&mut header).await.unwrap();
+        assert!(length > 32);
     }
 }

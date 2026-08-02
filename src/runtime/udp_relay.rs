@@ -497,6 +497,12 @@ async fn open_leaf_datagram(
                 server: server.clone(),
                 port: *port,
             }),
+            Outbound::Vmess { server, port, .. } => PreparedUnderlying::Stream(StreamUnderlying {
+                engine: Arc::clone(engine),
+                policy: underlying.to_string(),
+                server: server.clone(),
+                port: *port,
+            }),
             _ => bail!(
                 "UDP policy `{leaf_name}` cannot use underlying-proxy `{underlying}` with its current transport"
             ),
@@ -730,14 +736,13 @@ async fn run_outbound_session(
             ws_path,
             ws_headers,
         } => {
-            match underlying {
-                PreparedUnderlying::None => {}
-                PreparedUnderlying::Datagram(_)
-                | PreparedUnderlying::Stream(_)
-                | PreparedUnderlying::Socks5 { .. } => {
-                    bail!("VMess UDP stream underlying is not wired yet")
+            let transport = match underlying {
+                PreparedUnderlying::None => None,
+                PreparedUnderlying::Stream(underlying) => Some(underlying),
+                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid datagram transport prepared for VMess")
                 }
-            }
+            };
             session_vmess(
                 reply_sink,
                 &server,
@@ -750,6 +755,7 @@ async fn run_outbound_session(
                 ws,
                 ws_path.as_deref(),
                 ws_headers.as_deref(),
+                transport,
                 opts,
                 rx,
                 idle_timeout,
@@ -777,6 +783,7 @@ async fn session_vmess(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    transport: Option<StreamUnderlying>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
@@ -794,22 +801,44 @@ async fn session_vmess(
                 let Some((host, port, payload)) = msg else { break; };
                 let key = (host.clone(), port);
                 if !tunnels.contains_key(&key) {
-                    let t = crate::runtime::vmess::dial_vmess_udp(
-                        server,
-                        sport,
-                        uuid,
-                        security,
-                        use_tls,
-                        sni,
-                        skip_cert_verify,
-                        ws,
-                        ws_path,
-                        ws_headers,
-                        &host,
-                        port,
-                        opts,
-                    )
-                    .await?;
+                    let t = match transport.as_ref() {
+                        Some(transport) => {
+                            crate::runtime::vmess::dial_vmess_udp_over(
+                                transport.dial().await?,
+                                server,
+                                sport,
+                                uuid,
+                                security,
+                                use_tls,
+                                sni,
+                                skip_cert_verify,
+                                ws,
+                                ws_path,
+                                ws_headers,
+                                &host,
+                                port,
+                            )
+                            .await?
+                        }
+                        None => {
+                            crate::runtime::vmess::dial_vmess_udp(
+                                server,
+                                sport,
+                                uuid,
+                                security,
+                                use_tls,
+                                sni,
+                                skip_cert_verify,
+                                ws,
+                                ws_path,
+                                ws_headers,
+                                &host,
+                                port,
+                                opts,
+                            )
+                            .await?
+                        }
+                    };
                     tunnels.insert(key.clone(), t);
                 }
                 if let Some(t) = tunnels.get_mut(&key) {
