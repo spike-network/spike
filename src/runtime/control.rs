@@ -303,6 +303,7 @@ impl ControlPlane {
                 gateway_config: self.transparent.gateway_config.as_ref(),
                 allow_stale_on_error: !scheduled_provider_refresh,
                 force_provider_refresh,
+                policy_path_cache_only: !scheduled_provider_refresh,
                 require_complete_policy_paths: scheduled_provider_refresh,
             },
         )
@@ -593,6 +594,7 @@ pub async fn load_snapshot(
             gateway_config,
             allow_stale_on_error: true,
             force_provider_refresh: false,
+            policy_path_cache_only: true,
             require_complete_policy_paths: false,
         },
     )
@@ -604,6 +606,7 @@ struct SnapshotLoadOptions<'a> {
     gateway_config: Option<&'a GatewayRuntimeConfig>,
     allow_stale_on_error: bool,
     force_provider_refresh: bool,
+    policy_path_cache_only: bool,
     require_complete_policy_paths: bool,
 }
 
@@ -644,6 +647,7 @@ async fn load_snapshot_at_revision(
         cache_dir: directories.cache_dir.join("policy-path"),
         allow_stale_on_error: options.allow_stale_on_error,
         force_refresh: options.force_provider_refresh,
+        cache_only: options.policy_path_cache_only,
         ..Default::default()
     };
     let report = table

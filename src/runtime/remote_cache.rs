@@ -15,6 +15,8 @@ const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub struct RemoteCacheOptions {
     pub cache_dir: PathBuf,
     pub force_refresh: bool,
+    /// Read an existing cache entry without attempting network access.
+    pub cache_only: bool,
     /// Permit a failed network fetch to return an older validated cache file.
     pub allow_stale_on_error: bool,
     pub timeout: Duration,
@@ -27,6 +29,7 @@ impl Default for RemoteCacheOptions {
         Self {
             cache_dir: default_cache_root().join("remote"),
             force_refresh: false,
+            cache_only: false,
             allow_stale_on_error: true,
             timeout: Duration::from_secs(30),
             user_agent: format!("spike/{}", env!("CARGO_PKG_VERSION")),
@@ -117,6 +120,16 @@ async fn fetch_url_cached(
     let parsed_url = validate_remote_url(url)?;
     let safe_url = redact_remote_url(url);
     let cache_path = cache_file(&opts.cache_dir, namespace, url);
+    if opts.cache_only {
+        let text = read_bounded_text(&cache_path, opts.max_bytes, true).with_context(|| {
+            format!(
+                "no usable cached remote resource for {safe_url} at {}",
+                cache_path.display()
+            )
+        })?;
+        debug!(url = %safe_url, %namespace, "remote cache-only hit");
+        return Ok((text, cache_path));
+    }
     let mut cache_writable = true;
     if let Some(parent) = cache_path.parent()
         && let Err(error) = crate::runtime::directories::ensure_private_directory(parent)
@@ -176,7 +189,7 @@ pub(crate) fn next_refresh_after(
 ) -> Duration {
     regular_file_age(&cache_file(cache_dir, namespace, url))
         .map(|age| update_interval.saturating_sub(age))
-        .unwrap_or(update_interval)
+        .unwrap_or(Duration::ZERO)
 }
 
 fn validate_remote_url(raw: &str) -> Result<reqwest::Url> {
@@ -445,6 +458,62 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!format!("{error:#}").contains("stale-safe"));
+    }
+
+    #[tokio::test]
+    async fn cache_only_reads_stale_data_without_connecting() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/list");
+        let cache_dir = temp_dir("cache-only");
+        let cache_path = cache_file(&cache_dir, "test", &url);
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        write_cache_atomic(&cache_path, b"cached-safe").unwrap();
+        let opts = RemoteCacheOptions {
+            cache_dir,
+            cache_only: true,
+            force_refresh: true,
+            max_bytes: 32,
+            ..Default::default()
+        };
+
+        let (text, path) = load_text(&url, Path::new("."), "test", Duration::ZERO, &opts)
+            .await
+            .unwrap();
+        assert_eq!(text, "cached-safe");
+        assert_eq!(path, cache_path);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+
+        fs::remove_file(&cache_path).unwrap();
+        let error = load_text(&url, Path::new("."), "test", Duration::ZERO, &opts)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("no usable cached remote resource"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn missing_cache_is_due_for_immediate_refresh() {
+        let cache_dir = temp_dir("missing-refresh");
+        assert_eq!(
+            next_refresh_after(
+                &cache_dir,
+                "test",
+                "https://example.test/list",
+                Duration::from_secs(3600),
+            ),
+            Duration::ZERO
+        );
     }
 
     #[tokio::test]

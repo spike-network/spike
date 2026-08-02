@@ -344,6 +344,7 @@ fn wait_for_member(runtime: &RunningSpike, member: &str) -> Value {
 fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
     let server = ProviderServer::start("Node-A");
     let runtime = RunningSpike::start_with_interval(&server, 60);
+    wait_for_member(&runtime, "Node-A");
     let initial_revision = runtime.status()["revision"].as_u64().unwrap();
     assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
 
@@ -378,6 +379,7 @@ fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
 fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
     let server = ProviderServer::start("Node-A");
     let runtime = RunningSpike::start(&server);
+    wait_for_member(&runtime, "Node-A");
     assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
     let initial = runtime.status();
     assert_eq!(initial["provider_refresh"]["enabled"], true);

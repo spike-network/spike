@@ -185,22 +185,21 @@ async fn assert_socks_in_port_rejected(listener_port: u16, upstream_port: u16) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unavailable_policy_path_does_not_block_startup_and_fails_closed() {
+async fn remote_policy_path_fetch_does_not_block_startup_and_fails_closed() {
     let ports = reserve_ports(2);
     let [http_port, api_port] = ports.as_slice() else {
         unreachable!();
     };
     let (http_port, api_port) = (*http_port, *api_port);
     let profile = temp_profile();
-    let missing_provider = profile.with_extension("missing.list");
-    assert!(!missing_provider.exists());
+    let stalled_provider = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let provider_port = stalled_provider.local_addr().unwrap().port();
     std::fs::write(
         &profile,
         format!(
             "[General]\nloglevel = error\n\
-             [Proxy Group]\nUnavailable = select, policy-path={}\n\
+             [Proxy Group]\nUnavailable = select, policy-path=http://127.0.0.1:{provider_port}/provider, update-interval=1\n\
              [Rule]\nFINAL,Unavailable\n",
-            missing_provider.display()
         ),
     )
     .unwrap();
