@@ -130,16 +130,17 @@ impl Controller for Brutal {
     }
 }
 
-/// Parse bandwidth strings like `100mbps`, `100 Mbps`, `50m`, `10gbps`, `1000000`.
+/// Parse Surge bandwidth values such as `100`, `100mbps`, `50m`, or `10gbps`.
+/// A bare number is expressed in Mbps by the Surge proxy-policy contract.
 /// Returns **bits per second**.
 pub fn parse_bandwidth_bps(s: &str) -> Option<u64> {
     let t = s.trim().to_ascii_lowercase().replace(' ', "");
     if t.is_empty() {
         return None;
     }
-    // bare number → bits/s
+    // Surge documents bare Hysteria2 bandwidth values in Mbps.
     if let Ok(n) = t.parse::<u64>() {
-        return Some(n);
+        return n.checked_mul(1_000_000);
     }
     let (num, mul) = if let Some(rest) = t.strip_suffix("gbps").or_else(|| t.strip_suffix("gb")) {
         (rest, 1_000_000_000u64)
@@ -172,6 +173,7 @@ mod tests {
 
     #[test]
     fn parse_mbps() {
+        assert_eq!(parse_bandwidth_bps("100"), Some(100_000_000));
         assert_eq!(parse_bandwidth_bps("100mbps"), Some(100_000_000));
         assert_eq!(parse_bandwidth_bps("100 Mbps"), Some(100_000_000));
         assert_eq!(parse_bandwidth_bps("50m"), Some(50_000_000));
