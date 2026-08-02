@@ -15,6 +15,8 @@ use tracing::{debug, warn};
 
 /// How long a failed member stays deprioritized before optimistic retry.
 const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
+/// Defensive ceiling for policy groups plus underlying-proxy layers.
+const MAX_POLICY_CHAIN_HOPS: u8 = 64;
 
 type UdpLeafFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, LeafPolicy)>> + Send + 'a>>;
@@ -249,7 +251,8 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
     ) -> Result<AnyStream> {
-        self.dial_inner(policy, target_host, target_port, 0).await
+        self.dial_inner(policy, target_host, target_port, Vec::new())
+            .await
     }
 
     /// Resolve a policy group to the concrete leaf a datagram session should
@@ -270,7 +273,7 @@ impl PolicyEngine {
         depth: u8,
     ) -> UdpLeafFuture<'a> {
         Box::pin(async move {
-            if depth > 16 {
+            if depth >= MAX_POLICY_CHAIN_HOPS {
                 bail!("policy group nesting too deep at `{policy}`");
             }
             if let Some(leaf) = self.table.find_leaf(policy) {
@@ -338,7 +341,7 @@ impl PolicyEngine {
         leaf: &crate::runtime::policy::LeafPolicy,
         target_host: &str,
         target_port: u16,
-        depth: u8,
+        chain: Vec<String>,
     ) -> Result<AnyStream> {
         tracing::Span::current().record("policy", policy);
         // underlying-proxy: first reach the proxy server via another policy.
@@ -353,7 +356,7 @@ impl PolicyEngine {
                 "dial via underlying-proxy"
             );
             Some(
-                self.dial_inner(und, srv, port, depth + 1)
+                self.dial_inner(und, srv, port, chain)
                     .await
                     .with_context(|| format!("underlying-proxy `{und}` to {srv}:{port}"))?,
             )
@@ -377,12 +380,12 @@ impl PolicyEngine {
         policy: &'a str,
         target_host: &'a str,
         target_port: u16,
-        depth: u8,
+        chain: Vec<String>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AnyStream>> + Send + 'a>> {
         let engine = Arc::clone(self);
         Box::pin(async move {
             engine
-                .dial_inner_impl(policy, target_host, target_port, depth)
+                .dial_inner_impl(policy, target_host, target_port, chain)
                 .await
         })
     }
@@ -392,16 +395,25 @@ impl PolicyEngine {
         policy: &str,
         target_host: &str,
         target_port: u16,
-        depth: u8,
+        mut chain: Vec<String>,
     ) -> Result<AnyStream> {
-        if depth > 16 {
+        if chain.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
             bail!("policy group nesting too deep at `{policy}`");
         }
+        if let Some(cycle_start) = chain
+            .iter()
+            .position(|visited| visited.eq_ignore_ascii_case(policy))
+        {
+            let mut cycle = chain[cycle_start..].to_vec();
+            cycle.push(policy.to_string());
+            bail!("policy chain cycle: {}", cycle.join(" -> "));
+        }
+        chain.push(policy.to_string());
 
         if let Some(leaf) = self.table.find_leaf(policy) {
             let leaf = leaf.clone();
             return self
-                .dial_leaf(policy, &leaf, target_host, target_port, depth)
+                .dial_leaf(policy, &leaf, target_host, target_port, chain)
                 .await
                 .with_context(|| format!("dial leaf `{policy}` -> {target_host}:{target_port}"));
         }
@@ -419,7 +431,7 @@ impl PolicyEngine {
                     .await
                     .with_context(|| format!("selection group `{}`", group.name))?;
                 debug!(group = %group.name, %member, "selection group member");
-                self.dial_inner(&member, target_host, target_port, depth + 1)
+                self.dial_inner(&member, target_host, target_port, chain)
                     .await
                     .with_context(|| {
                         format!(
@@ -435,7 +447,7 @@ impl PolicyEngine {
                 let mut last_err = None;
                 for member in order {
                     match self
-                        .dial_inner(&member, target_host, target_port, depth + 1)
+                        .dial_inner(&member, target_host, target_port, chain.clone())
                         .await
                     {
                         Ok(s) => {
@@ -474,7 +486,7 @@ impl PolicyEngine {
                 let mut last_err = None;
                 for member in order {
                     match self
-                        .dial_inner(&member, target_host, target_port, depth + 1)
+                        .dial_inner(&member, target_host, target_port, chain.clone())
                         .await
                     {
                         Ok(s) => {
@@ -504,7 +516,7 @@ impl PolicyEngine {
                     .with_context(|| format!("load-balance group `{}`", group.name))?;
                 debug!(group = %group.name, %member, host = %target_host, "load-balance");
                 match self
-                    .dial_inner(&member, target_host, target_port, depth + 1)
+                    .dial_inner(&member, target_host, target_port, chain.clone())
                     .await
                 {
                     Ok(s) => Ok(s),
@@ -515,7 +527,7 @@ impl PolicyEngine {
                         rest.retain(|m| !m.eq_ignore_ascii_case(&member));
                         for alt in rest {
                             if let Ok(s) = self
-                                .dial_inner(&alt, target_host, target_port, depth + 1)
+                                .dial_inner(&alt, target_host, target_port, chain.clone())
                                 .await
                             {
                                 return Ok(s);
@@ -762,7 +774,7 @@ impl PolicyEngine {
     }
 
     fn resolve_to_leaf(&self, policy: &str, depth: u8) -> Result<LeafPolicy> {
-        if depth > 16 {
+        if depth >= MAX_POLICY_CHAIN_HOPS {
             bail!("too deep resolving `{policy}`");
         }
         if let Some(l) = self.table.find_leaf(policy) {
@@ -1072,6 +1084,37 @@ mod tests {
         PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
     }
 
+    async fn start_http_connect_proxy() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0u8; 1024];
+                let read = client.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "CONNECT client closed before request headers");
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8(request).unwrap();
+            let authority = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .expect("CONNECT authority");
+            let mut upstream = tokio::net::TcpStream::connect(authority).await.unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+        (port, task)
+    }
+
     #[test]
     fn rtt_order() {
         let members = vec![
@@ -1182,6 +1225,92 @@ G = url-test, Leaf, timeout=1
         let error = results[0].error.as_deref().unwrap();
         assert!(error.contains("underlying-proxy"));
         assert!(error.contains("rejected by policy"));
+    }
+
+    #[tokio::test]
+    async fn five_http_proxy_layers_reach_the_target() {
+        let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let target_task = tokio::spawn(async move {
+            let (mut stream, _) = target.accept().await.unwrap();
+            let mut payload = [0u8; 12];
+            stream.read_exact(&mut payload).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+        });
+        let (bottom_port, bottom_task) = start_http_connect_proxy().await;
+        let (fourth_port, fourth_task) = start_http_connect_proxy().await;
+        let (third_port, third_task) = start_http_connect_proxy().await;
+        let (second_port, second_task) = start_http_connect_proxy().await;
+        let (top_port, top_task) = start_http_connect_proxy().await;
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Bottom = http, 127.0.0.1, {bottom_port}
+Fourth = http, 127.0.0.1, {fourth_port}, underlying-proxy=Bottom
+Third = http, 127.0.0.1, {third_port}, underlying-proxy=Fourth
+Second = http, 127.0.0.1, {second_port}, underlying-proxy=Third
+Top = http, 127.0.0.1, {top_port}, underlying-proxy=Second
+"#
+        ));
+
+        let mut stream = engine.dial("Top", "127.0.0.1", target_port).await.unwrap();
+        stream.write_all(b"nested-chain").await.unwrap();
+        let mut echoed = [0u8; 12];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"nested-chain");
+
+        drop(stream);
+        for task in [
+            target_task,
+            bottom_task,
+            fourth_task,
+            third_task,
+            second_task,
+            top_task,
+        ] {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn underlying_cycle_reports_the_full_path() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 1, underlying-proxy=B
+B = http, 127.0.0.1, 2, underlying-proxy=A
+"#,
+        );
+
+        let error = match engine.dial("A", "target.example", 443).await {
+            Ok(_) => panic!("cyclic proxy chain unexpectedly dialed"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("policy chain cycle: A -> B -> A"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn underlying_cycle_through_a_group_reports_the_full_path() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 1, underlying-proxy=G
+[Proxy Group]
+G = select, A
+"#,
+        );
+
+        let error = match engine.dial("A", "target.example", 443).await {
+            Ok(_) => panic!("cyclic proxy chain unexpectedly dialed"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("policy chain cycle: A -> G -> A"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[tokio::test]
