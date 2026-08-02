@@ -1,0 +1,271 @@
+#![cfg(feature = "interop-h2-connect")]
+
+#[path = "support/interop.rs"]
+mod interop;
+
+use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const ORIGIN_HOST: &str = "origin.test";
+const PASSWORD: &str = "interop-password";
+const H2_PORT: u16 = 8443;
+
+struct SpikeProcess {
+    child: Child,
+    profile: PathBuf,
+    http_port: u16,
+}
+
+impl SpikeProcess {
+    async fn start(server_port: u16, password: &str) -> Self {
+        let http_port = reserve_tcp_port();
+        let profile = write_profile(server_port, password);
+        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args([
+                "run",
+                "--file",
+                profile.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1",
+                "--http-port",
+                &http_port.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut process = Self {
+            child,
+            profile,
+            http_port,
+        };
+        process.wait_until_ready().await;
+        process
+    }
+
+    async fn wait_until_ready(&mut self) {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.http_port));
+        for _ in 0..200 {
+            if TcpStream::connect(address).await.is_ok() {
+                break;
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("Spike exited before listener startup: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            TcpStream::connect(address).await.is_ok(),
+            "Spike listener on {address} did not become ready"
+        );
+    }
+}
+
+impl Drop for SpikeProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.profile);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker; run only in the dedicated HTTP/2 CONNECT interop job"]
+async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
+    let network = DockerNetwork::start("h2-connect", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "h2-connect-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+
+    let proxy = DockerService::start(
+        DockerServiceSpec::new(
+            "h2-connect-server",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(H2_PORT))
+        .command(["-DD", "-L", "http2://spike:interop-password@:8443"]),
+    )
+    .unwrap();
+    proxy
+        .wait_for_tcp(H2_PORT, Duration::from_secs(30))
+        .unwrap();
+
+    let server_port = proxy.host_port(PublishedPort::tcp(H2_PORT)).unwrap();
+    let spike = SpikeProcess::start(server_port, PASSWORD).await;
+
+    let mut tunnels = Vec::new();
+    for _ in 0..3 {
+        let mut tunnel = open_connect(spike.http_port).await;
+        let head = read_http_head(&mut tunnel).await;
+        assert!(
+            head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+        tunnels.push(tunnel);
+    }
+    for (index, tunnel) in tunnels.iter_mut().enumerate() {
+        assert_origin_round_trip(tunnel, &format!("h2 tunnel {index}")).await;
+    }
+
+    let wrong_auth = SpikeProcess::start(server_port, "wrong-password").await;
+    assert_connect_failure(wrong_auth.http_port, "wrong h2 credentials").await;
+
+    let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
+    assert!(
+        proxy_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{proxy_log}"
+    );
+    assert!(
+        proxy_log
+            .to_ascii_lowercase()
+            .contains("x-spike-interop: yes"),
+        "custom h2 header missing from reference log: {proxy_log}"
+    );
+    let clients = successful_h2_clients(&proxy_log);
+    assert_eq!(
+        clients.len(),
+        2,
+        "max-streams=2 should place three live tunnels on two h2 sessions: {proxy_log}"
+    );
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert_eq!(
+        origin_log.matches("GET / HTTP/1.1").count(),
+        3,
+        "{origin_log}"
+    );
+    network.stop().unwrap();
+}
+
+fn reserve_tcp_port() -> u16 {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn write_profile(server_port: u16, password: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "spike-interop-h2-connect-{}-{}.conf",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(
+        &path,
+        format!(
+            "[Proxy]\n\
+             Reference = h2-connect, 127.0.0.1, {server_port}, username=spike, \
+             password={password}, sni=h2.test, skip-cert-verify=true, \
+             headers=X-Spike-Interop:yes, max-streams=2\n\
+             [Rule]\n\
+             FINAL,Reference\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+async fn open_connect(spike_port: u16) -> TcpStream {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream
+}
+
+async fn assert_origin_round_trip(stream: &mut TcpStream, case: &str) {
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut chunk = [0_u8; 4096];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "{case}: origin closed before the response body");
+            response.extend_from_slice(&chunk[..read]);
+            if response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case}: origin response timed out"));
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n")
+            && response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n"),
+        "{case}: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+fn successful_h2_clients(log: &str) -> std::collections::BTreeSet<&str> {
+    log.lines()
+        .filter(|line| line.contains("<-> origin.test:80"))
+        .filter_map(|line| {
+            let value = line.split_once("\"remote\":\"")?.1;
+            value.split_once('"').map(|(remote, _)| remote)
+        })
+        .collect()
+}
+
+async fn assert_connect_failure(spike_port: u16, case: &str) {
+    let mut stream = open_connect(spike_port).await;
+    let head = tokio::time::timeout(Duration::from_secs(10), read_http_head(&mut stream))
+        .await
+        .unwrap_or_else(|_| panic!("{case}: response timed out"));
+    assert!(
+        !head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+        "{case}: unexpected success: {}",
+        String::from_utf8_lossy(&head)
+    );
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    loop {
+        let mut chunk = [0_u8; 1024];
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "Spike closed before an HTTP response");
+        head.extend_from_slice(&chunk[..read]);
+        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+            return head;
+        }
+        assert!(head.len() <= 16 * 1024, "Spike response head is too large");
+    }
+}
