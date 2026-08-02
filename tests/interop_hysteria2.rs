@@ -16,6 +16,8 @@ const HYSTERIA_HOST: &str = "hysteria.test";
 const HOST_ECHO_NAME: &str = "host.test";
 const PASSWORD: &str = "interop-password";
 const HYSTERIA_PORT: u16 = 8443;
+const HOP_PORT_A: u16 = 10_000;
+const HOP_PORT_B: u16 = 10_001;
 
 #[derive(Clone, Copy, Debug)]
 enum Variant {
@@ -48,12 +50,28 @@ struct SpikeProcess {
 
 impl SpikeProcess {
     async fn start(server_port: u16, variant: Variant) -> Self {
+        Self::start_with_options(server_port, variant, PASSWORD, true, None).await
+    }
+
+    async fn start_with_options(
+        server_port: u16,
+        variant: Variant,
+        password: &str,
+        skip_cert_verify: bool,
+        port_hopping: Option<(u16, u16)>,
+    ) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
-        let profile = write_profile(server_port, variant);
+        let profile = write_profile(
+            server_port,
+            variant,
+            password,
+            skip_cert_verify,
+            port_hopping,
+        );
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -177,6 +195,56 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     }
     drop(udp_echo);
 
+    let plain_port = plain.host_port(PublishedPort::udp(HYSTERIA_PORT)).unwrap();
+    let recovered = SpikeProcess::start(plain_port, Variant::Plain).await;
+    assert_tcp_round_trip(recovered.http_port, "plain new session").await;
+
+    let wrong_auth =
+        SpikeProcess::start_with_options(plain_port, Variant::Plain, "wrong-password", true, None)
+            .await;
+    assert_connect_failure(wrong_auth.http_port, "wrong Hysteria2 password").await;
+
+    let untrusted =
+        SpikeProcess::start_with_options(plain_port, Variant::Plain, PASSWORD, false, None).await;
+    assert_connect_failure(untrusted.http_port, "untrusted Hysteria2 certificate").await;
+
+    let relay = DockerService::start(
+        DockerServiceSpec::new(
+            "hysteria2-port-hopping",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::udp(HOP_PORT_A))
+        .publish(PublishedPort::udp(HOP_PORT_B))
+        .command([
+            "-D",
+            "-L",
+            "udp://:10000/hysteria2-plain:8443",
+            "-L",
+            "udp://:10001/hysteria2-plain:8443",
+        ]),
+    )
+    .unwrap();
+    for port in [HOP_PORT_A, HOP_PORT_B] {
+        relay.wait_for_udp(port, Duration::from_secs(20)).unwrap();
+    }
+    let hop_a = relay.host_port(PublishedPort::udp(HOP_PORT_A)).unwrap();
+    let hop_b = relay.host_port(PublishedPort::udp(HOP_PORT_B)).unwrap();
+    let hopping = SpikeProcess::start_with_options(
+        hop_a,
+        Variant::Plain,
+        PASSWORD,
+        true,
+        Some((hop_a, hop_b)),
+    )
+    .await;
+    assert_port_hopping_round_trip(hopping.http_port).await;
+    let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
+    assert!(
+        relay_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{relay_log}"
+    );
+
     let plain_log = std::fs::read_to_string(plain.stop().unwrap()).unwrap();
     assert!(
         plain_log.contains("tobyxdd/hysteria:v2.11.0@sha256:"),
@@ -188,7 +256,11 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
         "{salamander_log}"
     );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert!(origin_log.contains("GET / HTTP/1.1"), "{origin_log}");
+    assert_eq!(
+        origin_log.matches("GET / HTTP/1.1").count(),
+        5,
+        "{origin_log}"
+    );
     network.stop().unwrap();
 }
 
@@ -206,7 +278,7 @@ fn start_hysteria_service(
     DockerService::start(
         DockerServiceSpec::new(name, interop::reference_image("hysteria").unwrap())
             .network(network)
-            .network_alias(HYSTERIA_HOST)
+            .network_alias(name)
             .extra_host(HOST_ECHO_NAME, "host-gateway")
             .publish(PublishedPort::udp(HYSTERIA_PORT))
             .mount_read_only(config, "/etc/hysteria/config.yaml")
@@ -225,7 +297,13 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
-fn write_profile(server_port: u16, variant: Variant) -> PathBuf {
+fn write_profile(
+    server_port: u16,
+    variant: Variant,
+    password: &str,
+    skip_cert_verify: bool,
+    port_hopping: Option<(u16, u16)>,
+) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-hysteria2-{}-{}.conf",
         std::process::id(),
@@ -234,15 +312,19 @@ fn write_profile(server_port: u16, variant: Variant) -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
+    let hopping = port_hopping.map_or_else(String::new, |(first, second)| {
+        format!(", port-hopping={first};{second}, port-hopping-interval=1")
+    });
     std::fs::write(
         &path,
         format!(
             "[Proxy]\n\
-             Reference = hysteria2, 127.0.0.1, {server_port}, password={PASSWORD}, \
-             download-bandwidth=100, sni={HYSTERIA_HOST}, skip-cert-verify=true{}\n\
+             Reference = hysteria2, 127.0.0.1, {server_port}, password={password}, \
+             download-bandwidth=100, sni={HYSTERIA_HOST}, skip-cert-verify={skip_cert_verify}{}{}\n\
              [Rule]\n\
              FINAL,Reference\n",
-            variant.profile_options()
+            variant.profile_options(),
+            hopping,
         ),
     )
     .unwrap();
@@ -281,6 +363,83 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
                 .any(|window| window == b"spike-interop\n"),
         "{case}: {}",
         String::from_utf8_lossy(&response)
+    );
+}
+
+async fn assert_port_hopping_round_trip(spike_port: u16) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_http_head(&mut stream).await;
+    assert!(
+        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+        "port hopping: {}",
+        String::from_utf8_lossy(&head)
+    );
+
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    read_origin_response(&mut stream, "port hopping before rotation").await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    read_origin_response(&mut stream, "port hopping after rotation").await;
+}
+
+async fn read_origin_response(stream: &mut TcpStream, case: &str) {
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut chunk = [0_u8; 4096];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "{case}: origin closed before the response body");
+            response.extend_from_slice(&chunk[..read]);
+            if response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case}: origin response timed out"));
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "{case}: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+async fn assert_connect_failure(spike_port: u16, case: &str) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = tokio::time::timeout(Duration::from_secs(10), read_http_head(&mut stream))
+        .await
+        .unwrap_or_else(|_| panic!("{case}: response timed out"));
+    assert!(
+        !head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+        "{case}: unexpected success: {}",
+        String::from_utf8_lossy(&head)
     );
 }
 

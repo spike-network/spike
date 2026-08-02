@@ -380,7 +380,7 @@ jobs:
           retention-days: 7
 
   hysteria2:
-    name: Hysteria2 QUIC TCP/UDP
+    name: Hysteria2 TCP/UDP/failures/hopping
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
