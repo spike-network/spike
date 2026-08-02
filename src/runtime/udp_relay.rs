@@ -604,6 +604,7 @@ async fn run_outbound_session(
         Outbound::Shadowsocks {
             server,
             port: sport,
+            udp_port,
             method,
             password,
             ..
@@ -621,7 +622,7 @@ async fn run_outbound_session(
             session_ss(
                 reply_sink,
                 &server,
-                sport,
+                udp_port.unwrap_or(sport),
                 method,
                 &password,
                 underlying,
@@ -1671,7 +1672,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shadowsocks_udp_can_use_direct_as_datagram_underlying() {
+    async fn shadowsocks_udp_port_is_used_with_a_datagram_underlying() {
         let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
         let server_port = server.local_addr().unwrap().port();
         let server_task = tokio::spawn(async move {
@@ -1692,7 +1693,7 @@ mod tests {
         let engine = engine_from_profile(&format!(
             r#"
 [Proxy]
-Outer = ss, 127.0.0.1, {server_port}, encrypt-method=aes-128-gcm, password=test-password, udp-relay=true, underlying-proxy=DIRECT
+Outer = ss, 127.0.0.1, 1, encrypt-method=aes-128-gcm, password=test-password, udp-relay=true, udp-port={server_port}, underlying-proxy=DIRECT
 "#
         ));
         let mut datagram = open_policy_datagram(

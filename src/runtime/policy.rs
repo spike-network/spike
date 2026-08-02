@@ -656,6 +656,19 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 .ok_or_else(|| anyhow::anyhow!("ss missing encrypt-method"))?;
             let password =
                 param_str(p, "password").ok_or_else(|| anyhow::anyhow!("ss missing password"))?;
+            let udp_port = param_str(p, "udp-port")
+                .map(|value| {
+                    value
+                        .parse::<u16>()
+                        .with_context(|| format!("invalid Shadowsocks udp-port `{value}`"))
+                        .and_then(|port| {
+                            if port == 0 {
+                                bail!("Shadowsocks udp-port must be between 1 and 65535");
+                            }
+                            Ok(port)
+                        })
+                })
+                .transpose()?;
             Ok(Outbound::Shadowsocks {
                 server: p
                     .server
@@ -666,6 +679,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 password,
                 obfs: param_str(p, "obfs"),
                 obfs_host: param_str(p, "obfs-host"),
+                udp_port,
                 udp_relay: param_bool(p, &["udp-relay"]),
             })
         }
@@ -1033,14 +1047,20 @@ mod tests {
     #[test]
     fn underlying_proxy_parsed() {
         let leaf = leaf_from_proxy_body(
-            "ss, 1.2.3.4, 8388, encrypt-method=aes-128-gcm, password=x, underlying-proxy=Relay",
+            "ss, 1.2.3.4, 8388, encrypt-method=aes-128-gcm, password=x, udp-port=8389, underlying-proxy=Relay",
         )
         .unwrap();
         assert_eq!(leaf.underlying.as_deref(), Some("Relay"));
         match leaf.outbound {
-            Outbound::Shadowsocks { server, port, .. } => {
+            Outbound::Shadowsocks {
+                server,
+                port,
+                udp_port,
+                ..
+            } => {
                 assert_eq!(server, "1.2.3.4");
                 assert_eq!(port, 8388);
+                assert_eq!(udp_port, Some(8389));
             }
             _ => panic!("expected ss"),
         }

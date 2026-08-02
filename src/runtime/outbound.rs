@@ -186,6 +186,8 @@ pub enum Outbound {
         password: String,
         obfs: Option<String>,
         obfs_host: Option<String>,
+        /// Optional UDP-only server port (`udp-port=`).
+        udp_port: Option<u16>,
         /// Surge requires an explicit `udp-relay=true` opt-in.
         udp_relay: bool,
     },
