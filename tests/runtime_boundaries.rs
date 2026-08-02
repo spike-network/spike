@@ -185,6 +185,72 @@ async fn assert_socks_in_port_rejected(listener_port: u16, upstream_port: u16) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_policy_path_does_not_block_startup_and_fails_closed() {
+    let ports = reserve_ports(2);
+    let [http_port, api_port] = ports.as_slice() else {
+        unreachable!();
+    };
+    let (http_port, api_port) = (*http_port, *api_port);
+    let profile = temp_profile();
+    let missing_provider = profile.with_extension("missing.list");
+    assert!(!missing_provider.exists());
+    std::fs::write(
+        &profile,
+        format!(
+            "[General]\nloglevel = error\n\
+             [Proxy Group]\nUnavailable = select, policy-path={}\n\
+             [Rule]\nFINAL,Unavailable\n",
+            missing_provider.display()
+        ),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "run",
+            "--file",
+            profile.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1",
+            "--http-port",
+            &http_port.to_string(),
+            "--api-port",
+            &api_port.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _child = ChildGuard { child, profile };
+
+    wait_for_listener(http_port).await;
+    wait_for_listener(api_port).await;
+
+    let groups =
+        raw_control_request(api_port, b"GET /groups HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(groups.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let groups: serde_json::Value = serde_json::from_slice(response_body(&groups)).unwrap();
+    assert_eq!(groups["groups"][0]["name"], "Unavailable");
+    assert!(
+        groups["groups"][0]["members"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let response = raw_control_request(
+        http_port,
+        b"GET http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
+        "empty policy-path group did not fail closed: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_port_matches_every_explicit_listener_kind() {
     let ports = reserve_ports(5);
     let [

@@ -303,6 +303,7 @@ impl ControlPlane {
                 gateway_config: self.transparent.gateway_config.as_ref(),
                 allow_stale_on_error: !scheduled_provider_refresh,
                 force_provider_refresh,
+                require_complete_policy_paths: scheduled_provider_refresh,
             },
         )
         .await?;
@@ -592,6 +593,7 @@ pub async fn load_snapshot(
             gateway_config,
             allow_stale_on_error: true,
             force_provider_refresh: false,
+            require_complete_policy_paths: false,
         },
     )
     .await
@@ -602,6 +604,7 @@ struct SnapshotLoadOptions<'a> {
     gateway_config: Option<&'a GatewayRuntimeConfig>,
     allow_stale_on_error: bool,
     force_provider_refresh: bool,
+    require_complete_policy_paths: bool,
 }
 
 async fn load_snapshot_at_revision(
@@ -650,7 +653,15 @@ async fn load_snapshot_at_revision(
     for e in &report.errors {
         error!(%e, "policy-path error");
     }
-    ensure_policy_paths_complete(&table, &report)?;
+    if let Err(error) = ensure_policy_paths_complete(&table, &report) {
+        if options.require_complete_policy_paths {
+            return Err(error);
+        }
+        warn!(
+            error = %error,
+            "policy-path unavailable; activating snapshot with fail-closed groups"
+        );
+    }
 
     let engine = PolicyEngine::with_dial_opts(
         table,
@@ -1620,7 +1631,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_policy_paths_cannot_activate_a_snapshot() {
+    fn incomplete_policy_paths_are_detected_for_strict_provider_refreshes() {
         let table = table_with_external_group();
         let empty_report = PolicyPathReport::default();
         let error = ensure_policy_paths_complete(&table, &empty_report).unwrap_err();
