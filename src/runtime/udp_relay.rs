@@ -118,11 +118,12 @@ impl PolicyDatagram {
             return Ok(packet);
         }
         match (&mut self.done).await {
-            Ok(result) => result.and_then(|()| {
-                Err(anyhow::anyhow!(
-                    "policy datagram transport closed without a reply"
-                ))
-            }),
+            // Every policy layer owns the same idle timeout. A clean inner
+            // timeout must remain quiescent until the caller's timeout wins;
+            // translating it into an error makes nested sessions race and
+            // records successful UDP flows as failed.
+            Ok(Ok(())) => std::future::pending().await,
+            Ok(Err(error)) => Err(error),
             Err(_) => bail!("policy datagram transport task stopped unexpectedly"),
         }
     }
@@ -1643,6 +1644,30 @@ mod tests {
         assert_eq!(bound, Some(first));
         assert!(bind_udp_source(peer, &mut bound, first));
         assert!(!bind_udp_source(peer, &mut bound, addr(1, 40_001)));
+    }
+
+    #[tokio::test]
+    async fn clean_inner_datagram_close_waits_for_the_outer_idle_timeout() {
+        let (tx, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let (reply_tx, reply_rx) = mpsc::channel(1);
+        drop(reply_tx);
+        let (done_tx, done) = oneshot::channel();
+        done_tx.send(Ok(())).unwrap();
+        let task = tokio::spawn(async {});
+        let mut datagram = PolicyDatagram {
+            tx,
+            rx: reply_rx,
+            done,
+            task,
+        };
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), datagram.recv())
+                .await
+                .is_err(),
+            "a clean inner idle close must not become an outer session error"
+        );
     }
 
     #[tokio::test]
