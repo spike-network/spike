@@ -168,6 +168,8 @@ pub enum Outbound {
         tls: bool,
         sni: Option<String>,
         skip_cert_verify: bool,
+        /// Surge requires an explicit `udp-relay=true` opt-in.
+        udp_relay: bool,
     },
     Shadowsocks {
         server: String,
@@ -176,6 +178,8 @@ pub enum Outbound {
         password: String,
         obfs: Option<String>,
         obfs_host: Option<String>,
+        /// Surge requires an explicit `udp-relay=true` opt-in.
+        udp_relay: bool,
     },
     Trojan {
         server: String,
@@ -374,6 +378,7 @@ pub async fn dial_with_transport(
             tls,
             sni,
             skip_cert_verify,
+            ..
         } => {
             let mut stream = match transport {
                 Some(stream) => stream,
@@ -410,6 +415,7 @@ pub async fn dial_with_transport(
             tls,
             sni,
             skip_cert_verify,
+            ..
         } => {
             let mut stream = match transport {
                 Some(stream) => stream,
@@ -439,6 +445,7 @@ pub async fn dial_with_transport(
             password,
             obfs,
             obfs_host,
+            ..
         } => {
             if let Some(t) = transport {
                 let host = obfs_host.as_deref().unwrap_or(server);
@@ -980,6 +987,7 @@ mod parse_tests {
                 tls: true,
                 sni: None,
                 skip_cert_verify: true,
+                udp_relay: false,
             },
             Outbound::Trojan {
                 server: "proxy.example".into(),

@@ -592,6 +592,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 tls,
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-common-name-verify"]),
+                udp_relay: param_bool(p, &["udp-relay"]),
             })
         }
         "ss" => {
@@ -609,6 +610,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 password,
                 obfs: param_str(p, "obfs"),
                 obfs_host: param_str(p, "obfs-host"),
+                udp_relay: param_bool(p, &["udp-relay"]),
             })
         }
         "trojan" => {

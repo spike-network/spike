@@ -55,7 +55,7 @@ impl TempRoot {
                  ipv6-vif = off\n\
                  {excluded}\
                  [Proxy]\n\
-                 Peer = socks5, {peer}, {SOCKS_TCP_PORT}\n\
+                 Peer = socks5, {peer}, {SOCKS_TCP_PORT}, udp-relay=true\n\
                  [Rule]\n\
                  FINAL,Peer\n"
             ),

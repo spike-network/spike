@@ -285,7 +285,7 @@ fn write_profile(case: CipherCase, server_port: u16, obfs: Option<&str>) -> Path
         &path,
         format!(
             "[Proxy]\n\
-             Reference = ss, 127.0.0.1, {server_port}, encrypt-method={}, password={}{}\n\
+             Reference = ss, 127.0.0.1, {server_port}, encrypt-method={}, password={}, udp-relay=true{}\n\
              [Rule]\n\
              FINAL,Reference\n",
             case.method, case.password, obfs

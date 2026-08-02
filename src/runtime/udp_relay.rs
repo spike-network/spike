@@ -454,6 +454,15 @@ async fn open_leaf_datagram(
     if leaf.outbound.is_reject() {
         bail!("UDP rejected by policy `{leaf_name}`");
     }
+    match &leaf.outbound {
+        Outbound::Socks5 {
+            udp_relay: false, ..
+        } => bail!("SOCKS5 UDP relay is disabled for policy `{leaf_name}`"),
+        Outbound::Shadowsocks {
+            udp_relay: false, ..
+        } => bail!("Shadowsocks UDP relay is disabled for policy `{leaf_name}`"),
+        _ => {}
+    }
 
     let prepared = if let Some(underlying) = leaf.underlying.as_deref() {
         if let Some(cycle_start) = chain
@@ -628,6 +637,7 @@ async fn run_outbound_session(
             tls,
             sni,
             skip_cert_verify,
+            udp_relay: _,
         } => {
             let (control, datagram) = match underlying {
                 PreparedUnderlying::None => (None, None),
@@ -1622,7 +1632,7 @@ mod tests {
         let engine = engine_from_profile(&format!(
             r#"
 [Proxy]
-Outer = ss, 127.0.0.1, {server_port}, encrypt-method=aes-128-gcm, password=test-password, underlying-proxy=DIRECT
+Outer = ss, 127.0.0.1, {server_port}, encrypt-method=aes-128-gcm, password=test-password, udp-relay=true, underlying-proxy=DIRECT
 "#
         ));
         let mut datagram = open_policy_datagram(
@@ -1649,6 +1659,34 @@ Outer = ss, 127.0.0.1, {server_port}, encrypt-method=aes-128-gcm, password=test-
             ("origin.test", 53, b"ping".as_slice())
         );
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_and_shadowsocks_require_udp_relay_opt_in() {
+        for (policy, expected) in [
+            (
+                "Proxy = socks5, 127.0.0.1, 1080",
+                "SOCKS5 UDP relay is disabled",
+            ),
+            (
+                "Proxy = ss, 127.0.0.1, 8388, encrypt-method=aes-128-gcm, password=x",
+                "Shadowsocks UDP relay is disabled",
+            ),
+        ] {
+            let engine = engine_from_profile(&format!("[Proxy]\n{policy}\n"));
+            let error = open_policy_datagram(
+                &engine,
+                "Proxy",
+                "origin.test",
+                Vec::new(),
+                Duration::from_secs(1),
+                engine.dial_options(),
+            )
+            .await
+            .err()
+            .expect("UDP relay without opt-in must fail");
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
     }
 
     #[tokio::test]
@@ -1689,7 +1727,7 @@ Outer = ss, 127.0.0.1, {server_port}, encrypt-method=aes-128-gcm, password=test-
         let engine = engine_from_profile(&format!(
             r#"
 [Proxy]
-Outer = socks5, 127.0.0.1, {control_port}, underlying-proxy=DIRECT
+Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRECT
 "#
         ));
         let mut datagram = open_policy_datagram(
@@ -1798,7 +1836,7 @@ Outer = socks5, 127.0.0.1, {control_port}, underlying-proxy=DIRECT
                 format!("Layer{}", index + 2)
             };
             profile.push_str(&format!(
-                "Layer{} = ss, 127.0.0.1, {port}, encrypt-method=aes-128-gcm, password=test-password, underlying-proxy={underlying}\n",
+                "Layer{} = ss, 127.0.0.1, {port}, encrypt-method=aes-128-gcm, password=test-password, udp-relay=true, underlying-proxy={underlying}\n",
                 index + 1
             ));
         }
@@ -1836,8 +1874,8 @@ Outer = socks5, 127.0.0.1, {control_port}, underlying-proxy=DIRECT
         let engine = engine_from_profile(
             r#"
 [Proxy]
-A = ss, 127.0.0.1, 10001, encrypt-method=aes-128-gcm, password=x, underlying-proxy=B
-B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, underlying-proxy=A
+A = ss, 127.0.0.1, 10001, encrypt-method=aes-128-gcm, password=x, udp-relay=true, underlying-proxy=B
+B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true, underlying-proxy=A
 "#,
         );
         let error = open_policy_datagram(
