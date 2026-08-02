@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -475,6 +475,42 @@ impl DockerService {
         }
     }
 
+    /// Wait for a UDP-published port (QUIC listeners cannot be probed
+    /// with a TCP handshake). Polls container state and port mapping,
+    /// then settles briefly so the server finishes binding.
+    pub fn wait_for_udp(&self, container_port: u16, timeout: Duration) -> Result<SocketAddr> {
+        let deadline = Instant::now() + timeout;
+        let host_port = loop {
+            ensure!(
+                self.is_running()?,
+                "interop service `{}` exited before UDP {} became ready",
+                self.name,
+                container_port
+            );
+            match self.host_port(PublishedPort::udp(container_port)) {
+                Ok(port) => break port,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "timed out waiting for `{}` UDP {container_port}: {error}",
+                        self.name
+                    );
+                }
+            }
+        };
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, host_port));
+        std::thread::sleep(Duration::from_millis(1_500));
+        ensure!(
+            self.is_running()?,
+            "interop service `{}` exited while settling UDP {container_port}",
+            self.name
+        );
+        Ok(address)
+    }
+
     pub fn stop(mut self) -> Result<PathBuf> {
         let log_result = self.capture_logs();
         let remove_result = self.remove_container();
@@ -684,12 +720,10 @@ mod tests {
     fn digest_references_are_required() {
         assert!(validate_digest_reference("nginx:latest").is_err());
         assert!(validate_digest_reference("nginx@sha256:abcd").is_err());
-        assert!(
-            validate_digest_reference(
-                "nginx:1.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            )
-            .is_ok()
-        );
+        assert!(validate_digest_reference(
+            "nginx:1.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        )
+        .is_ok());
     }
 
     #[test]

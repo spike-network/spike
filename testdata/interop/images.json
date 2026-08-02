@@ -1,30 +1,50 @@
 {
-  "schema_version": 1,
-  "images": {
-    "nginx-smoke": {
-      "version": "1.27.5-alpine",
-      "platform": "linux/amd64",
-      "reference": "docker.io/library/nginx:1.27.5-alpine@sha256:62223d644fa234c3a1cc785ee14242ec47a77364226f1c811d2f669f96dc2ac8"
-    },
-    "gost-standard-proxy": {
-      "version": "3.2.6",
-      "platform": "linux/amd64",
-      "reference": "docker.io/gogost/gost:3.2.6@sha256:d0256552878ff6c0ffddae16236aa0a61c27b8311263c1a48cbe3128cf1e0af7"
-    },
-    "shadowsocks-rust": {
-      "version": "v1.24.0",
-      "platform": "linux/amd64",
-      "reference": "ghcr.io/shadowsocks/ssserver-rust:v1.24.0@sha256:b450e1a60b2f308e74a1d4c7863df6c31a1815d046fc32b35fdf94e2f6fb30a9"
-    },
-    "simple-obfs": {
-      "version": "0.0.2",
-      "platform": "linux/amd64",
-      "reference": "docker.io/liaohuqiu/simple-obfs:0.0.2@sha256:42fbe959637ded62b9f6a6ee92d3cf9dabb15aa6b4b94bf7d32ef2bd0ced7932"
-    },
-    "trojan-go": {
-      "version": "v0.10.6",
-      "platform": "linux/amd64",
-      "reference": "docker.io/p4gefau1t/trojan-go:v0.10.6@sha256:05d55cda063b218aa968086ff91b68c425fa59db1a890391136c56af06374e66"
+    "schema_version": 1,
+    "images": {
+        "nginx-smoke": {
+            "version": "1.27.5-alpine",
+            "platform": "linux/amd64",
+            "reference": "docker.io/library/nginx:1.27.5-alpine@sha256:62223d644fa234c3a1cc785ee14242ec47a77364226f1c811d2f669f96dc2ac8"
+        },
+        "gost-standard-proxy": {
+            "version": "3.2.6",
+            "platform": "linux/amd64",
+            "reference": "docker.io/gogost/gost:3.2.6@sha256:d0256552878ff6c0ffddae16236aa0a61c27b8311263c1a48cbe3128cf1e0af7"
+        },
+        "shadowsocks-rust": {
+            "version": "v1.24.0",
+            "platform": "linux/amd64",
+            "reference": "ghcr.io/shadowsocks/ssserver-rust:v1.24.0@sha256:b450e1a60b2f308e74a1d4c7863df6c31a1815d046fc32b35fdf94e2f6fb30a9"
+        },
+        "simple-obfs": {
+            "version": "0.0.2",
+            "platform": "linux/amd64",
+            "reference": "docker.io/liaohuqiu/simple-obfs:0.0.2@sha256:42fbe959637ded62b9f6a6ee92d3cf9dabb15aa6b4b94bf7d32ef2bd0ced7932"
+        },
+        "trojan-go": {
+            "version": "v0.10.6",
+            "platform": "linux/amd64",
+            "reference": "docker.io/p4gefau1t/trojan-go:v0.10.6@sha256:05d55cda063b218aa968086ff91b68c425fa59db1a890391136c56af06374e66"
+        },
+        "v2fly-core": {
+            "version": "v5.41.0",
+            "platform": "linux/amd64",
+            "reference": "docker.io/v2fly/v2fly-core:v5.41.0@sha256:d06727b221fe8cbaed2dd1d23f9d8270cb6581dc1c2c2949bd4d04d4c332eee3"
+        },
+        "hysteria": {
+            "version": "v2.11.0",
+            "platform": "linux/amd64",
+            "reference": "docker.io/tobyxdd/hysteria:v2.11.0@sha256:529b17525e3ccc0a7311295af28aeec7aef63185678eae6a687e27c2526818c9"
+        },
+        "tuic-server": {
+            "version": "2.0.0-dev1",
+            "platform": "linux/amd64",
+            "reference": "ghcr.io/itsusinn/tuic-server:2.0.0-dev1@sha256:c12e20f7d855c269b6d7de689ebebb4743d4b69ce16c71bac982a7b18c7231c5"
+        },
+        "anytls": {
+            "version": "0.0.13",
+            "platform": "linux/amd64",
+            "reference": "docker.io/domizhang/anytls:0.0.13@sha256:ebca9c9734ebcd3c9c454c700c7a84aef679368bee92d32bf1249ba356b11b25"
+        }
     }
-  }
 }

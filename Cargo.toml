@@ -19,6 +19,10 @@ interop-tests = []
 interop-standard-proxy = ["interop-tests"]
 interop-shadowsocks = ["interop-tests"]
 interop-trojan = ["interop-tests"]
+interop-vmess = ["interop-tests"]
+interop-hysteria2 = ["interop-tests"]
+interop-tuic = ["interop-tests"]
+interop-anytls = ["interop-tests"]
 
 [dependencies]
 anyhow = "1"
