@@ -724,7 +724,7 @@ impl PolicyEngine {
         }
     }
 
-    async fn probe_member(&self, group: &GroupDef, member: &str) -> Result<u64> {
+    async fn probe_member(self: &Arc<Self>, group: &GroupDef, member: &str) -> Result<u64> {
         let leaf = match self.resolve_to_leaf(member, 0) {
             Ok(o) => o,
             Err(e) => {
@@ -740,7 +740,7 @@ impl PolicyEngine {
         let test_url = probe_test_url(&leaf, group, &self.table.proxy_test_url);
         let to = probe_timeout(&leaf, group, self.table.test_timeout);
         let start = Instant::now();
-        let result = timeout(to, probe_outbound(&leaf.outbound, test_url)).await;
+        let result = timeout(to, probe_policy(self, member, &leaf, test_url)).await;
         match result {
             Ok(Ok(())) => {
                 let rtt = start.elapsed().as_millis() as u64;
@@ -868,10 +868,15 @@ fn fnv_hash(s: &str) -> u64 {
     h
 }
 
-/// Probe via absolute-form HTTP on HTTPS/HTTP proxies when the test URL is
-/// plain `http://` (matches curl --proxy https://… behavior). Otherwise
-/// CONNECT + origin-form HEAD.
-async fn probe_outbound(ob: &Outbound, test_url: &str) -> Result<()> {
+/// Probe through the same policy resolution path as real traffic, including
+/// nested groups and `underlying-proxy`. A direct HTTP proxy keeps its native
+/// absolute-form request behavior for plain HTTP test URLs.
+async fn probe_policy(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    leaf: &LeafPolicy,
+    test_url: &str,
+) -> Result<()> {
     let (host, port, path, is_https_url) = parse_http_url_ex(test_url)?;
     if let Outbound::Http {
         server,
@@ -881,8 +886,10 @@ async fn probe_outbound(ob: &Outbound, test_url: &str) -> Result<()> {
         tls,
         sni,
         skip_cert_verify,
-    } = ob
+    } = &leaf.outbound
         && !is_https_url
+        && leaf.underlying.is_none()
+        && engine.table.find_leaf(policy).is_some()
     {
         return probe_http_proxy_absolute(
             server,
@@ -898,7 +905,10 @@ async fn probe_outbound(ob: &Outbound, test_url: &str) -> Result<()> {
         )
         .await;
     }
-    let mut stream = outbound::dial(ob, &host, port, outbound::DialOptions::default()).await?;
+    let mut stream = engine
+        .dial(policy, &host, port)
+        .await
+        .with_context(|| format!("probe policy `{policy}`"))?;
     let req = format!(
         "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spike-probe\r\nConnection: close\r\n\r\n"
     );
@@ -1141,6 +1151,37 @@ G = url-test, Leaf, url=http://group.example.test/204, timeout=5
             probe_timeout(leaf, group, engine.table().test_timeout),
             Duration::from_secs(5)
         );
+    }
+
+    #[tokio::test]
+    async fn group_probe_honors_underlying_proxy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mock_proxy = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Leaf = http, 127.0.0.1, {port}, underlying-proxy=REJECT, test-url=http://probe.example.test/204
+[Proxy Group]
+G = url-test, Leaf, timeout=1
+"#
+        ));
+
+        let results = engine.test_group("G", Some("Leaf")).await.unwrap();
+        mock_proxy.abort();
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].ok);
+        let error = results[0].error.as_deref().unwrap();
+        assert!(error.contains("underlying-proxy"));
+        assert!(error.contains("rejected by policy"));
     }
 
     #[tokio::test]

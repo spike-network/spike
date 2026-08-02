@@ -280,18 +280,8 @@ impl Outbound {
     }
 }
 
-/// Connect to `target_host:target_port` via the outbound policy.
-pub async fn dial(
-    outbound: &Outbound,
-    target_host: &str,
-    target_port: u16,
-    opts: DialOptions,
-) -> Result<AnyStream> {
-    dial_with_transport(outbound, None, target_host, target_port, opts).await
-}
-
-/// Like [`dial`], but use a pre-connected transport to the **proxy server**
-/// (used for `underlying-proxy` chaining). `None` means dial the proxy directly.
+/// Connect to `target_host:target_port`, optionally using a pre-connected
+/// transport to the **proxy server** for `underlying-proxy` chaining.
 pub async fn dial_with_transport(
     outbound: &Outbound,
     transport: Option<AnyStream>,
