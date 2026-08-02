@@ -405,6 +405,18 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
         let mut spike = ChildGuard(child);
         wait_for_listener(&mut spike, mixed_port);
 
+        let policy_cache = cache.join("policy-path");
+        for _ in 0..200 {
+            if policy_cache.is_dir()
+                && std::fs::read_dir(&policy_cache).is_ok_and(|entries| entries.count() == 1)
+            {
+                break;
+            }
+            assert!(spike.0.try_wait().unwrap().is_none(), "Spike exited early");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(policy_cache.is_dir(), "policy-path refresh did not run");
+
         assert!(cache.join("include").is_dir());
         assert!(state.join("selections").is_dir());
         assert!(runtime_dir.is_dir());

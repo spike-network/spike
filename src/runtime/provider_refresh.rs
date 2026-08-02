@@ -192,6 +192,9 @@ impl ProviderRefreshState {
 pub(crate) fn scheduled_delay(plan: ProviderRefreshPlan) -> Option<Duration> {
     let remaining = plan.next_refresh_after?.min(MAX_REFRESH_SLEEP);
     let interval = plan.interval?;
+    if remaining.is_zero() {
+        return Some(Duration::ZERO);
+    }
     Some(add_jitter(remaining, interval))
 }
 
@@ -293,6 +296,17 @@ mod tests {
             .unwrap()
                 <= MAX_REFRESH_SLEEP + MAX_JITTER
         );
+    }
+
+    #[test]
+    fn missing_cache_refresh_is_not_delayed_by_jitter() {
+        let plan = ProviderRefreshPlan {
+            policy_providers: 1,
+            ruleset_providers: 0,
+            next_refresh_after: Some(Duration::ZERO),
+            interval: Some(Duration::from_secs(24 * 60 * 60)),
+        };
+        assert_eq!(scheduled_delay(plan), Some(Duration::ZERO));
     }
 
     #[test]
