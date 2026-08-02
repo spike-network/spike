@@ -484,6 +484,20 @@ async fn open_leaf_datagram(
                     format!("UDP underlying-proxy `{underlying}` for `{leaf_name}`")
                 })?,
             ),
+            Outbound::Tuic { server, .. } => PreparedUnderlying::Datagram(
+                open_policy_datagram(
+                    engine,
+                    underlying,
+                    server,
+                    chain,
+                    idle_timeout,
+                    dial_options,
+                )
+                .await
+                .with_context(|| {
+                    format!("UDP underlying-proxy `{underlying}` for `{leaf_name}`")
+                })?,
+            ),
             Outbound::Socks5 { server, port, .. } => {
                 let control = engine
                     .dial(underlying, server, *port)
@@ -716,14 +730,13 @@ async fn run_outbound_session(
             alpn,
             port_hopping,
         } => {
-            match underlying {
-                PreparedUnderlying::None => {}
-                PreparedUnderlying::Datagram(_)
-                | PreparedUnderlying::Stream(_)
-                | PreparedUnderlying::Socks5 { .. } => {
-                    bail!("TUIC datagram underlying is not wired yet")
+            let underlying = match underlying {
+                PreparedUnderlying::None => None,
+                PreparedUnderlying::Datagram(datagram) => Some(datagram),
+                PreparedUnderlying::Stream(_) | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid stream transport prepared for TUIC")
                 }
-            }
+            };
             let cfg = TuicConfig {
                 server,
                 port: sport,
@@ -735,7 +748,7 @@ async fn run_outbound_session(
                 alpn,
                 port_hopping,
             };
-            session_tuic(reply_sink, cfg, opts, rx, idle_timeout).await
+            session_tuic(reply_sink, cfg, underlying, opts, rx, idle_timeout).await
         }
         Outbound::Vmess {
             server,
@@ -1357,11 +1370,15 @@ async fn session_hy2(
 async fn session_tuic(
     reply_sink: UdpReplySink,
     cfg: TuicConfig,
+    underlying: Option<PolicyDatagram>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let mut conn = TuicUdpConn::connect(&cfg, opts).await?;
+    let mut conn = match underlying {
+        Some(underlying) => TuicUdpConn::connect_over_policy(&cfg, opts, underlying).await?,
+        None => TuicUdpConn::connect(&cfg, opts).await?,
+    };
     loop {
         tokio::select! {
             msg = rx.recv() => {

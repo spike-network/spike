@@ -5,7 +5,9 @@
 //!
 //! Spec v5: https://github.com/tuic-protocol/tuic/blob/master/SPEC.md
 
+use crate::runtime::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
+use crate::runtime::udp_relay::PolicyDatagram;
 use anyhow::{Context, Result, bail};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
@@ -64,7 +66,7 @@ pub async fn dial_tuic(
     let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
     debug!(%addr, sni = %server_name, "tuic quic dial");
 
-    let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+    let mut endpoint = make_endpoint(None)?;
     let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
         vec![b"h3".to_vec()]
     } else {
@@ -140,6 +142,22 @@ impl TuicUdpConn {
         cfg: &TuicConfig,
         dial_opts: crate::runtime::outbound::DialOptions,
     ) -> Result<Self> {
+        Self::connect_inner(cfg, dial_opts, None).await
+    }
+
+    pub(crate) async fn connect_over_policy(
+        cfg: &TuicConfig,
+        dial_opts: crate::runtime::outbound::DialOptions,
+        datagram: PolicyDatagram,
+    ) -> Result<Self> {
+        Self::connect_inner(cfg, dial_opts, Some(datagram)).await
+    }
+
+    async fn connect_inner(
+        cfg: &TuicConfig,
+        dial_opts: crate::runtime::outbound::DialOptions,
+        datagram: Option<PolicyDatagram>,
+    ) -> Result<Self> {
         let port = if let Some((lo, hi)) = cfg.port_hopping {
             let lo = lo.min(hi);
             let hi = lo.max(hi);
@@ -153,7 +171,12 @@ impl TuicUdpConn {
         };
         let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
         let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
-        let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+        let socket = datagram.map(|datagram| {
+            let socket: Arc<dyn quinn::AsyncUdpSocket> =
+                PolicyUdpSocket::new(datagram, cfg.server.clone(), port, addr);
+            socket
+        });
+        let mut endpoint = make_endpoint(socket)?;
         let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
             vec![b"h3".to_vec()]
         } else {
@@ -225,6 +248,22 @@ impl TuicUdpConn {
             .await
             .context("tuic-udp read_datagram")?;
         parse_tuic_packet_full(&reply, self.ver)
+    }
+}
+
+fn make_endpoint(socket: Option<Arc<dyn quinn::AsyncUdpSocket>>) -> Result<Endpoint> {
+    match socket {
+        Some(socket) => {
+            let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
+            Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                socket,
+                runtime,
+            )
+            .context("create TUIC quinn endpoint")
+        }
+        None => Endpoint::client("0.0.0.0:0".parse()?).context("create TUIC client endpoint"),
     }
 }
 
