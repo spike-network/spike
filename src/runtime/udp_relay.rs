@@ -75,6 +75,10 @@ pub(crate) struct PolicyDatagram {
 enum PreparedUnderlying {
     None,
     Datagram(PolicyDatagram),
+    Socks5 {
+        control: AnyStream,
+        datagram: PolicyDatagram,
+    },
 }
 
 impl PolicyDatagram {
@@ -443,6 +447,27 @@ async fn open_leaf_datagram(
                     format!("UDP underlying-proxy `{underlying}` for `{leaf_name}`")
                 })?,
             ),
+            Outbound::Socks5 { server, port, .. } => {
+                let control = engine
+                    .dial(underlying, server, *port)
+                    .await
+                    .with_context(|| {
+                        format!("SOCKS5 control underlying-proxy `{underlying}` for `{leaf_name}`")
+                    })?;
+                let datagram = open_policy_datagram(
+                    engine,
+                    underlying,
+                    server,
+                    chain,
+                    idle_timeout,
+                    dial_options,
+                )
+                .await
+                .with_context(|| {
+                    format!("SOCKS5 datagram underlying-proxy `{underlying}` for `{leaf_name}`")
+                })?;
+                PreparedUnderlying::Socks5 { control, datagram }
+            }
             _ => bail!(
                 "UDP policy `{leaf_name}` cannot use underlying-proxy `{underlying}` with its current transport"
             ),
@@ -485,7 +510,7 @@ async fn run_outbound_session(
     match outbound {
         Outbound::Direct => match underlying {
             PreparedUnderlying::None => session_direct(reply_sink, rx, idle_timeout, opts).await,
-            PreparedUnderlying::Datagram(_) => {
+            PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
                 bail!("DIRECT cannot have an underlying datagram transport")
             }
         },
@@ -500,6 +525,9 @@ async fn run_outbound_session(
             let underlying = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Datagram(datagram) => Some(datagram),
+                PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid SOCKS5 transport prepared for Shadowsocks")
+                }
             };
             session_ss(
                 reply_sink,
@@ -522,8 +550,12 @@ async fn run_outbound_session(
             sni,
             skip_cert_verify,
         } => {
-            let PreparedUnderlying::None = underlying else {
-                bail!("SOCKS5 UDP datagram underlying is not wired yet");
+            let (control, datagram) = match underlying {
+                PreparedUnderlying::None => (None, None),
+                PreparedUnderlying::Socks5 { control, datagram } => (Some(control), Some(datagram)),
+                PreparedUnderlying::Datagram(_) => {
+                    bail!("SOCKS5 requires both stream and datagram underlying transports")
+                }
             };
             session_socks5(
                 reply_sink,
@@ -534,6 +566,9 @@ async fn run_outbound_session(
                 tls,
                 sni.as_deref(),
                 skip_cert_verify,
+                control,
+                datagram,
+                opts,
                 rx,
                 idle_timeout,
             )
@@ -947,18 +982,29 @@ async fn session_socks5(
     tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    control: Option<AnyStream>,
+    datagram: Option<PolicyDatagram>,
+    opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let tcp = tokio::net::TcpStream::connect((server, sport)).await?;
-    let mut control: AnyStream = if tls {
-        let tls_s = crate::runtime::trojan::wrap_tls(tcp, sni.unwrap_or(server), skip_cert_verify)
-            .await
-            .context("socks5-tls")?;
-        AnyStream::new(tls_s)
-    } else {
-        AnyStream::new(tcp)
+    let mut control = match control {
+        Some(control) => control,
+        None => AnyStream::new(
+            crate::runtime::outbound::tcp_connect(server, sport, opts)
+                .await
+                .context("socks5 UDP control connect")?,
+        ),
     };
+    if tls {
+        control = crate::runtime::trojan::wrap_tls_stream(
+            control,
+            sni.unwrap_or(server),
+            skip_cert_verify,
+        )
+        .await
+        .context("socks5-tls")?;
+    }
 
     // greeting + auth
     if user.is_some() {
@@ -997,13 +1043,27 @@ async fn session_socks5(
         bail!("socks5 udp associate failed");
     }
     let (bnd_host, bnd_port) = read_socks_addr_stream(&mut control, hdr[3]).await?;
-    let udp_dst = if bnd_host == "0.0.0.0" || bnd_host.is_empty() {
-        format!("{server}:{bnd_port}")
+    let udp_host = if bnd_host == "0.0.0.0" || bnd_host.is_empty() {
+        server.to_string()
     } else {
-        format!("{bnd_host}:{bnd_port}")
+        bnd_host
     };
 
+    if let Some(datagram) = datagram {
+        return session_socks5_over_policy(
+            reply_sink,
+            control,
+            udp_host,
+            bnd_port,
+            datagram,
+            rx,
+            idle_timeout,
+        )
+        .await;
+    }
+
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
+    let udp_dst = format!("{udp_host}:{bnd_port}");
     let mut buf = vec![0u8; 65535];
     let mut ctrl_buf = [0u8; 1];
     loop {
@@ -1023,6 +1083,50 @@ async fn session_socks5(
             }
             r = control.read(&mut ctrl_buf) => {
                 if matches!(r, Ok(0) | Err(_)) {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(idle_timeout) => {
+                if rx.is_empty() { break; }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn session_socks5_over_policy(
+    reply_sink: UdpReplySink,
+    mut control: AnyStream,
+    udp_host: String,
+    udp_port: u16,
+    mut underlying: PolicyDatagram,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    let mut control_buffer = [0u8; 1];
+    loop {
+        tokio::select! {
+            message = rx.recv() => {
+                let Some((host, port, payload)) = message else { break; };
+                underlying
+                    .send(
+                        udp_host.clone(),
+                        udp_port,
+                        encode_socks5_udp(&host, port, &payload),
+                    )
+                    .await?;
+            }
+            reply = underlying.recv() => {
+                let (_host, _port, packet) = reply?;
+                match parse_socks5_udp(&packet) {
+                    Ok((host, port, payload)) => {
+                        reply_sink.send(&host, port, payload).await?;
+                    }
+                    Err(error) => debug!(error = %error, "socks5 UDP underlying decode"),
+                }
+            }
+            result = control.read(&mut control_buffer) => {
+                if matches!(result, Ok(0) | Err(_)) {
                     break;
                 }
             }
@@ -1341,6 +1445,73 @@ mod tests {
             r#"
 [Proxy]
 Outer = ss, 127.0.0.1, {server_port}, encrypt-method=aes-128-gcm, password=test-password, underlying-proxy=DIRECT
+"#
+        ));
+        let mut datagram = open_policy_datagram(
+            &engine,
+            "Outer",
+            "origin.test",
+            Vec::new(),
+            Duration::from_secs(2),
+            engine.dial_options(),
+        )
+        .await
+        .unwrap();
+
+        datagram
+            .send("origin.test".into(), 53, b"ping".to_vec())
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), datagram.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (reply.0.as_str(), reply.1, reply.2.as_slice()),
+            ("origin.test", 53, b"ping".as_slice())
+        );
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_can_use_direct_as_datagram_underlying() {
+        let control_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let control_port = control_listener.local_addr().unwrap().port();
+        let relay = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (mut control, _) = control_listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            control.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            control.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut associate = [0u8; 10];
+            control.read_exact(&mut associate).await.unwrap();
+            assert_eq!(&associate[..4], &[0x05, 0x03, 0x00, 0x01]);
+            let mut response = vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+            response.extend_from_slice(&relay_port.to_be_bytes());
+            control.write_all(&response).await.unwrap();
+
+            let mut packet = [0u8; 2048];
+            let (length, peer) = relay.recv_from(&mut packet).await.unwrap();
+            let (host, port, payload) = parse_socks5_udp(&packet[..length]).unwrap();
+            assert_eq!(
+                (host.as_str(), port, payload),
+                ("origin.test", 53, b"ping".as_slice())
+            );
+            relay
+                .send_to(&encode_socks5_udp(&host, port, payload), peer)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Outer = socks5, 127.0.0.1, {control_port}, underlying-proxy=DIRECT
 "#
         ));
         let mut datagram = open_policy_datagram(
