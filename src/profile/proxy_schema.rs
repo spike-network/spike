@@ -268,12 +268,12 @@ pub fn lookup_proxy_type(name: &str) -> Option<&'static ProxyTypeSchema> {
 
 /// Parse a proxy body string into structured parts.
 pub fn parse_proxy_body(body: &str) -> Result<ParsedProxy, String> {
-    let parts = split_proxy_csv(body);
+    let parts = split_proxy_csv(body)?;
     if parts.is_empty() {
         return Err("empty proxy definition".into());
     }
 
-    let type_name = parts[0].clone();
+    let type_name = decode_proxy_token(&parts[0])?;
     let schema = lookup_proxy_type(&type_name);
 
     let mut idx = 1;
@@ -286,12 +286,12 @@ pub fn parse_proxy_body(body: &str) -> Result<ParsedProxy, String> {
 
     match layout {
         ProxyLayout::ServerPort => {
-            if idx < parts.len() && !parts[idx].contains('=') {
-                server = Some(parts[idx].clone());
+            if idx < parts.len() && split_proxy_param(&parts[idx]).is_none() {
+                server = Some(decode_proxy_token(&parts[idx])?);
                 idx += 1;
             }
-            if idx < parts.len() && !parts[idx].contains('=') {
-                let p = &parts[idx];
+            if idx < parts.len() && split_proxy_param(&parts[idx]).is_none() {
+                let p = decode_proxy_token(&parts[idx])?;
                 port = Some(
                     p.parse::<u16>()
                         .map_err(|_| format!("invalid port `{p}`"))?,
@@ -299,15 +299,15 @@ pub fn parse_proxy_body(body: &str) -> Result<ParsedProxy, String> {
                 idx += 1;
             }
             // Positional user/pass until first k=v
-            while idx < parts.len() && !parts[idx].contains('=') {
-                positional.push(parts[idx].clone());
+            while idx < parts.len() && split_proxy_param(&parts[idx]).is_none() {
+                positional.push(decode_proxy_token(&parts[idx])?);
                 idx += 1;
             }
         }
         ProxyLayout::ParamsOnly | ProxyLayout::TypeOnly => {
             // optional positional tokens rare; treat non-kv as positional
-            while idx < parts.len() && !parts[idx].contains('=') {
-                positional.push(parts[idx].clone());
+            while idx < parts.len() && split_proxy_param(&parts[idx]).is_none() {
+                positional.push(decode_proxy_token(&parts[idx])?);
                 idx += 1;
             }
         }
@@ -315,16 +315,16 @@ pub fn parse_proxy_body(body: &str) -> Result<ParsedProxy, String> {
 
     while idx < parts.len() {
         let part = &parts[idx];
-        if let Some((k, v)) = part.split_once('=') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
+        if let Some((k, v)) = split_proxy_param(part) {
+            let key = decode_proxy_token(k)?;
+            let val = decode_proxy_token(v)?;
             if key.is_empty() {
                 return Err(format!("empty parameter name in `{part}`"));
             }
             params.insert(key, val);
         } else {
             // stray positional after kv — keep as positional for diagnostics
-            positional.push(part.clone());
+            positional.push(decode_proxy_token(part)?);
         }
         idx += 1;
     }
@@ -368,13 +368,96 @@ fn promote_positionals(
     let _ = schema;
 }
 
-/// Split proxy body on commas; trim parts. No nested paren awareness needed
-/// for typical proxy lines (headers use `;` not nested commas for structure).
-fn split_proxy_csv(body: &str) -> Vec<String> {
-    body.split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+/// Split a proxy body on commas outside double-quoted values.
+fn split_proxy_csv(body: &str) -> Result<Vec<String>, String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for character in body.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if in_quotes => {
+                current.push(character);
+                escaped = true;
+            }
+            '"' => {
+                current.push(character);
+                in_quotes = !in_quotes;
+            }
+            ',' if !in_quotes => {
+                let part = current.trim();
+                if !part.is_empty() {
+                    parts.push(part.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    if in_quotes {
+        return Err("unterminated quoted proxy value".into());
+    }
+    let part = current.trim();
+    if !part.is_empty() {
+        parts.push(part.to_string());
+    }
+    Ok(parts)
+}
+
+/// Find the first key/value separator outside a quoted token.
+fn split_proxy_param(part: &str) -> Option<(&str, &str)> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, character) in part.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '=' if !in_quotes => return Some((&part[..index], &part[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Remove one pair of surrounding quotes and decode supported escapes.
+fn decode_proxy_token(raw: &str) -> Result<String, String> {
+    let token = raw.trim();
+    let starts_quoted = token.starts_with('"');
+    let ends_quoted = token.ends_with('"');
+    if !starts_quoted && !ends_quoted {
+        return Ok(token.to_string());
+    }
+    if !starts_quoted || !ends_quoted || token.len() < 2 {
+        return Err(format!("unbalanced quoted proxy value `{token}`"));
+    }
+
+    let mut decoded = String::new();
+    let mut characters = token[1..token.len() - 1].chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            decoded.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some(next @ ('"' | '\\' | ',' | '=')) => decoded.push(next),
+            Some(next) => {
+                decoded.push('\\');
+                decoded.push(next);
+            }
+            None => decoded.push('\\'),
+        }
+    }
+    Ok(decoded)
 }
 
 fn allowed_param_set(schema: &ProxyTypeSchema) -> BTreeSet<String> {
@@ -669,6 +752,39 @@ mod tests {
             Some("office-wg")
         );
         assert!(p.server.is_none());
+    }
+
+    #[test]
+    fn parse_quoted_proxy_values_and_escapes() {
+        let p = parse_proxy_body(
+            r#"trojan, "proxy.example.com", 443, password="a,b\"c\\d", sni="m.ctrip.com""#,
+        )
+        .unwrap();
+        assert_eq!(p.server.as_deref(), Some("proxy.example.com"));
+        assert_eq!(
+            p.params.get("password").map(String::as_str),
+            Some("a,b\"c\\d")
+        );
+        assert_eq!(p.params.get("sni").map(String::as_str), Some("m.ctrip.com"));
+    }
+
+    #[test]
+    fn parse_quoted_positional_credentials() {
+        let p = parse_proxy_body(r#"http, 1.2.3.4, 443, "user=name", "p,ass\"word""#).unwrap();
+        assert_eq!(
+            p.params.get("username").map(String::as_str),
+            Some("user=name")
+        );
+        assert_eq!(
+            p.params.get("password").map(String::as_str),
+            Some("p,ass\"word")
+        );
+    }
+
+    #[test]
+    fn reject_unterminated_quoted_proxy_value() {
+        let error = parse_proxy_body(r#"ss, 1.2.3.4, 443, password="secret"#).unwrap_err();
+        assert!(error.contains("unterminated quoted proxy value"));
     }
 
     #[test]
