@@ -102,6 +102,13 @@ async fn read_to_end_with_timeout(stream: &mut TcpStream) -> Vec<u8> {
     response
 }
 
+async fn raw_control_request(port: u16, request: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(loopback(port)).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    stream.shutdown().await.unwrap();
+    read_to_end_with_timeout(&mut stream).await
+}
+
 async fn assert_http_in_port_rejected(listener_port: u16, upstream_port: u16) {
     let mut stream = TcpStream::connect(loopback(listener_port)).await.unwrap();
     stream
@@ -290,6 +297,35 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     let response = String::from_utf8(response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains(r#""member":"REJECT""#), "{response}");
+
+    for (request, status, silent_rejection_allowed) in [
+        (
+            "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
+            "400",
+            true,
+        ),
+        (
+            "POST /select HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string(),
+            "400",
+            false,
+        ),
+        (
+            format!(
+                "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                1024 * 1024 + 1
+            ),
+            "413",
+            false,
+        ),
+    ] {
+        let response = raw_control_request(api_port, request.as_bytes()).await;
+        assert!(
+            (silent_rejection_allowed && response.is_empty())
+                || response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+            "request={request:?} response={}",
+            String::from_utf8_lossy(&response)
+        );
+    }
 
     // The second absolute-form request must not cross the first request's authority boundary.
     let first_upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

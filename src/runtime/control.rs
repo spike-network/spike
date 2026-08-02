@@ -18,11 +18,24 @@ use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, RawQuery, Request, State};
+use axum::http::header::{CONNECTION, WWW_AUTHENTICATE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router as AxumRouter};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
+use tower::ServiceExt;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::RequestBodyTimeoutLayer;
 use tracing::{error, info, warn};
 
 /// Immutable snapshot swapped on reload.
@@ -632,38 +645,11 @@ const MAX_CONTROL_HEADER_BYTES: usize = 32 * 1024;
 const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug)]
-struct ControlHttpRequest {
-    raw_head: String,
-    method: String,
-    path: String,
-    body: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-enum ControlReadError {
-    #[error("control request timed out")]
-    Timeout,
-    #[error("control request headers are too large")]
-    HeadersTooLarge,
-    #[error("control request body is too large")]
-    BodyTooLarge,
-    #[error("bad control request: {0}")]
-    BadRequest(&'static str),
-    #[error("control request I/O: {0}")]
-    Io(#[from] std::io::Error),
-}
-
-impl ControlReadError {
-    fn response_status(&self) -> Option<(u16, &'static str)> {
-        match self {
-            Self::Timeout => Some((408, "Request Timeout")),
-            Self::HeadersTooLarge => Some((431, "Request Header Fields Too Large")),
-            Self::BodyTooLarge => Some((413, "Content Too Large")),
-            Self::BadRequest(_) => Some((400, "Bad Request")),
-            Self::Io(_) => None,
-        }
-    }
+#[derive(Clone)]
+struct ControlApiState {
+    plane: Arc<ControlPlane>,
+    password: Option<Arc<str>>,
+    web_dashboard: bool,
 }
 
 pub async fn serve_control_api(
@@ -674,651 +660,380 @@ pub async fn serve_control_api(
     max_connections: usize,
 ) -> Result<()> {
     use tokio::net::TcpListener;
-    use tokio::sync::Semaphore;
 
     let listener = TcpListener::bind(addr).await?;
+    let state = ControlApiState {
+        plane,
+        password: password.map(Arc::from),
+        web_dashboard,
+    };
+    let app = control_router(state.clone());
     let connection_permits = Arc::new(Semaphore::new(max_connections));
     info!(
         %addr,
-        auth = password.is_some(),
+        auth = state.password.is_some(),
         web_dashboard,
         max_connections,
         "spike control API listening"
     );
-
     loop {
-        let (mut sock, _) = listener.accept().await?;
+        let (mut socket, _) = listener.accept().await?;
         let permit = match Arc::clone(&connection_permits).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
-                let _ = write_control_response(
-                    &mut sock,
-                    503,
-                    "Service Unavailable",
-                    "text/plain; charset=utf-8",
-                    "control API is busy",
-                )
-                .await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 19\r\nConnection: close\r\n\r\ncontrol API is busy",
+                    )
+                    .await;
                 continue;
             }
         };
-        let plane = Arc::clone(&plane);
-        let password = password.clone();
+        let service = app
+            .clone()
+            .map_request(|request: hyper::Request<hyper::body::Incoming>| request.map(Body::new));
         tokio::spawn(async move {
             let _permit = permit;
-            let request = match read_control_request(&mut sock).await {
-                Ok(request) => request,
-                Err(error) => {
-                    if let Some((status, reason)) = error.response_status() {
-                        let _ = write_control_response(
-                            &mut sock,
-                            status,
-                            reason,
-                            "text/plain; charset=utf-8",
-                            reason,
-                        )
-                        .await;
-                    }
-                    return;
-                }
-            };
-            if let Some(ref pw) = password
-                && !crate::runtime::stats::api_authorized_pub(&request.raw_head, pw)
-            {
-                let response = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"spike\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = sock.write_all(response.as_bytes()).await;
-                return;
+            let io = hyper_util::rt::TokioIo::new(socket);
+            let service = hyper_util::service::TowerToHyperService::new(service);
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .half_close(true)
+                .keep_alive(false)
+                .max_buf_size(MAX_CONTROL_HEADER_BYTES)
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(CONTROL_READ_TIMEOUT);
+            if let Err(error) = builder.serve_connection(io, service).await {
+                tracing::debug!(%error, "control API connection closed");
             }
-
-            let (path, query) = split_query(&request.path);
-
-            let (status, content_type, body) = handle_request(
-                &plane,
-                &request.method,
-                path,
-                query,
-                &request.body,
-                web_dashboard,
-            )
-            .await;
-
-            let _ = write_control_response(
-                &mut sock,
-                status,
-                control_reason_phrase(status),
-                content_type,
-                &body,
-            )
-            .await;
         });
     }
 }
 
-async fn read_control_request<S>(
-    stream: &mut S,
-) -> std::result::Result<ControlHttpRequest, ControlReadError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    match tokio::time::timeout(CONTROL_READ_TIMEOUT, read_control_request_inner(stream)).await {
-        Ok(result) => result,
-        Err(_) => Err(ControlReadError::Timeout),
-    }
+fn control_router(state: ControlApiState) -> AxumRouter {
+    AxumRouter::new()
+        .route("/", get(control_root))
+        .route("/health", get(control_health))
+        .route("/status", get(control_status))
+        .route("/connections", get(control_connections))
+        .route("/connections/{id}", delete(control_connection_kill))
+        .route("/groups", get(control_groups))
+        .route("/groups/test", post(control_group_test))
+        .route("/groups/{name}/select", put(control_group_select))
+        .route("/dns/query", post(control_dns_query))
+        .route("/dns/flush", post(control_dns_flush))
+        .route("/reload", post(control_reload).put(control_reload))
+        .route("/select", post(control_select))
+        .route("/rules/match", get(control_rule_match))
+        .fallback(control_not_found)
+        .layer(RequestBodyLimitLayer::new(MAX_CONTROL_BODY_BYTES))
+        .layer(RequestBodyTimeoutLayer::new(CONTROL_READ_TIMEOUT))
+        .layer(middleware::from_fn_with_state(state.clone(), control_guard))
+        .with_state(state)
 }
 
-async fn read_control_request_inner<S>(
-    stream: &mut S,
-) -> std::result::Result<ControlHttpRequest, ControlReadError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut buffer = Vec::with_capacity(4096);
-    let header_end = loop {
-        if let Some(end) = find_control_header_end(&buffer) {
-            if end > MAX_CONTROL_HEADER_BYTES {
-                return Err(ControlReadError::HeadersTooLarge);
-            }
-            break end;
-        }
-        if buffer.len() >= MAX_CONTROL_HEADER_BYTES {
-            return Err(ControlReadError::HeadersTooLarge);
-        }
-        let mut chunk = [0u8; 4096];
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            return Err(ControlReadError::BadRequest("incomplete headers"));
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-    };
-
-    let raw_head = std::str::from_utf8(&buffer[..header_end])
-        .map_err(|_| ControlReadError::BadRequest("headers are not UTF-8"))?
-        .to_string();
-    let mut lines = raw_head.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or(ControlReadError::BadRequest("missing request line"))?;
-    let (method, path) = parse_control_request_line(request_line)?;
-
-    let mut content_length = None;
-    let mut expect_continue = false;
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with([' ', '\t']) {
-            return Err(ControlReadError::BadRequest(
-                "folded headers are not accepted",
-            ));
-        }
-        let (name, raw_value) = line
-            .split_once(':')
-            .ok_or(ControlReadError::BadRequest("malformed header"))?;
-        if !valid_control_header_name(name) {
-            return Err(ControlReadError::BadRequest("invalid header name"));
-        }
-        let value = raw_value.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            if content_length.is_some() {
-                return Err(ControlReadError::BadRequest(
-                    "multiple Content-Length headers",
-                ));
-            }
-            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(ControlReadError::BadRequest("invalid Content-Length"));
-            }
-            let length = value
-                .parse::<usize>()
-                .map_err(|_| ControlReadError::BodyTooLarge)?;
-            if length > MAX_CONTROL_BODY_BYTES {
-                return Err(ControlReadError::BodyTooLarge);
-            }
-            content_length = Some(length);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(ControlReadError::BadRequest(
-                "Transfer-Encoding is not supported",
-            ));
-        } else if name.eq_ignore_ascii_case("expect") {
-            if !value.eq_ignore_ascii_case("100-continue") {
-                return Err(ControlReadError::BadRequest("unsupported Expect header"));
-            }
-            expect_continue = true;
-        }
-    }
-
-    let content_length = content_length.unwrap_or(0);
-    let available_body = &buffer[header_end..];
-    let prefix_len = available_body.len().min(content_length);
-    let mut body = Vec::with_capacity(content_length);
-    body.extend_from_slice(&available_body[..prefix_len]);
-    if body.len() < content_length {
-        if expect_continue {
-            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-        }
-        let prefix_len = body.len();
-        body.resize(content_length, 0);
-        stream
-            .read_exact(&mut body[prefix_len..])
-            .await
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    ControlReadError::BadRequest("incomplete request body")
-                } else {
-                    ControlReadError::Io(error)
-                }
-            })?;
-    }
-    let body =
-        String::from_utf8(body).map_err(|_| ControlReadError::BadRequest("body is not UTF-8"))?;
-
-    Ok(ControlHttpRequest {
-        raw_head,
-        method,
-        path,
-        body,
-    })
-}
-
-fn parse_control_request_line(
-    line: &str,
-) -> std::result::Result<(String, String), ControlReadError> {
-    let mut parts = line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or(ControlReadError::BadRequest("missing method"))?;
-    let path = parts
-        .next()
-        .ok_or(ControlReadError::BadRequest("missing path"))?;
-    let version = parts
-        .next()
-        .ok_or(ControlReadError::BadRequest("missing HTTP version"))?;
-    if parts.next().is_some() {
-        return Err(ControlReadError::BadRequest("invalid request line"));
-    }
-    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        return Err(ControlReadError::BadRequest("unsupported HTTP version"));
-    }
-    if !path.starts_with('/') || path.contains('#') {
-        return Err(ControlReadError::BadRequest("invalid control API path"));
-    }
-    if method.is_empty()
-        || !method.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#' | b'$' | b'%' | b'&' | b'*' | b'+' | b'-' | b'.'
-                )
-        })
+async fn control_guard(
+    State(state): State<ControlApiState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request
+        .headers()
+        .contains_key(axum::http::header::TRANSFER_ENCODING)
     {
-        return Err(ControlReadError::BadRequest("invalid HTTP method"));
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            "Transfer-Encoding is not supported",
+        );
     }
-    Ok((method.to_string(), path.to_string()))
-}
-
-fn valid_control_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
-
-fn find_control_header_end(buffer: &[u8]) -> Option<usize> {
-    buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| index + 4)
-}
-
-fn control_reason_phrase(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        408 => "Request Timeout",
-        413 => "Content Too Large",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        _ => "Unknown",
+    if let Some(password) = state.password.as_deref() {
+        let authorized = request
+            .headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| crate::runtime::stats::api_authorized_value_pub(value, password));
+        if !authorized {
+            let mut response = StatusCode::UNAUTHORIZED.into_response();
+            response.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"spike\""),
+            );
+            return control_response(response);
+        }
     }
+
+    control_response(next.run(request).await)
 }
 
-async fn write_control_response<S>(
-    stream: &mut S,
-    status: u16,
-    reason: &str,
-    content_type: &str,
-    body: &str,
-) -> std::io::Result<()>
-where
-    S: AsyncWrite + Unpin,
-{
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(response.as_bytes()).await
-}
-
-fn split_query(path_q: &str) -> (&str, &str) {
-    match path_q.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (path_q, ""),
+fn control_response(mut response: Response) -> Response {
+    let streaming = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if !streaming {
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
     }
+    response
+}
+
+fn control_json<T: Serialize>(status: StatusCode, value: T) -> Response {
+    (status, Json(value)).into_response()
+}
+
+fn control_error(status: StatusCode, error: impl Into<String>) -> Response {
+    control_json(
+        status,
+        serde_json::json!({ "ok": false, "error": error.into() }),
+    )
+}
+
+fn parse_json_value(body: &[u8]) -> std::result::Result<serde_json::Value, &'static str> {
+    serde_json::from_slice(body).map_err(|_| "invalid JSON body")
 }
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    for part in query.split('&') {
-        if let Some((k, v)) = part.split_once('=')
-            && k == key
-        {
-            return Some(v);
-        }
-    }
-    None
+    query.split('&').find_map(|part| {
+        let (candidate, value) = part.split_once('=')?;
+        (candidate == key).then_some(value)
+    })
 }
 
-async fn handle_request(
-    plane: &ControlPlane,
-    method: &str,
-    path: &str,
-    query: &str,
-    body: &str,
-    web_dashboard: bool,
-) -> (u16, &'static str, String) {
-    let method = method.to_ascii_uppercase();
-    match (method.as_str(), path) {
-        ("GET", "/") if web_dashboard => (
-            200,
-            "text/html; charset=utf-8",
-            crate::runtime::stats::DASHBOARD_HTML_EXT.to_string(),
-        ),
-        ("GET", "/") | ("GET", "/status") => {
-            let snap = plane.current();
-            let status = crate::runtime::ControlStatus {
-                schema_version: crate::runtime::CONTROL_STATUS_SCHEMA_VERSION,
-                ok: true,
-                revision: Some(snap.revision),
-                profile: snap.profile_path.display().to_string(),
-                loaded_at_unix: snap.loaded_at_unix,
-                groups: snap.engine.table().groups.len(),
-                leaves: snap.engine.table().leaves.len(),
-                rules: snap.router.rule_count(),
-                geoip_loaded: snap.geoip.loaded(),
-                dns_servers: snap
-                    .dns
-                    .config()
-                    .servers
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-                gateway: snap.gateway.as_ref().map(|gateway| gateway.plan().clone()),
-                provider_refresh: Some(plane.provider_refresh_status()),
-            };
-            (
-                200,
-                "application/json",
-                serde_json::to_string(&status).unwrap_or_else(|_| "{}".into()),
-            )
-        }
-        ("GET", "/health") => (200, "application/json", r#"{"ok":true}"#.into()),
-        ("GET", "/connections") => {
-            let (sequence, live, recent) = plane.conn_log.snapshot().await;
-            let connections = crate::runtime::ControlConnections {
-                schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
-                ok: true,
-                sequence,
-                live,
-                recent,
-            };
-            (
-                200,
-                "application/json",
-                serde_json::to_string(&connections).unwrap_or_else(|_| "{}".into()),
-            )
-        }
-        ("DELETE", path) if path.starts_with("/connections/") => {
-            let id = path
-                .strip_prefix("/connections/")
-                .filter(|id| !id.is_empty() && !id.contains('/'))
-                .and_then(|id| id.parse::<u64>().ok());
-            let Some(id) = id else {
-                return (
-                    400,
-                    "application/json",
-                    r#"{"ok":false,"error":"invalid connection id"}"#.into(),
-                );
-            };
-            let status = plane.conn_log.kill(id).await;
-            match status {
-                crate::runtime::stats::KillConnectionStatus::Requested
-                | crate::runtime::stats::KillConnectionStatus::AlreadyRequested => {
-                    let already_requested = matches!(
-                        status,
-                        crate::runtime::stats::KillConnectionStatus::AlreadyRequested
-                    );
-                    let result = crate::runtime::ControlConnectionKill {
-                        schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
-                        ok: true,
-                        id,
-                        already_requested,
-                    };
-                    (
-                        200,
-                        "application/json",
-                        serde_json::to_string(&result).unwrap_or_else(|_| "{}".into()),
-                    )
-                }
-                crate::runtime::stats::KillConnectionStatus::NotFound => (
-                    404,
-                    "application/json",
-                    serde_json::json!({
-                        "ok": false,
-                        "error": format!("connection {id} is not live")
-                    })
-                    .to_string(),
-                ),
-            }
-        }
-        ("GET", "/groups") => {
-            let groups = plane.list_groups().await;
-            (
-                200,
-                "application/json",
-                serde_json::to_string(&groups).unwrap_or_else(|_| "{}".into()),
-            )
-        }
-        ("POST", "/dns/query") => {
-            let value: serde_json::Value = match serde_json::from_str(body) {
-                Ok(value) => value,
-                Err(_) => {
-                    return (
-                        400,
-                        "application/json",
-                        r#"{"ok":false,"error":"invalid JSON body"}"#.into(),
-                    );
-                }
-            };
-            let name = match value.get("name").and_then(|value| value.as_str()) {
-                Some(name) => name,
-                None => {
-                    return (
-                        400,
-                        "application/json",
-                        r#"{"ok":false,"error":"name must be a string"}"#.into(),
-                    );
-                }
-            };
-            let qtype_name = match value.get("qtype") {
-                Some(value) => match value.as_str() {
-                    Some(value) => value,
-                    None => {
-                        return (
-                            400,
-                            "application/json",
-                            r#"{"ok":false,"error":"qtype must be a string"}"#.into(),
-                        );
-                    }
-                },
-                None => "A",
-            };
-            let qtype = if qtype_name.eq_ignore_ascii_case("A") {
-                1
-            } else if qtype_name.eq_ignore_ascii_case("AAAA") {
-                28
-            } else {
-                return (
-                    400,
-                    "application/json",
-                    r#"{"ok":false,"error":"qtype must be A or AAAA"}"#.into(),
-                );
-            };
-            let client_mode = match value.get("client") {
-                Some(value) => match value.as_bool() {
-                    Some(value) => value,
-                    None => {
-                        return (
-                            400,
-                            "application/json",
-                            r#"{"ok":false,"error":"client must be a boolean"}"#.into(),
-                        );
-                    }
-                },
-                None => false,
-            };
-            match plane.query_dns(name, qtype, client_mode).await {
-                Ok(query) => (
-                    200,
-                    "application/json",
-                    serde_json::to_string(&query).unwrap_or_else(|_| "{}".into()),
-                ),
-                Err(error) => (
-                    400,
-                    "application/json",
-                    serde_json::json!({ "ok": false, "error": format!("{error:#}") }).to_string(),
-                ),
-            }
-        }
-        ("POST", "/dns/flush") => {
-            let flushed = plane.flush_dns().await;
-            (
-                200,
-                "application/json",
-                serde_json::to_string(&flushed).unwrap_or_else(|_| "{}".into()),
-            )
-        }
-        ("POST", "/reload") | ("PUT", "/reload") => match plane.reload().await {
-            Ok(reload) => (
-                200,
-                "application/json",
-                serde_json::to_string(&reload).unwrap_or_else(|_| "{}".into()),
-            ),
-            Err(e) => (
-                500,
-                "application/json",
-                serde_json::json!({ "ok": false, "error": format!("{e:#}") }).to_string(),
-            ),
-        },
-        ("PUT", p) if p.starts_with("/groups/") && p.ends_with("/select") => {
-            // /groups/{name}/select
-            let name = p
-                .trim_start_matches("/groups/")
-                .trim_end_matches("/select")
-                .trim_matches('/');
-            let member = parse_member_body(body)
-                .or_else(|| query_param(query, "member").map(|s| s.to_string()));
-            let Some(member) = member else {
-                return (
-                    400,
-                    "application/json",
-                    r#"{"ok":false,"error":"missing member"}"#.into(),
-                );
-            };
-            match plane.select_group(name, &member).await {
-                Ok(selection) => (
-                    200,
-                    "application/json",
-                    serde_json::to_string(&selection).unwrap_or_else(|_| "{}".into()),
-                ),
-                Err(e) => (
-                    400,
-                    "application/json",
-                    serde_json::json!({ "ok": false, "error": format!("{e:#}") }).to_string(),
-                ),
-            }
-        }
-        ("POST", "/groups/test") => {
-            let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-            let group = value
-                .get("group")
-                .and_then(|value| value.as_str())
-                .unwrap_or("");
-            let member = value.get("member").and_then(|value| value.as_str());
-            if group.is_empty() {
-                return (
-                    400,
-                    "application/json",
-                    r#"{"ok":false,"error":"missing group"}"#.into(),
-                );
-            }
-            match plane.test_group(group, member).await {
-                Ok(test) => (
-                    200,
-                    "application/json",
-                    serde_json::to_string(&test).unwrap_or_else(|_| "{}".into()),
-                ),
-                Err(error) => (
-                    400,
-                    "application/json",
-                    serde_json::json!({ "ok": false, "error": format!("{error:#}") }).to_string(),
-                ),
-            }
-        }
-        ("POST", "/select") => {
-            // {"group":"PROXY","member":"HK"}
-            let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-            let group = v.get("group").and_then(|x| x.as_str()).unwrap_or("");
-            let member = v.get("member").and_then(|x| x.as_str()).unwrap_or("");
-            if group.is_empty() || member.is_empty() {
-                return (
-                    400,
-                    "application/json",
-                    r#"{"ok":false,"error":"need group and member"}"#.into(),
-                );
-            }
-            match plane.select_group(group, member).await {
-                Ok(selection) => (
-                    200,
-                    "application/json",
-                    serde_json::to_string(&selection).unwrap_or_else(|_| "{}".into()),
-                ),
-                Err(e) => (
-                    400,
-                    "application/json",
-                    serde_json::json!({ "ok": false, "error": format!("{e:#}") }).to_string(),
-                ),
-            }
-        }
-        ("GET", "/rules/match") => {
-            let host = query_param(query, "host").unwrap_or("example.com");
-            let port: u16 = query_param(query, "port")
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(443);
-            let snap = plane.current();
-            let mut meta = crate::runtime::router::RequestMeta {
-                host: host.to_string(),
-                port,
-                protocol: Some("TCP".into()),
-                ..Default::default()
-            };
-            let detail = snap
-                .router
-                .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
-                .await;
-            (
-                200,
-                "application/json",
-                serde_json::to_string(&detail).unwrap_or_else(|_| "{}".into()),
-            )
-        }
-        _ => (
-            404,
-            "application/json",
-            r#"{"ok":false,"error":"not found"}"#.into(),
-        ),
-    }
-}
-
-fn parse_member_body(body: &str) -> Option<String> {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
-        && let Some(m) = v.get("member").and_then(|x| x.as_str())
+fn parse_member_body(body: &[u8]) -> Option<String> {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(member) = value.get("member").and_then(|value| value.as_str())
     {
-        return Some(m.to_string());
+        return Some(member.to_string());
     }
-    // plain text
-    let t = body.trim();
-    if !t.is_empty() && !t.starts_with('{') {
-        return Some(t.to_string());
+    std::str::from_utf8(body)
+        .ok()
+        .map(str::trim)
+        .filter(|body| !body.is_empty() && !body.starts_with('{'))
+        .map(ToOwned::to_owned)
+}
+
+async fn control_root(State(state): State<ControlApiState>) -> Response {
+    if state.web_dashboard {
+        Html(crate::runtime::stats::DASHBOARD_HTML_EXT).into_response()
+    } else {
+        control_status(State(state)).await
     }
-    None
+}
+
+async fn control_health() -> Response {
+    control_json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+async fn control_status(State(state): State<ControlApiState>) -> Response {
+    let snap = state.plane.current();
+    let status = crate::runtime::ControlStatus {
+        schema_version: crate::runtime::CONTROL_STATUS_SCHEMA_VERSION,
+        ok: true,
+        revision: Some(snap.revision),
+        profile: snap.profile_path.display().to_string(),
+        loaded_at_unix: snap.loaded_at_unix,
+        groups: snap.engine.table().groups.len(),
+        leaves: snap.engine.table().leaves.len(),
+        rules: snap.router.rule_count(),
+        geoip_loaded: snap.geoip.loaded(),
+        dns_servers: snap
+            .dns
+            .config()
+            .servers
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        gateway: snap.gateway.as_ref().map(|gateway| gateway.plan().clone()),
+        provider_refresh: Some(state.plane.provider_refresh_status()),
+    };
+    control_json(StatusCode::OK, status)
+}
+
+async fn control_connections(State(state): State<ControlApiState>) -> Response {
+    let (sequence, live, recent) = state.plane.conn_log.snapshot().await;
+    control_json(
+        StatusCode::OK,
+        crate::runtime::ControlConnections {
+            schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
+            ok: true,
+            sequence,
+            live,
+            recent,
+        },
+    )
+}
+
+async fn control_connection_kill(
+    State(state): State<ControlApiState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Ok(id) = id.parse::<u64>() else {
+        return control_error(StatusCode::BAD_REQUEST, "invalid connection id");
+    };
+    let status = state.plane.conn_log.kill(id).await;
+    match status {
+        crate::runtime::stats::KillConnectionStatus::Requested
+        | crate::runtime::stats::KillConnectionStatus::AlreadyRequested => {
+            let already_requested = matches!(
+                status,
+                crate::runtime::stats::KillConnectionStatus::AlreadyRequested
+            );
+            control_json(
+                StatusCode::OK,
+                crate::runtime::ControlConnectionKill {
+                    schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
+                    ok: true,
+                    id,
+                    already_requested,
+                },
+            )
+        }
+        crate::runtime::stats::KillConnectionStatus::NotFound => control_error(
+            StatusCode::NOT_FOUND,
+            format!("connection {id} is not live"),
+        ),
+    }
+}
+
+async fn control_groups(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.list_groups().await)
+}
+
+async fn control_dns_query(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let value = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let Some(name) = value.get("name").and_then(|value| value.as_str()) else {
+        return control_error(StatusCode::BAD_REQUEST, "name must be a string");
+    };
+    let qtype_name = match value.get("qtype") {
+        Some(value) => match value.as_str() {
+            Some(value) => value,
+            None => return control_error(StatusCode::BAD_REQUEST, "qtype must be a string"),
+        },
+        None => "A",
+    };
+    let qtype = if qtype_name.eq_ignore_ascii_case("A") {
+        1
+    } else if qtype_name.eq_ignore_ascii_case("AAAA") {
+        28
+    } else {
+        return control_error(StatusCode::BAD_REQUEST, "qtype must be A or AAAA");
+    };
+    let client_mode = match value.get("client") {
+        Some(value) => match value.as_bool() {
+            Some(value) => value,
+            None => return control_error(StatusCode::BAD_REQUEST, "client must be a boolean"),
+        },
+        None => false,
+    };
+    match state.plane.query_dns(name, qtype, client_mode).await {
+        Ok(query) => control_json(StatusCode::OK, query),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_dns_flush(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.flush_dns().await)
+}
+
+async fn control_reload(State(state): State<ControlApiState>) -> Response {
+    match state.plane.reload().await {
+        Ok(reload) => control_json(StatusCode::OK, reload),
+        Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+    }
+}
+
+async fn control_group_select(
+    State(state): State<ControlApiState>,
+    AxumPath(name): AxumPath<String>,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    let member = parse_member_body(&body).or_else(|| {
+        query
+            .as_deref()
+            .and_then(|query| query_param(query, "member"))
+            .map(ToOwned::to_owned)
+    });
+    let Some(member) = member else {
+        return control_error(StatusCode::BAD_REQUEST, "missing member");
+    };
+    match state.plane.select_group(&name, &member).await {
+        Ok(selection) => control_json(StatusCode::OK, selection),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_group_test(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let value = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let group = value
+        .get("group")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let member = value.get("member").and_then(|value| value.as_str());
+    if group.is_empty() {
+        return control_error(StatusCode::BAD_REQUEST, "missing group");
+    }
+    match state.plane.test_group(group, member).await {
+        Ok(test) => control_json(StatusCode::OK, test),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_select(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let value = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let group = value
+        .get("group")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let member = value
+        .get("member")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    if group.is_empty() || member.is_empty() {
+        return control_error(StatusCode::BAD_REQUEST, "need group and member");
+    }
+    match state.plane.select_group(group, member).await {
+        Ok(selection) => control_json(StatusCode::OK, selection),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_rule_match(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let host = query_param(&query, "host").unwrap_or("example.com");
+    let port = query_param(&query, "port")
+        .and_then(|port| port.parse::<u16>().ok())
+        .unwrap_or(443);
+    let snap = state.plane.current();
+    let mut meta = crate::runtime::router::RequestMeta {
+        host: host.to_string(),
+        port,
+        protocol: Some("TCP".into()),
+        ..Default::default()
+    };
+    let detail = snap
+        .router
+        .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
+        .await;
+    control_json(StatusCode::OK, detail)
+}
+
+async fn control_not_found() -> Response {
+    control_error(StatusCode::NOT_FOUND, "not found")
 }
 
 #[cfg(test)]
@@ -1336,68 +1051,6 @@ mod tests {
         )
         .unwrap();
         PolicyTable::from_profile(&profile).unwrap()
-    }
-
-    #[tokio::test]
-    async fn reads_a_fragmented_control_request_body() {
-        let body = r#"{"group":"G","member":"DIRECT"}"#;
-        let head = format!(
-            "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        let (mut client, mut server) = tokio::io::duplex(4096);
-        let reader = tokio::spawn(async move { read_control_request(&mut server).await });
-
-        client.write_all(&head.as_bytes()[..17]).await.unwrap();
-        tokio::task::yield_now().await;
-        client.write_all(&head.as_bytes()[17..]).await.unwrap();
-        client.write_all(&body.as_bytes()[..8]).await.unwrap();
-        tokio::task::yield_now().await;
-        client.write_all(&body.as_bytes()[8..]).await.unwrap();
-
-        let request = reader.await.unwrap().unwrap();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/select");
-        assert_eq!(request.body, body);
-    }
-
-    #[tokio::test]
-    async fn supports_expect_100_continue() {
-        const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
-        let body = b"DIRECT";
-        let head = format!(
-            "PUT /groups/G/select HTTP/1.1\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
-            body.len()
-        );
-        let (mut client, mut server) = tokio::io::duplex(4096);
-        let reader = tokio::spawn(async move { read_control_request(&mut server).await });
-
-        client.write_all(head.as_bytes()).await.unwrap();
-        let mut interim = vec![0; CONTINUE.len()];
-        client.read_exact(&mut interim).await.unwrap();
-        assert_eq!(interim, CONTINUE);
-        client.write_all(body).await.unwrap();
-
-        let request = reader.await.unwrap().unwrap();
-        assert_eq!(request.body, "DIRECT");
-    }
-
-    #[tokio::test]
-    async fn rejects_ambiguous_or_oversized_control_bodies() {
-        for request in [
-            "POST /select HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
-            "POST /select HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string(),
-            format!(
-                "POST /select HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-                MAX_CONTROL_BODY_BYTES + 1
-            ),
-        ] {
-            let (mut client, mut server) = tokio::io::duplex(4096);
-            let reader = tokio::spawn(async move { read_control_request(&mut server).await });
-            client.write_all(request.as_bytes()).await.unwrap();
-            client.shutdown().await.unwrap();
-            assert!(reader.await.unwrap().is_err());
-        }
     }
 
     #[test]

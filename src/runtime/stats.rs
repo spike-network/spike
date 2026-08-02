@@ -207,9 +207,9 @@ impl ConnectionLog {
     }
 }
 
-/// Public auth helper for control API.
-pub fn api_authorized_pub(req: &str, password: &str) -> bool {
-    api_authorized(req, password)
+/// Validate one HTTP Authorization header for the control API.
+pub fn api_authorized_value_pub(value: &str, password: &str) -> bool {
+    api_authorized_value(value, password)
 }
 
 pub const DASHBOARD_HTML_EXT: &str = r#"<!DOCTYPE html>
@@ -280,41 +280,23 @@ async function refresh(){
 refresh(); setInterval(refresh,2000);
 </script></body></html>"#;
 
-fn api_authorized(req: &str, password: &str) -> bool {
-    for line in req.lines() {
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("authorization:") {
-            let rest = rest.trim();
-            if let Some(token) = rest.strip_prefix("bearer ") {
-                // compare against original line for case-sensitive password
-                if let Some(orig) = line.split_once(':').map(|(_, v)| v.trim())
-                    && let Some(t) = orig
-                        .strip_prefix("Bearer ")
-                        .or_else(|| orig.strip_prefix("bearer "))
-                {
-                    return ct_eq(t.as_bytes(), password.as_bytes());
-                }
-                let _ = token;
-            }
-            if let Some(b64) = rest.strip_prefix("basic ")
-                && let Some(orig) = line.split_once(':').map(|(_, v)| v.trim())
-            {
-                let b64 = orig
-                    .strip_prefix("Basic ")
-                    .or_else(|| orig.strip_prefix("basic "))
-                    .unwrap_or(b64);
-                if let Ok(decoded) = b64_decode_std(b64.trim()) {
-                    // user:pass — accept if password part matches
-                    if let Some((_, pass)) = decoded.split_once(':') {
-                        return ct_eq(pass.as_bytes(), password.as_bytes());
-                    }
-                    // bare password
-                    return ct_eq(decoded.as_bytes(), password.as_bytes());
-                }
-            }
-        }
+fn api_authorized_value(value: &str, password: &str) -> bool {
+    let Some((scheme, credentials)) = value.trim().split_once(' ') else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return ct_eq(credentials.as_bytes(), password.as_bytes());
     }
-    false
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let Ok(decoded) = b64_decode_std(credentials.trim()) else {
+        return false;
+    };
+    let supplied = decoded
+        .split_once(':')
+        .map_or(decoded.as_str(), |(_, password)| password);
+    ct_eq(supplied.as_bytes(), password.as_bytes())
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -361,17 +343,15 @@ mod auth_tests {
 
     #[test]
     fn bearer_auth() {
-        let req = "GET /health HTTP/1.1\r\nAuthorization: Bearer s3cret\r\n\r\n";
-        assert!(api_authorized(req, "s3cret"));
-        assert!(!api_authorized(req, "wrong"));
+        assert!(api_authorized_value("Bearer s3cret", "s3cret"));
+        assert!(!api_authorized_value("Bearer s3cret", "wrong"));
     }
 
     #[test]
     fn basic_auth() {
         // :s3cret → base64
         let encoded = "OnMzY3JldA==";
-        let req = format!("GET /health HTTP/1.1\r\nAuthorization: Basic {encoded}\r\n\r\n");
-        assert!(api_authorized(&req, "s3cret"));
+        assert!(api_authorized_value(&format!("Basic {encoded}"), "s3cret"));
     }
 
     #[test]
