@@ -1005,7 +1005,7 @@ async fn probe_http_proxy_absolute(
 
     if tls {
         let mut tls_stream =
-            crate::runtime::trojan::wrap_tls(tcp, sni.unwrap_or(server), skip_cert_verify).await?;
+            crate::runtime::trojan::wrap_tls_configured(tcp, server, sni, skip_cert_verify).await?;
         tls_stream.write_all(req.as_bytes()).await?;
         read_http_status_line(&mut tls_stream).await
     } else {

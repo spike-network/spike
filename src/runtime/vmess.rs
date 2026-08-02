@@ -221,8 +221,7 @@ async fn dial_vmess_over_transport_cmd(
     cmd: u8,
 ) -> Result<AnyStream> {
     let mut stream = if use_tls {
-        let name = sni.unwrap_or(server);
-        crate::runtime::trojan::wrap_tls_stream(stream, name, skip_cert_verify)
+        crate::runtime::trojan::wrap_tls_stream_configured(stream, server, sni, skip_cert_verify)
             .await
             .context("vmess TLS")?
     } else {
@@ -231,7 +230,7 @@ async fn dial_vmess_over_transport_cmd(
     if ws {
         let path = ws_path.unwrap_or("/");
         let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
-        let host = sni.unwrap_or(server);
+        let (host, _) = crate::runtime::trojan::resolve_sni(server, sni);
         stream = crate::runtime::ws::upgrade_websocket(stream, host, port, path, &headers)
             .await
             .context("vmess websocket upgrade")?;

@@ -58,7 +58,7 @@ pub async fn dial_anytls(
         server: server.to_string(),
         port,
         password: password.to_string(),
-        sni: sni.unwrap_or(server).to_string(),
+        sni: sni.map(str::to_string),
     };
 
     let session = if reuse {
@@ -68,7 +68,7 @@ pub async fn dial_anytls(
             &key.server,
             key.port,
             &key.password,
-            &key.sni,
+            key.sni.as_deref(),
             skip_cert_verify,
             opts,
         )
@@ -100,7 +100,7 @@ struct PoolKey {
     server: String,
     port: u16,
     password: String,
-    sni: String,
+    sni: Option<String>,
 }
 
 static SESSION_POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<Weak<Session>>>>> =
@@ -143,7 +143,7 @@ async fn get_or_create_session(
         &key.server,
         key.port,
         &key.password,
-        &key.sni,
+        key.sni.as_deref(),
         skip_cert_verify,
         opts,
     )
@@ -192,16 +192,17 @@ impl Session {
         server: &str,
         port: u16,
         password: &str,
-        sni: &str,
+        sni: Option<&str>,
         skip_cert_verify: bool,
         opts: crate::runtime::outbound::DialOptions,
     ) -> Result<Arc<Self>> {
         let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
             .await
             .with_context(|| format!("anytls connect {server}:{port}"))?;
-        let tls = crate::runtime::trojan::wrap_tls(tcp, sni, skip_cert_verify)
+        let (server_name, _) = crate::runtime::trojan::resolve_sni(server, sni);
+        let tls = crate::runtime::trojan::wrap_tls_configured(tcp, server, sni, skip_cert_verify)
             .await
-            .with_context(|| format!("anytls TLS to {sni}"))?;
+            .with_context(|| format!("anytls TLS to {server_name}"))?;
         Self::from_raw(AnyStream::new(tls), password).await
     }
 

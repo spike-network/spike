@@ -83,7 +83,8 @@ async fn dial_hysteria2_inner(
     datagram: Option<PolicyDatagram>,
 ) -> Result<AnyStream> {
     let port = pick_port(cfg);
-    let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
+    let (server_name, disable_sni) =
+        crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
 
     // Resolve server (respect ipv6 / etc hosts via shared helper logic)
     let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
@@ -95,7 +96,8 @@ async fn dial_hysteria2_inner(
         socket
     });
     let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref(), socket)?;
-    let client_cfg = make_client_config(cfg.skip_cert_verify, cfg.upload_bandwidth_bps)?;
+    let client_cfg =
+        make_client_config(cfg.skip_cert_verify, cfg.upload_bandwidth_bps, disable_sni)?;
     endpoint.set_default_client_config(client_cfg);
 
     let connecting = endpoint
@@ -183,7 +185,8 @@ impl Hy2UdpConn {
         datagram: Option<PolicyDatagram>,
     ) -> Result<Self> {
         let port = pick_port(cfg);
-        let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
+        let (server_name, disable_sni) =
+            crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
         let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
@@ -194,6 +197,7 @@ impl Hy2UdpConn {
         endpoint.set_default_client_config(make_client_config(
             cfg.skip_cert_verify,
             cfg.upload_bandwidth_bps,
+            disable_sni,
         )?);
         let conn = endpoint
             .connect(addr, server_name)
@@ -640,7 +644,11 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
     }
 }
 
-fn make_client_config(skip_cert_verify: bool, upload_bps: Option<u64>) -> Result<ClientConfig> {
+fn make_client_config(
+    skip_cert_verify: bool,
+    upload_bps: Option<u64>,
+    disable_sni: bool,
+) -> Result<ClientConfig> {
     let mut tls = if skip_cert_verify {
         let provider = rustls::crypto::ring::default_provider();
         RustlsClientConfig::builder_with_provider(Arc::new(provider))
@@ -659,6 +667,7 @@ fn make_client_config(skip_cert_verify: bool, upload_bps: Option<u64>) -> Result
             .with_root_certificates(roots)
             .with_no_client_auth()
     };
+    tls.enable_sni = !disable_sni;
     tls.alpn_protocols = vec![b"h3".to_vec()];
     // Hysteria masquerades as HTTP/3
     let quic_tls =

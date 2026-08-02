@@ -144,10 +144,10 @@ impl H2Session {
     }
 
     async fn connect_over(cfg: &H2ConnectConfig, stream: AnyStream) -> Result<Self> {
-        let sni = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
-        let tls = crate::runtime::trojan::wrap_tls_stream_alpn(
+        let tls = crate::runtime::trojan::wrap_tls_stream_alpn_configured(
             stream,
-            sni,
+            &cfg.server,
+            cfg.sni.as_deref(),
             cfg.skip_cert_verify,
             &[b"h2".to_vec()],
         )

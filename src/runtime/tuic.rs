@@ -83,7 +83,8 @@ async fn dial_tuic_inner(
     };
 
     let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
-    let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
+    let (server_name, disable_sni) =
+        crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
     debug!(%addr, sni = %server_name, "tuic quic dial");
 
     let socket = datagram.map(|datagram| {
@@ -97,7 +98,11 @@ async fn dial_tuic_inner(
     } else {
         cfg.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
     };
-    endpoint.set_default_client_config(make_client_config(cfg.skip_cert_verify, &alpn)?);
+    endpoint.set_default_client_config(make_client_config(
+        cfg.skip_cert_verify,
+        &alpn,
+        disable_sni,
+    )?);
 
     let conn = endpoint
         .connect(addr, server_name)
@@ -195,7 +200,8 @@ impl TuicUdpConn {
             cfg.port
         };
         let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
-        let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
+        let (server_name, disable_sni) =
+            crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
                 PolicyUdpSocket::new(datagram, cfg.server.clone(), port, addr);
@@ -207,7 +213,11 @@ impl TuicUdpConn {
         } else {
             cfg.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
         };
-        endpoint.set_default_client_config(make_client_config(cfg.skip_cert_verify, &alpn)?);
+        endpoint.set_default_client_config(make_client_config(
+            cfg.skip_cert_verify,
+            &alpn,
+            disable_sni,
+        )?);
         let conn = endpoint
             .connect(addr, server_name)
             .context("tuic-udp connect setup")?
@@ -453,7 +463,11 @@ async fn resolve_addr(
         .with_context(|| format!("no address for {host}:{port}"))
 }
 
-fn make_client_config(skip_cert_verify: bool, alpn: &[Vec<u8>]) -> Result<ClientConfig> {
+fn make_client_config(
+    skip_cert_verify: bool,
+    alpn: &[Vec<u8>],
+    disable_sni: bool,
+) -> Result<ClientConfig> {
     let mut tls = if skip_cert_verify {
         let provider = rustls::crypto::ring::default_provider();
         RustlsClientConfig::builder_with_provider(Arc::new(provider))
@@ -472,6 +486,7 @@ fn make_client_config(skip_cert_verify: bool, alpn: &[Vec<u8>]) -> Result<Client
             .with_root_certificates(roots)
             .with_no_client_auth()
     };
+    tls.enable_sni = !disable_sni;
     tls.alpn_protocols = alpn.to_vec();
     let quic_tls = QuicClientConfig::try_from(tls).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(ClientConfig::new(Arc::new(quic_tls)))

@@ -389,9 +389,10 @@ pub async fn dial_with_transport(
                 ),
             };
             if *tls {
-                stream = trojan::wrap_tls_stream(
+                stream = trojan::wrap_tls_stream_configured(
                     stream,
-                    sni.as_deref().unwrap_or(server),
+                    server,
+                    sni.as_deref(),
                     *skip_cert_verify,
                 )
                 .await
@@ -426,9 +427,10 @@ pub async fn dial_with_transport(
                 ),
             };
             if *tls {
-                stream = trojan::wrap_tls_stream(
+                stream = trojan::wrap_tls_stream_configured(
                     stream,
-                    sni.as_deref().unwrap_or(server),
+                    server,
+                    sni.as_deref(),
                     *skip_cert_verify,
                 )
                 .await
@@ -478,10 +480,15 @@ pub async fn dial_with_transport(
             ws_headers,
         } => {
             if let Some(t) = transport {
-                let server_name = sni.as_deref().unwrap_or(server);
-                let mut stream = trojan::wrap_tls_stream(t, server_name, *skip_cert_verify)
-                    .await
-                    .context("trojan TLS over underlying-proxy")?;
+                let (server_name, _) = trojan::resolve_sni(server, sni.as_deref());
+                let mut stream = trojan::wrap_tls_stream_configured(
+                    t,
+                    server,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                )
+                .await
+                .context("trojan TLS over underlying-proxy")?;
                 if *ws {
                     let path = ws_path.as_deref().unwrap_or("/");
                     let headers = crate::runtime::ws::parse_ws_headers(ws_headers.as_deref());
@@ -550,10 +557,14 @@ pub async fn dial_with_transport(
             reuse,
         } => {
             if let Some(t) = transport {
-                let t =
-                    trojan::wrap_tls_stream(t, sni.as_deref().unwrap_or(server), *skip_cert_verify)
-                        .await
-                        .context("anytls TLS over underlying-proxy")?;
+                let t = trojan::wrap_tls_stream_configured(
+                    t,
+                    server,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                )
+                .await
+                .context("anytls TLS over underlying-proxy")?;
                 anytls::dial_anytls_over(t, password, target_host, target_port).await
             } else {
                 anytls::dial_anytls(
@@ -626,9 +637,10 @@ pub async fn dial_with_transport(
         } => {
             if let Some(mut t) = transport {
                 if *tls {
-                    t = trojan::wrap_tls_stream(
+                    t = trojan::wrap_tls_stream_configured(
                         t,
-                        sni.as_deref().unwrap_or(server),
+                        server,
+                        sni.as_deref(),
                         *skip_cert_verify,
                     )
                     .await
@@ -637,9 +649,10 @@ pub async fn dial_with_transport(
                 if *ws {
                     let path = ws_path.as_deref().unwrap_or("/");
                     let headers = crate::runtime::ws::parse_ws_headers(ws_headers.as_deref());
+                    let (websocket_host, _) = trojan::resolve_sni(server, sni.as_deref());
                     t = crate::runtime::ws::upgrade_websocket(
                         t,
-                        sni.as_deref().unwrap_or(server),
+                        websocket_host,
                         *port,
                         path,
                         &headers,

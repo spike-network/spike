@@ -19,24 +19,27 @@ use tokio_rustls::TlsConnector;
 const CONNECT: u8 = 0x01;
 const UDP_ASSOCIATE: u8 = 0x03;
 
-/// Shared TLS client wrap (also used by HTTPS proxy outbound).
-pub async fn wrap_tls(
+/// TLS-wrap a TCP socket using Surge's `sni=off` semantics.
+pub async fn wrap_tls_configured(
     tcp: TcpStream,
-    server_name: &str,
+    server: &str,
+    sni: Option<&str>,
     skip_cert_verify: bool,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    wrap_tls_alpn(tcp, server_name, skip_cert_verify, &[]).await
+    let (server_name, disable_sni) = resolve_sni(server, sni);
+    wrap_tls_alpn_inner(tcp, server_name, skip_cert_verify, &[], disable_sni).await
 }
 
-/// TLS wrap with optional ALPN protocols (e.g. `h2` for HTTP/2 CONNECT).
-pub async fn wrap_tls_alpn(
+async fn wrap_tls_alpn_inner(
     tcp: TcpStream,
     server_name: &str,
     skip_cert_verify: bool,
     alpn: &[Vec<u8>],
+    disable_sni: bool,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let config = build_tls_config_alpn(skip_cert_verify, alpn)?;
-    let connector = TlsConnector::from(config);
+    let mut config = build_tls_config_alpn(skip_cert_verify, alpn)?;
+    config.enable_sni = !disable_sni;
+    let connector = TlsConnector::from(Arc::new(config));
     let name = ServerName::try_from(server_name.to_string())
         .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;
     connector
@@ -47,26 +50,40 @@ pub async fn wrap_tls_alpn(
 
 /// Wrap an arbitrary connected byte stream in TLS.
 ///
-/// Unlike [`wrap_tls`], this accepts a stream produced by another outbound and
-/// is therefore the primitive used to stack TLS-based protocols on top of an
-/// `underlying-proxy` chain.
-pub async fn wrap_tls_stream(
+/// This accepts a stream produced by another outbound and is therefore the
+/// primitive used to stack TLS on an `underlying-proxy` chain.
+pub async fn wrap_tls_stream_configured(
     stream: AnyStream,
-    server_name: &str,
+    server: &str,
+    sni: Option<&str>,
     skip_cert_verify: bool,
 ) -> Result<AnyStream> {
-    wrap_tls_stream_alpn(stream, server_name, skip_cert_verify, &[]).await
+    let (server_name, disable_sni) = resolve_sni(server, sni);
+    wrap_tls_stream_alpn_inner(stream, server_name, skip_cert_verify, &[], disable_sni).await
 }
 
-/// Wrap an arbitrary connected byte stream in TLS with explicit ALPN values.
-pub async fn wrap_tls_stream_alpn(
+/// TLS-wrap an arbitrary stream with ALPN and Surge's configured SNI mode.
+pub async fn wrap_tls_stream_alpn_configured(
+    stream: AnyStream,
+    server: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    alpn: &[Vec<u8>],
+) -> Result<AnyStream> {
+    let (server_name, disable_sni) = resolve_sni(server, sni);
+    wrap_tls_stream_alpn_inner(stream, server_name, skip_cert_verify, alpn, disable_sni).await
+}
+
+async fn wrap_tls_stream_alpn_inner(
     stream: AnyStream,
     server_name: &str,
     skip_cert_verify: bool,
     alpn: &[Vec<u8>],
+    disable_sni: bool,
 ) -> Result<AnyStream> {
-    let config = build_tls_config_alpn(skip_cert_verify, alpn)?;
-    let connector = TlsConnector::from(config);
+    let mut config = build_tls_config_alpn(skip_cert_verify, alpn)?;
+    config.enable_sni = !disable_sni;
+    let connector = TlsConnector::from(Arc::new(config));
     let name = ServerName::try_from(server_name.to_string())
         .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;
     let tls = connector
@@ -74,6 +91,15 @@ pub async fn wrap_tls_stream_alpn(
         .await
         .with_context(|| format!("TLS handshake to {server_name}"))?;
     Ok(AnyStream::new(tls))
+}
+
+/// Resolve the certificate-validation name and whether ClientHello SNI is off.
+pub(crate) fn resolve_sni<'a>(server: &'a str, sni: Option<&'a str>) -> (&'a str, bool) {
+    match sni {
+        Some(value) if value.eq_ignore_ascii_case("off") => (server, true),
+        Some(value) => (value, false),
+        None => (server, false),
+    }
 }
 
 /// Dial a Trojan server and open a CONNECT tunnel to target.
@@ -95,8 +121,8 @@ pub async fn dial_trojan(
         .await
         .with_context(|| format!("trojan connect {server}:{port}"))?;
 
-    let server_name = sni.unwrap_or(server);
-    let tls = wrap_tls(tcp, server_name, skip_cert_verify).await?;
+    let (server_name, _) = resolve_sni(server, sni);
+    let tls = wrap_tls_configured(tcp, server, sni, skip_cert_verify).await?;
     let mut stream = AnyStream::new(tls);
     if ws {
         let path = ws_path.unwrap_or("/");
@@ -167,8 +193,8 @@ pub async fn open_udp_tunnel_over(
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
 ) -> Result<AnyStream> {
-    let server_name = sni.unwrap_or(server);
-    let mut stream = wrap_tls_stream(stream, server_name, skip_cert_verify).await?;
+    let (server_name, _) = resolve_sni(server, sni);
+    let mut stream = wrap_tls_stream_configured(stream, server, sni, skip_cert_verify).await?;
     if ws {
         let path = ws_path.unwrap_or("/");
         let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
@@ -341,7 +367,7 @@ fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-fn build_tls_config_alpn(skip_cert_verify: bool, alpn: &[Vec<u8>]) -> Result<Arc<ClientConfig>> {
+fn build_tls_config_alpn(skip_cert_verify: bool, alpn: &[Vec<u8>]) -> Result<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
     let mut config = if skip_cert_verify {
@@ -363,7 +389,7 @@ fn build_tls_config_alpn(skip_cert_verify: bool, alpn: &[Vec<u8>]) -> Result<Arc
     if !alpn.is_empty() {
         config.alpn_protocols = alpn.to_vec();
     }
-    Ok(Arc::new(config))
+    Ok(config)
 }
 
 #[derive(Debug)]
@@ -435,5 +461,15 @@ mod tests {
         assert_eq!(&udp[56..59], b"\r\n\x03");
         assert!(connect.ends_with(b"\x00P\r\n"));
         assert!(udp.ends_with(b"\x00\x00\r\n"));
+    }
+
+    #[test]
+    fn sni_off_keeps_the_server_as_the_validation_name() {
+        assert_eq!(resolve_sni("proxy.test", None), ("proxy.test", false));
+        assert_eq!(
+            resolve_sni("proxy.test", Some("front.test")),
+            ("front.test", false)
+        );
+        assert_eq!(resolve_sni("proxy.test", Some("OFF")), ("proxy.test", true));
     }
 }

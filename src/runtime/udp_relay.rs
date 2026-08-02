@@ -1130,9 +1130,10 @@ async fn session_socks5(
         ),
     };
     if tls {
-        control = crate::runtime::trojan::wrap_tls_stream(
+        control = crate::runtime::trojan::wrap_tls_stream_configured(
             control,
-            sni.unwrap_or(server),
+            server,
+            sni,
             skip_cert_verify,
         )
         .await
