@@ -113,3 +113,10 @@ smoltcp = { version = "0.13.1", default-features = false, features = [
 
 [dev-dependencies]
 pretty_assertions = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "abort"
