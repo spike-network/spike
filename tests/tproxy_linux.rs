@@ -1,0 +1,800 @@
+//! Privileged Linux TPROXY TCP/UDP, ownership, and recovery checks.
+
+#![cfg(target_os = "linux")]
+
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
+const PEER_ADDRESS_ENV: &str = "SPIKE_TPROXY_PEER_ADDRESS";
+const CLIENT_INTERFACE_ENV: &str = "SPIKE_TPROXY_CLIENT_INTERFACE";
+const READY_FILE_ENV: &str = "SPIKE_TPROXY_READY_FILE";
+const CLIENT_HELPER_ENV: &str = "SPIKE_TPROXY_CLIENT_HELPER";
+const PHASE_ENV: &str = "SPIKE_TPROXY_PHASE";
+const SOCKS_TCP_PORT: u16 = 18_180;
+const SOCKS_UDP_PORT: u16 = 18_181;
+const TARGET_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 77);
+const TARGET_NETWORK: &str = "198.51.100.0/24";
+const TARGET_TCP_PORT: u16 = 19_080;
+const TARGET_UDP_PORT: u16 = 19_081;
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "spike-tproxy-linux-{}-{}",
+            std::process::id(),
+            reserve_port()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn profile(&self) -> PathBuf {
+        self.0.join("Profile.conf")
+    }
+
+    fn write_profile(&self, peer: Ipv4Addr, reloaded: bool) {
+        let excluded = if reloaded {
+            "tun-excluded-routes = 203.0.113.0/24\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            self.profile(),
+            format!(
+                "[General]\n\
+                 loglevel = info\n\
+                 mixed-port = 0\n\
+                 ipv6-vif = off\n\
+                 {excluded}\
+                 [Proxy]\n\
+                 Peer = socks5, {peer}, {SOCKS_TCP_PORT}\n\
+                 [Rule]\n\
+                 FINAL,Peer\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.0.join("cache")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.0.join("state")
+    }
+
+    fn runtime(&self) -> PathBuf {
+        self.0.join("runtime")
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct RemoveFile(PathBuf);
+
+impl Drop for RemoveFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct SyntheticRoute {
+    interface: String,
+}
+
+impl SyntheticRoute {
+    fn install(interface: String) -> Self {
+        command_ok(
+            "ip",
+            &["-4", "route", "add", TARGET_NETWORK, "dev", &interface],
+        );
+        Self { interface }
+    }
+}
+
+impl Drop for SyntheticRoute {
+    fn drop(&mut self) {
+        let _ = command(
+            "ip",
+            &["-4", "route", "del", TARGET_NETWORK, "dev", &self.interface],
+        );
+    }
+}
+
+struct RuntimeChild {
+    child: Option<Child>,
+    base_url: String,
+}
+
+impl RuntimeChild {
+    fn spawn(root: &TempRoot, api_port: u16, tproxy_port: u16, mode: &str) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .arg("--cache-dir")
+            .arg(root.cache())
+            .arg("--state-dir")
+            .arg(root.state())
+            .arg("--runtime-dir")
+            .arg(root.runtime())
+            .args(["run", "--file"])
+            .arg(root.profile())
+            .args([
+                "--api-port",
+                &api_port.to_string(),
+                "--tproxy-port",
+                &tproxy_port.to_string(),
+                "--tproxy-mode",
+                mode,
+                "--shutdown-deadline",
+                "2",
+            ])
+            .env("NO_COLOR", "1")
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut runtime = Self {
+            child: Some(child),
+            base_url: format!("http://127.0.0.1:{api_port}"),
+        };
+        runtime.wait_for_api(api_port);
+        runtime
+    }
+
+    fn wait_for_api(&mut self, port: u16) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
+                return;
+            }
+            self.assert_running("control API startup");
+            assert!(Instant::now() < deadline, "Spike control API did not start");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn assert_running(&mut self, operation: &str) {
+        if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+            let output = self.child.take().unwrap().wait_with_output().unwrap();
+            panic!(
+                "Spike exited during {operation}: {status}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    fn reload(&self) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(["reload", "--url", &self.base_url])
+            .output()
+            .unwrap()
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        let child = self.child.as_ref().unwrap();
+        // SAFETY: this PID belongs to the live child retained by this guard.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, signal) },
+            0,
+            "send signal {signal}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    fn wait_with_output(mut self) -> Output {
+        self.child.take().unwrap().wait_with_output().unwrap()
+    }
+
+    fn terminate(self) -> Output {
+        self.signal(libc::SIGTERM);
+        self.wait_with_output()
+    }
+
+    fn crash(self) -> Output {
+        self.signal(libc::SIGKILL);
+        self.wait_with_output()
+    }
+}
+
+impl Drop for RuntimeChild {
+    fn drop(&mut self) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        // SAFETY: this PID belongs to the child retained by this guard.
+        let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct KernelPlan {
+    table: String,
+    comment: String,
+    script: String,
+    mark: u32,
+    mask: u32,
+    route_table: u32,
+    rule_priority: u32,
+    protocol: u8,
+}
+
+impl KernelPlan {
+    fn compile(root: &TempRoot, port: u16) -> Self {
+        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .arg("--cache-dir")
+            .arg(root.cache())
+            .arg("--state-dir")
+            .arg(root.state())
+            .arg("--runtime-dir")
+            .arg(root.runtime())
+            .args(["tproxy-plan", "--file"])
+            .arg(root.profile())
+            .args(["--port", &port.to_string(), "--uid", "0", "--json"])
+            .output()
+            .unwrap();
+        assert_output_ok("tproxy-plan", &output);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["ok"], true, "invalid TPROXY report: {report}");
+        let plan = &report["plan"];
+        Self {
+            table: plan["nftables"]["table"].as_str().unwrap().into(),
+            comment: plan["nftables"]["comment"].as_str().unwrap().into(),
+            script: plan["nftables"]["script"].as_str().unwrap().into(),
+            mark: value_u32(&plan["policy_routing"]["mark"]).unwrap(),
+            mask: value_u32(&plan["policy_routing"]["mask"]).unwrap(),
+            route_table: value_u32(&plan["policy_routing"]["table"]).unwrap(),
+            rule_priority: value_u32(&plan["policy_routing"]["priority"]).unwrap(),
+            protocol: value_u32(&plan["policy_routing"]["protocol"])
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        }
+    }
+
+    fn assert_present(&self) {
+        let table = self.table_text().expect("owned nftables table is absent");
+        assert!(table.contains(&format!("comment \"{}\"", self.comment)));
+        assert!(self.rule_present(), "owned TPROXY rule is absent");
+        assert!(self.route_present(), "owned TPROXY route is absent");
+    }
+
+    fn assert_absent(&self) {
+        assert!(self.table_text().is_none(), "owned nftables table remains");
+        assert!(!self.rule_present(), "owned TPROXY rule remains");
+        assert!(!self.route_present(), "owned TPROXY route remains");
+    }
+
+    fn assert_table_contains(&self, expected: &str) {
+        let table = self.table_text().expect("owned nftables table is absent");
+        assert!(
+            table.contains(expected),
+            "nftables table omitted {expected:?}: {table}"
+        );
+    }
+
+    fn apply_external(&self) {
+        command_ok_owned("ip", &self.route_arguments("add"));
+        command_ok_owned("ip", &self.rule_arguments("add"));
+        nft_script_ok(&self.script, true);
+        nft_script_ok(&self.script, false);
+        self.assert_present();
+    }
+
+    fn cleanup_external(&self) {
+        if let Some(table) = self.table_text() {
+            assert!(
+                table.contains(&format!("comment \"{}\"", self.comment)),
+                "refusing to delete foreign nftables table {}",
+                self.table
+            );
+            command_ok("nft", &["delete", "table", "ip", &self.table]);
+        }
+        while self.rule_present() {
+            command_ok_owned("ip", &self.rule_arguments("del"));
+        }
+        while self.route_present() {
+            command_ok_owned("ip", &self.route_arguments("del"));
+        }
+        self.assert_absent();
+    }
+
+    fn table_text(&self) -> Option<String> {
+        let output = command("nft", &["list", "table", "ip", &self.table]);
+        if output.status.success() {
+            Some(String::from_utf8(output.stdout).unwrap())
+        } else {
+            None
+        }
+    }
+
+    fn rule_present(&self) -> bool {
+        ip_rules().iter().any(|rule| {
+            value_u32(&rule["priority"]) == Some(self.rule_priority)
+                && value_u32(&rule["fwmark"]) == Some(self.mark)
+                && rule.get("fwmask").and_then(value_u32).unwrap_or(u32::MAX) == self.mask
+                && table_number(rule.get("table")) == Some(self.route_table)
+                && rule.get("protocol").and_then(value_u32) == Some(u32::from(self.protocol))
+        })
+    }
+
+    fn route_present(&self) -> bool {
+        ip_routes(self.route_table).iter().any(|route| {
+            route.get("type").and_then(Value::as_str) == Some("local")
+                && matches!(
+                    route.get("dst").and_then(Value::as_str),
+                    Some("default") | None
+                )
+                && route.get("dev").and_then(Value::as_str) == Some("lo")
+                && route.get("protocol").and_then(value_u32) == Some(u32::from(self.protocol))
+        })
+    }
+
+    fn route_arguments(&self, operation: &str) -> Vec<String> {
+        vec![
+            "-4".into(),
+            "route".into(),
+            operation.into(),
+            "local".into(),
+            "0.0.0.0/0".into(),
+            "dev".into(),
+            "lo".into(),
+            "table".into(),
+            self.route_table.to_string(),
+            "proto".into(),
+            self.protocol.to_string(),
+        ]
+    }
+
+    fn rule_arguments(&self, operation: &str) -> Vec<String> {
+        vec![
+            "-4".into(),
+            "rule".into(),
+            operation.into(),
+            "priority".into(),
+            self.rule_priority.to_string(),
+            "fwmark".into(),
+            format!("{:#010x}/{:#010x}", self.mark, self.mask),
+            "lookup".into(),
+            self.route_table.to_string(),
+            "protocol".into(),
+            self.protocol.to_string(),
+        ]
+    }
+}
+
+struct ExternalPlanGuard {
+    plan: KernelPlan,
+    armed: bool,
+}
+
+impl ExternalPlanGuard {
+    fn apply(plan: KernelPlan) -> Self {
+        let guard = Self { plan, armed: true };
+        guard.plan.apply_external();
+        guard
+    }
+
+    fn cleanup(mut self) {
+        self.plan.cleanup_external();
+        self.armed = false;
+    }
+}
+
+impl Drop for ExternalPlanGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.plan.cleanup_external();
+        }
+    }
+}
+
+fn reserve_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn required_peer() -> Ipv4Addr {
+    std::env::var(PEER_ADDRESS_ENV)
+        .unwrap_or_else(|_| panic!("set {PEER_ADDRESS_ENV}"))
+        .parse()
+        .unwrap()
+}
+
+fn required_path(variable: &str) -> PathBuf {
+    let path =
+        PathBuf::from(std::env::var_os(variable).unwrap_or_else(|| panic!("set {variable}")));
+    assert!(path.is_absolute(), "{variable} must be absolute");
+    path
+}
+
+fn assert_privileged_environment() {
+    assert_eq!(
+        std::env::var(PRIVILEGED_TEST_ENV).as_deref(),
+        Ok("1"),
+        "set {PRIVILEGED_TEST_ENV}=1 only in a disposable network namespace"
+    );
+}
+
+fn command(program: &str, arguments: &[&str]) -> Output {
+    Command::new(program)
+        .args(arguments)
+        .output()
+        .unwrap_or_else(|error| panic!("run `{program} {}`: {error}", arguments.join(" ")))
+}
+
+fn command_ok(program: &str, arguments: &[&str]) -> Output {
+    let output = command(program, arguments);
+    assert_output_ok(&format!("{program} {}", arguments.join(" ")), &output);
+    output
+}
+
+fn command_ok_owned(program: &str, arguments: &[String]) -> Output {
+    let output = Command::new(program).args(arguments).output().unwrap();
+    assert_output_ok(&format!("{program} {}", arguments.join(" ")), &output);
+    output
+}
+
+fn assert_output_ok(operation: &str, output: &Output) {
+    assert!(
+        output.status.success(),
+        "{operation} failed ({}): stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn nft_script_ok(script: &str, check: bool) {
+    let mut command = Command::new("nft");
+    if check {
+        command.arg("--check");
+    }
+    let mut child = command
+        .args(["--file", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_output_ok("nft --file -", &output);
+}
+
+fn ip_rules() -> Vec<Value> {
+    serde_json::from_slice(&command_ok("ip", &["-json", "-4", "rule", "show"]).stdout).unwrap()
+}
+
+fn ip_routes(table: u32) -> Vec<Value> {
+    let output = command(
+        "ip",
+        &["-json", "-4", "route", "show", "table", &table.to_string()],
+    );
+    if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("FIB table does not exist")
+    {
+        return Vec::new();
+    }
+    assert_output_ok("ip route show", &output);
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn value_u32(value: &Value) -> Option<u32> {
+    match value {
+        Value::Number(number) => number.as_u64().and_then(|number| number.try_into().ok()),
+        Value::String(value) => value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+            .map_or_else(
+                || value.parse().ok(),
+                |hex| u32::from_str_radix(hex, 16).ok(),
+            ),
+        _ => None,
+    }
+}
+
+fn table_number(value: Option<&Value>) -> Option<u32> {
+    match value? {
+        Value::String(value) if value == "main" => Some(254),
+        value => value_u32(value),
+    }
+}
+
+fn run_unprivileged_client(phase: &str) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "privileged_tproxy_unprivileged_client",
+            "--nocapture",
+        ])
+        .env(CLIENT_HELPER_ENV, "1")
+        .env(PHASE_ENV, phase)
+        .uid(65_534)
+        .gid(65_534)
+        .output()
+        .unwrap();
+    assert_output_ok(
+        &format!("unprivileged TPROXY client phase {phase}"),
+        &output,
+    );
+}
+
+fn read_socks_address(stream: &mut TcpStream, address_type: u8) -> (String, u16) {
+    let host = match address_type {
+        1 => {
+            let mut address = [0_u8; 4];
+            stream.read_exact(&mut address).unwrap();
+            Ipv4Addr::from(address).to_string()
+        }
+        3 => {
+            let mut length = [0_u8; 1];
+            stream.read_exact(&mut length).unwrap();
+            let mut host = vec![0_u8; usize::from(length[0])];
+            stream.read_exact(&mut host).unwrap();
+            String::from_utf8(host).unwrap()
+        }
+        other => panic!("unexpected SOCKS5 address type {other}"),
+    };
+    let mut port = [0_u8; 2];
+    stream.read_exact(&mut port).unwrap();
+    (host, u16::from_be_bytes(port))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SocksEvent {
+    Tcp(String),
+    UdpControl,
+}
+
+fn handle_socks_connection(mut stream: TcpStream, peer: Ipv4Addr) -> SocksEvent {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut greeting = [0_u8; 2];
+    stream.read_exact(&mut greeting).unwrap();
+    assert_eq!(greeting[0], 5);
+    let mut methods = vec![0_u8; usize::from(greeting[1])];
+    stream.read_exact(&mut methods).unwrap();
+    assert!(methods.contains(&0));
+    stream.write_all(&[5, 0]).unwrap();
+
+    let mut request = [0_u8; 4];
+    stream.read_exact(&mut request).unwrap();
+    assert_eq!(request[0], 5);
+    assert_eq!(request[2], 0);
+    let (host, port) = read_socks_address(&mut stream, request[3]);
+    match request[1] {
+        1 => {
+            assert_eq!(host, TARGET_ADDRESS.to_string());
+            assert_eq!(port, TARGET_TCP_PORT);
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let mut length = [0_u8; 4];
+            stream.read_exact(&mut length).unwrap();
+            let length = usize::try_from(u32::from_be_bytes(length)).unwrap();
+            assert!(length <= 1024);
+            let mut payload = vec![0_u8; length];
+            stream.read_exact(&mut payload).unwrap();
+            let phase = String::from_utf8(payload.clone()).unwrap();
+            let mut response = b"echo:".to_vec();
+            response.extend_from_slice(&payload);
+            stream.write_all(&response).unwrap();
+            SocksEvent::Tcp(phase)
+        }
+        3 => {
+            let mut reply = vec![5, 0, 0, 1];
+            reply.extend_from_slice(&peer.octets());
+            reply.extend_from_slice(&SOCKS_UDP_PORT.to_be_bytes());
+            stream.write_all(&reply).unwrap();
+            let mut byte = [0_u8; 1];
+            match stream.read(&mut byte) {
+                Ok(0) => {}
+                Ok(_) => panic!("unexpected SOCKS5 UDP control payload"),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                    ) => {}
+                Err(error) => panic!("SOCKS5 UDP control failed: {error}"),
+            }
+            SocksEvent::UdpControl
+        }
+        command => panic!("unexpected SOCKS5 command {command}"),
+    }
+}
+
+fn socks_udp_server(socket: UdpSocket) -> Vec<String> {
+    let mut phases = Vec::new();
+    for _ in 0..3 {
+        let mut packet = [0_u8; 2048];
+        let (read, source) = socket.recv_from(&mut packet).unwrap();
+        assert!(read >= 10);
+        assert_eq!(&packet[..4], &[0, 0, 0, 1]);
+        assert_eq!(&packet[4..8], &TARGET_ADDRESS.octets());
+        assert_eq!(u16::from_be_bytes([packet[8], packet[9]]), TARGET_UDP_PORT);
+        let payload = &packet[10..read];
+        phases.push(String::from_utf8(payload.to_vec()).unwrap());
+        let mut response = packet[..10].to_vec();
+        response.extend_from_slice(b"echo:");
+        response.extend_from_slice(payload);
+        socket.send_to(&response, source).unwrap();
+    }
+    phases
+}
+
+#[test]
+#[ignore = "peer-side SOCKS5 service for the isolated TPROXY namespace test"]
+fn privileged_tproxy_peer_service() {
+    assert_privileged_environment();
+    let peer = required_peer();
+    let ready = required_path(READY_FILE_ENV);
+    let _remove_ready = RemoveFile(ready.clone());
+    let listener = TcpListener::bind((peer, SOCKS_TCP_PORT)).unwrap();
+    let udp = UdpSocket::bind((peer, SOCKS_UDP_PORT)).unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let udp_thread = std::thread::spawn(move || socks_udp_server(udp));
+    std::fs::write(&ready, b"ready\n").unwrap();
+
+    let mut handlers = Vec::new();
+    for _ in 0..6 {
+        let (stream, _) = listener.accept().unwrap();
+        handlers.push(std::thread::spawn(move || {
+            handle_socks_connection(stream, peer)
+        }));
+    }
+    let mut tcp_phases = Vec::new();
+    let mut udp_controls = 0;
+    for handler in handlers {
+        match handler.join().unwrap() {
+            SocksEvent::Tcp(phase) => tcp_phases.push(phase),
+            SocksEvent::UdpControl => udp_controls += 1,
+        }
+    }
+    let mut udp_phases = udp_thread.join().unwrap();
+    tcp_phases.sort();
+    udp_phases.sort();
+    assert_eq!(tcp_phases, ["managed", "manual", "recovered"]);
+    assert_eq!(udp_phases, ["managed", "manual", "recovered"]);
+    assert_eq!(udp_controls, 3);
+}
+
+#[test]
+#[ignore = "runs as uid 65534 inside the isolated TPROXY namespace test"]
+fn privileged_tproxy_unprivileged_client() {
+    assert_privileged_environment();
+    assert_eq!(std::env::var(CLIENT_HELPER_ENV).as_deref(), Ok("1"));
+    // SAFETY: geteuid has no preconditions and does not mutate process state.
+    assert_eq!(unsafe { libc::geteuid() }, 65_534);
+    let phase = std::env::var(PHASE_ENV).unwrap();
+
+    let tcp_target = SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_TCP_PORT));
+    let mut tcp = TcpStream::connect_timeout(&tcp_target, Duration::from_secs(10)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    tcp.write_all(&(phase.len() as u32).to_be_bytes()).unwrap();
+    tcp.write_all(phase.as_bytes()).unwrap();
+    let mut tcp_response = vec![0_u8; b"echo:".len() + phase.len()];
+    tcp.read_exact(&mut tcp_response).unwrap();
+    assert_eq!(
+        tcp_response,
+        [b"echo:".as_slice(), phase.as_bytes()].concat()
+    );
+
+    let udp_target = SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_UDP_PORT));
+    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    udp.set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    udp.send_to(phase.as_bytes(), udp_target).unwrap();
+    let mut udp_response = [0_u8; 1024];
+    let (read, source) = udp.recv_from(&mut udp_response).unwrap();
+    assert_eq!(
+        source, udp_target,
+        "TPROXY UDP reply lost its original source"
+    );
+    assert_eq!(
+        &udp_response[..read],
+        [b"echo:".as_slice(), phase.as_bytes()].concat()
+    );
+}
+
+#[test]
+#[ignore = "requires CAP_NET_ADMIN, CAP_NET_RAW, nftables, and disposable peer namespaces"]
+fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
+    assert_privileged_environment();
+    // SAFETY: geteuid has no preconditions and does not mutate process state.
+    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert!(Path::new("/proc/self/ns/net").exists());
+    command_ok("nft", &["--version"]);
+    let peer = required_peer();
+    let interface = std::env::var(CLIENT_INTERFACE_ENV)
+        .unwrap_or_else(|_| panic!("set {CLIENT_INTERFACE_ENV}"));
+    let _synthetic_route = SyntheticRoute::install(interface);
+    let root = TempRoot::new();
+    root.write_profile(peer, false);
+    let api_port = reserve_port();
+    let tproxy_port = reserve_port();
+    let plan = KernelPlan::compile(&root, tproxy_port);
+    plan.assert_absent();
+
+    let managed = RuntimeChild::spawn(&root, api_port, tproxy_port, "managed");
+    plan.assert_present();
+    run_unprivileged_client("managed");
+    root.write_profile(peer, true);
+    let reload = managed.reload();
+    assert_output_ok("reload managed TPROXY profile", &reload);
+    plan.assert_table_contains("ip daddr 203.0.113.0/24 return");
+    let crashed = managed.crash();
+    assert!(!crashed.status.success(), "SIGKILL unexpectedly succeeded");
+    plan.assert_present();
+
+    let recovered = RuntimeChild::spawn(&root, api_port, tproxy_port, "managed");
+    plan.assert_present();
+    run_unprivileged_client("recovered");
+    let recovered_output = recovered.terminate();
+    assert_output_ok("recovered managed TPROXY SIGTERM", &recovered_output);
+    let recovered_logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&recovered_output.stdout),
+        String::from_utf8_lossy(&recovered_output.stderr)
+    );
+    assert!(recovered_logs.contains("recovered stale Linux TPROXY plan"));
+    assert!(recovered_logs.contains("Linux TPROXY capture plan rolled back"));
+    plan.assert_absent();
+
+    let manual = RuntimeChild::spawn(&root, api_port, tproxy_port, "manual");
+    plan.assert_absent();
+    let external = ExternalPlanGuard::apply(KernelPlan::compile(&root, tproxy_port));
+    run_unprivileged_client("manual");
+    let manual_output = manual.terminate();
+    assert_output_ok("manual TPROXY SIGTERM", &manual_output);
+    external.plan.assert_present();
+    let manual_logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&manual_output.stdout),
+        String::from_utf8_lossy(&manual_output.stderr)
+    );
+    assert!(manual_logs.contains("kernel capture state is operator-managed"));
+    assert!(!manual_logs.contains("capture plan rolled back"));
+    external.cleanup();
+    plan.assert_absent();
+}

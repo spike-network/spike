@@ -13,6 +13,9 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "cargo test --locked --test tun_dns_linux --no-run",
         "cargo test --locked --test tun_route_linux --no-run",
         "cargo test --locked --test tun_loop_linux --no-run",
+        "cargo test --locked --test tproxy_linux --no-run",
+        "sudo apt-get install --yes nftables",
+        "command -v nft",
         "sudo ip netns add",
         "sudo ip -n \"${namespace}\" link set lo up",
         "sudo ip netns exec",
@@ -24,6 +27,11 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "privileged_tun_routes_reload_rollback_and_crash_recovery",
         "privileged_loop_peer_services",
         "privileged_tun_outbound_loop_exclusion",
+        "privileged_tproxy_peer_service",
+        "privileged_tproxy_tcp_udp_managed_manual_and_recovery",
+        "SPIKE_TPROXY_PEER_ADDRESS",
+        "SPIKE_TPROXY_CLIENT_INTERFACE",
+        "SPIKE_TPROXY_READY_FILE",
         "type veth peer",
         "SPIKE_LOOP_PEER_INTERFACE",
         "trap cleanup EXIT",
@@ -38,4 +46,5 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
     assert!(!WORKFLOW.contains("cargo test --test tun_dns_linux -- --ignored"));
     assert!(!WORKFLOW.contains("cargo test --test tun_route_linux -- --ignored"));
     assert!(!WORKFLOW.contains("cargo test --test tun_loop_linux -- --ignored"));
+    assert!(!WORKFLOW.contains("cargo test --test tproxy_linux -- --ignored"));
 }

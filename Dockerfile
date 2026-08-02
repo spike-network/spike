@@ -17,6 +17,7 @@ FROM ${RUNTIME_IMAGE} AS runtime
 ARG VERSION=0.1.0
 ARG REVISION=unknown
 ARG IPROUTE2_VERSION=6.1.0-3
+ARG NFTABLES_VERSION=1.0.6-2+deb12u2
 LABEL org.opencontainers.image.title="Spike" \
       org.opencontainers.image.description="Linux headless runtime for Surge profiles" \
       org.opencontainers.image.version="${VERSION}" \
@@ -26,7 +27,9 @@ LABEL org.opencontainers.image.title="Spike" \
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive \
-        apt-get install --yes --no-install-recommends "iproute2=${IPROUTE2_VERSION}" \
+        apt-get install --yes --no-install-recommends \
+        "iproute2=${IPROUTE2_VERSION}" \
+        "nftables=${NFTABLES_VERSION}" \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 65532 spike \
     && useradd --uid 65532 --gid 65532 --no-create-home \

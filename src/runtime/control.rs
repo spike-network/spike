@@ -6,6 +6,7 @@ use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::linux_route::LinuxRouteManager;
+use crate::runtime::linux_tproxy::LinuxTproxyManager;
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
 use crate::runtime::provider_refresh::{
     ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL, retry_backoff,
@@ -59,6 +60,7 @@ pub struct ControlPlane {
     provider_refresh_notify: tokio::sync::Notify,
     reload_lock: tokio::sync::Mutex<()>,
     linux_routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
+    linux_tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
 }
 
 impl ControlPlane {
@@ -69,6 +71,7 @@ impl ControlPlane {
         directories: crate::runtime::RuntimeDirectories,
         selection_store: Arc<SelectionStore>,
         linux_routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
+        linux_tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
     ) -> Self {
         let provider_refresh = state.load().provider_refresh;
         Self {
@@ -81,6 +84,7 @@ impl ControlPlane {
             provider_refresh_notify: tokio::sync::Notify::new(),
             reload_lock: tokio::sync::Mutex::new(()),
             linux_routes,
+            linux_tproxy,
         }
     }
 
@@ -145,6 +149,13 @@ impl ControlPlane {
                 .map_err(|_| anyhow::anyhow!("Linux route manager lock is poisoned"))?
                 .reconcile(&snap.profile)
                 .context("apply reloaded Linux route plan")?;
+        }
+        if let Some(tproxy) = &self.linux_tproxy {
+            tproxy
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Linux TPROXY manager lock is poisoned"))?
+                .reconcile(&snap.profile)
+                .context("apply reloaded Linux TPROXY plan")?;
         }
         // Abort previous hijack listeners so :53 can re-bind.
         let prev = self.state.swap(snap);

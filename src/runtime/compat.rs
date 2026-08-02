@@ -501,7 +501,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "Linux TUN policy routes and effective-UID loop exclusion require --tun-auto-route; tproxy, gateway, and MITM are absent".into(),
+            "Linux TUN routes require --tun-auto-route; IPv4 TPROXY supports manual or managed owner-scoped nftables; gateway source policy, IPv6 capture, and MITM are absent".into(),
         ],
     }
 }
@@ -775,7 +775,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "hijack-dns" => classified(
             CapabilityStatus::Active,
-            "serves bounded UDP/TCP DNS and intercepts matching IPv4 TUN destinations",
+            "serves bounded UDP/TCP DNS and intercepts matching IPv4 TUN/TPROXY destinations",
         ),
         "gateway-restricted-to-lan" => classified(
             CapabilityStatus::Partial,
@@ -793,7 +793,7 @@ fn general_key_classification(name: &str) -> Classification {
         }
         "bypass-tun" | "tun-excluded-routes" | "tun-included-routes" => classified(
             CapabilityStatus::Partial,
-            "applies to opt-in IPv4 policy routes with effective-UID loop exclusion under --tun-auto-route",
+            "applies to opt-in IPv4 policy routes under --tun-auto-route and to manual/managed TPROXY nftables plans, both with effective-UID loop exclusion",
         ),
         "encrypted-dns-follow-outbound-mode"
         | "block-quic"

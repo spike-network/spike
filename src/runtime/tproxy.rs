@@ -1,0 +1,798 @@
+//! Auditable IPv4 nftables TPROXY planning and runtime configuration.
+
+use crate::profile::Profile;
+use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanIssue, CapturePlanReport};
+#[cfg(not(target_os = "linux"))]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+#[cfg(target_os = "linux")]
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddrV4};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
+use tokio::net::{TcpListener, UdpSocket};
+
+/// Version of the machine-readable `spike tproxy-plan --json` contract.
+pub const TPROXY_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_TPROXY_PORT: u16 = 6154;
+pub const DEFAULT_TPROXY_MARK: u32 = 0x0053_504b;
+pub const DEFAULT_TPROXY_ROUTE_TABLE: u32 = 20_261;
+pub const DEFAULT_TPROXY_RULE_PRIORITY: u32 = 10_000;
+pub(crate) const TPROXY_ROUTE_PROTOCOL: u8 = 242;
+pub(crate) const TPROXY_MARK_MASK: u32 = u32::MAX;
+const LAST_POLICY_PRIORITY: u32 = 32_765;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TproxyMode {
+    #[default]
+    Manual,
+    Managed,
+}
+
+impl TproxyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Managed => "managed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TproxyConfig {
+    pub port: u16,
+    pub mark: u32,
+    pub route_table: u32,
+    pub rule_priority: u32,
+    pub mode: TproxyMode,
+}
+
+impl Default for TproxyConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_TPROXY_PORT,
+            mark: DEFAULT_TPROXY_MARK,
+            route_table: DEFAULT_TPROXY_ROUTE_TABLE,
+            rule_priority: DEFAULT_TPROXY_RULE_PRIORITY,
+            mode: TproxyMode::Manual,
+        }
+    }
+}
+
+impl TproxyConfig {
+    pub fn validate(self) -> Result<()> {
+        ensure!(self.port != 0, "TPROXY listener port must be non-zero");
+        ensure!(self.mark != 0, "TPROXY packet mark must be non-zero");
+        ensure!(
+            self.route_table > 0 && !matches!(self.route_table, 253..=255),
+            "TPROXY route table must be non-zero and must not replace Linux default/main/local tables"
+        );
+        ensure!(
+            (1..=LAST_POLICY_PRIORITY).contains(&self.rule_priority),
+            "TPROXY policy-rule priority must be between 1 and {LAST_POLICY_PRIORITY}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TproxyPlanReport {
+    pub schema_version: u32,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<TproxyPlan>,
+    pub issues: Vec<CapturePlanIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TproxyPlan {
+    pub owner: String,
+    pub effective_uid: u32,
+    pub listener_port: u16,
+    pub included_routes: Vec<String>,
+    pub excluded_routes: Vec<String>,
+    pub nftables: TproxyNftPlan,
+    pub policy_routing: TproxyPolicyRoutingPlan,
+    #[serde(skip)]
+    pub(crate) profile_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TproxyNftPlan {
+    pub family: String,
+    pub table: String,
+    pub comment: String,
+    pub script: String,
+    pub rollback_command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TproxyPolicyRoutingPlan {
+    pub mark: u32,
+    pub mask: u32,
+    pub table: u32,
+    pub priority: u32,
+    pub protocol: u8,
+    pub apply_commands: Vec<String>,
+    pub rollback_commands: Vec<String>,
+}
+
+impl TproxyPlanReport {
+    /// Compile an IPv4 TPROXY plan without changing nftables or policy routes.
+    ///
+    /// Requirement and platform markers deliberately retain the capture
+    /// compiler's current non-evaluated behavior.
+    pub fn compile(
+        profile: &Profile,
+        profile_path: &Path,
+        config: TproxyConfig,
+        effective_uid: u32,
+    ) -> Self {
+        let mut issues = Vec::new();
+        if let Err(error) = config.validate() {
+            issues.push(CapturePlanIssue {
+                key: "tproxy".into(),
+                line: 0,
+                value: "runtime options".into(),
+                message: error.to_string(),
+            });
+        }
+        let capture = CapturePlanReport::compile(profile);
+        issues.extend(capture.issues);
+        let Some(capture) = capture.plan else {
+            return Self {
+                schema_version: TPROXY_PLAN_SCHEMA_VERSION,
+                ok: false,
+                plan: None,
+                issues,
+            };
+        };
+        if capture.ipv6.mode != CaptureIpv6Mode::Off
+            || !capture.ipv6.included_routes.is_empty()
+            || !capture.ipv6.excluded_routes.is_empty()
+        {
+            issues.push(CapturePlanIssue {
+                key: "ipv6-vif".into(),
+                line: 0,
+                value: capture.ipv6.mode.as_str().into(),
+                message: "TPROXY currently supports IPv4 only; set ipv6-vif=off".into(),
+            });
+        }
+        if !issues.is_empty() {
+            return Self {
+                schema_version: TPROXY_PLAN_SCHEMA_VERSION,
+                ok: false,
+                plan: None,
+                issues,
+            };
+        }
+
+        let owner = tproxy_owner_id(profile_path, config, effective_uid);
+        let table = format!("spike_{}", &owner[..16]);
+        let comment = format!("spike:{owner}");
+        let script = render_nft_script(
+            &table,
+            &comment,
+            config,
+            effective_uid,
+            &capture.ipv4.included_routes,
+            &capture.ipv4.excluded_routes,
+        );
+        let mark = format_mark(config.mark);
+        let mask = format_mark(TPROXY_MARK_MASK);
+        let route = format!(
+            "ip -4 route add table {} local 0.0.0.0/0 dev lo proto {}",
+            config.route_table, TPROXY_ROUTE_PROTOCOL
+        );
+        let rule = format!(
+            "ip -4 rule add priority {} fwmark {mark}/{mask} lookup {} protocol {}",
+            config.rule_priority, config.route_table, TPROXY_ROUTE_PROTOCOL
+        );
+        let delete_rule = rule.replacen(" rule add ", " rule del ", 1);
+        let delete_route = route.replacen(" route add ", " route del ", 1);
+        Self {
+            schema_version: TPROXY_PLAN_SCHEMA_VERSION,
+            ok: true,
+            plan: Some(TproxyPlan {
+                owner,
+                effective_uid,
+                listener_port: config.port,
+                included_routes: capture.ipv4.included_routes,
+                excluded_routes: capture.ipv4.excluded_routes,
+                nftables: TproxyNftPlan {
+                    family: "ip".into(),
+                    table: table.clone(),
+                    comment,
+                    script,
+                    rollback_command: format!("nft delete table ip {table}"),
+                },
+                policy_routing: TproxyPolicyRoutingPlan {
+                    mark: config.mark,
+                    mask: TPROXY_MARK_MASK,
+                    table: config.route_table,
+                    priority: config.rule_priority,
+                    protocol: TPROXY_ROUTE_PROTOCOL,
+                    apply_commands: vec![route, rule],
+                    rollback_commands: vec![delete_rule, delete_route],
+                },
+                profile_path: profile_path.to_path_buf(),
+            }),
+            issues,
+        }
+    }
+}
+
+impl TproxyPlan {
+    pub fn summary_lines(&self) -> Vec<String> {
+        vec![
+            format!("owner={}", self.owner),
+            format!("effective-uid={}", self.effective_uid),
+            format!("listener=0.0.0.0:{} tcp+udp", self.listener_port),
+            format!("ipv4.include={}", format_routes(&self.included_routes)),
+            format!("ipv4.exclude={}", format_routes(&self.excluded_routes)),
+            format!(
+                "nftables={}/{} comment={}",
+                self.nftables.family, self.nftables.table, self.nftables.comment
+            ),
+            format!(
+                "policy-route=mark {}/{} table {} priority {} protocol {}",
+                format_mark(self.policy_routing.mark),
+                format_mark(self.policy_routing.mask),
+                self.policy_routing.table,
+                self.policy_routing.priority,
+                self.policy_routing.protocol
+            ),
+        ]
+    }
+}
+
+pub(crate) struct TproxyListeners {
+    pub(crate) tcp: TcpListener,
+    pub(crate) udp: UdpSocket,
+}
+
+impl TproxyListeners {
+    pub(crate) fn bind(config: TproxyConfig) -> Result<Self> {
+        config.validate()?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = config;
+            bail!("TPROXY listeners are supported only on Linux");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let address = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.port);
+            let tcp = transparent_socket(Type::STREAM, Protocol::TCP)?;
+            tcp.bind(&SockAddr::from(address))
+                .with_context(|| format!("bind transparent TCP listener at {address}"))?;
+            tcp.listen(1024)
+                .context("listen on transparent TCP socket")?;
+            let tcp = TcpListener::from_std(tcp.into())
+                .context("register transparent TCP listener with Tokio")?;
+
+            let udp = transparent_socket(Type::DGRAM, Protocol::UDP)?;
+            set_bool_socket_option(
+                udp.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_RECVORIGDSTADDR,
+                true,
+            )
+            .context("enable IP_RECVORIGDSTADDR on transparent UDP listener")?;
+            udp.bind(&SockAddr::from(address))
+                .with_context(|| format!("bind transparent UDP listener at {address}"))?;
+            let udp = UdpSocket::from_std(udp.into())
+                .context("register transparent UDP listener with Tokio")?;
+            Ok(Self { tcp, udp })
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct TproxyUdpDatagram {
+    pub(crate) source: SocketAddrV4,
+    pub(crate) destination: SocketAddrV4,
+    pub(crate) payload: Vec<u8>,
+}
+
+pub(crate) async fn recv_tproxy_udp(socket: &UdpSocket) -> Result<TproxyUdpDatagram> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+        bail!("TPROXY UDP is supported only on Linux");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut payload = vec![0_u8; u16::MAX as usize];
+        let datagram = socket
+            .async_io(Interest::READABLE, || {
+                recv_tproxy_udp_now(socket.as_raw_fd(), &mut payload)
+            })
+            .await
+            .context("receive transparent UDP datagram")?;
+        Ok(datagram)
+    }
+}
+
+pub(crate) struct TproxyUdpReplySocket {
+    source: SocketAddrV4,
+    client: SocketAddrV4,
+    socket: UdpSocket,
+}
+
+impl TproxyUdpReplySocket {
+    pub(crate) fn bind(source: SocketAddrV4, client: SocketAddrV4) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (source, client);
+            bail!("TPROXY UDP is supported only on Linux");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let socket = transparent_socket(Type::DGRAM, Protocol::UDP)?;
+            socket
+                .bind(&SockAddr::from(source))
+                .with_context(|| format!("bind transparent UDP reply source {source}"))?;
+            let socket = UdpSocket::from_std(socket.into())
+                .context("register transparent UDP reply socket with Tokio")?;
+            Ok(Self {
+                source,
+                client,
+                socket,
+            })
+        }
+    }
+
+    pub(crate) async fn send(&self, payload: &[u8]) -> Result<()> {
+        self.socket
+            .send_to(payload, self.client)
+            .await
+            .with_context(|| {
+                format!(
+                    "send transparent UDP reply from {} to {}",
+                    self.source, self.client
+                )
+            })?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn send_tproxy_udp_reply(
+    source: SocketAddrV4,
+    client: SocketAddrV4,
+    payload: &[u8],
+) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source, client, payload);
+        bail!("TPROXY UDP is supported only on Linux");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        TproxyUdpReplySocket::bind(source, client)?
+            .send(payload)
+            .await
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn transparent_socket(socket_type: Type, protocol: Protocol) -> Result<Socket> {
+    let socket = Socket::new(Domain::IPV4, socket_type, Some(protocol))
+        .context("create IPv4 transparent socket")?;
+    socket
+        .set_reuse_address(true)
+        .context("set SO_REUSEADDR on transparent socket")?;
+    socket
+        .set_ip_transparent_v4(true)
+        .context("set IP_TRANSPARENT (requires CAP_NET_ADMIN or CAP_NET_RAW)")?;
+    socket
+        .set_nonblocking(true)
+        .context("set transparent socket nonblocking")?;
+    Ok(socket)
+}
+
+#[cfg(target_os = "linux")]
+fn set_bool_socket_option(
+    fd: std::os::fd::RawFd,
+    level: libc::c_int,
+    option: libc::c_int,
+    enabled: bool,
+) -> std::io::Result<()> {
+    let value: libc::c_int = enabled.into();
+    // SAFETY: fd is a live socket, and value points to an initialized c_int
+    // for the duration of setsockopt.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            (&raw const value).cast(),
+            std::mem::size_of_val(&value) as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn recv_tproxy_udp_now(
+    fd: std::os::fd::RawFd,
+    payload: &mut [u8],
+) -> std::io::Result<TproxyUdpDatagram> {
+    let mut source = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut control = [0_u8; 128];
+    let mut iovec = libc::iovec {
+        iov_base: payload.as_mut_ptr().cast(),
+        iov_len: payload.len(),
+    };
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_name = source.as_mut_ptr().cast();
+    message.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    message.msg_iov = &raw mut iovec;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = control.len();
+
+    // SAFETY: message points to initialized writable buffers that remain live
+    // for the duration of recvmsg; fd belongs to the registered UDP socket.
+    let read = unsafe { libc::recvmsg(fd, &raw mut message, 0) };
+    if read < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if message.msg_flags & libc::MSG_TRUNC != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transparent UDP datagram exceeded the receive buffer",
+        ));
+    }
+    let read = usize::try_from(read).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transparent UDP recvmsg returned a negative length",
+        )
+    })?;
+    // SAFETY: recvmsg initialized msg_name up to msg_namelen on success.
+    let source = unsafe { sockaddr_storage_v4(source.assume_init(), message.msg_namelen)? };
+    let mut destination = None;
+    // SAFETY: recvmsg populated the control buffer and its recorded length;
+    // CMSG_* walks only headers within that buffer.
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&raw const message);
+        while !header.is_null() {
+            if (*header).cmsg_level == libc::IPPROTO_IP
+                && (*header).cmsg_type == libc::IP_ORIGDSTADDR
+                && (*header).cmsg_len
+                    >= libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in>() as u32) as usize
+            {
+                let address = libc::CMSG_DATA(header)
+                    .cast::<libc::sockaddr_in>()
+                    .read_unaligned();
+                destination = Some(sockaddr_in_v4(address)?);
+                break;
+            }
+            header = libc::CMSG_NXTHDR(&raw const message, header);
+        }
+    }
+    let destination = destination.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transparent UDP datagram omitted IP_ORIGDSTADDR",
+        )
+    })?;
+    Ok(TproxyUdpDatagram {
+        source,
+        destination,
+        payload: payload[..read].to_vec(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn sockaddr_storage_v4(
+    address: libc::sockaddr_storage,
+    length: libc::socklen_t,
+) -> std::io::Result<SocketAddrV4> {
+    if usize::try_from(length).unwrap_or_default() < std::mem::size_of::<libc::sockaddr_in>()
+        || i32::from(address.ss_family) != libc::AF_INET
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transparent UDP source is not IPv4",
+        ));
+    }
+    // SAFETY: family and length prove that the storage begins with sockaddr_in.
+    let address = unsafe {
+        (&raw const address)
+            .cast::<libc::sockaddr_in>()
+            .read_unaligned()
+    };
+    sockaddr_in_v4(address)
+}
+
+#[cfg(target_os = "linux")]
+fn sockaddr_in_v4(address: libc::sockaddr_in) -> std::io::Result<SocketAddrV4> {
+    if i32::from(address.sin_family) != libc::AF_INET {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transparent UDP address is not IPv4",
+        ));
+    }
+    Ok(SocketAddrV4::new(
+        Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)),
+        u16::from_be(address.sin_port),
+    ))
+}
+
+pub fn current_effective_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and does not mutate process state.
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+pub(crate) fn tproxy_owner_id(
+    profile_path: &Path,
+    config: TproxyConfig,
+    effective_uid: u32,
+) -> String {
+    let identity = std::fs::canonicalize(profile_path).unwrap_or_else(|_| profile_path.into());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"spike-tproxy-v1\0");
+    hasher.update(identity.to_string_lossy().as_bytes());
+    hasher.update(&effective_uid.to_le_bytes());
+    hasher.update(&config.port.to_le_bytes());
+    hasher.update(&config.mark.to_le_bytes());
+    hasher.update(&config.route_table.to_le_bytes());
+    hasher.update(&config.rule_priority.to_le_bytes());
+    hasher.finalize().to_hex()[..24].to_string()
+}
+
+fn render_nft_script(
+    table: &str,
+    owner: &str,
+    config: TproxyConfig,
+    effective_uid: u32,
+    included: &[String],
+    excluded: &[String],
+) -> String {
+    let mark = format_mark(config.mark);
+    let mut specific = included
+        .iter()
+        .map(|route| {
+            (
+                Ipv4Prefix::from_str(route).expect("capture route is canonical"),
+                true,
+            )
+        })
+        .chain(excluded.iter().map(|route| {
+            (
+                Ipv4Prefix::from_str(route).expect("capture route is canonical"),
+                false,
+            )
+        }))
+        .collect::<Vec<_>>();
+    specific.sort_by(|(left, left_include), (right, right_include)| {
+        right
+            .prefix
+            .cmp(&left.prefix)
+            .then_with(|| left.network.cmp(&right.network))
+            .then_with(|| right_include.cmp(left_include))
+    });
+
+    let mut lines = vec![
+        format!("table ip {table} {{"),
+        format!("    comment \"{owner}\""),
+        "    chain prerouting {".into(),
+        "        type filter hook prerouting priority mangle; policy accept;".into(),
+    ];
+    render_safe_destination_returns(&mut lines, owner, "prerouting");
+    lines.push(format!(
+        "        meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set {mark} accept comment \"{owner}:divert-tcp\""
+    ));
+    for (prefix, include) in &specific {
+        if *include {
+            render_tproxy_rules(&mut lines, owner, &prefix.to_string(), config.port, &mark);
+        } else {
+            lines.push(format!(
+                "        ip daddr {prefix} return comment \"{owner}:exclude:{prefix}\""
+            ));
+        }
+    }
+    render_tproxy_rules(&mut lines, owner, "0.0.0.0/0", config.port, &mark);
+    lines.extend([
+        "    }".into(),
+        "    chain output {".into(),
+        "        type route hook output priority mangle; policy accept;".into(),
+        format!("        meta skuid {effective_uid} return comment \"{owner}:exclude-owner-uid\""),
+    ]);
+    render_safe_destination_returns(&mut lines, owner, "output");
+    for (prefix, include) in &specific {
+        if *include {
+            lines.push(format!(
+                "        ip daddr {prefix} meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:include-output:{prefix}\""
+            ));
+        } else {
+            lines.push(format!(
+                "        ip daddr {prefix} return comment \"{owner}:exclude-output:{prefix}\""
+            ));
+        }
+    }
+    lines.extend([
+        format!(
+            "        meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:capture-output\""
+        ),
+        "    }".into(),
+        "}".into(),
+        String::new(),
+    ]);
+    lines.join("\n")
+}
+
+fn render_safe_destination_returns(lines: &mut Vec<String>, owner: &str, chain: &str) {
+    lines.push(format!(
+        "        fib daddr type local return comment \"{owner}:exclude-local-{chain}\""
+    ));
+    for prefix in [
+        "0.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+    ] {
+        lines.push(format!(
+            "        ip daddr {prefix} return comment \"{owner}:exclude-safe-{chain}:{prefix}\""
+        ));
+    }
+}
+
+fn render_tproxy_rules(lines: &mut Vec<String>, owner: &str, prefix: &str, port: u16, mark: &str) {
+    for protocol in ["tcp", "udp"] {
+        lines.push(format!(
+            "        ip daddr {prefix} meta l4proto {protocol} tproxy to :{port} meta mark set {mark} accept comment \"{owner}:capture-{protocol}:{prefix}\""
+        ));
+    }
+}
+
+fn format_mark(mark: u32) -> String {
+    format!("0x{mark:08x}")
+}
+
+fn format_routes(routes: &[String]) -> String {
+    if routes.is_empty() {
+        "none".into()
+    } else {
+        routes.join(",")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ipv4Prefix {
+    network: u32,
+    prefix: u8,
+}
+
+impl FromStr for Ipv4Prefix {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let (address, prefix) = value
+            .split_once('/')
+            .ok_or_else(|| anyhow::anyhow!("IPv4 prefix requires CIDR notation"))?;
+        let address = address.parse::<Ipv4Addr>()?;
+        let prefix = prefix.parse::<u8>()?;
+        ensure!(prefix <= 32, "IPv4 prefix exceeds 32");
+        Ok(Self {
+            network: u32::from(address),
+            prefix,
+        })
+    }
+}
+
+impl fmt::Display for Ipv4Prefix {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}/{}",
+            Ipv4Addr::from(self.network),
+            self.prefix
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    fn profile(general: &str) -> Profile {
+        parse_str(
+            &format!("[General]\n{general}\n[Rule]\nFINAL,DIRECT\n"),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn plan_is_owner_scoped_and_orders_specific_prefixes() {
+        let report = TproxyPlanReport::compile(
+            &profile(
+                "tun-excluded-routes = 10.0.0.0/8\n\
+                 tun-included-routes = 10.1.0.0/16",
+            ),
+            Path::new("/etc/spike/Profile.conf"),
+            TproxyConfig::default(),
+            1000,
+        );
+        assert!(report.ok, "{:?}", report.issues);
+        let plan = report.plan.unwrap();
+        assert_eq!(plan.owner.len(), 24);
+        assert!(plan.nftables.table.starts_with("spike_"));
+        assert!(plan.nftables.script.contains(&format!(
+            "comment \"{}:exclude-owner-uid\"",
+            plan.nftables.comment
+        )));
+        let include = plan
+            .nftables
+            .script
+            .find("10.1.0.0/16 meta l4proto tcp")
+            .unwrap();
+        let exclude = plan.nftables.script.find("10.0.0.0/8 return").unwrap();
+        assert!(include < exclude);
+        assert_eq!(plan.policy_routing.protocol, TPROXY_ROUTE_PROTOCOL);
+        assert_eq!(plan.policy_routing.rollback_commands.len(), 2);
+    }
+
+    #[test]
+    fn plan_rejects_ipv6_without_changing_requirement_behavior() {
+        let report = TproxyPlanReport::compile(
+            &profile(
+                "ipv6-vif = auto\n\
+                 tun-included-routes = 203.0.113.0/24 #!REQUIREMENT SYSTEM==\"macOS\"",
+            ),
+            Path::new("/etc/spike/Profile.conf"),
+            TproxyConfig::default(),
+            1000,
+        );
+        assert!(!report.ok);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("IPv4 only"))
+        );
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|issue| issue.key.contains("REQUIREMENT"))
+        );
+    }
+
+    #[test]
+    fn config_rejects_reserved_policy_state() {
+        let config = TproxyConfig {
+            port: 0,
+            mark: 0,
+            route_table: 254,
+            rule_priority: 0,
+            mode: TproxyMode::Managed,
+        };
+        assert!(config.validate().is_err());
+    }
+}

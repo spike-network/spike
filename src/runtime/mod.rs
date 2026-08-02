@@ -21,6 +21,7 @@ pub(crate) mod hysteria2;
 mod inbound;
 mod limits;
 mod linux_route;
+mod linux_tproxy;
 mod listen;
 mod outbound;
 mod policy;
@@ -36,6 +37,8 @@ mod ss;
 mod state;
 mod stats;
 mod stream;
+mod tproxy;
+mod tproxy_udp;
 mod trojan;
 mod tuic;
 mod tun;
@@ -88,6 +91,11 @@ pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use policy_path::PolicyPathLoadOptions;
 pub use remote_cache::redact_remote_url;
 pub use remote_include::{load_profile, load_profile_with_cache};
+pub use tproxy::{
+    DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
+    DEFAULT_TPROXY_RULE_PRIORITY, TPROXY_PLAN_SCHEMA_VERSION, TproxyConfig, TproxyMode, TproxyPlan,
+    TproxyPlanReport, current_effective_uid,
+};
 pub use tun::{
     DEFAULT_TUN_ADDRESS, DEFAULT_TUN_MTU, DEFAULT_TUN_NAME, TunDevice, TunDeviceConfig,
     TunIpv4Address,

@@ -65,7 +65,7 @@
       "category": "general-key",
       "name": "hijack-dns",
       "status": "active",
-      "reason": "serves bounded UDP/TCP DNS and intercepts matching IPv4 TUN destinations",
+      "reason": "serves bounded UDP/TCP DNS and intercepts matching IPv4 TUN/TPROXY destinations",
       "source": "<string>",
       "line": 5
     },
@@ -234,6 +234,6 @@
     "Counts describe capability uses in this profile, not unique names",
     "GEOIP and IP-ASN require compatible MaxMind databases",
     "Listener addresses still require a process restart to change",
-    "Linux TUN policy routes and effective-UID loop exclusion require --tun-auto-route; tproxy, gateway, and MITM are absent"
+    "Linux TUN routes require --tun-auto-route; IPv4 TPROXY supports manual or managed owner-scoped nftables; gateway source policy, IPv6 capture, and MITM are absent"
   ]
 }

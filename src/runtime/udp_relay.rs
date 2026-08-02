@@ -15,6 +15,7 @@ use crate::runtime::policy::LeafPolicy;
 use crate::runtime::ss::{self, Ss2022UdpSession, SsMethod};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::stream::AnyStream;
+use crate::runtime::tproxy::TproxyUdpReplySocket;
 use crate::runtime::tuic::{TuicConfig, TuicUdpConn};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -79,6 +80,7 @@ pub(crate) enum UdpReplySink {
         client: SocketAddr,
     },
     Channel(mpsc::Sender<UdpSessionPacket>),
+    Transparent(Arc<TproxyUdpReplySocket>),
 }
 
 impl UdpReplySink {
@@ -94,6 +96,7 @@ impl UdpReplySink {
                     .await
                     .map_err(|_| anyhow::anyhow!("udp reply channel closed"))?;
             }
+            Self::Transparent(socket) => socket.send(payload).await?,
         }
         Ok(())
     }

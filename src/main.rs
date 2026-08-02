@@ -9,10 +9,12 @@ use spike_core::runtime::{
     ControlDnsFlush, ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
     ControlGroups, ControlReload, ControlStatus, DEFAULT_LINUX_ROUTE_PRIORITY,
     DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
-    DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+    DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT,
+    DEFAULT_TPROXY_ROUTE_TABLE, DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
     DirectoryOverrides, DoctorOptions, DoctorReport, EffectiveConfigOptions, LinuxRouteConfig,
-    LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
-    TunIpv4Address, doctor, effective_config, load_profile_with_cache, run as runtime_run,
+    LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits, TproxyConfig, TproxyMode,
+    TproxyPlanReport, TunDeviceConfig, TunIpv4Address, current_effective_uid, doctor,
+    effective_config, load_profile_with_cache, run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -111,6 +113,29 @@ enum Commands {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
         /// Print the stable capture-plan report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render the IPv4 nftables and policy-routing transparent-proxy plan
+    TproxyPlan {
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Transparent TCP/UDP listener port
+        #[arg(long, default_value_t = DEFAULT_TPROXY_PORT)]
+        port: u16,
+        /// Packet mark used by nftables and policy routing (decimal or 0x...)
+        #[arg(long, default_value_t = DEFAULT_TPROXY_MARK, value_parser = parse_u32_auto)]
+        mark: u32,
+        /// Dedicated local-route table for marked packets
+        #[arg(long, default_value_t = DEFAULT_TPROXY_ROUTE_TABLE)]
+        route_table: u32,
+        /// Policy-rule priority for the marked local route
+        #[arg(long, default_value_t = DEFAULT_TPROXY_RULE_PRIORITY)]
+        rule_priority: u32,
+        /// Runtime UID excluded from local transparent capture
+        #[arg(long)]
+        uid: Option<u32>,
+        /// Print the stable tproxy-plan report as JSON
         #[arg(long)]
         json: bool,
     },
@@ -215,6 +240,21 @@ enum Commands {
         /// First Linux policy-rule priority used by --tun-auto-route
         #[arg(long, value_name = "PRIORITY", requires = "tun_auto_route")]
         tun_route_priority: Option<u32>,
+        /// Bind an IPv4 transparent TCP/UDP listener on this port
+        #[arg(long, value_name = "PORT", conflicts_with = "tun")]
+        tproxy_port: Option<u16>,
+        /// Leave nftables external (default) or manage the generated plan
+        #[arg(long, value_enum, requires = "tproxy_port")]
+        tproxy_mode: Option<TproxyModeArg>,
+        /// Packet mark used by TPROXY policy routing (decimal or 0x...)
+        #[arg(long, value_parser = parse_u32_auto, requires = "tproxy_port")]
+        tproxy_mark: Option<u32>,
+        /// Dedicated local-route table used by TPROXY
+        #[arg(long, requires = "tproxy_port")]
+        tproxy_route_table: Option<u32>,
+        /// Policy-rule priority used by TPROXY
+        #[arg(long, requires = "tproxy_port")]
+        tproxy_rule_priority: Option<u32>,
         #[command(flatten)]
         limits: RuntimeLimitArgs,
         /// Select group member at start: `--select PROXY=HK` (repeatable)
@@ -425,6 +465,36 @@ impl From<LogFormatArg> for LogFormat {
             LogFormatArg::Text => Self::Text,
             LogFormatArg::Json => Self::Json,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum TproxyModeArg {
+    #[default]
+    Manual,
+    Managed,
+}
+
+impl From<TproxyModeArg> for TproxyMode {
+    fn from(value: TproxyModeArg) -> Self {
+        match value {
+            TproxyModeArg::Manual => Self::Manual,
+            TproxyModeArg::Managed => Self::Managed,
+        }
+    }
+}
+
+fn parse_u32_auto(value: &str) -> std::result::Result<u32, String> {
+    let value = value.trim();
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid 32-bit value `{value}`"))
+    } else {
+        value
+            .parse::<u32>()
+            .map_err(|_| format!("invalid 32-bit value `{value}`"))
     }
 }
 
@@ -718,6 +788,53 @@ fn run() -> Result<ExitCode> {
                 ExitCode::from(1)
             })
         }
+        Commands::TproxyPlan {
+            file,
+            port,
+            mark,
+            route_table,
+            rule_priority,
+            uid,
+            json,
+        } => {
+            directories.validate_for_profile(&file)?;
+            let profile = match load_profile_sync(
+                &file,
+                &ParseOptions {
+                    expand_includes: true,
+                    ..Default::default()
+                },
+                &directories.cache_dir,
+            ) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    eprintln!("{}: parse error: {error}", file.display());
+                    return Ok(ExitCode::from(1));
+                }
+            };
+            let report = TproxyPlanReport::compile(
+                &profile,
+                &file,
+                TproxyConfig {
+                    port,
+                    mark,
+                    route_table,
+                    rule_priority,
+                    mode: TproxyMode::Manual,
+                },
+                uid.unwrap_or_else(current_effective_uid),
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_tproxy_plan_report(&report);
+            }
+            Ok(if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
         Commands::Doctor {
             file,
             listen,
@@ -804,6 +921,11 @@ fn run() -> Result<ExitCode> {
             tun_auto_route,
             tun_route_table,
             tun_route_priority,
+            tproxy_port,
+            tproxy_mode,
+            tproxy_mark,
+            tproxy_route_table,
+            tproxy_rule_priority,
             limits,
             selects,
         } => {
@@ -835,6 +957,19 @@ fn run() -> Result<ExitCode> {
                     Ok::<_, anyhow::Error>(config)
                 })
                 .transpose()?;
+            let tproxy = tproxy_port
+                .map(|port| TproxyConfig {
+                    port,
+                    mark: tproxy_mark.unwrap_or(DEFAULT_TPROXY_MARK),
+                    route_table: tproxy_route_table.unwrap_or(DEFAULT_TPROXY_ROUTE_TABLE),
+                    rule_priority: tproxy_rule_priority.unwrap_or(DEFAULT_TPROXY_RULE_PRIORITY),
+                    mode: tproxy_mode.unwrap_or_default().into(),
+                })
+                .map(|config| {
+                    config.validate()?;
+                    Ok::<_, anyhow::Error>(config)
+                })
+                .transpose()?;
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(runtime_run(RunOptions {
@@ -849,6 +984,7 @@ fn run() -> Result<ExitCode> {
                 proxy_auth,
                 tun,
                 routes,
+                tproxy,
                 limits: limits.into_limits()?,
                 selects: parsed_selects,
             }))?;
@@ -1119,6 +1255,35 @@ fn print_capture_plan_report(report: &CapturePlanReport) {
             "[ERROR] {} line {} value={}: {}",
             issue.key, issue.line, issue.value, issue.message
         );
+    }
+}
+
+fn print_tproxy_plan_report(report: &TproxyPlanReport) {
+    let Some(plan) = &report.plan else {
+        println!("tproxy-plan: FAILED ({} error(s))", report.issues.len());
+        for issue in &report.issues {
+            println!(
+                "[ERROR] {} line {} value={}: {}",
+                issue.key, issue.line, issue.value, issue.message
+            );
+        }
+        return;
+    };
+
+    println!("tproxy-plan: OK");
+    for detail in plan.summary_lines() {
+        println!("  {detail}");
+    }
+    println!("apply policy routing:");
+    for command in &plan.policy_routing.apply_commands {
+        println!("  {command}");
+    }
+    println!("apply nftables (validate with `nft --check --file PLAN` first):");
+    print!("{}", plan.nftables.script);
+    println!("rollback:");
+    println!("  {}", plan.nftables.rollback_command);
+    for command in &plan.policy_routing.rollback_commands {
+        println!("  {command}");
     }
 }
 

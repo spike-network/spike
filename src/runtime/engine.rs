@@ -3,20 +3,25 @@
 use crate::runtime::control::{self, ControlPlane, RuntimeSnapshot};
 use crate::runtime::inbound;
 use crate::runtime::linux_route::LinuxRouteManager;
+use crate::runtime::linux_tproxy::LinuxTproxyManager;
 use crate::runtime::listen::ListenPlan;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
+use crate::runtime::tproxy::{TproxyListeners, TproxyPlanReport, current_effective_uid};
+use crate::runtime::tproxy_udp::TproxyUdpRuntime;
 use crate::runtime::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
 use crate::runtime::tun_udp::TunUdpRuntime;
 use crate::runtime::{
-    LinuxRouteConfig, ProxyAuth, RuntimeDirectories, RuntimeLimits, TunDevice, TunDeviceConfig,
+    LinuxRouteConfig, ProxyAuth, RuntimeDirectories, RuntimeLimits, TproxyConfig, TproxyMode,
+    TunDevice, TunDeviceConfig,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
@@ -45,6 +50,8 @@ pub struct RunOptions {
     pub tun: Option<TunDeviceConfig>,
     /// Optional transactional Linux policy-route lifecycle for the TUN.
     pub routes: Option<LinuxRouteConfig>,
+    /// Optional IPv4 transparent TCP/UDP listener and nftables mode.
+    pub tproxy: Option<TproxyConfig>,
     pub limits: RuntimeLimits,
     /// Initial select overrides: `GroupName=MemberName`
     pub selects: Vec<(String, String)>,
@@ -57,6 +64,13 @@ struct AcceptedConnection {
     permit: OwnedSemaphorePermit,
 }
 
+struct TproxyAcceptedConnection {
+    socket: TcpStream,
+    peer: SocketAddr,
+    destination: SocketAddr,
+    permit: OwnedSemaphorePermit,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct DrainStats {
     drained: usize,
@@ -65,6 +79,44 @@ struct DrainStats {
 
 struct LinuxRouteCleanup {
     manager: Option<Arc<StdMutex<LinuxRouteManager>>>,
+}
+
+struct LinuxTproxyCleanup {
+    manager: Option<Arc<StdMutex<LinuxTproxyManager>>>,
+}
+
+impl LinuxTproxyCleanup {
+    fn new(manager: Option<Arc<StdMutex<LinuxTproxyManager>>>) -> Self {
+        Self { manager }
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        let Some(manager) = self.manager.as_ref() else {
+            return Ok(());
+        };
+        manager
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Linux TPROXY manager lock is poisoned"))?
+            .rollback()?;
+        self.manager = None;
+        Ok(())
+    }
+}
+
+impl Drop for LinuxTproxyCleanup {
+    fn drop(&mut self) {
+        let Some(manager) = self.manager.take() else {
+            return;
+        };
+        match manager.lock() {
+            Ok(mut manager) => {
+                if let Err(error) = manager.rollback() {
+                    error!(error = %error, "best-effort Linux TPROXY rollback failed");
+                }
+            }
+            Err(_) => error!("best-effort Linux TPROXY rollback skipped: manager lock is poisoned"),
+        }
+    }
 }
 
 impl LinuxRouteCleanup {
@@ -102,6 +154,10 @@ impl Drop for LinuxRouteCleanup {
 }
 
 pub async fn run(opts: RunOptions) -> Result<()> {
+    ensure!(
+        !(opts.tun.is_some() && opts.tproxy.is_some()),
+        "Linux TUN and TPROXY capture cannot run together"
+    );
     opts.limits.validate()?;
     opts.directories.validate_for_profile(&opts.profile)?;
     opts.directories.prepare()?;
@@ -147,7 +203,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         "runtime directories ready"
     );
     control::log_selection_warnings(&snap);
-    snap.general.log_deferred(opts.routes.is_some());
+    snap.general
+        .log_deferred(opts.routes.is_some() || opts.tproxy.is_some());
     info!(
         revision = snap.revision,
         groups = snap.engine.table().groups.len(),
@@ -157,6 +214,17 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         dns_servers = snap.dns.config().servers.len(),
         "runtime snapshot ready"
     );
+    let tproxy_plan = opts
+        .tproxy
+        .map(|config| {
+            compile_runtime_tproxy_plan(
+                &snap.profile,
+                &opts.profile,
+                config,
+                current_effective_uid(),
+            )
+        })
+        .transpose()?;
 
     // Listen plan from profile
     let plan = ListenPlan::from_profile_and_cli(
@@ -187,6 +255,27 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         )),
         None => None,
     };
+    let (tproxy_tcp_listener, mut tproxy_udp_runtime) = match opts.tproxy {
+        Some(config) => {
+            let TproxyListeners { tcp, udp } = TproxyListeners::bind(config)?;
+            info!(
+                address = %format_args!("0.0.0.0:{}", config.port),
+                mode = config.mode.as_str(),
+                "Linux TPROXY TCP and UDP listeners ready"
+            );
+            (
+                Some(tcp),
+                Some(TproxyUdpRuntime::start(
+                    udp,
+                    Arc::clone(&state),
+                    Arc::clone(&conn_log),
+                    Arc::clone(&conn_sem),
+                    opts.limits.udp_session_idle_timeout,
+                )),
+            )
+        }
+        None => (None, None),
+    };
     let linux_routes = match (opts.routes, opts.tun.clone()) {
         (Some(config), Some(tun)) => Some(Arc::new(StdMutex::new(LinuxRouteManager::activate(
             &opts.profile,
@@ -199,6 +288,30 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         (None, _) => None,
     };
     let mut linux_route_cleanup = LinuxRouteCleanup::new(linux_routes.clone());
+    let linux_tproxy = match opts.tproxy {
+        Some(config) if config.mode == TproxyMode::Managed => {
+            Some(Arc::new(StdMutex::new(LinuxTproxyManager::activate(
+                &opts.profile,
+                &opts.directories.state_dir,
+                &state.load().profile,
+                config,
+            )?)))
+        }
+        Some(config) => {
+            let plan = tproxy_plan
+                .as_ref()
+                .context("validated manual TPROXY plan disappeared")?;
+            info!(
+                owner = %plan.owner,
+                table = %plan.nftables.table,
+                port = config.port,
+                "Linux TPROXY manual mode active; kernel capture state is operator-managed"
+            );
+            None
+        }
+        None => None,
+    };
+    let mut linux_tproxy_cleanup = LinuxTproxyCleanup::new(linux_tproxy.clone());
     let plane = Arc::new(ControlPlane::new(
         Arc::clone(&state),
         Arc::clone(&conn_log),
@@ -206,6 +319,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.directories.clone(),
         selection_store,
         linux_routes,
+        linux_tproxy,
     ));
 
     {
@@ -275,7 +389,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
 
     let addrs = plan.data_addrs();
-    if addrs.is_empty() && tun_runtime.is_none() {
+    if addrs.is_empty() && tun_runtime.is_none() && tproxy_tcp_listener.is_none() {
         anyhow::bail!("no listen ports configured");
     }
 
@@ -294,8 +408,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
 
     let explicit_listeners_enabled = !listeners.is_empty();
+    let tproxy_tcp_enabled = tproxy_tcp_listener.is_some();
     let mut listener_tasks = JoinSet::new();
     let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tproxy_accepted_tx, mut tproxy_accepted_rx) = tokio::sync::mpsc::unbounded_channel();
     let proxy_auth = opts.proxy_auth.clone();
     let tcp_idle_timeout = opts.limits.tcp_idle_timeout;
     let udp_session_idle_timeout = opts.limits.udp_session_idle_timeout;
@@ -347,6 +463,56 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         });
     }
     drop(accepted_tx);
+    if let Some(listener) = tproxy_tcp_listener {
+        let sem = Arc::clone(&conn_sem);
+        let tproxy_accepted_tx = tproxy_accepted_tx.clone();
+        listener_tasks.spawn(async move {
+            let mut err_count = 0_u32;
+            loop {
+                let (socket, peer) = match listener.accept().await {
+                    Ok(value) => {
+                        err_count = 0;
+                        value
+                    }
+                    Err(error) => {
+                        err_count += 1;
+                        error!(error = %error, "TPROXY TCP accept failed");
+                        if err_count >= 10 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        continue;
+                    }
+                };
+                let destination = match socket.local_addr() {
+                    Ok(destination) if destination.is_ipv4() => destination,
+                    Ok(destination) => {
+                        tracing::warn!(%peer, %destination, "dropping non-IPv4 TPROXY TCP flow");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%peer, %error, "cannot recover TPROXY TCP destination");
+                        continue;
+                    }
+                };
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    tracing::warn!(%peer, %destination, "connection limit reached, dropping TPROXY TCP flow");
+                    continue;
+                };
+                if tproxy_accepted_tx
+                    .send(TproxyAcceptedConnection {
+                        socket,
+                        peer,
+                        destination,
+                        permit,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+    drop(tproxy_accepted_tx);
 
     let mut connection_tasks = JoinSet::new();
     let shutdown = shutdown_signal();
@@ -380,6 +546,18 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     tcp_idle_timeout,
                 );
             }
+            accepted = receive_tproxy_connection(&mut tproxy_accepted_rx, tproxy_tcp_enabled) => {
+                let Some(accepted) = accepted else {
+                    anyhow::bail!("Linux TPROXY TCP listener stopped unexpectedly");
+                };
+                track_tproxy_connection(
+                    &mut connection_tasks,
+                    accepted,
+                    &state,
+                    &conn_log,
+                    tcp_idle_timeout,
+                );
+            }
             completed = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
                 if let Some(result) = completed {
                     log_connection_result(result);
@@ -390,10 +568,16 @@ pub async fn run(opts: RunOptions) -> Result<()> {
 
     info!(signal, "shutdown signal received; stopping listeners");
     let route_rollback = linux_route_cleanup.rollback();
+    // Remove capture hooks before closing transparent listeners so new flows
+    // are never diverted to a port that Spike no longer accepts.
+    let tproxy_rollback = linux_tproxy_cleanup.rollback();
     if let Some(runtime) = tun_runtime.as_mut() {
         runtime.stop_accepting().await?;
     }
     if let Some(runtime) = tun_udp_runtime.as_mut() {
+        runtime.stop_accepting().await?;
+    }
+    if let Some(runtime) = tproxy_udp_runtime.as_mut() {
         runtime.stop_accepting().await?;
     }
     listener_tasks.abort_all();
@@ -421,6 +605,15 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             );
         }
     }
+    while let Ok(accepted) = tproxy_accepted_rx.try_recv() {
+        track_tproxy_connection(
+            &mut connection_tasks,
+            accepted,
+            &state,
+            &conn_log,
+            tcp_idle_timeout,
+        );
+    }
 
     let active = connection_tasks.len();
     let stats = drain_connection_tasks(&mut connection_tasks, opts.limits.shutdown_deadline).await;
@@ -438,8 +631,35 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     if let Some(runtime) = tun_runtime {
         runtime.shutdown().await?;
     }
+    if let Some(runtime) = tproxy_udp_runtime {
+        runtime.shutdown().await?;
+    }
     route_rollback?;
+    tproxy_rollback?;
     Ok(())
+}
+
+fn compile_runtime_tproxy_plan(
+    profile: &crate::profile::Profile,
+    profile_path: &std::path::Path,
+    config: TproxyConfig,
+    effective_uid: u32,
+) -> Result<crate::runtime::TproxyPlan> {
+    let report = TproxyPlanReport::compile(profile, profile_path, config, effective_uid);
+    let issues = report
+        .issues
+        .iter()
+        .map(|issue| {
+            format!(
+                "{} line {} value {:?}: {}",
+                issue.key, issue.line, issue.value, issue.message
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    report
+        .plan
+        .with_context(|| format!("cannot start invalid Linux TPROXY plan: {issues}"))
 }
 
 async fn receive_explicit_connection(
@@ -459,6 +679,17 @@ async fn receive_tun_connection(
     match runtime {
         Some(runtime) => runtime.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+async fn receive_tproxy_connection(
+    accepted: &mut tokio::sync::mpsc::UnboundedReceiver<TproxyAcceptedConnection>,
+    enabled: bool,
+) -> Option<TproxyAcceptedConnection> {
+    if enabled {
+        accepted.recv().await
+    } else {
+        std::future::pending().await
     }
 }
 
@@ -551,7 +782,7 @@ fn track_tun_connection(
             } = accepted;
             let _permit = permit;
             let snap = state.load_full();
-            if let Err(error) = handle_tun_tcp(
+            if let Err(error) = handle_transparent_tcp(
                 stream,
                 source,
                 destination,
@@ -562,6 +793,9 @@ fn track_tun_connection(
                 Arc::clone(&snap.dns),
                 Arc::clone(&snap.geoip),
                 tcp_idle_timeout,
+                "tun-tcp",
+                "tun-dns-tcp",
+                "TUN",
             )
             .await
             {
@@ -572,9 +806,59 @@ fn track_tun_connection(
     );
 }
 
+fn track_tproxy_connection(
+    tasks: &mut JoinSet<()>,
+    accepted: TproxyAcceptedConnection,
+    state: &Arc<ArcSwap<RuntimeSnapshot>>,
+    conn_log: &Arc<ConnectionLog>,
+    tcp_idle_timeout: Duration,
+) {
+    let state = Arc::clone(state);
+    let conn_log = Arc::clone(conn_log);
+    let span = tracing::error_span!(
+        "data_plane",
+        connection = 0_u64,
+        group = "",
+        policy = "",
+        rule = "unmatched"
+    );
+    tasks.spawn(
+        async move {
+            let TproxyAcceptedConnection {
+                socket,
+                peer,
+                destination,
+                permit,
+            } = accepted;
+            let _permit = permit;
+            let snap = state.load_full();
+            if let Err(error) = handle_transparent_tcp(
+                socket,
+                peer,
+                destination,
+                Arc::clone(&snap.router),
+                Arc::clone(&snap.engine),
+                conn_log,
+                Arc::clone(&snap.general),
+                Arc::clone(&snap.dns),
+                Arc::clone(&snap.geoip),
+                tcp_idle_timeout,
+                "tproxy-tcp",
+                "tproxy-dns-tcp",
+                "TPROXY",
+            )
+            .await
+            {
+                error!(%peer, target = %destination, error = %error, "TPROXY TCP connection error");
+            }
+        }
+        .instrument(span),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn handle_tun_tcp(
-    client: crate::runtime::tun_tcp::TunTcpStream,
+async fn handle_transparent_tcp<S>(
+    client: S,
     source: SocketAddr,
     destination: SocketAddr,
     router: Arc<crate::runtime::router::Router>,
@@ -584,9 +868,24 @@ async fn handle_tun_tcp(
     dns: Arc<crate::runtime::dns::DnsResolver>,
     geoip: Arc<crate::runtime::geoip::GeoDb>,
     tcp_idle_timeout: Duration,
-) -> Result<()> {
+    kind: &'static str,
+    dns_kind: &'static str,
+    capture: &'static str,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     if dns.should_hijack(destination) {
-        return handle_tun_dns_tcp(client, source, destination, conn_log, dns).await;
+        return handle_transparent_dns_tcp(
+            client,
+            source,
+            destination,
+            conn_log,
+            dns,
+            dns_kind,
+            capture,
+        )
+        .await;
     }
     let fake_domain = dns.fake_ip_domain(destination.ip()).await;
     let host = fake_domain
@@ -611,7 +910,7 @@ async fn handle_tun_tcp(
             host.clone(),
             destination.port(),
             policy_name.clone(),
-            "tun-tcp",
+            kind,
         )
         .await;
     let connection_id = connection.id();
@@ -622,7 +921,8 @@ async fn handle_tun_tcp(
         port = destination.port(),
         %policy_name,
         id = connection_id,
-        "TUN TCP flow"
+        %capture,
+        "transparent TCP flow"
     );
     if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
         conn_log
@@ -659,20 +959,25 @@ async fn handle_tun_tcp(
     Ok(())
 }
 
-async fn handle_tun_dns_tcp(
-    client: crate::runtime::tun_tcp::TunTcpStream,
+async fn handle_transparent_dns_tcp<S>(
+    client: S,
     source: SocketAddr,
     destination: SocketAddr,
     conn_log: Arc<ConnectionLog>,
     dns: Arc<crate::runtime::dns::DnsResolver>,
-) -> Result<()> {
+    kind: &'static str,
+    capture: &'static str,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let mut connection = conn_log
         .start(
             source.to_string(),
             destination.ip().to_string(),
             destination.port(),
             "DNS".into(),
-            "tun-dns-tcp",
+            kind,
         )
         .await;
     let connection_id = connection.id();
@@ -684,7 +989,8 @@ async fn handle_tun_dns_tcp(
         peer = %source,
         target = %destination,
         id = connection_id,
-        "TUN DNS TCP flow"
+        %capture,
+        "transparent DNS TCP flow"
     );
     let result = connection
         .run(crate::runtime::dns::serve_hijack_tcp_stream(client, &dns))
