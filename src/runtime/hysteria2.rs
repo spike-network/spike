@@ -14,7 +14,9 @@
 //! (`gecko-password`) obfuscation are supported.
 
 use crate::runtime::gecko::{self, GeckoReassembler};
+use crate::runtime::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
+use crate::runtime::udp_relay::PolicyDatagram;
 use anyhow::{Context, Result, bail};
 use bytes::BufMut;
 use http::{Method, Request};
@@ -67,7 +69,7 @@ pub async fn dial_hysteria2(
     let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
     debug!(%addr, sni = %server_name, "hysteria2 quic dial");
 
-    let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref())?;
+    let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref(), None)?;
     let client_cfg = make_client_config(cfg.skip_cert_verify, cfg.upload_bandwidth_bps)?;
     endpoint.set_default_client_config(client_cfg);
 
@@ -139,10 +141,31 @@ impl Hy2UdpConn {
         cfg: &Hy2Config,
         dial_opts: crate::runtime::outbound::DialOptions,
     ) -> Result<Self> {
+        Self::connect_inner(cfg, dial_opts, None).await
+    }
+
+    pub(crate) async fn connect_over_policy(
+        cfg: &Hy2Config,
+        dial_opts: crate::runtime::outbound::DialOptions,
+        datagram: PolicyDatagram,
+    ) -> Result<Self> {
+        Self::connect_inner(cfg, dial_opts, Some(datagram)).await
+    }
+
+    async fn connect_inner(
+        cfg: &Hy2Config,
+        dial_opts: crate::runtime::outbound::DialOptions,
+        datagram: Option<PolicyDatagram>,
+    ) -> Result<Self> {
         let port = pick_port(cfg);
         let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
         let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
-        let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref())?;
+        let socket = datagram.map(|datagram| {
+            let socket: Arc<dyn quinn::AsyncUdpSocket> =
+                PolicyUdpSocket::new(datagram, cfg.server.clone(), port, addr);
+            socket
+        });
+        let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref(), socket)?;
         endpoint.set_default_client_config(make_client_config(
             cfg.skip_cert_verify,
             cfg.upload_bandwidth_bps,
@@ -300,13 +323,22 @@ async fn resolve_udp_addr(
         .with_context(|| format!("no usable address for {host}:{port}"))
 }
 
-fn make_endpoint(salamander: Option<&str>, gecko: Option<&str>) -> Result<Endpoint> {
+fn make_endpoint(
+    salamander: Option<&str>,
+    gecko: Option<&str>,
+    transport: Option<Arc<dyn quinn::AsyncUdpSocket>>,
+) -> Result<Endpoint> {
     let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
-    let std_sock = std::net::UdpSocket::bind("0.0.0.0:0").context("bind udp for hy2")?;
-    std_sock.set_nonblocking(true)?;
-    let inner = runtime
-        .wrap_udp_socket(std_sock)
-        .context("wrap udp socket")?;
+    let inner = match transport {
+        Some(transport) => transport,
+        None => {
+            let std_sock = std::net::UdpSocket::bind("0.0.0.0:0").context("bind udp for hy2")?;
+            std_sock.set_nonblocking(true)?;
+            runtime
+                .wrap_udp_socket(std_sock)
+                .context("wrap udp socket")?
+        }
+    };
 
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(gpsk) = gecko {
         if gpsk.len() < 4 {

@@ -30,6 +30,7 @@ mod outbound;
 mod policy;
 mod policy_path;
 mod provider_refresh;
+mod quinn_datagram;
 mod remote_cache;
 mod remote_include;
 mod router;

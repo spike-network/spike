@@ -105,14 +105,14 @@ impl StreamUnderlying {
 }
 
 impl PolicyDatagram {
-    async fn send(&self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
+    pub(crate) async fn send(&self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
         self.tx
             .send((host, port, payload))
             .await
             .map_err(|_| anyhow::anyhow!("policy datagram transport closed"))
     }
 
-    async fn recv(&mut self) -> Result<UdpSessionPacket> {
+    pub(crate) async fn recv(&mut self) -> Result<UdpSessionPacket> {
         if let Some(packet) = self.rx.recv().await {
             return Ok(packet);
         }
@@ -470,6 +470,20 @@ async fn open_leaf_datagram(
                     format!("UDP underlying-proxy `{underlying}` for `{leaf_name}`")
                 })?,
             ),
+            Outbound::Hysteria2 { server, .. } => PreparedUnderlying::Datagram(
+                open_policy_datagram(
+                    engine,
+                    underlying,
+                    server,
+                    chain,
+                    idle_timeout,
+                    dial_options,
+                )
+                .await
+                .with_context(|| {
+                    format!("UDP underlying-proxy `{underlying}` for `{leaf_name}`")
+                })?,
+            ),
             Outbound::Socks5 { server, port, .. } => {
                 let control = engine
                     .dial(underlying, server, *port)
@@ -663,14 +677,13 @@ async fn run_outbound_session(
             download_bandwidth,
             upload_bandwidth,
         } => {
-            match underlying {
-                PreparedUnderlying::None => {}
-                PreparedUnderlying::Datagram(_)
-                | PreparedUnderlying::Stream(_)
-                | PreparedUnderlying::Socks5 { .. } => {
-                    bail!("Hysteria2 datagram underlying is not wired yet")
+            let underlying = match underlying {
+                PreparedUnderlying::None => None,
+                PreparedUnderlying::Datagram(datagram) => Some(datagram),
+                PreparedUnderlying::Stream(_) | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid stream transport prepared for Hysteria2")
                 }
-            }
+            };
             let down = download_bandwidth
                 .as_deref()
                 .and_then(crate::runtime::brutal::parse_bandwidth_bps);
@@ -690,7 +703,7 @@ async fn run_outbound_session(
                 download_bandwidth_bps: down,
                 upload_bandwidth_bps: up,
             };
-            session_hy2(reply_sink, cfg, opts, rx, idle_timeout).await
+            session_hy2(reply_sink, cfg, underlying, opts, rx, idle_timeout).await
         }
         Outbound::Tuic {
             server,
@@ -1305,11 +1318,15 @@ async fn session_trojan(
 async fn session_hy2(
     reply_sink: UdpReplySink,
     cfg: Hy2Config,
+    underlying: Option<PolicyDatagram>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let mut conn = Hy2UdpConn::connect(&cfg, opts).await?;
+    let mut conn = match underlying {
+        Some(underlying) => Hy2UdpConn::connect_over_policy(&cfg, opts, underlying).await?,
+        None => Hy2UdpConn::connect(&cfg, opts).await?,
+    };
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -1643,6 +1660,61 @@ Outer = socks5, 127.0.0.1, {control_port}, underlying-proxy=DIRECT
             ("origin.test", 53, b"ping".as_slice())
         );
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quinn_socket_preserves_datagrams_over_a_policy() {
+        use crate::runtime::quinn_datagram::PolicyUdpSocket;
+        use quinn::AsyncUdpSocket;
+        use std::future::poll_fn;
+        use std::io::IoSliceMut;
+
+        let echo = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut packet = [0u8; 2048];
+            let (length, client) = echo.recv_from(&mut packet).await.unwrap();
+            echo.send_to(&packet[..length], client).await.unwrap();
+        });
+        let engine = engine_from_profile("[Proxy]\n");
+        let datagram = open_policy_datagram(
+            &engine,
+            "DIRECT",
+            "127.0.0.1",
+            Vec::new(),
+            Duration::from_secs(2),
+            engine.dial_options(),
+        )
+        .await
+        .unwrap();
+        let socket = PolicyUdpSocket::new(datagram, "127.0.0.1".to_string(), peer.port(), peer);
+        socket
+            .try_send(&quinn::udp::Transmit {
+                destination: peer,
+                ecn: None,
+                contents: b"quic packet",
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
+
+        let mut received = [0u8; 64];
+        let mut metadata = [quinn::udp::RecvMeta::default()];
+        let count = tokio::time::timeout(
+            Duration::from_secs(2),
+            poll_fn(|cx| {
+                let mut buffers = [IoSliceMut::new(&mut received)];
+                socket.poll_recv(cx, &mut buffers, &mut metadata)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(&received[..metadata[0].len], b"quic packet");
+        assert_eq!(metadata[0].addr, peer);
+        echo_task.await.unwrap();
     }
 
     #[test]
