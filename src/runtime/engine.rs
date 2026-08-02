@@ -928,7 +928,7 @@ async fn handle_transparent_tcp<S>(
     capture: &'static str,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let client_scope = gateway.authorize(source, destination, capture)?;
     tracing::debug!(

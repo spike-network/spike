@@ -21,7 +21,7 @@ pub async fn handle_socks5<S>(
     conn_log: Arc<ConnectionLog>,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if first != 0x05 {
         bail!("not SOCKS5");

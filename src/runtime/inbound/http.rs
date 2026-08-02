@@ -25,7 +25,7 @@ pub async fn handle_http<S>(
     conn_log: Arc<ConnectionLog>,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut buf = first.to_vec();
     while find_header_end(&buf).is_none() {
@@ -790,14 +790,46 @@ fn escape_html(value: &str) -> String {
     escaped
 }
 
-pub async fn relay<A, B>(mut a: A, mut b: B) -> Result<()>
+/// Copy one direction until EOF, then signal EOF on the write side so the
+/// peer observes a clean shutdown instead of hanging on an open connection.
+async fn copy_then_shutdown<R, W>(read: &mut R, write: &mut W) -> std::io::Result<()>
 where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
-    tokio::io::copy_bidirectional(&mut a, &mut b)
-        .await
-        .context("bidirectional relay failed")?;
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let n = read.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        write.write_all(&buf[..n]).await?;
+    }
+    write.shutdown().await
+}
+
+pub async fn relay<A, B>(a: A, b: B) -> Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // Two independent tasks instead of copy_bidirectional: outbound poll_read
+    // blocks in place (e.g. waiting for a VMess/Hysteria2 response header that
+    // the server only flushes once request bytes flow), and copy_bidirectional
+    // polls both directions from one task, so a blocked read would starve the
+    // write side and deadlock request/response exchange.
+    let (mut a_read, mut a_write) = tokio::io::split(a);
+    let (mut b_read, mut b_write) = tokio::io::split(b);
+    tracing::debug!("relay: spawning two copy tasks");
+    let client_to_remote = tokio::spawn(async move {
+        copy_then_shutdown(&mut a_read, &mut b_write).await
+    });
+    let remote_to_client = tokio::spawn(async move {
+        copy_then_shutdown(&mut b_read, &mut a_write).await
+    });
+    let (c2r, r2c) = tokio::join!(client_to_remote, remote_to_client);
+    c2r.context("relay client->remote failed")??;
+    r2c.context("relay remote->client failed")??;
     Ok(())
 }
 
