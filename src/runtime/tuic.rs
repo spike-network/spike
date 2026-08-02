@@ -24,7 +24,7 @@ const CMD_CONNECT: u8 = 0x01;
 const CMD_PACKET: u8 = 0x02;
 const ADDR_IPV4: u8 = 0x01;
 const ADDR_IPV6: u8 = 0x02;
-const ADDR_DOMAIN: u8 = 0x03;
+const ADDR_DOMAIN: u8 = 0x00; // tuic-core: Domain=0, IPv4=1, IPv6=2
 
 #[derive(Debug, Clone)]
 pub struct TuicConfig {
@@ -87,7 +87,7 @@ pub async fn dial_tuic(
         bail!("tuic requires token= (v4) or uuid=+password= (v5)");
     }
 
-    // TCP Connect on bi stream
+    // TCP Connect on bi stream: `VER + 0x01 + ADDR` (tuic-core framing).
     let (mut send, recv) = conn.open_bi().await.context("tuic open_bi")?;
     let mut hdr = Vec::new();
     if cfg.token.is_some() {
@@ -193,8 +193,10 @@ impl TuicUdpConn {
         self.next_pkt = self.next_pkt.wrapping_add(1);
         let mut msg = Vec::with_capacity(32 + payload.len());
         msg.push(self.ver);
-        msg.push(CMD_PACKET);
         if self.ver == VER5 {
+            // tuic-core datagram: `VER + 0x02 + ASSOC_ID(2) + PKT_ID(2)
+            // + FRAG_TOTAL(1) + FRAG_ID(1) + SIZE(2) + ADDR + PAYLOAD`
+            msg.push(CMD_PACKET);
             msg.extend_from_slice(&assoc_id.to_be_bytes());
             msg.extend_from_slice(&pkt_id.to_be_bytes());
             msg.push(1);
@@ -203,6 +205,8 @@ impl TuicUdpConn {
             append_addr(&mut msg, host, port)?;
             msg.extend_from_slice(payload);
         } else {
+            msg.push(VER4);
+            msg.push(CMD_PACKET);
             msg.extend_from_slice(&(assoc_id as u32).to_be_bytes());
             msg.extend_from_slice(&(payload.len() as u16).to_be_bytes());
             append_addr(&mut msg, host, port)?;
@@ -312,11 +316,12 @@ async fn auth_v4(conn: &Connection, token: &str) -> Result<()> {
 
 async fn auth_v5(conn: &Connection, uuid: &str, password: &str) -> Result<()> {
     let uuid_bytes = parse_uuid(uuid)?;
-    // TOKEN = TLS exporter(label=UUID, context=password, 32 bytes)
+    // TOKEN = TLS exporter(label = UUID bytes (16), context = password, 32 bytes)
     let mut token = [0u8; 32];
     conn.export_keying_material(&mut token, &uuid_bytes, password.as_bytes())
         .map_err(|e| anyhow::anyhow!("tuic export_keying_material: {e:?}"))?;
 
+    // tuic-core framing: `VER(1) + 0x00 + UUID(16) + TOKEN(32)`
     let mut msg = Vec::with_capacity(2 + 16 + 32);
     msg.push(VER5);
     msg.push(CMD_AUTH);

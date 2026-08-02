@@ -1,0 +1,16 @@
+log_level = "info"
+server = "[::]:8443"
+data_dir = "/tmp/tuic-data"
+
+[tls]
+certificate = "/etc/tuic/server.crt"
+private_key = "/etc/tuic/server.key"
+hostname = "tuic.test"
+alpn = ["h3"]
+
+[users]
+"b831381d-6324-4d53-ad4f-8cda48b30811" = "interop-password"
+
+[experimental]
+drop_loopback = false
+drop_private = false
