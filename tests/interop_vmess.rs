@@ -17,10 +17,12 @@ const HOST_ECHO_NAME: &str = "host.test";
 const VMESS_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const VMESS_TCP_PORT: u16 = 10086;
 const VMESS_WS_PORT: u16 = 10087;
+const VMESS_TLS_PORT: u16 = 10088;
 
 #[derive(Clone, Copy, Debug)]
 enum Transport {
     Tcp,
+    TcpTls,
     WebSocket,
 }
 
@@ -28,6 +30,7 @@ impl Transport {
     fn label(self) -> &'static str {
         match self {
             Self::Tcp => "TCP",
+            Self::TcpTls => "TCP over TLS",
             Self::WebSocket => "WebSocket",
         }
     }
@@ -36,6 +39,7 @@ impl Transport {
         match self {
             // No sni: spike treats a vmess with sni as TLS-wrapped.
             Self::Tcp => "",
+            Self::TcpTls => ", sni=vmess.test, skip-cert-verify=true",
             // ws=true forces TLS in spike; v2ray serves the WS inbound over TLS.
             Self::WebSocket => ", ws=true, ws-path=/ws, sni=vmess.test, skip-cert-verify=true",
         }
@@ -51,12 +55,16 @@ struct SpikeProcess {
 
 impl SpikeProcess {
     async fn start(server_port: u16, transport: Transport) -> Self {
+        Self::start_with_uuid(server_port, transport, VMESS_UUID).await
+    }
+
+    async fn start_with_uuid(server_port: u16, transport: Transport, uuid: &str) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
-        let profile = write_profile(server_port, transport);
+        let profile = write_profile(server_port, transport, uuid, true);
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -170,6 +178,7 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
         .extra_host(HOST_ECHO_NAME, "host-gateway")
         .publish(PublishedPort::tcp(VMESS_TCP_PORT))
         .publish(PublishedPort::tcp(VMESS_WS_PORT))
+        .publish(PublishedPort::tcp(VMESS_TLS_PORT))
         .mount_read_only(v2ray_config, "/etc/v2ray/config.json")
         .mount_read_only(
             root.join("testdata/interop/trojan-server.crt"),
@@ -188,18 +197,34 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
     v2ray
         .wait_for_tcp(VMESS_WS_PORT, Duration::from_secs(20))
         .unwrap();
+    v2ray
+        .wait_for_tcp(VMESS_TLS_PORT, Duration::from_secs(20))
+        .unwrap();
 
     let udp_echo = UdpEcho::start().await;
     for (transport, port) in [
         (Transport::Tcp, VMESS_TCP_PORT),
+        (Transport::TcpTls, VMESS_TLS_PORT),
         (Transport::WebSocket, VMESS_WS_PORT),
     ] {
         let server_port = v2ray.host_port(PublishedPort::tcp(port)).unwrap();
         let spike = SpikeProcess::start(server_port, transport).await;
         assert_tcp_round_trip(spike.http_port, transport.label()).await;
         assert_udp_round_trip(spike.socks_port, udp_echo.port, transport.label()).await;
+        if matches!(transport, Transport::Tcp) {
+            assert_tcp_round_trip(spike.http_port, "TCP new connection").await;
+        }
     }
     drop(udp_echo);
+
+    let tcp_port = v2ray.host_port(PublishedPort::tcp(VMESS_TCP_PORT)).unwrap();
+    let wrong_uuid = SpikeProcess::start_with_uuid(
+        tcp_port,
+        Transport::Tcp,
+        "00000000-0000-0000-0000-000000000001",
+    )
+    .await;
+    assert_proxy_failure(wrong_uuid.http_port, "wrong VMess UUID").await;
 
     let v2ray_log = std::fs::read_to_string(v2ray.stop().unwrap()).unwrap();
     assert!(
@@ -207,7 +232,11 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
         "{v2ray_log}"
     );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert!(origin_log.contains("GET / HTTP/1.1"), "{origin_log}");
+    assert_eq!(
+        origin_log.matches("GET / HTTP/1.1").count(),
+        4,
+        "{origin_log}"
+    );
     network.stop().unwrap();
 }
 
@@ -219,7 +248,7 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
-fn write_profile(server_port: u16, transport: Transport) -> PathBuf {
+fn write_profile(server_port: u16, transport: Transport, uuid: &str, aead: bool) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-vmess-{}-{}.conf",
         std::process::id(),
@@ -232,8 +261,8 @@ fn write_profile(server_port: u16, transport: Transport) -> PathBuf {
         &path,
         format!(
             "[Proxy]\n\
-             Reference = vmess, 127.0.0.1, {server_port}, username={VMESS_UUID}, \
-             encrypt-method=aes-128-gcm, vmess-aead=true{}\n\
+             Reference = vmess, 127.0.0.1, {server_port}, username={uuid}, \
+             encrypt-method=aes-128-gcm, vmess-aead={aead}{}\n\
              [Rule]\n\
              FINAL,Reference\n",
             transport.profile_options()
@@ -276,6 +305,46 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
         "{case}: {}",
         String::from_utf8_lossy(&response)
     );
+}
+
+async fn assert_proxy_failure(spike_port: u16, case: &str) {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, spike_port));
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(
+            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_http_head(&mut stream).await;
+    if !head.starts_with(b"HTTP/1.1 200 Connection Established\r\n") {
+        return;
+    }
+
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    response.extend_from_slice(&chunk[..read]);
+                    assert!(
+                        !response
+                            .windows(b"spike-interop\n".len())
+                            .any(|window| window == b"spike-interop\n"),
+                        "{case}: invalid credentials reached the origin"
+                    );
+                }
+            }
+        }
+    })
+    .await;
 }
 
 async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
