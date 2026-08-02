@@ -75,10 +75,33 @@ pub(crate) struct PolicyDatagram {
 enum PreparedUnderlying {
     None,
     Datagram(PolicyDatagram),
+    Stream(StreamUnderlying),
     Socks5 {
         control: AnyStream,
         datagram: PolicyDatagram,
     },
+}
+
+#[derive(Clone)]
+struct StreamUnderlying {
+    engine: Arc<PolicyEngine>,
+    policy: String,
+    server: String,
+    port: u16,
+}
+
+impl StreamUnderlying {
+    async fn dial(&self) -> Result<AnyStream> {
+        self.engine
+            .dial(&self.policy, &self.server, self.port)
+            .await
+            .with_context(|| {
+                format!(
+                    "stream underlying-proxy `{}` to {}:{}",
+                    self.policy, self.server, self.port
+                )
+            })
+    }
 }
 
 impl PolicyDatagram {
@@ -468,6 +491,12 @@ async fn open_leaf_datagram(
                 })?;
                 PreparedUnderlying::Socks5 { control, datagram }
             }
+            Outbound::Trojan { server, port, .. } => PreparedUnderlying::Stream(StreamUnderlying {
+                engine: Arc::clone(engine),
+                policy: underlying.to_string(),
+                server: server.clone(),
+                port: *port,
+            }),
             _ => bail!(
                 "UDP policy `{leaf_name}` cannot use underlying-proxy `{underlying}` with its current transport"
             ),
@@ -510,7 +539,9 @@ async fn run_outbound_session(
     match outbound {
         Outbound::Direct => match underlying {
             PreparedUnderlying::None => session_direct(reply_sink, rx, idle_timeout, opts).await,
-            PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+            PreparedUnderlying::Datagram(_)
+            | PreparedUnderlying::Stream(_)
+            | PreparedUnderlying::Socks5 { .. } => {
                 bail!("DIRECT cannot have an underlying datagram transport")
             }
         },
@@ -525,6 +556,9 @@ async fn run_outbound_session(
             let underlying = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Datagram(datagram) => Some(datagram),
+                PreparedUnderlying::Stream(_) => {
+                    bail!("invalid stream transport prepared for Shadowsocks")
+                }
                 PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid SOCKS5 transport prepared for Shadowsocks")
                 }
@@ -556,6 +590,9 @@ async fn run_outbound_session(
                 PreparedUnderlying::Datagram(_) => {
                     bail!("SOCKS5 requires both stream and datagram underlying transports")
                 }
+                PreparedUnderlying::Stream(_) => {
+                    bail!("SOCKS5 requires both stream and datagram underlying transports")
+                }
             };
             session_socks5(
                 reply_sink,
@@ -584,8 +621,12 @@ async fn run_outbound_session(
             ws_path,
             ws_headers,
         } => {
-            let PreparedUnderlying::None = underlying else {
-                bail!("Trojan UDP stream underlying is not wired yet");
+            let transport = match underlying {
+                PreparedUnderlying::None => None,
+                PreparedUnderlying::Stream(underlying) => Some(underlying.dial().await?),
+                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid datagram transport prepared for Trojan")
+                }
             };
             session_trojan(
                 reply_sink,
@@ -597,6 +638,7 @@ async fn run_outbound_session(
                 ws,
                 ws_path.as_deref(),
                 ws_headers.as_deref(),
+                transport,
                 opts,
                 rx,
                 idle_timeout,
@@ -615,9 +657,14 @@ async fn run_outbound_session(
             download_bandwidth,
             upload_bandwidth,
         } => {
-            let PreparedUnderlying::None = underlying else {
-                bail!("Hysteria2 datagram underlying is not wired yet");
-            };
+            match underlying {
+                PreparedUnderlying::None => {}
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::Stream(_)
+                | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("Hysteria2 datagram underlying is not wired yet")
+                }
+            }
             let down = download_bandwidth
                 .as_deref()
                 .and_then(crate::runtime::brutal::parse_bandwidth_bps);
@@ -650,9 +697,14 @@ async fn run_outbound_session(
             alpn,
             port_hopping,
         } => {
-            let PreparedUnderlying::None = underlying else {
-                bail!("TUIC datagram underlying is not wired yet");
-            };
+            match underlying {
+                PreparedUnderlying::None => {}
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::Stream(_)
+                | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("TUIC datagram underlying is not wired yet")
+                }
+            }
             let cfg = TuicConfig {
                 server,
                 port: sport,
@@ -678,9 +730,14 @@ async fn run_outbound_session(
             ws_path,
             ws_headers,
         } => {
-            let PreparedUnderlying::None = underlying else {
-                bail!("VMess UDP stream underlying is not wired yet");
-            };
+            match underlying {
+                PreparedUnderlying::None => {}
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::Stream(_)
+                | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("VMess UDP stream underlying is not wired yet")
+                }
+            }
             session_vmess(
                 reply_sink,
                 &server,
@@ -1149,22 +1206,41 @@ async fn session_trojan(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    transport: Option<AnyStream>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let stream = crate::runtime::trojan::open_udp_tunnel(
-        server,
-        sport,
-        password,
-        sni,
-        skip_cert_verify,
-        ws,
-        ws_path,
-        ws_headers,
-        opts,
-    )
-    .await?;
+    let stream = match transport {
+        Some(transport) => {
+            crate::runtime::trojan::open_udp_tunnel_over(
+                transport,
+                server,
+                sport,
+                password,
+                sni,
+                skip_cert_verify,
+                ws,
+                ws_path,
+                ws_headers,
+            )
+            .await?
+        }
+        None => {
+            crate::runtime::trojan::open_udp_tunnel(
+                server,
+                sport,
+                password,
+                sni,
+                skip_cert_verify,
+                ws,
+                ws_path,
+                ws_headers,
+                opts,
+            )
+            .await?
+        }
+    };
     let (mut rd, mut wr) = tokio::io::split(stream);
 
     loop {

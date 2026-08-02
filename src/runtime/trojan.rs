@@ -136,9 +136,39 @@ pub async fn open_udp_tunnel(
     let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("trojan-udp connect {server}:{port}"))?;
+    open_udp_tunnel_over(
+        AnyStream::new(tcp),
+        server,
+        port,
+        password,
+        sni,
+        skip_cert_verify,
+        ws,
+        ws_path,
+        ws_headers,
+    )
+    .await
+}
+
+/// Open a Trojan UDP ASSOCIATE tunnel over an already-connected transport.
+///
+/// The supplied stream reaches the Trojan server through an arbitrary TCP
+/// policy chain. Trojan's own TLS and optional WebSocket layers are applied on
+/// top of that stream before the UDP association header is written.
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge Trojan schema
+pub async fn open_udp_tunnel_over(
+    stream: AnyStream,
+    server: &str,
+    port: u16,
+    password: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    ws: bool,
+    ws_path: Option<&str>,
+    ws_headers: Option<&str>,
+) -> Result<AnyStream> {
     let server_name = sni.unwrap_or(server);
-    let tls = wrap_tls(tcp, server_name, skip_cert_verify).await?;
-    let mut stream = AnyStream::new(tls);
+    let mut stream = wrap_tls_stream(stream, server_name, skip_cert_verify).await?;
     if ws {
         let path = ws_path.unwrap_or("/");
         let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
