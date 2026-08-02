@@ -841,13 +841,31 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 ws_headers: param_str(p, "ws-headers"),
             })
         }
-        "tuic" => {
-            let token = param_str(p, "token");
-            let uuid = param_str(p, "uuid").or_else(|| param_str(p, "username"));
-            let password = param_str(p, "password");
-            if token.is_none() && (uuid.is_none() || password.is_none()) {
-                bail!("tuic requires token= (v4) or uuid=+password= (v5)");
-            }
+        "tuic" | "tuic-v5" => {
+            let is_v5_extension = t == "tuic-v5";
+            let (token, uuid, password) = if is_v5_extension {
+                (
+                    None,
+                    Some(
+                        param_str(p, "uuid")
+                            .or_else(|| param_str(p, "username"))
+                            .ok_or_else(|| anyhow::anyhow!("tuic-v5 requires uuid="))?,
+                    ),
+                    Some(
+                        param_str(p, "password")
+                            .ok_or_else(|| anyhow::anyhow!("tuic-v5 requires password="))?,
+                    ),
+                )
+            } else {
+                (
+                    Some(
+                        param_str(p, "token")
+                            .ok_or_else(|| anyhow::anyhow!("tuic requires token="))?,
+                    ),
+                    None,
+                    None,
+                )
+            };
             let alpn = tls_alpn(p);
             let hopping_interval = param_str(p, "port-hopping-interval");
             let port_hopping = param_str(p, "port-hopping")
@@ -1013,6 +1031,32 @@ mod tests {
                 assert!(skip_cert_verify);
             }
             _ => panic!("expected tuic"),
+        }
+
+        assert!(
+            outbound_from_proxy_body(
+                "tuic, 1.2.3.4, 443, uuid=00000000-0000-0000-0000-000000000000, password=secret"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("requires token")
+        );
+        match outbound_from_proxy_body(
+            "tuic-v5, 1.2.3.4, 443, uuid=00000000-0000-0000-0000-000000000000, password=secret",
+        )
+        .unwrap()
+        {
+            Outbound::Tuic {
+                token,
+                uuid,
+                password,
+                ..
+            } => {
+                assert!(token.is_none());
+                assert!(uuid.is_some());
+                assert_eq!(password.as_deref(), Some("secret"));
+            }
+            _ => panic!("expected tuic-v5 extension"),
         }
     }
 

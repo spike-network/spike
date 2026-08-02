@@ -255,6 +255,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("vmess", CapabilityStatus::Partial),
     registered("trojan", CapabilityStatus::Partial),
     registered("tuic", CapabilityStatus::Partial),
+    registered("tuic-v5", CapabilityStatus::Partial),
     registered("hysteria2", CapabilityStatus::Partial),
     registered("anytls", CapabilityStatus::Partial),
     registered("trust-tunnel", CapabilityStatus::Partial),
@@ -920,7 +921,7 @@ fn proxy_type_classification(name: &str) -> Classification {
             "direct TCP and UDP forwarding are implemented",
         ),
         "http" | "https" | "socks5" | "socks5-tls" | "ss" | "trojan" | "snell" | "anytls"
-        | "hysteria2" | "tuic" | "vmess" | "h2-connect" | "trust-tunnel" => classified(
+        | "hysteria2" | "tuic" | "tuic-v5" | "vmess" | "h2-connect" | "trust-tunnel" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
         ),

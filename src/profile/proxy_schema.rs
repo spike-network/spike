@@ -166,17 +166,16 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
     ProxyTypeSchema {
         name: "tuic",
         layout: ProxyLayout::ServerPort,
-        // token (v4) OR uuid+password (v5); validated lightly at runtime
-        required_params: &[],
-        optional_params: &[
-            "token",
-            "uuid",
-            "password",
-            "username",
-            "alpn",
-            "port-hopping",
-            "port-hopping-interval",
-        ],
+        required_params: &["token"],
+        optional_params: &["alpn", "port-hopping", "port-hopping-interval"],
+        supports_udp_flag: true,
+    },
+    ProxyTypeSchema {
+        // Spike extension. Surge's `tuic` policy is token-only.
+        name: "tuic-v5",
+        layout: ProxyLayout::ServerPort,
+        required_params: &["uuid", "password"],
+        optional_params: &["alpn", "port-hopping", "port-hopping-interval"],
         supports_udp_flag: true,
     },
     ProxyTypeSchema {

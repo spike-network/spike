@@ -192,7 +192,7 @@ fn write_profile(server_port: u16) -> PathBuf {
         &path,
         format!(
             "[Proxy]\n\
-             Reference = tuic, 127.0.0.1, {server_port}, uuid={TUIC_UUID}, password={PASSWORD}, \
+             Reference = tuic-v5, 127.0.0.1, {server_port}, uuid={TUIC_UUID}, password={PASSWORD}, \
              sni={TUIC_HOST}, skip-cert-verify=true\n\
              [Rule]\n\
              FINAL,Reference\n"
