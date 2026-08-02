@@ -75,7 +75,8 @@ pub use control_client::{
     ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask,
     ControlGroupTestTaskMetrics, ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups,
     ControlLogEntry, ControlLogs, ControlMetrics, ControlProviderRefresh,
-    ControlProviderRefreshResult, ControlReload, ControlStatus,
+    ControlProviderRefreshResult, ControlReload, ControlSmartGroup, ControlSmartMember,
+    ControlStatus,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use doctor::{
@@ -86,7 +87,7 @@ pub use effective::{
     EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDirectories,
     EffectiveDns, EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,
     EffectivePolicyProvider, EffectiveProviders, EffectiveRule, EffectiveRuleProvider,
-    EffectiveRuntime, effective_config,
+    EffectiveRuntime, EffectiveSmartPriority, effective_config,
 };
 pub use engine::{LogFormat, RunOptions, run};
 pub use gateway::{GatewayClientRestriction, GatewayConfig, GatewayPlan};

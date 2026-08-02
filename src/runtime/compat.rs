@@ -240,7 +240,7 @@ const GROUP_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("load-balance", CapabilityStatus::Partial),
     registered("subnet", CapabilityStatus::ParseOnly),
     registered("ssid", CapabilityStatus::ParseOnly),
-    registered("smart", CapabilityStatus::ParseOnly),
+    registered("smart", CapabilityStatus::Partial),
     registered("url", CapabilityStatus::Partial),
 ];
 
@@ -900,7 +900,11 @@ fn group_classification(name: &str) -> Classification {
             CapabilityStatus::Partial,
             "round-robin and bounded host persistence are implemented",
         ),
-        "subnet" | "ssid" | "smart" => classified(
+        "smart" => classified(
+            CapabilityStatus::Partial,
+            "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, and sparse probes are implemented without persistent runtime history",
+        ),
+        "subnet" | "ssid" => classified(
             CapabilityStatus::ParseOnly,
             "advanced group currently degrades to its default or first member",
         ),

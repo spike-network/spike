@@ -407,11 +407,13 @@ impl ControlPlane {
         groups.sort_by_key(|(name, _)| *name);
         for (name, g) in groups {
             let selected = snap.engine.current_selection(name).await;
+            let smart = snap.engine.smart_group_report(g).await;
             out.push(crate::runtime::ControlGroup {
                 name: name.clone(),
                 kind: g.kind.as_str().into(),
                 members: g.members.clone(),
                 selected,
+                smart,
             });
         }
         crate::runtime::ControlGroups {

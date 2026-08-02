@@ -20,8 +20,8 @@ use crate::runtime::tuic::{TuicConfig, TuicUdpConn};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
@@ -70,6 +70,21 @@ pub(crate) struct PolicyDatagram {
     rx: mpsc::Receiver<UdpSessionPacket>,
     done: oneshot::Receiver<Result<()>>,
     task: JoinHandle<()>,
+    smart_observer: Option<SmartDatagramObserver>,
+}
+
+struct SmartDatagramObserver {
+    engine: Weak<PolicyEngine>,
+    group: String,
+    member: String,
+    target_host: String,
+    first_sent_at: Option<Instant>,
+    feedback_reported: bool,
+}
+
+struct SmartDatagramContext {
+    group: String,
+    target_host: String,
 }
 
 enum PreparedUnderlying {
@@ -106,15 +121,26 @@ impl StreamUnderlying {
 }
 
 impl PolicyDatagram {
-    pub(crate) async fn send(&self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
-        self.tx
+    pub(crate) async fn send(&mut self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
+        if let Some(observer) = self.smart_observer.as_mut()
+            && observer.first_sent_at.is_none()
+        {
+            observer.first_sent_at = Some(Instant::now());
+        }
+        let result = self
+            .tx
             .send((host, port, payload))
             .await
-            .map_err(|_| anyhow::anyhow!("policy datagram transport closed"))
+            .map_err(|_| anyhow::anyhow!("policy datagram transport closed"));
+        if result.is_err() {
+            self.report_smart_failure().await;
+        }
+        result
     }
 
     pub(crate) async fn recv(&mut self) -> Result<UdpSessionPacket> {
         if let Some(packet) = self.rx.recv().await {
+            self.report_smart_success().await;
             return Ok(packet);
         }
         match (&mut self.done).await {
@@ -123,15 +149,88 @@ impl PolicyDatagram {
             // translating it into an error makes nested sessions race and
             // records successful UDP flows as failed.
             Ok(Ok(())) => std::future::pending().await,
-            Ok(Err(error)) => Err(error),
-            Err(_) => bail!("policy datagram transport task stopped unexpectedly"),
+            Ok(Err(error)) => {
+                self.report_smart_failure().await;
+                Err(error)
+            }
+            Err(_) => {
+                self.report_smart_failure().await;
+                bail!("policy datagram transport task stopped unexpectedly")
+            }
         }
+    }
+
+    async fn report_smart_success(&mut self) {
+        let Some(observer) = self.smart_observer.as_mut() else {
+            return;
+        };
+        if observer.feedback_reported {
+            return;
+        }
+        observer.feedback_reported = true;
+        let delay = observer
+            .first_sent_at
+            .unwrap_or_else(Instant::now)
+            .elapsed();
+        let Some(engine) = observer.engine.upgrade() else {
+            return;
+        };
+        engine
+            .record_smart_first_rx(
+                &observer.group,
+                &observer.member,
+                &observer.target_host,
+                "UDP",
+                delay,
+            )
+            .await;
+    }
+
+    async fn report_smart_failure(&mut self) {
+        let Some(observer) = self.smart_observer.as_mut() else {
+            return;
+        };
+        if observer.feedback_reported || observer.first_sent_at.is_none() {
+            return;
+        }
+        observer.feedback_reported = true;
+        let Some(engine) = observer.engine.upgrade() else {
+            return;
+        };
+        engine
+            .record_smart_failure(
+                &observer.group,
+                &observer.member,
+                &observer.target_host,
+                "UDP",
+            )
+            .await;
     }
 }
 
 impl Drop for PolicyDatagram {
     fn drop(&mut self) {
         self.task.abort();
+        let Some(observer) = self.smart_observer.as_mut() else {
+            return;
+        };
+        if observer.feedback_reported || observer.first_sent_at.is_none() {
+            return;
+        }
+        observer.feedback_reported = true;
+        let Some(engine) = observer.engine.upgrade() else {
+            return;
+        };
+        let group = observer.group.clone();
+        let member = observer.member.clone();
+        let target_host = observer.target_host.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                engine
+                    .record_smart_failure(&group, &member, &target_host, "UDP")
+                    .await;
+            });
+        }
     }
 }
 
@@ -142,6 +241,8 @@ pub(crate) struct UdpSessionRoute {
     pub rule: String,
     pub leaf_name: String,
     pub leaf: LeafPolicy,
+    pub smart_group: Option<String>,
+    pub smart_target_host: String,
 }
 
 pub(crate) struct UdpSessionLog {
@@ -281,8 +382,8 @@ async fn handle_client_udp(
     .await;
     let policy = route.policy;
     let group = group_for_policy(engine, &policy);
-    let (leaf_name, leaf) = engine.resolve_udp_leaf(&policy, &host).await?;
-    let key = (from, format!("{policy}\0{leaf_name}"));
+    let resolved = engine.resolve_udp_leaf(&policy, &host).await?;
+    let key = (from, format!("{policy}\0{}", resolved.leaf_name));
 
     // Prune closed sessions
     sessions.retain(|_, handle| !handle.is_closed());
@@ -298,7 +399,7 @@ async fn handle_client_udp(
             },
             UdpSessionLog {
                 peer: from.to_string(),
-                host: leaf_name.clone(),
+                host: resolved.leaf_name.clone(),
                 port: 0,
                 kind: "socks5-udp-session",
             },
@@ -307,8 +408,10 @@ async fn handle_client_udp(
                 policy: policy.clone(),
                 group,
                 rule: route.rule,
-                leaf_name,
-                leaf,
+                leaf_name: resolved.leaf_name,
+                leaf: resolved.leaf,
+                smart_group: resolved.smart_group,
+                smart_target_host: host.clone(),
             },
             conn_log.clone(),
             ctx.udp_session_idle_timeout,
@@ -340,6 +443,8 @@ pub(crate) async fn open_udp_session(
         rule,
         leaf_name,
         leaf,
+        smart_group,
+        smart_target_host,
     } = route;
     if leaf.outbound.is_reject() {
         bail!("udp rejected by policy `{policy}`");
@@ -351,6 +456,10 @@ pub(crate) async fn open_udp_session(
         vec![policy.clone()],
         idle_timeout,
         dial_options,
+        smart_group.map(|group| SmartDatagramContext {
+            group,
+            target_host: smart_target_host,
+        }),
     )
     .await?;
     let (tx, rx) = mpsc::channel::<UdpSessionPacket>(256);
@@ -426,8 +535,20 @@ pub(crate) fn open_policy_datagram<'a>(
             bail!("UDP policy chain is deeper than 64 nodes at `{policy}`");
         }
         chain.push(policy.to_string());
-        let (leaf_name, leaf) = engine.resolve_udp_leaf(policy, target_host).await?;
-        open_leaf_datagram(engine, &leaf_name, leaf, chain, idle_timeout, dial_options).await
+        let resolved = engine.resolve_udp_leaf(policy, target_host).await?;
+        open_leaf_datagram(
+            engine,
+            &resolved.leaf_name,
+            resolved.leaf,
+            chain,
+            idle_timeout,
+            dial_options,
+            resolved.smart_group.map(|group| SmartDatagramContext {
+                group,
+                target_host: target_host.to_string(),
+            }),
+        )
+        .await
     })
 }
 
@@ -438,6 +559,7 @@ async fn open_leaf_datagram(
     mut chain: Vec<String>,
     idle_timeout: Duration,
     dial_options: DialOptions,
+    smart_context: Option<SmartDatagramContext>,
 ) -> Result<PolicyDatagram> {
     if !chain
         .last()
@@ -580,6 +702,14 @@ async fn open_leaf_datagram(
         rx: reply_rx,
         done,
         task,
+        smart_observer: smart_context.map(|context| SmartDatagramObserver {
+            engine: Arc::downgrade(engine),
+            group: context.group,
+            member: leaf_name.to_string(),
+            target_host: context.target_host,
+            first_sent_at: None,
+            feedback_reported: false,
+        }),
     })
 }
 
@@ -1661,6 +1791,7 @@ mod tests {
             rx: reply_rx,
             done,
             task,
+            smart_observer: None,
         };
 
         assert!(
@@ -1669,6 +1800,60 @@ mod tests {
                 .is_err(),
             "a clean inner idle close must not become an outer session error"
         );
+    }
+
+    #[tokio::test]
+    async fn smart_policy_datagram_reports_first_response_feedback() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+        );
+        let (tx, mut sent_rx) = mpsc::channel(1);
+        let (reply_tx, reply_rx) = mpsc::channel(1);
+        let (done_tx, done) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let packet = sent_rx.recv().await.unwrap();
+            reply_tx.send(packet).await.unwrap();
+            let _ = done_tx.send(Ok(()));
+        });
+        let mut datagram = PolicyDatagram {
+            tx,
+            rx: reply_rx,
+            done,
+            task,
+            smart_observer: Some(SmartDatagramObserver {
+                engine: Arc::downgrade(&engine),
+                group: "Adaptive".into(),
+                member: "A".into(),
+                target_host: "dns.example".into(),
+                first_sent_at: None,
+                feedback_reported: false,
+            }),
+        };
+
+        datagram
+            .send("dns.example".into(), 53, b"query".to_vec())
+            .await
+            .unwrap();
+        let (_, _, response) = datagram.recv().await.unwrap();
+        assert_eq!(response, b"query");
+
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let report = engine.smart_group_report(group).await.unwrap();
+        assert_eq!(report.last_selected.as_deref(), Some("A"));
+        assert_eq!(report.site_records, 1);
+        let member = report
+            .members
+            .iter()
+            .find(|member| member.member == "A")
+            .unwrap();
+        assert!(member.first_data_delay_ms.is_some());
+        assert!(member.use_score > 0.0);
     }
 
     #[tokio::test]

@@ -282,14 +282,14 @@ async fn handle_datagram(
         bail!("udp rejected by policy `{}`", route.policy);
     }
     let group = group_for_policy(&snapshot.engine, &route.policy);
-    let (leaf_name, leaf) = snapshot
+    let resolved = snapshot
         .engine
         .resolve_udp_leaf(&route.policy, &host)
         .await?;
     let identity = SessionRouteIdentity {
         revision: snapshot.revision,
         policy: route.policy.clone(),
-        leaf_name: leaf_name.clone(),
+        leaf_name: resolved.leaf_name.clone(),
     };
 
     if sessions
@@ -321,8 +321,10 @@ async fn handle_datagram(
                 policy: route.policy,
                 group,
                 rule: route.rule,
-                leaf_name,
-                leaf,
+                leaf_name: resolved.leaf_name,
+                leaf: resolved.leaf,
+                smart_group: resolved.smart_group,
+                smart_target_host: host.clone(),
             },
             Arc::clone(conn_log),
             idle_timeout,

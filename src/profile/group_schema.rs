@@ -74,7 +74,7 @@ pub static GROUP_TYPES: &[GroupTypeSchema] = &[
     },
     GroupTypeSchema {
         name: "smart",
-        params: &["tolerance"],
+        params: &["tolerance", "policy-priority"],
         requires_member: true,
     },
     GroupTypeSchema {
@@ -395,6 +395,43 @@ fn validate_one_group(
                     }
                 }
             }
+            "policy-priority" => {
+                for rule in val
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|rule| !rule.is_empty())
+                {
+                    let Some((pattern, adjustment)) = rule.rsplit_once(':') else {
+                        diags.push(Diagnostic {
+                            severity: sev(schema_as_error),
+                            message: format!(
+                                "proxy group `{name}`: invalid policy-priority rule `{rule}` (expected REGEX:FACTOR)"
+                            ),
+                            line: Some(line),
+                            file: file.clone(),
+                            section: Some("Proxy Group".into()),
+                        });
+                        continue;
+                    };
+                    let valid_pattern =
+                        !pattern.trim().is_empty() && regex::Regex::new(pattern).is_ok();
+                    let valid_adjustment = adjustment
+                        .trim()
+                        .parse::<f64>()
+                        .is_ok_and(|value| value.is_finite() && value >= 0.0);
+                    if !valid_pattern || !valid_adjustment {
+                        diags.push(Diagnostic {
+                            severity: sev(schema_as_error),
+                            message: format!(
+                                "proxy group `{name}`: invalid policy-priority rule `{rule}` (regex must compile and factor must be finite and non-negative)"
+                            ),
+                            line: Some(line),
+                            file: file.clone(),
+                            section: Some("Proxy Group".into()),
+                        });
+                    }
+                }
+            }
             "policy-path" => {
                 // Loaded at runtime by PolicyTable::load_policy_paths.
                 diags.push(Diagnostic {
@@ -614,5 +651,45 @@ FINAL,G
         .unwrap();
         let diags = validate_groups(&profile, &policies_from(&profile), false, true, true);
         assert!(diags.iter().any(|d| d.message.contains("Missing")));
+    }
+
+    #[test]
+    fn smart_policy_priority_is_validated() {
+        let valid = parse_str(
+            "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = smart, A, policy-priority=\"^A:0.5;Premium$:0\"\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let diagnostics = validate_groups(&valid, &policies_from(&valid), false, true, true);
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("policy-priority")),
+            "unexpected diagnostics: {diagnostics:?}"
+        );
+
+        for value in ["missing-factor", "[broken:1", "A:-1", "A:NaN"] {
+            let profile = parse_str(
+                &format!(
+                    "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = smart, A, policy-priority=\"{value}\"\n"
+                ),
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let diagnostics =
+                validate_groups(&profile, &policies_from(&profile), false, true, true);
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains("policy-priority")),
+                "missing diagnostic for {value}: {diagnostics:?}"
+            );
+        }
     }
 }

@@ -16,7 +16,8 @@ pub enum GroupKind {
     UrlTest,
     Fallback,
     LoadBalance,
-    /// subnet / ssid / smart / unknown -- MVP uses default or first member
+    Smart,
+    /// subnet / ssid / unknown -- MVP uses default or first member
     Other,
 }
 
@@ -27,9 +28,16 @@ impl GroupKind {
             Self::UrlTest => "url-test",
             Self::Fallback => "fallback",
             Self::LoadBalance => "load-balance",
+            Self::Smart => "smart",
             Self::Other => "other",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmartPriorityRule {
+    pub pattern: String,
+    pub adjustment: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +59,22 @@ pub struct GroupDef {
     pub policy_regex_filter: Option<String>,
     pub external_policy_name_prefix: Option<String>,
     pub external_policy_modifier: Option<String>,
+    /// Ordered `policy-priority` regex rules. The first matching rule wins.
+    pub smart_priorities: Vec<SmartPriorityRule>,
+}
+
+impl GroupDef {
+    pub fn smart_priority_adjustment(&self, member: &str) -> f64 {
+        self.smart_priorities
+            .iter()
+            .find(|rule| {
+                regex::RegexBuilder::new(&rule.pattern)
+                    .case_insensitive(true)
+                    .build()
+                    .is_ok_and(|pattern| pattern.is_match(member))
+            })
+            .map_or(1.0, |rule| rule.adjustment)
+    }
 }
 
 /// A leaf policy: concrete outbound plus optional chain (`underlying-proxy`).
@@ -136,12 +160,15 @@ impl PolicyTable {
         let proxy_test_url = general.effective_proxy_test_url().to_string();
         let test_timeout = general.test_timeout;
 
-        Ok(Self {
+        let mut table = Self {
             leaves,
             groups,
             proxy_test_url,
             test_timeout,
-        })
+        };
+        table.reexpand_include_other_groups(profile);
+        table.validate_smart_group_constraints()?;
+        Ok(table)
     }
 
     pub fn has_policy(&self, name: &str) -> bool {
@@ -277,6 +304,7 @@ impl PolicyTable {
 
         // Re-expand include-other-group now that remote members exist
         self.reexpand_include_other_groups(profile);
+        self.validate_smart_group_constraints()?;
 
         Ok(report)
     }
@@ -305,6 +333,11 @@ impl PolicyTable {
                 };
                 let mut extra = Vec::new();
                 let raw = raw.trim().trim_matches('"');
+                let included_groups = raw
+                    .split(',')
+                    .map(|name| name.trim().trim_matches('"').trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .collect::<Vec<_>>();
                 for gname in raw.split(',') {
                     let gname = gname.trim().trim_matches('"').trim();
                     if gname.is_empty() {
@@ -326,6 +359,11 @@ impl PolicyTable {
                     }
                 }
                 if let Some(tg) = self.groups.get_mut(&target) {
+                    tg.members.retain(|member| {
+                        !included_groups
+                            .iter()
+                            .any(|included| included.eq_ignore_ascii_case(member))
+                    });
                     for m in extra {
                         if !tg.members.iter().any(|x| x.eq_ignore_ascii_case(&m)) {
                             tg.members.push(m);
@@ -334,6 +372,55 @@ impl PolicyTable {
                 }
             }
         }
+    }
+
+    fn validate_smart_group_constraints(&self) -> Result<()> {
+        for group in self
+            .groups
+            .values()
+            .filter(|group| group.kind == GroupKind::Smart)
+        {
+            for member in &group.members {
+                if self.find_group(member).is_some() {
+                    bail!(
+                        "smart policy group `{}` cannot use policy group `{member}` as a member",
+                        group.name
+                    );
+                }
+                let Some(_) = self.find_leaf(member) else {
+                    bail!(
+                        "smart policy group `{}` references unknown leaf policy `{member}`",
+                        group.name
+                    );
+                };
+                if member.eq_ignore_ascii_case("DIRECT") || is_builtin_reject_policy(member) {
+                    bail!(
+                        "smart policy group `{}` cannot use internal policy `{member}` as a member",
+                        group.name
+                    );
+                }
+            }
+        }
+
+        for group in self.groups.values().filter(|group| {
+            matches!(
+                group.kind,
+                GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance
+            )
+        }) {
+            for member in &group.members {
+                if self
+                    .find_group(member)
+                    .is_some_and(|child| child.kind == GroupKind::Smart)
+                {
+                    bail!(
+                        "smart policy group `{member}` cannot be a member of automatic testing group `{}`",
+                        group.name
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -364,7 +451,8 @@ pub(super) fn group_def_from_parsed(
         "url-test" | "url" => GroupKind::UrlTest,
         "fallback" => GroupKind::Fallback,
         "load-balance" => GroupKind::LoadBalance,
-        "smart" | "subnet" | "ssid" => GroupKind::Other,
+        "smart" => GroupKind::Smart,
+        "subnet" | "ssid" => GroupKind::Other,
         other => {
             tracing::warn!(group = %name, %other, "unknown group type; using Other");
             GroupKind::Other
@@ -451,6 +539,10 @@ pub(super) fn group_def_from_parsed(
         param(&g.params, "external-policy-name-prefix").map(|s| s.to_string());
     let external_policy_modifier =
         param(&g.params, "external-policy-modifier").map(|s| s.to_string());
+    let smart_priorities = param(&g.params, "policy-priority")
+        .map(parse_smart_priorities)
+        .transpose()?
+        .unwrap_or_default();
 
     // policy-path / include-* may leave members empty until remote load — OK for MVP
     let has_external = policy_path.is_some()
@@ -476,7 +568,37 @@ pub(super) fn group_def_from_parsed(
         policy_regex_filter,
         external_policy_name_prefix,
         external_policy_modifier,
+        smart_priorities,
     })
+}
+
+fn parse_smart_priorities(value: &str) -> Result<Vec<SmartPriorityRule>> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|rule| !rule.is_empty())
+        .map(|rule| {
+            let (pattern, adjustment) = rule
+                .rsplit_once(':')
+                .with_context(|| format!("invalid policy-priority rule `{rule}`"))?;
+            let pattern = pattern.trim();
+            let adjustment = adjustment
+                .trim()
+                .parse::<f64>()
+                .with_context(|| format!("invalid policy-priority adjustment in `{rule}`"))?;
+            if pattern.is_empty()
+                || !adjustment.is_finite()
+                || adjustment < 0.0
+                || regex::Regex::new(pattern).is_err()
+            {
+                bail!("invalid policy-priority rule `{rule}`");
+            }
+            Ok(SmartPriorityRule {
+                pattern: pattern.to_string(),
+                adjustment,
+            })
+        })
+        .collect()
 }
 
 fn param<'a>(params: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
@@ -1299,5 +1421,85 @@ FINAL,Auto
         assert!(g.members.iter().any(|m| m == "US"));
         assert_eq!(g.interval, Duration::from_secs(60));
         assert_eq!(g.tolerance_ms, 50);
+    }
+
+    #[test]
+    fn smart_group_parses_ordered_case_insensitive_priorities() {
+        let profile = parse_str(
+            r#"
+[Proxy]
+HK Premium = http, 127.0.0.1, 8080
+US Standard = http, 127.0.0.1, 8081
+[Proxy Group]
+Adaptive = smart, HK Premium, US Standard, policy-priority="^HK:0;Standard$:1.5"
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        let group = table.find_group("Adaptive").unwrap();
+        assert_eq!(group.kind, GroupKind::Smart);
+        assert_eq!(group.smart_priorities.len(), 2);
+        assert_eq!(group.smart_priority_adjustment("hk premium"), 0.0);
+        assert_eq!(group.smart_priority_adjustment("US STANDARD"), 1.5);
+        assert_eq!(group.smart_priority_adjustment("other"), 1.0);
+    }
+
+    #[test]
+    fn smart_group_rejects_internal_and_nested_members() {
+        for source in [
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8080
+[Proxy Group]
+Adaptive = smart, A, DIRECT
+"#,
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8080
+[Proxy Group]
+Child = select, A
+Adaptive = smart, Child
+"#,
+        ] {
+            let profile = parse_str(
+                source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let error = PolicyTable::from_profile(&profile).unwrap_err();
+            assert!(
+                error.to_string().contains("smart policy group"),
+                "unexpected error: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_groups_reject_smart_children() {
+        let profile = parse_str(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8080
+B = http, 127.0.0.1, 8081
+[Proxy Group]
+Adaptive = smart, A, B
+Automatic = fallback, Adaptive
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
+        assert!(error.to_string().contains("automatic testing group"));
     }
 }

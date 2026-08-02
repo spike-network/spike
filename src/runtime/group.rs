@@ -6,9 +6,12 @@ use crate::runtime::proxy_headers::{self, ProxyHeader};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 // AsyncReadExt used by read_http_status_line
 use tokio::sync::RwLock;
 use tokio::time::timeout;
@@ -20,7 +23,10 @@ const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_POLICY_CHAIN_HOPS: u8 = 64;
 
 type UdpLeafFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, LeafPolicy)>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedUdpLeaf>> + Send + 'a>>;
+
+type HttpDialFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<HttpDial>> + Send + 'a>>;
 
 pub(crate) struct HttpDial {
     pub stream: AnyStream,
@@ -31,6 +37,14 @@ pub(crate) struct HttpForwardMetadata {
     pub username: Option<String>,
     pub password: Option<String>,
     pub headers: Vec<ProxyHeader>,
+}
+
+pub(crate) struct ResolvedUdpLeaf {
+    pub leaf_name: String,
+    pub leaf: LeafPolicy,
+    /// The smart group that selected this leaf, including through a select
+    /// group. Smart groups cannot contain another group, so at most one exists.
+    pub smart_group: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +64,15 @@ struct MemberHealth {
     alive: bool,
     /// Consecutive failures (probe or dial).
     fail_streak: u32,
+    /// Smart-group EWMA of real-traffic first-response delay.
+    first_data_delay_ms: Option<f64>,
+    /// Smart-group loss/failure EWMA in the 0.0..=1.0 range.
+    packet_loss_avg: f64,
+    /// Smart-group EWMA of connector handshake time.
+    handshake_ms: Option<f64>,
+    /// Decaying recent-use counter and its update point.
+    use_score: f64,
+    use_score_updated_at: Option<Instant>,
 }
 
 impl Default for MemberHealth {
@@ -59,6 +82,11 @@ impl Default for MemberHealth {
             checked_at: None,
             alive: true, // optimistic until proven dead
             fail_streak: 0,
+            first_data_delay_ms: None,
+            packet_loss_avg: 0.0,
+            handshake_ms: None,
+            use_score: 0.0,
+            use_score_updated_at: None,
         }
     }
 }
@@ -73,6 +101,35 @@ impl MemberHealth {
             None => false,
         }
     }
+
+    fn decayed_use_score(&self, now: Instant) -> f64 {
+        let Some(updated_at) = self.use_score_updated_at else {
+            return 0.0;
+        };
+        let factor = (1.0 - now.duration_since(updated_at).as_secs_f64() / 7_200.0).max(0.0);
+        self.use_score * factor
+    }
+
+    fn smart_score(&self, priority_adjustment: f64) -> Option<f64> {
+        if priority_adjustment == 0.0 {
+            return Some(1.0);
+        }
+        let delay = self.first_data_delay_ms.filter(|delay| *delay >= 1.0)?;
+        let loss_penalty = if self.packet_loss_avg > 0.0 {
+            self.packet_loss_avg * 5_000.0
+        } else {
+            0.0
+        };
+        Some(((delay + loss_penalty) * priority_adjustment).max(1.0))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SmartSiteRecord {
+    member: String,
+    success: bool,
+    delay_ms: Option<u64>,
+    recorded_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -89,6 +146,12 @@ struct GroupRuntimeState {
     sticky: HashMap<String, String>,
     /// load-balance non-persistent round-robin cursor per group
     round_robin: HashMap<String, u64>,
+    /// Smart-group per-(group, protocol, hostname) affinity and feedback.
+    smart_sites: HashMap<String, SmartSiteRecord>,
+    /// Smart-group exploration cursor per group.
+    smart_cursor: HashMap<String, u64>,
+    /// Last connector selected successfully by each smart group.
+    smart_last_selected: HashMap<String, String>,
 }
 
 /// Engine that resolves policies (including groups) at dial time.
@@ -145,12 +208,16 @@ impl PolicyEngine {
         let mut st = self.state.write().await;
         st.selected.insert(group.clone(), member.clone());
         // Also pin url-test winner if user forces
-        if self
-            .table
-            .find_group(&group)
-            .is_some_and(|group| group.kind == GroupKind::UrlTest)
-        {
-            st.url_test_winner.insert(group.clone(), member.clone());
+        if let Some(definition) = self.table.find_group(&group) {
+            match definition.kind {
+                GroupKind::UrlTest => {
+                    st.url_test_winner.insert(group.clone(), member.clone());
+                }
+                GroupKind::Smart => {
+                    st.smart_last_selected.insert(group.clone(), member.clone());
+                }
+                _ => {}
+            }
         }
         drop(st);
         crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
@@ -172,8 +239,107 @@ impl PolicyEngine {
                 .get(&g.name)
                 .cloned()
                 .or_else(|| g.members.first().cloned()),
+            GroupKind::Smart => st
+                .selected
+                .get(&g.name)
+                .cloned()
+                .or_else(|| st.smart_last_selected.get(&g.name).cloned())
+                .or_else(|| g.members.first().cloned()),
             _ => g.members.first().cloned(),
         }
+    }
+
+    pub(crate) async fn smart_group_report(
+        &self,
+        group: &GroupDef,
+    ) -> Option<crate::runtime::ControlSmartGroup> {
+        if group.kind != GroupKind::Smart {
+            return None;
+        }
+        let now = Instant::now();
+        let state = self.state.read().await;
+        let snapshots = group
+            .members
+            .iter()
+            .map(|member| {
+                let health = state
+                    .health
+                    .get(&health_key(&group.name, member))
+                    .cloned()
+                    .unwrap_or_default();
+                let use_score = health.decayed_use_score(now);
+                let last_site_delay_ms = state
+                    .smart_sites
+                    .iter()
+                    .filter(|(key, record)| {
+                        key.starts_with(&format!("{}\0", group.name.to_ascii_lowercase()))
+                            && record.success
+                            && record.member.eq_ignore_ascii_case(member)
+                    })
+                    .max_by_key(|(_, record)| record.recorded_at)
+                    .and_then(|(_, record)| record.delay_ms);
+                (member.clone(), health, use_score, last_site_delay_ms)
+            })
+            .collect::<Vec<_>>();
+        let top_use_score = snapshots
+            .iter()
+            .map(|(_, _, use_score, _)| *use_score)
+            .max_by(f64::total_cmp)
+            .unwrap_or(0.0);
+        let most_used = snapshots
+            .iter()
+            .filter(|(_, _, use_score, _)| *use_score > 0.0)
+            .max_by(|left, right| left.2.total_cmp(&right.2))
+            .map(|(member, _, _, _)| member.clone());
+        let members = snapshots
+            .into_iter()
+            .map(|(member, health, use_score, last_site_delay_ms)| {
+                let usage = if !health.alive
+                    && health
+                        .first_data_delay_ms
+                        .is_some_and(|delay| delay >= 10_000.0)
+                {
+                    "failed"
+                } else if most_used
+                    .as_ref()
+                    .is_some_and(|most_used| most_used.eq_ignore_ascii_case(&member))
+                {
+                    "most-used"
+                } else if use_score > (top_use_score * 0.5).max(5.0) {
+                    "often-used"
+                } else if use_score > 5.0 {
+                    "sometimes"
+                } else {
+                    "none"
+                };
+                let priority_adjustment = group.smart_priority_adjustment(&member);
+                crate::runtime::ControlSmartMember {
+                    member,
+                    priority_adjustment: round_metric(priority_adjustment),
+                    score_ms: health.smart_score(priority_adjustment).map(round_metric),
+                    first_data_delay_ms: health.first_data_delay_ms.map(round_metric),
+                    packet_loss_percent: round_metric(health.packet_loss_avg * 100.0),
+                    handshake_ms: health.handshake_ms.map(round_metric),
+                    last_test_ms: health.rtt_ms,
+                    last_site_delay_ms,
+                    use_score: round_metric(use_score),
+                    alive: health.alive,
+                    fail_streak: health.fail_streak,
+                    usage: usage.to_string(),
+                }
+            })
+            .collect();
+        let group_prefix = format!("{}\0", group.name.to_ascii_lowercase());
+        Some(crate::runtime::ControlSmartGroup {
+            most_used,
+            last_selected: state.smart_last_selected.get(&group.name).cloned(),
+            site_records: state
+                .smart_sites
+                .keys()
+                .filter(|key| key.starts_with(&group_prefix))
+                .count(),
+            members,
+        })
     }
 
     /// Probe every configured member in a group, or one named member.
@@ -282,10 +448,120 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
     ) -> Result<HttpDial> {
-        let (leaf_name, leaf) = self.resolve_udp_leaf(policy, target_host).await?;
-        let mut chain = vec![policy.to_string()];
-        if !leaf_name.eq_ignore_ascii_case(policy) {
-            chain.push(leaf_name.clone());
+        self.dial_http_inner(policy, target_host, target_port, Vec::new())
+            .await
+    }
+
+    fn dial_http_inner<'a>(
+        self: &'a Arc<Self>,
+        policy: &'a str,
+        target_host: &'a str,
+        target_port: u16,
+        chain: Vec<String>,
+    ) -> HttpDialFuture<'a> {
+        Box::pin(async move {
+            self.dial_http_inner_impl(policy, target_host, target_port, chain)
+                .await
+        })
+    }
+
+    async fn dial_http_inner_impl(
+        self: &Arc<Self>,
+        policy: &str,
+        target_host: &str,
+        target_port: u16,
+        mut chain: Vec<String>,
+    ) -> Result<HttpDial> {
+        if chain.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
+            bail!("policy group nesting too deep at `{policy}`");
+        }
+        if let Some(cycle_start) = chain
+            .iter()
+            .position(|visited| visited.eq_ignore_ascii_case(policy))
+        {
+            let mut cycle = chain[cycle_start..].to_vec();
+            cycle.push(policy.to_string());
+            bail!("policy chain cycle: {}", cycle.join(" -> "));
+        }
+        chain.push(policy.to_string());
+
+        if let Some(leaf) = self.table.find_leaf(policy).cloned() {
+            return self
+                .dial_http_leaf(policy, &leaf, target_host, target_port, chain)
+                .await;
+        }
+
+        let group = self
+            .table
+            .find_group(policy)
+            .cloned()
+            .with_context(|| format!("http: unknown policy `{policy}`"))?;
+        match group.kind {
+            GroupKind::Select | GroupKind::Other => {
+                let member = self.pick_select_or_heuristic(&group).await?;
+                self.dial_http_inner(&member, target_host, target_port, chain)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "selection group `{}` selected member `{member}`",
+                            group.name
+                        )
+                    })
+            }
+            GroupKind::Smart => {
+                self.prepare_smart_group(&group).await;
+                if group.evaluate_before_use {
+                    let needs_probe = {
+                        let state = self.state.read().await;
+                        state
+                            .last_eval
+                            .get(&group.name)
+                            .map(|checked| checked.elapsed() >= group.interval)
+                            .unwrap_or(true)
+                    };
+                    if needs_probe {
+                        self.run_probes_parallel(&group).await;
+                    }
+                } else {
+                    self.kick_background_probes(&group);
+                }
+                self.dial_http_smart(&group, target_host, target_port, chain)
+                    .await
+            }
+            GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance => {
+                let resolved = self.resolve_udp_leaf(policy, target_host).await?;
+                self.dial_http_leaf(
+                    &resolved.leaf_name,
+                    &resolved.leaf,
+                    target_host,
+                    target_port,
+                    chain,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn dial_http_leaf(
+        self: &Arc<Self>,
+        leaf_name: &str,
+        leaf: &LeafPolicy,
+        target_host: &str,
+        target_port: u16,
+        mut chain: Vec<String>,
+    ) -> Result<HttpDial> {
+        if !chain
+            .last()
+            .is_some_and(|policy| policy.eq_ignore_ascii_case(leaf_name))
+        {
+            if chain
+                .iter()
+                .any(|policy| policy.eq_ignore_ascii_case(leaf_name))
+            {
+                chain.push(leaf_name.to_string());
+                bail!("policy chain cycle: {}", chain.join(" -> "));
+            }
+            chain.push(leaf_name.to_string());
         }
         if let Outbound::Http {
             server,
@@ -322,7 +598,7 @@ impl PolicyEngine {
         }
 
         let stream = self
-            .dial_leaf(&leaf_name, &leaf, target_host, target_port, chain)
+            .dial_leaf(leaf_name, leaf, target_host, target_port, chain)
             .await?;
         Ok(HttpDial {
             stream,
@@ -350,7 +626,7 @@ impl PolicyEngine {
         self: &Arc<Self>,
         policy: &str,
         target_host: &str,
-    ) -> Result<(String, LeafPolicy)> {
+    ) -> Result<ResolvedUdpLeaf> {
         self.resolve_udp_leaf_inner(policy, target_host, 0).await
     }
 
@@ -365,7 +641,11 @@ impl PolicyEngine {
                 bail!("policy group nesting too deep at `{policy}`");
             }
             if let Some(leaf) = self.table.find_leaf(policy) {
-                return Ok((policy.to_string(), leaf.clone()));
+                return Ok(ResolvedUdpLeaf {
+                    leaf_name: policy.to_string(),
+                    leaf: leaf.clone(),
+                    smart_group: None,
+                });
             }
             let group = self
                 .table
@@ -415,11 +695,25 @@ impl PolicyEngine {
                     self.kick_background_probes(&group);
                     self.pick_load_balance(&group, target_host).await?
                 }
+                GroupKind::Smart => {
+                    self.prepare_smart_group(&group).await;
+                    self.kick_background_probes(&group);
+                    self.smart_dial_order(&group, target_host, "UDP")
+                        .await
+                        .into_iter()
+                        .next()
+                        .with_context(|| format!("smart group `{}` has no members", group.name))?
+                }
             };
 
-            self.resolve_udp_leaf_inner(&member, target_host, depth + 1)
+            let mut resolved = self
+                .resolve_udp_leaf_inner(&member, target_host, depth + 1)
                 .await
-                .with_context(|| format!("udp group `{}` member `{member}`", group.name))
+                .with_context(|| format!("udp group `{}` member `{member}`", group.name))?;
+            if group.kind == GroupKind::Smart {
+                resolved.smart_group = Some(group.name);
+            }
+            Ok(resolved)
         })
     }
 
@@ -705,7 +999,553 @@ impl PolicyEngine {
                     }
                 }
             }
+            GroupKind::Smart => {
+                self.prepare_smart_group(&group).await;
+                if group.evaluate_before_use {
+                    let needs_probe = {
+                        let state = self.state.read().await;
+                        state
+                            .last_eval
+                            .get(&group.name)
+                            .map(|checked| checked.elapsed() >= group.interval)
+                            .unwrap_or(true)
+                    };
+                    if needs_probe {
+                        self.run_probes_parallel(&group).await;
+                    }
+                } else {
+                    self.kick_background_probes(&group);
+                }
+                self.dial_smart(&group, target_host, target_port, chain)
+                    .await
+            }
         }
+    }
+
+    async fn prepare_smart_group(&self, group: &GroupDef) {
+        let mut state = self.state.write().await;
+        for member in &group.members {
+            state
+                .health
+                .entry(health_key(&group.name, member))
+                .or_default();
+        }
+    }
+
+    async fn smart_dial_order(
+        &self,
+        group: &GroupDef,
+        target_host: &str,
+        protocol: &str,
+    ) -> Vec<String> {
+        let now = Instant::now();
+        let mut state = self.state.write().await;
+        state.smart_sites.retain(|_, record| {
+            now.duration_since(record.recorded_at) < Duration::from_secs(24 * 60 * 60)
+        });
+        if state.smart_sites.len() > 10_000 {
+            state.smart_sites.clear();
+        }
+
+        if let Some(selected) = state.selected.get(&group.name).cloned()
+            && group
+                .members
+                .iter()
+                .any(|member| member.eq_ignore_ascii_case(&selected))
+        {
+            let mut order = vec![selected.clone()];
+            order.extend(
+                group
+                    .members
+                    .iter()
+                    .filter(|member| !member.eq_ignore_ascii_case(&selected))
+                    .cloned(),
+            );
+            return order;
+        }
+
+        #[derive(Clone)]
+        struct Candidate {
+            member: String,
+            score: Option<f64>,
+            priority: f64,
+            use_score: f64,
+            probe_rtt: Option<u64>,
+            cooling: bool,
+        }
+
+        let mut candidates = group
+            .members
+            .iter()
+            .map(|member| {
+                let health = state
+                    .health
+                    .entry(health_key(&group.name, member))
+                    .or_default();
+                let priority = group.smart_priority_adjustment(member);
+                Candidate {
+                    member: member.clone(),
+                    score: health.smart_score(priority),
+                    priority,
+                    use_score: health.decayed_use_score(now),
+                    probe_rtt: health.rtt_ms,
+                    cooling: health.in_cooldown(),
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let best = candidates
+            .iter()
+            .filter(|candidate| !candidate.cooling)
+            .filter_map(|candidate| candidate.score.map(|score| (score, candidate.priority)))
+            .min_by(|left, right| left.0.total_cmp(&right.0));
+        let window = best.map_or(group.tolerance_ms as f64, |(_, priority)| {
+            (group.tolerance_ms as f64).max(priority * 50.0)
+        });
+        let near_member = |candidate: &Candidate| {
+            best.is_some_and(|(best_score, _)| {
+                !candidate.cooling
+                    && candidate
+                        .score
+                        .is_some_and(|score| score - best_score <= window)
+            })
+        };
+
+        let site_key = smart_site_key(&group.name, target_host, protocol);
+        let sticky = state.smart_sites.get(&site_key).and_then(|record| {
+            (record.success
+                && now.duration_since(record.recorded_at) < Duration::from_secs(30 * 60))
+            .then(|| record.member.clone())
+        });
+
+        let mut order = Vec::with_capacity(candidates.len());
+        let mut absolute_priority = candidates
+            .iter()
+            .filter(|candidate| !candidate.cooling && candidate.priority == 0.0)
+            .cloned()
+            .collect::<Vec<_>>();
+        absolute_priority.sort_by(|left, right| {
+            left.use_score
+                .total_cmp(&right.use_score)
+                .then_with(|| left.member.cmp(&right.member))
+        });
+        for candidate in absolute_priority {
+            push_unique_member(&mut order, candidate.member);
+        }
+
+        if let Some(sticky) = sticky
+            && candidates.iter().any(|candidate| {
+                candidate.member.eq_ignore_ascii_case(&sticky)
+                    && (!candidate.cooling && (candidate.score.is_none() || near_member(candidate)))
+            })
+        {
+            order.push(sticky);
+        }
+
+        let mut untested = candidates
+            .iter()
+            .filter(|candidate| !candidate.cooling && candidate.score.is_none())
+            .cloned()
+            .collect::<Vec<_>>();
+        untested.sort_by(|left, right| {
+            left.probe_rtt
+                .unwrap_or(u64::MAX)
+                .cmp(&right.probe_rtt.unwrap_or(u64::MAX))
+                .then_with(|| left.use_score.total_cmp(&right.use_score))
+                .then_with(|| left.member.cmp(&right.member))
+        });
+
+        let mut near = candidates
+            .iter()
+            .filter(|candidate| near_member(candidate))
+            .cloned()
+            .collect::<Vec<_>>();
+        near.sort_by(|left, right| {
+            left.use_score
+                .total_cmp(&right.use_score)
+                .then_with(|| {
+                    left.score
+                        .unwrap_or(f64::INFINITY)
+                        .total_cmp(&right.score.unwrap_or(f64::INFINITY))
+                })
+                .then_with(|| left.member.cmp(&right.member))
+        });
+
+        let cursor = state.smart_cursor.entry(group.name.clone()).or_default();
+        let primary_pool = if !untested.is_empty() {
+            &mut untested
+        } else {
+            &mut near
+        };
+        if !primary_pool.is_empty() {
+            let index = (*cursor as usize) % primary_pool.len();
+            primary_pool.rotate_left(index);
+            *cursor = cursor.wrapping_add(1);
+        }
+
+        for candidate in untested.into_iter().chain(near) {
+            push_unique_member(&mut order, candidate.member);
+        }
+
+        candidates.sort_by(|left, right| {
+            left.cooling
+                .cmp(&right.cooling)
+                .then_with(|| {
+                    left.score
+                        .unwrap_or(f64::INFINITY)
+                        .total_cmp(&right.score.unwrap_or(f64::INFINITY))
+                })
+                .then_with(|| left.member.cmp(&right.member))
+        });
+        for candidate in candidates {
+            push_unique_member(&mut order, candidate.member);
+        }
+        order
+    }
+
+    async fn smart_backup_delay(&self, group: &GroupDef, primary: &str) -> Duration {
+        let state = self.state.read().await;
+        let observed = state
+            .health
+            .get(&health_key(&group.name, primary))
+            .and_then(|health| health.handshake_ms);
+        observed.map_or(group.timeout, |milliseconds| {
+            Duration::from_secs_f64((milliseconds * 1.5 / 1_000.0).max(0.05)).min(group.timeout)
+        })
+    }
+
+    async fn dial_smart(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        target_host: &str,
+        target_port: u16,
+        chain: Vec<String>,
+    ) -> Result<AnyStream> {
+        use tokio::task::JoinSet;
+
+        let order = self.smart_dial_order(group, target_host, "TCP").await;
+        let mut pending = order.into_iter();
+        let primary = pending
+            .next()
+            .with_context(|| format!("smart group `{}` has no members", group.name))?;
+        let backup_delay = self.smart_backup_delay(group, &primary).await;
+        let mut attempts = JoinSet::new();
+        spawn_smart_dial(
+            &mut attempts,
+            self,
+            primary,
+            target_host,
+            target_port,
+            chain.clone(),
+            group.timeout,
+        );
+        let delay = tokio::time::sleep(backup_delay);
+        tokio::pin!(delay);
+        let mut backup_started = false;
+        let mut last_error = None;
+
+        loop {
+            tokio::select! {
+                attempt = attempts.join_next(), if !attempts.is_empty() => {
+                    let Some(attempt) = attempt else { continue; };
+                    let (member, elapsed, result) = attempt.context("smart connector task failed")?;
+                    match result {
+                        Ok(stream) => {
+                            attempts.abort_all();
+                            self.record_smart_handshake_success(
+                                &group.name,
+                                &member,
+                                elapsed,
+                            ).await;
+                            debug!(
+                                group = %group.name,
+                                %member,
+                                handshake_ms = elapsed.as_millis(),
+                                "smart group connector selected"
+                            );
+                            return Ok(self.observe_smart_stream(
+                                stream,
+                                &group.name,
+                                &member,
+                                target_host,
+                                "TCP",
+                            ));
+                        }
+                        Err(error) => {
+                            debug!(group = %group.name, %member, error = %error, "smart connector failed");
+                            self.record_smart_failure(
+                                &group.name,
+                                &member,
+                                target_host,
+                                "TCP",
+                            ).await;
+                            last_error = Some(error);
+                            if let Some(next) = pending.next() {
+                                backup_started = true;
+                                spawn_smart_dial(
+                                    &mut attempts,
+                                    self,
+                                    next,
+                                    target_host,
+                                    target_port,
+                                    chain.clone(),
+                                    group.timeout,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ = &mut delay, if !backup_started => {
+                    backup_started = true;
+                    if let Some(next) = pending.next() {
+                        debug!(group = %group.name, %next, "start smart group backup connector");
+                        spawn_smart_dial(
+                            &mut attempts,
+                            self,
+                            next,
+                            target_host,
+                            target_port,
+                            chain.clone(),
+                            group.timeout,
+                        );
+                    }
+                }
+            }
+
+            if attempts.is_empty() {
+                if let Some(next) = pending.next() {
+                    spawn_smart_dial(
+                        &mut attempts,
+                        self,
+                        next,
+                        target_host,
+                        target_port,
+                        chain.clone(),
+                        group.timeout,
+                    );
+                } else {
+                    return Err(last_error
+                        .unwrap_or_else(|| anyhow::anyhow!("smart group has no usable members")))
+                    .with_context(|| format!("smart group `{}`", group.name));
+                }
+            }
+        }
+    }
+
+    async fn dial_http_smart(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        target_host: &str,
+        target_port: u16,
+        chain: Vec<String>,
+    ) -> Result<HttpDial> {
+        use tokio::task::JoinSet;
+
+        let order = self.smart_dial_order(group, target_host, "TCP").await;
+        let mut pending = order.into_iter();
+        let primary = pending
+            .next()
+            .with_context(|| format!("smart group `{}` has no members", group.name))?;
+        let backup_delay = self.smart_backup_delay(group, &primary).await;
+        let mut attempts = JoinSet::new();
+        spawn_smart_http_dial(
+            &mut attempts,
+            self,
+            primary,
+            target_host,
+            target_port,
+            chain.clone(),
+            group.timeout,
+        );
+        let delay = tokio::time::sleep(backup_delay);
+        tokio::pin!(delay);
+        let mut backup_started = false;
+        let mut last_error = None;
+
+        loop {
+            tokio::select! {
+                attempt = attempts.join_next(), if !attempts.is_empty() => {
+                    let Some(attempt) = attempt else { continue; };
+                    let (member, elapsed, result) =
+                        attempt.context("smart HTTP connector task failed")?;
+                    match result {
+                        Ok(mut dial) => {
+                            attempts.abort_all();
+                            self.record_smart_handshake_success(
+                                &group.name,
+                                &member,
+                                elapsed,
+                            ).await;
+                            dial.stream = self.observe_smart_stream(
+                                dial.stream,
+                                &group.name,
+                                &member,
+                                target_host,
+                                "TCP",
+                            );
+                            return Ok(dial);
+                        }
+                        Err(error) => {
+                            self.record_smart_failure(
+                                &group.name,
+                                &member,
+                                target_host,
+                                "TCP",
+                            ).await;
+                            last_error = Some(error);
+                            if let Some(next) = pending.next() {
+                                backup_started = true;
+                                spawn_smart_http_dial(
+                                    &mut attempts,
+                                    self,
+                                    next,
+                                    target_host,
+                                    target_port,
+                                    chain.clone(),
+                                    group.timeout,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ = &mut delay, if !backup_started => {
+                    backup_started = true;
+                    if let Some(next) = pending.next() {
+                        spawn_smart_http_dial(
+                            &mut attempts,
+                            self,
+                            next,
+                            target_host,
+                            target_port,
+                            chain.clone(),
+                            group.timeout,
+                        );
+                    }
+                }
+            }
+
+            if attempts.is_empty() {
+                if let Some(next) = pending.next() {
+                    spawn_smart_http_dial(
+                        &mut attempts,
+                        self,
+                        next,
+                        target_host,
+                        target_port,
+                        chain.clone(),
+                        group.timeout,
+                    );
+                } else {
+                    return Err(last_error
+                        .unwrap_or_else(|| anyhow::anyhow!("smart group has no usable members")))
+                    .with_context(|| format!("smart group `{}`", group.name));
+                }
+            }
+        }
+    }
+
+    async fn record_smart_handshake_success(&self, group: &str, member: &str, elapsed: Duration) {
+        let now = Instant::now();
+        let mut state = self.state.write().await;
+        let health = state.health.entry(health_key(group, member)).or_default();
+        health.alive = true;
+        health.checked_at = Some(now);
+        health.handshake_ms = Some(ewma(
+            health.handshake_ms,
+            elapsed.as_secs_f64() * 1_000.0,
+            0.2,
+        ));
+        health.use_score = health.decayed_use_score(now) + 1.0;
+        health.use_score_updated_at = Some(now);
+        state
+            .smart_last_selected
+            .insert(group.to_string(), member.to_string());
+    }
+
+    pub(crate) async fn record_smart_first_rx(
+        &self,
+        group: &str,
+        member: &str,
+        target_host: &str,
+        protocol: &str,
+        delay: Duration,
+    ) {
+        let now = Instant::now();
+        let delay_ms = delay.as_secs_f64() * 1_000.0;
+        let mut state = self.state.write().await;
+        let health = state.health.entry(health_key(group, member)).or_default();
+        health.alive = true;
+        health.fail_streak = 0;
+        health.checked_at = Some(now);
+        health.first_data_delay_ms = Some(ewma(health.first_data_delay_ms, delay_ms, 0.2));
+        health.packet_loss_avg *= 0.5;
+        if protocol.eq_ignore_ascii_case("UDP") {
+            health.use_score = health.decayed_use_score(now) + 1.0;
+            health.use_score_updated_at = Some(now);
+            state
+                .smart_last_selected
+                .insert(group.to_string(), member.to_string());
+        }
+        state.smart_sites.insert(
+            smart_site_key(group, target_host, protocol),
+            SmartSiteRecord {
+                member: member.to_string(),
+                success: true,
+                delay_ms: Some(delay.as_millis().min(u128::from(u64::MAX)) as u64),
+                recorded_at: now,
+            },
+        );
+    }
+
+    pub(crate) async fn record_smart_failure(
+        &self,
+        group: &str,
+        member: &str,
+        target_host: &str,
+        protocol: &str,
+    ) {
+        let now = Instant::now();
+        let mut state = self.state.write().await;
+        let health = state.health.entry(health_key(group, member)).or_default();
+        health.alive = false;
+        health.fail_streak = health.fail_streak.saturating_add(1);
+        health.checked_at = Some(now);
+        if health.first_data_delay_ms.is_none() {
+            health.first_data_delay_ms = Some(10_000.0);
+        }
+        let failure_weight =
+            (0.2 * 2_f64.powi((health.fail_streak.saturating_sub(1)).min(2) as i32)).min(0.8);
+        health.packet_loss_avg += (1.0 - health.packet_loss_avg) * failure_weight;
+        state.smart_sites.insert(
+            smart_site_key(group, target_host, protocol),
+            SmartSiteRecord {
+                member: member.to_string(),
+                success: false,
+                delay_ms: None,
+                recorded_at: now,
+            },
+        );
+    }
+
+    fn observe_smart_stream(
+        self: &Arc<Self>,
+        stream: AnyStream,
+        group: &str,
+        member: &str,
+        target_host: &str,
+        protocol: &'static str,
+    ) -> AnyStream {
+        AnyStream::new(SmartObservedStream {
+            inner: stream,
+            engine: Arc::downgrade(self),
+            group: group.to_string(),
+            member: member.to_string(),
+            target_host: target_host.to_string(),
+            protocol,
+            connected_at: Instant::now(),
+            first_write_at: None,
+            feedback_reported: false,
+        })
     }
 
     async fn pick_select_or_heuristic(&self, group: &GroupDef) -> Result<String> {
@@ -845,6 +1685,44 @@ impl PolicyEngine {
             .collect()
     }
 
+    async fn smart_probe_members(&self, group: &GroupDef) -> Vec<String> {
+        if group.members.len() < 13 {
+            return group.members.clone();
+        }
+        let now = Instant::now();
+        let state = self.state.read().await;
+        let mut ranked = group
+            .members
+            .iter()
+            .map(|member| {
+                let health = state.health.get(&health_key(&group.name, member));
+                let attention = match health {
+                    Some(health) if !health.alive || health.fail_streak > 0 => 0_u8,
+                    None => 1,
+                    Some(health) if health.rtt_ms.is_none() => 1,
+                    Some(_) => 2,
+                };
+                let stale_seconds = health
+                    .and_then(|health| health.checked_at)
+                    .map_or(u64::MAX, |checked| now.duration_since(checked).as_secs());
+                let use_score = health.map_or(0.0, |health| health.decayed_use_score(now));
+                (member.clone(), attention, stale_seconds, use_score)
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by(|left, right| {
+            left.1
+                .cmp(&right.1)
+                .then_with(|| right.2.cmp(&left.2))
+                .then_with(|| right.3.total_cmp(&left.3))
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        ranked
+            .into_iter()
+            .take(12)
+            .map(|(member, _, _, _)| member)
+            .collect()
+    }
+
     /// Fire-and-forget health probes (parallel, capped). Never blocks dial path
     /// unless `evaluate_before_use` is set (caller awaits `run_probes_parallel`).
     fn kick_background_probes(self: &Arc<Self>, group: &GroupDef) {
@@ -875,7 +1753,12 @@ impl PolicyEngine {
         use tokio::task::JoinSet;
         let mut set = JoinSet::new();
         const MAX_INFLIGHT: usize = 4;
-        let mut iter = group.members.iter().cloned();
+        let members = if group.kind == GroupKind::Smart {
+            self.smart_probe_members(group).await
+        } else {
+            group.members.clone()
+        };
+        let mut iter = members.into_iter();
         // seed
         for _ in 0..MAX_INFLIGHT {
             if let Some(m) = iter.next() {
@@ -898,7 +1781,9 @@ impl PolicyEngine {
         let mut st = self.state.write().await;
         st.last_eval.insert(group.name.clone(), Instant::now());
         drop(st);
-        if let Some(w) = self.url_test_dial_order(group).await.first().cloned() {
+        if group.kind == GroupKind::UrlTest
+            && let Some(w) = self.url_test_dial_order(group).await.first().cloned()
+        {
             let mut st = self.state.write().await;
             st.url_test_winner.insert(group.name.clone(), w);
         }
@@ -976,6 +1861,198 @@ impl PolicyEngine {
         h.alive = false;
         h.fail_streak = h.fail_streak.saturating_add(1);
         h.checked_at = Some(Instant::now());
+    }
+}
+
+type SmartDialOutcome = (String, Duration, Result<AnyStream>);
+type SmartHttpDialOutcome = (String, Duration, Result<HttpDial>);
+
+fn spawn_smart_dial(
+    attempts: &mut tokio::task::JoinSet<SmartDialOutcome>,
+    engine: &Arc<PolicyEngine>,
+    member: String,
+    target_host: &str,
+    target_port: u16,
+    chain: Vec<String>,
+    attempt_timeout: Duration,
+) {
+    let engine = Arc::clone(engine);
+    let target_host = target_host.to_string();
+    attempts.spawn(async move {
+        let started = Instant::now();
+        let result = timeout(
+            attempt_timeout,
+            engine.dial_inner(&member, &target_host, target_port, chain),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("smart connector timed out after {attempt_timeout:?}"))
+        .and_then(|result| result);
+        (member, started.elapsed(), result)
+    });
+}
+
+fn spawn_smart_http_dial(
+    attempts: &mut tokio::task::JoinSet<SmartHttpDialOutcome>,
+    engine: &Arc<PolicyEngine>,
+    member: String,
+    target_host: &str,
+    target_port: u16,
+    chain: Vec<String>,
+    attempt_timeout: Duration,
+) {
+    let engine = Arc::clone(engine);
+    let target_host = target_host.to_string();
+    attempts.spawn(async move {
+        let started = Instant::now();
+        let result = match engine.table.find_leaf(&member).cloned() {
+            Some(leaf) => timeout(
+                attempt_timeout,
+                engine.dial_http_leaf(&member, &leaf, &target_host, target_port, chain),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("smart HTTP connector timed out after {attempt_timeout:?}")
+            })
+            .and_then(|result| result),
+            None => Err(anyhow::anyhow!(
+                "smart group member `{member}` is not a leaf policy"
+            )),
+        };
+        (member, started.elapsed(), result)
+    });
+}
+
+fn push_unique_member(members: &mut Vec<String>, member: String) {
+    if !members
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&member))
+    {
+        members.push(member);
+    }
+}
+
+fn smart_site_key(group: &str, target_host: &str, protocol: &str) -> String {
+    format!(
+        "{}\0{}\0{}",
+        group.to_ascii_lowercase(),
+        protocol.to_ascii_uppercase(),
+        target_host.to_ascii_lowercase()
+    )
+}
+
+fn ewma(previous: Option<f64>, sample: f64, alpha: f64) -> f64 {
+    previous.map_or(sample, |previous| previous * (1.0 - alpha) + sample * alpha)
+}
+
+fn round_metric(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+struct SmartObservedStream {
+    inner: AnyStream,
+    engine: std::sync::Weak<PolicyEngine>,
+    group: String,
+    member: String,
+    target_host: String,
+    protocol: &'static str,
+    connected_at: Instant,
+    first_write_at: Option<Instant>,
+    feedback_reported: bool,
+}
+
+impl SmartObservedStream {
+    fn report_success(&mut self) {
+        if self.feedback_reported {
+            return;
+        }
+        self.feedback_reported = true;
+        let delay = self.first_write_at.unwrap_or(self.connected_at).elapsed();
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        let group = self.group.clone();
+        let member = self.member.clone();
+        let target_host = self.target_host.clone();
+        let protocol = self.protocol;
+        tokio::spawn(async move {
+            engine
+                .record_smart_first_rx(&group, &member, &target_host, protocol, delay)
+                .await;
+        });
+    }
+
+    fn report_failure(&mut self) {
+        if self.feedback_reported {
+            return;
+        }
+        self.feedback_reported = true;
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        let group = self.group.clone();
+        let member = self.member.clone();
+        let target_host = self.target_host.clone();
+        let protocol = self.protocol;
+        tokio::spawn(async move {
+            engine
+                .record_smart_failure(&group, &member, &target_host, protocol)
+                .await;
+        });
+    }
+}
+
+impl AsyncRead for SmartObservedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let filled_before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > filled_before {
+                    self.report_success();
+                } else if self.first_write_at.is_some() {
+                    self.report_failure();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                self.report_failure();
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncWrite for SmartObservedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                if written > 0 && self.first_write_at.is_none() {
+                    self.first_write_at = Some(Instant::now());
+                }
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Err(error)) => {
+                self.report_failure();
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -1258,6 +2335,39 @@ mod tests {
         (port, task)
     }
 
+    async fn start_http_forward_proxy() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0u8; 1024];
+                let read = client.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "HTTP client closed before request headers");
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(request.starts_with(b"GET http://origin.test/ HTTP/1.1\r\n"));
+            client
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        (port, task)
+    }
+
+    async fn suppress_background_probe(engine: &PolicyEngine, group: &str) {
+        engine
+            .state
+            .write()
+            .await
+            .last_eval
+            .insert(group.to_string(), Instant::now());
+    }
+
     #[test]
     fn rtt_order() {
         let members = vec![
@@ -1278,6 +2388,143 @@ mod tests {
         let i1 = sticky_index("example.com", 3);
         let i2 = sticky_index("example.com", 3);
         assert_eq!(i1, i2);
+    }
+
+    #[test]
+    fn smart_score_combines_first_data_loss_and_priority() {
+        let health = MemberHealth {
+            first_data_delay_ms: Some(100.0),
+            packet_loss_avg: 0.1,
+            ..Default::default()
+        };
+        assert_eq!(health.smart_score(1.0), Some(600.0));
+        assert_eq!(health.smart_score(0.5), Some(300.0));
+        assert_eq!(health.smart_score(0.0), Some(1.0));
+        assert_eq!(MemberHealth::default().smart_score(1.0), None);
+    }
+
+    #[tokio::test]
+    async fn smart_zero_priority_is_always_first() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B, policy-priority="^B$:0"
+"#,
+        );
+        let group = engine.table().find_group("Adaptive").unwrap();
+        engine.prepare_smart_group(group).await;
+
+        let order = engine.smart_dial_order(group, "example.com", "TCP").await;
+        assert_eq!(order.first().map(String::as_str), Some("B"));
+    }
+
+    #[tokio::test]
+    async fn smart_regular_probe_wave_is_sparse_for_large_groups() {
+        let mut source = String::from("[Proxy]\n");
+        let mut members = Vec::new();
+        for index in 0..16 {
+            let member = format!("P{index:02}");
+            source.push_str(&format!("{member} = http, 127.0.0.1, {}\n", 8100 + index));
+            members.push(member);
+        }
+        source.push_str("[Proxy Group]\nAdaptive = smart");
+        for member in &members {
+            source.push_str(", ");
+            source.push_str(member);
+        }
+        source.push('\n');
+        let engine = engine_from_profile(&source);
+        let group = engine.table().find_group("Adaptive").unwrap();
+
+        let probed = engine.smart_probe_members(group).await;
+        assert_eq!(probed.len(), 12);
+        assert!(probed.iter().all(|member| members.contains(member)));
+    }
+
+    #[tokio::test]
+    async fn smart_tcp_falls_back_and_reports_real_traffic() {
+        let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let target_task = tokio::spawn(async move {
+            let (mut stream, _) = target.accept().await.unwrap();
+            let mut payload = [0u8; 4];
+            stream.read_exact(&mut payload).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+        });
+        let (proxy_port, proxy_task) = start_http_connect_proxy().await;
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Bad = http, 127.0.0.1, 1
+Good = http, 127.0.0.1, {proxy_port}
+[Proxy Group]
+Adaptive = smart, Bad, Good, timeout=1
+"#
+        ));
+        suppress_background_probe(&engine, "Adaptive").await;
+
+        let mut stream = engine
+            .dial("Adaptive", "127.0.0.1", target_port)
+            .await
+            .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut response = [0u8; 4];
+        stream.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"ping");
+        tokio::task::yield_now().await;
+
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let report = engine.smart_group_report(group).await.unwrap();
+        assert_eq!(report.last_selected.as_deref(), Some("Good"));
+        assert_eq!(report.site_records, 1);
+        let good = report
+            .members
+            .iter()
+            .find(|member| member.member == "Good")
+            .unwrap();
+        assert!(good.first_data_delay_ms.is_some());
+        assert!(good.handshake_ms.is_some());
+
+        drop(stream);
+        target_task.abort();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn smart_http_forward_falls_back_and_observes_response() {
+        let (proxy_port, proxy_task) = start_http_forward_proxy().await;
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Bad = http, 127.0.0.1, 1
+Good = http, 127.0.0.1, {proxy_port}
+[Proxy Group]
+Adaptive = smart, Bad, Good, timeout=1
+"#
+        ));
+        suppress_background_probe(&engine, "Adaptive").await;
+
+        let mut dial = engine
+            .dial_http("Adaptive", "origin.test", 80)
+            .await
+            .unwrap();
+        assert!(dial.forward.is_some());
+        dial.stream
+            .write_all(b"GET http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\n\r\n")
+            .await
+            .unwrap();
+        read_http_status_line(&mut dial.stream).await.unwrap();
+        tokio::task::yield_now().await;
+
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let report = engine.smart_group_report(group).await.unwrap();
+        assert_eq!(report.last_selected.as_deref(), Some("Good"));
+        assert_eq!(report.site_records, 1);
+
+        proxy_task.abort();
     }
 
     #[test]
@@ -1610,9 +2857,9 @@ G = select, DIRECT, REJECT
         );
         engine.select_member("G", "REJECT").await.unwrap();
 
-        let (name, leaf) = engine.resolve_udp_leaf("G", "example.com").await.unwrap();
-        assert_eq!(name, "REJECT");
-        assert!(matches!(leaf.outbound, Outbound::Reject));
+        let resolved = engine.resolve_udp_leaf("G", "example.com").await.unwrap();
+        assert_eq!(resolved.leaf_name, "REJECT");
+        assert!(matches!(resolved.leaf.outbound, Outbound::Reject));
     }
 
     #[tokio::test]

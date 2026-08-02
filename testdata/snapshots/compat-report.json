@@ -5,8 +5,8 @@
   "summary": {
     "total": 24,
     "active": 7,
-    "partial": 6,
-    "parse_only": 8,
+    "partial": 7,
+    "parse_only": 7,
     "unsupported": 3
   },
   "capabilities": [
@@ -151,8 +151,8 @@
     {
       "category": "group",
       "name": "smart",
-      "status": "parse-only",
-      "reason": "advanced group currently degrades to its default or first member",
+      "status": "partial",
+      "reason": "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, and sparse probes are implemented without persistent runtime history",
       "subject": "Adaptive",
       "source": "<string>",
       "line": 15

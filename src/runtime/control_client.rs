@@ -207,20 +207,53 @@ pub struct ControlReload {
     pub rules: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlGroup {
     pub name: String,
     pub kind: String,
     pub members: Vec<String>,
     pub selected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart: Option<ControlSmartGroup>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlGroups {
     pub schema_version: u32,
     pub ok: bool,
     pub revision: u64,
     pub groups: Vec<ControlGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSmartGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_selected: Option<String>,
+    pub site_records: usize,
+    pub members: Vec<ControlSmartMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSmartMember {
+    pub member: String,
+    pub priority_adjustment: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_data_delay_ms: Option<f64>,
+    pub packet_loss_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_site_delay_ms: Option<u64>,
+    pub use_score: f64,
+    pub alive: bool,
+    pub fail_streak: u32,
+    pub usage: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

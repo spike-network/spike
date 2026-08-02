@@ -126,6 +126,14 @@ pub struct EffectiveGroup {
     pub persistent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_url: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub policy_priority: Vec<EffectiveSmartPriority>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectiveSmartPriority {
+    pub pattern: String,
+    pub adjustment: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -461,9 +469,11 @@ fn effective_groups(
                 .find(|(name, _)| name.eq_ignore_ascii_case(&group.name))
                 .map(|(_, member)| member.clone());
             let selected_member = match group.kind {
-                GroupKind::Select | GroupKind::Other | GroupKind::UrlTest => override_member
-                    .or_else(|| group.default_member.clone())
-                    .or_else(|| group.members.first().cloned()),
+                GroupKind::Select | GroupKind::Other | GroupKind::UrlTest | GroupKind::Smart => {
+                    override_member
+                        .or_else(|| group.default_member.clone())
+                        .or_else(|| group.members.first().cloned())
+                }
                 GroupKind::Fallback | GroupKind::LoadBalance => group.members.first().cloned(),
             };
             EffectiveGroup {
@@ -477,6 +487,14 @@ fn effective_groups(
                 evaluate_before_use: group.evaluate_before_use,
                 persistent: group.persistent,
                 test_url: group.test_url.as_deref().map(redact_if_url),
+                policy_priority: group
+                    .smart_priorities
+                    .iter()
+                    .map(|rule| EffectiveSmartPriority {
+                        pattern: rule.pattern.clone(),
+                        adjustment: rule.adjustment,
+                    })
+                    .collect(),
             }
         })
         .collect();
@@ -660,6 +678,7 @@ fn group_kind_name(kind: GroupKind) -> &'static str {
         GroupKind::UrlTest => "url-test",
         GroupKind::Fallback => "fallback",
         GroupKind::LoadBalance => "load-balance",
+        GroupKind::Smart => "smart",
         GroupKind::Other => "other",
     }
 }
