@@ -59,6 +59,10 @@ pub struct LeafPolicy {
     pub outbound: Outbound,
     /// Dial the proxy server via this policy name first (Surge `underlying-proxy`).
     pub underlying: Option<String>,
+    /// Optional per-policy probe URL (`test-url`).
+    pub test_url: Option<String>,
+    /// Optional per-policy probe timeout (`test-timeout`).
+    pub test_timeout: Option<Duration>,
 }
 
 impl From<Outbound> for LeafPolicy {
@@ -66,6 +70,8 @@ impl From<Outbound> for LeafPolicy {
         Self {
             outbound,
             underlying: None,
+            test_url: None,
+            test_timeout: None,
         }
     }
 }
@@ -517,10 +523,20 @@ pub fn leaf_from_proxy_body(body: &str) -> Result<LeafPolicy> {
         .find(|(k, _)| k.eq_ignore_ascii_case("underlying-proxy"))
         .map(|(_, v)| v.trim().trim_matches('"').to_string())
         .filter(|s| !s.is_empty());
+    let test_url = param_str(&p, "test-url").filter(|value| !value.is_empty());
+    let test_timeout = match param_str(&p, "test-timeout") {
+        Some(value) => Some(
+            crate::runtime::general::parse_duration_secs(&value)
+                .with_context(|| format!("invalid test-timeout `{value}`"))?,
+        ),
+        None => None,
+    };
     let outbound = outbound_from_parsed(&p)?;
     Ok(LeafPolicy {
         outbound,
         underlying,
+        test_url,
+        test_timeout,
     })
 }
 
@@ -907,6 +923,26 @@ mod tests {
             }
             _ => panic!("expected ss"),
         }
+    }
+
+    #[test]
+    fn per_policy_probe_settings_are_parsed() {
+        let leaf = leaf_from_proxy_body(
+            "http, 1.2.3.4, 8080, test-url=https://probe.example.test/204, test-timeout=45",
+        )
+        .unwrap();
+        assert_eq!(
+            leaf.test_url.as_deref(),
+            Some("https://probe.example.test/204")
+        );
+        assert_eq!(leaf.test_timeout, Some(Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn invalid_per_policy_probe_timeout_is_rejected() {
+        let error =
+            leaf_from_proxy_body("http, 1.2.3.4, 8080, test-timeout=eventually").unwrap_err();
+        assert!(error.to_string().contains("invalid test-timeout"));
     }
 
     #[test]

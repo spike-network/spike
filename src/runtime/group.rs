@@ -732,19 +732,15 @@ impl PolicyEngine {
                 return Err(e);
             }
         };
-        if leaf.is_reject() {
+        if leaf.outbound.is_reject() {
             self.mark_dead(&group.name, member).await;
             bail!("reject");
         }
 
-        let test_url = group_test_url(group, &self.table.proxy_test_url);
-        // Keep probes snappy so background work does not thrash.
-        let to = group
-            .timeout
-            .min(self.table.test_timeout)
-            .max(Duration::from_secs(2));
+        let test_url = probe_test_url(&leaf, group, &self.table.proxy_test_url);
+        let to = probe_timeout(&leaf, group, self.table.test_timeout);
         let start = Instant::now();
-        let result = timeout(to, probe_outbound(&leaf, &test_url)).await;
+        let result = timeout(to, probe_outbound(&leaf.outbound, test_url)).await;
         match result {
             Ok(Ok(())) => {
                 let rtt = start.elapsed().as_millis() as u64;
@@ -765,12 +761,12 @@ impl PolicyEngine {
         }
     }
 
-    fn resolve_to_leaf(&self, policy: &str, depth: u8) -> Result<Outbound> {
+    fn resolve_to_leaf(&self, policy: &str, depth: u8) -> Result<LeafPolicy> {
         if depth > 16 {
             bail!("too deep resolving `{policy}`");
         }
         if let Some(l) = self.table.find_leaf(policy) {
-            return Ok(l.outbound.clone());
+            return Ok(l.clone());
         }
         if let Some(g) = self.table.find_group(policy) {
             let m = g
@@ -851,8 +847,16 @@ fn health_key(group: &str, member: &str) -> String {
     format!("{group}\\0{member}")
 }
 
-fn group_test_url(group: &GroupDef, global: &str) -> String {
-    group.test_url.clone().unwrap_or_else(|| global.to_string())
+fn probe_test_url<'a>(leaf: &'a LeafPolicy, group: &'a GroupDef, global: &'a str) -> &'a str {
+    leaf.test_url
+        .as_deref()
+        .or(group.test_url.as_deref())
+        .unwrap_or(global)
+}
+
+fn probe_timeout(leaf: &LeafPolicy, group: &GroupDef, global: Duration) -> Duration {
+    leaf.test_timeout
+        .unwrap_or_else(|| group.timeout.max(global))
 }
 
 fn fnv_hash(s: &str) -> u64 {
@@ -1087,6 +1091,56 @@ mod tests {
         assert!(validate_http_status_line("HTTP/1.1 503 Unavailable\r\n").is_err());
         assert!(validate_http_status_line("not http\r\n").is_err());
         assert!(validate_http_status_line("HTTP/1.1 nope\r\n").is_err());
+    }
+
+    #[test]
+    fn per_policy_probe_settings_override_group_and_general_defaults() {
+        let engine = engine_from_profile(
+            r#"
+[General]
+proxy-test-url = http://general.example.test/204
+test-timeout = 2
+[Proxy]
+Leaf = http, 127.0.0.1, 8080, test-url=http://leaf.example.test/204, test-timeout=45
+[Proxy Group]
+G = url-test, Leaf, url=http://group.example.test/204, timeout=5
+"#,
+        );
+        let group = engine.table().find_group("G").unwrap();
+        let leaf = engine.table().find_leaf("Leaf").unwrap();
+        assert_eq!(
+            probe_test_url(leaf, group, &engine.table().proxy_test_url),
+            "http://leaf.example.test/204"
+        );
+        assert_eq!(
+            probe_timeout(leaf, group, engine.table().test_timeout),
+            Duration::from_secs(45)
+        );
+    }
+
+    #[test]
+    fn group_probe_settings_override_general_defaults() {
+        let engine = engine_from_profile(
+            r#"
+[General]
+proxy-test-url = http://general.example.test/204
+test-timeout = 2
+[Proxy]
+Leaf = http, 127.0.0.1, 8080
+[Proxy Group]
+G = url-test, Leaf, url=http://group.example.test/204, timeout=5
+"#,
+        );
+        let group = engine.table().find_group("G").unwrap();
+        let leaf = engine.table().find_leaf("Leaf").unwrap();
+        assert_eq!(
+            probe_test_url(leaf, group, &engine.table().proxy_test_url),
+            "http://group.example.test/204"
+        );
+        assert_eq!(
+            probe_timeout(leaf, group, engine.table().test_timeout),
+            Duration::from_secs(5)
+        );
     }
 
     #[tokio::test]
