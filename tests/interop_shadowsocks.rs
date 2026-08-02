@@ -316,10 +316,40 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
         .await
         .unwrap();
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
-        .await
-        .unwrap_or_else(|_| panic!("{case}: origin response timed out"))
-        .unwrap();
+    let read_result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n")
+            {
+                return Ok::<(), std::io::Error>(());
+            }
+            if response.len() > 1024 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "origin response exceeded 1 MiB",
+                ));
+            }
+            let mut chunk = [0u8; 4096];
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "origin closed before the expected response body",
+                ));
+            }
+            response.extend_from_slice(&chunk[..read]);
+        }
+    })
+    .await;
+    match read_result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => panic!("{case}: {error}: {}", String::from_utf8_lossy(&response)),
+        Err(_) => panic!(
+            "{case}: origin response timed out: {}",
+            String::from_utf8_lossy(&response)
+        ),
+    }
     assert!(
         response.starts_with(b"HTTP/1.1 200 OK\r\n")
             && response
