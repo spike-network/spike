@@ -20,6 +20,8 @@ const PASSWORD: &str = "interop-password";
 const TOKEN: &str = "spike-tuic-v4-token";
 const TUIC_PORT: u16 = 8443;
 const UDP_ECHO_PORT: u16 = 9000;
+const HOP_PORT_A: u16 = 10_000;
+const HOP_PORT_B: u16 = 10_001;
 
 #[derive(Clone, Copy)]
 enum TuicVersion {
@@ -36,12 +38,30 @@ struct SpikeProcess {
 
 impl SpikeProcess {
     async fn start(server_port: u16, version: TuicVersion) -> Self {
+        Self::start_with_options(server_port, version, TOKEN, PASSWORD, true, None).await
+    }
+
+    async fn start_with_options(
+        server_port: u16,
+        version: TuicVersion,
+        token: &str,
+        password: &str,
+        skip_cert_verify: bool,
+        port_hopping: Option<(u16, u16)>,
+    ) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
-        let profile = write_profile(server_port, version);
+        let profile = write_profile(
+            server_port,
+            version,
+            token,
+            password,
+            skip_cert_verify,
+            port_hopping,
+        );
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -168,7 +188,30 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     let spike = SpikeProcess::start(server_port, TuicVersion::V5).await;
     assert_tcp_round_trip(spike.http_port, "TUIC v5").await;
     assert_udp_round_trip(spike.socks_port, udp_echo.port, "TUIC v5").await;
+    assert_tcp_round_trip(spike.http_port, "TUIC v5 fresh session after close").await;
     drop(udp_echo);
+
+    let wrong_auth = SpikeProcess::start_with_options(
+        server_port,
+        TuicVersion::V5,
+        TOKEN,
+        "wrong-password",
+        true,
+        None,
+    )
+    .await;
+    assert_proxy_failure(wrong_auth.http_port, "TUIC v5 wrong password").await;
+
+    let untrusted = SpikeProcess::start_with_options(
+        server_port,
+        TuicVersion::V5,
+        TOKEN,
+        PASSWORD,
+        false,
+        None,
+    )
+    .await;
+    assert_proxy_failure(untrusted.http_port, "TUIC v5 untrusted certificate").await;
 
     let tuic_log = std::fs::read_to_string(tuic.stop().unwrap()).unwrap();
     assert!(
@@ -176,7 +219,11 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
         "{tuic_log}"
     );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert!(origin_log.contains("GET / HTTP/1.1"), "{origin_log}");
+    assert_eq!(
+        origin_log.matches("GET / HTTP/1.1").count(),
+        2,
+        "{origin_log}"
+    );
     network.stop().unwrap();
 }
 
@@ -221,29 +268,7 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
     )
     .unwrap();
 
-    let tuic = DockerService::start(
-        DockerServiceSpec::new(
-            "tuic-v4-server",
-            interop::reference_image("mihomo").unwrap(),
-        )
-        .network(&network)
-        .network_alias(TUIC_HOST)
-        .publish(PublishedPort::udp(TUIC_PORT))
-        .mount_read_only(
-            fixture("mihomo-tuic-v4.yaml"),
-            "/root/.config/mihomo/config.yaml",
-        )
-        .mount_read_only(
-            fixture("trojan-server.crt"),
-            "/root/.config/mihomo/server.crt",
-        )
-        .mount_read_only(
-            fixture("trojan-server.key"),
-            "/root/.config/mihomo/server.key",
-        )
-        .command(["-f", "/root/.config/mihomo/config.yaml"]),
-    )
-    .unwrap();
+    let tuic = start_tuic_v4_service(&network, "tuic-v4-server", &fixture);
     tuic.wait_for_udp(TUIC_PORT, Duration::from_secs(30))
         .unwrap();
 
@@ -257,16 +282,118 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
         "TUIC v4 token",
     )
     .await;
+    assert_tcp_round_trip(spike.http_port, "TUIC v4 fresh session after close").await;
+
+    let wrong_auth = SpikeProcess::start_with_options(
+        server_port,
+        TuicVersion::V4,
+        "wrong-token",
+        PASSWORD,
+        true,
+        None,
+    )
+    .await;
+    assert_proxy_failure(wrong_auth.http_port, "TUIC v4 wrong token").await;
+
+    let untrusted = SpikeProcess::start_with_options(
+        server_port,
+        TuicVersion::V4,
+        TOKEN,
+        PASSWORD,
+        false,
+        None,
+    )
+    .await;
+    assert_proxy_failure(untrusted.http_port, "TUIC v4 untrusted certificate").await;
+
+    let relay = DockerService::start(
+        DockerServiceSpec::new(
+            "tuic-v4-port-hopping",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::udp(HOP_PORT_A))
+        .publish(PublishedPort::udp(HOP_PORT_B))
+        .command([
+            "-D",
+            "-L",
+            "udp://:10000/tuic.test:8443",
+            "-L",
+            "udp://:10001/tuic.test:8443",
+        ]),
+    )
+    .unwrap();
+    for port in [HOP_PORT_A, HOP_PORT_B] {
+        relay.wait_for_udp(port, Duration::from_secs(20)).unwrap();
+    }
+    let hop_a = relay.host_port(PublishedPort::udp(HOP_PORT_A)).unwrap();
+    let hop_b = relay.host_port(PublishedPort::udp(HOP_PORT_B)).unwrap();
+    let hopping = SpikeProcess::start_with_options(
+        hop_a,
+        TuicVersion::V4,
+        TOKEN,
+        PASSWORD,
+        true,
+        Some((hop_a, hop_b)),
+    )
+    .await;
+    assert_port_hopping_round_trip(hopping.http_port).await;
 
     let tuic_log = std::fs::read_to_string(tuic.stop().unwrap()).unwrap();
     assert!(
         tuic_log.contains("metacubex/mihomo:v1.19.28@sha256:"),
         "{tuic_log}"
     );
+
+    let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
+    assert!(
+        relay_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{relay_log}"
+    );
+    for service in ["service-0", "service-1"] {
+        assert!(
+            relay_log.lines().any(|line| {
+                line.contains("\"client\":") && line.contains(&format!("\"service\":\"{service}\""))
+            }),
+            "port hopping did not send traffic through {service}: {relay_log}"
+        );
+    }
+
     udp_origin.stop().unwrap();
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert!(origin_log.contains("GET / HTTP/1.1"), "{origin_log}");
+    assert_eq!(
+        origin_log.matches("GET / HTTP/1.1").count(),
+        4,
+        "{origin_log}"
+    );
     network.stop().unwrap();
+}
+
+fn start_tuic_v4_service(
+    network: &DockerNetwork,
+    name: &str,
+    fixture: &impl Fn(&str) -> PathBuf,
+) -> DockerService {
+    DockerService::start(
+        DockerServiceSpec::new(name, interop::reference_image("mihomo").unwrap())
+            .network(network)
+            .network_alias(TUIC_HOST)
+            .publish(PublishedPort::udp(TUIC_PORT))
+            .mount_read_only(
+                fixture("mihomo-tuic-v4.yaml"),
+                "/root/.config/mihomo/config.yaml",
+            )
+            .mount_read_only(
+                fixture("trojan-server.crt"),
+                "/root/.config/mihomo/server.crt",
+            )
+            .mount_read_only(
+                fixture("trojan-server.key"),
+                "/root/.config/mihomo/server.key",
+            )
+            .command(["-f", "/root/.config/mihomo/config.yaml"]),
+    )
+    .unwrap()
 }
 
 fn reserve_tcp_port() -> u16 {
@@ -277,7 +404,14 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
-fn write_profile(server_port: u16, version: TuicVersion) -> PathBuf {
+fn write_profile(
+    server_port: u16,
+    version: TuicVersion,
+    token: &str,
+    password: &str,
+    skip_cert_verify: bool,
+    port_hopping: Option<(u16, u16)>,
+) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-tuic-{}-{}.conf",
         std::process::id(),
@@ -286,14 +420,17 @@ fn write_profile(server_port: u16, version: TuicVersion) -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
+    let hopping = port_hopping.map_or_else(String::new, |(first, second)| {
+        format!(", port-hopping={first};{second}, port-hopping-interval=1")
+    });
     let proxy = match version {
         TuicVersion::V4 => format!(
-            "Reference = tuic, 127.0.0.1, {server_port}, token={TOKEN}, \
-             sni={TUIC_HOST}, skip-cert-verify=true"
+            "Reference = tuic, 127.0.0.1, {server_port}, token={token}, \
+             sni={TUIC_HOST}, skip-cert-verify={skip_cert_verify}{hopping}"
         ),
         TuicVersion::V5 => format!(
-            "Reference = tuic-v5, 127.0.0.1, {server_port}, uuid={TUIC_UUID}, password={PASSWORD}, \
-             sni={TUIC_HOST}, skip-cert-verify=true"
+            "Reference = tuic-v5, 127.0.0.1, {server_port}, uuid={TUIC_UUID}, password={password}, \
+             sni={TUIC_HOST}, skip-cert-verify={skip_cert_verify}{hopping}"
         ),
     };
     std::fs::write(
@@ -337,6 +474,103 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
         "{case}: {}",
         String::from_utf8_lossy(&response)
     );
+}
+
+async fn assert_port_hopping_round_trip(spike_port: u16) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_http_head(&mut stream).await;
+    assert!(
+        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+        "port hopping: {}",
+        String::from_utf8_lossy(&head)
+    );
+
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    read_origin_response(&mut stream, "TUIC hopping before rotation").await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    read_origin_response(&mut stream, "TUIC hopping after rotation").await;
+}
+
+async fn read_origin_response(stream: &mut TcpStream, case: &str) {
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut chunk = [0_u8; 4096];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "{case}: origin closed before the response body");
+            response.extend_from_slice(&chunk[..read]);
+            if response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case}: origin response timed out"));
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "{case}: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+async fn assert_proxy_failure(spike_port: u16, case: &str) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_http_head(&mut stream).await;
+    if !head.starts_with(b"HTTP/1.1 200 Connection Established\r\n") {
+        return;
+    }
+
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    response.extend_from_slice(&chunk[..read]);
+                    assert!(
+                        !response
+                            .windows(b"spike-interop\n".len())
+                            .any(|window| window == b"spike-interop\n"),
+                        "{case}: rejected TUIC policy reached the origin"
+                    );
+                }
+            }
+        }
+    })
+    .await;
 }
 
 async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {

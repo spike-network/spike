@@ -431,7 +431,7 @@ jobs:
           retention-days: 7
 
   tuic:
-    name: TUIC v4/v5 QUIC TCP/UDP
+    name: TUIC v4/v5 TCP/UDP/failures/hopping
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
