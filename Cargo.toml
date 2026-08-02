@@ -23,6 +23,7 @@ interop-vmess = ["interop-tests"]
 interop-hysteria2 = ["interop-tests"]
 interop-tuic = ["interop-tests"]
 interop-anytls = ["interop-tests"]
+interop-snell = ["interop-tests"]
 
 [dependencies]
 anyhow = "1"

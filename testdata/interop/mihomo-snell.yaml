@@ -1,0 +1,25 @@
+mode: direct
+log-level: debug
+ipv6: false
+listeners:
+  - name: snell-v4
+    type: snell
+    port: 8388
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 4
+  - name: snell-v5
+    type: snell
+    port: 8389
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 5
+  - name: snell-v4-http-obfs
+    type: snell
+    port: 8390
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 4
+    obfs-opts:
+      mode: http
+      host: snell.example
