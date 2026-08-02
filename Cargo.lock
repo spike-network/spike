@@ -1984,6 +1984,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "directories",
+ "futures-util",
  "h2",
  "h3",
  "h3-quinn",

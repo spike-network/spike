@@ -1,6 +1,7 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
 use crate::runtime::control::{self, ControlPlane, RuntimeSnapshot, TransparentControl};
+use crate::runtime::events::{RuntimeEventLayer, RuntimeEventLog};
 use crate::runtime::gateway::GatewayRuntimeConfig;
 use crate::runtime::inbound;
 use crate::runtime::linux_route::LinuxRouteManager;
@@ -27,6 +28,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
 use tracing::{Instrument, error, info};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LogFormat {
@@ -190,23 +193,29 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     )
     .await?;
 
+    let events = RuntimeEventLog::new(2_000);
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(snap.general.loglevel.env_filter()));
     match opts.log_format {
         LogFormat::Text => {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_target(false)
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(RuntimeEventLayer::new(Arc::clone(&events)))
+                .with(tracing_subscriber::fmt::layer().with_target(false))
                 .try_init();
         }
         LogFormat::Json => {
-            let _ = tracing_subscriber::fmt()
-                .json()
-                .flatten_event(true)
-                .with_current_span(true)
-                .with_span_list(false)
-                .with_env_filter(filter)
-                .with_target(false)
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(RuntimeEventLayer::new(Arc::clone(&events)))
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .json()
+                        .flatten_event(true)
+                        .with_current_span(true)
+                        .with_span_list(false)
+                        .with_target(false),
+                )
                 .try_init();
         }
     }
@@ -267,7 +276,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.socks_port,
         opts.api_port,
     );
-    let conn_log = ConnectionLog::new(200);
+    let conn_log = ConnectionLog::new_with_events(200, Arc::clone(&events));
     let state = Arc::new(ArcSwap::from(snap));
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
     let mut tun_runtime = opts
@@ -362,8 +371,16 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.profile.clone(),
         opts.directories.clone(),
         selection_store,
+        Arc::clone(&events),
         TransparentControl::new(linux_routes, linux_tproxy, gateway_config),
     ));
+    events.publish(
+        "runtime.started",
+        serde_json::json!({
+            "revision": plane.current().revision,
+            "profile": opts.profile.display().to_string(),
+        }),
+    );
 
     {
         let plane_refresh = Arc::clone(&plane);

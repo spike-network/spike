@@ -1,6 +1,7 @@
 //! In-process connection log for observability.
 
 use crate::runtime::ControlConnection;
+use crate::runtime::events::RuntimeEventLog;
 use anyhow::{Result, bail};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -82,10 +83,20 @@ pub struct ConnectionLog {
     next_id: AtomicU64,
     state: RwLock<ConnectionState>,
     max_recent: usize,
+    events: Option<Arc<RuntimeEventLog>>,
 }
 
 impl ConnectionLog {
+    #[cfg(test)]
     pub fn new(max_recent: usize) -> Arc<Self> {
+        Self::new_inner(max_recent, None)
+    }
+
+    pub(crate) fn new_with_events(max_recent: usize, events: Arc<RuntimeEventLog>) -> Arc<Self> {
+        Self::new_inner(max_recent, Some(events))
+    }
+
+    fn new_inner(max_recent: usize, events: Option<Arc<RuntimeEventLog>>) -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             state: RwLock::new(ConnectionState {
@@ -94,6 +105,7 @@ impl ConnectionLog {
                 recent: VecDeque::with_capacity(max_recent.min(256)),
             }),
             max_recent: max_recent.max(16),
+            events,
         })
     }
 
@@ -114,10 +126,10 @@ impl ConnectionLog {
         let mut state = self.state.write().await;
         state.live.push(LiveConn {
             id,
-            peer,
-            host,
+            peer: peer.clone(),
+            host: host.clone(),
             port,
-            policy,
+            policy: policy.clone(),
             kind: kind.to_string(),
             started: Instant::now(),
             started_unix_ms,
@@ -125,6 +137,21 @@ impl ConnectionLog {
             kill_requested: false,
         });
         state.sequence = state.sequence.saturating_add(1);
+        drop(state);
+        if let Some(events) = &self.events {
+            events.publish(
+                "connection.started",
+                serde_json::json!({
+                    "id": id,
+                    "peer": peer,
+                    "host": host,
+                    "port": port,
+                    "policy": policy,
+                    "kind": kind,
+                    "started_unix_ms": started_unix_ms,
+                }),
+            );
+        }
         TrackedConnection {
             id,
             cancellation: receiver,
@@ -153,11 +180,15 @@ impl ConnectionLog {
                 duration_ms: Some(connection.started.elapsed().as_millis()),
                 kill_requested: connection.kill_requested,
             };
-            state.recent.push_front(record);
+            state.recent.push_front(record.clone());
             while state.recent.len() > self.max_recent {
                 state.recent.pop_back();
             }
             state.sequence = state.sequence.saturating_add(1);
+            drop(state);
+            if let Some(events) = &self.events {
+                events.publish("connection.finished", &record);
+            }
         }
     }
 
@@ -170,6 +201,9 @@ impl ConnectionLog {
             connection.kill_requested = true;
             connection.cancellation.send_replace(true);
             state.sequence = state.sequence.saturating_add(1);
+            if let Some(events) = &self.events {
+                events.publish("connection.kill-requested", serde_json::json!({ "id": id }));
+            }
             return KillConnectionStatus::Requested;
         }
         if state

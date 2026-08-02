@@ -1,0 +1,384 @@
+//! Bounded runtime event journal and tracing capture for the control API.
+
+use crate::runtime::{
+    CONTROL_EVENT_SCHEMA_VERSION, ControlEvent, ControlEvents, ControlLogEntry, ControlLogs,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Debug;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Id, Subscriber};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::registry::LookupSpan;
+
+const MAX_LOG_FIELDS: usize = 64;
+const MAX_LOG_VALUE_BYTES: usize = 2048;
+const MAX_LOG_MESSAGE_BYTES: usize = 4096;
+
+#[derive(Debug)]
+struct EventState {
+    sequence: u64,
+    recent: VecDeque<ControlEvent>,
+}
+
+#[derive(Debug)]
+pub(crate) struct RuntimeEventLog {
+    state: Mutex<EventState>,
+    sender: broadcast::Sender<ControlEvent>,
+    max_recent: usize,
+}
+
+impl RuntimeEventLog {
+    pub(crate) fn new(max_recent: usize) -> Arc<Self> {
+        let max_recent = max_recent.max(64);
+        let (sender, _) = broadcast::channel(max_recent.min(4096));
+        Arc::new(Self {
+            state: Mutex::new(EventState {
+                sequence: 0,
+                recent: VecDeque::with_capacity(max_recent.min(4096)),
+            }),
+            sender,
+            max_recent,
+        })
+    }
+
+    pub(crate) fn publish<T>(&self, kind: impl Into<String>, data: T) -> ControlEvent
+    where
+        T: Serialize,
+    {
+        let data = serde_json::to_value(data).unwrap_or(Value::Null);
+        let event = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.sequence = state.sequence.saturating_add(1);
+            let event = ControlEvent {
+                sequence: state.sequence,
+                occurred_at_unix_ms: unix_time_ms(),
+                kind: kind.into(),
+                data,
+            };
+            state.recent.push_back(event.clone());
+            while state.recent.len() > self.max_recent {
+                state.recent.pop_front();
+            }
+            event
+        };
+        let _ = self.sender.send(event.clone());
+        event
+    }
+
+    pub(crate) fn publish_log(
+        &self,
+        level: String,
+        target: String,
+        message: String,
+        fields: BTreeMap<String, Value>,
+    ) {
+        self.publish(
+            "log",
+            LogPayload {
+                level,
+                target,
+                message,
+                fields,
+            },
+        );
+    }
+
+    pub(crate) fn snapshot(&self, after: u64, limit: usize, kind: Option<&str>) -> ControlEvents {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let matching = state
+            .recent
+            .iter()
+            .filter(|event| event.sequence > after && kind.is_none_or(|kind| event.kind == kind))
+            .collect::<Vec<_>>();
+        let start = if after == 0 {
+            matching.len().saturating_sub(limit)
+        } else {
+            0
+        };
+        let events = matching
+            .into_iter()
+            .skip(start)
+            .take(limit)
+            .cloned()
+            .collect();
+        ControlEvents {
+            schema_version: CONTROL_EVENT_SCHEMA_VERSION,
+            ok: true,
+            sequence: state.sequence,
+            events,
+        }
+    }
+
+    pub(crate) fn logs(&self, after: u64, limit: usize) -> ControlLogs {
+        let events = self.snapshot(after, limit, Some("log"));
+        let entries = events
+            .events
+            .into_iter()
+            .filter_map(ControlLogEntry::from_event)
+            .collect();
+        ControlLogs {
+            schema_version: CONTROL_EVENT_SCHEMA_VERSION,
+            ok: true,
+            sequence: events.sequence,
+            entries,
+        }
+    }
+
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<ControlEvent> {
+        self.sender.subscribe()
+    }
+}
+
+impl ControlLogEntry {
+    pub(crate) fn from_event(event: ControlEvent) -> Option<Self> {
+        if event.kind != "log" {
+            return None;
+        }
+        let payload: LogPayload = serde_json::from_value(event.data).ok()?;
+        Some(Self {
+            sequence: event.sequence,
+            occurred_at_unix_ms: event.occurred_at_unix_ms,
+            level: payload.level,
+            target: payload.target,
+            message: payload.message,
+            fields: payload.fields,
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LogPayload {
+    level: String,
+    target: String,
+    message: String,
+    fields: BTreeMap<String, Value>,
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+pub(crate) struct RuntimeEventLayer {
+    events: Arc<RuntimeEventLog>,
+}
+
+impl RuntimeEventLayer {
+    pub(crate) fn new(events: Arc<RuntimeEventLog>) -> Self {
+        Self { events }
+    }
+}
+
+impl<S> Layer<S> for RuntimeEventLayer
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    fn on_new_span(
+        &self,
+        attributes: &tracing::span::Attributes<'_>,
+        id: &Id,
+        context: Context<'_, S>,
+    ) {
+        let Some(span) = context.span(id) else {
+            return;
+        };
+        let mut fields = RecordedFields::default();
+        attributes.record(&mut fields);
+        span.extensions_mut().insert(fields);
+    }
+
+    fn on_record(&self, id: &Id, values: &tracing::span::Record<'_>, context: Context<'_, S>) {
+        let Some(span) = context.span(id) else {
+            return;
+        };
+        let mut extensions = span.extensions_mut();
+        let fields = extensions.get_mut::<RecordedFields>();
+        if let Some(fields) = fields {
+            values.record(fields);
+        } else {
+            let mut fields = RecordedFields::default();
+            values.record(&mut fields);
+            extensions.insert(fields);
+        }
+    }
+
+    fn on_event(&self, event: &Event<'_>, context: Context<'_, S>) {
+        let mut fields = BTreeMap::new();
+        if let Some(scope) = context.event_scope(event) {
+            for span in scope.from_root() {
+                if let Some(recorded) = span.extensions().get::<RecordedFields>() {
+                    fields.extend(recorded.0.clone());
+                }
+            }
+        }
+        let mut event_fields = RecordedFields::default();
+        event.record(&mut event_fields);
+        fields.extend(event_fields.0);
+        let message = fields.remove("message").map(value_text).unwrap_or_default();
+        self.events.publish_log(
+            event.metadata().level().as_str().to_ascii_lowercase(),
+            event.metadata().target().to_string(),
+            truncate(message, MAX_LOG_MESSAGE_BYTES),
+            fields,
+        );
+    }
+}
+
+#[derive(Clone, Default)]
+struct RecordedFields(BTreeMap<String, Value>);
+
+impl RecordedFields {
+    fn insert(&mut self, field: &Field, mut value: Value) {
+        if sensitive_field(field.name()) {
+            value = Value::String("<redacted>".into());
+        }
+        if self.0.len() < MAX_LOG_FIELDS || self.0.contains_key(field.name()) {
+            self.0.insert(field.name().to_string(), value);
+        }
+    }
+}
+
+impl Visit for RecordedFields {
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.insert(
+            field,
+            serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number),
+        );
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.insert(field, Value::from(value));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.insert(field, Value::from(value));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.insert(field, Value::from(value));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.insert(
+            field,
+            Value::from(truncate(value.to_string(), MAX_LOG_VALUE_BYTES)),
+        );
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        self.insert(
+            field,
+            Value::from(truncate(format!("{value:?}"), MAX_LOG_VALUE_BYTES)),
+        );
+    }
+}
+
+fn value_text(value: Value) -> String {
+    match value {
+        Value::String(value) => value,
+        value => value.to_string(),
+    }
+}
+
+fn sensitive_field(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["password", "token", "secret", "authorization", "credential"]
+        .iter()
+        .any(|needle| name.contains(needle))
+}
+
+fn truncate(mut value: String, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+    value.push('…');
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[test]
+    fn snapshots_are_bounded_ordered_and_filterable() {
+        let log = RuntimeEventLog::new(64);
+        for value in 0..70 {
+            log.publish("test", serde_json::json!({ "value": value }));
+        }
+        log.publish_log(
+            "info".into(),
+            "spike".into(),
+            "ready".into(),
+            BTreeMap::new(),
+        );
+
+        let latest = log.snapshot(0, 3, None);
+        assert_eq!(latest.sequence, 71);
+        assert_eq!(
+            latest
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![69, 70, 71]
+        );
+        let after = log.snapshot(68, 10, Some("test"));
+        assert_eq!(
+            after
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![69, 70]
+        );
+        assert_eq!(log.logs(0, 10).entries[0].message, "ready");
+    }
+
+    #[test]
+    fn truncation_keeps_utf8_valid() {
+        let value = truncate("界".repeat(10), 8);
+        assert!(value.ends_with('…'));
+        assert!(value.is_char_boundary(value.len()));
+    }
+
+    #[test]
+    fn tracing_layer_captures_message_and_span_fields() {
+        let events = RuntimeEventLog::new(64);
+        let subscriber =
+            tracing_subscriber::registry().with(RuntimeEventLayer::new(Arc::clone(&events)));
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("request", connection = 42_u64, policy = "DIRECT");
+            let _guard = span.enter();
+            tracing::info!(
+                latency_ms = 7_u64,
+                api_token = "do-not-expose",
+                "probe ready"
+            );
+        });
+
+        let logs = events.logs(0, 10);
+        assert_eq!(logs.entries.len(), 1);
+        let entry = &logs.entries[0];
+        assert_eq!(entry.level, "info");
+        assert!(entry.message.contains("probe ready"));
+        assert_eq!(entry.fields["connection"], 42);
+        assert_eq!(entry.fields["policy"], "DIRECT");
+        assert_eq!(entry.fields["latency_ms"], 7);
+        assert_eq!(entry.fields["api_token"], "<redacted>");
+    }
+}

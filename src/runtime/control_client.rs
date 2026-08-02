@@ -6,6 +6,8 @@ use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::net::IpAddr;
@@ -16,6 +18,7 @@ pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -256,6 +259,40 @@ pub struct ControlDnsFlush {
     pub revision: u64,
     pub cache_entries_removed: usize,
     pub fake_ip_entries_removed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlEvent {
+    pub sequence: u64,
+    pub occurred_at_unix_ms: u64,
+    pub kind: String,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlEvents {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub sequence: u64,
+    pub events: Vec<ControlEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlLogEntry {
+    pub sequence: u64,
+    pub occurred_at_unix_ms: u64,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+    pub fields: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlLogs {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub sequence: u64,
+    pub entries: Vec<ControlLogEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

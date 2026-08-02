@@ -39,7 +39,7 @@ fn temp_profile() -> PathBuf {
     ));
     std::fs::write(
         &path,
-        "[General]\nloglevel = error\n\
+        "[General]\nloglevel = info\n\
          [Proxy Group]\nG = select, DIRECT, REJECT\n\
          [Rule]\nFINAL,DIRECT\n",
     )
@@ -107,6 +107,35 @@ async fn raw_control_request(port: u16, request: &[u8]) -> Vec<u8> {
     stream.write_all(request).await.unwrap();
     stream.shutdown().await.unwrap();
     read_to_end_with_timeout(&mut stream).await
+}
+
+fn response_body(response: &[u8]) -> &[u8] {
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("HTTP response has complete headers");
+    &response[header_end + 4..]
+}
+
+async fn read_until_marker(
+    stream: &mut TcpStream,
+    mut received: Vec<u8>,
+    marker: &[u8],
+) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !received
+            .windows(marker.len())
+            .any(|window| window == marker)
+        {
+            let mut chunk = [0_u8; 1024];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "stream closed before marker was received");
+            received.extend_from_slice(&chunk[..read]);
+        }
+        received
+    })
+    .await
+    .expect("stream marker timed out")
 }
 
 async fn assert_http_in_port_rejected(listener_port: u16, upstream_port: u16) {
@@ -297,6 +326,55 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     let response = String::from_utf8(response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains(r#""member":"REJECT""#), "{response}");
+
+    let logs = raw_control_request(
+        api_port,
+        b"GET /logs?limit=20 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(logs.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let logs: serde_json::Value = serde_json::from_slice(response_body(&logs)).unwrap();
+    assert_eq!(logs["schema_version"], 1);
+    assert!(!logs["entries"].as_array().unwrap().is_empty());
+
+    let events = raw_control_request(
+        api_port,
+        b"GET /events?limit=50 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    let events: serde_json::Value = serde_json::from_slice(response_body(&events)).unwrap();
+    assert!(
+        events["events"].as_array().unwrap().iter().any(|event| {
+            event["kind"] == "group.selected" && event["data"]["member"] == "REJECT"
+        })
+    );
+    let sequence = events["sequence"].as_u64().unwrap();
+
+    let mut event_stream = TcpStream::connect(loopback(api_port)).await.unwrap();
+    event_stream
+        .write_all(
+            format!("GET /events/stream?after={sequence} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let stream_head = read_until_marker(&mut event_stream, Vec::new(), b"\r\n\r\n").await;
+    assert!(stream_head.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(
+        String::from_utf8_lossy(&stream_head)
+            .to_ascii_lowercase()
+            .contains("content-type: text/event-stream")
+    );
+    let select_direct = br#"{"group":"G","member":"DIRECT"}"#;
+    let select_direct_request = format!(
+        "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        select_direct.len(),
+        String::from_utf8_lossy(select_direct)
+    );
+    let selection = raw_control_request(api_port, select_direct_request.as_bytes()).await;
+    assert!(selection.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let event = read_until_marker(&mut event_stream, stream_head, b"event: group.selected").await;
+    assert!(String::from_utf8_lossy(&event).contains(r#""member":"DIRECT""#));
 
     for (request, status, silent_rejection_allowed) in [
         (

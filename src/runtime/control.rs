@@ -2,6 +2,7 @@
 
 use crate::profile::ParseOptions;
 use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
+use crate::runtime::events::RuntimeEventLog;
 use crate::runtime::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
@@ -21,13 +22,16 @@ use arc_swap::ArcSwap;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, RawQuery, Request, State};
 use axum::http::header::{CONNECTION, WWW_AUTHENTICATE};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router as AxumRouter};
+use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -91,6 +95,7 @@ pub struct ControlPlane {
     pub profile_path: PathBuf,
     directories: crate::runtime::RuntimeDirectories,
     selection_store: Arc<SelectionStore>,
+    events: Arc<RuntimeEventLog>,
     provider_refresh_state: ProviderRefreshState,
     provider_refresh_notify: tokio::sync::Notify,
     reload_lock: tokio::sync::Mutex<()>,
@@ -104,6 +109,7 @@ impl ControlPlane {
         profile_path: PathBuf,
         directories: crate::runtime::RuntimeDirectories,
         selection_store: Arc<SelectionStore>,
+        events: Arc<RuntimeEventLog>,
         transparent: TransparentControl,
     ) -> Self {
         let provider_refresh = state.load().provider_refresh;
@@ -113,6 +119,7 @@ impl ControlPlane {
             profile_path,
             directories,
             selection_store,
+            events,
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
             provider_refresh_notify: tokio::sync::Notify::new(),
             reload_lock: tokio::sync::Mutex::new(()),
@@ -125,9 +132,20 @@ impl ControlPlane {
     }
 
     pub async fn reload(&self) -> Result<crate::runtime::ControlReload> {
-        let reload = self.reload_snapshot(false, false).await?;
-        self.provider_refresh_notify.notify_one();
-        Ok(reload)
+        match self.reload_snapshot(false, false).await {
+            Ok(reload) => {
+                self.provider_refresh_notify.notify_one();
+                self.events.publish("runtime.reloaded", &reload);
+                Ok(reload)
+            }
+            Err(error) => {
+                self.events.publish(
+                    "runtime.reload-failed",
+                    serde_json::json!({ "error": format!("{error:#}") }),
+                );
+                Err(error)
+            }
+        }
     }
 
     async fn refresh_providers(
@@ -242,13 +260,15 @@ impl ControlPlane {
             .await
             .context("persist group selection")?;
         snap.engine.select_member(&group, &member).await?;
-        Ok(crate::runtime::ControlGroupSelection {
+        let selection = crate::runtime::ControlGroupSelection {
             schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
             ok: true,
             revision: snap.revision,
             group,
             member,
-        })
+        };
+        self.events.publish("group.selected", &selection);
+        Ok(selection)
     }
 
     pub async fn list_groups(&self) -> crate::runtime::ControlGroups {
@@ -295,13 +315,15 @@ impl ControlPlane {
                 error: result.error,
             })
             .collect();
-        Ok(crate::runtime::ControlGroupTest {
+        let test = crate::runtime::ControlGroupTest {
             schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
             ok: results.iter().all(|result| result.ok),
             revision: snap.revision,
             group,
             results,
-        })
+        };
+        self.events.publish("group.test-completed", &test);
+        Ok(test)
     }
 
     pub async fn query_dns(
@@ -334,13 +356,15 @@ impl ControlPlane {
     pub async fn flush_dns(&self) -> crate::runtime::ControlDnsFlush {
         let snap = self.state.load_full();
         let result = snap.dns.flush().await;
-        crate::runtime::ControlDnsFlush {
+        let flushed = crate::runtime::ControlDnsFlush {
             schema_version: crate::runtime::CONTROL_DNS_SCHEMA_VERSION,
             ok: true,
             revision: snap.revision,
             cache_entries_removed: result.cache_entries_removed,
             fake_ip_entries_removed: result.fake_ip_entries_removed,
-        }
+        };
+        self.events.publish("dns.flushed", &flushed);
+        flushed
     }
 }
 
@@ -381,6 +405,7 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
             Ok(reload) => {
                 plane.provider_refresh_state.record_success();
                 retry_delay = None;
+                plane.events.publish("provider.refresh-succeeded", &reload);
                 info!(
                     revision = reload.revision,
                     attempts_total = plane.provider_refresh_status().attempts_total,
@@ -393,6 +418,14 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
                 let interval = plan.interval.unwrap_or(RULESET_REFRESH_INTERVAL);
                 let backoff = retry_backoff(interval, consecutive_failures);
                 retry_delay = Some(backoff);
+                plane.events.publish(
+                    "provider.refresh-failed",
+                    serde_json::json!({
+                        "error": format!("{error:#}"),
+                        "consecutive_failures": consecutive_failures,
+                        "backoff_seconds": backoff.as_secs(),
+                    }),
+                );
                 error!(
                     error = %error,
                     consecutive_failures,
@@ -644,6 +677,8 @@ fn ensure_policy_paths_complete(table: &PolicyTable, report: &PolicyPathReport) 
 const MAX_CONTROL_HEADER_BYTES: usize = 32 * 1024;
 const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_CONTROL_EVENT_LIMIT: usize = 200;
+const MAX_CONTROL_EVENT_LIMIT: usize = 1_000;
 
 #[derive(Clone)]
 struct ControlApiState {
@@ -717,6 +752,8 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/status", get(control_status))
         .route("/connections", get(control_connections))
         .route("/connections/{id}", delete(control_connection_kill))
+        .route("/events", get(control_events))
+        .route("/events/stream", get(control_event_stream))
         .route("/groups", get(control_groups))
         .route("/groups/test", post(control_group_test))
         .route("/groups/{name}/select", put(control_group_select))
@@ -724,6 +761,8 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/dns/flush", post(control_dns_flush))
         .route("/reload", post(control_reload).put(control_reload))
         .route("/select", post(control_select))
+        .route("/logs", get(control_logs))
+        .route("/logs/stream", get(control_log_stream))
         .route("/rules/match", get(control_rule_match))
         .fallback(control_not_found)
         .layer(RequestBodyLimitLayer::new(MAX_CONTROL_BODY_BYTES))
@@ -863,6 +902,184 @@ async fn control_connections(State(state): State<ControlApiState>) -> Response {
             recent,
         },
     )
+}
+
+async fn control_events(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = ControlEventQuery::parse(query.as_deref());
+    control_json(
+        StatusCode::OK,
+        state
+            .plane
+            .events
+            .snapshot(query.after, query.limit, query.kind.as_deref()),
+    )
+}
+
+async fn control_logs(State(state): State<ControlApiState>, RawQuery(query): RawQuery) -> Response {
+    let query = ControlEventQuery::parse(query.as_deref());
+    control_json(
+        StatusCode::OK,
+        state.plane.events.logs(query.after, query.limit),
+    )
+}
+
+async fn control_event_stream(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let mut query = ControlEventQuery::parse(query.as_deref());
+    query.after = query.after.max(last_event_id(&headers));
+    control_stream(
+        Arc::clone(&state.plane.events),
+        query.after,
+        query.kind,
+        ControlStreamMode::Events,
+    )
+}
+
+async fn control_log_stream(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let mut query = ControlEventQuery::parse(query.as_deref());
+    query.after = query.after.max(last_event_id(&headers));
+    control_stream(
+        Arc::clone(&state.plane.events),
+        query.after,
+        Some("log".to_string()),
+        ControlStreamMode::Logs,
+    )
+}
+
+#[derive(Debug)]
+struct ControlEventQuery {
+    after: u64,
+    limit: usize,
+    kind: Option<String>,
+}
+
+impl ControlEventQuery {
+    fn parse(query: Option<&str>) -> Self {
+        let query = query.unwrap_or_default();
+        let after = query_param(query, "after")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let limit = query_param(query, "limit")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_CONTROL_EVENT_LIMIT)
+            .clamp(1, MAX_CONTROL_EVENT_LIMIT);
+        let kind = query_param(query, "kind")
+            .filter(|kind| !kind.is_empty())
+            .map(ToOwned::to_owned);
+        Self { after, limit, kind }
+    }
+}
+
+fn last_event_id(headers: &HeaderMap) -> u64 {
+    headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy)]
+enum ControlStreamMode {
+    Events,
+    Logs,
+}
+
+struct ControlStreamState {
+    receiver: tokio::sync::broadcast::Receiver<crate::runtime::ControlEvent>,
+    floor: u64,
+    kind: Option<String>,
+    mode: ControlStreamMode,
+}
+
+fn control_stream(
+    events: Arc<RuntimeEventLog>,
+    after: u64,
+    kind: Option<String>,
+    mode: ControlStreamMode,
+) -> Response {
+    let receiver = events.subscribe();
+    let snapshot = events.snapshot(after, MAX_CONTROL_EVENT_LIMIT, kind.as_deref());
+    let floor = after.max(snapshot.sequence);
+    let backlog = snapshot
+        .events
+        .into_iter()
+        .filter_map(move |event| sse_event(event, mode))
+        .map(Ok::<_, Infallible>);
+    let live = stream::unfold(
+        ControlStreamState {
+            receiver,
+            floor,
+            kind,
+            mode,
+        },
+        |mut state| async move {
+            loop {
+                match state.receiver.recv().await {
+                    Ok(event) => {
+                        if event.sequence <= state.floor {
+                            continue;
+                        }
+                        state.floor = event.sequence;
+                        if state.kind.as_deref().is_some_and(|kind| event.kind != kind) {
+                            continue;
+                        }
+                        if let Some(event) = sse_event(event, state.mode) {
+                            return Some((Ok::<_, Infallible>(event), state));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        let gap = SseEvent::default().event("gap").data(
+                            serde_json::json!({
+                                "missed": missed,
+                                "resume_after": state.floor,
+                            })
+                            .to_string(),
+                        );
+                        return Some((Ok::<_, Infallible>(gap), state));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+    Sse::new(stream::iter(backlog).chain(live))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
+}
+
+fn sse_event(event: crate::runtime::ControlEvent, mode: ControlStreamMode) -> Option<SseEvent> {
+    let id = event.sequence.to_string();
+    match mode {
+        ControlStreamMode::Events => Some(
+            SseEvent::default()
+                .event(event.kind.clone())
+                .id(id)
+                .data(serde_json::to_string(&event).ok()?),
+        ),
+        ControlStreamMode::Logs => {
+            let entry = crate::runtime::ControlLogEntry::from_event(event)?;
+            Some(
+                SseEvent::default()
+                    .event("log")
+                    .id(id)
+                    .data(serde_json::to_string(&entry).ok()?),
+            )
+        }
+    }
 }
 
 async fn control_connection_kill(

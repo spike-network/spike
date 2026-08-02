@@ -12,6 +12,7 @@ mod dns;
 mod doctor;
 mod effective;
 mod engine;
+mod events;
 mod gateway;
 mod gecko;
 mod general;
@@ -60,12 +61,13 @@ pub use compat::{
     compat_report,
 };
 pub use control_client::{
-    CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION, CONTROL_GROUP_SCHEMA_VERSION,
-    CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth,
-    ControlClientError, ControlConnection, ControlConnectionKill, ControlConnections,
-    ControlDnsFlush, ControlDnsQuery, ControlDnsStep, ControlFailureKind, ControlGroup,
-    ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroups,
-    ControlProviderRefresh, ControlReload, ControlStatus,
+    CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION, CONTROL_EVENT_SCHEMA_VERSION,
+    CONTROL_GROUP_SCHEMA_VERSION, CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION,
+    ControlApiClient, ControlAuth, ControlClientError, ControlConnection, ControlConnectionKill,
+    ControlConnections, ControlDnsFlush, ControlDnsQuery, ControlDnsStep, ControlEvent,
+    ControlEvents, ControlFailureKind, ControlGroup, ControlGroupSelection, ControlGroupTest,
+    ControlGroupTestResult, ControlGroups, ControlLogEntry, ControlLogs, ControlProviderRefresh,
+    ControlReload, ControlStatus,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use doctor::{
