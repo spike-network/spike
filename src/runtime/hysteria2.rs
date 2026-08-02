@@ -481,6 +481,9 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
         bufs: &mut [std::io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<std::io::Result<usize>> {
+        if bufs.is_empty() || meta.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         {
             let mut ready = self
                 .ready
