@@ -16,12 +16,13 @@ pub async fn wrap_obfs(
     mode: Option<&str>,
     host: &str,
     port: u16,
+    uri: Option<&str>,
 ) -> Result<AnyStream> {
     let Some(mode) = mode.map(|s| s.to_ascii_lowercase()) else {
         return Ok(stream);
     };
     match mode.as_str() {
-        "http" => Ok(AnyStream::new(HttpObfs::new(stream, host, port))),
+        "http" => Ok(AnyStream::new(HttpObfs::new(stream, host, port, uri)?)),
         "tls" => Ok(AnyStream::new(TlsObfs::new(stream, host))),
         "" | "none" | "off" => Ok(stream),
         other => bail!("unsupported obfs mode `{other}` (want http|tls)"),
@@ -67,6 +68,7 @@ struct HttpObfs {
     inner: AnyStream,
     host: String,
     port: u16,
+    uri: String,
     first_write: bool,
     first_read: bool,
     write_pending: Vec<u8>,
@@ -76,18 +78,20 @@ struct HttpObfs {
 }
 
 impl HttpObfs {
-    fn new(inner: AnyStream, host: &str, port: u16) -> Self {
-        Self {
+    fn new(inner: AnyStream, host: &str, port: u16, uri: Option<&str>) -> Result<Self> {
+        let uri = normalize_http_uri(uri)?;
+        Ok(Self {
             inner,
             host: host.to_string(),
             port,
+            uri,
             first_write: true,
             first_read: true,
             write_pending: Vec::new(),
             write_accepted: 0,
             read_pending: Vec::new(),
             read_pos: 0,
-        }
+        })
     }
 }
 
@@ -126,7 +130,7 @@ impl AsyncWrite for HttpObfs {
         let ua_minor = rand::random::<u8>() % 54;
         let ua_patch = rand::random::<u8>() % 2;
         let request = format!(
-            "GET / HTTP/1.1\r\n\
+            "GET {} HTTP/1.1\r\n\
 Host: {host_hdr}\r\n\
 User-Agent: curl/7.{ua_minor}.{ua_patch}\r\n\
 Upgrade: websocket\r\n\
@@ -134,6 +138,7 @@ Connection: Upgrade\r\n\
 Sec-WebSocket-Key: {key_b64}\r\n\
 Content-Length: {}\r\n\
 \r\n",
+            this.uri,
             buf.len()
         );
         this.write_pending.reserve(request.len() + buf.len());
@@ -159,6 +164,24 @@ Content-Length: {}\r\n\
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn normalize_http_uri(uri: Option<&str>) -> Result<String> {
+    let uri = uri.unwrap_or("/").trim();
+    if uri.is_empty() {
+        return Ok("/".to_string());
+    }
+    if uri
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        bail!("obfs-uri contains whitespace or control bytes");
+    }
+    if uri.starts_with('/') {
+        Ok(uri.to_string())
+    } else {
+        Ok(format!("/{uri}"))
     }
 }
 
@@ -508,9 +531,19 @@ mod tests {
     }
 
     #[test]
+    fn http_obfs_uri_is_normalized_and_header_injection_is_rejected() {
+        assert_eq!(normalize_http_uri(None).unwrap(), "/");
+        assert_eq!(
+            normalize_http_uri(Some("camouflage?q=1")).unwrap(),
+            "/camouflage?q=1"
+        );
+        assert!(normalize_http_uri(Some("/ok\r\nInjected: yes")).is_err());
+    }
+
+    #[test]
     fn http_read_yields_while_waiting_for_server_headers() {
         let (transport, _peer) = tokio::io::duplex(64);
-        let mut obfs = HttpObfs::new(AnyStream::new(transport), "example.com", 80);
+        let mut obfs = HttpObfs::new(AnyStream::new(transport), "example.com", 80, None).unwrap();
         let mut bytes = [0u8; 16];
         let mut read_buf = ReadBuf::new(&mut bytes);
         let waker = Waker::noop();
@@ -526,12 +559,18 @@ mod tests {
     #[tokio::test]
     async fn http_obfs_frames_request_and_strips_response_headers() {
         let (transport, mut peer) = tokio::io::duplex(4096);
-        let mut obfs = HttpObfs::new(AnyStream::new(transport), "example.com", 80);
+        let mut obfs = HttpObfs::new(
+            AnyStream::new(transport),
+            "example.com",
+            80,
+            Some("camouflage?q=1"),
+        )
+        .unwrap();
         let server = tokio::spawn(async move {
             let mut request = vec![0u8; 2048];
             let len = peer.read(&mut request).await.unwrap();
             let request = &request[..len];
-            assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+            assert!(request.starts_with(b"GET /camouflage?q=1 HTTP/1.1\r\n"));
             assert!(request.ends_with(b"client-payload"));
             peer.write_all(
                 b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nserver-payload",

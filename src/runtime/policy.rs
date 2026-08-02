@@ -679,6 +679,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 password,
                 obfs: param_str(p, "obfs"),
                 obfs_host: param_str(p, "obfs-host"),
+                obfs_uri: param_str(p, "obfs-uri"),
                 udp_port,
                 udp_relay: param_bool(p, &["udp-relay"]),
             })
@@ -720,6 +721,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 reuse,
                 obfs: param_str(p, "obfs"),
                 obfs_host: param_str(p, "obfs-host"),
+                obfs_uri: param_str(p, "obfs-uri"),
             })
         }
         "anytls" => {
@@ -1019,7 +1021,7 @@ mod tests {
     #[test]
     fn snell_parsed() {
         let leaf = leaf_from_proxy_body(
-            "snell, 1.2.3.4, 11280, psk=secret, version=5, reuse=true, obfs=http, obfs-host=cdn.example.com",
+            "snell, 1.2.3.4, 11280, psk=secret, version=5, reuse=true, obfs=http, obfs-host=cdn.example.com, obfs-uri=/camouflage",
         )
         .unwrap();
         match leaf.outbound {
@@ -1031,6 +1033,7 @@ mod tests {
                 reuse,
                 obfs,
                 obfs_host,
+                obfs_uri,
             } => {
                 assert_eq!(server, "1.2.3.4");
                 assert_eq!(port, 11280);
@@ -1039,6 +1042,7 @@ mod tests {
                 assert!(reuse);
                 assert_eq!(obfs.as_deref(), Some("http"));
                 assert_eq!(obfs_host.as_deref(), Some("cdn.example.com"));
+                assert_eq!(obfs_uri.as_deref(), Some("/camouflage"));
             }
             _ => panic!("expected snell"),
         }

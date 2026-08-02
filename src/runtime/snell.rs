@@ -159,6 +159,7 @@ pub async fn dial_snell(
     reuse: bool,
     obfs: Option<&str>,
     obfs_host: Option<&str>,
+    obfs_uri: Option<&str>,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
@@ -168,7 +169,8 @@ pub async fn dial_snell(
         .with_context(|| format!("snell connect {server}:{port}"))?;
     let host = obfs_host.unwrap_or(server);
     let stream =
-        crate::runtime::simple_obfs::wrap_obfs(AnyStream::new(tcp), obfs, host, port).await?;
+        crate::runtime::simple_obfs::wrap_obfs(AnyStream::new(tcp), obfs, host, port, obfs_uri)
+            .await?;
     dial_snell_over_inner(stream, psk, reuse, target_host, target_port).await
 }
 

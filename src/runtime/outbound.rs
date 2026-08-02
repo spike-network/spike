@@ -186,6 +186,7 @@ pub enum Outbound {
         password: String,
         obfs: Option<String>,
         obfs_host: Option<String>,
+        obfs_uri: Option<String>,
         /// Optional UDP-only server port (`udp-port=`).
         udp_port: Option<u16>,
         /// Surge requires an explicit `udp-relay=true` opt-in.
@@ -213,6 +214,7 @@ pub enum Outbound {
         /// simple-obfs: `http` | `tls`
         obfs: Option<String>,
         obfs_host: Option<String>,
+        obfs_uri: Option<String>,
     },
     AnyTls {
         server: String,
@@ -458,12 +460,19 @@ pub async fn dial_with_transport(
             password,
             obfs,
             obfs_host,
+            obfs_uri,
             ..
         } => {
             if let Some(t) = transport {
                 let host = obfs_host.as_deref().unwrap_or(server);
-                let t =
-                    crate::runtime::simple_obfs::wrap_obfs(t, obfs.as_deref(), host, *port).await?;
+                let t = crate::runtime::simple_obfs::wrap_obfs(
+                    t,
+                    obfs.as_deref(),
+                    host,
+                    *port,
+                    obfs_uri.as_deref(),
+                )
+                .await?;
                 ss::dial_ss_over(t, *method, password, target_host, target_port).await
             } else {
                 ss::dial_ss(
@@ -473,6 +482,7 @@ pub async fn dial_with_transport(
                     password,
                     obfs.as_deref(),
                     obfs_host.as_deref(),
+                    obfs_uri.as_deref(),
                     target_host,
                     target_port,
                     opts,
@@ -543,12 +553,19 @@ pub async fn dial_with_transport(
             reuse,
             obfs,
             obfs_host,
+            obfs_uri,
             ..
         } => {
             if let Some(t) = transport {
                 let host = obfs_host.as_deref().unwrap_or(server);
-                let t =
-                    crate::runtime::simple_obfs::wrap_obfs(t, obfs.as_deref(), host, *port).await?;
+                let t = crate::runtime::simple_obfs::wrap_obfs(
+                    t,
+                    obfs.as_deref(),
+                    host,
+                    *port,
+                    obfs_uri.as_deref(),
+                )
+                .await?;
                 snell::dial_snell_over(t, psk, *reuse, target_host, target_port).await
             } else {
                 snell::dial_snell(
@@ -558,6 +575,7 @@ pub async fn dial_with_transport(
                     *reuse,
                     obfs.as_deref(),
                     obfs_host.as_deref(),
+                    obfs_uri.as_deref(),
                     target_host,
                     target_port,
                     opts,
