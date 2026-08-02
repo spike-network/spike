@@ -25,6 +25,7 @@ interop-h2-connect = ["interop-tests"]
 interop-tuic = ["interop-tests"]
 interop-anytls = ["interop-tests"]
 interop-snell = ["interop-tests"]
+interop-trust-tunnel = ["interop-tests"]
 
 [dependencies]
 anyhow = "1"

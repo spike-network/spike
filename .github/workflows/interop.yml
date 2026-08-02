@@ -226,6 +226,57 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  trust-tunnel:
+    name: Trust Tunnel TLS/auth/reuse
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SPIKE_INTEROP_ALLOW_PULL: "1"
+      SPIKE_INTEROP_LOG_DIR: target/interop-logs/trust-tunnel
+      SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-trust-tunnel
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Validate Trust Tunnel suite without Docker startup
+        run: cargo test --features interop-trust-tunnel --test interop_trust_tunnel
+
+      - name: Run Trust Tunnel reference suite
+        run: >-
+          cargo test --features interop-trust-tunnel --test interop_trust_tunnel
+          trust_tunnel_auth_headers_and_session_reuse_interoperate
+          -- --ignored --exact --nocapture
+
+      - name: Remove leaked interop resources
+        if: always()
+        shell: bash
+        run: |
+          containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${containers}" ]]; then
+            docker rm --force ${containers}
+          fi
+
+          networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${networks}" ]]; then
+            docker network rm ${networks}
+          fi
+
+      - name: Upload Trust Tunnel service logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: interop-trust-tunnel-logs
+          path: target/interop-logs/trust-tunnel
+          if-no-files-found: warn
+          retention-days: 7
+
   trojan:
     name: Trojan TLS/UDP/WebSocket
     runs-on: ubuntu-24.04

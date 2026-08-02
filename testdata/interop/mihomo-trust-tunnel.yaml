@@ -1,0 +1,15 @@
+mode: direct
+log-level: debug
+ipv6: false
+listeners:
+  - name: trust-tunnel
+    type: trusttunnel
+    port: 8443
+    listen: 0.0.0.0
+    users:
+      - username: spike
+        password: interop-password
+    certificate: /root/.config/mihomo/server.crt
+    private-key: /root/.config/mihomo/server.key
+    network:
+      - tcp
