@@ -1,0 +1,443 @@
+//! Bounded asynchronous proxy-group probe tasks for web/API controllers.
+
+use crate::runtime::events::RuntimeEventLog;
+use crate::runtime::group::PolicyEngine;
+use crate::runtime::policy::GroupDef;
+use crate::runtime::{
+    CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION, ControlGroupTestResult, ControlGroupTestTask,
+    ControlGroupTestTaskStatus, ControlGroupTestTasks,
+};
+use anyhow::{Context, Result, bail};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+
+const MAX_INFLIGHT_PROBES: usize = 4;
+
+struct TaskEntry {
+    task: ControlGroupTestTask,
+    cancel: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct TaskState {
+    tasks: BTreeMap<u64, TaskEntry>,
+    order: VecDeque<u64>,
+}
+
+pub(crate) struct GroupTestTaskManager {
+    next_id: AtomicU64,
+    state: Mutex<TaskState>,
+    active: Arc<Semaphore>,
+    events: Arc<RuntimeEventLog>,
+    max_recent: usize,
+}
+
+impl GroupTestTaskManager {
+    pub(crate) fn new(
+        events: Arc<RuntimeEventLog>,
+        max_recent: usize,
+        max_active: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            state: Mutex::new(TaskState::default()),
+            active: Arc::new(Semaphore::new(max_active)),
+            events,
+            max_recent: max_recent.max(16),
+        })
+    }
+
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        engine: Arc<PolicyEngine>,
+        revision: u64,
+        group: &str,
+        member: Option<&str>,
+    ) -> Result<ControlGroupTestTask> {
+        let definition = engine
+            .table()
+            .find_group(group)
+            .cloned()
+            .with_context(|| format!("unknown group `{group}`"))?;
+        let (member, members, testing_all) = group_members(&definition, member)?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (cancel, receiver) = watch::channel(false);
+        let task = ControlGroupTestTask {
+            schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
+            id,
+            revision,
+            group: definition.name.clone(),
+            member,
+            status: ControlGroupTestTaskStatus::Queued,
+            cancel_requested: false,
+            created_at_unix_ms: unix_time_ms(),
+            started_at_unix_ms: None,
+            completed_at_unix_ms: None,
+            total: members.len(),
+            completed: 0,
+            result_ok: None,
+            results: Vec::with_capacity(members.len()),
+            error: None,
+        };
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            prune_completed(&mut state, self.max_recent);
+            state.order.push_back(id);
+            state.tasks.insert(
+                id,
+                TaskEntry {
+                    task: task.clone(),
+                    cancel,
+                },
+            );
+        }
+        self.events.publish("group-test.queued", &task);
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            manager
+                .run(id, engine, definition, members, testing_all, receiver)
+                .await;
+        });
+        Ok(task)
+    }
+
+    pub(crate) fn get(&self, id: u64) -> Option<ControlGroupTestTask> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .tasks
+            .get(&id)
+            .map(|entry| entry.task.clone())
+    }
+
+    pub(crate) fn list(&self, limit: usize) -> ControlGroupTestTasks {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let tasks = state
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| state.tasks.get(id).map(|entry| entry.task.clone()))
+            .take(limit)
+            .collect();
+        ControlGroupTestTasks {
+            schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
+            ok: true,
+            tasks,
+        }
+    }
+
+    pub(crate) fn cancel(&self, id: u64) -> Option<ControlGroupTestTask> {
+        let (task, newly_requested) = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let entry = state.tasks.get_mut(&id)?;
+            let mut newly_requested = false;
+            if matches!(
+                entry.task.status,
+                ControlGroupTestTaskStatus::Queued | ControlGroupTestTaskStatus::Running
+            ) && !entry.task.cancel_requested
+            {
+                entry.task.cancel_requested = true;
+                entry.cancel.send_replace(true);
+                newly_requested = true;
+            }
+            (entry.task.clone(), newly_requested)
+        };
+        if newly_requested {
+            self.events.publish("group-test.cancel-requested", &task);
+        }
+        Some(task)
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        id: u64,
+        engine: Arc<PolicyEngine>,
+        definition: GroupDef,
+        members: Vec<String>,
+        testing_all: bool,
+        mut cancellation: watch::Receiver<bool>,
+    ) {
+        let permit = tokio::select! {
+            permit = Arc::clone(&self.active).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => {
+                    self.fail(id, "group test scheduler stopped");
+                    return;
+                }
+            },
+            _ = wait_for_cancellation(&mut cancellation) => {
+                self.cancelled(id);
+                return;
+            }
+        };
+        let running = self.update(id, |task| {
+            task.status = ControlGroupTestTaskStatus::Running;
+            task.started_at_unix_ms = Some(unix_time_ms());
+        });
+        if let Some(running) = running {
+            self.events.publish("group-test.started", &running);
+        }
+
+        let mut pending = members.iter().cloned().enumerate();
+        let mut probes = JoinSet::new();
+        for _ in 0..MAX_INFLIGHT_PROBES {
+            if let Some((index, member)) = pending.next() {
+                spawn_probe(
+                    &mut probes,
+                    Arc::clone(&engine),
+                    definition.name.clone(),
+                    index,
+                    member,
+                );
+            }
+        }
+
+        let mut indexed_results = Vec::with_capacity(members.len());
+        while !probes.is_empty() {
+            tokio::select! {
+                _ = wait_for_cancellation(&mut cancellation) => {
+                    probes.abort_all();
+                    while probes.join_next().await.is_some() {}
+                    drop(permit);
+                    self.cancelled(id);
+                    return;
+                }
+                completed = probes.join_next() => {
+                    let Some(completed) = completed else {
+                        break;
+                    };
+                    let (index, result) = match completed {
+                        Ok(Ok(result)) => result,
+                        Ok(Err(error)) => {
+                            probes.abort_all();
+                            drop(permit);
+                            self.fail(id, &format!("{error:#}"));
+                            return;
+                        }
+                        Err(error) => {
+                            probes.abort_all();
+                            drop(permit);
+                            self.fail(id, &format!("group probe task failed: {error}"));
+                            return;
+                        }
+                    };
+                    indexed_results.push((index, result.clone()));
+                    let progress = self.update(id, |task| {
+                        task.completed = task.completed.saturating_add(1);
+                        task.results.push(result);
+                    });
+                    if let Some(progress) = progress {
+                        self.events.publish("group-test.progress", &progress);
+                    }
+                    if let Some((index, member)) = pending.next() {
+                        spawn_probe(
+                            &mut probes,
+                            Arc::clone(&engine),
+                            definition.name.clone(),
+                            index,
+                            member,
+                        );
+                    }
+                }
+            }
+        }
+        drop(permit);
+
+        if *cancellation.borrow() {
+            self.cancelled(id);
+            return;
+        }
+        if testing_all {
+            engine.finalize_group_test(&definition).await;
+        }
+        indexed_results.sort_by_key(|(index, _)| *index);
+        let results = indexed_results
+            .into_iter()
+            .map(|(_, result)| result)
+            .collect::<Vec<_>>();
+        let result_ok = results.iter().all(|result| result.ok);
+        let completed = self.update(id, move |task| {
+            task.status = ControlGroupTestTaskStatus::Completed;
+            task.completed_at_unix_ms = Some(unix_time_ms());
+            task.completed = task.total;
+            task.result_ok = Some(result_ok);
+            task.results = results;
+        });
+        if let Some(completed) = completed {
+            self.events.publish("group-test.completed", &completed);
+        }
+    }
+
+    fn update(
+        &self,
+        id: u64,
+        update: impl FnOnce(&mut ControlGroupTestTask),
+    ) -> Option<ControlGroupTestTask> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let entry = state.tasks.get_mut(&id)?;
+        update(&mut entry.task);
+        Some(entry.task.clone())
+    }
+
+    fn cancelled(&self, id: u64) {
+        let cancelled = self.update(id, |task| {
+            task.status = ControlGroupTestTaskStatus::Cancelled;
+            task.cancel_requested = true;
+            task.completed_at_unix_ms = Some(unix_time_ms());
+        });
+        if let Some(cancelled) = cancelled {
+            self.events.publish("group-test.cancelled", &cancelled);
+        }
+    }
+
+    fn fail(&self, id: u64, error: &str) {
+        let failed = self.update(id, |task| {
+            task.status = ControlGroupTestTaskStatus::Failed;
+            task.completed_at_unix_ms = Some(unix_time_ms());
+            task.error = Some(error.to_string());
+        });
+        if let Some(failed) = failed {
+            self.events.publish("group-test.failed", &failed);
+        }
+    }
+}
+
+fn group_members(
+    definition: &GroupDef,
+    requested: Option<&str>,
+) -> Result<(Option<String>, Vec<String>, bool)> {
+    if let Some(requested) = requested {
+        let member = definition
+            .members
+            .iter()
+            .chain(definition.default_member.iter())
+            .find(|member| member.eq_ignore_ascii_case(requested))
+            .cloned()
+            .with_context(|| {
+                format!(
+                    "`{requested}` is not a member of group `{}`",
+                    definition.name
+                )
+            })?;
+        return Ok((Some(member.clone()), vec![member], false));
+    }
+    let mut members = definition.members.clone();
+    if let Some(default) = &definition.default_member
+        && !members
+            .iter()
+            .any(|member| member.eq_ignore_ascii_case(default))
+    {
+        members.push(default.clone());
+    }
+    if members.is_empty() {
+        bail!("group `{}` has no members", definition.name);
+    }
+    Ok((None, members, true))
+}
+
+fn spawn_probe(
+    probes: &mut JoinSet<Result<(usize, ControlGroupTestResult)>>,
+    engine: Arc<PolicyEngine>,
+    group: String,
+    index: usize,
+    member: String,
+) {
+    probes.spawn(async move {
+        let mut results = engine.test_group(&group, Some(&member)).await?;
+        let result = results
+            .pop()
+            .context("single-member group test returned no result")?;
+        Ok((
+            index,
+            ControlGroupTestResult {
+                member: result.member,
+                ok: result.ok,
+                latency_ms: result.latency_ms,
+                error: result.error,
+            },
+        ))
+    });
+}
+
+async fn wait_for_cancellation(cancellation: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancellation.borrow_and_update() {
+            return;
+        }
+        if cancellation.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn prune_completed(state: &mut TaskState, max_recent: usize) {
+    while state.order.len() >= max_recent {
+        let Some(position) = state.order.iter().position(|id| {
+            state.tasks.get(id).is_some_and(|entry| {
+                matches!(
+                    entry.task.status,
+                    ControlGroupTestTaskStatus::Completed
+                        | ControlGroupTestTaskStatus::Cancelled
+                        | ControlGroupTestTaskStatus::Failed
+                )
+            })
+        }) else {
+            break;
+        };
+        if let Some(id) = state.order.remove(position) {
+            state.tasks.remove(&id);
+        }
+    }
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::PolicyTable;
+    use std::time::Duration;
+
+    fn engine() -> Arc<PolicyEngine> {
+        let profile = parse_str(
+            "[Proxy Group]\nG = select, DIRECT, REJECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    }
+
+    #[tokio::test]
+    async fn queued_tasks_can_be_cancelled_idempotently() {
+        let events = RuntimeEventLog::new(64);
+        let manager = GroupTestTaskManager::new(events, 16, 0);
+        let task = manager.start(engine(), 1, "G", Some("DIRECT")).unwrap();
+        assert_eq!(task.status, ControlGroupTestTaskStatus::Queued);
+        assert!(manager.cancel(task.id).unwrap().cancel_requested);
+        assert!(manager.cancel(task.id).unwrap().cancel_requested);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let task = manager.get(task.id).unwrap();
+            if task.status == ControlGroupTestTaskStatus::Cancelled {
+                assert_eq!(task.completed, 0);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+    }
+}

@@ -16,6 +16,7 @@ use std::time::Duration;
 pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
@@ -191,6 +192,47 @@ pub struct ControlGroupTest {
     pub revision: u64,
     pub group: String,
     pub results: Vec<ControlGroupTestResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlGroupTestTaskStatus {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupTestTask {
+    pub schema_version: u32,
+    pub id: u64,
+    pub revision: u64,
+    pub group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    pub status: ControlGroupTestTaskStatus,
+    pub cancel_requested: bool,
+    pub created_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_unix_ms: Option<u64>,
+    pub total: usize,
+    pub completed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_ok: Option<bool>,
+    pub results: Vec<ControlGroupTestResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupTestTasks {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub tasks: Vec<ControlGroupTestTask>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,6 +537,51 @@ impl ControlApiClient {
         Ok(test)
     }
 
+    pub fn start_group_test_task(
+        &self,
+        group: &str,
+        member: Option<&str>,
+    ) -> Result<ControlGroupTestTask, ControlClientError> {
+        let task: ControlGroupTestTask = self.post_json_body(
+            "group-tests",
+            &serde_json::json!({ "group": group, "member": member }),
+        )?;
+        validate_group_test_task(&task)?;
+        Ok(task)
+    }
+
+    pub fn group_test_tasks(
+        &self,
+        limit: usize,
+    ) -> Result<ControlGroupTestTasks, ControlClientError> {
+        let tasks: ControlGroupTestTasks = self.get_json(&format!("group-tests?limit={limit}"))?;
+        if tasks.schema_version != CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION || !tasks.ok {
+            return Err(ControlClientError::InvalidGroup(format!(
+                "group test task list schema/ok is invalid (schema_version={}, ok={})",
+                tasks.schema_version, tasks.ok
+            )));
+        }
+        for task in &tasks.tasks {
+            validate_group_test_task(task)?;
+        }
+        Ok(tasks)
+    }
+
+    pub fn group_test_task(&self, id: u64) -> Result<ControlGroupTestTask, ControlClientError> {
+        let task: ControlGroupTestTask = self.get_json(&format!("group-tests/{id}"))?;
+        validate_requested_group_test_task(&task, id)?;
+        Ok(task)
+    }
+
+    pub fn cancel_group_test_task(
+        &self,
+        id: u64,
+    ) -> Result<ControlGroupTestTask, ControlClientError> {
+        let task: ControlGroupTestTask = self.delete_json(&format!("group-tests/{id}"))?;
+        validate_requested_group_test_task(&task, id)?;
+        Ok(task)
+    }
+
     pub fn connections(&self) -> Result<ControlConnections, ControlClientError> {
         let connections: ControlConnections = self.get_json("connections")?;
         if connections.schema_version != CONTROL_CONNECTION_SCHEMA_VERSION || !connections.ok {
@@ -684,6 +771,82 @@ fn validate_group_payload(
         return Err(ControlClientError::InvalidGroup(format!(
             "server reported {operation} ok=false"
         )));
+    }
+    Ok(())
+}
+
+fn validate_requested_group_test_task(
+    task: &ControlGroupTestTask,
+    expected_id: u64,
+) -> Result<(), ControlClientError> {
+    validate_group_test_task(task)?;
+    if task.id != expected_id {
+        return Err(ControlClientError::InvalidGroup(
+            "group test task response does not match the request".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_group_test_task(task: &ControlGroupTestTask) -> Result<(), ControlClientError> {
+    let terminal = matches!(
+        task.status,
+        ControlGroupTestTaskStatus::Completed
+            | ControlGroupTestTaskStatus::Cancelled
+            | ControlGroupTestTaskStatus::Failed
+    );
+    let valid_status = match task.status {
+        ControlGroupTestTaskStatus::Queued => {
+            task.started_at_unix_ms.is_none()
+                && task.completed_at_unix_ms.is_none()
+                && task.completed == 0
+                && task.results.is_empty()
+                && task.result_ok.is_none()
+                && task.error.is_none()
+        }
+        ControlGroupTestTaskStatus::Running => {
+            task.started_at_unix_ms.is_some()
+                && task.completed_at_unix_ms.is_none()
+                && task.result_ok.is_none()
+                && task.error.is_none()
+        }
+        ControlGroupTestTaskStatus::Completed => {
+            task.started_at_unix_ms.is_some()
+                && task.completed_at_unix_ms.is_some()
+                && task.completed == task.total
+                && task.result_ok == Some(task.results.iter().all(|result| result.ok))
+                && task.error.is_none()
+        }
+        ControlGroupTestTaskStatus::Cancelled => {
+            task.cancel_requested
+                && task.completed_at_unix_ms.is_some()
+                && task.result_ok.is_none()
+                && task.error.is_none()
+        }
+        ControlGroupTestTaskStatus::Failed => {
+            task.completed_at_unix_ms.is_some()
+                && task.result_ok.is_none()
+                && task.error.as_ref().is_some_and(|error| !error.is_empty())
+        }
+    };
+    if task.schema_version != CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION
+        || task.id == 0
+        || task.group.is_empty()
+        || task.total == 0
+        || task.completed > task.total
+        || task.results.len() != task.completed
+        || task.results.iter().any(|result| {
+            result.member.is_empty()
+                || result.latency_ms.is_none()
+                || (result.ok && result.error.is_some())
+                || (!result.ok && result.error.is_none())
+        })
+        || terminal != task.completed_at_unix_ms.is_some()
+        || !valid_status
+    {
+        return Err(ControlClientError::InvalidGroup(
+            "group test task invariants are invalid".into(),
+        ));
     }
     Ok(())
 }

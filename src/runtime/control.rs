@@ -7,6 +7,7 @@ use crate::runtime::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::group_test_tasks::GroupTestTaskManager;
 use crate::runtime::linux_route::LinuxRouteManager;
 use crate::runtime::linux_tproxy::LinuxTproxyManager;
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
@@ -96,6 +97,7 @@ pub struct ControlPlane {
     directories: crate::runtime::RuntimeDirectories,
     selection_store: Arc<SelectionStore>,
     events: Arc<RuntimeEventLog>,
+    group_tests: Arc<GroupTestTaskManager>,
     provider_refresh_state: ProviderRefreshState,
     provider_refresh_notify: tokio::sync::Notify,
     reload_lock: tokio::sync::Mutex<()>,
@@ -113,6 +115,7 @@ impl ControlPlane {
         transparent: TransparentControl,
     ) -> Self {
         let provider_refresh = state.load().provider_refresh;
+        let group_tests = GroupTestTaskManager::new(Arc::clone(&events), 100, 4);
         Self {
             state,
             conn_log,
@@ -120,11 +123,34 @@ impl ControlPlane {
             directories,
             selection_store,
             events,
+            group_tests,
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
             provider_refresh_notify: tokio::sync::Notify::new(),
             reload_lock: tokio::sync::Mutex::new(()),
             transparent,
         }
+    }
+
+    pub fn start_group_test(
+        &self,
+        group: &str,
+        member: Option<&str>,
+    ) -> Result<crate::runtime::ControlGroupTestTask> {
+        let snap = self.state.load_full();
+        self.group_tests
+            .start(Arc::clone(&snap.engine), snap.revision, group, member)
+    }
+
+    pub fn group_test_task(&self, id: u64) -> Option<crate::runtime::ControlGroupTestTask> {
+        self.group_tests.get(id)
+    }
+
+    pub fn group_test_tasks(&self, limit: usize) -> crate::runtime::ControlGroupTestTasks {
+        self.group_tests.list(limit)
+    }
+
+    pub fn cancel_group_test(&self, id: u64) -> Option<crate::runtime::ControlGroupTestTask> {
+        self.group_tests.cancel(id)
     }
 
     pub fn current(&self) -> arc_swap::Guard<Arc<RuntimeSnapshot>> {
@@ -679,6 +705,8 @@ const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_CONTROL_EVENT_LIMIT: usize = 200;
 const MAX_CONTROL_EVENT_LIMIT: usize = 1_000;
+const DEFAULT_GROUP_TEST_TASK_LIMIT: usize = 20;
+const MAX_GROUP_TEST_TASK_LIMIT: usize = 100;
 
 #[derive(Clone)]
 struct ControlApiState {
@@ -757,6 +785,14 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/groups", get(control_groups))
         .route("/groups/test", post(control_group_test))
         .route("/groups/{name}/select", put(control_group_select))
+        .route(
+            "/group-tests",
+            get(control_group_test_tasks).post(control_group_test_start),
+        )
+        .route(
+            "/group-tests/{id}",
+            get(control_group_test_task).delete(control_group_test_cancel),
+        )
         .route("/dns/query", post(control_dns_query))
         .route("/dns/flush", post(control_dns_flush))
         .route("/reload", post(control_reload).put(control_reload))
@@ -1201,6 +1237,70 @@ async fn control_group_test(State(state): State<ControlApiState>, body: Bytes) -
     match state.plane.test_group(group, member).await {
         Ok(test) => control_json(StatusCode::OK, test),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_group_test_start(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let value = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let group = value
+        .get("group")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let member = value.get("member").and_then(|value| value.as_str());
+    if group.is_empty() {
+        return control_error(StatusCode::BAD_REQUEST, "missing group");
+    }
+    match state.plane.start_group_test(group, member) {
+        Ok(task) => control_json(StatusCode::ACCEPTED, task),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_group_test_tasks(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let limit = query
+        .as_deref()
+        .and_then(|query| query_param(query, "limit"))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_GROUP_TEST_TASK_LIMIT)
+        .clamp(1, MAX_GROUP_TEST_TASK_LIMIT);
+    control_json(StatusCode::OK, state.plane.group_test_tasks(limit))
+}
+
+async fn control_group_test_task(
+    State(state): State<ControlApiState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Ok(id) = id.parse::<u64>() else {
+        return control_error(StatusCode::BAD_REQUEST, "invalid group test task id");
+    };
+    match state.plane.group_test_task(id) {
+        Some(task) => control_json(StatusCode::OK, task),
+        None => control_error(
+            StatusCode::NOT_FOUND,
+            format!("group test task {id} was not found"),
+        ),
+    }
+}
+
+async fn control_group_test_cancel(
+    State(state): State<ControlApiState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Ok(id) = id.parse::<u64>() else {
+        return control_error(StatusCode::BAD_REQUEST, "invalid group test task id");
+    };
+    match state.plane.cancel_group_test(id) {
+        Some(task) => control_json(StatusCode::OK, task),
+        None => control_error(
+            StatusCode::NOT_FOUND,
+            format!("group test task {id} was not found"),
+        ),
     }
 }
 

@@ -18,6 +18,7 @@ mod gecko;
 mod general;
 mod geoip;
 mod group;
+mod group_test_tasks;
 mod h2_connect;
 pub(crate) mod hysteria2;
 mod inbound;
@@ -62,11 +63,13 @@ pub use compat::{
 };
 pub use control_client::{
     CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION, CONTROL_EVENT_SCHEMA_VERSION,
-    CONTROL_GROUP_SCHEMA_VERSION, CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION,
-    ControlApiClient, ControlAuth, ControlClientError, ControlConnection, ControlConnectionKill,
-    ControlConnections, ControlDnsFlush, ControlDnsQuery, ControlDnsStep, ControlEvent,
-    ControlEvents, ControlFailureKind, ControlGroup, ControlGroupSelection, ControlGroupTest,
-    ControlGroupTestResult, ControlGroups, ControlLogEntry, ControlLogs, ControlProviderRefresh,
+    CONTROL_GROUP_SCHEMA_VERSION, CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
+    CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth,
+    ControlClientError, ControlConnection, ControlConnectionKill, ControlConnections,
+    ControlDnsFlush, ControlDnsQuery, ControlDnsStep, ControlEvent, ControlEvents,
+    ControlFailureKind, ControlGroup, ControlGroupSelection, ControlGroupTest,
+    ControlGroupTestResult, ControlGroupTestTask, ControlGroupTestTaskStatus,
+    ControlGroupTestTasks, ControlGroups, ControlLogEntry, ControlLogs, ControlProviderRefresh,
     ControlReload, ControlStatus,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};

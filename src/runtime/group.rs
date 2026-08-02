@@ -221,21 +221,25 @@ impl PolicyEngine {
         results.sort_by_key(|(index, _)| *index);
 
         if testing_all {
-            let mut state = self.state.write().await;
-            state.last_eval.insert(group.name.clone(), Instant::now());
-            drop(state);
-            if group.kind == GroupKind::UrlTest
-                && let Some(winner) = self.url_test_dial_order(&group).await.first().cloned()
-            {
-                self.state
-                    .write()
-                    .await
-                    .url_test_winner
-                    .insert(group.name.clone(), winner);
-            }
+            self.finalize_group_test(&group).await;
         }
 
         Ok(results.into_iter().map(|(_, result)| result).collect())
+    }
+
+    pub(crate) async fn finalize_group_test(&self, group: &GroupDef) {
+        let mut state = self.state.write().await;
+        state.last_eval.insert(group.name.clone(), Instant::now());
+        drop(state);
+        if group.kind == GroupKind::UrlTest
+            && let Some(winner) = self.url_test_dial_order(group).await.first().cloned()
+        {
+            self.state
+                .write()
+                .await
+                .url_test_winner
+                .insert(group.name.clone(), winner);
+        }
     }
 
     /// Dial `policy` toward `target_host:target_port`, resolving groups as needed.

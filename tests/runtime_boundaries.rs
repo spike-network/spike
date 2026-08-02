@@ -376,6 +376,49 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     let event = read_until_marker(&mut event_stream, stream_head, b"event: group.selected").await;
     assert!(String::from_utf8_lossy(&event).contains(r#""member":"DIRECT""#));
 
+    let test_body = br#"{"group":"G","member":"REJECT"}"#;
+    let start_test = format!(
+        "POST /group-tests HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        test_body.len(),
+        String::from_utf8_lossy(test_body)
+    );
+    let started = raw_control_request(api_port, start_test.as_bytes()).await;
+    assert!(started.starts_with(b"HTTP/1.1 202 Accepted\r\n"));
+    let started: serde_json::Value = serde_json::from_slice(response_body(&started)).unwrap();
+    let task_id = started["id"].as_u64().unwrap();
+    assert_eq!(started["status"], "queued");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let completed = loop {
+        let request = format!("GET /group-tests/{task_id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let response = raw_control_request(api_port, request.as_bytes()).await;
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let task: serde_json::Value = serde_json::from_slice(response_body(&response)).unwrap();
+        if task["status"] == "completed" {
+            break task;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "group test task did not complete: {task}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(completed["total"], 1);
+    assert_eq!(completed["completed"], 1);
+    assert_eq!(completed["result_ok"], false);
+    assert_eq!(completed["results"][0]["member"], "REJECT");
+    assert_eq!(completed["results"][0]["ok"], false);
+
+    let tasks = raw_control_request(
+        api_port,
+        b"GET /group-tests?limit=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(tasks.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let tasks: serde_json::Value = serde_json::from_slice(response_body(&tasks)).unwrap();
+    assert_eq!(tasks["schema_version"], 1);
+    assert_eq!(tasks["tasks"][0]["id"], task_id);
+
     for (request, status, silent_rejection_allowed) in [
         (
             "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
