@@ -329,6 +329,7 @@ async fn handle_datagram(
                 kind: "tun-udp-session",
             },
             UdpSessionRoute {
+                engine: Arc::clone(&snapshot.engine),
                 policy: route.policy,
                 group,
                 rule: route.rule,

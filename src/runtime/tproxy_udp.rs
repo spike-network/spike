@@ -317,6 +317,7 @@ async fn handle_datagram(
                 kind: "tproxy-udp-session",
             },
             UdpSessionRoute {
+                engine: Arc::clone(&snapshot.engine),
                 policy: route.policy,
                 group,
                 rule: route.rule,

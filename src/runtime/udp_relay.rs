@@ -33,6 +33,9 @@ const MAX_SESSIONS_PER_ASSOCIATE: usize = 256;
 type SessionKey = (SocketAddr, String); // (client, policy)
 pub(crate) type UdpSessionPacket = (String, u16, Vec<u8>);
 
+type PolicyDatagramFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<PolicyDatagram>> + Send + 'a>>;
+
 pub(crate) struct UdpSessionHandle {
     tx: mpsc::Sender<UdpSessionPacket>,
     stop: oneshot::Sender<()>,
@@ -58,7 +61,53 @@ impl UdpSessionHandle {
     }
 }
 
+/// Bidirectional datagram session provided by one resolved policy leaf.
+///
+/// Each packet retains its destination/source address and message boundary, so
+/// another UDP-capable outbound can use this session as its transport.
+pub(crate) struct PolicyDatagram {
+    tx: mpsc::Sender<UdpSessionPacket>,
+    rx: mpsc::Receiver<UdpSessionPacket>,
+    done: oneshot::Receiver<Result<()>>,
+    task: JoinHandle<()>,
+}
+
+enum PreparedUnderlying {
+    None,
+    Datagram(PolicyDatagram),
+}
+
+impl PolicyDatagram {
+    async fn send(&self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
+        self.tx
+            .send((host, port, payload))
+            .await
+            .map_err(|_| anyhow::anyhow!("policy datagram transport closed"))
+    }
+
+    async fn recv(&mut self) -> Result<UdpSessionPacket> {
+        if let Some(packet) = self.rx.recv().await {
+            return Ok(packet);
+        }
+        match (&mut self.done).await {
+            Ok(result) => result.and_then(|()| {
+                Err(anyhow::anyhow!(
+                    "policy datagram transport closed without a reply"
+                ))
+            }),
+            Err(_) => bail!("policy datagram transport task stopped unexpectedly"),
+        }
+    }
+}
+
+impl Drop for PolicyDatagram {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub(crate) struct UdpSessionRoute {
+    pub engine: Arc<PolicyEngine>,
     pub policy: String,
     pub group: String,
     pub rule: String,
@@ -225,6 +274,7 @@ async fn handle_client_udp(
                 kind: "socks5-udp-session",
             },
             UdpSessionRoute {
+                engine: Arc::clone(engine),
                 policy: policy.clone(),
                 group,
                 rule: route.rule,
@@ -255,18 +305,25 @@ pub(crate) async fn open_udp_session(
     permit: Option<OwnedSemaphorePermit>,
 ) -> Result<UdpSessionHandle> {
     let UdpSessionRoute {
+        engine,
         policy,
         group,
         rule,
         leaf_name,
         leaf,
     } = route;
-    if let Some(underlying) = &leaf.underlying {
-        bail!("udp underlying-proxy `{underlying}` is not implemented");
-    }
     if leaf.outbound.is_reject() {
         bail!("udp rejected by policy `{policy}`");
     }
+    let mut datagram = open_leaf_datagram(
+        &engine,
+        &leaf_name,
+        leaf,
+        vec![policy.clone()],
+        idle_timeout,
+        dial_options,
+    )
+    .await?;
     let (tx, rx) = mpsc::channel::<UdpSessionPacket>(256);
     let (stop, mut stopped) = oneshot::channel();
     let mut connection = conn_log
@@ -281,22 +338,33 @@ pub(crate) async fn open_udp_session(
         rule = %rule
     );
 
-    let outbound = leaf.outbound.clone();
     let task = tokio::spawn(
         async move {
             let _permit = permit;
             info!(leaf = %leaf_name, kind = log.kind, "UDP session");
             let operation = async move {
-                tokio::select! {
-                    result = run_outbound_session(
-                        outbound,
-                        reply_sink,
-                        rx,
-                        idle_timeout,
-                        dial_options,
-                    ) => result,
-                    _ = &mut stopped => Ok(()),
+                let mut rx = rx;
+                loop {
+                    tokio::select! {
+                        message = rx.recv() => {
+                            let Some((host, port, payload)) = message else {
+                                break;
+                            };
+                            datagram.send(host, port, payload).await?;
+                        }
+                        reply = datagram.recv() => {
+                            let (host, port, payload) = reply?;
+                            reply_sink.send(&host, port, &payload).await?;
+                        }
+                        _ = tokio::time::sleep(idle_timeout) => {
+                            if rx.is_empty() {
+                                break;
+                            }
+                        }
+                        _ = &mut stopped => break,
+                    }
                 }
+                Ok(())
             };
             let result = connection.run(operation).await;
             let ok = result.is_ok();
@@ -309,15 +377,118 @@ pub(crate) async fn open_udp_session(
     Ok(UdpSessionHandle { tx, stop, task })
 }
 
+fn open_policy_datagram<'a>(
+    engine: &'a Arc<PolicyEngine>,
+    policy: &'a str,
+    target_host: &'a str,
+    mut chain: Vec<String>,
+    idle_timeout: Duration,
+    dial_options: DialOptions,
+) -> PolicyDatagramFuture<'a> {
+    Box::pin(async move {
+        if chain
+            .iter()
+            .any(|visited| visited.eq_ignore_ascii_case(policy))
+        {
+            chain.push(policy.to_string());
+            bail!("UDP policy chain cycle: {}", chain.join(" -> "));
+        }
+        if chain.len() >= 64 {
+            bail!("UDP policy chain is deeper than 64 nodes at `{policy}`");
+        }
+        chain.push(policy.to_string());
+        let (leaf_name, leaf) = engine.resolve_udp_leaf(policy, target_host).await?;
+        open_leaf_datagram(engine, &leaf_name, leaf, chain, idle_timeout, dial_options).await
+    })
+}
+
+async fn open_leaf_datagram(
+    engine: &Arc<PolicyEngine>,
+    leaf_name: &str,
+    leaf: LeafPolicy,
+    mut chain: Vec<String>,
+    idle_timeout: Duration,
+    dial_options: DialOptions,
+) -> Result<PolicyDatagram> {
+    if !chain
+        .last()
+        .is_some_and(|policy| policy.eq_ignore_ascii_case(leaf_name))
+    {
+        if chain
+            .iter()
+            .any(|policy| policy.eq_ignore_ascii_case(leaf_name))
+        {
+            chain.push(leaf_name.to_string());
+            bail!("UDP policy chain cycle: {}", chain.join(" -> "));
+        }
+        chain.push(leaf_name.to_string());
+    }
+    if leaf.outbound.is_reject() {
+        bail!("UDP rejected by policy `{leaf_name}`");
+    }
+
+    let prepared = if let Some(underlying) = leaf.underlying.as_deref() {
+        match &leaf.outbound {
+            Outbound::Shadowsocks { server, .. } => PreparedUnderlying::Datagram(
+                open_policy_datagram(
+                    engine,
+                    underlying,
+                    server,
+                    chain,
+                    idle_timeout,
+                    dial_options,
+                )
+                .await
+                .with_context(|| {
+                    format!("UDP underlying-proxy `{underlying}` for `{leaf_name}`")
+                })?,
+            ),
+            _ => bail!(
+                "UDP policy `{leaf_name}` cannot use underlying-proxy `{underlying}` with its current transport"
+            ),
+        }
+    } else {
+        PreparedUnderlying::None
+    };
+
+    let (tx, rx) = mpsc::channel::<UdpSessionPacket>(256);
+    let (reply_tx, reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
+    let (done_tx, done) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let result = run_outbound_session(
+            leaf.outbound,
+            prepared,
+            UdpReplySink::Channel(reply_tx),
+            rx,
+            idle_timeout,
+            dial_options,
+        )
+        .await;
+        let _ = done_tx.send(result);
+    });
+    Ok(PolicyDatagram {
+        tx,
+        rx: reply_rx,
+        done,
+        task,
+    })
+}
+
 async fn run_outbound_session(
     outbound: Outbound,
+    underlying: PreparedUnderlying,
     reply_sink: UdpReplySink,
     rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
     opts: DialOptions,
 ) -> Result<()> {
     match outbound {
-        Outbound::Direct => session_direct(reply_sink, rx, idle_timeout, opts).await,
+        Outbound::Direct => match underlying {
+            PreparedUnderlying::None => session_direct(reply_sink, rx, idle_timeout, opts).await,
+            PreparedUnderlying::Datagram(_) => {
+                bail!("DIRECT cannot have an underlying datagram transport")
+            }
+        },
         Outbound::Reject => bail!("udp rejected"),
         Outbound::Shadowsocks {
             server,
@@ -326,12 +497,17 @@ async fn run_outbound_session(
             password,
             ..
         } => {
+            let underlying = match underlying {
+                PreparedUnderlying::None => None,
+                PreparedUnderlying::Datagram(datagram) => Some(datagram),
+            };
             session_ss(
                 reply_sink,
                 &server,
                 sport,
                 method,
                 &password,
+                underlying,
                 rx,
                 idle_timeout,
             )
@@ -346,6 +522,9 @@ async fn run_outbound_session(
             sni,
             skip_cert_verify,
         } => {
+            let PreparedUnderlying::None = underlying else {
+                bail!("SOCKS5 UDP datagram underlying is not wired yet");
+            };
             session_socks5(
                 reply_sink,
                 &server,
@@ -370,6 +549,9 @@ async fn run_outbound_session(
             ws_path,
             ws_headers,
         } => {
+            let PreparedUnderlying::None = underlying else {
+                bail!("Trojan UDP stream underlying is not wired yet");
+            };
             session_trojan(
                 reply_sink,
                 &server,
@@ -398,6 +580,9 @@ async fn run_outbound_session(
             download_bandwidth,
             upload_bandwidth,
         } => {
+            let PreparedUnderlying::None = underlying else {
+                bail!("Hysteria2 datagram underlying is not wired yet");
+            };
             let down = download_bandwidth
                 .as_deref()
                 .and_then(crate::runtime::brutal::parse_bandwidth_bps);
@@ -430,6 +615,9 @@ async fn run_outbound_session(
             alpn,
             port_hopping,
         } => {
+            let PreparedUnderlying::None = underlying else {
+                bail!("TUIC datagram underlying is not wired yet");
+            };
             let cfg = TuicConfig {
                 server,
                 port: sport,
@@ -455,6 +643,9 @@ async fn run_outbound_session(
             ws_path,
             ws_headers,
         } => {
+            let PreparedUnderlying::None = underlying else {
+                bail!("VMess UDP stream underlying is not wired yet");
+            };
             session_vmess(
                 reply_sink,
                 &server,
@@ -634,9 +825,24 @@ async fn session_ss(
     sport: u16,
     method: SsMethod,
     password: &str,
+    underlying: Option<PolicyDatagram>,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
+    if let Some(underlying) = underlying {
+        return session_ss_over_policy(
+            reply_sink,
+            server,
+            sport,
+            method,
+            password,
+            underlying,
+            rx,
+            idle_timeout,
+        )
+        .await;
+    }
+
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     let dest = format!("{server}:{sport}");
     let mut ss2022 = if method.is_2022() {
@@ -670,6 +876,57 @@ async fn session_ss(
                         reply_sink.send(&h, p, &data).await?;
                     }
                     Err(e) => debug!(error = %e, "ss udp open"),
+                }
+            }
+            _ = tokio::time::sleep(idle_timeout) => {
+                if rx.is_empty() { break; }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors session_ss with its prepared transport
+async fn session_ss_over_policy(
+    reply_sink: UdpReplySink,
+    server: &str,
+    sport: u16,
+    method: SsMethod,
+    password: &str,
+    mut underlying: PolicyDatagram,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    let mut ss2022 = if method.is_2022() {
+        Some(Ss2022UdpSession::new(method, password)?)
+    } else {
+        None
+    };
+    loop {
+        tokio::select! {
+            message = rx.recv() => {
+                let Some((host, port, payload)) = message else { break; };
+                let packet = if let Some(session) = ss2022.as_mut() {
+                    session.seal(&host, port, &payload)?
+                } else {
+                    ss::seal_aead2017_udp(method, password, &host, port, &payload)?
+                };
+                underlying
+                    .send(server.to_string(), sport, packet)
+                    .await?;
+            }
+            reply = underlying.recv() => {
+                let (_host, _port, packet) = reply?;
+                let parsed = if let Some(session) = ss2022.as_ref() {
+                    session.open(&packet)
+                } else {
+                    ss::open_aead2017_udp(method, password, &packet)
+                };
+                match parsed {
+                    Ok((host, port, data)) => {
+                        reply_sink.send(&host, port, &data).await?;
+                    }
+                    Err(error) => debug!(error = %error, "ss udp underlying open"),
                 }
             }
             _ = tokio::time::sleep(idle_timeout) => {
@@ -1027,7 +1284,21 @@ async fn read_socks_addr_stream(stream: &mut AnyStream, atyp: u8) -> Result<(Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::policy::PolicyTable;
     use std::net::{IpAddr, Ipv4Addr};
+
+    fn engine_from_profile(source: &str) -> Arc<PolicyEngine> {
+        let profile = parse_str(
+            source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    }
 
     fn addr(a: u8, port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, a)), port)
@@ -1045,6 +1316,57 @@ mod tests {
         assert_eq!(bound, Some(first));
         assert!(bind_udp_source(peer, &mut bound, first));
         assert!(!bind_udp_source(peer, &mut bound, addr(1, 40_001)));
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_udp_can_use_direct_as_datagram_underlying() {
+        let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let server_port = server.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            let (length, peer) = server.recv_from(&mut buffer).await.unwrap();
+            let (host, port, payload) =
+                ss::open_aead2017_udp(SsMethod::Aes128Gcm, "test-password", &buffer[..length])
+                    .unwrap();
+            assert_eq!(
+                (host.as_str(), port, payload.as_slice()),
+                ("origin.test", 53, b"ping".as_slice())
+            );
+            let response =
+                ss::seal_aead2017_udp(SsMethod::Aes128Gcm, "test-password", &host, port, &payload)
+                    .unwrap();
+            server.send_to(&response, peer).await.unwrap();
+        });
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Outer = ss, 127.0.0.1, {server_port}, encrypt-method=aes-128-gcm, password=test-password, underlying-proxy=DIRECT
+"#
+        ));
+        let mut datagram = open_policy_datagram(
+            &engine,
+            "Outer",
+            "origin.test",
+            Vec::new(),
+            Duration::from_secs(2),
+            engine.dial_options(),
+        )
+        .await
+        .unwrap();
+
+        datagram
+            .send("origin.test".into(), 53, b"ping".to_vec())
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), datagram.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (reply.0.as_str(), reply.1, reply.2.as_slice()),
+            ("origin.test", 53, b"ping".as_slice())
+        );
+        server_task.await.unwrap();
     }
 
     #[test]
