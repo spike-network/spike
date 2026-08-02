@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -57,6 +58,7 @@ pub async fn dial_anytls(
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
     let key = PoolKey {
+        transport_scope: "direct".to_string(),
         server: server.to_string(),
         port,
         password: password.to_string(),
@@ -98,12 +100,56 @@ pub async fn dial_anytls_over(
     Ok(AnyStream::new(s))
 }
 
+/// Reuse an AnyTLS session established through an arbitrary underlying
+/// transport. The factory is invoked only when the scoped pool has no live
+/// session with capacity.
+#[allow(clippy::too_many_arguments)] // common TLS settings form the safe pool key
+pub(crate) async fn dial_anytls_over_reused<F, Fut>(
+    transport_scope: String,
+    server: &str,
+    port: u16,
+    password: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
+    target_host: &str,
+    target_port: u16,
+    connect: F,
+) -> Result<AnyStream>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<AnyStream>> + Send,
+{
+    let key = PoolKey {
+        transport_scope,
+        server: server.to_string(),
+        port,
+        password: password.to_string(),
+        sni: sni.map(str::to_string),
+        skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn: alpn.to_vec(),
+    };
+    let session = if let Some(session) = find_reusable_session(&key) {
+        session
+    } else {
+        let session = Session::from_raw(connect().await?, password).await?;
+        store_session(key, &session);
+        session
+    };
+    Ok(AnyStream::new(
+        session.open_stream(target_host, target_port).await?,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Session pool
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Hash, Eq, PartialEq, Debug)]
 struct PoolKey {
+    transport_scope: String,
     server: String,
     port: u16,
     password: String,
@@ -124,28 +170,8 @@ async fn get_or_create_session(
     key: &PoolKey,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<Arc<Session>> {
-    {
-        let mut map = session_pool().lock().unwrap();
-        let list = map.entry(key.clone()).or_default();
-        list.retain(|w| w.strong_count() > 0);
-        // Prefer newest session with free capacity
-        for w in list.iter().rev() {
-            if let Some(s) = w.upgrade()
-                && s.alive()
-                && s.stream_count() < MAX_STREAMS_PER_SESSION
-            {
-                return Ok(s);
-            }
-        }
-        if list.len() >= MAX_SESSIONS_PER_KEY {
-            for w in list.iter().rev() {
-                if let Some(s) = w.upgrade()
-                    && s.alive()
-                {
-                    return Ok(s);
-                }
-            }
-        }
+    if let Some(session) = find_reusable_session(key) {
+        return Ok(session);
     }
 
     let session = Session::connect(
@@ -159,13 +185,46 @@ async fn get_or_create_session(
         opts,
     )
     .await?;
-    {
-        let mut map = session_pool().lock().unwrap();
-        map.entry(key.clone())
-            .or_default()
-            .push(Arc::downgrade(&session));
-    }
+    store_session(key.clone(), &session);
     Ok(session)
+}
+
+fn find_reusable_session(key: &PoolKey) -> Option<Arc<Session>> {
+    let mut map = session_pool().lock().unwrap();
+    let list = map.entry(key.clone()).or_default();
+    list.retain(|weak| weak.strong_count() > 0);
+    if let Some(session) = list
+        .iter()
+        .rev()
+        .filter_map(Weak::upgrade)
+        .find(|session| session.alive() && session.stream_count() < MAX_STREAMS_PER_SESSION)
+    {
+        return Some(session);
+    }
+    if list.len() >= MAX_SESSIONS_PER_KEY {
+        return list
+            .iter()
+            .rev()
+            .filter_map(Weak::upgrade)
+            .find(|session| session.alive());
+    }
+    None
+}
+
+fn store_session(key: PoolKey, session: &Arc<Session>) {
+    session_pool()
+        .lock()
+        .unwrap()
+        .entry(key)
+        .or_default()
+        .push(Arc::downgrade(session));
+}
+
+pub(crate) fn clear_reused_transport_scopes(prefix: &str) {
+    session_pool()
+        .lock()
+        .unwrap()
+        .retain(|key, _| !key.transport_scope.starts_with(prefix));
 }
 
 // ---------------------------------------------------------------------------
@@ -636,6 +695,23 @@ fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    async fn run_fake_anytls_server(mut stream: tokio::io::DuplexStream) {
+        let mut authentication = [0u8; 64];
+        stream.read_exact(&mut authentication).await.unwrap();
+        let (command, _, _) = read_frame(&mut stream).await.unwrap();
+        assert_eq!(command, CMD_SETTINGS);
+        while let Ok((command, sid, _)) = read_frame(&mut stream).await {
+            if command == CMD_SYN {
+                let mut ack = Vec::with_capacity(7);
+                ack.push(CMD_SYNACK);
+                ack.extend_from_slice(&sid.to_be_bytes());
+                ack.extend_from_slice(&0u16.to_be_bytes());
+                stream.write_all(&ack).await.unwrap();
+            }
+        }
+    }
 
     #[test]
     fn socks_addr_domain() {
@@ -654,5 +730,57 @@ mod tests {
         frame.extend_from_slice(&0u16.to_be_bytes());
         assert_eq!(frame.len(), 7);
         assert_eq!(frame[0], CMD_SYN);
+    }
+
+    #[tokio::test]
+    async fn chained_reuse_invokes_the_transport_factory_once() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let scope = format!("test-{}", rand::random::<u64>());
+        let first_connects = Arc::clone(&connects);
+        let first = dial_anytls_over_reused(
+            scope.clone(),
+            "proxy.test",
+            443,
+            "secret",
+            None,
+            true,
+            None,
+            &[],
+            "first.test",
+            80,
+            move || async move {
+                first_connects.fetch_add(1, Ordering::Relaxed);
+                let (client, server) = tokio::io::duplex(4096);
+                tokio::spawn(run_fake_anytls_server(server));
+                Ok(AnyStream::new(client))
+            },
+        )
+        .await
+        .unwrap();
+
+        let second_connects = Arc::clone(&connects);
+        let second = dial_anytls_over_reused(
+            scope,
+            "proxy.test",
+            443,
+            "secret",
+            None,
+            true,
+            None,
+            &[],
+            "second.test",
+            443,
+            move || async move {
+                second_connects.fetch_add(1, Ordering::Relaxed);
+                let (client, server) = tokio::io::duplex(4096);
+                tokio::spawn(run_fake_anytls_server(server));
+                Ok(AnyStream::new(client))
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(connects.load(Ordering::Relaxed), 1);
+        drop((first, second));
     }
 }

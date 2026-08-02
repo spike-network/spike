@@ -546,11 +546,15 @@ pub fn outbound_from_proxy_body(body: &str) -> Result<Outbound> {
 }
 
 fn param_bool(p: &crate::profile::ParsedProxy, keys: &[&str]) -> bool {
+    param_bool_or(p, keys, false)
+}
+
+fn param_bool_or(p: &crate::profile::ParsedProxy, keys: &[&str], default: bool) -> bool {
     p.params
         .iter()
         .find(|(k, _)| keys.iter().any(|x| k.eq_ignore_ascii_case(x)))
         .map(|(_, v)| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
-        .unwrap_or(false)
+        .unwrap_or(default)
 }
 
 fn param_str(p: &crate::profile::ParsedProxy, key: &str) -> Option<String> {
@@ -738,7 +742,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
-                reuse: param_bool(p, &["reuse"]),
+                reuse: param_bool_or(p, &["reuse"], true),
             })
         }
         "hysteria2" => {
@@ -1007,13 +1011,22 @@ mod tests {
                 port,
                 password,
                 skip_cert_verify,
+                reuse,
                 ..
             } => {
                 assert_eq!(server, "example.com");
                 assert_eq!(port, 443);
                 assert_eq!(password, "secret");
                 assert!(skip_cert_verify);
+                assert!(reuse);
             }
+            _ => panic!("expected anytls"),
+        }
+
+        match outbound_from_proxy_body("anytls, example.com, 443, password=secret, reuse=false")
+            .unwrap()
+        {
+            Outbound::AnyTls { reuse, .. } => assert!(!reuse),
             _ => panic!("expected anytls"),
         }
     }

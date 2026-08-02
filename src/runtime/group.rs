@@ -152,6 +152,8 @@ impl PolicyEngine {
         {
             st.url_test_winner.insert(group.clone(), member.clone());
         }
+        drop(st);
+        crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok((group, member))
     }
 
@@ -248,11 +250,15 @@ impl PolicyEngine {
         if group.kind == GroupKind::UrlTest
             && let Some(winner) = self.url_test_dial_order(group).await.first().cloned()
         {
-            self.state
+            let previous = self
+                .state
                 .write()
                 .await
                 .url_test_winner
-                .insert(group.name.clone(), winner);
+                .insert(group.name.clone(), winner.clone());
+            if previous.as_ref() != Some(&winner) {
+                crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
+            }
         }
     }
 
@@ -458,6 +464,53 @@ impl PolicyEngine {
                 )
                 .await;
             }
+        }
+        if let (
+            Some(underlying),
+            Outbound::AnyTls {
+                server,
+                port,
+                password,
+                sni,
+                skip_cert_verify,
+                server_cert_fingerprint_sha256,
+                alpn,
+                reuse: true,
+            },
+        ) = (&leaf.underlying, &leaf.outbound)
+        {
+            let transport_scope = format!("{:p}:{policy}:{underlying}", Arc::as_ptr(self));
+            return crate::runtime::anytls::dial_anytls_over_reused(
+                transport_scope,
+                server,
+                *port,
+                password,
+                sni.as_deref(),
+                *skip_cert_verify,
+                *server_cert_fingerprint_sha256,
+                alpn,
+                target_host,
+                target_port,
+                || async {
+                    let transport = self
+                        .dial_inner(underlying, server, *port, chain)
+                        .await
+                        .with_context(|| {
+                            format!("underlying-proxy `{underlying}` to {server}:{port}")
+                        })?;
+                    crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+                        transport,
+                        server,
+                        sni.as_deref(),
+                        *skip_cert_verify,
+                        *server_cert_fingerprint_sha256,
+                        alpn,
+                    )
+                    .await
+                    .context("anytls TLS over underlying-proxy")
+                },
+            )
+            .await;
         }
         // underlying-proxy: first reach the proxy server via another policy.
         let transport = if let Some(und) = &leaf.underlying {
