@@ -518,7 +518,7 @@ jobs:
       - name: Validate unit syntax and hardening
         run: |
           systemd-analyze verify --recursive-errors=yes /etc/systemd/system/spike.service
-          systemd-analyze security --offline=yes --threshold=5.0 --no-pager /etc/systemd/system/spike.service
+          systemd-analyze security --offline=yes --threshold=50 --no-pager /etc/systemd/system/spike.service
           test "$(stat -c '%a:%U:%G' /etc/spike)" = "750:root:spike"
 
       - name: Exercise start, reload, restart, and stop
