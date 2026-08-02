@@ -310,55 +310,32 @@ pub async fn dial_with_transport(
             sni,
             skip_cert_verify,
         } => {
-            // Direct path: own TCP (+ optional TLS to proxy).
-            // Chained path: CONNECT over the tunnel (TLS to https proxy skipped when
-            // already reached via underlying-proxy — typical chain is plain CONNECT).
-            if let Some(mut stream) = transport {
-                if *tls {
-                    tracing::debug!("https proxy over underlying-proxy: plain CONNECT on tunnel");
-                }
-                http_connect_handshake(
-                    &mut stream,
-                    target_host,
-                    target_port,
-                    username.as_deref(),
-                    password.as_deref(),
-                )
-                .await?;
-                return Ok(stream);
-            }
-            let tcp = tcp_connect(server, *port, opts)
-                .await
-                .with_context(|| format!("HTTP(S) proxy connect {server}:{port}"))?;
+            let mut stream = match transport {
+                Some(stream) => stream,
+                None => AnyStream::new(
+                    tcp_connect(server, *port, opts)
+                        .await
+                        .with_context(|| format!("HTTP(S) proxy connect {server}:{port}"))?,
+                ),
+            };
             if *tls {
-                let mut tls_stream = crate::runtime::trojan::wrap_tls(
-                    tcp,
+                stream = trojan::wrap_tls_stream(
+                    stream,
                     sni.as_deref().unwrap_or(server),
                     *skip_cert_verify,
                 )
                 .await
                 .with_context(|| format!("TLS to https proxy {server}"))?;
-                http_connect_handshake(
-                    &mut tls_stream,
-                    target_host,
-                    target_port,
-                    username.as_deref(),
-                    password.as_deref(),
-                )
-                .await?;
-                Ok(AnyStream::new(tls_stream))
-            } else {
-                let mut stream = tcp;
-                http_connect_handshake(
-                    &mut stream,
-                    target_host,
-                    target_port,
-                    username.as_deref(),
-                    password.as_deref(),
-                )
-                .await?;
-                Ok(AnyStream::new(stream))
             }
+            http_connect_handshake(
+                &mut stream,
+                target_host,
+                target_port,
+                username.as_deref(),
+                password.as_deref(),
+            )
+            .await?;
+            Ok(stream)
         }
         Outbound::Socks5 {
             server,
@@ -370,25 +347,22 @@ pub async fn dial_with_transport(
             skip_cert_verify,
         } => {
             let mut stream = match transport {
-                Some(t) => t,
-                None => {
-                    let tcp = tcp_connect(server, *port, opts)
+                Some(stream) => stream,
+                None => AnyStream::new(
+                    tcp_connect(server, *port, opts)
                         .await
-                        .with_context(|| format!("SOCKS5 connect {server}:{port}"))?;
-                    if *tls {
-                        let tls_stream = crate::runtime::trojan::wrap_tls(
-                            tcp,
-                            sni.as_deref().unwrap_or(server),
-                            *skip_cert_verify,
-                        )
-                        .await
-                        .with_context(|| format!("TLS to socks5-tls {server}"))?;
-                        AnyStream::new(tls_stream)
-                    } else {
-                        AnyStream::new(tcp)
-                    }
-                }
+                        .with_context(|| format!("SOCKS5 connect {server}:{port}"))?,
+                ),
             };
+            if *tls {
+                stream = trojan::wrap_tls_stream(
+                    stream,
+                    sni.as_deref().unwrap_or(server),
+                    *skip_cert_verify,
+                )
+                .await
+                .with_context(|| format!("TLS to socks5-tls {server}"))?;
+            }
             socks5_handshake(&mut stream, username.as_deref(), password.as_deref()).await?;
             socks5_connect(&mut stream, target_host, target_port).await?;
             Ok(stream)
@@ -432,14 +406,16 @@ pub async fn dial_with_transport(
             ws_headers,
         } => {
             if let Some(t) = transport {
-                // Chained: assume transport is already TLS (or plain tunnel).
-                let mut stream = t;
+                let server_name = sni.as_deref().unwrap_or(server);
+                let mut stream = trojan::wrap_tls_stream(t, server_name, *skip_cert_verify)
+                    .await
+                    .context("trojan TLS over underlying-proxy")?;
                 if *ws {
                     let path = ws_path.as_deref().unwrap_or("/");
                     let headers = crate::runtime::ws::parse_ws_headers(ws_headers.as_deref());
                     stream = crate::runtime::ws::upgrade_websocket(
                         stream,
-                        sni.as_deref().unwrap_or(server),
+                        server_name,
                         *port,
                         path,
                         &headers,
@@ -502,8 +478,10 @@ pub async fn dial_with_transport(
             reuse,
         } => {
             if let Some(t) = transport {
-                // underlying already provided a stream to the proxy; still need TLS if not present.
-                // Assume transport is already the TLS session (rare); run session on top.
+                let t =
+                    trojan::wrap_tls_stream(t, sni.as_deref().unwrap_or(server), *skip_cert_verify)
+                        .await
+                        .context("anytls TLS over underlying-proxy")?;
                 anytls::dial_anytls_over(t, password, target_host, target_port).await
             } else {
                 anytls::dial_anytls(
@@ -600,7 +578,13 @@ pub async fn dial_with_transport(
         } => {
             if let Some(mut t) = transport {
                 if *tls {
-                    bail!("vmess+tls over underlying-proxy not supported");
+                    t = trojan::wrap_tls_stream(
+                        t,
+                        sni.as_deref().unwrap_or(server),
+                        *skip_cert_verify,
+                    )
+                    .await
+                    .context("vmess TLS over underlying-proxy")?;
                 }
                 if *ws {
                     let path = ws_path.as_deref().unwrap_or("/");
@@ -862,6 +846,29 @@ fn base64_encode(input: &str) -> String {
 mod parse_tests {
     use super::*;
 
+    async fn assert_chained_protocol_starts_with_tls(outbound: Outbound) {
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let dial = dial_with_transport(
+            &outbound,
+            Some(AnyStream::new(client)),
+            "target.example",
+            443,
+            DialOptions::default(),
+        );
+        let inspect = async move {
+            let mut record = [0u8; 3];
+            server.read_exact(&mut record).await.unwrap();
+            assert_eq!(record[0], 0x16, "expected a TLS handshake record");
+            assert_eq!(&record[1..], &[0x03, 0x01], "expected TLS record version");
+            server.shutdown().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(dial, inspect);
+        assert!(
+            result.is_err(),
+            "the mock TLS peer closes after ClientHello"
+        );
+    }
+
     #[test]
     fn http_connect_authority_brackets_ipv6_literals() {
         assert_eq!(proxy_authority("2001:db8::1", 443), "[2001:db8::1]:443");
@@ -895,6 +902,64 @@ mod parse_tests {
                 assert!(skip_cert_verify);
             }
             _ => panic!("expected Http"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_protocols_negotiate_tls_over_underlying_streams() {
+        let protocols = [
+            Outbound::Http {
+                server: "proxy.example".into(),
+                port: 443,
+                username: None,
+                password: None,
+                tls: true,
+                sni: None,
+                skip_cert_verify: true,
+            },
+            Outbound::Socks5 {
+                server: "proxy.example".into(),
+                port: 443,
+                username: None,
+                password: None,
+                tls: true,
+                sni: None,
+                skip_cert_verify: true,
+            },
+            Outbound::Trojan {
+                server: "proxy.example".into(),
+                port: 443,
+                password: "test-password".into(),
+                sni: None,
+                skip_cert_verify: true,
+                ws: false,
+                ws_path: None,
+                ws_headers: None,
+            },
+            Outbound::AnyTls {
+                server: "proxy.example".into(),
+                port: 443,
+                password: "test-password".into(),
+                sni: None,
+                skip_cert_verify: true,
+                reuse: false,
+            },
+            Outbound::Vmess {
+                server: "proxy.example".into(),
+                port: 443,
+                uuid: "00000000-0000-0000-0000-000000000000".into(),
+                security: VmessSecurity::Aes128Gcm,
+                tls: true,
+                sni: None,
+                skip_cert_verify: true,
+                ws: false,
+                ws_path: None,
+                ws_headers: None,
+            },
+        ];
+
+        for outbound in protocols {
+            assert_chained_protocol_starts_with_tls(outbound).await;
         }
     }
 }

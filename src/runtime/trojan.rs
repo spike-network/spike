@@ -45,6 +45,37 @@ pub async fn wrap_tls_alpn(
         .with_context(|| format!("TLS handshake to {server_name}"))
 }
 
+/// Wrap an arbitrary connected byte stream in TLS.
+///
+/// Unlike [`wrap_tls`], this accepts a stream produced by another outbound and
+/// is therefore the primitive used to stack TLS-based protocols on top of an
+/// `underlying-proxy` chain.
+pub async fn wrap_tls_stream(
+    stream: AnyStream,
+    server_name: &str,
+    skip_cert_verify: bool,
+) -> Result<AnyStream> {
+    wrap_tls_stream_alpn(stream, server_name, skip_cert_verify, &[]).await
+}
+
+/// Wrap an arbitrary connected byte stream in TLS with explicit ALPN values.
+pub async fn wrap_tls_stream_alpn(
+    stream: AnyStream,
+    server_name: &str,
+    skip_cert_verify: bool,
+    alpn: &[Vec<u8>],
+) -> Result<AnyStream> {
+    let config = build_tls_config_alpn(skip_cert_verify, alpn)?;
+    let connector = TlsConnector::from(config);
+    let name = ServerName::try_from(server_name.to_string())
+        .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;
+    let tls = connector
+        .connect(name, stream)
+        .await
+        .with_context(|| format!("TLS handshake to {server_name}"))?;
+    Ok(AnyStream::new(tls))
+}
+
 /// Dial a Trojan server and open a CONNECT tunnel to target.
 #[allow(clippy::too_many_arguments)] // dial params mirror the Surge Trojan schema
 pub async fn dial_trojan(
