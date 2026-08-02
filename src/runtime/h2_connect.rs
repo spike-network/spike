@@ -46,6 +46,21 @@ pub async fn dial_h2_connect(
     session.open_tunnel(target_host, target_port).await
 }
 
+/// Dial via HTTP/2 CONNECT over a stream that already reaches the h2 proxy.
+///
+/// Chained sessions are intentionally not placed in the global pool: the pool
+/// key does not encode the resolved underlying policy path, so sharing one
+/// could send traffic through a stale or different selection-group member.
+pub async fn dial_h2_connect_over(
+    cfg: &H2ConnectConfig,
+    stream: AnyStream,
+    target_host: &str,
+    target_port: u16,
+) -> Result<AnyStream> {
+    let session = H2Session::connect_over(cfg, stream).await?;
+    session.open_tunnel(target_host, target_port).await
+}
+
 // --- session pool ---
 
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
@@ -125,9 +140,13 @@ impl H2Session {
         let tcp = crate::runtime::outbound::tcp_connect(&cfg.server, cfg.port, opts)
             .await
             .with_context(|| format!("h2-connect connect {}:{}", cfg.server, cfg.port))?;
+        Self::connect_over(cfg, AnyStream::new(tcp)).await
+    }
+
+    async fn connect_over(cfg: &H2ConnectConfig, stream: AnyStream) -> Result<Self> {
         let sni = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
-        let tls = crate::runtime::trojan::wrap_tls_alpn(
-            tcp,
+        let tls = crate::runtime::trojan::wrap_tls_stream_alpn(
+            stream,
             sni,
             cfg.skip_cert_verify,
             &[b"h2".to_vec()],

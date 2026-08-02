@@ -548,9 +548,6 @@ pub async fn dial_with_transport(
             max_streams,
             trust_tunnel,
         } => {
-            if transport.is_some() {
-                bail!("h2-connect/trust-tunnel over underlying-proxy not supported yet");
-            }
             let cfg = crate::runtime::h2_connect::H2ConnectConfig {
                 server: server.clone(),
                 port: *port,
@@ -562,7 +559,18 @@ pub async fn dial_with_transport(
                 max_streams: *max_streams,
                 trust_tunnel: *trust_tunnel,
             };
-            crate::runtime::h2_connect::dial_h2_connect(&cfg, target_host, target_port, opts).await
+            if let Some(stream) = transport {
+                crate::runtime::h2_connect::dial_h2_connect_over(
+                    &cfg,
+                    stream,
+                    target_host,
+                    target_port,
+                )
+                .await
+            } else {
+                crate::runtime::h2_connect::dial_h2_connect(&cfg, target_host, target_port, opts)
+                    .await
+            }
         }
         Outbound::Vmess {
             server,
@@ -955,6 +963,17 @@ mod parse_tests {
                 ws: false,
                 ws_path: None,
                 ws_headers: None,
+            },
+            Outbound::H2Connect {
+                server: "proxy.example".into(),
+                port: 443,
+                username: None,
+                password: None,
+                sni: None,
+                skip_cert_verify: true,
+                headers: None,
+                max_streams: 3,
+                trust_tunnel: false,
             },
         ];
 
