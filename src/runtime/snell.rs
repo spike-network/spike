@@ -9,6 +9,10 @@
 //! 2. Client salt (16B) + AEAD frames carrying CONNECT header
 //! 3. Server salt + AEAD frames; first plaintext byte = response status
 //! 4. Bidirectional framed AEAD relay
+//!
+//! The response status is read lazily. Reference servers may merge it with
+//! the first upstream payload, so waiting for it during dial would deadlock
+//! until the client writes application data.
 
 use crate::runtime::stream::AnyStream;
 use aes_gcm::{
@@ -145,8 +149,8 @@ fn make_v4_padding(payload_cipher: &[u8], padding_length: usize) -> Vec<u8> {
 
 /// Dial Snell and open a TCP tunnel to target.
 ///
-/// When `reuse=true`, idle connections are pooled (ConnectV2) and reused after
-/// the tunnel half-closes.
+/// `reuse=true` selects Snell's ConnectV2 command. Each dial currently uses a
+/// fresh transport; client-side pooling is intentionally not advertised.
 #[allow(clippy::too_many_arguments)] // dial params mirror the Surge Snell schema
 pub async fn dial_snell(
     server: &str,
@@ -159,39 +163,13 @@ pub async fn dial_snell(
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let key = PoolKey {
-        server: server.to_string(),
-        port,
-        psk: psk.to_string(),
-        obfs: obfs.unwrap_or("").to_string(),
-        obfs_host: obfs_host.unwrap_or("").to_string(),
-    };
-
-    if reuse && let Some(mut snell) = pool_take(&key) {
-        match snell
-            .write_connect_header(target_host, target_port, true)
-            .await
-        {
-            Ok(()) => match snell.read_reply().await {
-                Ok(()) => {
-                    return Ok(AnyStream::new(PooledSnell {
-                        inner: Some(snell),
-                        key: Some(key),
-                    }));
-                }
-                Err(_) => { /* drop dead conn */ }
-            },
-            Err(_) => { /* drop */ }
-        }
-    }
-
     let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("snell connect {server}:{port}"))?;
     let host = obfs_host.unwrap_or(server);
     let stream =
         crate::runtime::simple_obfs::wrap_obfs(AnyStream::new(tcp), obfs, host, port).await?;
-    dial_snell_over_keyed(stream, psk, reuse, target_host, target_port, Some(key)).await
+    dial_snell_over_inner(stream, psk, reuse, target_host, target_port).await
 }
 
 pub async fn dial_snell_over(
@@ -201,172 +179,188 @@ pub async fn dial_snell_over(
     target_host: &str,
     target_port: u16,
 ) -> Result<AnyStream> {
-    dial_snell_over_keyed(stream, psk, reuse, target_host, target_port, None).await
+    dial_snell_over_inner(stream, psk, reuse, target_host, target_port).await
 }
 
-async fn dial_snell_over_keyed(
+async fn dial_snell_over_inner(
     stream: AnyStream,
     psk: &str,
     reuse: bool,
     target_host: &str,
     target_port: u16,
-    key: Option<PoolKey>,
 ) -> Result<AnyStream> {
     let mut snell = SnellConn::new(stream, psk.as_bytes())?;
     snell
         .write_connect_header(target_host, target_port, reuse)
         .await?;
-    snell.read_reply().await?;
-    if reuse {
-        Ok(AnyStream::new(PooledSnell {
-            inner: Some(snell),
-            key,
-        }))
-    } else {
-        Ok(AnyStream::new(snell))
-    }
+    Ok(AnyStream::new(snell))
 }
 
-// --- connection pool (ConnectV2) ---
-
-#[derive(Clone, Hash, Eq, PartialEq, Debug)]
-struct PoolKey {
-    server: String,
-    port: u16,
-    psk: String,
-    obfs: String,
-    obfs_host: String,
+struct SnellReader {
+    raw: tokio::io::ReadHalf<AnyStream>,
+    psk: Vec<u8>,
+    aead: Option<Aes128Gcm>,
+    nonce: [u8; NONCE_SIZE],
 }
 
-static SNELL_POOL: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<PoolKey, std::collections::VecDeque<SnellConn>>>,
-> = std::sync::OnceLock::new();
-
-fn snell_pool() -> &'static std::sync::Mutex<
-    std::collections::HashMap<PoolKey, std::collections::VecDeque<SnellConn>>,
-> {
-    SNELL_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-fn pool_take(key: &PoolKey) -> Option<SnellConn> {
-    snell_pool().lock().ok()?.get_mut(key)?.pop_front()
-}
-
-fn pool_put(key: PoolKey, conn: SnellConn) {
-    if let Ok(mut map) = snell_pool().lock() {
-        let q = map.entry(key).or_default();
-        if q.len() < 8 {
-            q.push_back(conn);
+impl SnellReader {
+    async fn read_frame(&mut self) -> Result<Vec<u8>> {
+        if self.aead.is_none() {
+            let mut salt = [0u8; SALT_SIZE];
+            self.raw.read_exact(&mut salt).await?;
+            let key = snell_kdf(&self.psk, &salt)?;
+            self.aead = Some(aead(&key)?);
         }
+        let cipher = self.aead.as_ref().context("snell reader not ready")?;
+        let mut header_cipher = vec![0u8; HEADER_CIPHER];
+        self.raw.read_exact(&mut header_cipher).await?;
+        let header = cipher
+            .decrypt(Nonce::from_slice(&self.nonce), header_cipher.as_ref())
+            .map_err(|error| anyhow::anyhow!("snell open header: {error}"))?;
+        incr_nonce(&mut self.nonce);
+        if header.len() != HEADER_PLAIN || header[0] != 4 {
+            bail!("snell invalid frame header");
+        }
+
+        let padding_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let payload_len = u16::from_be_bytes([header[5], header[6]]) as usize;
+        if payload_len == 0 {
+            if padding_len != 0 {
+                bail!("snell zero chunk with padding");
+            }
+            return Ok(Vec::new());
+        }
+        if payload_len > MAX_PAYLOAD || padding_len > MAX_PAYLOAD {
+            bail!("snell frame too large");
+        }
+
+        let mut frame = vec![0u8; padding_len + payload_len + 16];
+        self.raw.read_exact(&mut frame).await?;
+        let (padding, payload_cipher) = frame.split_at_mut(padding_len);
+        if padding_len > 0 {
+            swap_padding(padding, payload_cipher);
+        }
+        let plain = cipher
+            .decrypt(Nonce::from_slice(&self.nonce), payload_cipher.as_ref())
+            .map_err(|error| anyhow::anyhow!("snell open payload: {error}"))?;
+        incr_nonce(&mut self.nonce);
+        Ok(plain)
     }
 }
 
-/// Wraps a SnellConn; on drop half-closes and returns it to the pool.
-struct PooledSnell {
-    inner: Option<SnellConn>,
-    key: Option<PoolKey>,
+struct SnellWriter {
+    raw: tokio::io::WriteHalf<AnyStream>,
+    aead: Aes128Gcm,
+    nonce: [u8; NONCE_SIZE],
+    salt: [u8; SALT_SIZE],
+    salt_sent: bool,
+    initial_padding: usize,
 }
 
-impl Drop for PooledSnell {
-    fn drop(&mut self) {
-        if let (Some(mut conn), Some(key)) = (self.inner.take(), self.key.take()) {
-            // Best-effort half-close then pool
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    let _ = conn.write_frame(&[], 0).await;
-                })
-            });
-            // Reset reply state for next connect on same salt/AEAD? Snell V2
-            // reuses the AEAD session; next CONNECT is another framed message.
-            conn.reply_done = false;
-            conn.r_plain.clear();
-            conn.r_plain_pos = 0;
-            pool_put(key, conn);
+impl SnellWriter {
+    fn new(raw: tokio::io::WriteHalf<AnyStream>, psk: &[u8]) -> Result<Self> {
+        let mut salt = [0u8; SALT_SIZE];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let key = snell_kdf(psk, &salt)?;
+        Ok(Self {
+            raw,
+            aead: aead(&key)?,
+            nonce: [0u8; NONCE_SIZE],
+            salt,
+            salt_sent: false,
+            initial_padding: INITIAL_PAD_MIN + (rand::random::<usize>() % INITIAL_PAD_SPAN),
+        })
+    }
+
+    async fn write_all_framed(&mut self, data: &[u8]) -> Result<()> {
+        let mut offset = 0;
+        while offset < data.len() {
+            let end = (offset + MAX_PAYLOAD).min(data.len());
+            let padding_len = if self.salt_sent {
+                0
+            } else {
+                self.initial_padding
+            };
+            self.write_frame(&data[offset..end], padding_len).await?;
+            offset = end;
         }
+        Ok(())
+    }
+
+    async fn write_frame(&mut self, payload: &[u8], padding_len: usize) -> Result<()> {
+        if payload.len() > MAX_PAYLOAD || padding_len > MAX_PAYLOAD {
+            bail!("snell frame too large");
+        }
+        let mut header = [0u8; HEADER_PLAIN];
+        header[0] = 4;
+        header[3..5].copy_from_slice(&(padding_len as u16).to_be_bytes());
+        header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+
+        let header_cipher = self
+            .aead
+            .encrypt(Nonce::from_slice(&self.nonce), header.as_ref())
+            .map_err(|error| anyhow::anyhow!("snell seal header: {error}"))?;
+        incr_nonce(&mut self.nonce);
+        let mut payload_cipher = if payload.is_empty() {
+            Vec::new()
+        } else {
+            let encrypted = self
+                .aead
+                .encrypt(Nonce::from_slice(&self.nonce), payload)
+                .map_err(|error| anyhow::anyhow!("snell seal payload: {error}"))?;
+            incr_nonce(&mut self.nonce);
+            encrypted
+        };
+
+        let mut padding = make_v4_padding(&payload_cipher, padding_len);
+        if padding_len > 0 {
+            swap_padding(&mut padding, &mut payload_cipher);
+        }
+
+        if !self.salt_sent {
+            self.raw.write_all(&self.salt).await?;
+            self.salt_sent = true;
+        }
+        self.raw.write_all(&header_cipher).await?;
+        self.raw.write_all(&padding).await?;
+        self.raw.write_all(&payload_cipher).await?;
+        Ok(())
     }
 }
 
-impl AsyncRead for PooledSnell {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.inner.as_mut() {
-            Some(c) => Pin::new(c).poll_read(cx, buf),
-            None => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "snell pooled gone",
-            ))),
-        }
-    }
-}
-
-impl AsyncWrite for PooledSnell {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.inner.as_mut() {
-            Some(c) => Pin::new(c).poll_write(cx, buf),
-            None => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "snell pooled gone",
-            ))),
-        }
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match self.inner.as_mut() {
-            Some(c) => Pin::new(c).poll_flush(cx),
-            None => Poll::Ready(Ok(())),
-        }
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match self.inner.as_mut() {
-            Some(c) => Pin::new(c).poll_shutdown(cx),
-            None => Poll::Ready(Ok(())),
-        }
-    }
-}
+type ReadFrameFuture =
+    Pin<Box<dyn Future<Output = (SnellReader, Result<Vec<u8>>)> + Send + 'static>>;
+type WriteFramesFuture =
+    Pin<Box<dyn Future<Output = (SnellWriter, io::Result<usize>)> + Send + 'static>>;
 
 struct SnellConn {
-    raw: AnyStream,
-    psk: Vec<u8>,
-    // writer
-    w_aead: Option<Aes128Gcm>,
-    w_nonce: [u8; NONCE_SIZE],
-    w_salt: [u8; SALT_SIZE],
-    w_salt_sent: bool,
-    initial_pad: usize,
-    // reader
-    r_aead: Option<Aes128Gcm>,
-    r_nonce: [u8; NONCE_SIZE],
+    reader: Option<SnellReader>,
+    writer: Option<SnellWriter>,
+    read_future: Option<ReadFrameFuture>,
+    write_future: Option<WriteFramesFuture>,
     r_plain: Vec<u8>,
     r_plain_pos: usize,
     reply_done: bool,
+    read_eof: bool,
 }
 
 impl SnellConn {
     fn new(raw: AnyStream, psk: &[u8]) -> Result<Self> {
-        let mut w_salt = [0u8; SALT_SIZE];
-        rand::thread_rng().fill_bytes(&mut w_salt);
-        let key = snell_kdf(psk, &w_salt)?;
-        let w_aead = aead(&key)?;
-        let pad = INITIAL_PAD_MIN + (rand::random::<usize>() % INITIAL_PAD_SPAN);
+        let (read, write) = tokio::io::split(raw);
         Ok(Self {
-            raw,
-            psk: psk.to_vec(),
-            w_aead: Some(w_aead),
-            w_nonce: [0u8; NONCE_SIZE],
-            w_salt,
-            w_salt_sent: false,
-            initial_pad: pad,
-            r_aead: None,
-            r_nonce: [0u8; NONCE_SIZE],
+            reader: Some(SnellReader {
+                raw: read,
+                psk: psk.to_vec(),
+                aead: None,
+                nonce: [0u8; NONCE_SIZE],
+            }),
+            writer: Some(SnellWriter::new(write, psk)?),
+            read_future: None,
+            write_future: None,
             r_plain: Vec::new(),
             r_plain_pos: 0,
             reply_done: false,
+            read_eof: false,
         })
     }
 
@@ -381,162 +375,39 @@ impl SnellConn {
         hdr.push(host.len() as u8);
         hdr.extend_from_slice(host.as_bytes());
         hdr.extend_from_slice(&port.to_be_bytes());
-        self.write_all_framed(&hdr).await
+        self.writer
+            .as_mut()
+            .context("snell writer unavailable")?
+            .write_all_framed(&hdr)
+            .await
     }
 
-    async fn write_all_framed(&mut self, data: &[u8]) -> Result<()> {
-        let mut off = 0;
-        while off < data.len() {
-            let end = (off + MAX_PAYLOAD).min(data.len());
-            let pad = if !self.w_salt_sent {
-                self.initial_pad
-            } else {
-                0
-            };
-            self.write_frame(&data[off..end], pad).await?;
-            off = end;
-        }
+    fn start_read_frame(&mut self) -> io::Result<()> {
+        let mut reader = self
+            .reader
+            .take()
+            .ok_or_else(|| io::Error::other("snell reader unavailable"))?;
+        self.read_future = Some(Box::pin(async move {
+            let result = reader.read_frame().await;
+            (reader, result)
+        }));
         Ok(())
     }
 
-    async fn write_frame(&mut self, payload: &[u8], padding_len: usize) -> Result<()> {
-        if payload.len() > MAX_PAYLOAD {
-            bail!("snell frame too large");
-        }
-        let aead = self.w_aead.as_ref().context("snell writer not ready")?;
-        let mut header = [0u8; HEADER_PLAIN];
-        header[0] = 4;
-        header[3..5].copy_from_slice(&(padding_len as u16).to_be_bytes());
-        header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-
-        let nonce = Nonce::from_slice(&self.w_nonce);
-        let header_c = aead
-            .encrypt(nonce, header.as_ref())
-            .map_err(|e| anyhow::anyhow!("snell seal header: {e}"))?;
-        incr_nonce(&mut self.w_nonce);
-
-        let mut payload_c = if payload.is_empty() {
-            Vec::new()
-        } else {
-            let nonce = Nonce::from_slice(&self.w_nonce);
-            let c = aead
-                .encrypt(nonce, payload)
-                .map_err(|e| anyhow::anyhow!("snell seal payload: {e}"))?;
-            incr_nonce(&mut self.w_nonce);
-            c
-        };
-
-        let mut padding = make_v4_padding(&payload_c, padding_len);
-        if padding_len > 0 {
-            swap_padding(&mut padding, &mut payload_c);
-        }
-
-        if !self.w_salt_sent {
-            self.raw.write_all(&self.w_salt).await?;
-            self.w_salt_sent = true;
-        }
-        self.raw.write_all(&header_c).await?;
-        if padding_len > 0 {
-            self.raw.write_all(&padding).await?;
-        }
-        if !payload_c.is_empty() {
-            self.raw.write_all(&payload_c).await?;
-        }
-        Ok(())
-    }
-
-    async fn ensure_reader(&mut self) -> Result<()> {
-        if self.r_aead.is_some() {
-            return Ok(());
-        }
-        let mut salt = [0u8; SALT_SIZE];
-        self.raw.read_exact(&mut salt).await?;
-        let key = snell_kdf(&self.psk, &salt)?;
-        self.r_aead = Some(aead(&key)?);
-        Ok(())
-    }
-
-    async fn read_frame(&mut self) -> Result<Vec<u8>> {
-        self.ensure_reader().await?;
-        let aead = self.r_aead.as_ref().unwrap();
-        let mut header_c = vec![0u8; HEADER_CIPHER];
-        self.raw.read_exact(&mut header_c).await?;
-        let nonce = Nonce::from_slice(&self.r_nonce);
-        let header = aead
-            .decrypt(nonce, header_c.as_ref())
-            .map_err(|e| anyhow::anyhow!("snell open header: {e}"))?;
-        incr_nonce(&mut self.r_nonce);
-        if header.len() != HEADER_PLAIN || header[0] != 4 {
-            bail!("snell invalid frame header");
-        }
-        let pad_len = u16::from_be_bytes([header[3], header[4]]) as usize;
-        let pay_len = u16::from_be_bytes([header[5], header[6]]) as usize;
-        if pay_len == 0 {
-            if pad_len != 0 {
-                bail!("snell zero chunk with padding");
+    fn poll_write_completion(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<usize>> {
+        let poll = self
+            .write_future
+            .as_mut()
+            .expect("write future exists")
+            .as_mut()
+            .poll(cx);
+        match poll {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready((writer, result)) => {
+                self.write_future = None;
+                self.writer = Some(writer);
+                Poll::Ready(result)
             }
-            return Ok(Vec::new()); // half-close
-        }
-        if pay_len > MAX_PAYLOAD {
-            bail!("snell payload too large");
-        }
-        let cipher_len = pay_len + 16;
-        let mut frame = vec![0u8; pad_len + cipher_len];
-        self.raw.read_exact(&mut frame).await?;
-        let (pad, pay_c) = frame.split_at_mut(pad_len);
-        if pad_len > 0 {
-            swap_padding(pad, pay_c);
-        }
-        let nonce = Nonce::from_slice(&self.r_nonce);
-        let plain = aead
-            .decrypt(nonce, pay_c.as_ref())
-            .map_err(|e| anyhow::anyhow!("snell open payload: {e}"))?;
-        incr_nonce(&mut self.r_nonce);
-        Ok(plain)
-    }
-
-    async fn read_reply(&mut self) -> Result<()> {
-        if self.reply_done {
-            return Ok(());
-        }
-        // First plaintext byte of the stream is the status.
-        loop {
-            if self.r_plain_pos < self.r_plain.len() {
-                break;
-            }
-            let chunk = self.read_frame().await?;
-            if chunk.is_empty() {
-                bail!("snell closed before reply");
-            }
-            self.r_plain = chunk;
-            self.r_plain_pos = 0;
-        }
-        let status = self.r_plain[self.r_plain_pos];
-        self.r_plain_pos += 1;
-        self.reply_done = true;
-        match status {
-            RESP_TUNNEL | RESP_PONG => Ok(()),
-            RESP_ERROR => {
-                // code + msg_len + msg may follow in stream; best-effort
-                bail!("snell server returned error");
-            }
-            other => bail!("snell unknown response 0x{other:02x}"),
-        }
-    }
-
-    async fn fill_plain(&mut self) -> io::Result<()> {
-        if self.r_plain_pos < self.r_plain.len() {
-            return Ok(());
-        }
-        self.r_plain.clear();
-        self.r_plain_pos = 0;
-        match self.read_frame().await {
-            Ok(c) if c.is_empty() => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "snell EOF")),
-            Ok(c) => {
-                self.r_plain = c;
-                Ok(())
-            }
-            Err(e) => Err(io::Error::other(e)),
         }
     }
 }
@@ -547,65 +418,72 @@ impl AsyncRead for SnellConn {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // Ensure reply consumed
-        if !self.reply_done {
-            let fut = self.read_reply();
-            tokio::pin!(fut);
-            match fut.poll(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Err(io::Error::other(e)));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
         loop {
             if self.r_plain_pos < self.r_plain.len() {
+                if !self.reply_done {
+                    let status = self.r_plain[self.r_plain_pos];
+                    self.r_plain_pos += 1;
+                    self.reply_done = true;
+                    match status {
+                        RESP_TUNNEL | RESP_PONG => {}
+                        RESP_ERROR => {
+                            return Poll::Ready(Err(io::Error::other(
+                                "snell server returned error",
+                            )));
+                        }
+                        other => {
+                            return Poll::Ready(Err(io::Error::other(format!(
+                                "snell unknown response 0x{other:02x}"
+                            ))));
+                        }
+                    }
+                    continue;
+                }
                 let n = std::cmp::min(buf.remaining(), self.r_plain.len() - self.r_plain_pos);
                 buf.put_slice(&self.r_plain[self.r_plain_pos..self.r_plain_pos + n]);
                 self.r_plain_pos += n;
                 return Poll::Ready(Ok(()));
             }
-            // Need more frames — blockingly fill is hard in poll; use try via spawn-blocking pattern
-            // Instead read using futures on raw is complex; use a simple approach:
-            // store pending future not available — use block_in_place is bad.
-            // Fall back: use poll_read path with manual state machine for frame.
-            return match Pin::new(&mut *self).poll_fill_frame(cx) {
-                Poll::Ready(Ok(())) => continue,
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
-            };
-        }
-    }
-}
-
-impl SnellConn {
-    fn poll_fill_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
-    ) -> Poll<io::Result<()>> {
-        // Use a boxed future stored? Simpler: read via tokio::io::ReadBuf on raw with internal buffer.
-        // For MVP, use `futures` not available — implement frame read with internal byte buffer.
-        // Easiest path that works: spawn blocking is wrong.
-        // Use `tokio::task::block_in_place` only if multi-thread runtime — fragile.
-        //
-        // Re-implement: keep rx_raw buffer and state machine in poll.
-        let this = &mut *self;
-        // Delegate to async fill via poll_fn helper by reading exact with Pin project on raw.
-        // We'll use a synchronous-style read by polling read_exact on raw for fixed sizes.
-        // State machine stages stored as enum would be long; use temporary buffer approach:
-
-        // For correctness under load, use `tokio::io::AsyncReadExt` via `poll_fn` from
-        // a reusable future in the struct. Add optional pending read future...
-        // Simpler approach used by many proxies: make SnellConn::read use async only
-        // through copy_bidirectional which polls AsyncRead — we need poll_read to work.
-
-        // Fallback: block_in_place for frame fill (runtime is multi-thread).
-        match tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(this.fill_plain())
-        }) {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(e) => Poll::Ready(Err(e)),
+            if self.read_eof {
+                return Poll::Ready(Ok(()));
+            }
+            if self.read_future.is_none()
+                && let Err(error) = self.start_read_frame()
+            {
+                return Poll::Ready(Err(error));
+            }
+            let poll = self
+                .read_future
+                .as_mut()
+                .expect("read future exists")
+                .as_mut()
+                .poll(cx);
+            match poll {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready((reader, result)) => {
+                    self.read_future = None;
+                    self.reader = Some(reader);
+                    match result {
+                        Ok(chunk) if chunk.is_empty() => {
+                            if !self.reply_done {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "snell closed before reply",
+                                )));
+                            }
+                            self.read_eof = true;
+                        }
+                        Ok(chunk) => {
+                            self.r_plain = chunk;
+                            self.r_plain_pos = 0;
+                        }
+                        Err(error) => return Poll::Ready(Err(io::Error::other(error))),
+                    }
+                }
+            }
         }
     }
 }
@@ -613,32 +491,63 @@ impl SnellConn {
 impl AsyncWrite for SnellConn {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
+        cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        // Frame entire write as one or more frames via block_on for MVP.
-        let this = &mut *self;
-        let len = buf.len();
-        match tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(this.write_all_framed(buf))
-        }) {
-            Ok(()) => Poll::Ready(Ok(len)),
-            Err(e) => Poll::Ready(Err(io::Error::other(e))),
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
+        if self.write_future.is_none() {
+            let Some(mut writer) = self.writer.take() else {
+                return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
+            };
+            let payload = buf.to_vec();
+            self.write_future = Some(Box::pin(async move {
+                let len = payload.len();
+                let result = writer
+                    .write_all_framed(&payload)
+                    .await
+                    .map(|()| len)
+                    .map_err(io::Error::other);
+                (writer, result)
+            }));
+        }
+        self.poll_write_completion(cx)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.raw).poll_flush(cx)
+        if self.write_future.is_some() {
+            match self.poll_write_completion(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(_)) => {}
+            }
+        }
+        let Some(writer) = self.writer.as_mut() else {
+            return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
+        };
+        Pin::new(&mut writer.raw).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.raw).poll_shutdown(cx)
+        if self.write_future.is_some() {
+            match self.poll_write_completion(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(_)) => {}
+            }
+        }
+        let Some(writer) = self.writer.as_mut() else {
+            return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
+        };
+        Pin::new(&mut writer.raw).poll_shutdown(cx)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
 
     #[test]
     fn kdf_length() {
@@ -655,5 +564,101 @@ mod tests {
         incr_nonce(&mut n);
         assert_eq!(n[0], 0);
         assert_eq!(n[1], 1);
+    }
+
+    fn server_reply_frame(psk: &[u8], payload: &[u8]) -> Vec<u8> {
+        let salt = *b"server-test-salt";
+        let key = snell_kdf(psk, &salt).unwrap();
+        let cipher = aead(&key).unwrap();
+        let mut nonce = [0u8; NONCE_SIZE];
+        let mut header = [0u8; HEADER_PLAIN];
+        header[0] = 4;
+        header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+
+        let header_cipher = cipher
+            .encrypt(Nonce::from_slice(&nonce), header.as_ref())
+            .unwrap();
+        incr_nonce(&mut nonce);
+        let payload_cipher = cipher.encrypt(Nonce::from_slice(&nonce), payload).unwrap();
+
+        let mut frame = Vec::with_capacity(salt.len() + header_cipher.len() + payload_cipher.len());
+        frame.extend_from_slice(&salt);
+        frame.extend_from_slice(&header_cipher);
+        frame.extend_from_slice(&payload_cipher);
+        frame
+    }
+
+    async fn read_client_frame(
+        stream: &mut tokio::io::DuplexStream,
+        psk: &[u8],
+        cipher: &mut Option<Aes128Gcm>,
+        nonce: &mut [u8; NONCE_SIZE],
+    ) -> Vec<u8> {
+        if cipher.is_none() {
+            let mut salt = [0u8; SALT_SIZE];
+            stream.read_exact(&mut salt).await.unwrap();
+            *cipher = Some(aead(&snell_kdf(psk, &salt).unwrap()).unwrap());
+        }
+        let cipher = cipher.as_ref().unwrap();
+        let mut header_cipher = vec![0u8; HEADER_CIPHER];
+        stream.read_exact(&mut header_cipher).await.unwrap();
+        let header = cipher
+            .decrypt(Nonce::from_slice(nonce), header_cipher.as_ref())
+            .unwrap();
+        incr_nonce(nonce);
+        let padding_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let payload_len = u16::from_be_bytes([header[5], header[6]]) as usize;
+        let mut frame = vec![0u8; padding_len + payload_len + 16];
+        stream.read_exact(&mut frame).await.unwrap();
+        let (padding, payload_cipher) = frame.split_at_mut(padding_len);
+        swap_padding(padding, payload_cipher);
+        let payload = cipher
+            .decrypt(Nonce::from_slice(nonce), payload_cipher.as_ref())
+            .unwrap();
+        incr_nonce(nonce);
+        payload
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dial_does_not_wait_for_deferred_server_reply() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (request_seen_tx, request_seen_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let mut cipher = None;
+            let mut nonce = [0u8; NONCE_SIZE];
+            let connect =
+                read_client_frame(&mut server, b"test-psk", &mut cipher, &mut nonce).await;
+            assert_eq!(connect[0], 0x01);
+            assert_eq!(connect[1], CMD_CONNECT);
+            request_seen_tx.send(()).unwrap();
+            let application =
+                read_client_frame(&mut server, b"test-psk", &mut cipher, &mut nonce).await;
+            assert_eq!(&application, b"PING");
+            server
+                .write_all(&server_reply_frame(b"test-psk", &[RESP_TUNNEL, b'O', b'K']))
+                .await
+                .unwrap();
+        });
+
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            dial_snell_over(
+                AnyStream::new(client),
+                "test-psk",
+                false,
+                "example.test",
+                443,
+            ),
+        )
+        .await
+        .expect("dial must not wait for a deferred response")
+        .unwrap();
+        request_seen_rx.await.unwrap();
+
+        stream.write_all(b"PING").await.unwrap();
+        let mut response = [0u8; 2];
+        stream.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"OK");
+        server_task.await.unwrap();
     }
 }
