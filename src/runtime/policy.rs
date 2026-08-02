@@ -557,6 +557,17 @@ fn param_bool_or(p: &crate::profile::ParsedProxy, keys: &[&str], default: bool) 
         .unwrap_or(default)
 }
 
+fn param_bool_strict(p: &crate::profile::ParsedProxy, key: &str) -> Result<Option<bool>> {
+    let Some(value) = param_str(p, key) else {
+        return Ok(None);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(Some(true)),
+        "false" | "0" | "no" | "off" => Ok(Some(false)),
+        _ => bail!("invalid boolean `{value}` for `{key}`"),
+    }
+}
+
 fn param_str(p: &crate::profile::ParsedProxy, key: &str) -> Option<String> {
     p.params
         .iter()
@@ -797,6 +808,11 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             })
         }
         "vmess" => {
+            if param_bool_strict(p, "vmess-aead")? == Some(false) {
+                bail!(
+                    "legacy VMess requested by vmess-aead=false is not implemented; refusing to use the AEAD wire format"
+                );
+            }
             let uuid = param_str(p, "username")
                 .ok_or_else(|| anyhow::anyhow!("vmess missing username (uuid)"))?;
             let security = crate::runtime::vmess::VmessSecurity::parse(
@@ -804,8 +820,9 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             );
             let sni = param_str(p, "sni");
             let ws = param_bool(p, &["ws"]);
-            // TLS when sni set, explicit tls=true, or ws=true (common wss path)
-            let tls = sni.is_some() || param_bool(p, &["tls"]) || ws;
+            // WebSocket and TLS are independent transports. Surge only uses
+            // TLS when TLS parameters request it; `ws=true` can mean plain WS.
+            let tls = sni.is_some() || param_bool(p, &["tls"]);
             Ok(Outbound::Vmess {
                 server: p
                     .server
@@ -904,6 +921,35 @@ mod tests {
             }
             _ => panic!("expected vmess"),
         }
+    }
+
+    #[test]
+    fn vmess_websocket_does_not_imply_tls_and_legacy_mode_fails_closed() {
+        match outbound_from_proxy_body(
+            "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, ws=true, vmess-aead=true",
+        )
+        .unwrap()
+        {
+            Outbound::Vmess { tls, ws, .. } => {
+                assert!(!tls);
+                assert!(ws);
+            }
+            _ => panic!("expected vmess"),
+        }
+
+        let error = outbound_from_proxy_body(
+            "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, vmess-aead=false",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("legacy VMess"));
+        assert!(
+            outbound_from_proxy_body(
+                "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, vmess-aead=maybe"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("invalid boolean")
+        );
     }
 
     #[test]
