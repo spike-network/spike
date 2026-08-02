@@ -267,6 +267,10 @@ async fn fetch_remote_text(
     let client = reqwest::Client::builder()
         .timeout(opts.timeout)
         .user_agent(&opts.user_agent)
+        // The allowlist and redirect checks apply to the actual destination.
+        // An ambient HTTP_PROXY/ALL_PROXY could otherwise reroute localhost or
+        // private HTTP resources through an unrelated proxy.
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
                 attempt.error("too many remote redirects")
