@@ -1,0 +1,212 @@
+#![cfg(feature = "interop-anytls")]
+
+#[path = "support/interop.rs"]
+mod interop;
+
+use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const ORIGIN_HOST: &str = "origin.test";
+const ANYTLS_HOST: &str = "anytls.test";
+const PASSWORD: &str = "interop-password";
+const ANYTLS_PORT: u16 = 8443;
+
+struct SpikeProcess {
+    child: Child,
+    profile: PathBuf,
+    http_port: u16,
+}
+
+impl SpikeProcess {
+    async fn start_with_reuse(server_port: u16, reuse: &str) -> Self {
+        let http_port = reserve_tcp_port();
+        let profile = write_profile_with_reuse(server_port, reuse);
+        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args([
+                "run",
+                "--file",
+                profile.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1",
+                "--http-port",
+                &http_port.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut process = Self {
+            child,
+            profile,
+            http_port,
+        };
+        process.wait_until_ready().await;
+        process
+    }
+
+    async fn wait_until_ready(&mut self) {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.http_port));
+        for _ in 0..200 {
+            if TcpStream::connect(address).await.is_ok() {
+                break;
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("Spike exited before listener startup: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            TcpStream::connect(address).await.is_ok(),
+            "Spike listener on {address} did not become ready"
+        );
+    }
+}
+
+impl Drop for SpikeProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.profile);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker; run only in the dedicated AnyTLS interop job"]
+async fn anytls_tls_reuse_and_tcp_interoperate() {
+    let network = DockerNetwork::start("anytls", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "anytls-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+
+    // The reference image wraps anytls-go; PSK is supplied via environment.
+    let anytls = DockerService::start(
+        DockerServiceSpec::new("anytls-server", interop::reference_image("anytls").unwrap())
+            .network(&network)
+            .network_alias(ANYTLS_HOST)
+            .publish(PublishedPort::tcp(ANYTLS_PORT))
+            .environment("PSK", PASSWORD)
+            .environment("LISTEN_ADDR", format!("0.0.0.0:{ANYTLS_PORT}")),
+    )
+    .unwrap();
+    anytls
+        .wait_for_tcp(ANYTLS_PORT, Duration::from_secs(20))
+        .unwrap();
+
+    let server_port = anytls.host_port(PublishedPort::tcp(ANYTLS_PORT)).unwrap();
+    for reuse in ["false", "true"] {
+        let spike = SpikeProcess::start_with_reuse(server_port, reuse).await;
+        assert_tcp_round_trip(spike.http_port, &format!("reuse={reuse}")).await;
+    }
+
+    let anytls_log = std::fs::read_to_string(anytls.stop().unwrap()).unwrap();
+    assert!(
+        anytls_log.contains("domizhang/anytls:0.0.13@sha256:"),
+        "{anytls_log}"
+    );
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(origin_log.contains("GET / HTTP/1.1"), "{origin_log}");
+    network.stop().unwrap();
+}
+
+fn reserve_tcp_port() -> u16 {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn write_profile_with_reuse(server_port: u16, reuse: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "spike-interop-anytls-{}-{}.conf",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(
+        &path,
+        format!(
+            "[Proxy]\n\
+             Reference = anytls, 127.0.0.1, {server_port}, password={PASSWORD}, reuse={reuse}, \
+             sni={ANYTLS_HOST}, skip-cert-verify=true\n\
+             [Rule]\n\
+             FINAL,Reference\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, spike_port));
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(
+            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_http_head(&mut stream).await;
+    assert!(
+        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+        "{case}: {}",
+        String::from_utf8_lossy(&head)
+    );
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .unwrap_or_else(|_| panic!("{case}: origin response timed out"))
+        .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n")
+            && response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n"),
+        "{case}: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut chunk = [0u8; 1024];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "Spike closed before an HTTP response");
+            head.extend_from_slice(&chunk[..read]);
+            if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+            assert!(head.len() <= 16 * 1024, "Spike response head is too large");
+        }
+    })
+    .await
+    .expect("Spike CONNECT response timed out");
+    head
+}
