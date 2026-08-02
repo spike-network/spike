@@ -299,7 +299,19 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     let first_server = tokio::spawn(async move {
         let (mut socket, _) = first_upstream.accept().await.unwrap();
         let mut request = Vec::new();
-        socket.read_to_end(&mut request).await.unwrap();
+        loop {
+            let mut chunk = [0_u8; 1024];
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "proxy closed before completing request headers");
+            request.extend_from_slice(&chunk[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+            assert!(
+                request.len() <= 16 * 1024,
+                "forwarded headers are too large"
+            );
+        }
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
             .await
