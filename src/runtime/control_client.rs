@@ -20,6 +20,7 @@ pub const CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -136,6 +137,51 @@ pub struct ControlProviderRefresh {
     pub successes_total: u64,
     pub failures_total: u64,
     pub consecutive_failures: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConnectionMetrics {
+    pub live: usize,
+    pub started_total: u64,
+    pub finished_total: u64,
+    pub succeeded_total: u64,
+    pub failed_total: u64,
+    pub kill_requests_total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDnsMetrics {
+    pub cache_entries: usize,
+    pub fake_ip_entries: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlEventMetrics {
+    pub sequence: u64,
+    pub retained: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupTestTaskMetrics {
+    pub queued: usize,
+    pub running: usize,
+    pub completed: usize,
+    pub cancelled: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlMetrics {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub started_at_unix: u64,
+    pub uptime_seconds: u64,
+    pub connections: ControlConnectionMetrics,
+    pub dns: ControlDnsMetrics,
+    pub events: ControlEventMetrics,
+    pub group_tests: ControlGroupTestTaskMetrics,
+    pub provider_refresh: ControlProviderRefresh,
 }
 
 /// Stable successful `/reload` response consumed by `spike reload`.
@@ -469,6 +515,32 @@ impl ControlApiClient {
             ));
         }
         Ok(status)
+    }
+
+    pub fn metrics(&self) -> Result<ControlMetrics, ControlClientError> {
+        let metrics: ControlMetrics = self.get_json("metrics.json")?;
+        let connections = &metrics.connections;
+        let live = u64::try_from(connections.live).unwrap_or(u64::MAX);
+        if metrics.schema_version != CONTROL_METRICS_SCHEMA_VERSION
+            || !metrics.ok
+            || connections.finished_total
+                != connections
+                    .succeeded_total
+                    .saturating_add(connections.failed_total)
+            || connections.started_total != connections.finished_total.saturating_add(live)
+            || connections.kill_requests_total > connections.started_total
+            || u64::try_from(metrics.events.retained).unwrap_or(u64::MAX) > metrics.events.sequence
+            || metrics
+                .provider_refresh
+                .successes_total
+                .saturating_add(metrics.provider_refresh.failures_total)
+                > metrics.provider_refresh.attempts_total
+        {
+            return Err(ControlClientError::InvalidStatus(
+                "runtime metrics invariants are invalid".into(),
+            ));
+        }
+        Ok(metrics)
     }
 
     pub fn reload(&self) -> Result<ControlReload, ControlClientError> {

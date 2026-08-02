@@ -36,6 +36,15 @@ pub(crate) struct GroupTestTaskManager {
     max_recent: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GroupTestTaskMetricsSnapshot {
+    pub queued: usize,
+    pub running: usize,
+    pub completed: usize,
+    pub cancelled: usize,
+    pub failed: usize,
+}
+
 impl GroupTestTaskManager {
     pub(crate) fn new(
         events: Arc<RuntimeEventLog>,
@@ -150,6 +159,37 @@ impl GroupTestTaskManager {
             self.events.publish("group-test.cancel-requested", &task);
         }
         Some(task)
+    }
+
+    pub(crate) fn metrics(&self) -> GroupTestTaskMetricsSnapshot {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut metrics = GroupTestTaskMetricsSnapshot {
+            queued: 0,
+            running: 0,
+            completed: 0,
+            cancelled: 0,
+            failed: 0,
+        };
+        for entry in state.tasks.values() {
+            match entry.task.status {
+                ControlGroupTestTaskStatus::Queued => {
+                    metrics.queued = metrics.queued.saturating_add(1)
+                }
+                ControlGroupTestTaskStatus::Running => {
+                    metrics.running = metrics.running.saturating_add(1)
+                }
+                ControlGroupTestTaskStatus::Completed => {
+                    metrics.completed = metrics.completed.saturating_add(1)
+                }
+                ControlGroupTestTaskStatus::Cancelled => {
+                    metrics.cancelled = metrics.cancelled.saturating_add(1)
+                }
+                ControlGroupTestTaskStatus::Failed => {
+                    metrics.failed = metrics.failed.saturating_add(1)
+                }
+            }
+        }
+        metrics
     }
 
     async fn run(

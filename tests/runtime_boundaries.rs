@@ -419,6 +419,37 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     assert_eq!(tasks["schema_version"], 1);
     assert_eq!(tasks["tasks"][0]["id"], task_id);
 
+    let metrics_json = raw_control_request(
+        api_port,
+        b"GET /metrics.json HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(metrics_json.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let metrics_json: serde_json::Value =
+        serde_json::from_slice(response_body(&metrics_json)).unwrap();
+    assert_eq!(metrics_json["schema_version"], 1);
+    assert_eq!(metrics_json["ok"], true);
+    assert_eq!(metrics_json["revision"], 1);
+    assert!(metrics_json["events"]["sequence"].as_u64().unwrap() > 0);
+    assert_eq!(metrics_json["group_tests"]["completed"], 1);
+
+    let prometheus = raw_control_request(
+        api_port,
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(prometheus.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let prometheus_headers = String::from_utf8_lossy(
+        &prometheus[..prometheus
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()],
+    );
+    assert!(prometheus_headers.contains("text/plain; version=0.0.4"));
+    let prometheus = String::from_utf8_lossy(response_body(&prometheus));
+    assert!(prometheus.contains("spike_runtime_revision 1\n"));
+    assert!(prometheus.contains("spike_group_test_tasks{status=\"completed\"} 1\n"));
+
     for (request, status, silent_rejection_allowed) in [
         (
             "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),

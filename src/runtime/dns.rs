@@ -502,6 +502,11 @@ pub(crate) struct DnsFlushResult {
     pub fake_ip_entries_removed: usize,
 }
 
+pub(crate) struct DnsMetricsSnapshot {
+    pub cache_entries: usize,
+    pub fake_ip_entries: usize,
+}
+
 struct RealResolution {
     ips: Vec<IpAddr>,
     source: &'static str,
@@ -716,6 +721,13 @@ impl DnsResolver {
         DnsFlushResult {
             cache_entries_removed,
             fake_ip_entries_removed,
+        }
+    }
+
+    pub(crate) async fn metrics(&self) -> DnsMetricsSnapshot {
+        DnsMetricsSnapshot {
+            cache_entries: self.cache.read().await.len(),
+            fake_ip_entries: self.fake.read().await.by_name.len(),
         }
     }
 

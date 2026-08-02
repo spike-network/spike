@@ -69,6 +69,21 @@ struct ConnectionState {
     sequence: u64,
     live: Vec<LiveConn>,
     recent: VecDeque<ControlConnection>,
+    started_total: u64,
+    finished_total: u64,
+    succeeded_total: u64,
+    failed_total: u64,
+    kill_requests_total: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnectionMetricsSnapshot {
+    pub live: usize,
+    pub started_total: u64,
+    pub finished_total: u64,
+    pub succeeded_total: u64,
+    pub failed_total: u64,
+    pub kill_requests_total: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +118,7 @@ impl ConnectionLog {
                 sequence: 0,
                 live: Vec::new(),
                 recent: VecDeque::with_capacity(max_recent.min(256)),
+                ..Default::default()
             }),
             max_recent: max_recent.max(16),
             events,
@@ -136,6 +152,7 @@ impl ConnectionLog {
             cancellation,
             kill_requested: false,
         });
+        state.started_total = state.started_total.saturating_add(1);
         state.sequence = state.sequence.saturating_add(1);
         drop(state);
         if let Some(events) = &self.events {
@@ -184,6 +201,12 @@ impl ConnectionLog {
             while state.recent.len() > self.max_recent {
                 state.recent.pop_back();
             }
+            state.finished_total = state.finished_total.saturating_add(1);
+            if record.ok {
+                state.succeeded_total = state.succeeded_total.saturating_add(1);
+            } else {
+                state.failed_total = state.failed_total.saturating_add(1);
+            }
             state.sequence = state.sequence.saturating_add(1);
             drop(state);
             if let Some(events) = &self.events {
@@ -200,6 +223,7 @@ impl ConnectionLog {
             }
             connection.kill_requested = true;
             connection.cancellation.send_replace(true);
+            state.kill_requests_total = state.kill_requests_total.saturating_add(1);
             state.sequence = state.sequence.saturating_add(1);
             if let Some(events) = &self.events {
                 events.publish("connection.kill-requested", serde_json::json!({ "id": id }));
@@ -238,6 +262,18 @@ impl ConnectionLog {
             .collect();
         let recent = state.recent.iter().cloned().collect();
         (state.sequence, live, recent)
+    }
+
+    pub(crate) async fn metrics(&self) -> ConnectionMetricsSnapshot {
+        let state = self.state.read().await;
+        ConnectionMetricsSnapshot {
+            live: state.live.len(),
+            started_total: state.started_total,
+            finished_total: state.finished_total,
+            succeeded_total: state.succeeded_total,
+            failed_total: state.failed_total,
+            kill_requests_total: state.kill_requests_total,
+        }
     }
 }
 
@@ -438,6 +474,17 @@ mod auth_tests {
         assert!(!recent[0].ok);
         assert!(recent[0].kill_requested);
         assert_eq!(recent[0].error.as_deref(), Some(CONNECTION_KILLED_ERROR));
+        assert_eq!(
+            log.metrics().await,
+            ConnectionMetricsSnapshot {
+                live: 0,
+                started_total: 1,
+                finished_total: 1,
+                succeeded_total: 0,
+                failed_total: 1,
+                kill_requests_total: 1,
+            }
+        );
         assert_eq!(log.kill(id).await, KillConnectionStatus::AlreadyRequested);
         assert_eq!(log.kill(id + 1).await, KillConnectionStatus::NotFound);
     }

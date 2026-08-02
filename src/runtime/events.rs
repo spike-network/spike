@@ -133,6 +133,11 @@ impl RuntimeEventLog {
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<ControlEvent> {
         self.sender.subscribe()
     }
+
+    pub(crate) fn metrics(&self) -> (u64, usize) {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        (state.sequence, state.recent.len())
+    }
 }
 
 impl ControlLogEntry {

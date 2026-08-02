@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, RawQuery, Request, State};
-use axum::http::header::{CONNECTION, WWW_AUTHENTICATE};
+use axum::http::header::{CONNECTION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
@@ -98,6 +98,8 @@ pub struct ControlPlane {
     selection_store: Arc<SelectionStore>,
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
+    started_at: Instant,
+    started_at_unix: u64,
     provider_refresh_state: ProviderRefreshState,
     provider_refresh_notify: tokio::sync::Notify,
     reload_lock: tokio::sync::Mutex<()>,
@@ -116,6 +118,11 @@ impl ControlPlane {
     ) -> Self {
         let provider_refresh = state.load().provider_refresh;
         let group_tests = GroupTestTaskManager::new(Arc::clone(&events), 100, 4);
+        let started_at = Instant::now();
+        let started_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
         Self {
             state,
             conn_log,
@@ -124,6 +131,8 @@ impl ControlPlane {
             selection_store,
             events,
             group_tests,
+            started_at,
+            started_at_unix,
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
             provider_refresh_notify: tokio::sync::Notify::new(),
             reload_lock: tokio::sync::Mutex::new(()),
@@ -151,6 +160,45 @@ impl ControlPlane {
 
     pub fn cancel_group_test(&self, id: u64) -> Option<crate::runtime::ControlGroupTestTask> {
         self.group_tests.cancel(id)
+    }
+
+    pub async fn metrics(&self) -> crate::runtime::ControlMetrics {
+        let snap = self.state.load_full();
+        let connections = self.conn_log.metrics().await;
+        let dns = snap.dns.metrics().await;
+        let (event_sequence, retained_events) = self.events.metrics();
+        let group_tests = self.group_tests.metrics();
+        crate::runtime::ControlMetrics {
+            schema_version: crate::runtime::CONTROL_METRICS_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            started_at_unix: self.started_at_unix,
+            uptime_seconds: self.started_at.elapsed().as_secs(),
+            connections: crate::runtime::ControlConnectionMetrics {
+                live: connections.live,
+                started_total: connections.started_total,
+                finished_total: connections.finished_total,
+                succeeded_total: connections.succeeded_total,
+                failed_total: connections.failed_total,
+                kill_requests_total: connections.kill_requests_total,
+            },
+            dns: crate::runtime::ControlDnsMetrics {
+                cache_entries: dns.cache_entries,
+                fake_ip_entries: dns.fake_ip_entries,
+            },
+            events: crate::runtime::ControlEventMetrics {
+                sequence: event_sequence,
+                retained: retained_events,
+            },
+            group_tests: crate::runtime::ControlGroupTestTaskMetrics {
+                queued: group_tests.queued,
+                running: group_tests.running,
+                completed: group_tests.completed,
+                cancelled: group_tests.cancelled,
+                failed: group_tests.failed,
+            },
+            provider_refresh: self.provider_refresh_status(),
+        }
     }
 
     pub fn current(&self) -> arc_swap::Guard<Arc<RuntimeSnapshot>> {
@@ -799,6 +847,8 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/select", post(control_select))
         .route("/logs", get(control_logs))
         .route("/logs/stream", get(control_log_stream))
+        .route("/metrics", get(control_metrics_prometheus))
+        .route("/metrics.json", get(control_metrics_json))
         .route("/rules/match", get(control_rule_match))
         .fallback(control_not_found)
         .layer(RequestBodyLimitLayer::new(MAX_CONTROL_BODY_BYTES))
@@ -924,6 +974,127 @@ async fn control_status(State(state): State<ControlApiState>) -> Response {
         provider_refresh: Some(state.plane.provider_refresh_status()),
     };
     control_json(StatusCode::OK, status)
+}
+
+async fn control_metrics_json(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.metrics().await)
+}
+
+async fn control_metrics_prometheus(State(state): State<ControlApiState>) -> Response {
+    let metrics = state.plane.metrics().await;
+    (
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        prometheus_metrics(&metrics),
+    )
+        .into_response()
+}
+
+fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
+    format!(
+        concat!(
+            "# HELP spike_build_info Spike build information.\n",
+            "# TYPE spike_build_info gauge\n",
+            "spike_build_info{{version=\"{}\"}} 1\n",
+            "# HELP spike_runtime_uptime_seconds Seconds since the runtime control plane started.\n",
+            "# TYPE spike_runtime_uptime_seconds gauge\n",
+            "spike_runtime_uptime_seconds {}\n",
+            "# HELP spike_runtime_started_at_seconds Unix timestamp when the runtime control plane started.\n",
+            "# TYPE spike_runtime_started_at_seconds gauge\n",
+            "spike_runtime_started_at_seconds {}\n",
+            "# HELP spike_runtime_revision Active runtime snapshot revision.\n",
+            "# TYPE spike_runtime_revision gauge\n",
+            "spike_runtime_revision {}\n",
+            "# HELP spike_connections_active Current live data-plane connections.\n",
+            "# TYPE spike_connections_active gauge\n",
+            "spike_connections_active {}\n",
+            "# HELP spike_connections_started_total Data-plane connections started.\n",
+            "# TYPE spike_connections_started_total counter\n",
+            "spike_connections_started_total {}\n",
+            "# HELP spike_connections_finished_total Data-plane connections finished.\n",
+            "# TYPE spike_connections_finished_total counter\n",
+            "spike_connections_finished_total {}\n",
+            "# HELP spike_connections_succeeded_total Successful data-plane connections.\n",
+            "# TYPE spike_connections_succeeded_total counter\n",
+            "spike_connections_succeeded_total {}\n",
+            "# HELP spike_connections_failed_total Failed data-plane connections.\n",
+            "# TYPE spike_connections_failed_total counter\n",
+            "spike_connections_failed_total {}\n",
+            "# HELP spike_connection_kill_requests_total Accepted connection cancellation requests.\n",
+            "# TYPE spike_connection_kill_requests_total counter\n",
+            "spike_connection_kill_requests_total {}\n",
+            "# HELP spike_dns_cache_entries Current real-address DNS cache entries.\n",
+            "# TYPE spike_dns_cache_entries gauge\n",
+            "spike_dns_cache_entries {}\n",
+            "# HELP spike_dns_fake_ip_entries Current fake-IP mappings.\n",
+            "# TYPE spike_dns_fake_ip_entries gauge\n",
+            "spike_dns_fake_ip_entries {}\n",
+            "# HELP spike_control_events_sequence Latest runtime event sequence.\n",
+            "# TYPE spike_control_events_sequence gauge\n",
+            "spike_control_events_sequence {}\n",
+            "# HELP spike_control_events_retained Runtime events retained in memory.\n",
+            "# TYPE spike_control_events_retained gauge\n",
+            "spike_control_events_retained {}\n",
+            "# HELP spike_group_test_tasks Group test tasks retained by status.\n",
+            "# TYPE spike_group_test_tasks gauge\n",
+            "spike_group_test_tasks{{status=\"queued\"}} {}\n",
+            "spike_group_test_tasks{{status=\"running\"}} {}\n",
+            "spike_group_test_tasks{{status=\"completed\"}} {}\n",
+            "spike_group_test_tasks{{status=\"cancelled\"}} {}\n",
+            "spike_group_test_tasks{{status=\"failed\"}} {}\n",
+            "# HELP spike_provider_refresh_enabled Whether remote provider refresh is configured.\n",
+            "# TYPE spike_provider_refresh_enabled gauge\n",
+            "spike_provider_refresh_enabled {}\n",
+            "# HELP spike_provider_refreshing Whether a provider refresh is running.\n",
+            "# TYPE spike_provider_refreshing gauge\n",
+            "spike_provider_refreshing {}\n",
+            "# HELP spike_provider_sources Configured remote provider sources.\n",
+            "# TYPE spike_provider_sources gauge\n",
+            "spike_provider_sources{{kind=\"policy\"}} {}\n",
+            "spike_provider_sources{{kind=\"ruleset\"}} {}\n",
+            "# HELP spike_provider_refresh_attempts_total Provider refresh attempts.\n",
+            "# TYPE spike_provider_refresh_attempts_total counter\n",
+            "spike_provider_refresh_attempts_total {}\n",
+            "# HELP spike_provider_refresh_successes_total Successful provider refresh attempts.\n",
+            "# TYPE spike_provider_refresh_successes_total counter\n",
+            "spike_provider_refresh_successes_total {}\n",
+            "# HELP spike_provider_refresh_failures_total Failed provider refresh attempts.\n",
+            "# TYPE spike_provider_refresh_failures_total counter\n",
+            "spike_provider_refresh_failures_total {}\n",
+            "# HELP spike_provider_refresh_consecutive_failures Current provider refresh failure streak.\n",
+            "# TYPE spike_provider_refresh_consecutive_failures gauge\n",
+            "spike_provider_refresh_consecutive_failures {}\n",
+        ),
+        env!("CARGO_PKG_VERSION"),
+        metrics.uptime_seconds,
+        metrics.started_at_unix,
+        metrics.revision,
+        metrics.connections.live,
+        metrics.connections.started_total,
+        metrics.connections.finished_total,
+        metrics.connections.succeeded_total,
+        metrics.connections.failed_total,
+        metrics.connections.kill_requests_total,
+        metrics.dns.cache_entries,
+        metrics.dns.fake_ip_entries,
+        metrics.events.sequence,
+        metrics.events.retained,
+        metrics.group_tests.queued,
+        metrics.group_tests.running,
+        metrics.group_tests.completed,
+        metrics.group_tests.cancelled,
+        metrics.group_tests.failed,
+        u8::from(metrics.provider_refresh.enabled),
+        u8::from(metrics.provider_refresh.refreshing),
+        metrics.provider_refresh.policy_providers,
+        metrics.provider_refresh.ruleset_providers,
+        metrics.provider_refresh.attempts_total,
+        metrics.provider_refresh.successes_total,
+        metrics.provider_refresh.failures_total,
+        metrics.provider_refresh.consecutive_failures,
+    )
 }
 
 async fn control_connections(State(state): State<ControlApiState>) -> Response {
