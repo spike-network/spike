@@ -577,6 +577,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 tls,
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
+                always_use_connect: param_bool(p, &["always-use-connect"]),
+                headers: param_str(p, "headers"),
             })
         }
         "socks5" | "socks5-tls" => {

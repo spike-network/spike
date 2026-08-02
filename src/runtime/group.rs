@@ -2,6 +2,7 @@
 
 use crate::runtime::outbound::{self, Outbound};
 use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
+use crate::runtime::proxy_headers::{self, ProxyHeader};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -20,6 +21,17 @@ const MAX_POLICY_CHAIN_HOPS: u8 = 64;
 
 type UdpLeafFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, LeafPolicy)>> + Send + 'a>>;
+
+pub(crate) struct HttpDial {
+    pub stream: AnyStream,
+    pub forward: Option<HttpForwardMetadata>,
+}
+
+pub(crate) struct HttpForwardMetadata {
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub headers: Vec<ProxyHeader>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupProbeResult {
@@ -253,6 +265,63 @@ impl PolicyEngine {
     ) -> Result<AnyStream> {
         self.dial_inner(policy, target_host, target_port, Vec::new())
             .await
+    }
+
+    /// Dial for an explicit absolute-form HTTP request. An HTTP proxy leaf can
+    /// return its raw proxy connection when `always-use-connect` is disabled;
+    /// all other leaves retain normal tunnel semantics.
+    pub(crate) async fn dial_http(
+        self: &Arc<Self>,
+        policy: &str,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<HttpDial> {
+        let (leaf_name, leaf) = self.resolve_udp_leaf(policy, target_host).await?;
+        let mut chain = vec![policy.to_string()];
+        if !leaf_name.eq_ignore_ascii_case(policy) {
+            chain.push(leaf_name.clone());
+        }
+        if let Outbound::Http {
+            server,
+            port,
+            username,
+            password,
+            always_use_connect: false,
+            headers,
+            ..
+        } = &leaf.outbound
+        {
+            let headers = proxy_headers::parse_and_expand(headers.as_deref())?;
+            let transport = if let Some(underlying) = &leaf.underlying {
+                Some(
+                    self.dial_inner(underlying, server, *port, chain)
+                        .await
+                        .with_context(|| {
+                            format!("underlying-proxy `{underlying}` to {server}:{port}")
+                        })?,
+                )
+            } else {
+                None
+            };
+            let stream =
+                outbound::dial_http_forward(&leaf.outbound, transport, self.dial_opts).await?;
+            return Ok(HttpDial {
+                stream,
+                forward: Some(HttpForwardMetadata {
+                    username: username.clone(),
+                    password: password.clone(),
+                    headers,
+                }),
+            });
+        }
+
+        let stream = self
+            .dial_leaf(&leaf_name, &leaf, target_host, target_port, chain)
+            .await?;
+        Ok(HttpDial {
+            stream,
+            forward: None,
+        })
     }
 
     /// Continue a dial from a datagram/stream mixed policy chain while
@@ -798,7 +867,7 @@ impl PolicyEngine {
         let test_url = probe_test_url(&leaf, group, &self.table.proxy_test_url);
         let to = probe_timeout(&leaf, group, self.table.test_timeout);
         let start = Instant::now();
-        let result = timeout(to, probe_policy(self, member, &leaf, test_url)).await;
+        let result = timeout(to, probe_policy(self, member, test_url)).await;
         match result {
             Ok(Ok(())) => {
                 let rtt = start.elapsed().as_millis() as u64;
@@ -929,71 +998,50 @@ fn fnv_hash(s: &str) -> u64 {
 /// Probe through the same policy resolution path as real traffic, including
 /// nested groups and `underlying-proxy`. A direct HTTP proxy keeps its native
 /// absolute-form request behavior for plain HTTP test URLs.
-async fn probe_policy(
-    engine: &Arc<PolicyEngine>,
-    policy: &str,
-    leaf: &LeafPolicy,
-    test_url: &str,
-) -> Result<()> {
+async fn probe_policy(engine: &Arc<PolicyEngine>, policy: &str, test_url: &str) -> Result<()> {
     let (host, port, path, is_https_url) = parse_http_url_ex(test_url)?;
-    if let Outbound::Http {
-        server,
-        port: pport,
-        username,
-        password,
-        tls,
-        sni,
-        skip_cert_verify,
-    } = &leaf.outbound
-        && !is_https_url
-        && leaf.underlying.is_none()
-        && engine.table.find_leaf(policy).is_some()
-    {
-        return probe_http_proxy_absolute(
-            server,
-            *pport,
-            username.as_deref(),
-            password.as_deref(),
-            *tls,
-            sni.as_deref(),
-            *skip_cert_verify,
-            test_url,
-            &host,
-            &path,
+    let (mut stream, forward) = if is_https_url {
+        (
+            engine
+                .dial(policy, &host, port)
+                .await
+                .with_context(|| format!("probe policy `{policy}`"))?,
+            None,
         )
-        .await;
-    }
-    let mut stream = engine
-        .dial(policy, &host, port)
-        .await
-        .with_context(|| format!("probe policy `{policy}`"))?;
-    let req = format!(
-        "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spike-probe\r\nConnection: close\r\n\r\n"
-    );
+    } else {
+        let dial = engine
+            .dial_http(policy, &host, port)
+            .await
+            .with_context(|| format!("probe policy `{policy}`"))?;
+        (dial.stream, dial.forward)
+    };
+    let target = if forward.is_some() { test_url } else { &path };
+    let req = build_probe_request(target, &host, forward.as_ref());
     stream.write_all(req.as_bytes()).await?;
     read_http_status_line(&mut stream).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn probe_http_proxy_absolute(
-    server: &str,
-    port: u16,
-    username: Option<&str>,
-    password: Option<&str>,
-    tls: bool,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    absolute_url: &str,
-    host: &str,
-    _path: &str,
-) -> Result<()> {
-    let tcp = outbound::tcp_connect(server, port, outbound::DialOptions::default())
-        .await
-        .with_context(|| format!("probe connect {server}:{port}"))?;
-    let mut req = format!(
-        "HEAD {absolute_url} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spike-probe\r\nConnection: close\r\n"
-    );
-    if let (Some(u), Some(p)) = (username, password) {
+fn build_probe_request(target: &str, host: &str, forward: Option<&HttpForwardMetadata>) -> String {
+    let configured_headers = forward.map_or(&[][..], |forward| forward.headers.as_slice());
+    let replaces = |name: &str| {
+        configured_headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case(name))
+    };
+    let mut req = format!("HEAD {target} HTTP/1.1\r\n");
+    if !replaces("host") {
+        req.push_str(&format!("Host: {host}\r\n"));
+    }
+    if !replaces("user-agent") {
+        req.push_str("User-Agent: spike-probe\r\n");
+    }
+    if !replaces("connection") {
+        req.push_str("Connection: close\r\n");
+    }
+    if !replaces("proxy-authorization")
+        && let Some(forward) = forward
+        && let (Some(u), Some(p)) = (forward.username.as_deref(), forward.password.as_deref())
+    {
         // reuse outbound base64 via simple inline
         let token = {
             use crate::runtime::outbound::base64_encode_basic;
@@ -1001,18 +1049,14 @@ async fn probe_http_proxy_absolute(
         };
         req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
     }
-    req.push_str("\r\n");
-
-    if tls {
-        let mut tls_stream =
-            crate::runtime::trojan::wrap_tls_configured(tcp, server, sni, skip_cert_verify).await?;
-        tls_stream.write_all(req.as_bytes()).await?;
-        read_http_status_line(&mut tls_stream).await
-    } else {
-        let mut stream = tcp;
-        stream.write_all(req.as_bytes()).await?;
-        read_http_status_line(&mut stream).await
+    for header in configured_headers {
+        req.push_str(&header.name);
+        req.push_str(": ");
+        req.push_str(&header.value);
+        req.push_str("\r\n");
     }
+    req.push_str("\r\n");
+    req
 }
 
 async fn read_http_status_line<S>(stream: &mut S) -> Result<()>
@@ -1190,6 +1234,35 @@ mod tests {
         assert!(validate_http_status_line("HTTP/1.1 503 Unavailable\r\n").is_err());
         assert!(validate_http_status_line("not http\r\n").is_err());
         assert!(validate_http_status_line("HTTP/1.1 nope\r\n").is_err());
+    }
+
+    #[test]
+    fn proxy_probe_uses_absolute_form_and_configured_headers() {
+        let forward = HttpForwardMetadata {
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+            headers: proxy_headers::parse_and_expand(Some(
+                "Host: camouflage.example;X-Padding:<random-string(8)>",
+            ))
+            .unwrap(),
+        };
+        let request = build_probe_request(
+            "http://origin.example/generate_204",
+            "origin.example",
+            Some(&forward),
+        );
+
+        assert!(request.starts_with("HEAD http://origin.example/generate_204 HTTP/1.1\r\n"));
+        assert!(request.contains("Host: camouflage.example\r\n"));
+        assert!(request.contains("Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n"));
+        assert_eq!(
+            request
+                .lines()
+                .find_map(|line| line.strip_prefix("X-Padding: "))
+                .unwrap()
+                .len(),
+            8
+        );
     }
 
     #[test]

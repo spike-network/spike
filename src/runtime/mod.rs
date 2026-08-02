@@ -31,6 +31,7 @@ mod policy;
 mod policy_path;
 mod port_hopping;
 mod provider_refresh;
+mod proxy_headers;
 mod quinn_datagram;
 mod remote_cache;
 mod remote_include;

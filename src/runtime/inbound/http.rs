@@ -1,7 +1,7 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
 use crate::runtime::ProxyAuth;
-use crate::runtime::group::PolicyEngine;
+use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
 use crate::runtime::inbound::{
     InboundCtx, base_meta, record_data_plane_route, resolve_policy_meta,
 };
@@ -213,9 +213,18 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             .await;
         return Ok(());
     }
-    match connection.run(engine.dial(&policy_name, &host, port)).await {
-        Ok(mut remote) => {
-            let out = build_origin_request_head(&method, &path, &version, &host, port, &headers);
+    match connection
+        .run(engine.dial_http(&policy_name, &host, port))
+        .await
+    {
+        Ok(dial) => {
+            let mut remote = dial.stream;
+            let out = match dial.forward {
+                Some(forward) => build_proxy_request_head(
+                    &method, &target, &version, &host, port, &headers, &forward,
+                ),
+                None => build_origin_request_head(&method, &path, &version, &host, port, &headers),
+            };
             let result: Result<()> = connection
                 .run(async {
                     remote.write_all(out.as_bytes()).await?;
@@ -517,6 +526,80 @@ fn build_origin_request_head(
         RequestBodyKind::Chunked => out.push_str("Transfer-Encoding: chunked\r\n"),
     }
     out.push_str("Connection: close\r\n\r\n");
+    out
+}
+
+fn build_proxy_request_head(
+    method: &str,
+    absolute_target: &str,
+    version: &str,
+    host: &str,
+    port: u16,
+    headers: &ParsedRequestHeaders,
+    forward: &HttpForwardMetadata,
+) -> String {
+    let replacements: HashSet<String> = forward
+        .headers
+        .iter()
+        .map(|header| header.name.to_ascii_lowercase())
+        .collect();
+    let mut out = format!("{method} {absolute_target} {version}\r\n");
+    for field in &headers.fields {
+        let name = field.name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "proxy-connection"
+                | "proxy-authorization"
+                | "connection"
+                | "keep-alive"
+                | "te"
+                | "upgrade"
+                | "expect"
+        ) || headers.connection_tokens.contains(&name)
+            || replacements.contains(&name)
+        {
+            continue;
+        }
+        out.push_str(&field.name);
+        out.push_str(": ");
+        out.push_str(&field.value);
+        out.push_str("\r\n");
+    }
+    if !replacements.contains("host") {
+        out.push_str("Host: ");
+        out.push_str(&host_header_value(host, port));
+        out.push_str("\r\n");
+    }
+    if !replacements.contains("content-length") && !replacements.contains("transfer-encoding") {
+        match headers.body {
+            RequestBodyKind::None => {}
+            RequestBodyKind::ContentLength(length) => {
+                out.push_str(&format!("Content-Length: {length}\r\n"));
+            }
+            RequestBodyKind::Chunked => out.push_str("Transfer-Encoding: chunked\r\n"),
+        }
+    }
+    if !replacements.contains("proxy-authorization")
+        && let (Some(username), Some(password)) =
+            (forward.username.as_deref(), forward.password.as_deref())
+    {
+        let token =
+            crate::runtime::outbound::base64_encode_basic(&format!("{username}:{password}"));
+        out.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    for header in &forward.headers {
+        out.push_str(&header.name);
+        out.push_str(": ");
+        out.push_str(&header.value);
+        out.push_str("\r\n");
+    }
+    if !replacements.contains("connection") {
+        out.push_str("Connection: close\r\n");
+    }
+    out.push_str("\r\n");
     out
 }
 
@@ -1025,6 +1108,46 @@ mod tests {
         assert!(!head.contains("attacker.invalid"));
         assert!(!head.contains("Proxy-Authorization"));
         assert!(!head.contains("X-Hop"));
+    }
+
+    #[test]
+    fn proxy_head_keeps_absolute_form_and_replaces_configured_headers() {
+        let headers = parse_request_headers(&[
+            "Host: origin.example",
+            "X-Client: old",
+            "Proxy-Authorization: Basic client-credentials",
+        ])
+        .unwrap();
+        let forward = HttpForwardMetadata {
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+            headers: crate::runtime::proxy_headers::parse_and_expand(Some(
+                "Host: camouflage.example;X-Client: new;X-Padding: <random-string(16)>",
+            ))
+            .unwrap(),
+        };
+        let head = build_proxy_request_head(
+            "GET",
+            "http://origin.example/a?b=1",
+            "HTTP/1.1",
+            "origin.example",
+            80,
+            &headers,
+            &forward,
+        );
+
+        assert!(head.starts_with("GET http://origin.example/a?b=1 HTTP/1.1\r\n"));
+        assert_eq!(head.matches("Host:").count(), 1);
+        assert!(head.contains("Host: camouflage.example\r\n"));
+        assert_eq!(head.matches("X-Client:").count(), 1);
+        assert!(head.contains("X-Client: new\r\n"));
+        assert!(head.contains("Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n"));
+        let padding = head
+            .lines()
+            .find_map(|line| line.strip_prefix("X-Padding: "))
+            .unwrap();
+        assert_eq!(padding.len(), 16);
+        assert!(!head.contains("client-credentials"));
     }
 
     #[tokio::test]

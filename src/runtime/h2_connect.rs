@@ -6,6 +6,7 @@
 //! Sessions are pooled per (server, port, sni, auth) up to `max_streams`
 //! concurrent tunnels per underlying HTTP/2 connection.
 
+use crate::runtime::proxy_headers::{self, ProxyHeader};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use http::{Method, Request};
@@ -69,6 +70,9 @@ struct PoolKey {
     port: u16,
     sni: String,
     user: String,
+    password: String,
+    skip_cert_verify: bool,
+    headers: String,
     trust: bool,
 }
 
@@ -92,6 +96,9 @@ async fn get_or_create_session(
         port: cfg.port,
         sni: cfg.sni.clone().unwrap_or_else(|| cfg.server.clone()),
         user: cfg.username.clone().unwrap_or_default(),
+        password: cfg.password.clone().unwrap_or_default(),
+        skip_cert_verify: cfg.skip_cert_verify,
+        headers: cfg.headers.clone().unwrap_or_default(),
         trust: cfg.trust_tunnel,
     };
 
@@ -126,7 +133,7 @@ struct H2Session {
     _driver: tokio::task::JoinHandle<()>,
     active: Arc<std::sync::atomic::AtomicUsize>,
     dead: std::sync::atomic::AtomicBool,
-    cfg_headers: Vec<(String, String)>,
+    cfg_headers: Vec<ProxyHeader>,
     username: Option<String>,
     password: Option<String>,
     trust_tunnel: bool,
@@ -166,7 +173,7 @@ impl H2Session {
             _driver: driver,
             active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             dead: std::sync::atomic::AtomicBool::new(false),
-            cfg_headers: parse_headers(cfg.headers.as_deref()),
+            cfg_headers: proxy_headers::parse_and_expand(cfg.headers.as_deref())?,
             username: cfg.username.clone(),
             password: cfg.password.clone(),
             trust_tunnel: cfg.trust_tunnel,
@@ -201,10 +208,14 @@ impl H2Session {
         if self.trust_tunnel {
             builder = builder.header("user-agent", "spike trust-tunnel");
         }
-        for (k, v) in &self.cfg_headers {
-            builder = builder.header(k.as_str(), v.as_str());
+        let mut req = builder.body(()).context("build CONNECT request")?;
+        for header in &self.cfg_headers {
+            let name = http::header::HeaderName::from_bytes(header.name.as_bytes())
+                .context("invalid configured h2 header name")?;
+            let value = http::header::HeaderValue::from_str(&header.value)
+                .context("invalid configured h2 header value")?;
+            req.headers_mut().insert(name, value);
         }
-        let req = builder.body(()).context("build CONNECT request")?;
 
         let sender = self.sender.lock().await;
         // Wait until ready
@@ -234,25 +245,6 @@ impl H2Session {
             active: self.active.clone(),
         }))
     }
-}
-
-fn parse_headers(s: Option<&str>) -> Vec<(String, String)> {
-    let Some(s) = s else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for part in s.split(['|', ';']) {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = part.split_once(':') {
-            out.push((k.trim().to_string(), v.trim().to_string()));
-        } else if let Some((k, v)) = part.split_once('=') {
-            out.push((k.trim().to_string(), v.trim().to_string()));
-        }
-    }
-    out
 }
 
 fn base64_basic(s: &str) -> String {

@@ -3,6 +3,7 @@
 use crate::runtime::anytls;
 use crate::runtime::hysteria2::{self, Hy2Config};
 use crate::runtime::port_hopping::PortHoppingConfig;
+use crate::runtime::proxy_headers;
 use crate::runtime::snell;
 use crate::runtime::ss::{self, SsMethod};
 use crate::runtime::stream::AnyStream;
@@ -159,6 +160,8 @@ pub enum Outbound {
         tls: bool,
         sni: Option<String>,
         skip_cert_verify: bool,
+        always_use_connect: bool,
+        headers: Option<String>,
     },
     Socks5 {
         server: String,
@@ -371,40 +374,20 @@ pub async fn dial_with_transport(
                 .with_context(|| format!("DIRECT connect {target_host}:{target_port}"))?;
             Ok(AnyStream::new(s))
         }
-        Outbound::Http {
-            server,
-            port,
+        value @ Outbound::Http {
             username,
             password,
-            tls,
-            sni,
-            skip_cert_verify,
+            headers,
             ..
         } => {
-            let mut stream = match transport {
-                Some(stream) => stream,
-                None => AnyStream::new(
-                    tcp_connect(server, *port, opts)
-                        .await
-                        .with_context(|| format!("HTTP(S) proxy connect {server}:{port}"))?,
-                ),
-            };
-            if *tls {
-                stream = trojan::wrap_tls_stream_configured(
-                    stream,
-                    server,
-                    sni.as_deref(),
-                    *skip_cert_verify,
-                )
-                .await
-                .with_context(|| format!("TLS to https proxy {server}"))?;
-            }
+            let mut stream = dial_http_forward(value, transport, opts).await?;
             http_connect_handshake(
                 &mut stream,
                 target_host,
                 target_port,
                 username.as_deref(),
                 password.as_deref(),
+                headers.as_deref(),
             )
             .await?;
             Ok(stream)
@@ -690,6 +673,41 @@ pub async fn dial_with_transport(
     }
 }
 
+/// Connect to an HTTP/HTTPS proxy without issuing CONNECT. The caller writes
+/// one or more absolute-form HTTP requests to the returned stream.
+pub(crate) async fn dial_http_forward(
+    outbound: &Outbound,
+    transport: Option<AnyStream>,
+    opts: DialOptions,
+) -> Result<AnyStream> {
+    let Outbound::Http {
+        server,
+        port,
+        tls,
+        sni,
+        skip_cert_verify,
+        ..
+    } = outbound
+    else {
+        bail!("absolute-form forwarding requires an HTTP proxy outbound")
+    };
+    let mut stream = match transport {
+        Some(stream) => stream,
+        None => AnyStream::new(
+            tcp_connect(server, *port, opts)
+                .await
+                .with_context(|| format!("HTTP(S) proxy connect {server}:{port}"))?,
+        ),
+    };
+    if *tls {
+        stream =
+            trojan::wrap_tls_stream_configured(stream, server, sni.as_deref(), *skip_cert_verify)
+                .await
+                .with_context(|| format!("TLS to https proxy {server}"))?;
+    }
+    Ok(stream)
+}
+
 /// Connect through a QUIC outbound whose UDP socket is supplied by another
 /// recursively resolved policy.
 pub(crate) async fn dial_with_datagram(
@@ -730,15 +748,32 @@ async fn http_connect_handshake<S>(
     target_port: u16,
     username: Option<&str>,
     password: Option<&str>,
+    configured_headers: Option<&str>,
 ) -> Result<()>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
     let authority = proxy_authority(target_host, target_port);
-    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if let (Some(u), Some(p)) = (username, password) {
+    let configured_headers = proxy_headers::parse_and_expand(configured_headers)?;
+    let replaces_host = configured_headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case("host"));
+    let replaces_auth = configured_headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case("proxy-authorization"));
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\n");
+    if !replaces_host {
+        req.push_str(&format!("Host: {authority}\r\n"));
+    }
+    if !replaces_auth && let (Some(u), Some(p)) = (username, password) {
         let token = base64_encode(&format!("{u}:{p}"));
         req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    for header in configured_headers {
+        req.push_str(&header.name);
+        req.push_str(": ");
+        req.push_str(&header.value);
+        req.push_str("\r\n");
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
@@ -992,6 +1027,8 @@ mod parse_tests {
                 tls: true,
                 sni: None,
                 skip_cert_verify: true,
+                always_use_connect: false,
+                headers: None,
             },
             Outbound::Socks5 {
                 server: "proxy.example".into(),
