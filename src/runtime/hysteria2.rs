@@ -24,7 +24,6 @@ use http::{Method, Request};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
 use rand::Rng;
-use rustls::ClientConfig as RustlsClientConfig;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -44,6 +43,8 @@ pub struct Hy2Config {
     pub password: String,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
+    pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    pub alpn: Vec<String>,
     /// Inclusive range for port hopping, e.g. `(28000, 29000)`.
     pub port_hopping: Option<PortHoppingConfig>,
     /// Salamander obfuscation PSK (`salamander-password=`).
@@ -107,8 +108,13 @@ async fn dial_hysteria2_inner(
         addr,
         hopping,
     )?;
-    let client_cfg =
-        make_client_config(cfg.skip_cert_verify, cfg.upload_bandwidth_bps, disable_sni)?;
+    let client_cfg = make_client_config(
+        cfg.skip_cert_verify,
+        cfg.server_cert_fingerprint_sha256,
+        &cfg.alpn,
+        cfg.upload_bandwidth_bps,
+        disable_sni,
+    )?;
     endpoint.set_default_client_config(client_cfg);
 
     let connecting = endpoint
@@ -217,6 +223,8 @@ impl Hy2UdpConn {
         )?;
         endpoint.set_default_client_config(make_client_config(
             cfg.skip_cert_verify,
+            cfg.server_cert_fingerprint_sha256,
+            &cfg.alpn,
             cfg.upload_bandwidth_bps,
             disable_sni,
         )?);
@@ -657,29 +665,25 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
 
 fn make_client_config(
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    configured_alpn: &[String],
     upload_bps: Option<u64>,
     disable_sni: bool,
 ) -> Result<ClientConfig> {
-    let mut tls = if skip_cert_verify {
-        let provider = rustls::crypto::ring::default_provider();
-        RustlsClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
-            .with_no_client_auth()
+    let alpn = if configured_alpn.is_empty() {
+        vec![b"h3".to_vec()]
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = rustls::crypto::ring::default_provider();
-        RustlsClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+        configured_alpn
+            .iter()
+            .map(|value| value.as_bytes().to_vec())
+            .collect()
     };
+    let mut tls = crate::runtime::trojan::build_tls_config_alpn(
+        skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        &alpn,
+    )?;
     tls.enable_sni = !disable_sni;
-    tls.alpn_protocols = vec![b"h3".to_vec()];
     // Hysteria masquerades as HTTP/3
     let quic_tls =
         QuicClientConfig::try_from(tls).map_err(|e| anyhow::anyhow!("quic tls config: {e}"))?;
@@ -902,46 +906,6 @@ impl AsyncWrite for Hy2Stream {
             Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
             Poll::Pending => Poll::Pending,
         }
-    }
-}
-
-#[derive(Debug)]
-struct SkipServerVerification;
-
-impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }
 

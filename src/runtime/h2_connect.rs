@@ -29,6 +29,8 @@ pub struct H2ConnectConfig {
     pub password: Option<String>,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
+    pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    pub alpn: Vec<String>,
     /// Custom headers: `Key:Value|Key2:Value2` or `;` separated.
     pub headers: Option<String>,
     pub max_streams: usize,
@@ -72,6 +74,8 @@ struct PoolKey {
     user: String,
     password: String,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: Vec<String>,
     headers: String,
     trust: bool,
 }
@@ -98,6 +102,8 @@ async fn get_or_create_session(
         user: cfg.username.clone().unwrap_or_default(),
         password: cfg.password.clone().unwrap_or_default(),
         skip_cert_verify: cfg.skip_cert_verify,
+        server_cert_fingerprint_sha256: cfg.server_cert_fingerprint_sha256,
+        alpn: cfg.alpn.clone(),
         headers: cfg.headers.clone().unwrap_or_default(),
         trust: cfg.trust_tunnel,
     };
@@ -151,12 +157,18 @@ impl H2Session {
     }
 
     async fn connect_over(cfg: &H2ConnectConfig, stream: AnyStream) -> Result<Self> {
-        let tls = crate::runtime::trojan::wrap_tls_stream_alpn_configured(
+        let alpn = if cfg.alpn.is_empty() {
+            vec!["h2".to_string()]
+        } else {
+            cfg.alpn.clone()
+        };
+        let tls = crate::runtime::trojan::wrap_tls_stream_proxy_configured(
             stream,
             &cfg.server,
             cfg.sni.as_deref(),
             cfg.skip_cert_verify,
-            &[b"h2".to_vec()],
+            cfg.server_cert_fingerprint_sha256,
+            &alpn,
         )
         .await
         .context("h2-connect TLS")?;

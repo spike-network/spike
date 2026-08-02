@@ -560,7 +560,57 @@ fn param_str(p: &crate::profile::ParsedProxy, key: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
+fn tls_alpn(p: &crate::profile::ParsedProxy) -> Vec<String> {
+    param_str(p, "alpn")
+        .map(|value| {
+            value
+                .split([',', ';', '|'])
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tls_fingerprint(p: &crate::profile::ParsedProxy) -> Result<Option<[u8; 32]>> {
+    let Some(value) = param_str(p, "server-cert-fingerprint-sha256") else {
+        return Ok(None);
+    };
+    let compact: String = value
+        .chars()
+        .filter(|character| *character != ':')
+        .collect();
+    let bytes = hex::decode(&compact)
+        .with_context(|| "server-cert-fingerprint-sha256 must be hexadecimal")?;
+    let fingerprint: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
+        anyhow::anyhow!(
+            "server-cert-fingerprint-sha256 must contain 32 bytes, got {}",
+            bytes.len()
+        )
+    })?;
+    Ok(Some(fingerprint))
+}
+
+fn reject_unimplemented_tls_wrappers(p: &crate::profile::ParsedProxy) -> Result<()> {
+    if let Some(name) = param_str(p, "client-cert") {
+        bail!(
+            "client-cert `{name}` is not implemented; refusing to start instead of ignoring mTLS"
+        );
+    }
+    if param_str(p, "shadow-tls-password").is_some()
+        || param_str(p, "shadow-tls-sni").is_some()
+        || param_str(p, "shadow-tls-version").is_some()
+    {
+        bail!(
+            "ShadowTLS is not implemented; refusing to start instead of sending unobfuscated traffic"
+        );
+    }
+    Ok(())
+}
+
 fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
+    reject_unimplemented_tls_wrappers(p)?;
     let t = p.type_name.to_ascii_lowercase();
     match t.as_str() {
         "direct" => Ok(Outbound::Direct),
@@ -577,6 +627,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 tls,
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
+                server_cert_fingerprint_sha256: tls_fingerprint(p)?,
+                alpn: tls_alpn(p),
                 always_use_connect: param_bool(p, &["always-use-connect"]),
                 headers: param_str(p, "headers"),
             })
@@ -594,6 +646,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 tls,
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-common-name-verify"]),
+                server_cert_fingerprint_sha256: tls_fingerprint(p)?,
+                alpn: tls_alpn(p),
                 udp_relay: param_bool(p, &["udp-relay"]),
             })
         }
@@ -628,6 +682,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 password,
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
+                server_cert_fingerprint_sha256: tls_fingerprint(p)?,
+                alpn: tls_alpn(p),
                 ws,
                 ws_path: param_str(p, "ws-path"),
                 ws_headers: param_str(p, "ws-headers"),
@@ -664,6 +720,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 password,
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
+                server_cert_fingerprint_sha256: tls_fingerprint(p)?,
+                alpn: tls_alpn(p),
                 reuse: param_bool(p, &["reuse"]),
             })
         }
@@ -688,6 +746,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 password,
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
+                server_cert_fingerprint_sha256: tls_fingerprint(p)?,
+                alpn: tls_alpn(p),
                 port_hopping,
                 salamander: param_str(p, "salamander-password"),
                 gecko: param_str(p, "gecko-password"),
@@ -707,6 +767,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 password: param_str(p, "password"),
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
+                server_cert_fingerprint_sha256: tls_fingerprint(p)?,
+                alpn: tls_alpn(p),
                 headers: param_str(p, "headers"),
                 max_streams: crate::runtime::h2_connect::parse_max_streams(
                     param_str(p, "max-streams").as_deref(),
@@ -735,6 +797,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 tls,
                 sni,
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
+                server_cert_fingerprint_sha256: tls_fingerprint(p)?,
+                alpn: tls_alpn(p),
                 ws,
                 ws_path: param_str(p, "ws-path"),
                 ws_headers: param_str(p, "ws-headers"),
@@ -747,14 +811,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             if token.is_none() && (uuid.is_none() || password.is_none()) {
                 bail!("tuic requires token= (v4) or uuid=+password= (v5)");
             }
-            let alpn = param_str(p, "alpn")
-                .map(|s| {
-                    s.split(',')
-                        .map(|x| x.trim().to_string())
-                        .filter(|x| !x.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let alpn = tls_alpn(p);
             let hopping_interval = param_str(p, "port-hopping-interval");
             let port_hopping = param_str(p, "port-hopping")
                 .map(|value| {
@@ -775,6 +832,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 password,
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
+                server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn,
                 port_hopping,
             })
@@ -826,6 +884,49 @@ mod tests {
             }
             _ => panic!("expected vmess"),
         }
+    }
+
+    #[test]
+    fn common_tls_parameters_are_parsed_and_dangerous_gaps_fail_closed() {
+        let fingerprint = "11:".repeat(31) + "11";
+        let outbound = outbound_from_proxy_body(&format!(
+            "https, proxy.example, 443, server-cert-fingerprint-sha256={fingerprint}, alpn=http/1.1"
+        ))
+        .unwrap();
+        match outbound {
+            Outbound::Http {
+                server_cert_fingerprint_sha256,
+                alpn,
+                ..
+            } => {
+                assert_eq!(server_cert_fingerprint_sha256, Some([0x11; 32]));
+                assert_eq!(alpn, ["http/1.1"]);
+            }
+            _ => panic!("expected HTTPS outbound"),
+        }
+
+        assert!(
+            outbound_from_proxy_body(
+                "https, proxy.example, 443, server-cert-fingerprint-sha256=abcd"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("must contain 32 bytes")
+        );
+        assert!(
+            outbound_from_proxy_body("https, proxy.example, 443, client-cert=my-cert")
+                .unwrap_err()
+                .to_string()
+                .contains("client-cert")
+        );
+        assert!(
+            outbound_from_proxy_body(
+                "snell, proxy.example, 443, psk=secret, version=4, shadow-tls-password=secret"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("ShadowTLS")
+        );
     }
 
     #[test]

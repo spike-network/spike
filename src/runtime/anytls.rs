@@ -49,6 +49,8 @@ pub async fn dial_anytls(
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
     reuse: bool,
     target_host: &str,
     target_port: u16,
@@ -59,17 +61,22 @@ pub async fn dial_anytls(
         port,
         password: password.to_string(),
         sni: sni.map(str::to_string),
+        skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn: alpn.to_vec(),
     };
 
     let session = if reuse {
-        get_or_create_session(&key, skip_cert_verify, opts).await?
+        get_or_create_session(&key, opts).await?
     } else {
         Session::connect(
             &key.server,
             key.port,
             &key.password,
             key.sni.as_deref(),
-            skip_cert_verify,
+            key.skip_cert_verify,
+            key.server_cert_fingerprint_sha256,
+            &key.alpn,
             opts,
         )
         .await?
@@ -101,6 +108,9 @@ struct PoolKey {
     port: u16,
     password: String,
     sni: Option<String>,
+    skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: Vec<String>,
 }
 
 static SESSION_POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<Weak<Session>>>>> =
@@ -112,7 +122,6 @@ fn session_pool() -> &'static Mutex<HashMap<PoolKey, Vec<Weak<Session>>>> {
 
 async fn get_or_create_session(
     key: &PoolKey,
-    skip_cert_verify: bool,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<Arc<Session>> {
     {
@@ -144,7 +153,9 @@ async fn get_or_create_session(
         key.port,
         &key.password,
         key.sni.as_deref(),
-        skip_cert_verify,
+        key.skip_cert_verify,
+        key.server_cert_fingerprint_sha256,
+        &key.alpn,
         opts,
     )
     .await?;
@@ -188,22 +199,32 @@ struct Session {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)] // connection parameters mirror common TLS settings
     async fn connect(
         server: &str,
         port: u16,
         password: &str,
         sni: Option<&str>,
         skip_cert_verify: bool,
+        server_cert_fingerprint_sha256: Option<[u8; 32]>,
+        alpn: &[String],
         opts: crate::runtime::outbound::DialOptions,
     ) -> Result<Arc<Self>> {
         let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
             .await
             .with_context(|| format!("anytls connect {server}:{port}"))?;
         let (server_name, _) = crate::runtime::trojan::resolve_sni(server, sni);
-        let tls = crate::runtime::trojan::wrap_tls_configured(tcp, server, sni, skip_cert_verify)
-            .await
-            .with_context(|| format!("anytls TLS to {server_name}"))?;
-        Self::from_raw(AnyStream::new(tls), password).await
+        let tls = crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+            AnyStream::new(tcp),
+            server,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+        )
+        .await
+        .with_context(|| format!("anytls TLS to {server_name}"))?;
+        Self::from_raw(tls, password).await
     }
 
     async fn from_raw(mut stream: AnyStream, password: &str) -> Result<Arc<Self>> {

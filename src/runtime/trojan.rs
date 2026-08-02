@@ -10,78 +10,45 @@ use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
-use sha2::{Digest, Sha224};
+use sha2::{Digest, Sha224, Sha256};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 const CONNECT: u8 = 0x01;
 const UDP_ASSOCIATE: u8 = 0x03;
 
-/// TLS-wrap a TCP socket using Surge's `sni=off` semantics.
-pub async fn wrap_tls_configured(
-    tcp: TcpStream,
-    server: &str,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let (server_name, disable_sni) = resolve_sni(server, sni);
-    wrap_tls_alpn_inner(tcp, server_name, skip_cert_verify, &[], disable_sni).await
-}
-
-async fn wrap_tls_alpn_inner(
-    tcp: TcpStream,
-    server_name: &str,
-    skip_cert_verify: bool,
-    alpn: &[Vec<u8>],
-    disable_sni: bool,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let mut config = build_tls_config_alpn(skip_cert_verify, alpn)?;
-    config.enable_sni = !disable_sni;
-    let connector = TlsConnector::from(Arc::new(config));
-    let name = ServerName::try_from(server_name.to_string())
-        .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;
-    connector
-        .connect(name, tcp)
-        .await
-        .with_context(|| format!("TLS handshake to {server_name}"))
-}
-
-/// Wrap an arbitrary connected byte stream in TLS.
-///
-/// This accepts a stream produced by another outbound and is therefore the
-/// primitive used to stack TLS on an `underlying-proxy` chain.
-pub async fn wrap_tls_stream_configured(
+/// TLS-wrap an arbitrary stream with all common Surge TLS parameters.
+pub async fn wrap_tls_stream_proxy_configured(
     stream: AnyStream,
     server: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    fingerprint: Option<[u8; 32]>,
+    alpn: &[String],
 ) -> Result<AnyStream> {
     let (server_name, disable_sni) = resolve_sni(server, sni);
-    wrap_tls_stream_alpn_inner(stream, server_name, skip_cert_verify, &[], disable_sni).await
-}
-
-/// TLS-wrap an arbitrary stream with ALPN and Surge's configured SNI mode.
-pub async fn wrap_tls_stream_alpn_configured(
-    stream: AnyStream,
-    server: &str,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    alpn: &[Vec<u8>],
-) -> Result<AnyStream> {
-    let (server_name, disable_sni) = resolve_sni(server, sni);
-    wrap_tls_stream_alpn_inner(stream, server_name, skip_cert_verify, alpn, disable_sni).await
+    let alpn: Vec<Vec<u8>> = alpn.iter().map(|value| value.as_bytes().to_vec()).collect();
+    wrap_tls_stream_alpn_inner(
+        stream,
+        server_name,
+        skip_cert_verify,
+        fingerprint,
+        &alpn,
+        disable_sni,
+    )
+    .await
 }
 
 async fn wrap_tls_stream_alpn_inner(
     stream: AnyStream,
     server_name: &str,
     skip_cert_verify: bool,
+    fingerprint: Option<[u8; 32]>,
     alpn: &[Vec<u8>],
     disable_sni: bool,
 ) -> Result<AnyStream> {
-    let mut config = build_tls_config_alpn(skip_cert_verify, alpn)?;
+    let mut config = build_tls_config_alpn(skip_cert_verify, fingerprint, alpn)?;
     config.enable_sni = !disable_sni;
     let connector = TlsConnector::from(Arc::new(config));
     let name = ServerName::try_from(server_name.to_string())
@@ -110,6 +77,8 @@ pub async fn dial_trojan(
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -122,8 +91,15 @@ pub async fn dial_trojan(
         .with_context(|| format!("trojan connect {server}:{port}"))?;
 
     let (server_name, _) = resolve_sni(server, sni);
-    let tls = wrap_tls_configured(tcp, server, sni, skip_cert_verify).await?;
-    let mut stream = AnyStream::new(tls);
+    let mut stream = wrap_tls_stream_proxy_configured(
+        AnyStream::new(tcp),
+        server,
+        sni,
+        skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn,
+    )
+    .await?;
     if ws {
         let path = ws_path.unwrap_or("/");
         let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
@@ -154,6 +130,8 @@ pub async fn open_udp_tunnel(
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -169,6 +147,8 @@ pub async fn open_udp_tunnel(
         password,
         sni,
         skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn,
         ws,
         ws_path,
         ws_headers,
@@ -189,12 +169,22 @@ pub async fn open_udp_tunnel_over(
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
 ) -> Result<AnyStream> {
     let (server_name, _) = resolve_sni(server, sni);
-    let mut stream = wrap_tls_stream_configured(stream, server, sni, skip_cert_verify).await?;
+    let mut stream = wrap_tls_stream_proxy_configured(
+        stream,
+        server,
+        sni,
+        skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn,
+    )
+    .await?;
     if ws {
         let path = ws_path.unwrap_or("/");
         let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
@@ -281,6 +271,8 @@ pub async fn udp_exchange(
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -295,6 +287,8 @@ pub async fn udp_exchange(
         password,
         sni,
         skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn,
         ws,
         ws_path,
         ws_headers,
@@ -367,10 +361,21 @@ fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-fn build_tls_config_alpn(skip_cert_verify: bool, alpn: &[Vec<u8>]) -> Result<ClientConfig> {
+pub(crate) fn build_tls_config_alpn(
+    skip_cert_verify: bool,
+    fingerprint: Option<[u8; 32]>,
+    alpn: &[Vec<u8>],
+) -> Result<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
-    let mut config = if skip_cert_verify {
+    let mut config = if let Some(expected) = fingerprint {
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(FingerprintVerifier { expected }))
+            .with_no_client_auth()
+    } else if skip_cert_verify {
         ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
@@ -390,6 +395,63 @@ fn build_tls_config_alpn(skip_cert_verify: bool, alpn: &[Vec<u8>]) -> Result<Cli
         config.alpn_protocols = alpn.to_vec();
     }
     Ok(config)
+}
+
+#[derive(Debug)]
+struct FingerprintVerifier {
+    expected: [u8; 32],
+}
+
+impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let actual = Sha256::digest(end_entity.as_ref());
+        if actual.as_slice() == self.expected {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "server certificate SHA-256 fingerprint mismatch".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::client::danger::ServerCertVerifier::verify_tls12_signature(
+            &NoVerifier,
+            message,
+            cert,
+            dss,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::client::danger::ServerCertVerifier::verify_tls13_signature(
+            &NoVerifier,
+            message,
+            cert,
+            dss,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::client::danger::ServerCertVerifier::supported_verify_schemes(&NoVerifier)
+    }
 }
 
 #[derive(Debug)]
@@ -471,5 +533,39 @@ mod tests {
             ("front.test", false)
         );
         assert_eq!(resolve_sni("proxy.test", Some("OFF")), ("proxy.test", true));
+    }
+
+    #[test]
+    fn fingerprint_verifier_checks_the_leaf_certificate_der() {
+        let certificate = rustls_pki_types::CertificateDer::from(vec![1, 2, 3, 4]);
+        let expected: [u8; 32] = Sha256::digest(certificate.as_ref()).into();
+        let verifier = FingerprintVerifier { expected };
+        let server_name = ServerName::try_from("proxy.test").unwrap();
+        assert!(
+            rustls::client::danger::ServerCertVerifier::verify_server_cert(
+                &verifier,
+                &certificate,
+                &[],
+                &server_name,
+                &[],
+                rustls_pki_types::UnixTime::since_unix_epoch(std::time::Duration::ZERO),
+            )
+            .is_ok()
+        );
+
+        let mismatch = FingerprintVerifier { expected: [0; 32] };
+        assert!(
+            rustls::client::danger::ServerCertVerifier::verify_server_cert(
+                &mismatch,
+                &certificate,
+                &[],
+                &server_name,
+                &[],
+                rustls_pki_types::UnixTime::since_unix_epoch(std::time::Duration::ZERO),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("fingerprint mismatch")
+        );
     }
 }

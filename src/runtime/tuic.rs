@@ -12,7 +12,6 @@ use crate::runtime::udp_relay::PolicyDatagram;
 use anyhow::{Context, Result, bail};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
-use rustls::ClientConfig as RustlsClientConfig;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -41,6 +40,7 @@ pub struct TuicConfig {
     pub password: Option<String>,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
+    pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
     pub alpn: Vec<String>,
     pub port_hopping: Option<PortHoppingConfig>,
 }
@@ -95,6 +95,7 @@ async fn dial_tuic_inner(
     };
     endpoint.set_default_client_config(make_client_config(
         cfg.skip_cert_verify,
+        cfg.server_cert_fingerprint_sha256,
         &alpn,
         disable_sni,
     )?);
@@ -204,6 +205,7 @@ impl TuicUdpConn {
         };
         endpoint.set_default_client_config(make_client_config(
             cfg.skip_cert_verify,
+            cfg.server_cert_fingerprint_sha256,
             &alpn,
             disable_sni,
         )?);
@@ -459,27 +461,15 @@ async fn resolve_addr(
 
 fn make_client_config(
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[Vec<u8>],
     disable_sni: bool,
 ) -> Result<ClientConfig> {
-    let mut tls = if skip_cert_verify {
-        let provider = rustls::crypto::ring::default_provider();
-        RustlsClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipVerify))
-            .with_no_client_auth()
-    } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = rustls::crypto::ring::default_provider();
-        RustlsClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth()
-    };
+    let mut tls = crate::runtime::trojan::build_tls_config_alpn(
+        skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn,
+    )?;
     tls.enable_sni = !disable_sni;
     tls.alpn_protocols = alpn.to_vec();
     let quic_tls = QuicClientConfig::try_from(tls).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -536,46 +526,6 @@ impl AsyncWrite for TuicStream {
             Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
             Poll::Pending => Poll::Pending,
         }
-    }
-}
-
-#[derive(Debug)]
-struct SkipVerify;
-
-impl rustls::client::danger::ServerCertVerifier for SkipVerify {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }
 

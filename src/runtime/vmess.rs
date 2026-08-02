@@ -60,6 +60,8 @@ pub async fn dial_vmess(
     use_tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -75,6 +77,8 @@ pub async fn dial_vmess(
         use_tls,
         sni,
         skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn,
         ws,
         ws_path,
         ws_headers,
@@ -98,6 +102,8 @@ pub async fn dial_vmess_udp(
     use_tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -113,6 +119,8 @@ pub async fn dial_vmess_udp(
         use_tls,
         sni,
         skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn,
         ws,
         ws_path,
         ws_headers,
@@ -139,6 +147,8 @@ pub async fn dial_vmess_udp_over(
     use_tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -154,6 +164,8 @@ pub async fn dial_vmess_udp_over(
         use_tls,
         sni,
         skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn,
         ws,
         ws_path,
         ws_headers,
@@ -173,6 +185,8 @@ async fn dial_vmess_cmd(
     use_tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -193,6 +207,8 @@ async fn dial_vmess_cmd(
         use_tls,
         sni,
         skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn,
         ws,
         ws_path,
         ws_headers,
@@ -213,6 +229,8 @@ async fn dial_vmess_over_transport_cmd(
     use_tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -221,9 +239,16 @@ async fn dial_vmess_over_transport_cmd(
     cmd: u8,
 ) -> Result<AnyStream> {
     let mut stream = if use_tls {
-        crate::runtime::trojan::wrap_tls_stream_configured(stream, server, sni, skip_cert_verify)
-            .await
-            .context("vmess TLS")?
+        crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+            stream,
+            server,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+        )
+        .await
+        .context("vmess TLS")?
     } else {
         stream
     };
@@ -831,6 +856,8 @@ mod tests {
             false,
             None,
             false,
+            None,
+            &[],
             false,
             None,
             None,
