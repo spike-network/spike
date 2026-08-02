@@ -62,6 +62,26 @@ pub async fn dial_hysteria2(
     target_port: u16,
     dial_opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
+    dial_hysteria2_inner(cfg, target_host, target_port, dial_opts, None).await
+}
+
+pub(crate) async fn dial_hysteria2_over_policy(
+    cfg: &Hy2Config,
+    target_host: &str,
+    target_port: u16,
+    dial_opts: crate::runtime::outbound::DialOptions,
+    datagram: PolicyDatagram,
+) -> Result<AnyStream> {
+    dial_hysteria2_inner(cfg, target_host, target_port, dial_opts, Some(datagram)).await
+}
+
+async fn dial_hysteria2_inner(
+    cfg: &Hy2Config,
+    target_host: &str,
+    target_port: u16,
+    dial_opts: crate::runtime::outbound::DialOptions,
+    datagram: Option<PolicyDatagram>,
+) -> Result<AnyStream> {
     let port = pick_port(cfg);
     let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
 
@@ -69,7 +89,12 @@ pub async fn dial_hysteria2(
     let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
     debug!(%addr, sni = %server_name, "hysteria2 quic dial");
 
-    let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref(), None)?;
+    let socket = datagram.map(|datagram| {
+        let socket: Arc<dyn quinn::AsyncUdpSocket> =
+            PolicyUdpSocket::new(datagram, cfg.server.clone(), port, addr);
+        socket
+    });
+    let mut endpoint = make_endpoint(cfg.salamander.as_deref(), cfg.gecko.as_deref(), socket)?;
     let client_cfg = make_client_config(cfg.skip_cert_verify, cfg.upload_bandwidth_bps)?;
     endpoint.set_default_client_config(client_cfg);
 

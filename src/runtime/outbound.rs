@@ -7,6 +7,7 @@ use crate::runtime::ss::{self, SsMethod};
 use crate::runtime::stream::AnyStream;
 use crate::runtime::trojan;
 use crate::runtime::tuic::{self, TuicConfig};
+use crate::runtime::udp_relay::PolicyDatagram;
 use crate::runtime::vmess::{self, VmessSecurity};
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
@@ -256,8 +257,8 @@ pub enum Outbound {
 }
 
 impl Outbound {
-    /// Remote proxy endpoint (for `underlying-proxy` chaining). None for DIRECT/REJECT.
-    /// Hysteria2 is UDP/QUIC and cannot be chained over a TCP underlying stream.
+    /// Remote proxy endpoint for byte-stream `underlying-proxy` chaining.
+    /// QUIC outbounds use their server fields through the datagram path instead.
     pub fn proxy_endpoint(&self) -> Option<(&str, u16)> {
         match self {
             Outbound::Http { server, port, .. }
@@ -277,6 +278,70 @@ impl Outbound {
 
     pub fn is_reject(&self) -> bool {
         matches!(self, Outbound::Reject)
+    }
+}
+
+fn hysteria2_config(outbound: &Outbound) -> Hy2Config {
+    let Outbound::Hysteria2 {
+        server,
+        port,
+        password,
+        sni,
+        skip_cert_verify,
+        port_hopping,
+        salamander,
+        gecko,
+        download_bandwidth,
+        upload_bandwidth,
+    } = outbound
+    else {
+        unreachable!("hysteria2 config requested for another outbound")
+    };
+    let download_bandwidth_bps = download_bandwidth
+        .as_deref()
+        .and_then(crate::runtime::brutal::parse_bandwidth_bps);
+    Hy2Config {
+        server: server.clone(),
+        port: *port,
+        password: password.clone(),
+        sni: sni.clone(),
+        skip_cert_verify: *skip_cert_verify,
+        port_hopping: *port_hopping,
+        salamander: salamander.clone(),
+        gecko: gecko.clone(),
+        download_bandwidth_bps,
+        upload_bandwidth_bps: upload_bandwidth
+            .as_deref()
+            .and_then(crate::runtime::brutal::parse_bandwidth_bps)
+            .or(download_bandwidth_bps),
+    }
+}
+
+fn tuic_config(outbound: &Outbound) -> TuicConfig {
+    let Outbound::Tuic {
+        server,
+        port,
+        token,
+        uuid,
+        password,
+        sni,
+        skip_cert_verify,
+        alpn,
+        port_hopping,
+    } = outbound
+    else {
+        unreachable!("TUIC config requested for another outbound")
+    };
+    TuicConfig {
+        server: server.clone(),
+        port: *port,
+        token: token.clone(),
+        uuid: uuid.clone(),
+        password: password.clone(),
+        sni: sni.clone(),
+        skip_cert_verify: *skip_cert_verify,
+        alpn: alpn.clone(),
+        port_hopping: *port_hopping,
     }
 }
 
@@ -498,43 +563,11 @@ pub async fn dial_with_transport(
                 .await
             }
         }
-        Outbound::Hysteria2 {
-            server,
-            port,
-            password,
-            sni,
-            skip_cert_verify,
-            port_hopping,
-            salamander,
-            gecko,
-            download_bandwidth,
-            upload_bandwidth,
-        } => {
+        value @ Outbound::Hysteria2 { .. } => {
             if transport.is_some() {
                 bail!("hysteria2 cannot use underlying-proxy (requires QUIC/UDP)");
             }
-            let cfg = Hy2Config {
-                server: server.clone(),
-                port: *port,
-                password: password.clone(),
-                sni: sni.clone(),
-                skip_cert_verify: *skip_cert_verify,
-                port_hopping: *port_hopping,
-                salamander: salamander.clone(),
-                gecko: gecko.clone(),
-                download_bandwidth_bps: download_bandwidth
-                    .as_deref()
-                    .and_then(crate::runtime::brutal::parse_bandwidth_bps),
-                upload_bandwidth_bps: upload_bandwidth
-                    .as_deref()
-                    .and_then(crate::runtime::brutal::parse_bandwidth_bps)
-                    .or_else(|| {
-                        // If only download set, use same for upload Brutal (common)
-                        download_bandwidth
-                            .as_deref()
-                            .and_then(crate::runtime::brutal::parse_bandwidth_bps)
-                    }),
-            };
+            let cfg = hysteria2_config(value);
             hysteria2::dial_hysteria2(&cfg, target_host, target_port, opts).await
         }
         Outbound::H2Connect {
@@ -626,33 +659,47 @@ pub async fn dial_with_transport(
                 .await
             }
         }
-        Outbound::Tuic {
-            server,
-            port,
-            token,
-            uuid,
-            password,
-            sni,
-            skip_cert_verify,
-            alpn,
-            port_hopping,
-        } => {
+        value @ Outbound::Tuic { .. } => {
             if transport.is_some() {
                 bail!("tuic cannot use underlying-proxy (requires QUIC/UDP)");
             }
-            let cfg = TuicConfig {
-                server: server.clone(),
-                port: *port,
-                token: token.clone(),
-                uuid: uuid.clone(),
-                password: password.clone(),
-                sni: sni.clone(),
-                skip_cert_verify: *skip_cert_verify,
-                alpn: alpn.clone(),
-                port_hopping: *port_hopping,
-            };
+            let cfg = tuic_config(value);
             tuic::dial_tuic(&cfg, target_host, target_port, opts).await
         }
+    }
+}
+
+/// Connect through a QUIC outbound whose UDP socket is supplied by another
+/// recursively resolved policy.
+pub(crate) async fn dial_with_datagram(
+    outbound: &Outbound,
+    datagram: PolicyDatagram,
+    target_host: &str,
+    target_port: u16,
+    opts: DialOptions,
+) -> Result<AnyStream> {
+    match outbound {
+        value @ Outbound::Hysteria2 { .. } => {
+            hysteria2::dial_hysteria2_over_policy(
+                &hysteria2_config(value),
+                target_host,
+                target_port,
+                opts,
+                datagram,
+            )
+            .await
+        }
+        value @ Outbound::Tuic { .. } => {
+            tuic::dial_tuic_over_policy(
+                &tuic_config(value),
+                target_host,
+                target_port,
+                opts,
+                datagram,
+            )
+            .await
+        }
+        _ => bail!("datagram underlying transport requires Hysteria2 or TUIC"),
     }
 }
 

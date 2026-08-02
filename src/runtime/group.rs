@@ -255,6 +255,19 @@ impl PolicyEngine {
             .await
     }
 
+    /// Continue a dial from a datagram/stream mixed policy chain while
+    /// preserving cycle detection and the shared depth bound.
+    pub(crate) async fn dial_chained(
+        self: &Arc<Self>,
+        policy: &str,
+        target_host: &str,
+        target_port: u16,
+        chain: Vec<String>,
+    ) -> Result<AnyStream> {
+        self.dial_inner(policy, target_host, target_port, chain)
+            .await
+    }
+
     /// Resolve a policy group to the concrete leaf a datagram session should
     /// use. Returning the leaf name lets callers replace an existing session
     /// when a manual selection or health-based winner changes.
@@ -344,6 +357,39 @@ impl PolicyEngine {
         chain: Vec<String>,
     ) -> Result<AnyStream> {
         tracing::Span::current().record("policy", policy);
+        if let Some(underlying) = &leaf.underlying {
+            let server = match &leaf.outbound {
+                outbound::Outbound::Hysteria2 { server, .. }
+                | outbound::Outbound::Tuic { server, .. } => Some(server.as_str()),
+                _ => None,
+            };
+            if let Some(server) = server {
+                debug!(
+                    %underlying,
+                    proxy = %server,
+                    "dial QUIC via datagram underlying-proxy"
+                );
+                let datagram = crate::runtime::udp_relay::open_policy_datagram(
+                    self,
+                    underlying,
+                    server,
+                    chain,
+                    crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                    self.dial_opts,
+                )
+                .await
+                .with_context(|| format!("datagram underlying-proxy `{underlying}` to {server}"))?;
+                tracing::Span::current().record("policy", policy);
+                return outbound::dial_with_datagram(
+                    &leaf.outbound,
+                    datagram,
+                    target_host,
+                    target_port,
+                    self.dial_opts,
+                )
+                .await;
+            }
+        }
         // underlying-proxy: first reach the proxy server via another policy.
         let transport = if let Some(und) = &leaf.underlying {
             let (srv, port) = leaf.outbound.proxy_endpoint().with_context(|| {
@@ -1309,6 +1355,32 @@ G = select, A
         };
         assert!(
             format!("{error:#}").contains("policy chain cycle: A -> G -> A"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_stream_datagram_cycle_reports_the_full_path() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = hysteria2, 127.0.0.1, 10001, password=x, skip-cert-verify=true, underlying-proxy=B
+B = trojan, 127.0.0.1, 10002, password=x, skip-cert-verify=true, underlying-proxy=A
+"#,
+        );
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            engine.dial("A", "target.example", 443),
+        )
+        .await
+        .expect("mixed cycle detection timed out");
+        let error = match result {
+            Ok(_) => panic!("cyclic mixed proxy chain unexpectedly dialed"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("policy chain cycle: A -> B -> A"),
             "unexpected error: {error:#}"
         );
     }

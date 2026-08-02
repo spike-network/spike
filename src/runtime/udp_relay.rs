@@ -88,12 +88,13 @@ struct StreamUnderlying {
     policy: String,
     server: String,
     port: u16,
+    chain: Vec<String>,
 }
 
 impl StreamUnderlying {
     async fn dial(&self) -> Result<AnyStream> {
         self.engine
-            .dial(&self.policy, &self.server, self.port)
+            .dial_chained(&self.policy, &self.server, self.port, self.chain.clone())
             .await
             .with_context(|| {
                 format!(
@@ -404,7 +405,7 @@ pub(crate) async fn open_udp_session(
     Ok(UdpSessionHandle { tx, stop, task })
 }
 
-fn open_policy_datagram<'a>(
+pub(crate) fn open_policy_datagram<'a>(
     engine: &'a Arc<PolicyEngine>,
     policy: &'a str,
     target_host: &'a str,
@@ -455,6 +456,14 @@ async fn open_leaf_datagram(
     }
 
     let prepared = if let Some(underlying) = leaf.underlying.as_deref() {
+        if let Some(cycle_start) = chain
+            .iter()
+            .position(|visited| visited.eq_ignore_ascii_case(underlying))
+        {
+            let mut cycle = chain[cycle_start..].to_vec();
+            cycle.push(underlying.to_string());
+            bail!("policy chain cycle: {}", cycle.join(" -> "));
+        }
         match &leaf.outbound {
             Outbound::Shadowsocks { server, .. } => PreparedUnderlying::Datagram(
                 open_policy_datagram(
@@ -500,7 +509,7 @@ async fn open_leaf_datagram(
             ),
             Outbound::Socks5 { server, port, .. } => {
                 let control = engine
-                    .dial(underlying, server, *port)
+                    .dial_chained(underlying, server, *port, chain.clone())
                     .await
                     .with_context(|| {
                         format!("SOCKS5 control underlying-proxy `{underlying}` for `{leaf_name}`")
@@ -524,12 +533,14 @@ async fn open_leaf_datagram(
                 policy: underlying.to_string(),
                 server: server.clone(),
                 port: *port,
+                chain,
             }),
             Outbound::Vmess { server, port, .. } => PreparedUnderlying::Stream(StreamUnderlying {
                 engine: Arc::clone(engine),
                 policy: underlying.to_string(),
                 server: server.clone(),
                 port: *port,
+                chain,
             }),
             _ => bail!(
                 "UDP policy `{leaf_name}` cannot use underlying-proxy `{underlying}` with its current transport"

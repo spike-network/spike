@@ -50,6 +50,26 @@ pub async fn dial_tuic(
     target_port: u16,
     dial_opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
+    dial_tuic_inner(cfg, target_host, target_port, dial_opts, None).await
+}
+
+pub(crate) async fn dial_tuic_over_policy(
+    cfg: &TuicConfig,
+    target_host: &str,
+    target_port: u16,
+    dial_opts: crate::runtime::outbound::DialOptions,
+    datagram: PolicyDatagram,
+) -> Result<AnyStream> {
+    dial_tuic_inner(cfg, target_host, target_port, dial_opts, Some(datagram)).await
+}
+
+async fn dial_tuic_inner(
+    cfg: &TuicConfig,
+    target_host: &str,
+    target_port: u16,
+    dial_opts: crate::runtime::outbound::DialOptions,
+    datagram: Option<PolicyDatagram>,
+) -> Result<AnyStream> {
     let port = if let Some((lo, hi)) = cfg.port_hopping {
         let lo = lo.min(hi);
         let hi = lo.max(hi);
@@ -66,7 +86,12 @@ pub async fn dial_tuic(
     let server_name = cfg.sni.as_deref().unwrap_or(cfg.server.as_str());
     debug!(%addr, sni = %server_name, "tuic quic dial");
 
-    let mut endpoint = make_endpoint(None)?;
+    let socket = datagram.map(|datagram| {
+        let socket: Arc<dyn quinn::AsyncUdpSocket> =
+            PolicyUdpSocket::new(datagram, cfg.server.clone(), port, addr);
+        socket
+    });
+    let mut endpoint = make_endpoint(socket)?;
     let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
         vec![b"h3".to_vec()]
     } else {
