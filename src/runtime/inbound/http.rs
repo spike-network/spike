@@ -829,10 +829,26 @@ where
         tokio::spawn(async move { copy_then_shutdown(&mut a_read, &mut b_write).await });
     let remote_to_client =
         tokio::spawn(async move { copy_then_shutdown(&mut b_read, &mut a_write).await });
-    let (c2r, r2c) = tokio::join!(client_to_remote, remote_to_client);
+    let mut tasks = RelayTasks {
+        client_to_remote,
+        remote_to_client,
+    };
+    let (c2r, r2c) = tokio::join!(&mut tasks.client_to_remote, &mut tasks.remote_to_client);
     c2r.context("relay client->remote failed")??;
     r2c.context("relay remote->client failed")??;
     Ok(())
+}
+
+struct RelayTasks {
+    client_to_remote: tokio::task::JoinHandle<std::io::Result<()>>,
+    remote_to_client: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Drop for RelayTasks {
+    fn drop(&mut self) {
+        self.client_to_remote.abort();
+        self.remote_to_client.abort();
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -1080,5 +1096,35 @@ mod tests {
     async fn relay_propagates_io_errors() {
         let error = relay(FailingStream, FailingStream).await.unwrap_err();
         assert!(format!("{error:#}").contains("synthetic read failure"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_relay_closes_both_streams() {
+        let (left, mut left_peer) = tokio::io::duplex(64);
+        let (right, mut right_peer) = tokio::io::duplex(64);
+        let task = tokio::spawn(relay(left, right));
+        tokio::task::yield_now().await;
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), left_peer.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                right_peer.read(&mut byte)
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            0
+        );
     }
 }
