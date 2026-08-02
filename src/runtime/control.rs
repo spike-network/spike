@@ -2,6 +2,7 @@
 
 use crate::profile::ParseOptions;
 use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
+use crate::runtime::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
@@ -33,6 +34,7 @@ pub struct RuntimeSnapshot {
     pub engine: Arc<PolicyEngine>,
     pub dns: Arc<DnsResolver>,
     pub geoip: Arc<GeoDb>,
+    pub(crate) gateway: Option<Arc<GatewayRuntimePolicy>>,
     pub profile_path: PathBuf,
     pub loaded_at_unix: u64,
     /// hijack-dns listeners; aborted on reload when this snapshot is replaced.
@@ -49,6 +51,26 @@ pub(crate) struct SelectionWarning {
     detail: String,
 }
 
+pub(crate) struct TransparentControl {
+    routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
+    tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
+    gateway_config: Option<GatewayRuntimeConfig>,
+}
+
+impl TransparentControl {
+    pub(crate) fn new(
+        routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
+        tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
+        gateway_config: Option<GatewayRuntimeConfig>,
+    ) -> Self {
+        Self {
+            routes,
+            tproxy,
+            gateway_config,
+        }
+    }
+}
+
 /// Handle shared by accept loops and control API.
 pub struct ControlPlane {
     pub state: Arc<ArcSwap<RuntimeSnapshot>>,
@@ -59,19 +81,17 @@ pub struct ControlPlane {
     provider_refresh_state: ProviderRefreshState,
     provider_refresh_notify: tokio::sync::Notify,
     reload_lock: tokio::sync::Mutex<()>,
-    linux_routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
-    linux_tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
+    transparent: TransparentControl,
 }
 
 impl ControlPlane {
-    pub fn new(
+    pub(crate) fn new(
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         conn_log: Arc<ConnectionLog>,
         profile_path: PathBuf,
         directories: crate::runtime::RuntimeDirectories,
         selection_store: Arc<SelectionStore>,
-        linux_routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
-        linux_tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
+        transparent: TransparentControl,
     ) -> Self {
         let provider_refresh = state.load().provider_refresh;
         Self {
@@ -83,8 +103,7 @@ impl ControlPlane {
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
             provider_refresh_notify: tokio::sync::Notify::new(),
             reload_lock: tokio::sync::Mutex::new(()),
-            linux_routes,
-            linux_tproxy,
+            transparent,
         }
     }
 
@@ -122,8 +141,11 @@ impl ControlPlane {
             revision,
             &self.selection_store,
             &self.directories,
-            !scheduled_provider_refresh,
-            force_provider_refresh,
+            SnapshotLoadOptions {
+                gateway_config: self.transparent.gateway_config.as_ref(),
+                allow_stale_on_error: !scheduled_provider_refresh,
+                force_provider_refresh,
+            },
         )
         .await?;
         let reload = crate::runtime::ControlReload {
@@ -143,18 +165,26 @@ impl ControlPlane {
             leaves: snap.engine.table().leaves.len(),
             rules: snap.router.rule_count(),
         };
-        if let Some(routes) = &self.linux_routes {
+        if let Some(routes) = &self.transparent.routes {
+            let gateway = snap
+                .gateway
+                .as_ref()
+                .context("Linux route reload lost its gateway policy")?;
             routes
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Linux route manager lock is poisoned"))?
-                .reconcile(&snap.profile)
+                .reconcile(&snap.profile, gateway.plan())
                 .context("apply reloaded Linux route plan")?;
         }
-        if let Some(tproxy) = &self.linux_tproxy {
+        if let Some(tproxy) = &self.transparent.tproxy {
+            let gateway = snap
+                .gateway
+                .as_ref()
+                .context("Linux TPROXY reload lost its gateway policy")?;
             tproxy
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Linux TPROXY manager lock is poisoned"))?
-                .reconcile(&snap.profile)
+                .reconcile(&snap.profile, gateway.plan())
                 .context("apply reloaded Linux TPROXY plan")?;
         }
         // Abort previous hijack listeners so :53 can re-bind.
@@ -366,6 +396,7 @@ pub async fn load_snapshot(
     selects: Vec<(String, String)>,
     selection_store: &SelectionStore,
     directories: &crate::runtime::RuntimeDirectories,
+    gateway_config: Option<&GatewayRuntimeConfig>,
 ) -> Result<Arc<RuntimeSnapshot>> {
     load_snapshot_at_revision(
         profile_path,
@@ -373,10 +404,20 @@ pub async fn load_snapshot(
         1,
         selection_store,
         directories,
-        true,
-        false,
+        SnapshotLoadOptions {
+            gateway_config,
+            allow_stale_on_error: true,
+            force_provider_refresh: false,
+        },
     )
     .await
+}
+
+#[derive(Clone, Copy)]
+struct SnapshotLoadOptions<'a> {
+    gateway_config: Option<&'a GatewayRuntimeConfig>,
+    allow_stale_on_error: bool,
+    force_provider_refresh: bool,
 }
 
 async fn load_snapshot_at_revision(
@@ -385,8 +426,7 @@ async fn load_snapshot_at_revision(
     revision: u64,
     selection_store: &SelectionStore,
     directories: &crate::runtime::RuntimeDirectories,
-    allow_stale_on_error: bool,
-    force_provider_refresh: bool,
+    options: SnapshotLoadOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
     let profile = crate::runtime::remote_include::load_profile_with_cache(
         profile_path,
@@ -399,6 +439,12 @@ async fn load_snapshot_at_revision(
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;
 
+    let gateway = options
+        .gateway_config
+        .map(|config| GatewayRuntimePolicy::activate(&profile, config).map(Arc::new))
+        .transpose()
+        .context("activate Linux gateway policy")?;
+
     let general = GeneralSettings::from_profile(&profile);
     let base_dir = profile_path
         .parent()
@@ -409,8 +455,8 @@ async fn load_snapshot_at_revision(
     let load_opts = crate::runtime::policy_path::PolicyPathLoadOptions {
         base_dir: base_dir.clone(),
         cache_dir: directories.cache_dir.join("policy-path"),
-        allow_stale_on_error,
-        force_refresh: force_provider_refresh,
+        allow_stale_on_error: options.allow_stale_on_error,
+        force_refresh: options.force_provider_refresh,
         ..Default::default()
     };
     let report = table
@@ -433,8 +479,8 @@ async fn load_snapshot_at_revision(
 
     let remote_opts = crate::runtime::remote_cache::RemoteCacheOptions {
         cache_dir: directories.cache_dir.clone(),
-        allow_stale_on_error,
-        force_refresh: force_provider_refresh,
+        allow_stale_on_error: options.allow_stale_on_error,
+        force_refresh: options.force_provider_refresh,
         ..Default::default()
     };
     let (router, rulesets_loaded) =
@@ -474,6 +520,7 @@ async fn load_snapshot_at_revision(
         engine,
         dns,
         geoip,
+        gateway,
         profile_path: profile_path.to_path_buf(),
         loaded_at_unix,
         hijack,
@@ -983,6 +1030,7 @@ async fn handle_request(
                     .iter()
                     .map(ToString::to_string)
                     .collect(),
+                gateway: snap.gateway.as_ref().map(|gateway| gateway.plan().clone()),
                 provider_refresh: Some(plane.provider_refresh_status()),
             };
             (

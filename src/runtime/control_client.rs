@@ -1,5 +1,6 @@
 //! Reusable blocking client for Spike's control API.
 
+use crate::runtime::gateway::GatewayPlan;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode, Url};
@@ -102,6 +103,8 @@ pub struct ControlStatus {
     pub rules: usize,
     pub geoip_loaded: bool,
     pub dns_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<GatewayPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_refresh: Option<ControlProviderRefresh>,
 }

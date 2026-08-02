@@ -141,6 +141,24 @@ async fn run_manager(
                     }
                 };
                 let snapshot = state.load_full();
+                let Some(gateway) = snapshot.gateway.as_ref() else {
+                    tracing::error!(
+                        source = %datagram.source,
+                        destination = %datagram.destination,
+                        "TPROXY UDP datagram has no gateway policy"
+                    );
+                    continue;
+                };
+                if gateway
+                    .authorize(
+                        SocketAddr::V4(datagram.source),
+                        SocketAddr::V4(datagram.destination),
+                        "TPROXY",
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
                 if snapshot
                     .dns
                     .should_hijack(SocketAddr::V4(datagram.destination))

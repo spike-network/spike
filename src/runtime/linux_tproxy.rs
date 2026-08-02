@@ -2,6 +2,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_variables))]
 
 use crate::profile::Profile;
+use crate::runtime::gateway::GatewayPlan;
 use crate::runtime::tproxy::{
     TPROXY_MARK_MASK, TPROXY_ROUTE_PROTOCOL, TproxyConfig, TproxyPlanReport, tproxy_owner_id,
 };
@@ -28,9 +29,11 @@ impl ManagedTproxyPlan {
         profile: &Profile,
         profile_path: &Path,
         config: TproxyConfig,
+        gateway: &GatewayPlan,
         effective_uid: u32,
     ) -> Result<Self> {
-        let report = TproxyPlanReport::compile(profile, profile_path, config, effective_uid);
+        let report =
+            TproxyPlanReport::compile(profile, profile_path, config, gateway, effective_uid);
         let Some(plan) = report.plan else {
             let issues = report
                 .issues
@@ -148,6 +151,7 @@ impl LinuxTproxyManager {
         state_root: &Path,
         profile: &Profile,
         config: TproxyConfig,
+        gateway: &GatewayPlan,
     ) -> Result<Self> {
         #[cfg(not(target_os = "linux"))]
         bail!("managed TPROXY is supported only on Linux");
@@ -174,6 +178,7 @@ impl LinuxTproxyManager {
                 profile,
                 &manager.profile_path,
                 manager.config,
+                gateway,
                 manager.effective_uid,
             )?;
             manager.apply_initial(plan)?;
@@ -198,11 +203,12 @@ impl LinuxTproxyManager {
         }
     }
 
-    pub(crate) fn reconcile(&mut self, profile: &Profile) -> Result<()> {
+    pub(crate) fn reconcile(&mut self, profile: &Profile, gateway: &GatewayPlan) -> Result<()> {
         let desired = ManagedTproxyPlan::compile(
             profile,
             &self.profile_path,
             self.config,
+            gateway,
             self.effective_uid,
         )?;
         if self.current.as_ref() == Some(&desired) {
@@ -1005,6 +1011,7 @@ fn table_value(value: Option<&serde_json::Value>) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::gateway::{GatewayConfig, GatewayPlan};
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1112,6 +1119,10 @@ mod tests {
         .unwrap()
     }
 
+    fn gateway(profile: &Profile) -> GatewayPlan {
+        GatewayPlan::compile(profile, &GatewayConfig::default()).unwrap()
+    }
+
     fn temp_root(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "spike-linux-tproxy-{label}-{}-{}",
@@ -1145,10 +1156,12 @@ mod tests {
             _state_lock: None,
         };
         manager.recover_stale()?;
+        let gateway = gateway(profile);
         let plan = ManagedTproxyPlan::compile(
             profile,
             &manager.profile_path,
             manager.config,
+            &gateway,
             manager.effective_uid,
         )?;
         manager.apply_initial(plan)?;
@@ -1178,9 +1191,8 @@ mod tests {
         let root = temp_root("reload");
         let ops = FakeOps::default();
         let mut manager = test_manager(&root, &profile(""), ops.clone()).unwrap();
-        manager
-            .reconcile(&profile("tun-excluded-routes = 10.0.0.0/8"))
-            .unwrap();
+        let reloaded = profile("tun-excluded-routes = 10.0.0.0/8");
+        manager.reconcile(&reloaded, &gateway(&reloaded)).unwrap();
         let state = ops.0.lock().unwrap();
         assert_eq!(state.replacements, 1);
         assert!(
@@ -1204,8 +1216,9 @@ mod tests {
         let mut manager = test_manager(&root, &profile(""), ops.clone()).unwrap();
         let previous = ops.0.lock().unwrap().table.clone();
         ops.0.lock().unwrap().failure = Some(Failure::Replace);
+        let reloaded = profile("tun-excluded-routes = 10.0.0.0/8");
         let error = manager
-            .reconcile(&profile("tun-excluded-routes = 10.0.0.0/8"))
+            .reconcile(&reloaded, &gateway(&reloaded))
             .unwrap_err();
         assert!(error.to_string().contains("atomically reload"));
         assert_eq!(ops.0.lock().unwrap().table, previous);
@@ -1238,9 +1251,15 @@ mod tests {
         let profile_path = root.join("Profile.conf");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
-        let plan =
-            ManagedTproxyPlan::compile(&profile(""), &profile_path, TproxyConfig::default(), 1000)
-                .unwrap();
+        let source = profile("");
+        let plan = ManagedTproxyPlan::compile(
+            &source,
+            &profile_path,
+            TproxyConfig::default(),
+            &gateway(&source),
+            1000,
+        )
+        .unwrap();
         let mut foreign = plan.resources;
         foreign.comment = "spike:foreign".into();
         let error = foreign.validate(&profile_path, 1000).unwrap_err();

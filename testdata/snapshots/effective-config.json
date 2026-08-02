@@ -260,7 +260,7 @@
     "shutdown_deadline_ms": 10000,
     "dial_timeout_ms": 10000,
     "proxy_restricted_to_lan": false,
-    "gateway_restricted_to_lan": false,
+    "gateway_restricted_to_lan": true,
     "exclude_simple_hostnames": false,
     "skip_proxy": [
       "localhost",

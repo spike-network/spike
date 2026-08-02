@@ -167,7 +167,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("block-quic", CapabilityStatus::ParseOnly),
     registered("icmp-forwarding", CapabilityStatus::ParseOnly),
     registered("proxy-restricted-to-lan", CapabilityStatus::Active),
-    registered("gateway-restricted-to-lan", CapabilityStatus::Partial),
+    registered("gateway-restricted-to-lan", CapabilityStatus::Active),
     registered("allow-wifi-access", CapabilityStatus::Active),
     registered("wifi-access-http-port", CapabilityStatus::Active),
     registered("wifi-access-socks5-port", CapabilityStatus::Active),
@@ -501,7 +501,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "Linux TUN routes require --tun-auto-route; IPv4 TPROXY supports manual or managed owner-scoped nftables; gateway source policy, IPv6 capture, and MITM are absent".into(),
+            "Linux TUN routes require --tun-auto-route; IPv4 TUN/TPROXY gateway admission supports explicit interface/CIDR boundaries; IPv6 capture and MITM are absent".into(),
         ],
     }
 }
@@ -778,8 +778,8 @@ fn general_key_classification(name: &str) -> Classification {
             "serves bounded UDP/TCP DNS and intercepts matching IPv4 TUN/TPROXY destinations",
         ),
         "gateway-restricted-to-lan" => classified(
-            CapabilityStatus::Partial,
-            "reuses client filtering on explicit inbounds; gateway mode is absent",
+            CapabilityStatus::Active,
+            "defaults transparent gateway interfaces to LAN source CIDRs; explicit proxy listeners use proxy-restricted-to-lan instead",
         ),
         "full-header-mode" => classified(
             CapabilityStatus::Partial,

@@ -144,6 +144,24 @@ async fn run_manager(
                     break Err(anyhow::anyhow!("Linux TUN UDP ingress stopped unexpectedly"));
                 };
                 let snapshot = state.load_full();
+                let Some(gateway) = snapshot.gateway.as_ref() else {
+                    tracing::error!(
+                        source = %datagram.flow.source,
+                        destination = %datagram.flow.destination,
+                        "TUN UDP datagram has no gateway policy"
+                    );
+                    continue;
+                };
+                if gateway
+                    .authorize(
+                        SocketAddr::V4(datagram.flow.source),
+                        SocketAddr::V4(datagram.flow.destination),
+                        "TUN",
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
                 if snapshot
                     .dns
                     .should_hijack(SocketAddr::V4(datagram.flow.destination))

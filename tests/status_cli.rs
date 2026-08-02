@@ -31,6 +31,13 @@ const STATUS_WITH_REFRESH_BODY: &str = r#"{
   "rules": 6,
   "geoip_loaded": false,
   "dns_servers": ["1.1.1.1:53"],
+  "gateway": {
+    "forwarding_enabled": true,
+    "interfaces": ["eth0"],
+    "restricted_to_lan": true,
+    "client_restriction": "explicit",
+    "client_cidrs": ["192.168.50.0/24"]
+  },
   "provider_refresh": {
     "enabled": true,
     "policy_providers": 2,
@@ -271,6 +278,12 @@ fn status_supports_basic_auth_and_text_output() {
         "{text}"
     );
     assert!(text.contains("dns_servers: 1.1.1.1:53\n"), "{text}");
+    assert!(text.contains("gateway_forwarding: true\n"), "{text}");
+    assert!(text.contains("gateway_interfaces: eth0\n"), "{text}");
+    assert!(
+        text.contains("gateway_clients: 192.168.50.0/24 (explicit)\n"),
+        "{text}"
+    );
     assert!(
         text.contains("provider_refresh: enabled policy=2 ruleset=1 refreshing=false\n"),
         "{text}"

@@ -72,6 +72,10 @@ fn tproxy_plan_json_is_auditable_and_owner_scoped() {
             "22061",
             "--rule-priority",
             "12000",
+            "--gateway-interface",
+            "eth0",
+            "--gateway-client-cidr",
+            "192.168.1.99/24",
             "--file",
         ])
         .arg(root.profile())
@@ -92,6 +96,12 @@ fn tproxy_plan_json_is_auditable_and_owner_scoped() {
     assert_eq!(plan["policy_routing"]["mark"], 0x1234);
     assert_eq!(plan["policy_routing"]["table"], 22061);
     assert_eq!(plan["policy_routing"]["priority"], 12000);
+    assert_eq!(plan["gateway"]["forwarding_enabled"], true);
+    assert_eq!(plan["gateway"]["interfaces"], serde_json::json!(["eth0"]));
+    assert_eq!(
+        plan["gateway"]["client_cidrs"],
+        serde_json::json!(["192.168.1.0/24"])
+    );
     let owner = plan["owner"].as_str().unwrap();
     assert_eq!(owner.len(), 24);
     assert_eq!(plan["nftables"]["table"], format!("spike_{}", &owner[..16]));
@@ -100,6 +110,8 @@ fn tproxy_plan_json_is_auditable_and_owner_scoped() {
     assert!(script.contains("meta skuid 1000 return"));
     assert!(script.contains("tproxy to :16154"));
     assert!(script.contains("meta mark set 0x00001234"));
+    assert!(script.contains("iifname != { \"lo\", \"eth0\" } counter return"));
+    assert!(script.contains("ip saddr != { 192.168.1.0/24 } counter return"));
     assert!(
         script.find("10.1.0.0/16 meta l4proto tcp").unwrap()
             < script.find("10.0.0.0/8 return").unwrap()
@@ -198,4 +210,34 @@ fn invalid_tproxy_config_fails_before_runtime_setup() {
         "{stderr}"
     );
     assert!(!stderr.contains("TPROXY runtime wiring"), "{stderr}");
+}
+
+#[test]
+fn gateway_flags_require_capture_and_tun_auto_route() {
+    let root = TempRoot::new("gateway-args", profile());
+    let no_capture = root
+        .command("run")
+        .args(["--file"])
+        .arg(root.profile())
+        .args(["--gateway-interface", "eth0"])
+        .output()
+        .unwrap();
+    assert_eq!(no_capture.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&no_capture.stderr)
+            .contains("gateway allowlists require --tun or --tproxy-port")
+    );
+
+    let unmanaged_tun = root
+        .command("run")
+        .args(["--file"])
+        .arg(root.profile())
+        .args(["--tun", "--gateway-interface", "eth0"])
+        .output()
+        .unwrap();
+    assert_eq!(unmanaged_tun.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&unmanaged_tun.stderr)
+            .contains("TUN gateway interfaces require --tun-auto-route")
+    );
 }

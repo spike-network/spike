@@ -12,6 +12,7 @@ mod dns;
 mod doctor;
 mod effective;
 mod engine;
+mod gateway;
 mod gecko;
 mod general;
 mod geoip;
@@ -78,6 +79,7 @@ pub use effective::{
     EffectiveRuntime, effective_config,
 };
 pub use engine::{LogFormat, RunOptions, run};
+pub use gateway::{GatewayClientRestriction, GatewayConfig, GatewayPlan};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};
 pub use group::PolicyEngine;
 pub use limits::{

@@ -11,10 +11,10 @@ use spike_core::runtime::{
     DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
     DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT,
     DEFAULT_TPROXY_ROUTE_TABLE, DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-    DirectoryOverrides, DoctorOptions, DoctorReport, EffectiveConfigOptions, LinuxRouteConfig,
-    LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits, TproxyConfig, TproxyMode,
-    TproxyPlanReport, TunDeviceConfig, TunIpv4Address, current_effective_uid, doctor,
-    effective_config, load_profile_with_cache, run as runtime_run,
+    DirectoryOverrides, DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig,
+    GatewayPlan, LinuxRouteConfig, LogFormat, ProxyAuth, RunOptions, RuntimeDirectories,
+    RuntimeLimits, TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig, TunIpv4Address,
+    current_effective_uid, doctor, effective_config, load_profile_with_cache, run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -51,6 +51,33 @@ struct DirectoryArgs {
     /// Writable Spike transient/runtime root (must be absolute)
     #[arg(long, global = true, value_name = "PATH")]
     runtime_dir: Option<PathBuf>,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+struct GatewayArgs {
+    /// Allow forwarded IPv4 clients arriving on this interface (repeatable)
+    #[arg(
+        long = "gateway-interface",
+        value_name = "IFACE",
+        value_delimiter = ','
+    )]
+    interfaces: Vec<String>,
+    /// Restrict forwarded clients to this IPv4 CIDR (repeatable; requires an interface)
+    #[arg(
+        long = "gateway-client-cidr",
+        value_name = "CIDR",
+        value_delimiter = ','
+    )]
+    client_cidrs: Vec<String>,
+}
+
+impl GatewayArgs {
+    fn into_config(self) -> GatewayConfig {
+        GatewayConfig {
+            interfaces: self.interfaces,
+            client_cidrs: self.client_cidrs,
+        }
+    }
 }
 
 impl DirectoryArgs {
@@ -135,6 +162,8 @@ enum Commands {
         /// Runtime UID excluded from local transparent capture
         #[arg(long)]
         uid: Option<u32>,
+        #[command(flatten)]
+        gateway: GatewayArgs,
         /// Print the stable tproxy-plan report as JSON
         #[arg(long)]
         json: bool,
@@ -255,6 +284,8 @@ enum Commands {
         /// Policy-rule priority used by TPROXY
         #[arg(long, requires = "tproxy_port")]
         tproxy_rule_priority: Option<u32>,
+        #[command(flatten)]
+        gateway: GatewayArgs,
         #[command(flatten)]
         limits: RuntimeLimitArgs,
         /// Select group member at start: `--select PROXY=HK` (repeatable)
@@ -795,6 +826,7 @@ fn run() -> Result<ExitCode> {
             route_table,
             rule_priority,
             uid,
+            gateway,
             json,
         } => {
             directories.validate_for_profile(&file)?;
@@ -812,6 +844,7 @@ fn run() -> Result<ExitCode> {
                     return Ok(ExitCode::from(1));
                 }
             };
+            let gateway = GatewayPlan::compile(&profile, &gateway.into_config())?;
             let report = TproxyPlanReport::compile(
                 &profile,
                 &file,
@@ -822,6 +855,7 @@ fn run() -> Result<ExitCode> {
                     rule_priority,
                     mode: TproxyMode::Manual,
                 },
+                &gateway,
                 uid.unwrap_or_else(current_effective_uid),
             );
             if json {
@@ -926,6 +960,7 @@ fn run() -> Result<ExitCode> {
             tproxy_mark,
             tproxy_route_table,
             tproxy_rule_priority,
+            gateway,
             limits,
             selects,
         } => {
@@ -985,6 +1020,7 @@ fn run() -> Result<ExitCode> {
                 tun,
                 routes,
                 tproxy,
+                gateway: gateway.into_config(),
                 limits: limits.into_limits()?,
                 selects: parsed_selects,
             }))?;
@@ -1580,6 +1616,26 @@ fn print_control_status(status: &ControlStatus) {
             status.dns_servers.join(", ")
         }
     );
+    if let Some(gateway) = &status.gateway {
+        println!("gateway_forwarding: {}", gateway.forwarding_enabled);
+        println!(
+            "gateway_interfaces: {}",
+            if gateway.interfaces.is_empty() {
+                "-".to_string()
+            } else {
+                gateway.interfaces.join(", ")
+            }
+        );
+        println!(
+            "gateway_clients: {} ({})",
+            if gateway.client_cidrs.is_empty() {
+                "-".to_string()
+            } else {
+                gateway.client_cidrs.join(", ")
+            },
+            gateway.client_restriction.as_str()
+        );
+    }
     if let Some(refresh) = &status.provider_refresh {
         println!(
             "provider_refresh: {} policy={} ruleset={} refreshing={}",

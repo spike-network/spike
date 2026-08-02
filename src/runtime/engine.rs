@@ -1,6 +1,7 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
-use crate::runtime::control::{self, ControlPlane, RuntimeSnapshot};
+use crate::runtime::control::{self, ControlPlane, RuntimeSnapshot, TransparentControl};
+use crate::runtime::gateway::GatewayRuntimeConfig;
 use crate::runtime::inbound;
 use crate::runtime::linux_route::LinuxRouteManager;
 use crate::runtime::linux_tproxy::LinuxTproxyManager;
@@ -12,8 +13,8 @@ use crate::runtime::tproxy_udp::TproxyUdpRuntime;
 use crate::runtime::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
 use crate::runtime::tun_udp::TunUdpRuntime;
 use crate::runtime::{
-    LinuxRouteConfig, ProxyAuth, RuntimeDirectories, RuntimeLimits, TproxyConfig, TproxyMode,
-    TunDevice, TunDeviceConfig,
+    GatewayConfig, LinuxRouteConfig, ProxyAuth, RuntimeDirectories, RuntimeLimits, TproxyConfig,
+    TproxyMode, TunDevice, TunDeviceConfig,
 };
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
@@ -52,6 +53,8 @@ pub struct RunOptions {
     pub routes: Option<LinuxRouteConfig>,
     /// Optional IPv4 transparent TCP/UDP listener and nftables mode.
     pub tproxy: Option<TproxyConfig>,
+    /// Fail-closed transparent gateway interface and client allowlists.
+    pub gateway: GatewayConfig,
     pub limits: RuntimeLimits,
     /// Initial select overrides: `GroupName=MemberName`
     pub selects: Vec<(String, String)>,
@@ -158,16 +161,32 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         !(opts.tun.is_some() && opts.tproxy.is_some()),
         "Linux TUN and TPROXY capture cannot run together"
     );
+    let transparent_capture = opts.tun.is_some() || opts.tproxy.is_some();
+    ensure!(
+        transparent_capture || !opts.gateway.is_configured(),
+        "gateway allowlists require --tun or --tproxy-port"
+    );
+    ensure!(
+        opts.tun.is_none() || opts.gateway.interfaces.is_empty() || opts.routes.is_some(),
+        "TUN gateway interfaces require --tun-auto-route so the ingress interface is enforceable"
+    );
     opts.limits.validate()?;
     opts.directories.validate_for_profile(&opts.profile)?;
     opts.directories.prepare()?;
     // Initial load (also sets up tracing)
     let selection_store = SelectionStore::open(&opts.profile, &opts.directories.state_dir).await;
+    let gateway_config = transparent_capture.then(|| {
+        GatewayRuntimeConfig::new(
+            opts.gateway.clone(),
+            opts.tun.iter().map(|tun| tun.ipv4_address.address()),
+        )
+    });
     let snap = control::load_snapshot(
         &opts.profile,
         opts.selects.clone(),
         &selection_store,
         &opts.directories,
+        gateway_config.as_ref(),
     )
     .await?;
 
@@ -202,6 +221,15 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         runtime_dir = %opts.directories.runtime_dir.display(),
         "runtime directories ready"
     );
+    if let Some(gateway) = snap.gateway.as_ref() {
+        info!(
+            forwarding = gateway.plan().forwarding_enabled,
+            interfaces = %gateway.plan().interfaces.join(","),
+            client_restriction = gateway.plan().client_restriction.as_str(),
+            client_cidrs = %gateway.plan().client_cidrs.join(","),
+            "transparent gateway policy active"
+        );
+    }
     control::log_selection_warnings(&snap);
     snap.general
         .log_deferred(opts.routes.is_some() || opts.tproxy.is_some());
@@ -214,6 +242,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         dns_servers = snap.dns.config().servers.len(),
         "runtime snapshot ready"
     );
+    let gateway = snap.gateway.as_ref();
     let tproxy_plan = opts
         .tproxy
         .map(|config| {
@@ -221,6 +250,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 &snap.profile,
                 &opts.profile,
                 config,
+                gateway
+                    .context("Linux TPROXY startup lost its gateway policy")?
+                    .plan(),
                 current_effective_uid(),
             )
         })
@@ -283,6 +315,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             &state.load().profile,
             tun,
             config,
+            state
+                .load()
+                .gateway
+                .as_ref()
+                .context("Linux TUN auto-route lost its gateway policy")?
+                .plan(),
         )?))),
         (Some(_), None) => anyhow::bail!("TUN auto-route requires --tun"),
         (None, _) => None,
@@ -295,6 +333,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 &opts.directories.state_dir,
                 &state.load().profile,
                 config,
+                state
+                    .load()
+                    .gateway
+                    .as_ref()
+                    .context("Linux TPROXY manager lost its gateway policy")?
+                    .plan(),
             )?)))
         }
         Some(config) => {
@@ -318,8 +362,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.profile.clone(),
         opts.directories.clone(),
         selection_store,
-        linux_routes,
-        linux_tproxy,
+        TransparentControl::new(linux_routes, linux_tproxy, gateway_config),
     ));
 
     {
@@ -643,9 +686,10 @@ fn compile_runtime_tproxy_plan(
     profile: &crate::profile::Profile,
     profile_path: &std::path::Path,
     config: TproxyConfig,
+    gateway: &crate::runtime::GatewayPlan,
     effective_uid: u32,
 ) -> Result<crate::runtime::TproxyPlan> {
-    let report = TproxyPlanReport::compile(profile, profile_path, config, effective_uid);
+    let report = TproxyPlanReport::compile(profile, profile_path, config, gateway, effective_uid);
     let issues = report
         .issues
         .iter()
@@ -782,6 +826,10 @@ fn track_tun_connection(
             } = accepted;
             let _permit = permit;
             let snap = state.load_full();
+            let Some(gateway) = snap.gateway.clone() else {
+                error!(%source, %destination, "TUN flow has no gateway policy");
+                return;
+            };
             if let Err(error) = handle_transparent_tcp(
                 stream,
                 source,
@@ -792,6 +840,7 @@ fn track_tun_connection(
                 Arc::clone(&snap.general),
                 Arc::clone(&snap.dns),
                 Arc::clone(&snap.geoip),
+                gateway,
                 tcp_idle_timeout,
                 "tun-tcp",
                 "tun-dns-tcp",
@@ -832,6 +881,10 @@ fn track_tproxy_connection(
             } = accepted;
             let _permit = permit;
             let snap = state.load_full();
+            let Some(gateway) = snap.gateway.clone() else {
+                error!(%peer, target = %destination, "TPROXY flow has no gateway policy");
+                return;
+            };
             if let Err(error) = handle_transparent_tcp(
                 socket,
                 peer,
@@ -842,6 +895,7 @@ fn track_tproxy_connection(
                 Arc::clone(&snap.general),
                 Arc::clone(&snap.dns),
                 Arc::clone(&snap.geoip),
+                gateway,
                 tcp_idle_timeout,
                 "tproxy-tcp",
                 "tproxy-dns-tcp",
@@ -867,6 +921,7 @@ async fn handle_transparent_tcp<S>(
     general: Arc<crate::runtime::general::GeneralSettings>,
     dns: Arc<crate::runtime::dns::DnsResolver>,
     geoip: Arc<crate::runtime::geoip::GeoDb>,
+    gateway: Arc<crate::runtime::gateway::GatewayRuntimePolicy>,
     tcp_idle_timeout: Duration,
     kind: &'static str,
     dns_kind: &'static str,
@@ -875,6 +930,14 @@ async fn handle_transparent_tcp<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let client_scope = gateway.authorize(source, destination, capture)?;
+    tracing::debug!(
+        %source,
+        %destination,
+        capture,
+        client_scope = client_scope.as_str(),
+        "transparent client accepted"
+    );
     if dns.should_hijack(destination) {
         return handle_transparent_dns_tcp(
             client,

@@ -3,6 +3,7 @@
 
 use crate::profile::Profile;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
+use crate::runtime::gateway::GatewayPlan;
 use crate::runtime::tun::TunDeviceConfig;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,19 @@ impl LinuxRouteConfig {
     }
 }
 
+fn ensure_valid_interface(interface: &str, context: &str) -> Result<()> {
+    ensure!(
+        !interface.is_empty()
+            && interface.len() < 16
+            && !interface.starts_with('-')
+            && interface
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
+        "{context} contains an invalid interface name"
+    );
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManagedRoutePlan {
     objects: Vec<ManagedObject>,
@@ -66,6 +80,7 @@ impl ManagedRoutePlan {
         tun: &TunDeviceConfig,
         config: LinuxRouteConfig,
         effective_uid: u32,
+        gateway: &GatewayPlan,
     ) -> Result<Self> {
         config.validate()?;
         ensure!(
@@ -108,15 +123,20 @@ impl ManagedRoutePlan {
                 .then_with(|| left.network.cmp(&right.network))
                 .then_with(|| left_table.cmp(right_table))
         });
+        let rules_per_scope = specific.len().saturating_add(1);
+        let gateway_scopes = gateway
+            .interfaces
+            .len()
+            .saturating_mul(gateway.client_cidrs.len());
+        let scope_count = 1_usize.saturating_add(gateway_scopes);
+        let managed_rules = 1_usize.saturating_add(rules_per_scope.saturating_mul(scope_count));
         ensure!(
-            specific.len().saturating_add(2) <= MAX_MANAGED_RULES,
-            "TUN auto-route supports at most {} specific included/excluded prefixes",
-            MAX_MANAGED_RULES - 2
+            managed_rules <= MAX_MANAGED_RULES,
+            "TUN auto-route gateway plan needs {managed_rules} policy rules; maximum is {MAX_MANAGED_RULES}"
         );
         let last_priority = config
             .priority
-            .checked_add(specific.len() as u32)
-            .and_then(|priority| priority.checked_add(1))
+            .checked_add(u32::try_from(managed_rules.saturating_sub(1))?)
             .context("TUN route priority range overflow")?;
         ensure!(
             last_priority <= LAST_POLICY_PRIORITY,
@@ -125,7 +145,7 @@ impl ManagedRoutePlan {
             last_priority
         );
 
-        let mut objects = Vec::with_capacity(specific.len() + 3);
+        let mut objects = Vec::with_capacity(managed_rules + 1);
         objects.push(ManagedObject::Route {
             table: config.table,
             destination: Ipv4Prefix::DEFAULT.to_string(),
@@ -139,20 +159,39 @@ impl ManagedRoutePlan {
             lookup: MAIN_ROUTE_TABLE,
             protocol: SPIKE_ROUTE_PROTOCOL,
         });
-        for (offset, (destination, lookup)) in specific.into_iter().enumerate() {
+        let mut scopes = vec![("lo".to_string(), None)];
+        for interface in &gateway.interfaces {
+            for source in &gateway.client_cidrs {
+                scopes.push((
+                    interface.clone(),
+                    (source != "0.0.0.0/0").then(|| source.clone()),
+                ));
+            }
+        }
+        let mut priority = config.priority + 1;
+        for (incoming_interface, source) in scopes {
+            for (destination, lookup) in &specific {
+                objects.push(ManagedObject::Rule {
+                    priority,
+                    source: source.clone(),
+                    destination: destination.to_string(),
+                    incoming_interface: Some(incoming_interface.clone()),
+                    lookup: *lookup,
+                    protocol: SPIKE_ROUTE_PROTOCOL,
+                });
+                priority += 1;
+            }
             objects.push(ManagedObject::Rule {
-                priority: config.priority + 1 + offset as u32,
-                destination: destination.to_string(),
-                lookup,
+                priority,
+                source,
+                destination: Ipv4Prefix::DEFAULT.to_string(),
+                incoming_interface: Some(incoming_interface),
+                lookup: config.table,
                 protocol: SPIKE_ROUTE_PROTOCOL,
             });
+            priority += 1;
         }
-        objects.push(ManagedObject::Rule {
-            priority: last_priority,
-            destination: Ipv4Prefix::DEFAULT.to_string(),
-            lookup: config.table,
-            protocol: SPIKE_ROUTE_PROTOCOL,
-        });
+        debug_assert_eq!(priority - 1, last_priority);
         Ok(Self { objects })
     }
 }
@@ -168,7 +207,11 @@ enum ManagedObject {
     },
     Rule {
         priority: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
         destination: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incoming_interface: Option<String>,
         lookup: u32,
         protocol: u8,
     },
@@ -214,7 +257,9 @@ impl ManagedObject {
             }
             Self::Rule {
                 priority,
+                source,
                 destination,
+                incoming_interface,
                 lookup,
                 protocol,
             } => {
@@ -231,6 +276,15 @@ impl ManagedObject {
                     destination.parse::<Ipv4Prefix>()?.to_string() == *destination,
                     "route journal contains a non-canonical destination"
                 );
+                if let Some(source) = source {
+                    ensure!(
+                        source.parse::<Ipv4Prefix>()?.to_string() == *source,
+                        "route journal contains a non-canonical source"
+                    );
+                }
+                if let Some(interface) = incoming_interface {
+                    ensure_valid_interface(interface, "route journal rule")?;
+                }
             }
             Self::UidRule {
                 priority,
@@ -343,6 +397,7 @@ impl LinuxRouteManager {
         profile: &Profile,
         tun: TunDeviceConfig,
         config: LinuxRouteConfig,
+        gateway: &GatewayPlan,
     ) -> Result<Self> {
         #[cfg(not(target_os = "linux"))]
         bail!("TUN auto-route is supported only on Linux");
@@ -370,6 +425,7 @@ impl LinuxRouteManager {
                 &manager.tun,
                 manager.config,
                 manager.effective_uid,
+                gateway,
             )?;
             manager.apply_initial(plan)?;
             tracing::info!(
@@ -388,9 +444,14 @@ impl LinuxRouteManager {
         }
     }
 
-    pub(crate) fn reconcile(&mut self, profile: &Profile) -> Result<()> {
-        let desired =
-            ManagedRoutePlan::compile(profile, &self.tun, self.config, self.effective_uid)?;
+    pub(crate) fn reconcile(&mut self, profile: &Profile, gateway: &GatewayPlan) -> Result<()> {
+        let desired = ManagedRoutePlan::compile(
+            profile,
+            &self.tun,
+            self.config,
+            self.effective_uid,
+            gateway,
+        )?;
         if self.current.as_ref() == Some(&desired) {
             return Ok(());
         }
@@ -858,22 +919,35 @@ fn add_arguments(object: &ManagedObject) -> Vec<String> {
         ],
         ManagedObject::Rule {
             priority,
+            source,
             destination,
+            incoming_interface,
             lookup,
             protocol,
-        } => vec![
-            "-4".into(),
-            "rule".into(),
-            "add".into(),
-            "priority".into(),
-            priority.to_string(),
-            "to".into(),
-            destination.clone(),
-            "lookup".into(),
-            lookup.to_string(),
-            "protocol".into(),
-            protocol.to_string(),
-        ],
+        } => {
+            let mut arguments = vec![
+                "-4".into(),
+                "rule".into(),
+                "add".into(),
+                "priority".into(),
+                priority.to_string(),
+            ];
+            if let Some(source) = source {
+                arguments.extend(["from".into(), source.clone()]);
+            }
+            if let Some(interface) = incoming_interface {
+                arguments.extend(["iif".into(), interface.clone()]);
+            }
+            arguments.extend([
+                "to".into(),
+                destination.clone(),
+                "lookup".into(),
+                lookup.to_string(),
+                "protocol".into(),
+                protocol.to_string(),
+            ]);
+            arguments
+        }
         ManagedObject::UidRule {
             priority,
             uid_start,
@@ -925,11 +999,17 @@ fn display_object(object: &ManagedObject) -> String {
         } => format!("route table {table} {destination} dev {interface} protocol {protocol}"),
         ManagedObject::Rule {
             priority,
+            source,
             destination,
+            incoming_interface,
             lookup,
             protocol,
         } => {
-            format!("rule priority {priority} to {destination} lookup {lookup} protocol {protocol}")
+            format!(
+                "rule priority {priority} from {} iif {} to {destination} lookup {lookup} protocol {protocol}",
+                source.as_deref().unwrap_or("all"),
+                incoming_interface.as_deref().unwrap_or("any")
+            )
         }
         ManagedObject::UidRule {
             priority,
@@ -1060,7 +1140,9 @@ fn list_routes(table: u32) -> Result<Vec<KernelRoute>> {
 #[derive(Debug)]
 struct KernelRule {
     priority: u32,
+    source: String,
     destination: String,
+    incoming_interface: Option<String>,
     uid_start: Option<u32>,
     uid_end: Option<u32>,
     lookup: Option<u32>,
@@ -1073,12 +1155,16 @@ impl KernelRule {
         match object {
             ManagedObject::Rule {
                 priority,
+                source,
                 destination,
+                incoming_interface,
                 lookup,
                 protocol,
             } => {
                 self.priority == *priority
+                    && self.source == source.as_deref().unwrap_or("0.0.0.0/0")
                     && self.destination == *destination
+                    && self.incoming_interface.as_deref() == incoming_interface.as_deref()
                     && self.uid_start.is_none()
                     && self.uid_end.is_none()
                     && self.lookup == Some(*lookup)
@@ -1111,7 +1197,12 @@ fn list_rules() -> Result<Vec<KernelRule>> {
         .filter_map(|value| {
             Some(KernelRule {
                 priority: numeric_value(value.get("priority"))?,
+                source: rule_prefix(&value, "src", "srclen"),
                 destination: rule_destination(&value),
+                incoming_interface: value
+                    .get("iif")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
                 uid_start: numeric_value(value.get("uid_start")),
                 uid_end: numeric_value(value.get("uid_end")),
                 lookup: table_value(value.get("table")),
@@ -1123,14 +1214,22 @@ fn list_rules() -> Result<Vec<KernelRule>> {
 
 #[cfg(target_os = "linux")]
 fn rule_destination(value: &serde_json::Value) -> String {
-    let Some(destination) = value.get("dst").and_then(serde_json::Value::as_str) else {
+    rule_prefix(value, "dst", "dstlen")
+}
+
+#[cfg(target_os = "linux")]
+fn rule_prefix(value: &serde_json::Value, address_key: &str, length_key: &str) -> String {
+    let Some(address) = value.get(address_key).and_then(serde_json::Value::as_str) else {
         return "0.0.0.0/0".into();
     };
-    if destination.contains('/') {
-        return destination.into();
+    if address == "all" {
+        return "0.0.0.0/0".into();
     }
-    let prefix = numeric_value(value.get("dstlen")).unwrap_or(32);
-    format!("{destination}/{prefix}")
+    if address.contains('/') {
+        return address.into();
+    }
+    let prefix = numeric_value(value.get(length_key)).unwrap_or(32);
+    format!("{address}/{prefix}")
 }
 
 #[cfg(target_os = "linux")]
@@ -1160,6 +1259,7 @@ fn table_value(value: Option<&serde_json::Value>) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::gateway::GatewayConfig;
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1224,6 +1324,10 @@ mod tests {
         ))
     }
 
+    fn gateway(profile: &Profile) -> GatewayPlan {
+        GatewayPlan::compile(profile, &GatewayConfig::default()).unwrap()
+    }
+
     fn test_manager(root: &Path, profile: &Profile, ops: FakeOps) -> Result<LinuxRouteManager> {
         let profile_path = root.join("Profile.conf");
         std::fs::create_dir_all(root)?;
@@ -1254,6 +1358,7 @@ mod tests {
             &manager.tun,
             manager.config,
             manager.effective_uid,
+            &gateway(profile),
         )?;
         manager.apply_initial(plan)?;
         Ok(manager)
@@ -1261,14 +1366,16 @@ mod tests {
 
     #[test]
     fn route_plan_orders_longest_prefix_and_preserves_include_override() {
-        let plan = ManagedRoutePlan::compile(
-            &profile(
-                "tun-excluded-routes = 10.0.0.0/8, 0.0.0.0/0\n\
+        let profile = profile(
+            "tun-excluded-routes = 10.0.0.0/8, 0.0.0.0/0\n\
                  tun-included-routes = 10.1.0.0/16",
-            ),
+        );
+        let plan = ManagedRoutePlan::compile(
+            &profile,
             &TunDeviceConfig::default(),
             LinuxRouteConfig::default(),
             1000,
+            &gateway(&profile),
         )
         .unwrap();
         assert!(matches!(plan.objects[0], ManagedObject::Route { .. }));
@@ -1306,6 +1413,97 @@ mod tests {
     }
 
     #[test]
+    fn route_plan_scopes_forwarding_to_allowed_interfaces_and_sources() {
+        let profile = profile("");
+        let gateway = GatewayPlan::compile(
+            &profile,
+            &GatewayConfig {
+                interfaces: vec!["eth0".into()],
+                client_cidrs: vec!["192.168.0.0/16".into(), "10.0.0.0/8".into()],
+            },
+        )
+        .unwrap();
+        let plan = ManagedRoutePlan::compile(
+            &profile,
+            &TunDeviceConfig::default(),
+            LinuxRouteConfig::default(),
+            1000,
+            &gateway,
+        )
+        .unwrap();
+        let rules = plan
+            .objects
+            .iter()
+            .filter_map(|object| match object {
+                ManagedObject::Rule {
+                    priority,
+                    source,
+                    destination,
+                    incoming_interface,
+                    lookup,
+                    ..
+                } => Some((
+                    *priority,
+                    source.as_deref(),
+                    destination.as_str(),
+                    incoming_interface.as_deref(),
+                    *lookup,
+                )),
+                ManagedObject::Route { .. } | ManagedObject::UidRule { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rules,
+            vec![
+                (
+                    DEFAULT_LINUX_ROUTE_PRIORITY + 1,
+                    None,
+                    "0.0.0.0/0",
+                    Some("lo"),
+                    DEFAULT_LINUX_ROUTE_TABLE,
+                ),
+                (
+                    DEFAULT_LINUX_ROUTE_PRIORITY + 2,
+                    Some("10.0.0.0/8"),
+                    "0.0.0.0/0",
+                    Some("eth0"),
+                    DEFAULT_LINUX_ROUTE_TABLE,
+                ),
+                (
+                    DEFAULT_LINUX_ROUTE_PRIORITY + 3,
+                    Some("192.168.0.0/16"),
+                    "0.0.0.0/0",
+                    Some("eth0"),
+                    DEFAULT_LINUX_ROUTE_TABLE,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn route_journal_accepts_rules_written_before_gateway_scoping() {
+        let object: ManagedObject = serde_json::from_str(
+            r#"{
+                "kind": "rule",
+                "priority": 10001,
+                "destination": "0.0.0.0/0",
+                "lookup": 20260,
+                "protocol": 242
+            }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            object,
+            ManagedObject::Rule {
+                source: None,
+                incoming_interface: None,
+                ..
+            }
+        ));
+        object.validate().unwrap();
+    }
+
+    #[test]
     fn route_journal_rejects_uid_rule_for_a_foreign_table() {
         let error = ManagedObject::UidRule {
             priority: DEFAULT_LINUX_ROUTE_PRIORITY,
@@ -1340,8 +1538,9 @@ mod tests {
         let previous = ops.0.lock().unwrap().objects.clone();
         let next_add = ops.0.lock().unwrap().add_calls + 2;
         ops.0.lock().unwrap().fail_add_call = Some(next_add);
+        let reloaded = profile("tun-excluded-routes = 10.0.0.0/8");
         let error = manager
-            .reconcile(&profile("tun-excluded-routes = 10.0.0.0/8"))
+            .reconcile(&reloaded, &gateway(&reloaded))
             .unwrap_err();
         assert!(error.to_string().contains("restored previous plan"));
         assert_eq!(ops.0.lock().unwrap().objects, previous);

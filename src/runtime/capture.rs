@@ -213,6 +213,15 @@ impl CapturePlanIssue {
     }
 }
 
+pub(crate) fn gateway_restricted_to_lan(profile: &Profile) -> Result<bool, CapturePlanIssue> {
+    let mut issues = Vec::new();
+    let restricted = parse_bool_setting(profile, "gateway-restricted-to-lan", true, &mut issues);
+    match issues.into_iter().next() {
+        Some(issue) => Err(issue),
+        None => Ok(restricted),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct RoutePrefix {
     network: IpAddr,

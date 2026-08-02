@@ -2,6 +2,7 @@
 
 use crate::profile::Profile;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanIssue, CapturePlanReport};
+use crate::runtime::gateway::GatewayPlan;
 #[cfg(not(target_os = "linux"))]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
@@ -98,6 +99,7 @@ pub struct TproxyPlan {
     pub listener_port: u16,
     pub included_routes: Vec<String>,
     pub excluded_routes: Vec<String>,
+    pub gateway: GatewayPlan,
     pub nftables: TproxyNftPlan,
     pub policy_routing: TproxyPolicyRoutingPlan,
     #[serde(skip)]
@@ -133,6 +135,7 @@ impl TproxyPlanReport {
         profile: &Profile,
         profile_path: &Path,
         config: TproxyConfig,
+        gateway: &GatewayPlan,
         effective_uid: u32,
     ) -> Self {
         let mut issues = Vec::new();
@@ -182,6 +185,7 @@ impl TproxyPlanReport {
             &comment,
             config,
             effective_uid,
+            gateway,
             &capture.ipv4.included_routes,
             &capture.ipv4.excluded_routes,
         );
@@ -206,6 +210,7 @@ impl TproxyPlanReport {
                 listener_port: config.port,
                 included_routes: capture.ipv4.included_routes,
                 excluded_routes: capture.ipv4.excluded_routes,
+                gateway: gateway.clone(),
                 nftables: TproxyNftPlan {
                     family: "ip".into(),
                     table: table.clone(),
@@ -237,6 +242,12 @@ impl TproxyPlan {
             format!("listener=0.0.0.0:{} tcp+udp", self.listener_port),
             format!("ipv4.include={}", format_routes(&self.included_routes)),
             format!("ipv4.exclude={}", format_routes(&self.excluded_routes)),
+            format!(
+                "gateway.forwarding={} interfaces={} client-cidrs={}",
+                self.gateway.forwarding_enabled,
+                format_routes(&self.gateway.interfaces),
+                format_routes(&self.gateway.client_cidrs)
+            ),
             format!(
                 "nftables={}/{} comment={}",
                 self.nftables.family, self.nftables.table, self.nftables.comment
@@ -565,6 +576,7 @@ fn render_nft_script(
     owner: &str,
     config: TproxyConfig,
     effective_uid: u32,
+    gateway: &GatewayPlan,
     included: &[String],
     excluded: &[String],
 ) -> String {
@@ -599,6 +611,7 @@ fn render_nft_script(
         "        type filter hook prerouting priority mangle; policy accept;".into(),
     ];
     render_safe_destination_returns(&mut lines, owner, "prerouting");
+    render_gateway_prerouting_guard(&mut lines, owner, gateway);
     lines.push(format!(
         "        meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set {mark} accept comment \"{owner}:divert-tcp\""
     ));
@@ -639,6 +652,35 @@ fn render_nft_script(
         String::new(),
     ]);
     lines.join("\n")
+}
+
+fn render_gateway_prerouting_guard(lines: &mut Vec<String>, owner: &str, gateway: &GatewayPlan) {
+    let mut interfaces = vec!["lo".to_string()];
+    interfaces.extend(gateway.interfaces.iter().cloned());
+    let interfaces = interfaces
+        .iter()
+        .map(|interface| format!("\"{interface}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let interface_guard = format!("iifname != {{ {interfaces} }}");
+    lines.push(format!(
+        "        {interface_guard} limit rate 10/second burst 20 packets log prefix \"spike gateway interface \" level warn comment \"{owner}:reject-interface-log\""
+    ));
+    lines.push(format!(
+        "        {interface_guard} counter return comment \"{owner}:reject-interface\""
+    ));
+    if gateway.client_cidrs != ["0.0.0.0/0"] && !gateway.client_cidrs.is_empty() {
+        let source_guard = format!(
+            "iifname != \"lo\" ip saddr != {{ {} }}",
+            gateway.client_cidrs.join(", ")
+        );
+        lines.push(format!(
+            "        {source_guard} limit rate 10/second burst 20 packets log prefix \"spike gateway source \" level warn comment \"{owner}:reject-source-log\""
+        ));
+        lines.push(format!(
+            "        {source_guard} counter return comment \"{owner}:reject-source\""
+        ));
+    }
 }
 
 fn render_safe_destination_returns(lines: &mut Vec<String>, owner: &str, chain: &str) {
@@ -716,6 +758,7 @@ impl fmt::Display for Ipv4Prefix {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::gateway::{GatewayConfig, GatewayPlan};
 
     fn profile(general: &str) -> Profile {
         parse_str(
@@ -730,13 +773,16 @@ mod tests {
 
     #[test]
     fn plan_is_owner_scoped_and_orders_specific_prefixes() {
+        let source = profile(
+            "tun-excluded-routes = 10.0.0.0/8\n\
+             tun-included-routes = 10.1.0.0/16",
+        );
+        let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
         let report = TproxyPlanReport::compile(
-            &profile(
-                "tun-excluded-routes = 10.0.0.0/8\n\
-                 tun-included-routes = 10.1.0.0/16",
-            ),
+            &source,
             Path::new("/etc/spike/Profile.conf"),
             TproxyConfig::default(),
+            &gateway,
             1000,
         );
         assert!(report.ok, "{:?}", report.issues);
@@ -759,14 +805,59 @@ mod tests {
     }
 
     #[test]
-    fn plan_rejects_ipv6_without_changing_requirement_behavior() {
+    fn prerouting_guard_logs_with_a_limit_but_always_exits_capture() {
+        let source = profile("");
+        let gateway = GatewayPlan::compile(
+            &source,
+            &GatewayConfig {
+                interfaces: vec!["eth0".into()],
+                client_cidrs: vec!["192.168.0.0/16".into()],
+            },
+        )
+        .unwrap();
         let report = TproxyPlanReport::compile(
-            &profile(
-                "ipv6-vif = auto\n\
-                 tun-included-routes = 203.0.113.0/24 #!REQUIREMENT SYSTEM==\"macOS\"",
-            ),
+            &source,
             Path::new("/etc/spike/Profile.conf"),
             TproxyConfig::default(),
+            &gateway,
+            1000,
+        );
+        let script = &report.plan.unwrap().nftables.script;
+        let interface_log = script
+            .find("iifname != { \"lo\", \"eth0\" } limit rate 10/second")
+            .unwrap();
+        let interface_exit = script
+            .find("iifname != { \"lo\", \"eth0\" } counter return")
+            .unwrap();
+        let source_log = script
+            .find("iifname != \"lo\" ip saddr != { 192.168.0.0/16 } limit rate 10/second")
+            .unwrap();
+        let source_exit = script
+            .find("iifname != \"lo\" ip saddr != { 192.168.0.0/16 } counter return")
+            .unwrap();
+        let capture = script.find("tproxy to").unwrap();
+        assert!(interface_log < interface_exit);
+        assert!(interface_exit < source_log);
+        assert!(source_log < source_exit);
+        assert!(source_exit < capture);
+        assert!(script.contains("level warn"));
+        assert!(!script.contains(
+            "burst 20 packets log prefix \"spike gateway interface \" level warn counter return"
+        ));
+    }
+
+    #[test]
+    fn plan_rejects_ipv6_without_changing_requirement_behavior() {
+        let source = profile(
+            "ipv6-vif = auto\n\
+             tun-included-routes = 203.0.113.0/24 #!REQUIREMENT SYSTEM==\"macOS\"",
+        );
+        let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
+        let report = TproxyPlanReport::compile(
+            &source,
+            Path::new("/etc/spike/Profile.conf"),
+            TproxyConfig::default(),
+            &gateway,
             1000,
         );
         assert!(!report.ok);
