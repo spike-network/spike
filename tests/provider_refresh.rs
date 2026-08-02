@@ -133,6 +133,10 @@ struct RunningSpike {
 
 impl RunningSpike {
     fn start(server: &ProviderServer) -> Self {
+        Self::start_with_interval(server, 1)
+    }
+
+    fn start_with_interval(server: &ProviderServer, update_interval: u64) -> Self {
         let root = std::env::temp_dir().join(format!(
             "spike-provider-refresh-{}-{}",
             std::process::id(),
@@ -147,7 +151,7 @@ impl RunningSpike {
             &profile,
             format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
-                 [Proxy Group]\nRemote = select, policy-path={}, update-interval=1\n\
+                 [Proxy Group]\nRemote = select, policy-path={}, update-interval={update_interval}\n\
                  [Rule]\nRULE-SET,{},REJECT\nFINAL,Remote\n",
                 server.url("/policies"),
                 server.url("/rules")
@@ -228,6 +232,18 @@ impl RunningSpike {
             .unwrap();
         let response: Value = serde_json::from_str(&response).unwrap();
         response["policy"].as_str().unwrap().to_string()
+    }
+
+    fn force_refresh(&self) -> reqwest::blocking::Response {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{}/providers/refresh", self.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
     }
 
     fn expire_ruleset_cache(&self) {
@@ -322,6 +338,40 @@ fn wait_for_member(runtime: &RunningSpike, member: &str) -> Value {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("timed out waiting for provider member {member}: {last}");
+}
+
+#[test]
+fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
+    let server = ProviderServer::start("Node-A");
+    let runtime = RunningSpike::start_with_interval(&server, 60);
+    let initial_revision = runtime.status()["revision"].as_u64().unwrap();
+    assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
+
+    server.serve_policy("Node-B");
+    server.serve_rules("operator.example");
+    let refreshed = runtime.force_refresh();
+    let refreshed_status = refreshed.status();
+    let refreshed_body = refreshed.text().unwrap();
+    assert!(refreshed_status.is_success(), "{refreshed_body}");
+    let refreshed: Value = serde_json::from_str(&refreshed_body).unwrap();
+    assert_eq!(refreshed["schema_version"], 1);
+    assert_eq!(refreshed["ok"], true);
+    let refreshed_revision = refreshed["reload"]["revision"].as_u64().unwrap();
+    assert!(refreshed_revision > initial_revision);
+    assert_eq!(refreshed["provider_refresh"]["last_result"], "success");
+    assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
+    assert_eq!(runtime.matched_policy("operator.example"), "REJECT");
+
+    server.serve_invalid_policy();
+    let failed = runtime.force_refresh();
+    assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    let failed: Value = serde_json::from_str(&failed.text().unwrap()).unwrap();
+    assert_eq!(failed["ok"], false);
+    assert!(!failed["error"].as_str().unwrap().is_empty());
+    let status = runtime.status();
+    assert_eq!(status["revision"], refreshed_revision);
+    assert_eq!(status["provider_refresh"]["last_result"], "error");
+    assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
 }
 
 #[test]

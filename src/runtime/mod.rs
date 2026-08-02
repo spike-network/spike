@@ -64,14 +64,15 @@ pub use compat::{
 pub use control_client::{
     CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION, CONTROL_EVENT_SCHEMA_VERSION,
     CONTROL_GROUP_SCHEMA_VERSION, CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
-    CONTROL_METRICS_SCHEMA_VERSION, CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION,
-    ControlApiClient, ControlAuth, ControlClientError, ControlConnection, ControlConnectionKill,
-    ControlConnectionMetrics, ControlConnections, ControlDnsFlush, ControlDnsMetrics,
-    ControlDnsQuery, ControlDnsStep, ControlEvent, ControlEventMetrics, ControlEvents,
-    ControlFailureKind, ControlGroup, ControlGroupSelection, ControlGroupTest,
-    ControlGroupTestResult, ControlGroupTestTask, ControlGroupTestTaskMetrics,
-    ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlLogEntry, ControlLogs,
-    ControlMetrics, ControlProviderRefresh, ControlReload, ControlStatus,
+    CONTROL_METRICS_SCHEMA_VERSION, CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
+    CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth,
+    ControlClientError, ControlConnection, ControlConnectionKill, ControlConnectionMetrics,
+    ControlConnections, ControlDnsFlush, ControlDnsMetrics, ControlDnsQuery, ControlDnsStep,
+    ControlEvent, ControlEventMetrics, ControlEvents, ControlFailureKind, ControlGroup,
+    ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask,
+    ControlGroupTestTaskMetrics, ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups,
+    ControlLogEntry, ControlLogs, ControlMetrics, ControlProviderRefresh,
+    ControlProviderRefreshResult, ControlReload, ControlStatus,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use doctor::{

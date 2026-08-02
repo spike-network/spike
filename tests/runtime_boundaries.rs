@@ -450,6 +450,21 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     assert!(prometheus.contains("spike_runtime_revision 1\n"));
     assert!(prometheus.contains("spike_group_test_tasks{status=\"completed\"} 1\n"));
 
+    let provider_refresh = raw_control_request(
+        api_port,
+        b"POST /providers/refresh HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    assert!(provider_refresh.starts_with(b"HTTP/1.1 409 Conflict\r\n"));
+    let provider_refresh: serde_json::Value =
+        serde_json::from_slice(response_body(&provider_refresh)).unwrap();
+    assert!(
+        provider_refresh["error"]
+            .as_str()
+            .unwrap()
+            .contains("no remote")
+    );
+
     for (request, status, silent_rejection_allowed) in [
         (
             "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),

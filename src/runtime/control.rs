@@ -102,6 +102,7 @@ pub struct ControlPlane {
     started_at_unix: u64,
     provider_refresh_state: ProviderRefreshState,
     provider_refresh_notify: tokio::sync::Notify,
+    provider_refresh_lock: tokio::sync::Mutex<()>,
     reload_lock: tokio::sync::Mutex<()>,
     transparent: TransparentControl,
 }
@@ -135,6 +136,7 @@ impl ControlPlane {
             started_at_unix,
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
             provider_refresh_notify: tokio::sync::Notify::new(),
+            provider_refresh_lock: tokio::sync::Mutex::new(()),
             reload_lock: tokio::sync::Mutex::new(()),
             transparent,
         }
@@ -220,6 +222,57 @@ impl ControlPlane {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) async fn force_refresh_providers(
+        &self,
+    ) -> std::result::Result<
+        crate::runtime::ControlProviderRefreshResult,
+        ProviderRefreshRequestError,
+    > {
+        let _refresh_guard = self
+            .provider_refresh_lock
+            .try_lock()
+            .map_err(|_| ProviderRefreshRequestError::Busy)?;
+        let plan = self.current().provider_refresh;
+        if !plan.enabled() {
+            return Err(ProviderRefreshRequestError::Disabled);
+        }
+
+        self.provider_refresh_state.begin_attempt();
+        self.events.publish(
+            "provider.refresh-requested",
+            serde_json::json!({
+                "policy_providers": plan.policy_providers,
+                "ruleset_providers": plan.ruleset_providers,
+            }),
+        );
+        let result = match self.refresh_providers(true).await {
+            Ok(reload) => {
+                self.provider_refresh_state.record_success();
+                self.events.publish("provider.refresh-succeeded", &reload);
+                Ok(crate::runtime::ControlProviderRefreshResult {
+                    schema_version: crate::runtime::CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
+                    ok: true,
+                    reload,
+                    provider_refresh: self.provider_refresh_status(),
+                })
+            }
+            Err(error) => {
+                let consecutive_failures = self.provider_refresh_state.record_failure();
+                self.events.publish(
+                    "provider.refresh-failed",
+                    serde_json::json!({
+                        "error": format!("{error:#}"),
+                        "consecutive_failures": consecutive_failures,
+                        "operator_requested": true,
+                    }),
+                );
+                Err(ProviderRefreshRequestError::Failed(error))
+            }
+        };
+        self.provider_refresh_notify.notify_one();
+        result
     }
 
     async fn refresh_providers(
@@ -442,6 +495,16 @@ impl ControlPlane {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProviderRefreshRequestError {
+    #[error("no remote policy or ruleset providers are configured")]
+    Disabled,
+    #[error("a provider refresh is already in progress")]
+    Busy,
+    #[error(transparent)]
+    Failed(anyhow::Error),
+}
+
 pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
     let mut retry_delay = None;
     loop {
@@ -474,6 +537,7 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
             }
         }
 
+        let _refresh_guard = plane.provider_refresh_lock.lock().await;
         plane.provider_refresh_state.begin_attempt();
         match plane.refresh_providers(retrying).await {
             Ok(reload) => {
@@ -849,6 +913,7 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/logs/stream", get(control_log_stream))
         .route("/metrics", get(control_metrics_prometheus))
         .route("/metrics.json", get(control_metrics_json))
+        .route("/providers/refresh", post(control_provider_refresh))
         .route("/rules/match", get(control_rule_match))
         .fallback(control_not_found)
         .layer(RequestBodyLimitLayer::new(MAX_CONTROL_BODY_BYTES))
@@ -1368,6 +1433,19 @@ async fn control_reload(State(state): State<ControlApiState>) -> Response {
     match state.plane.reload().await {
         Ok(reload) => control_json(StatusCode::OK, reload),
         Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+    }
+}
+
+async fn control_provider_refresh(State(state): State<ControlApiState>) -> Response {
+    match state.plane.force_refresh_providers().await {
+        Ok(refreshed) => control_json(StatusCode::OK, refreshed),
+        Err(error @ ProviderRefreshRequestError::Disabled)
+        | Err(error @ ProviderRefreshRequestError::Busy) => {
+            control_error(StatusCode::CONFLICT, error.to_string())
+        }
+        Err(ProviderRefreshRequestError::Failed(error)) => {
+            control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+        }
     }
 }
 

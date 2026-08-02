@@ -21,6 +21,7 @@ pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -137,6 +138,14 @@ pub struct ControlProviderRefresh {
     pub successes_total: u64,
     pub failures_total: u64,
     pub consecutive_failures: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviderRefreshResult {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub reload: ControlReload,
+    pub provider_refresh: ControlProviderRefresh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,6 +566,23 @@ impl ControlApiClient {
             ));
         }
         Ok(reload)
+    }
+
+    pub fn refresh_providers(&self) -> Result<ControlProviderRefreshResult, ControlClientError> {
+        let refreshed: ControlProviderRefreshResult = self.post_json("providers/refresh")?;
+        if refreshed.schema_version != CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION
+            || !refreshed.ok
+            || !refreshed.reload.ok
+            || refreshed.reload.schema_version != CONTROL_RELOAD_SCHEMA_VERSION
+            || refreshed.reload.revision == 0
+            || refreshed.provider_refresh.refreshing
+            || refreshed.provider_refresh.last_result.as_deref() != Some("success")
+        {
+            return Err(ControlClientError::InvalidReload(
+                "provider refresh response invariants are invalid".into(),
+            ));
+        }
+        Ok(refreshed)
     }
 
     pub fn groups(&self) -> Result<ControlGroups, ControlClientError> {
