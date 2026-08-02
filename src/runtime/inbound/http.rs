@@ -231,8 +231,12 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             forward_chunked_body(&mut client, &mut remote, rest).await?;
                         }
                     }
-                    remote.shutdown().await?;
-                    tokio::io::copy(&mut remote, &mut client).await?;
+                    // Do NOT shutdown here: stream-based servers (e.g. Hysteria2)
+                    // end the bidirectional copy as soon as the client half-closes,
+                    // which would drop the response before it is relayed back.
+                    let copy_result = tokio::io::copy(&mut remote, &mut client).await;
+                    let _ = remote.shutdown().await;
+                    copy_result?;
                     Ok(())
                 })
                 .await;
@@ -821,12 +825,10 @@ where
     let (mut a_read, mut a_write) = tokio::io::split(a);
     let (mut b_read, mut b_write) = tokio::io::split(b);
     tracing::debug!("relay: spawning two copy tasks");
-    let client_to_remote = tokio::spawn(async move {
-        copy_then_shutdown(&mut a_read, &mut b_write).await
-    });
-    let remote_to_client = tokio::spawn(async move {
-        copy_then_shutdown(&mut b_read, &mut a_write).await
-    });
+    let client_to_remote =
+        tokio::spawn(async move { copy_then_shutdown(&mut a_read, &mut b_write).await });
+    let remote_to_client =
+        tokio::spawn(async move { copy_then_shutdown(&mut b_read, &mut a_write).await });
     let (c2r, r2c) = tokio::join!(client_to_remote, remote_to_client);
     c2r.context("relay client->remote failed")??;
     r2c.context("relay remote->client failed")??;

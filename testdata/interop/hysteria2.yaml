@@ -1,0 +1,9 @@
+listen: 0.0.0.0:8443
+
+tls:
+  cert: /etc/hysteria/server.crt
+  key: /etc/hysteria/server.key
+
+auth:
+  type: password
+  password: interop-password
