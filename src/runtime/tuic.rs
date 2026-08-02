@@ -116,7 +116,7 @@ async fn dial_tuic_inner(
     }
 
     // TCP Connect on bi stream: `VER + 0x01 + ADDR` (tuic-core framing).
-    let (mut send, recv) = conn.open_bi().await.context("tuic open_bi")?;
+    let (mut send, mut recv) = conn.open_bi().await.context("tuic open_bi")?;
     let mut hdr = Vec::new();
     if cfg.token.is_some() {
         hdr.push(VER4);
@@ -129,6 +129,16 @@ async fn dial_tuic_inner(
         send.write_all(&hdr).await.context("tuic write Connect")?;
     }
 
+    if cfg.token.is_some() {
+        let mut response = [0_u8; 3];
+        recv.read_exact(&mut response)
+            .await
+            .context("tuic v4 read Connect response")?;
+        if response != [VER4, 0xff, 0x00] {
+            bail!("tuic v4 Connect failed: response {response:02x?}");
+        }
+    }
+
     Ok(AnyStream::new(TuicStream {
         send,
         recv,
@@ -137,7 +147,7 @@ async fn dial_tuic_inner(
     }))
 }
 
-/// One-shot TUIC UDP Packet over QUIC native datagram (v5; v4 best-effort).
+/// One-shot TUIC UDP packet over a v4 or v5 QUIC native datagram.
 #[allow(dead_code)] // kept for the UDP relay path (not yet wired)
 pub async fn udp_exchange(
     cfg: &TuicConfig,
@@ -254,7 +264,6 @@ impl TuicUdpConn {
             append_addr(&mut msg, host, port)?;
             msg.extend_from_slice(payload);
         } else {
-            msg.push(VER4);
             msg.push(CMD_PACKET);
             msg.extend_from_slice(&(assoc_id as u32).to_be_bytes());
             msg.extend_from_slice(&(payload.len() as u16).to_be_bytes());

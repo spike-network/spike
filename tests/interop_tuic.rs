@@ -13,10 +13,19 @@ use tokio::net::{TcpStream, UdpSocket};
 
 const ORIGIN_HOST: &str = "origin.test";
 const TUIC_HOST: &str = "tuic.test";
+const UDP_ECHO_HOST: &str = "udp-echo.test";
 const HOST_ECHO_NAME: &str = "host.test";
 const TUIC_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const PASSWORD: &str = "interop-password";
+const TOKEN: &str = "spike-tuic-v4-token";
 const TUIC_PORT: u16 = 8443;
+const UDP_ECHO_PORT: u16 = 9000;
+
+#[derive(Clone, Copy)]
+enum TuicVersion {
+    V4,
+    V5,
+}
 
 struct SpikeProcess {
     child: Child,
@@ -26,13 +35,13 @@ struct SpikeProcess {
 }
 
 impl SpikeProcess {
-    async fn start(server_port: u16) -> Self {
+    async fn start(server_port: u16, version: TuicVersion) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
-        let profile = write_profile(server_port);
+        let profile = write_profile(server_port, version);
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -156,7 +165,7 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
 
     let udp_echo = UdpEcho::start().await;
     let server_port = tuic.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
-    let spike = SpikeProcess::start(server_port).await;
+    let spike = SpikeProcess::start(server_port, TuicVersion::V5).await;
     assert_tcp_round_trip(spike.http_port, "TUIC v5").await;
     assert_udp_round_trip(spike.socks_port, udp_echo.port, "TUIC v5").await;
     drop(udp_echo);
@@ -171,6 +180,95 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     network.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker; run only in the dedicated TUIC interop job"]
+async fn tuic_v4_token_tcp_and_udp_interoperate() {
+    let network = DockerNetwork::start("tuic-v4", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = |name: &str| root.join("testdata/interop").join(name);
+
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "tuic-v4-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            fixture("nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+
+    let udp_origin = DockerService::start(
+        DockerServiceSpec::new(
+            "tuic-v4-udp-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(UDP_ECHO_HOST)
+        .command([
+            "nc",
+            "-u",
+            "-l",
+            "-k",
+            "-p",
+            &UDP_ECHO_PORT.to_string(),
+            "-e",
+            "cat",
+        ]),
+    )
+    .unwrap();
+
+    let tuic = DockerService::start(
+        DockerServiceSpec::new(
+            "tuic-v4-server",
+            interop::reference_image("mihomo").unwrap(),
+        )
+        .network(&network)
+        .network_alias(TUIC_HOST)
+        .publish(PublishedPort::udp(TUIC_PORT))
+        .mount_read_only(
+            fixture("mihomo-tuic-v4.yaml"),
+            "/root/.config/mihomo/config.yaml",
+        )
+        .mount_read_only(
+            fixture("trojan-server.crt"),
+            "/root/.config/mihomo/server.crt",
+        )
+        .mount_read_only(
+            fixture("trojan-server.key"),
+            "/root/.config/mihomo/server.key",
+        )
+        .command(["-f", "/root/.config/mihomo/config.yaml"]),
+    )
+    .unwrap();
+    tuic.wait_for_udp(TUIC_PORT, Duration::from_secs(30))
+        .unwrap();
+
+    let server_port = tuic.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
+    let spike = SpikeProcess::start(server_port, TuicVersion::V4).await;
+    assert_tcp_round_trip(spike.http_port, "TUIC v4 token").await;
+    assert_udp_round_trip_to(
+        spike.socks_port,
+        UDP_ECHO_HOST,
+        UDP_ECHO_PORT,
+        "TUIC v4 token",
+    )
+    .await;
+
+    let tuic_log = std::fs::read_to_string(tuic.stop().unwrap()).unwrap();
+    assert!(
+        tuic_log.contains("metacubex/mihomo:v1.19.28@sha256:"),
+        "{tuic_log}"
+    );
+    udp_origin.stop().unwrap();
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(origin_log.contains("GET / HTTP/1.1"), "{origin_log}");
+    network.stop().unwrap();
+}
+
 fn reserve_tcp_port() -> u16 {
     std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
@@ -179,7 +277,7 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
-fn write_profile(server_port: u16) -> PathBuf {
+fn write_profile(server_port: u16, version: TuicVersion) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-tuic-{}-{}.conf",
         std::process::id(),
@@ -188,15 +286,19 @@ fn write_profile(server_port: u16) -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
+    let proxy = match version {
+        TuicVersion::V4 => format!(
+            "Reference = tuic, 127.0.0.1, {server_port}, token={TOKEN}, \
+             sni={TUIC_HOST}, skip-cert-verify=true"
+        ),
+        TuicVersion::V5 => format!(
+            "Reference = tuic-v5, 127.0.0.1, {server_port}, uuid={TUIC_UUID}, password={PASSWORD}, \
+             sni={TUIC_HOST}, skip-cert-verify=true"
+        ),
+    };
     std::fs::write(
         &path,
-        format!(
-            "[Proxy]\n\
-             Reference = tuic-v5, 127.0.0.1, {server_port}, uuid={TUIC_UUID}, password={PASSWORD}, \
-             sni={TUIC_HOST}, skip-cert-verify=true\n\
-             [Rule]\n\
-             FINAL,Reference\n"
-        ),
+        format!("[Proxy]\n{proxy}\n[Rule]\nFINAL,Reference\n"),
     )
     .unwrap();
     path
@@ -257,6 +359,10 @@ async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
+    assert_udp_round_trip_to(spike_port, HOST_ECHO_NAME, echo_port, case).await;
+}
+
+async fn assert_udp_round_trip_to(spike_port: u16, echo_host: &str, echo_port: u16, case: &str) {
     let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
@@ -273,8 +379,8 @@ async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
     let relay_port = read_socks5_reply_port(&mut control, case).await;
 
     let payload = format!("spike-udp-{case}").into_bytes();
-    let mut packet = vec![0x00, 0x00, 0x00, 0x03, HOST_ECHO_NAME.len() as u8];
-    packet.extend_from_slice(HOST_ECHO_NAME.as_bytes());
+    let mut packet = vec![0x00, 0x00, 0x00, 0x03, echo_host.len() as u8];
+    packet.extend_from_slice(echo_host.as_bytes());
     packet.extend_from_slice(&echo_port.to_be_bytes());
     packet.extend_from_slice(&payload);
     client

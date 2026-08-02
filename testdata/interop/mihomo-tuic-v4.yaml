@@ -1,0 +1,18 @@
+mode: direct
+log-level: debug
+ipv6: false
+listeners:
+  - name: tuic-v4
+    type: tuic
+    port: 8443
+    listen: 0.0.0.0
+    token:
+      - spike-tuic-v4-token
+    certificate: /root/.config/mihomo/server.crt
+    private-key: /root/.config/mihomo/server.key
+    congestion-controller: bbr
+    max-idle-time: 15000
+    authentication-timeout: 1000
+    alpn:
+      - h3
+    max-udp-relay-packet-size: 1500

@@ -278,7 +278,7 @@ jobs:
           retention-days: 7
 
   tuic:
-    name: TUIC v5 QUIC TCP/UDP
+    name: TUIC v4/v5 QUIC TCP/UDP
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -302,8 +302,7 @@ jobs:
       - name: Run TUIC reference suite
         run: >-
           cargo test --features interop-tuic --test interop_tuic
-          tuic_v5_quic_tcp_and_udp_interoperate
-          -- --ignored --exact --nocapture
+          -- --ignored --nocapture
 
       - name: Remove leaked interop resources
         if: always()
