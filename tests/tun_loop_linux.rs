@@ -464,23 +464,33 @@ fn group_members(groups: &Value) -> Vec<String> {
         .collect()
 }
 
-fn wait_for_provider_refresh(runtime: &mut RuntimeChild) {
+fn wait_for_group_members(runtime: &mut RuntimeChild, expected: &[&str], operation: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let groups = runtime.control_json(&["group", "list"]);
-        if group_members(&groups) == ["Provider-B"] {
-            let status = runtime.control_json(&["status"]);
-            assert!(
-                status["provider_refresh"]["successes_total"]
-                    .as_u64()
-                    .is_some_and(|count| count >= 1)
-            );
+        let members = group_members(&groups);
+        if members.len() == expected.len()
+            && members
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual == expected)
+        {
             return;
         }
-        runtime.assert_running("provider refresh");
-        assert!(Instant::now() < deadline, "provider did not refresh");
+        runtime.assert_running(operation);
+        assert!(Instant::now() < deadline, "{operation} timed out");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn wait_for_provider_refresh(runtime: &mut RuntimeChild) {
+    wait_for_group_members(runtime, &["Provider-B"], "provider refresh");
+    let status = runtime.control_json(&["status"]);
+    assert!(
+        status["provider_refresh"]["successes_total"]
+            .as_u64()
+            .is_some_and(|count| count >= 1)
+    );
 }
 
 fn assert_uid_bypass_rule(priority: u32) {
@@ -651,10 +661,7 @@ fn privileged_tun_outbound_loop_exclusion() {
     root.write_profile(peer);
     let mut runtime = RuntimeChild::spawn(&root, &tun_name, table_id, priority);
 
-    assert_eq!(
-        group_members(&runtime.control_json(&["group", "list"])),
-        ["Provider-A"]
-    );
+    wait_for_group_members(&mut runtime, &["Provider-A"], "initial provider load");
     assert_uid_bypass_rule(priority);
     assert_peer_uses_main_route(peer, &peer_interface);
 
