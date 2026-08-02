@@ -309,11 +309,11 @@ enum ReadState {
     /// AEAD response header length (18 bytes).
     RespLen { buf: [u8; 18], filled: usize },
     /// AEAD response header payload.
-    RespPayload { len: usize, buf: Vec<u8>, filled: usize },
+    RespPayload { buf: Vec<u8>, filled: usize },
     /// Body chunk length prefix (2 bytes).
     ChunkLen { buf: [u8; 2], filled: usize },
     /// Body chunk payload.
-    ChunkBody { len: usize, buf: Vec<u8>, filled: usize },
+    ChunkBody { buf: Vec<u8>, filled: usize },
     /// Zero-length chunk received (clean end-of-stream).
     Eof,
 }
@@ -411,13 +411,14 @@ impl VmessStream {
                                 .map_err(|e| io::Error::other(format!("{e}")))?;
                             let rlen_pt = rlen_aead
                                 .decrypt(Nonce::from_slice(&rlen_iv), buf.as_ref())
-                                .map_err(|e| io::Error::other(format!("vmess resp len open: {e}")))?;
+                                .map_err(|e| {
+                                    io::Error::other(format!("vmess resp len open: {e}"))
+                                })?;
                             if rlen_pt.len() < 2 {
                                 return Err(io::Error::other("vmess resp len short"));
                             }
                             let resp_len = u16::from_be_bytes([rlen_pt[0], rlen_pt[1]]) as usize;
                             self.read_state = ReadState::RespPayload {
-                                len: resp_len,
                                 buf: vec![0u8; resp_len + 16],
                                 filled: 0,
                             };
@@ -426,7 +427,7 @@ impl VmessStream {
                         Poll::Pending => return Ok(None),
                     }
                 }
-                ReadState::RespPayload { len: _, buf, filled } => {
+                ReadState::RespPayload { buf, filled } => {
                     match Self::poll_fill(cx, &mut self.inner, buf, filled) {
                         Poll::Ready(Ok(())) if *filled < buf.len() => return Ok(None),
                         Poll::Ready(Ok(())) => {
@@ -436,7 +437,9 @@ impl VmessStream {
                                 .map_err(|e| io::Error::other(format!("{e}")))?;
                             let resp_pt = rh_aead
                                 .decrypt(Nonce::from_slice(&rh_iv), buf.as_ref())
-                                .map_err(|e| io::Error::other(format!("vmess resp header open: {e}")))?;
+                                .map_err(|e| {
+                                    io::Error::other(format!("vmess resp header open: {e}"))
+                                })?;
                             if resp_pt.is_empty() || resp_pt[0] != self.resp_header {
                                 return Err(io::Error::other("vmess response header mismatch"));
                             }
@@ -464,7 +467,6 @@ impl VmessStream {
                                 )));
                             }
                             self.read_state = ReadState::ChunkBody {
-                                len,
                                 buf: vec![0u8; len],
                                 filled: 0,
                             };
@@ -473,7 +475,7 @@ impl VmessStream {
                         Poll::Pending => return Ok(None),
                     }
                 }
-                ReadState::ChunkBody { len: _, buf, filled } => {
+                ReadState::ChunkBody { buf, filled } => {
                     match Self::poll_fill(cx, &mut self.inner, buf, filled) {
                         Poll::Ready(Ok(())) if *filled < buf.len() => return Ok(None),
                         Poll::Ready(Ok(())) => {

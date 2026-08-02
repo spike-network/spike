@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -720,10 +720,12 @@ mod tests {
     fn digest_references_are_required() {
         assert!(validate_digest_reference("nginx:latest").is_err());
         assert!(validate_digest_reference("nginx@sha256:abcd").is_err());
-        assert!(validate_digest_reference(
-            "nginx:1.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        )
-        .is_ok());
+        assert!(
+            validate_digest_reference(
+                "nginx:1.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
