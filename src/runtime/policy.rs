@@ -721,10 +721,33 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
         }
         "snell" => {
             let psk = param_str(p, "psk").ok_or_else(|| anyhow::anyhow!("snell missing psk"))?;
-            let version = param_str(p, "version")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(4u8);
-            let reuse = param_bool(p, &["reuse"]);
+            let version_value = param_str(p, "version")
+                .ok_or_else(|| anyhow::anyhow!("snell missing required version"))?;
+            let version = version_value
+                .parse::<u8>()
+                .with_context(|| format!("invalid Snell version `{version_value}`"))?;
+            match version {
+                4 | 5 => {}
+                6 => bail!(
+                    "Snell v6 is not implemented; refusing to use the incompatible v4/v5 wire format"
+                ),
+                _ => bail!("unsupported Snell version `{version}`; Spike supports v4 and v5 TCP"),
+            }
+            let reuse = param_bool_strict(p, "reuse")?.unwrap_or(false);
+            let obfs = param_str(p, "obfs");
+            let obfs_host = param_str(p, "obfs-host");
+            let obfs_uri = param_str(p, "obfs-uri");
+            if version != 4
+                && (reuse || obfs.is_some() || obfs_host.is_some() || obfs_uri.is_some())
+            {
+                bail!("Snell reuse and obfs parameters are supported only with version=4");
+            }
+            if obfs
+                .as_deref()
+                .is_some_and(|mode| !mode.eq_ignore_ascii_case("http"))
+            {
+                bail!("Snell v4 obfs only supports `http`");
+            }
             Ok(Outbound::Snell {
                 server: p
                     .server
@@ -734,9 +757,9 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 psk,
                 version,
                 reuse,
-                obfs: param_str(p, "obfs"),
-                obfs_host: param_str(p, "obfs-host"),
-                obfs_uri: param_str(p, "obfs-uri"),
+                obfs,
+                obfs_host,
+                obfs_uri,
             })
         }
         "anytls" => {
@@ -1124,7 +1147,7 @@ mod tests {
     #[test]
     fn snell_parsed() {
         let leaf = leaf_from_proxy_body(
-            "snell, 1.2.3.4, 11280, psk=secret, version=5, reuse=true, obfs=http, obfs-host=cdn.example.com, obfs-uri=/camouflage",
+            "snell, 1.2.3.4, 11280, psk=secret, version=4, reuse=true, obfs=http, obfs-host=cdn.example.com, obfs-uri=/camouflage",
         )
         .unwrap();
         match leaf.outbound {
@@ -1141,13 +1164,47 @@ mod tests {
                 assert_eq!(server, "1.2.3.4");
                 assert_eq!(port, 11280);
                 assert_eq!(psk, "secret");
-                assert_eq!(version, 5);
+                assert_eq!(version, 4);
                 assert!(reuse);
                 assert_eq!(obfs.as_deref(), Some("http"));
                 assert_eq!(obfs_host.as_deref(), Some("cdn.example.com"));
                 assert_eq!(obfs_uri.as_deref(), Some("/camouflage"));
             }
             _ => panic!("expected snell"),
+        }
+
+        assert!(matches!(
+            outbound_from_proxy_body("snell, 1.2.3.4, 11280, psk=secret, version=5").unwrap(),
+            Outbound::Snell { version: 5, .. }
+        ));
+    }
+
+    #[test]
+    fn snell_rejects_incompatible_versions_and_options() {
+        for (body, expected) in [
+            ("snell, 1.2.3.4, 11280, psk=secret", "required version"),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, version=latest",
+                "invalid Snell version",
+            ),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, version=6",
+                "Snell v6 is not implemented",
+            ),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, version=5, reuse=true",
+                "only with version=4",
+            ),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, version=4, obfs=tls",
+                "only supports `http`",
+            ),
+        ] {
+            let error = outbound_from_proxy_body(body).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "unexpected error for `{body}`: {error:#}"
+            );
         }
     }
 

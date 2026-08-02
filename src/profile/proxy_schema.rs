@@ -645,6 +645,10 @@ fn validate_one_proxy(
         }
     }
 
+    if schema.name == "snell" {
+        validate_snell_parameters(name, &parsed, &err, diags);
+    }
+
     // Allowed params
     let allowed = allowed_param_set(schema);
     for key in parsed.params.keys() {
@@ -702,6 +706,66 @@ fn validate_one_proxy(
             )));
         }
     }
+}
+
+fn validate_snell_parameters(
+    name: &str,
+    parsed: &ParsedProxy,
+    err: &impl Fn(String) -> Diagnostic,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let Some(version_value) = parsed
+        .params
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("version"))
+        .map(|(_, value)| value.as_str())
+    else {
+        return;
+    };
+    let Ok(version) = version_value.parse::<u8>() else {
+        diags.push(err(format!(
+            "proxy `{name}` (snell): invalid version `{version_value}`"
+        )));
+        return;
+    };
+    if !matches!(version, 4 | 5) {
+        diags.push(err(format!(
+            "proxy `{name}` (snell): version {version} is unsupported by Spike; supported TCP versions are 4 and 5"
+        )));
+        return;
+    }
+
+    let parameter = |key: &str| {
+        parsed
+            .params
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+    };
+    if version != 4 {
+        let reuse = parameter("reuse").is_some_and(is_enabled_boolish);
+        let has_obfs = ["obfs", "obfs-host", "obfs-uri"]
+            .into_iter()
+            .any(|key| parameter(key).is_some());
+        if reuse || has_obfs {
+            diags.push(err(format!(
+                "proxy `{name}` (snell): reuse and obfs parameters require version=4"
+            )));
+        }
+    } else if let Some(obfs) = parameter("obfs")
+        && !obfs.eq_ignore_ascii_case("http")
+    {
+        diags.push(err(format!(
+            "proxy `{name}` (snell): obfs only supports `http`, got `{obfs}`"
+        )));
+    }
+}
+
+fn is_enabled_boolish(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "true" | "yes" | "on" | "1"
+    )
 }
 
 fn is_boolish(v: &str) -> bool {
@@ -812,5 +876,29 @@ mod tests {
         .unwrap();
         let diags = validate_proxies(&profile, false, true);
         assert!(diags.iter().any(|d| d.message.contains("not-a-real-param")));
+    }
+
+    #[test]
+    fn validate_snell_version_specific_parameters() {
+        let profile = parse_str(
+            "[Proxy]\nV6 = snell, 1.2.3.4, 8000, psk=secret, version=6\nV5 = snell, 1.2.3.4, 8000, psk=secret, version=5, reuse=true\nV4 = snell, 1.2.3.4, 8000, psk=secret, version=4, obfs=tls\n[Rule]\nFINAL,V6\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let diags = validate_proxies(&profile, false, true);
+        assert!(diags.iter().any(|diag| diag.message.contains("version 6")));
+        assert!(
+            diags
+                .iter()
+                .any(|diag| diag.message.contains("require version=4"))
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|diag| diag.message.contains("only supports `http`"))
+        );
     }
 }
