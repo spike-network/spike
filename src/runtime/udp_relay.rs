@@ -1547,6 +1547,34 @@ mod tests {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, a)), port)
     }
 
+    async fn spawn_one_packet_ss_udp_proxy() -> (u16, JoinHandle<()>) {
+        let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut packet = [0u8; 65_535];
+            let (length, client) = server.recv_from(&mut packet).await.unwrap();
+            let (host, port, payload) =
+                ss::open_aead2017_udp(SsMethod::Aes128Gcm, "test-password", &packet[..length])
+                    .unwrap();
+            let upstream = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+            upstream
+                .send_to(&payload, (host.as_str(), port))
+                .await
+                .unwrap();
+            let (reply_length, source) = upstream.recv_from(&mut packet).await.unwrap();
+            let response = ss::seal_aead2017_udp(
+                SsMethod::Aes128Gcm,
+                "test-password",
+                &source.ip().to_string(),
+                source.port(),
+                &packet[..reply_length],
+            )
+            .unwrap();
+            server.send_to(&response, client).await.unwrap();
+        });
+        (port, task)
+    }
+
     #[test]
     fn udp_source_is_bound_to_control_peer_and_first_port() {
         let peer = addr(1, 50_000);
@@ -1732,6 +1760,89 @@ Outer = socks5, 127.0.0.1, {control_port}, underlying-proxy=DIRECT
         assert_eq!(&received[..metadata[0].len], b"quic packet");
         assert_eq!(metadata[0].addr, peer);
         echo_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn datagram_underlying_supports_five_recursive_layers() {
+        let echo = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut packet = [0u8; 2048];
+            let (length, peer) = echo.recv_from(&mut packet).await.unwrap();
+            echo.send_to(&packet[..length], peer).await.unwrap();
+        });
+
+        let mut ports = Vec::new();
+        let mut servers = Vec::new();
+        for _ in 0..5 {
+            let (port, task) = spawn_one_packet_ss_udp_proxy().await;
+            ports.push(port);
+            servers.push(task);
+        }
+        let mut profile = String::from("[Proxy]\n");
+        for (index, port) in ports.iter().enumerate() {
+            let underlying = if index + 1 == ports.len() {
+                "DIRECT".to_string()
+            } else {
+                format!("Layer{}", index + 2)
+            };
+            profile.push_str(&format!(
+                "Layer{} = ss, 127.0.0.1, {port}, encrypt-method=aes-128-gcm, password=test-password, underlying-proxy={underlying}\n",
+                index + 1
+            ));
+        }
+        let engine = engine_from_profile(&profile);
+        let mut datagram = open_policy_datagram(
+            &engine,
+            "Layer1",
+            "127.0.0.1",
+            Vec::new(),
+            Duration::from_secs(5),
+            engine.dial_options(),
+        )
+        .await
+        .unwrap();
+        datagram
+            .send("127.0.0.1".into(), echo_port, b"five layers".to_vec())
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), datagram.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(reply.0, "127.0.0.1");
+        assert_eq!(reply.1, echo_port);
+        assert_eq!(reply.2, b"five layers");
+        for server in servers {
+            server.await.unwrap();
+        }
+        echo_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn datagram_underlying_reports_cycles() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = ss, 127.0.0.1, 10001, encrypt-method=aes-128-gcm, password=x, underlying-proxy=B
+B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, underlying-proxy=A
+"#,
+        );
+        let error = open_policy_datagram(
+            &engine,
+            "A",
+            "origin.test",
+            Vec::new(),
+            Duration::from_secs(1),
+            engine.dial_options(),
+        )
+        .await
+        .err()
+        .expect("cycle must fail");
+        let error = format!("{error:#}");
+
+        assert!(error.contains("A -> B -> A"), "{error}");
     }
 
     #[test]
