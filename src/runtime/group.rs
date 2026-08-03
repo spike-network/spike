@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -167,6 +168,7 @@ struct PolicyExplainContext<'a> {
 pub struct PolicyEngine {
     table: PolicyTable,
     state: RwLock<GroupRuntimeState>,
+    selection_generation: AtomicU64,
     dial_opts: outbound::DialOptions,
     metrics: Arc<RuntimeMetrics>,
 }
@@ -188,6 +190,7 @@ impl PolicyEngine {
         Arc::new(Self {
             table,
             state: RwLock::new(GroupRuntimeState::default()),
+            selection_generation: AtomicU64::new(1),
             dial_opts,
             metrics,
         })
@@ -199,6 +202,20 @@ impl PolicyEngine {
 
     pub(crate) fn dial_options(&self) -> outbound::DialOptions {
         self.dial_opts
+    }
+
+    /// Monotonic token for cached concrete-policy selections.
+    ///
+    /// Cursor/sticky mutations and continuous RTT/Smart telemetry deliberately
+    /// do not advance this token: existing UDP flows stay sticky while new
+    /// flows see the latest scores. Explicit selection, winner changes, and
+    /// alive/dead transitions do advance it.
+    pub(crate) fn selection_generation(&self) -> u64 {
+        self.selection_generation.load(Ordering::Acquire)
+    }
+
+    fn bump_selection_generation(&self) {
+        self.selection_generation.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn canonical_selection(
@@ -231,8 +248,14 @@ impl PolicyEngine {
     pub async fn select_member(&self, group: &str, member: &str) -> Result<(String, String)> {
         let (group, member) = self.canonical_selection(group, member)?;
         let mut st = self.state.write().await;
-        st.selected.insert(group.clone(), member.clone());
+        let changed = st.selected.get(&group) != Some(&member);
+        if changed {
+            st.selected.insert(group.clone(), member.clone());
+        }
         drop(st);
+        if changed {
+            self.bump_selection_generation();
+        }
         crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok((group, member))
     }
@@ -251,7 +274,10 @@ impl PolicyEngine {
             );
         }
         let group = group.name.clone();
-        self.state.write().await.selected.remove(&group);
+        let changed = self.state.write().await.selected.remove(&group).is_some();
+        if changed {
+            self.bump_selection_generation();
+        }
         crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok(group)
     }
@@ -753,17 +779,28 @@ impl PolicyEngine {
         drop(state);
         if group.kind == GroupKind::UrlTest
             && let Some(winner) = self.url_test_dial_order(group).await.first().cloned()
+            && self.set_url_test_winner(&group.name, &winner).await
         {
-            let previous = self
-                .state
-                .write()
-                .await
-                .url_test_winner
-                .insert(group.name.clone(), winner.clone());
-            if previous.as_ref() != Some(&winner) {
-                crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
-            }
+            crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         }
+    }
+
+    async fn set_url_test_winner(&self, group: &str, winner: &str) -> bool {
+        let mut state = self.state.write().await;
+        let changed = state
+            .url_test_winner
+            .get(group)
+            .is_none_or(|current| current != winner);
+        if changed {
+            state
+                .url_test_winner
+                .insert(group.to_string(), winner.to_string());
+        }
+        drop(state);
+        if changed {
+            self.bump_selection_generation();
+        }
+        changed
     }
 
     /// Dial `policy` toward `target_host:target_port`, resolving groups as needed.
@@ -1465,11 +1502,7 @@ impl PolicyEngine {
                         .await
                     {
                         Ok(s) => {
-                            {
-                                let mut st = self.state.write().await;
-                                st.url_test_winner
-                                    .insert(group.name.clone(), member.clone());
-                            }
+                            self.set_url_test_winner(&group.name, &member).await;
                             self.mark_alive(&group.name, &member, None).await;
                             return Ok(s);
                         }
@@ -1983,6 +2016,7 @@ impl PolicyEngine {
         let now = Instant::now();
         let mut state = self.state.write().await;
         let health = state.health.entry(health_key(group, member)).or_default();
+        let route_changed = !health.alive;
         health.alive = true;
         health.checked_at = Some(now);
         health.handshake_ms = Some(ewma(
@@ -1995,6 +2029,10 @@ impl PolicyEngine {
         state
             .smart_last_selected
             .insert(group.to_string(), member.to_string());
+        drop(state);
+        if route_changed {
+            self.bump_selection_generation();
+        }
     }
 
     pub(crate) async fn record_smart_first_rx(
@@ -2009,6 +2047,7 @@ impl PolicyEngine {
         let delay_ms = delay.as_secs_f64() * 1_000.0;
         let mut state = self.state.write().await;
         let health = state.health.entry(health_key(group, member)).or_default();
+        let route_changed = !health.alive;
         health.alive = true;
         health.fail_streak = 0;
         health.checked_at = Some(now);
@@ -2030,6 +2069,10 @@ impl PolicyEngine {
                 recorded_at: now,
             },
         );
+        drop(state);
+        if route_changed {
+            self.bump_selection_generation();
+        }
     }
 
     pub(crate) async fn record_smart_failure(
@@ -2042,6 +2085,7 @@ impl PolicyEngine {
         let now = Instant::now();
         let mut state = self.state.write().await;
         let health = state.health.entry(health_key(group, member)).or_default();
+        let route_changed = health.alive;
         health.alive = false;
         health.fail_streak = health.fail_streak.saturating_add(1);
         health.checked_at = Some(now);
@@ -2060,6 +2104,10 @@ impl PolicyEngine {
                 recorded_at: now,
             },
         );
+        drop(state);
+        if route_changed {
+            self.bump_selection_generation();
+        }
     }
 
     fn observe_smart_stream(
@@ -2324,8 +2372,7 @@ impl PolicyEngine {
         if group.kind == GroupKind::UrlTest
             && let Some(w) = self.url_test_dial_order(group).await.first().cloned()
         {
-            let mut st = self.state.write().await;
-            st.url_test_winner.insert(group.name.clone(), w);
+            self.set_url_test_winner(&group.name, &w).await;
         }
     }
 
@@ -2394,20 +2441,30 @@ impl PolicyEngine {
     async fn mark_alive(&self, group: &str, member: &str, rtt: Option<u64>) {
         let mut st = self.state.write().await;
         let h = st.health.entry(health_key(group, member)).or_default();
+        let route_changed = !h.alive;
         h.alive = true;
         h.fail_streak = 0;
         h.checked_at = Some(Instant::now());
-        if rtt.is_some() {
-            h.rtt_ms = rtt;
+        if let Some(rtt) = rtt {
+            h.rtt_ms = Some(rtt);
+        }
+        drop(st);
+        if route_changed {
+            self.bump_selection_generation();
         }
     }
 
     async fn mark_dead(&self, group: &str, member: &str) {
         let mut st = self.state.write().await;
         let h = st.health.entry(health_key(group, member)).or_default();
+        let route_changed = h.alive;
         h.alive = false;
         h.fail_streak = h.fail_streak.saturating_add(1);
         h.checked_at = Some(Instant::now());
+        drop(st);
+        if route_changed {
+            self.bump_selection_generation();
+        }
     }
 }
 
@@ -3689,6 +3746,7 @@ G = select, DIRECT
             r#"
 [Proxy Group]
 G = select, DIRECT, REJECT
+U = url-test, DIRECT, REJECT
 "#,
         );
         engine.select_member("G", "REJECT").await.unwrap();
@@ -3696,6 +3754,71 @@ G = select, DIRECT, REJECT
         let resolved = engine.resolve_udp_leaf("G", "example.com").await.unwrap();
         assert_eq!(resolved.leaf_name, "REJECT");
         assert!(matches!(resolved.leaf.outbound, Outbound::Reject));
+    }
+
+    #[tokio::test]
+    async fn selection_generation_tracks_external_route_state_changes() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy Group]
+G = select, DIRECT, REJECT
+"#,
+        );
+
+        let initial = engine.selection_generation();
+        engine.select_member("G", "DIRECT").await.unwrap();
+        let selected = engine.selection_generation();
+        assert_ne!(selected, initial);
+
+        engine.select_member("G", "DIRECT").await.unwrap();
+        assert_eq!(engine.selection_generation(), selected);
+
+        engine.mark_dead("G", "DIRECT").await;
+        let unhealthy = engine.selection_generation();
+        assert_ne!(unhealthy, selected);
+        engine.mark_dead("G", "DIRECT").await;
+        assert_eq!(engine.selection_generation(), unhealthy);
+
+        engine
+            .record_smart_first_rx(
+                "G",
+                "DIRECT",
+                "example.com",
+                "UDP",
+                Duration::from_millis(1),
+            )
+            .await;
+        let smart_feedback = engine.selection_generation();
+        assert_ne!(smart_feedback, unhealthy);
+        engine
+            .record_smart_first_rx(
+                "G",
+                "DIRECT",
+                "example.com",
+                "UDP",
+                Duration::from_millis(2),
+            )
+            .await;
+        assert_eq!(engine.selection_generation(), smart_feedback);
+
+        engine.mark_alive("G", "DIRECT", None).await;
+        assert_eq!(engine.selection_generation(), smart_feedback);
+        engine.mark_alive("G", "DIRECT", Some(10)).await;
+        assert_eq!(engine.selection_generation(), smart_feedback);
+        engine.mark_alive("G", "DIRECT", Some(10)).await;
+        assert_eq!(engine.selection_generation(), smart_feedback);
+
+        assert!(engine.set_url_test_winner("U", "DIRECT").await);
+        let winner = engine.selection_generation();
+        assert_ne!(winner, smart_feedback);
+        assert!(!engine.set_url_test_winner("U", "DIRECT").await);
+        assert_eq!(engine.selection_generation(), winner);
+        assert!(engine.set_url_test_winner("U", "REJECT").await);
+        assert_ne!(engine.selection_generation(), winner);
+
+        let before_clear = engine.selection_generation();
+        engine.clear_member_selection("G").await.unwrap();
+        assert_ne!(engine.selection_generation(), before_clear);
     }
 
     #[tokio::test]

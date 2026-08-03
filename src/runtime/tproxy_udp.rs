@@ -10,14 +10,15 @@ use crate::runtime::tproxy::{
     TproxyUdpDatagram, TproxyUdpReplySocket, recv_tproxy_udp, send_tproxy_udp_reply,
 };
 use crate::runtime::udp_relay::{
-    UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionRoute, open_udp_session,
+    UDP_ROUTE_CACHE_TTL, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionRoute,
+    open_udp_session,
 };
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -85,8 +86,34 @@ struct SessionRouteIdentity {
     leaf_name: String,
 }
 
+#[derive(Debug)]
+struct SessionRouteState {
+    identity: SessionRouteIdentity,
+    selection_generation: u64,
+    host: String,
+    resolved_at: Instant,
+}
+
+impl SessionRouteState {
+    fn is_fresh(&self, revision: u64, selection_generation: u64) -> bool {
+        self.identity.revision == revision
+            && self.selection_generation == selection_generation
+            && self.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL
+    }
+
+    fn leaf_is_current(&self, revision: u64, policy: &str, selection_generation: u64) -> bool {
+        self.identity.revision == revision
+            && self.identity.policy.eq_ignore_ascii_case(policy)
+            && self.selection_generation == selection_generation
+    }
+
+    fn same_transport(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
 struct ManagedSession {
-    route: SessionRouteIdentity,
+    route: SessionRouteState,
     outbound: UdpSessionHandle,
 }
 
@@ -102,6 +129,27 @@ impl ManagedSession {
 
 fn retire_session(reapers: &mut JoinSet<()>, session: ManagedSession) {
     reapers.spawn(session.shutdown());
+}
+
+fn send_session_packet(
+    flow: TransparentUdpFlow,
+    host: String,
+    port: u16,
+    payload: Vec<u8>,
+    sessions: &mut HashMap<TransparentUdpFlow, ManagedSession>,
+    reapers: &mut JoinSet<()>,
+) -> Result<()> {
+    let result = sessions
+        .get(&flow)
+        .context("TPROXY UDP session disappeared")?
+        .outbound
+        .try_send(host, port, payload);
+    if result.is_err()
+        && let Some(session) = sessions.remove(&flow)
+    {
+        retire_session(reapers, session);
+    }
+    result
 }
 
 async fn run_manager(
@@ -253,6 +301,26 @@ async fn handle_datagram(
         destination: datagram.destination,
     };
     let destination = SocketAddr::V4(datagram.destination);
+    let selection_generation = snapshot.engine.selection_generation();
+    if let Some(host) = sessions
+        .get(&flow)
+        .filter(|session| {
+            session
+                .route
+                .is_fresh(snapshot.revision, selection_generation)
+        })
+        .map(|session| session.route.host.clone())
+    {
+        return send_session_packet(
+            flow,
+            host,
+            destination.port(),
+            datagram.payload,
+            sessions,
+            reapers,
+        );
+    }
+
     let fake_domain = snapshot.dns.fake_ip_domain(destination.ip()).await;
     let host = fake_domain
         .clone()
@@ -279,26 +347,53 @@ async fn handle_datagram(
     if crate::runtime::general::GeneralSettings::is_reject_policy(&route.policy) {
         bail!("udp rejected by policy `{}`", route.policy);
     }
+    if sessions.get(&flow).is_some_and(|session| {
+        session
+            .route
+            .leaf_is_current(snapshot.revision, &route.policy, selection_generation)
+    }) {
+        let session = sessions
+            .get_mut(&flow)
+            .context("matched TPROXY UDP session disappeared")?;
+        session.route.identity.policy = route.policy;
+        session.route.host = host.clone();
+        session.route.resolved_at = Instant::now();
+        return send_session_packet(
+            flow,
+            host,
+            destination.port(),
+            datagram.payload,
+            sessions,
+            reapers,
+        );
+    }
     let group = group_for_policy(&snapshot.engine, &route.policy);
     let resolved = snapshot
         .engine
         .resolve_udp_leaf(&route.policy, &host)
         .await?;
-    let identity = SessionRouteIdentity {
-        revision: snapshot.revision,
-        policy: route.policy.clone(),
-        leaf_name: resolved.leaf_name.clone(),
+    let session_route = SessionRouteState {
+        identity: SessionRouteIdentity {
+            revision: snapshot.revision,
+            policy: route.policy.clone(),
+            leaf_name: resolved.leaf_name.clone(),
+        },
+        selection_generation,
+        host: host.clone(),
+        resolved_at: Instant::now(),
     };
 
     if sessions
         .get(&flow)
-        .is_some_and(|session| session.route != identity)
+        .is_some_and(|session| !session.route.same_transport(&session_route))
         && let Some(session) = sessions.remove(&flow)
     {
         retire_session(reapers, session);
     }
 
-    if let Entry::Vacant(entry) = sessions.entry(flow) {
+    if let Some(session) = sessions.get_mut(&flow) {
+        session.route = session_route;
+    } else {
         let permit = Arc::clone(semaphore)
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("connection limit reached for TPROXY UDP flow"))?;
@@ -330,29 +425,62 @@ async fn handle_datagram(
             Some(permit),
         )
         .await?;
-        entry.insert(ManagedSession {
-            route: identity,
-            outbound,
-        });
+        sessions.insert(
+            flow,
+            ManagedSession {
+                route: session_route,
+                outbound,
+            },
+        );
     }
 
-    let session = sessions
-        .get(&flow)
-        .context("new TPROXY UDP session disappeared")?;
-    if let Err(error) = session
-        .outbound
-        .try_send(host, destination.port(), datagram.payload)
-    {
-        if let Some(session) = sessions.remove(&flow) {
-            retire_session(reapers, session);
-        }
-        return Err(error);
-    }
-    Ok(())
+    send_session_packet(
+        flow,
+        host,
+        destination.port(),
+        datagram.payload,
+        sessions,
+        reapers,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TransparentUdpFlow {
     source: std::net::SocketAddrV4,
     destination: std::net::SocketAddrV4,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route() -> SessionRouteState {
+        SessionRouteState {
+            identity: SessionRouteIdentity {
+                revision: 7,
+                policy: "G".into(),
+                leaf_name: "DIRECT".into(),
+            },
+            selection_generation: 11,
+            host: "example.com".into(),
+            resolved_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn tproxy_session_route_reuses_leaf_until_revision_or_generation_changes() {
+        let mut route = route();
+        assert!(route.is_fresh(7, 11));
+        assert!(route.leaf_is_current(7, "G", 11));
+
+        route.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
+        assert!(!route.is_fresh(7, 11));
+        assert!(
+            route.leaf_is_current(7, "G", 11),
+            "rule TTL must not advance a sticky group cursor"
+        );
+        assert!(!route.leaf_is_current(8, "G", 11));
+        assert!(!route.leaf_is_current(7, "G", 12));
+        assert!(!route.leaf_is_current(7, "Other", 11));
+    }
 }
