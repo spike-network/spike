@@ -911,6 +911,35 @@ async fn reap_closed_udp_sessions(sessions: &mut HashMap<SessionKey, UdpSessionH
     }
 }
 
+async fn reclaim_closed_udp_sessions_at_capacity(
+    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
+) -> bool {
+    if sessions.len() < MAX_SESSIONS_PER_ASSOCIATE {
+        return true;
+    }
+    reap_closed_udp_sessions(sessions).await;
+    sessions.len() < MAX_SESSIONS_PER_ASSOCIATE
+}
+
+fn active_udp_session<'a>(
+    sessions: &'a HashMap<SessionKey, UdpSessionHandle>,
+    key: &SessionKey,
+) -> Option<&'a UdpSessionHandle> {
+    sessions.get(key).filter(|handle| !handle.is_closed())
+}
+
+async fn reap_inactive_udp_session(
+    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
+    key: &SessionKey,
+) -> bool {
+    let Some(handle) = sessions.remove(key) else {
+        return false;
+    };
+    debug_assert!(handle.is_closed());
+    let _ = handle.begin_reap().spawn_reaper().await;
+    true
+}
+
 fn bind_udp_source(
     control_peer: SocketAddr,
     bound_source: &mut Option<SocketAddr>,
@@ -1074,48 +1103,48 @@ async fn handle_client_udp(
     let route = &route_cache[&cache_key];
     let key = udp_session_key(from, route);
 
-    // A closed sender means the task reached an outcome or stopped
-    // unexpectedly. Join it before fallback tracking cleanup so a real
-    // transport failure cannot be overwritten with a synthetic success.
-    reap_closed_udp_sessions(sessions).await;
-
-    if !sessions.contains_key(&key) {
-        if sessions.len() >= MAX_SESSIONS_PER_ASSOCIATE {
-            bail!("too many UDP sessions for this association");
-        }
-        let handle = open_udp_session(
-            UdpReplySink::Socks5 {
-                socket: Arc::clone(sock),
-                client: from,
-            },
-            UdpSessionLog {
-                peer: from.to_string(),
-                host: route.leaf_name.clone(),
-                port: 0,
-                kind: "socks5-udp-session",
-            },
-            UdpSessionRoute {
-                engine: Arc::clone(engine),
-                resolver: Arc::clone(&ctx.dns),
-                policy: route.policy.clone(),
-                group: route.group.clone(),
-                rule: route.rule.clone(),
-                leaf_name: route.leaf_name.clone(),
-                leaf: route.leaf.clone(),
-                smart_group: route.smart_group.clone(),
-                smart_target_host: host.clone(),
-            },
-            conn_log.clone(),
-            ctx.udp_session_idle_timeout,
-            engine.dial_options(),
-            None,
-        )
-        .await?;
-        sessions.insert(key.clone(), handle);
+    if let Some(handle) = active_udp_session(sessions, &key) {
+        return handle.try_send(host, port, payload.to_vec());
     }
 
-    let handle = sessions.get(&key).unwrap();
+    // Only the current key is checked on the packet hot path. If it closed,
+    // reap its real outcome before replacing it; unrelated sessions are
+    // scanned only when the association reaches its hard capacity.
+    reap_inactive_udp_session(sessions, &key).await;
+    if !reclaim_closed_udp_sessions_at_capacity(sessions).await {
+        bail!("too many UDP sessions for this association");
+    }
+
+    let handle = open_udp_session(
+        UdpReplySink::Socks5 {
+            socket: Arc::clone(sock),
+            client: from,
+        },
+        UdpSessionLog {
+            peer: from.to_string(),
+            host: route.leaf_name.clone(),
+            port: 0,
+            kind: "socks5-udp-session",
+        },
+        UdpSessionRoute {
+            engine: Arc::clone(engine),
+            resolver: Arc::clone(&ctx.dns),
+            policy: route.policy.clone(),
+            group: route.group.clone(),
+            rule: route.rule.clone(),
+            leaf_name: route.leaf_name.clone(),
+            leaf: route.leaf.clone(),
+            smart_group: route.smart_group.clone(),
+            smart_target_host: host.clone(),
+        },
+        conn_log.clone(),
+        ctx.udp_session_idle_timeout,
+        engine.dial_options(),
+        None,
+    )
+    .await?;
     handle.try_send(host, port, payload.to_vec())?;
+    sessions.insert(key, handle);
     Ok(())
 }
 
@@ -2831,6 +2860,20 @@ mod tests {
         }
     }
 
+    fn closed_session_handle() -> UdpSessionHandle {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let (stop, stopped) = oneshot::channel();
+        drop(stopped);
+        UdpSessionHandle {
+            tx: Some(tx),
+            stop: Some(stop),
+            task: Some(tokio::spawn(async {})),
+            suppress_smart_failure: Arc::new(AtomicBool::new(false)),
+            tracking: None,
+        }
+    }
+
     struct DropNotify(Option<oneshot::Sender<()>>);
 
     impl Drop for DropNotify {
@@ -3466,6 +3509,58 @@ Top = select, SmartA, SmartB
         for (_, handle) in sessions {
             handle.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn active_session_lookup_keeps_unrelated_closed_session_until_maintenance() {
+        let current_key = test_session_key(1);
+        let unrelated_key = test_session_key(2);
+        let mut sessions = HashMap::from([
+            (current_key.clone(), dummy_session_handle()),
+            (unrelated_key.clone(), closed_session_handle()),
+        ]);
+
+        assert!(active_udp_session(&sessions, &current_key).is_some());
+        assert!(sessions[&unrelated_key].is_closed());
+        assert_eq!(sessions.len(), 2);
+
+        abort_udp_sessions(&mut sessions).await;
+    }
+
+    #[tokio::test]
+    async fn inactive_current_session_is_reaped_without_touching_unrelated_session() {
+        let current_key = test_session_key(1);
+        let unrelated_key = test_session_key(2);
+        let (unrelated, mut unrelated_dropped) = stuck_session_handle();
+        let mut sessions = HashMap::from([
+            (current_key.clone(), closed_session_handle()),
+            (unrelated_key.clone(), unrelated),
+        ]);
+
+        assert!(active_udp_session(&sessions, &current_key).is_none());
+        assert!(reap_inactive_udp_session(&mut sessions, &current_key).await);
+        assert!(!sessions.contains_key(&current_key));
+        assert!(sessions.contains_key(&unrelated_key));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut unrelated_dropped)
+                .await
+                .is_err(),
+            "reaping the current key interrupted an unrelated session"
+        );
+
+        abort_udp_sessions(&mut sessions).await;
+        unrelated_dropped.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_session_table_reclaims_closed_entries_before_capacity_decision() {
+        let mut sessions = (0..MAX_SESSIONS_PER_ASSOCIATE as u64)
+            .map(|index| (test_session_key(index), closed_session_handle()))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(sessions.len(), MAX_SESSIONS_PER_ASSOCIATE);
+
+        assert!(reclaim_closed_udp_sessions_at_capacity(&mut sessions).await);
+        assert!(sessions.is_empty());
     }
 
     #[tokio::test]
