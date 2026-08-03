@@ -12,6 +12,7 @@ use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::ConnectionActivityMarker;
+use crate::runtime::stream::AnyStream;
 use anyhow::Result;
 use std::fmt;
 use std::future::Future;
@@ -69,9 +70,22 @@ pub(crate) fn record_data_plane_route(
     let group = group_for_policy(engine, &route.policy);
     let span = tracing::Span::current();
     span.record("connection", connection);
-    span.record("group", group.as_str());
-    span.record("policy", route.policy.as_str());
-    span.record("rule", route.rule.as_str());
+    span.record("group", tracing::field::display(group.as_str()));
+    span.record("policy", tracing::field::display(route.policy.as_str()));
+    span.record("rule", tracing::field::display(route.rule.as_str()));
+}
+
+pub(crate) fn log_outbound_connected(stream: &AnyStream) {
+    let Some(route) = stream.outbound_route() else {
+        tracing::info!("outbound connected");
+        return;
+    };
+    let policy_chain = route.policy_chain.join(" -> ");
+    tracing::Span::current().record(
+        "policy_chain",
+        tracing::field::display(policy_chain.as_str()),
+    );
+    tracing::info!(node = %route.node, "outbound connected");
 }
 
 /// Build meta from peer + destination.

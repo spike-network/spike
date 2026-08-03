@@ -3,7 +3,7 @@
 use crate::runtime::ProxyAuth;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
 use crate::runtime::inbound::{
-    InboundCtx, base_meta, record_data_plane_route, resolve_policy_meta,
+    InboundCtx, base_meta, log_outbound_connected, record_data_plane_route, resolve_policy_meta,
 };
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
@@ -117,6 +117,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         }
         match connection.run(engine.dial(&policy_name, &host, port)).await {
             Ok(mut remote) => {
+                log_outbound_connected(&remote);
                 let result = connection
                     .run(async {
                         client
@@ -220,6 +221,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         .await
     {
         Ok(dial) => {
+            log_outbound_connected(&dial.stream);
             let mut remote = dial.stream;
             let out = match dial.forward {
                 Some(forward) => build_proxy_request_head(

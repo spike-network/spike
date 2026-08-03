@@ -1073,6 +1073,7 @@ where
     let result = connection
         .run(async {
             let remote = engine.dial(&policy_name, &host, destination.port()).await?;
+            inbound::log_outbound_connected(&remote);
             let client = inbound::ActivityStream::new(client, activity.clone());
             let remote = inbound::ActivityStream::new(remote, activity);
             inbound::enforce_idle_timeout(

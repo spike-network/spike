@@ -577,20 +577,26 @@ impl PolicyEngine {
         } = &leaf.outbound
         {
             let headers = proxy_headers::parse_and_expand(headers.as_deref())?;
-            let transport = if let Some(underlying) = &leaf.underlying {
-                Some(
-                    self.dial_inner(underlying, server, *port, chain)
-                        .await
-                        .with_context(|| {
-                            format!("underlying-proxy `{underlying}` to {server}:{port}")
-                        })?,
-                )
+            let (transport, route_chain) = if let Some(underlying) = &leaf.underlying {
+                let transport = self
+                    .dial_inner(underlying, server, *port, chain.clone())
+                    .await
+                    .with_context(|| {
+                        format!("underlying-proxy `{underlying}` to {server}:{port}")
+                    })?;
+                let route_chain = transport
+                    .outbound_route()
+                    .map(|route| route.policy_chain.clone())
+                    .unwrap_or_else(|| chain.clone());
+                (Some(transport), route_chain)
             } else {
-                record_policy_chain(&chain);
-                None
+                (None, chain.clone())
             };
-            let stream =
-                outbound::dial_http_forward(&leaf.outbound, transport, self.dial_opts).await?;
+            let stream = finish_outbound_route(
+                outbound::dial_http_forward(&leaf.outbound, transport, self.dial_opts).await,
+                leaf_name,
+                route_chain,
+            )?;
             return Ok(HttpDial {
                 stream,
                 forward: Some(HttpForwardMetadata {
@@ -729,9 +735,6 @@ impl PolicyEngine {
         target_port: u16,
         chain: Vec<String>,
     ) -> Result<AnyStream> {
-        if leaf.underlying.is_none() {
-            record_policy_chain(&chain);
-        }
         if let Some(underlying) = &leaf.underlying {
             let server = match &leaf.outbound {
                 outbound::Outbound::Hysteria2 { server, .. }
@@ -748,20 +751,24 @@ impl PolicyEngine {
                     self,
                     underlying,
                     server,
-                    chain,
+                    chain.clone(),
                     crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
                     self.dial_opts,
                 )
                 .await
                 .with_context(|| format!("datagram underlying-proxy `{underlying}` to {server}"))?;
-                return outbound::dial_with_datagram(
-                    &leaf.outbound,
-                    datagram,
-                    target_host,
-                    target_port,
-                    self.dial_opts,
-                )
-                .await;
+                return finish_outbound_route(
+                    outbound::dial_with_datagram(
+                        &leaf.outbound,
+                        datagram,
+                        target_host,
+                        target_port,
+                        self.dial_opts,
+                    )
+                    .await,
+                    policy,
+                    chain,
+                );
             }
         }
         if let (
@@ -779,40 +786,45 @@ impl PolicyEngine {
         ) = (&leaf.underlying, &leaf.outbound)
         {
             let transport_scope = format!("{:p}:{policy}:{underlying}", Arc::as_ptr(self));
-            return crate::runtime::anytls::dial_anytls_over_reused(
-                transport_scope,
-                server,
-                *port,
-                password,
-                sni.as_deref(),
-                *skip_cert_verify,
-                *server_cert_fingerprint_sha256,
-                alpn,
-                target_host,
-                target_port,
-                || async {
-                    let transport = self
-                        .dial_inner(underlying, server, *port, chain)
+            let route_chain = chain.clone();
+            return finish_outbound_route(
+                crate::runtime::anytls::dial_anytls_over_reused(
+                    transport_scope,
+                    server,
+                    *port,
+                    password,
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                    *server_cert_fingerprint_sha256,
+                    alpn,
+                    target_host,
+                    target_port,
+                    || async {
+                        let transport = self
+                            .dial_inner(underlying, server, *port, chain.clone())
+                            .await
+                            .with_context(|| {
+                                format!("underlying-proxy `{underlying}` to {server}:{port}")
+                            })?;
+                        crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+                            transport,
+                            server,
+                            sni.as_deref(),
+                            *skip_cert_verify,
+                            *server_cert_fingerprint_sha256,
+                            alpn,
+                        )
                         .await
-                        .with_context(|| {
-                            format!("underlying-proxy `{underlying}` to {server}:{port}")
-                        })?;
-                    crate::runtime::trojan::wrap_tls_stream_proxy_configured(
-                        transport,
-                        server,
-                        sni.as_deref(),
-                        *skip_cert_verify,
-                        *server_cert_fingerprint_sha256,
-                        alpn,
-                    )
-                    .await
-                    .context("anytls TLS over underlying-proxy")
-                },
-            )
-            .await;
+                        .context("anytls TLS over underlying-proxy")
+                    },
+                )
+                .await,
+                policy,
+                route_chain,
+            );
         }
         // underlying-proxy: first reach the proxy server via another policy.
-        let transport = if let Some(und) = &leaf.underlying {
+        let (transport, route_chain) = if let Some(und) = &leaf.underlying {
             let (srv, port) = leaf.outbound.proxy_endpoint().with_context(|| {
                 "underlying-proxy set but outbound has no remote endpoint".to_string()
             })?;
@@ -822,22 +834,30 @@ impl PolicyEngine {
                 port,
                 "dial via underlying-proxy"
             );
-            Some(
-                self.dial_inner(und, srv, port, chain)
-                    .await
-                    .with_context(|| format!("underlying-proxy `{und}` to {srv}:{port}"))?,
-            )
+            let transport = self
+                .dial_inner(und, srv, port, chain.clone())
+                .await
+                .with_context(|| format!("underlying-proxy `{und}` to {srv}:{port}"))?;
+            let route_chain = transport
+                .outbound_route()
+                .map(|route| route.policy_chain.clone())
+                .unwrap_or_else(|| chain.clone());
+            (Some(transport), route_chain)
         } else {
-            None
+            (None, chain)
         };
-        outbound::dial_with_transport(
-            &leaf.outbound,
-            transport,
-            target_host,
-            target_port,
-            self.dial_opts,
+        finish_outbound_route(
+            outbound::dial_with_transport(
+                &leaf.outbound,
+                transport,
+                target_host,
+                target_port,
+                self.dial_opts,
+            )
+            .await,
+            policy,
+            route_chain,
         )
-        .await
     }
 
     fn dial_inner<'a>(
@@ -1538,7 +1558,8 @@ impl PolicyEngine {
         target_host: &str,
         protocol: &'static str,
     ) -> AnyStream {
-        AnyStream::new(SmartObservedStream {
+        let route = stream.outbound_route().cloned();
+        let mut observed = AnyStream::new(SmartObservedStream {
             inner: stream,
             engine: Arc::downgrade(self),
             group: group.to_string(),
@@ -1548,7 +1569,11 @@ impl PolicyEngine {
             connected_at: Instant::now(),
             first_write_at: None,
             feedback_reported: false,
-        })
+        });
+        if let Some(route) = route {
+            observed.set_outbound_route(route.policy_chain, route.node);
+        }
+        observed
     }
 
     async fn pick_select_or_heuristic(&self, group: &GroupDef) -> Result<String> {
@@ -1868,7 +1893,31 @@ impl PolicyEngine {
 }
 
 fn record_policy_chain(chain: &[String]) {
-    tracing::Span::current().record("policy_chain", chain.join(" -> ").as_str());
+    let chain = chain.join(" -> ");
+    tracing::Span::current().record("policy_chain", tracing::field::display(chain.as_str()));
+}
+
+fn attach_outbound_route(
+    mut stream: AnyStream,
+    node: &str,
+    policy_chain: Vec<String>,
+) -> AnyStream {
+    stream.set_outbound_route(policy_chain, node.to_string());
+    stream
+}
+
+fn finish_outbound_route(
+    result: Result<AnyStream>,
+    node: &str,
+    policy_chain: Vec<String>,
+) -> Result<AnyStream> {
+    match result {
+        Ok(stream) => Ok(attach_outbound_route(stream, node, policy_chain)),
+        Err(error) => {
+            record_policy_chain(&policy_chain);
+            Err(error)
+        }
+    }
 }
 
 type SmartDialOutcome = (String, Duration, Result<AnyStream>);
@@ -2495,6 +2544,9 @@ Adaptive = smart, Bad, Good, timeout=1
             .dial("Adaptive", "127.0.0.1", target_port)
             .await
             .unwrap();
+        let route = stream.outbound_route().unwrap();
+        assert_eq!(route.node, "Good");
+        assert_eq!(route.policy_chain, ["Adaptive", "Good"]);
         stream.write_all(b"ping").await.unwrap();
         let mut response = [0u8; 4];
         stream.read_exact(&mut response).await.unwrap();

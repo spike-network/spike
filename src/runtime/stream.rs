@@ -12,13 +12,29 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncRw for T {}
 /// Outbound (or relay) stream that may be TCP, TLS, or AEAD-wrapped.
 pub struct AnyStream {
     inner: Box<dyn AsyncRw>,
+    route: Option<OutboundRoute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboundRoute {
+    pub policy_chain: Vec<String>,
+    pub node: String,
 }
 
 impl AnyStream {
     pub fn new<T: AsyncRw + 'static>(inner: T) -> Self {
         Self {
             inner: Box::new(inner),
+            route: None,
         }
+    }
+
+    pub(crate) fn set_outbound_route(&mut self, policy_chain: Vec<String>, node: String) {
+        self.route = Some(OutboundRoute { policy_chain, node });
+    }
+
+    pub(crate) fn outbound_route(&self) -> Option<&OutboundRoute> {
+        self.route.as_ref()
     }
 }
 

@@ -78,6 +78,10 @@ struct LoggedRuntime {
 
 impl LoggedRuntime {
     fn start(format: Option<&str>, loglevel: &str) -> Self {
+        Self::start_with_group(format, loglevel, "ROUTE")
+    }
+
+    fn start_with_group(format: Option<&str>, loglevel: &str, group: &str) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mixed_address = listener.local_addr().unwrap();
         drop(listener);
@@ -93,8 +97,8 @@ impl LoggedRuntime {
             &profile,
             format!(
                 "[General]\nloglevel = {loglevel}\n\
-                 [Proxy Group]\nROUTE = select, DIRECT\n\
-                 [Rule]\nFINAL,ROUTE\n"
+                 [Proxy Group]\n{group} = select, DIRECT\n\
+                 [Rule]\nFINAL,{group}\n"
             ),
         )
         .unwrap();
@@ -301,11 +305,30 @@ fn text_logs_keep_one_policy_field_and_a_stable_policy_chain() {
         .expect("missing relay debug event");
 
     assert_eq!(relay.matches(" policy=").count(), 1, "{relay}");
-    assert!(relay.contains("policy=\"ROUTE\""), "{relay}");
+    assert_eq!(relay.matches(" policy_chain=").count(), 1, "{relay}");
+    assert!(relay.contains("policy=ROUTE"), "{relay}");
+    assert!(relay.contains("policy_chain=ROUTE -> DIRECT"), "{relay}");
+}
+
+#[test]
+fn text_logs_render_unicode_and_report_the_effective_node() {
+    let origin = OriginServer::start();
+    let runtime = LoggedRuntime::start_with_group(None, "info", "▶️ YouTube");
+    runtime.connect_request(origin.address);
+    origin.finish();
+    let logs = runtime.finish();
+    let connected = logs
+        .lines()
+        .find(|line| line.contains("outbound connected"))
+        .expect("missing outbound connected event");
+
+    assert!(!logs.contains(r"\u{fe0f}"), "{logs}");
+    assert!(connected.contains("group=▶️ YouTube"), "{connected}");
     assert!(
-        relay.contains("policy_chain=\"ROUTE -> DIRECT\""),
-        "{relay}"
+        connected.contains("policy_chain=▶️ YouTube -> DIRECT"),
+        "{connected}"
     );
+    assert!(connected.contains("node=DIRECT"), "{connected}");
 }
 
 #[test]
