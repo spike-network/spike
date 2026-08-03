@@ -831,6 +831,10 @@ async fn open_leaf_datagram(
             cycle.push(underlying.to_string());
             bail!("policy chain cycle: {}", cycle.join(" -> "));
         }
+        // The configured resolver belongs to the original user destination.
+        // An underlying policy dials a proxy endpoint instead, so preserve the
+        // existing system/bootstrap resolution semantics and avoid recursively
+        // sending an encrypted-DNS endpoint lookup through its own outbound.
         match &leaf.outbound {
             Outbound::Shadowsocks { server, .. } => PreparedUnderlying::Datagram(
                 open_policy_datagram_inner(
@@ -840,7 +844,7 @@ async fn open_leaf_datagram(
                     chain,
                     idle_timeout,
                     dial_options,
-                    resolver.clone(),
+                    None,
                 )
                 .await
                 .with_context(|| {
@@ -855,7 +859,7 @@ async fn open_leaf_datagram(
                     chain,
                     idle_timeout,
                     dial_options,
-                    resolver.clone(),
+                    None,
                 )
                 .await
                 .with_context(|| {
@@ -870,7 +874,7 @@ async fn open_leaf_datagram(
                     chain,
                     idle_timeout,
                     dial_options,
-                    resolver.clone(),
+                    None,
                 )
                 .await
                 .with_context(|| {
@@ -891,7 +895,7 @@ async fn open_leaf_datagram(
                     chain,
                     idle_timeout,
                     dial_options,
-                    resolver.clone(),
+                    None,
                 )
                 .await
                 .with_context(|| {
@@ -2254,6 +2258,51 @@ Outer = ss, 127.0.0.1, 1, encrypt-method=aes-128-gcm, password=test-password, ud
     }
 
     #[tokio::test]
+    async fn datagram_underlying_uses_proxy_endpoint_bootstrap_resolution() {
+        let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let server_port = server.local_addr().unwrap().port();
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Outer = ss, localhost, 1, encrypt-method=aes-128-gcm, password=test-password, udp-relay=true, udp-port={server_port}, underlying-proxy=DIRECT
+"#
+        ));
+        let destination_resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let mut datagram = open_policy_datagram_inner(
+            &engine,
+            "Outer",
+            "origin.test",
+            Vec::new(),
+            Duration::from_secs(2),
+            engine.dial_options(),
+            Some(destination_resolver),
+        )
+        .await
+        .unwrap();
+
+        datagram
+            .send("origin.test".into(), 53, b"ping".to_vec())
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 2048];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut buffer))
+                .await
+                .expect("proxy endpoint was resolved with the destination resolver")
+                .unwrap();
+        let (host, port, payload) =
+            ss::open_aead2017_udp(SsMethod::Aes128Gcm, "test-password", &buffer[..length]).unwrap();
+        assert_eq!(
+            (host.as_str(), port, payload.as_slice()),
+            ("origin.test", 53, b"ping".as_slice())
+        );
+    }
+
+    #[tokio::test]
     async fn socks5_and_shadowsocks_require_udp_relay_opt_in() {
         for (policy, expected) in [
             (
@@ -2578,11 +2627,15 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
     async fn direct_session_does_not_fall_back_after_configured_dns_failure() {
         let trap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let trap_port = trap.local_addr().unwrap().port();
-        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+        let mut config = crate::runtime::dns::DnsConfig {
             encrypted_configured: true,
             read_etc_hosts: false,
             ..Default::default()
-        });
+        };
+        config
+            .static_hosts
+            .insert("working.example".into(), vec!["127.0.0.1".parse().unwrap()]);
+        let resolver = DnsResolver::new(config);
         let (reply_sender, _reply_receiver) = mpsc::channel(1);
         let (sender, receiver) = mpsc::channel(1);
         let session = tokio::spawn(session_direct(
@@ -2604,6 +2657,20 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
                 .is_err(),
             "configured DNS failure fell back to the system localhost mapping"
         );
+
+        sender
+            .send((
+                "working.example".into(),
+                trap_port,
+                b"session survives".to_vec(),
+            ))
+            .await
+            .unwrap();
+        let (length, _) = tokio::time::timeout(Duration::from_secs(1), trap.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..length], b"session survives");
         drop(sender);
         tokio::time::timeout(Duration::from_secs(1), session)
             .await
