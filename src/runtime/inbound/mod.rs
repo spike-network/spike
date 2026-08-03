@@ -129,18 +129,51 @@ pub(crate) struct ConnectionActivity {
     sender: watch::Sender<Instant>,
     connection_marker: Arc<std::sync::OnceLock<ConnectionActivityMarker>>,
     connection_id: Arc<std::sync::OnceLock<u64>>,
+    epoch: Instant,
+    last_activity_us: Arc<std::sync::atomic::AtomicU64>,
+    last_sent_us: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Idle deadlines are computed from the exact atomic timestamp; the watch
+/// channel only wakes `wait_for_idle`, so notifications can be coalesced.
+const MARK_THROTTLE_US: u64 = 100_000;
+
+/// Accurate idle signal: exact last-activity timestamp plus a (throttled)
+/// watch used purely as a wakeup.
+pub(crate) struct IdleSignal {
+    receiver: watch::Receiver<Instant>,
+    epoch: Instant,
+    last_activity_us: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl IdleSignal {
+    fn last_activity(&self) -> Instant {
+        let elapsed = self
+            .last_activity_us
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.epoch + Duration::from_micros(elapsed)
+    }
 }
 
 impl ConnectionActivity {
-    pub(crate) fn channel() -> (Self, watch::Receiver<Instant>) {
+    pub(crate) fn channel() -> (Self, IdleSignal) {
         let (sender, receiver) = watch::channel(Instant::now());
+        let epoch = Instant::now();
+        let last_activity_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
         (
             Self {
                 sender,
                 connection_marker: Arc::new(std::sync::OnceLock::new()),
                 connection_id: Arc::new(std::sync::OnceLock::new()),
+                epoch,
+                last_activity_us: Arc::clone(&last_activity_us),
+                last_sent_us: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             },
-            receiver,
+            IdleSignal {
+                receiver,
+                epoch,
+                last_activity_us,
+            },
         )
     }
 
@@ -155,9 +188,21 @@ impl ConnectionActivity {
     }
 
     pub(crate) fn mark(&self) {
-        self.sender.send_replace(Instant::now());
+        use std::sync::atomic::Ordering;
+        let now = Instant::now();
+        let elapsed_us = now.duration_since(self.epoch).as_micros() as u64;
+        self.last_activity_us.store(elapsed_us, Ordering::Relaxed);
         if let Some(marker) = self.connection_marker.get() {
             marker.mark();
+        }
+        let last_sent = self.last_sent_us.load(Ordering::Relaxed);
+        if elapsed_us.saturating_sub(last_sent) >= MARK_THROTTLE_US
+            && self
+                .last_sent_us
+                .compare_exchange(last_sent, elapsed_us, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.sender.send_replace(now);
         }
     }
 
@@ -258,7 +303,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
 
 pub(crate) async fn enforce_idle_timeout<F, T>(
     operation: F,
-    activity: watch::Receiver<Instant>,
+    activity: IdleSignal,
     timeout: Duration,
 ) -> Result<T>
 where
@@ -296,15 +341,14 @@ pub(crate) fn idle_timeout_duration(error: &anyhow::Error) -> Option<Duration> {
         .map(|timeout| timeout.timeout)
 }
 
-async fn wait_for_idle(mut activity: watch::Receiver<Instant>, timeout: Duration) {
+async fn wait_for_idle(mut signal: IdleSignal, timeout: Duration) {
     loop {
-        let deadline = *activity.borrow_and_update() + timeout;
-        match tokio::time::timeout_at(deadline, activity.changed()).await {
+        let deadline = signal.last_activity().max(*signal.receiver.borrow_and_update()) + timeout;
+        match tokio::time::timeout_at(deadline, signal.receiver.changed()).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => std::future::pending::<()>().await,
             Err(_) => {
-                let last_activity = *activity.borrow_and_update();
-                if Instant::now().saturating_duration_since(last_activity) >= timeout {
+                if Instant::now().saturating_duration_since(signal.last_activity()) >= timeout {
                     return;
                 }
             }
