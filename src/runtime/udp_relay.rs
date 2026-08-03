@@ -7,7 +7,7 @@
 //! Outbounds: DIRECT, SS AEAD-2017 / SS2022, SOCKS5 / SOCKS5-TLS, Trojan
 //! (+ optional WS), Hysteria2, TUIC, and VMess.
 
-use crate::runtime::group::PolicyEngine;
+use crate::runtime::group::{PolicyEngine, ResolvedUdpLeaf};
 use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
 use crate::runtime::outbound::{DialOptions, Outbound};
@@ -36,14 +36,14 @@ const ROUTE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 type SessionKey = (SocketAddr, String); // (client, policy)
 
-/// Cached rule-match + group resolution for one `(dest_host, dest_port)`.
+/// Cached rule match for one `(dest_host, dest_port)`.
+///
+/// The concrete leaf is deliberately not cached: manual overrides and
+/// automatic group state must affect the very next datagram.
 struct CachedUdpRoute {
     policy: String,
     rule: String,
     group: String,
-    leaf_name: String,
-    leaf: LeafPolicy,
-    smart_group: Option<String>,
     resolved_at: Instant,
 }
 pub(crate) type UdpSessionPacket = (String, u16, Vec<u8>);
@@ -406,7 +406,6 @@ async fn handle_client_udp(
         .await;
         let policy = route.policy;
         let group = group_for_policy(engine, &policy);
-        let resolved = engine.resolve_udp_leaf(&policy, &host).await?;
         if route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES {
             route_cache.retain(|_, cached| cached.resolved_at.elapsed() < ROUTE_CACHE_TTL);
             if route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES {
@@ -419,15 +418,13 @@ async fn handle_client_udp(
                 policy,
                 rule: route.rule,
                 group,
-                leaf_name: resolved.leaf_name,
-                leaf: resolved.leaf,
-                smart_group: resolved.smart_group,
                 resolved_at: Instant::now(),
             },
         );
     }
     let route = &route_cache[&cache_key];
-    let key = (from, format!("{}\0{}", route.policy, route.leaf_name));
+    let resolved = resolve_cached_udp_leaf(engine, route, &host).await?;
+    let key = (from, format!("{}\0{}", route.policy, resolved.leaf_name));
 
     // Prune closed sessions
     sessions.retain(|_, handle| !handle.is_closed());
@@ -443,7 +440,7 @@ async fn handle_client_udp(
             },
             UdpSessionLog {
                 peer: from.to_string(),
-                host: route.leaf_name.clone(),
+                host: resolved.leaf_name.clone(),
                 port: 0,
                 kind: "socks5-udp-session",
             },
@@ -452,9 +449,9 @@ async fn handle_client_udp(
                 policy: route.policy.clone(),
                 group: route.group.clone(),
                 rule: route.rule.clone(),
-                leaf_name: route.leaf_name.clone(),
-                leaf: route.leaf.clone(),
-                smart_group: route.smart_group.clone(),
+                leaf_name: resolved.leaf_name,
+                leaf: resolved.leaf,
+                smart_group: resolved.smart_group,
                 smart_target_host: host.clone(),
             },
             conn_log.clone(),
@@ -469,6 +466,14 @@ async fn handle_client_udp(
     let handle = sessions.get(&key).unwrap();
     handle.try_send(host, port, payload.to_vec())?;
     Ok(())
+}
+
+async fn resolve_cached_udp_leaf(
+    engine: &Arc<PolicyEngine>,
+    route: &CachedUdpRoute,
+    host: &str,
+) -> Result<ResolvedUdpLeaf> {
+    engine.resolve_udp_leaf(&route.policy, host).await
 }
 
 pub(crate) async fn open_udp_session(
@@ -1825,6 +1830,29 @@ mod tests {
         assert_eq!(bound, Some(first));
         assert!(bind_udp_source(peer, &mut bound, first));
         assert!(!bind_udp_source(peer, &mut bound, addr(1, 40_001)));
+    }
+
+    #[tokio::test]
+    async fn cached_rule_route_honors_manual_leaf_changes_immediately() {
+        let engine = engine_from_profile("[Proxy Group]\nG = select, DIRECT, REJECT\n");
+        let route = CachedUdpRoute {
+            policy: "G".into(),
+            rule: "FINAL#0".into(),
+            group: "G".into(),
+            resolved_at: Instant::now(),
+        };
+
+        engine.select_member("G", "DIRECT").await.unwrap();
+        let first = resolve_cached_udp_leaf(&engine, &route, "example.com")
+            .await
+            .unwrap();
+        assert_eq!(first.leaf_name, "DIRECT");
+
+        engine.select_member("G", "REJECT").await.unwrap();
+        let second = resolve_cached_udp_leaf(&engine, &route, "example.com")
+            .await
+            .unwrap();
+        assert_eq!(second.leaf_name, "REJECT");
     }
 
     #[tokio::test]
