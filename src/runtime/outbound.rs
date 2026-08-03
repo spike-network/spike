@@ -28,6 +28,11 @@ use tokio::net::{TcpStream, lookup_host};
 /// list prevents a hostile response from multiplying rule scans and sockets.
 pub(crate) const MAX_TCP_DIAL_CANDIDATES: usize = 32;
 
+// Resolution happens before the final DIRECT leaf sees `DialOptions`. Retain
+// one complete dial budget per address family so disabling IPv6 later does not
+// leave only half of the IPv4 candidates from a mixed A/AAAA response.
+const MAX_RESOLVED_ADDRESSES: usize = MAX_TCP_DIAL_CANDIDATES * 2;
+
 /// Shared dial options from `[General]`.
 #[derive(Debug, Clone, Copy)]
 pub struct DialOptions {
@@ -81,6 +86,7 @@ impl ResolvedAddresses {
                 addresses,
                 std::net::IpAddr::is_ipv6,
                 MAX_TCP_DIAL_CANDIDATES,
+                MAX_RESOLVED_ADDRESSES,
             )
             .into(),
         )
@@ -228,26 +234,33 @@ where
 fn interleave_address_families(
     candidates: impl IntoIterator<Item = SocketAddr>,
 ) -> Vec<SocketAddr> {
-    interleave_families_limited(candidates, SocketAddr::is_ipv6, MAX_TCP_DIAL_CANDIDATES)
+    interleave_families_limited(
+        candidates,
+        SocketAddr::is_ipv6,
+        MAX_TCP_DIAL_CANDIDATES,
+        MAX_TCP_DIAL_CANDIDATES,
+    )
 }
 
 fn interleave_families_limited<T, F>(
     values: impl IntoIterator<Item = T>,
     is_ipv6: F,
-    limit: usize,
+    family_limit: usize,
+    total_limit: usize,
 ) -> Vec<T>
 where
     T: Copy + Eq + Hash,
     F: Fn(&T) -> bool,
 {
-    if limit == 0 {
+    if family_limit == 0 || total_limit == 0 {
         return Vec::new();
     }
 
-    // Keep at most `limit` entries from either family while scanning. This
-    // preserves the resolver's first-family preference and intra-family order,
-    // without letting a long run of one family hide the other behind the cap.
-    let mut seen = HashSet::with_capacity(limit.saturating_mul(2));
+    // Keep at most `family_limit` entries from either family while scanning.
+    // This preserves the resolver's first-family preference and intra-family
+    // order without letting a long run of one family hide the other behind the
+    // final total cap.
+    let mut seen = HashSet::with_capacity(family_limit.saturating_mul(2));
     let mut ipv4 = VecDeque::new();
     let mut ipv6 = VecDeque::new();
     let mut first_is_ipv6 = None;
@@ -257,19 +270,19 @@ where
         } else {
             &mut ipv4
         };
-        if queue.len() >= limit || !seen.insert(value) {
+        if queue.len() >= family_limit || !seen.insert(value) {
             continue;
         }
         first_is_ipv6.get_or_insert_with(|| is_ipv6(&value));
         queue.push_back(value);
-        if ipv4.len() == limit && ipv6.len() == limit {
+        if ipv4.len() == family_limit && ipv6.len() == family_limit {
             break;
         }
     }
 
     let mut use_ipv6 = first_is_ipv6.unwrap_or(false);
-    let mut ordered = Vec::with_capacity(limit.min(ipv4.len() + ipv6.len()));
-    while ordered.len() < limit && (!ipv4.is_empty() || !ipv6.is_empty()) {
+    let mut ordered = Vec::with_capacity(total_limit.min(ipv4.len() + ipv6.len()));
+    while ordered.len() < total_limit && (!ipv4.is_empty() || !ipv6.is_empty()) {
         let candidate = if use_ipv6 {
             ipv6.pop_front().or_else(|| ipv4.pop_front())
         } else {
@@ -1344,7 +1357,7 @@ mod parse_tests {
     }
 
     #[test]
-    fn resolved_candidates_are_bounded_without_hiding_the_second_family() {
+    fn resolved_candidates_retain_one_dial_budget_per_family() {
         let addresses = (1..=40)
             .map(|suffix| {
                 std::net::IpAddr::V6(std::net::Ipv6Addr::new(
@@ -1358,7 +1371,7 @@ mod parse_tests {
         let resolved = ResolvedAddresses::resolved(addresses);
         let candidates = resolved.addresses().unwrap();
 
-        assert_eq!(candidates.len(), MAX_TCP_DIAL_CANDIDATES);
+        assert_eq!(candidates.len(), MAX_RESOLVED_ADDRESSES);
         assert!(
             candidates
                 .chunks_exact(2)
@@ -1372,6 +1385,15 @@ mod parse_tests {
             candidates[1],
             "192.0.2.1".parse::<std::net::IpAddr>().unwrap()
         );
+
+        let ipv4_candidates = interleave_address_families(
+            candidates
+                .iter()
+                .copied()
+                .filter(std::net::IpAddr::is_ipv4)
+                .map(|ip| SocketAddr::new(ip, 443)),
+        );
+        assert_eq!(ipv4_candidates.len(), MAX_TCP_DIAL_CANDIDATES);
     }
 
     #[tokio::test]
