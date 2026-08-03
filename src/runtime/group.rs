@@ -536,23 +536,61 @@ enum PolicyGenerationEvent {
     Selection,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeFlightOutcome {
+    Running,
+    Completed,
+    Interrupted,
+}
+
 #[derive(Debug)]
 struct ProbeFlight {
-    completed: watch::Sender<bool>,
+    outcome: watch::Sender<ProbeFlightOutcome>,
+    #[cfg(test)]
+    followers: AtomicU64,
+    #[cfg(test)]
+    follower_joined: tokio::sync::Notify,
 }
 
 impl ProbeFlight {
     fn new() -> Arc<Self> {
-        let (completed, _) = watch::channel(false);
-        Arc::new(Self { completed })
+        let (outcome, _) = watch::channel(ProbeFlightOutcome::Running);
+        Arc::new(Self {
+            outcome,
+            #[cfg(test)]
+            followers: AtomicU64::new(0),
+            #[cfg(test)]
+            follower_joined: tokio::sync::Notify::new(),
+        })
     }
 
-    async fn wait(&self) {
-        let mut completed = self.completed.subscribe();
-        while !*completed.borrow_and_update() {
-            if completed.changed().await.is_err() {
+    async fn wait(&self) -> ProbeFlightOutcome {
+        let mut outcome = self.outcome.subscribe();
+        loop {
+            let current = *outcome.borrow_and_update();
+            if current != ProbeFlightOutcome::Running {
+                return current;
+            }
+            if outcome.changed().await.is_err() {
+                return ProbeFlightOutcome::Interrupted;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn record_follower(&self) {
+        self.followers.fetch_add(1, Ordering::SeqCst);
+        self.follower_joined.notify_waiters();
+    }
+
+    #[cfg(test)]
+    async fn wait_for_followers(&self, expected: u64) {
+        while self.followers.load(Ordering::SeqCst) < expected {
+            let joined = self.follower_joined.notified();
+            if self.followers.load(Ordering::SeqCst) >= expected {
                 break;
             }
+            joined.await;
         }
     }
 }
@@ -561,6 +599,13 @@ struct ProbeFlightGuard {
     engine: Arc<PolicyEngine>,
     group_key: String,
     flight: Arc<ProbeFlight>,
+    outcome: ProbeFlightOutcome,
+}
+
+impl ProbeFlightGuard {
+    fn complete(&mut self) {
+        self.outcome = ProbeFlightOutcome::Completed;
+    }
 }
 
 impl Drop for ProbeFlightGuard {
@@ -577,7 +622,7 @@ impl Drop for ProbeFlightGuard {
             flights.remove(&self.group_key);
         }
         drop(flights);
-        self.flight.completed.send_replace(true);
+        self.flight.outcome.send_replace(self.outcome);
     }
 }
 
@@ -2725,16 +2770,16 @@ impl PolicyEngine {
         if !should {
             return;
         }
-        let ProbeFlightRole::Leader(flight_guard) = self.begin_probe_flight(&group.name) else {
+        let ProbeFlightRole::Leader(mut flight_guard) = self.begin_probe_flight(&group.name) else {
             return;
         };
         let engine = Arc::clone(self);
         let group = group.clone();
         tokio::spawn(async move {
-            let _flight_guard = flight_guard;
             if engine.group_probe_due(&group).await {
                 engine.run_probe_batch(&group, resolver).await;
             }
+            flight_guard.complete();
         });
     }
 
@@ -2745,6 +2790,8 @@ impl PolicyEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(flight) = flights.get(&group_key) {
+            #[cfg(test)]
+            flight.record_follower();
             return ProbeFlightRole::Follower(Arc::clone(flight));
         }
 
@@ -2754,6 +2801,7 @@ impl PolicyEngine {
             engine: Arc::clone(self),
             group_key,
             flight,
+            outcome: ProbeFlightOutcome::Interrupted,
         })
     }
 
@@ -2779,14 +2827,18 @@ impl PolicyEngine {
                 return;
             }
             match self.begin_probe_flight(&group.name) {
-                ProbeFlightRole::Leader(flight_guard) => {
-                    let _flight_guard = flight_guard;
+                ProbeFlightRole::Leader(mut flight_guard) => {
                     if self.group_probe_due(group).await {
                         self.run_probe_batch(group, resolver).await;
                     }
+                    flight_guard.complete();
                     return;
                 }
-                ProbeFlightRole::Follower(flight) => flight.wait().await,
+                ProbeFlightRole::Follower(flight) => {
+                    if flight.wait().await == ProbeFlightOutcome::Completed {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -3563,6 +3615,51 @@ mod tests {
             assert_eq!(resolved.leaf_name, "REJECT");
         }
         assert!(engine.state.read().await.last_eval.contains_key("Auto"));
+    }
+
+    #[tokio::test]
+    async fn zero_interval_evaluate_followers_share_the_completed_probe_batch() {
+        const FOLLOWERS: usize = 16;
+        let engine = engine_from_profile(
+            "[Proxy Group]\nAuto = url-test, REJECT, interval=0, evaluate-before-use=true\n",
+        );
+        let hook = install_probe_batch_hook(&engine);
+        let leader = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.resolve_udp_leaf("Auto", "leader.test").await })
+        };
+        wait_for_probe_starts(&hook, 1).await;
+        let flight = engine
+            .probe_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&policy_identity_key("Auto"))
+            .cloned()
+            .expect("leader probe flight");
+
+        let mut followers = Vec::new();
+        for index in 0..FOLLOWERS {
+            let engine = Arc::clone(&engine);
+            followers.push(tokio::spawn(async move {
+                engine
+                    .resolve_udp_leaf("auto", &format!("follower-{index}.test"))
+                    .await
+            }));
+        }
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            flight.wait_for_followers(FOLLOWERS as u64),
+        )
+        .await
+        .expect("evaluate followers did not join the leader flight");
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+
+        hook.release();
+        assert_eq!(leader.await.unwrap().unwrap().leaf_name, "REJECT");
+        for follower in followers {
+            assert_eq!(follower.await.unwrap().unwrap().leaf_name, "REJECT");
+        }
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
