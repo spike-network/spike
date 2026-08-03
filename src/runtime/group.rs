@@ -226,6 +226,9 @@ impl PolicyEngine {
 
     pub async fn current_selection(&self, group: &str) -> Option<String> {
         let g = self.table.find_group(group)?;
+        if g.kind == GroupKind::Fallback {
+            return self.fallback_order(g).await.into_iter().next();
+        }
         let st = self.state.read().await;
         match g.kind {
             GroupKind::Select | GroupKind::Other => st
@@ -2392,6 +2395,24 @@ mod tests {
         let i1 = sticky_index("example.com", 3);
         let i2 = sticky_index("example.com", 3);
         assert_eq!(i1, i2);
+    }
+
+    #[tokio::test]
+    async fn fallback_current_selection_tracks_first_alive_member() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Home = fallback, A, B
+"#,
+        );
+
+        assert_eq!(engine.current_selection("Home").await.as_deref(), Some("A"));
+        engine.mark_dead("Home", "A").await;
+        engine.mark_alive("Home", "B", Some(12)).await;
+        assert_eq!(engine.current_selection("Home").await.as_deref(), Some("B"));
     }
 
     #[test]
