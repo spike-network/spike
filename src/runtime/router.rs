@@ -1004,8 +1004,8 @@ fn normalize_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn needs_resolve(rules: &[CompiledMatchRule]) -> bool {
-    rules.iter().any(|compiled| match &compiled.matcher {
+fn rule_needs_resolve(rule: &MatchRule) -> bool {
+    match rule {
         MatchRule::IpCidr { no_resolve, .. } => !no_resolve,
         MatchRule::GeoIp { no_resolve, .. } => !no_resolve,
         MatchRule::IpAsn { no_resolve, .. } => !no_resolve,
@@ -1014,7 +1014,7 @@ fn needs_resolve(rules: &[CompiledMatchRule]) -> bool {
         }
         MatchRule::Not { child, .. } => cond_need_resolve(child),
         _ => false,
-    })
+    }
 }
 
 fn conds_need_resolve(cs: &[MatchCond]) -> bool {
@@ -1202,24 +1202,30 @@ impl Router {
             meta.ip = host_cmp.parse().ok();
         }
 
-        let mut dns_failed = false;
-        if meta.ip.is_none()
-            && needs_resolve(&self.rules)
-            && let Some(dns) = dns
-        {
-            match dns.resolve_one(&host_cmp).await {
-                Some(ip) => meta.ip = Some(ip),
-                None => {
-                    dns_failed = true;
-                    meta.dns_failed = true;
+        // Resolve lazily: only when a rule that needs a resolved IP is reached
+        // and no earlier rule matched, so domain-rule hits skip DNS entirely.
+        let mut resolve_attempted = meta.ip.is_some();
+        for (idx, compiled) in self.rules.iter().enumerate() {
+            if !resolve_attempted && rule_needs_resolve(&compiled.matcher) {
+                resolve_attempted = true;
+                if let Some(dns) = dns {
+                    match dns.resolve_one(&host_cmp).await {
+                        Some(ip) => meta.ip = Some(ip),
+                        None => meta.dns_failed = true,
+                    }
                 }
             }
+            let ctx = MatchCtx {
+                meta,
+                geoip,
+                scripts: &self.scripts,
+                ip: meta.ip,
+            };
+            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled) {
+                return detail;
+            }
         }
-        if dns_failed {
-            meta.dns_failed = true;
-        }
-
-        self.match_detail(meta, geoip)
+        Self::default_detail(meta.ip)
     }
 
     /// Full match with pre-built meta (preferred by inbound).
@@ -1242,40 +1248,51 @@ impl Router {
         };
 
         for (idx, compiled) in self.rules.iter().enumerate() {
-            let rule = &compiled.matcher;
-            if ctx.rule(rule) {
-                let policy = match rule {
-                    MatchRule::Domain { policy, .. }
-                    | MatchRule::DomainSuffix { policy, .. }
-                    | MatchRule::DomainKeyword { policy, .. }
-                    | MatchRule::IpCidr { policy, .. }
-                    | MatchRule::GeoIp { policy, .. }
-                    | MatchRule::IpAsn { policy, .. }
-                    | MatchRule::UserAgent { policy, .. }
-                    | MatchRule::UrlRegex { policy, .. }
-                    | MatchRule::ProcessName { policy, .. }
-                    | MatchRule::ProcessPath { policy, .. }
-                    | MatchRule::SrcIp { policy, .. }
-                    | MatchRule::InPort { policy, .. }
-                    | MatchRule::DestPort { policy, .. }
-                    | MatchRule::Protocol { policy, .. }
-                    | MatchRule::Subnet { policy, .. }
-                    | MatchRule::Script { policy, .. }
-                    | MatchRule::And { policy, .. }
-                    | MatchRule::Or { policy, .. }
-                    | MatchRule::Not { policy, .. }
-                    | MatchRule::Final { policy, .. } => policy.clone(),
-                    MatchRule::Skip => continue,
-                };
-                return MatchDetail {
-                    policy,
-                    rule_index: Some(idx),
-                    rule_type: rule_type_name(rule).into(),
-                    rule_value: compiled.value.clone(),
-                    resolved_ip: ip.map(|i| i.to_string()),
-                };
+            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled) {
+                return detail;
             }
         }
+        Self::default_detail(ip)
+    }
+
+    fn eval_rule(ctx: &MatchCtx, idx: usize, compiled: &CompiledMatchRule) -> Option<MatchDetail> {
+        let rule = &compiled.matcher;
+        if !ctx.rule(rule) {
+            return None;
+        }
+        let policy = match rule {
+            MatchRule::Domain { policy, .. }
+            | MatchRule::DomainSuffix { policy, .. }
+            | MatchRule::DomainKeyword { policy, .. }
+            | MatchRule::IpCidr { policy, .. }
+            | MatchRule::GeoIp { policy, .. }
+            | MatchRule::IpAsn { policy, .. }
+            | MatchRule::UserAgent { policy, .. }
+            | MatchRule::UrlRegex { policy, .. }
+            | MatchRule::ProcessName { policy, .. }
+            | MatchRule::ProcessPath { policy, .. }
+            | MatchRule::SrcIp { policy, .. }
+            | MatchRule::InPort { policy, .. }
+            | MatchRule::DestPort { policy, .. }
+            | MatchRule::Protocol { policy, .. }
+            | MatchRule::Subnet { policy, .. }
+            | MatchRule::Script { policy, .. }
+            | MatchRule::And { policy, .. }
+            | MatchRule::Or { policy, .. }
+            | MatchRule::Not { policy, .. }
+            | MatchRule::Final { policy, .. } => policy.clone(),
+            MatchRule::Skip => return None,
+        };
+        Some(MatchDetail {
+            policy,
+            rule_index: Some(idx),
+            rule_type: rule_type_name(rule).into(),
+            rule_value: compiled.value.clone(),
+            resolved_ip: ctx.ip.map(|i| i.to_string()),
+        })
+    }
+
+    fn default_detail(ip: Option<IpAddr>) -> MatchDetail {
         MatchDetail {
             policy: "DIRECT".into(),
             rule_index: None,
