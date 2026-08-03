@@ -285,6 +285,10 @@ fn text_logging_remains_the_default_compatible_format() {
     let logs = runtime.finish();
     assert!(logs.contains("HTTP request"), "{logs}");
     assert!(
+        !logs.contains('\u{1b}'),
+        "text logs must not contain ANSI: {logs}"
+    );
+    assert!(
         logs.lines()
             .any(|line| serde_json::from_str::<Value>(line).is_err())
     );

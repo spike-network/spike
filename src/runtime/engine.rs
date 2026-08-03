@@ -228,7 +228,11 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             let _ = tracing_subscriber::registry()
                 .with(filter)
                 .with(RuntimeEventLayer::new(Arc::clone(&events)))
-                .with(tracing_subscriber::fmt::layer().with_target(false))
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_target(false),
+                )
                 .try_init();
         }
         LogFormat::Json => {
