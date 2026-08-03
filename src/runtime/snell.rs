@@ -147,6 +147,27 @@ fn make_v4_padding(payload_cipher: &[u8], padding_length: usize) -> Vec<u8> {
     make_v4_bit_count_padding(padding_length, target_ones)
 }
 
+async fn read_exact_or_clean_eof<R>(reader: &mut R, buf: &mut [u8], stage: &str) -> io::Result<bool>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut offset = 0;
+    while offset < buf.len() {
+        let read = reader.read(&mut buf[offset..]).await?;
+        if read == 0 {
+            if offset == 0 {
+                return Ok(false);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("snell truncated {stage}"),
+            ));
+        }
+        offset += read;
+    }
+    Ok(true)
+}
+
 /// Dial Snell and open a TCP tunnel to target.
 ///
 /// `reuse=true` selects Snell's ConnectV2 command. Each dial currently uses a
@@ -209,13 +230,17 @@ impl SnellReader {
     async fn read_frame(&mut self) -> Result<Vec<u8>> {
         if self.aead.is_none() {
             let mut salt = [0u8; SALT_SIZE];
-            self.raw.read_exact(&mut salt).await?;
+            if !read_exact_or_clean_eof(&mut self.raw, &mut salt, "server salt").await? {
+                return Ok(Vec::new());
+            }
             let key = snell_kdf(&self.psk, &salt)?;
             self.aead = Some(aead(&key)?);
         }
         let cipher = self.aead.as_ref().context("snell reader not ready")?;
         let mut header_cipher = vec![0u8; HEADER_CIPHER];
-        self.raw.read_exact(&mut header_cipher).await?;
+        if !read_exact_or_clean_eof(&mut self.raw, &mut header_cipher, "frame header").await? {
+            return Ok(Vec::new());
+        }
         let header = cipher
             .decrypt(Nonce::from_slice(&self.nonce), header_cipher.as_ref())
             .map_err(|error| anyhow::anyhow!("snell open header: {error}"))?;
@@ -237,7 +262,10 @@ impl SnellReader {
         }
 
         let mut frame = vec![0u8; padding_len + payload_len + 16];
-        self.raw.read_exact(&mut frame).await?;
+        self.raw
+            .read_exact(&mut frame)
+            .await
+            .context("snell read frame body")?;
         let (padding, payload_cipher) = frame.split_at_mut(padding_len);
         if padding_len > 0 {
             swap_padding(padding, payload_cipher);
@@ -661,6 +689,97 @@ mod tests {
         let mut response = [0u8; 2];
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"OK");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_transport_eof_after_reply_is_stream_eof() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut cipher = None;
+            let mut nonce = [0u8; NONCE_SIZE];
+            let connect =
+                read_client_frame(&mut server, b"test-psk", &mut cipher, &mut nonce).await;
+            assert_eq!(connect[0], 0x01);
+            assert_eq!(connect[1], CMD_CONNECT);
+            server
+                .write_all(&server_reply_frame(b"test-psk", &[RESP_TUNNEL, b'O', b'K']))
+                .await
+                .unwrap();
+        });
+
+        let mut stream = dial_snell_over(
+            AnyStream::new(client),
+            "test-psk",
+            false,
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+
+        assert_eq!(&response, b"OK");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transport_eof_before_reply_is_error() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut cipher = None;
+            let mut nonce = [0u8; NONCE_SIZE];
+            let connect =
+                read_client_frame(&mut server, b"test-psk", &mut cipher, &mut nonce).await;
+            assert_eq!(connect[0], 0x01);
+            assert_eq!(connect[1], CMD_CONNECT);
+        });
+
+        let mut stream = dial_snell_over(
+            AnyStream::new(client),
+            "test-psk",
+            false,
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        let error = stream.read_u8().await.unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(error.to_string().contains("snell closed before reply"));
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_frame_header_is_error() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut cipher = None;
+            let mut nonce = [0u8; NONCE_SIZE];
+            let connect =
+                read_client_frame(&mut server, b"test-psk", &mut cipher, &mut nonce).await;
+            assert_eq!(connect[0], 0x01);
+            assert_eq!(connect[1], CMD_CONNECT);
+
+            let reply = server_reply_frame(b"test-psk", &[RESP_TUNNEL, b'O', b'K']);
+            server.write_all(&reply[..SALT_SIZE + 5]).await.unwrap();
+        });
+
+        let mut stream = dial_snell_over(
+            AnyStream::new(client),
+            "test-psk",
+            false,
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        let error = stream.read_u8().await.unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("snell truncated frame header"));
         server_task.await.unwrap();
     }
 }
