@@ -13,6 +13,7 @@ use rand::RngCore;
 use sha2::Sha256;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -25,6 +26,7 @@ const ADDR_IPV6: u8 = 0x03;
 const SEC_AES128_GCM: u8 = 0x03;
 const SEC_CHACHA20: u8 = 0x04;
 const OPT_S: u8 = 0x01; // standard format
+const MAX_BODY_PLAINTEXT: usize = 0x3fff - 16;
 
 const KDF_SALT: &[u8] = b"VMess AEAD KDF";
 
@@ -398,12 +400,18 @@ async fn dial_vmess_over_cmd(
         read_count: 0,
         read_buf: Vec::new(),
         read_pos: 0,
+        read_waker: None,
+        write_waker: None,
+        pending_frame: None,
+        write_poison: None,
+        read_poison: None,
+        shutdown_state: ShutdownState::Open,
     }))
 }
 
 /// Incremental read state for the VMess response stream. Reading is driven
 /// purely by poll_read so the tokio::io::split lock is never held while
-/// waiting for the server (block_in_place + split deadlocks the write side).
+/// waiting for the server, which would deadlock the write side.
 enum ReadState {
     /// AEAD response header length (18 bytes).
     RespLen { buf: [u8; 18], filled: usize },
@@ -415,6 +423,67 @@ enum ReadState {
     ChunkBody { buf: Vec<u8>, filled: usize },
     /// Zero-length chunk received (clean end-of-stream).
     Eof,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingFrameKind {
+    Data,
+    Eof,
+}
+
+struct PendingFrame {
+    wire: Vec<u8>,
+    offset: usize,
+    kind: PendingFrameKind,
+}
+
+#[derive(Clone)]
+struct StoredIoError {
+    kind: io::ErrorKind,
+    message: String,
+}
+
+impl StoredIoError {
+    fn from_error(error: &io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+
+    fn to_error(&self) -> io::Error {
+        io::Error::new(self.kind, self.message.clone())
+    }
+}
+
+struct CombinedIoWake {
+    read: Option<std::task::Waker>,
+    write: Option<std::task::Waker>,
+}
+
+impl std::task::Wake for CombinedIoWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(waker) = &self.read {
+            waker.wake_by_ref();
+        }
+        if let Some(waker) = &self.write {
+            waker.wake_by_ref();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownState {
+    Open,
+    DrainData,
+    WriteEof,
+    Flush,
+    Shutdown,
+    Done,
 }
 
 struct VmessStream {
@@ -431,6 +500,12 @@ struct VmessStream {
     read_count: u16,
     read_buf: Vec<u8>,
     read_pos: usize,
+    read_waker: Option<std::task::Waker>,
+    write_waker: Option<std::task::Waker>,
+    pending_frame: Option<PendingFrame>,
+    write_poison: Option<StoredIoError>,
+    read_poison: Option<StoredIoError>,
+    shutdown_state: ShutdownState,
 }
 
 impl VmessStream {
@@ -441,29 +516,133 @@ impl VmessStream {
         n
     }
 
-    async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+    fn encode_frame(&mut self, data: &[u8], kind: PendingFrameKind) -> io::Result<PendingFrame> {
         let nonce = Self::aead_nonce(self.write_count, &self.req_iv);
-        self.write_count = self.write_count.wrapping_add(1);
         let ct = match self.security {
             VmessSecurity::Aes128Gcm => {
-                let aead =
-                    Aes128Gcm::new_from_slice(&self.req_key).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let aead = Aes128Gcm::new_from_slice(&self.req_key).map_err(io::Error::other)?;
                 aead.encrypt(Nonce::from_slice(&nonce), data)
-                    .map_err(|e| anyhow::anyhow!("vmess seal: {e}"))?
+                    .map_err(|e| io::Error::other(format!("vmess seal: {e}")))?
             }
             VmessSecurity::Chacha20Poly1305 => {
                 let key32 = chacha_key(&self.req_key);
-                let aead =
-                    ChaCha20Poly1305::new_from_slice(&key32).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let aead = ChaCha20Poly1305::new_from_slice(&key32).map_err(io::Error::other)?;
                 aead.encrypt(Nonce::from_slice(&nonce), data)
-                    .map_err(|e| anyhow::anyhow!("vmess seal: {e}"))?
+                    .map_err(|e| io::Error::other(format!("vmess seal: {e}")))?
             }
         };
-        let mut frame = Vec::with_capacity(2 + ct.len());
-        frame.extend_from_slice(&(ct.len() as u16).to_be_bytes());
-        frame.extend_from_slice(&ct);
-        self.inner.write_all(&frame).await?;
-        Ok(())
+        self.write_count = self.write_count.wrapping_add(1);
+        let mut wire = Vec::with_capacity(2 + ct.len());
+        wire.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&ct);
+        Ok(PendingFrame {
+            wire,
+            offset: 0,
+            kind,
+        })
+    }
+
+    fn register_read_waker(&mut self, waker: &std::task::Waker) {
+        if self
+            .read_waker
+            .as_ref()
+            .is_none_or(|current| !current.will_wake(waker))
+        {
+            self.read_waker = Some(waker.clone());
+        }
+    }
+
+    fn register_write_waker(&mut self, waker: &std::task::Waker) {
+        if self
+            .write_waker
+            .as_ref()
+            .is_none_or(|current| !current.will_wake(waker))
+        {
+            self.write_waker = Some(waker.clone());
+        }
+    }
+
+    fn combined_waker(&self) -> std::task::Waker {
+        std::task::Waker::from(Arc::new(CombinedIoWake {
+            read: self.read_waker.clone(),
+            write: self.write_waker.clone(),
+        }))
+    }
+
+    fn wake_read(&mut self) {
+        if let Some(waker) = self.read_waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn wake_write(&mut self) {
+        if let Some(waker) = self.write_waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn poison_write(&mut self, error: io::Error) -> io::Error {
+        self.pending_frame = None;
+        self.write_poison = Some(StoredIoError::from_error(&error));
+        self.wake_read();
+        self.wake_write();
+        error
+    }
+
+    fn poisoned_error(&self) -> Option<io::Error> {
+        self.write_poison.as_ref().map(StoredIoError::to_error)
+    }
+
+    fn finish_pending_frame(&mut self) {
+        let Some(pending) = self.pending_frame.take() else {
+            return;
+        };
+        if pending.kind == PendingFrameKind::Eof && self.shutdown_state == ShutdownState::WriteEof {
+            self.shutdown_state = ShutdownState::Flush;
+        }
+    }
+
+    fn poll_pending_frame(&mut self) -> Poll<io::Result<()>> {
+        let combined_waker = self.combined_waker();
+        let Some(pending) = self.pending_frame.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let mut inner_cx = TaskContext::from_waker(&combined_waker);
+        while pending.offset < pending.wire.len() {
+            match Pin::new(&mut self.inner)
+                .poll_write(&mut inner_cx, &pending.wire[pending.offset..])
+            {
+                Poll::Ready(Ok(0)) => {
+                    let error = io::Error::new(io::ErrorKind::WriteZero, "vmess write zero");
+                    return Poll::Ready(Err(self.poison_write(error)));
+                }
+                Poll::Ready(Ok(written)) => pending.offset += written,
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(self.poison_write(error)));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.finish_pending_frame();
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_inner_flush(&mut self) -> Poll<io::Result<()>> {
+        let combined_waker = self.combined_waker();
+        let mut inner_cx = TaskContext::from_waker(&combined_waker);
+        match Pin::new(&mut self.inner).poll_flush(&mut inner_cx) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(self.poison_write(error))),
+            other => other,
+        }
+    }
+
+    fn poll_inner_shutdown(&mut self) -> Poll<io::Result<()>> {
+        let combined_waker = self.combined_waker();
+        let mut inner_cx = TaskContext::from_waker(&combined_waker);
+        match Pin::new(&mut self.inner).poll_shutdown(&mut inner_cx) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(self.poison_write(error))),
+            other => other,
+        }
     }
 
     /// Fill `dst` from the inner stream without blocking. Always accounts for
@@ -497,12 +676,14 @@ impl VmessStream {
     /// the inner stream needs more data (caller returns Pending and retries
     /// on wake). Never blocks: the tokio::io::split lock must not be held
     /// while waiting on the server, or the write side starves.
-    fn advance_read(&mut self, cx: &mut TaskContext<'_>) -> io::Result<Option<Vec<u8>>> {
+    fn advance_read(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let combined_waker = self.combined_waker();
+        let mut inner_cx = TaskContext::from_waker(&combined_waker);
         loop {
             match &mut self.read_state {
                 ReadState::RespLen { buf, filled } => {
-                    match Self::poll_fill(cx, &mut self.inner, buf, filled) {
-                        Poll::Ready(Ok(())) if *filled < 18 => return Ok(None),
+                    match Self::poll_fill(&mut inner_cx, &mut self.inner, buf, filled) {
+                        Poll::Ready(Ok(())) if *filled < 18 => {}
                         Poll::Ready(Ok(())) => {
                             let rlen_key = kdf16(&self.resp_key, &[b"AEAD Resp Header Len Key"]);
                             let rlen_iv = kdf12(&self.resp_iv, &[b"AEAD Resp Header Len IV"]);
@@ -527,8 +708,8 @@ impl VmessStream {
                     }
                 }
                 ReadState::RespPayload { buf, filled } => {
-                    match Self::poll_fill(cx, &mut self.inner, buf, filled) {
-                        Poll::Ready(Ok(())) if *filled < buf.len() => return Ok(None),
+                    match Self::poll_fill(&mut inner_cx, &mut self.inner, buf, filled) {
+                        Poll::Ready(Ok(())) if *filled < buf.len() => {}
                         Poll::Ready(Ok(())) => {
                             let rh_key = kdf16(&self.resp_key, &[b"AEAD Resp Header Key"]);
                             let rh_iv = kdf12(&self.resp_iv, &[b"AEAD Resp Header IV"]);
@@ -552,8 +733,8 @@ impl VmessStream {
                     }
                 }
                 ReadState::ChunkLen { buf, filled } => {
-                    match Self::poll_fill(cx, &mut self.inner, buf, filled) {
-                        Poll::Ready(Ok(())) if *filled < 2 => return Ok(None),
+                    match Self::poll_fill(&mut inner_cx, &mut self.inner, buf, filled) {
+                        Poll::Ready(Ok(())) if *filled < 2 => {}
                         Poll::Ready(Ok(())) => {
                             let len = u16::from_be_bytes(*buf) as usize;
                             if len == 0 {
@@ -575,11 +756,10 @@ impl VmessStream {
                     }
                 }
                 ReadState::ChunkBody { buf, filled } => {
-                    match Self::poll_fill(cx, &mut self.inner, buf, filled) {
-                        Poll::Ready(Ok(())) if *filled < buf.len() => return Ok(None),
+                    match Self::poll_fill(&mut inner_cx, &mut self.inner, buf, filled) {
+                        Poll::Ready(Ok(())) if *filled < buf.len() => {}
                         Poll::Ready(Ok(())) => {
                             let nonce = Self::aead_nonce(self.read_count, &self.resp_iv);
-                            self.read_count = self.read_count.wrapping_add(1);
                             let pt = match self.security {
                                 VmessSecurity::Aes128Gcm => {
                                     let aead = Aes128Gcm::new_from_slice(&self.resp_key)
@@ -595,9 +775,14 @@ impl VmessStream {
                                         .map_err(|e| io::Error::other(format!("vmess open: {e}")))?
                                 }
                             };
-                            self.read_state = ReadState::ChunkLen {
-                                buf: [0u8; 2],
-                                filled: 0,
+                            self.read_count = self.read_count.wrapping_add(1);
+                            self.read_state = if pt.is_empty() {
+                                ReadState::Eof
+                            } else {
+                                ReadState::ChunkLen {
+                                    buf: [0u8; 2],
+                                    filled: 0,
+                                }
                             };
                             return Ok(Some(pt));
                         }
@@ -609,43 +794,191 @@ impl VmessStream {
             }
         }
     }
+
+    fn poll_write_impl(&mut self, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if let Some(error) = self.poisoned_error() {
+            return Poll::Ready(Err(error));
+        }
+        if self.shutdown_state != ShutdownState::Open {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "vmess stream is shutting down",
+            )));
+        }
+        if self.pending_frame.is_some() {
+            match self.poll_pending_frame() {
+                Poll::Ready(Ok(())) => self.wake_read(),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        let accepted = buf.len().min(MAX_BODY_PLAINTEXT);
+        let pending = match self.encode_frame(&buf[..accepted], PendingFrameKind::Data) {
+            Ok(pending) => pending,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        self.pending_frame = Some(pending);
+        self.wake_read();
+        Poll::Ready(Ok(accepted))
+    }
+
+    fn poll_flush_impl(&mut self) -> Poll<io::Result<()>> {
+        if let Some(error) = self.poisoned_error() {
+            return Poll::Ready(Err(error));
+        }
+        if self.pending_frame.is_some() {
+            match self.poll_pending_frame() {
+                Poll::Ready(Ok(())) => self.wake_read(),
+                other => return other,
+            }
+        }
+        match self.poll_inner_flush() {
+            Poll::Ready(Ok(())) if self.shutdown_state == ShutdownState::Flush => {
+                self.shutdown_state = ShutdownState::Shutdown;
+                self.wake_read();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Ok(())) => {
+                self.wake_read();
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown_impl(&mut self) -> Poll<io::Result<()>> {
+        if let Some(error) = self.poisoned_error() {
+            return Poll::Ready(Err(error));
+        }
+        if self.shutdown_state == ShutdownState::Open {
+            self.shutdown_state = ShutdownState::DrainData;
+        }
+
+        loop {
+            match self.shutdown_state {
+                ShutdownState::Open => unreachable!(),
+                ShutdownState::DrainData => {
+                    if self.pending_frame.is_some() {
+                        match self.poll_pending_frame() {
+                            Poll::Ready(Ok(())) => self.wake_read(),
+                            other => return other,
+                        }
+                    }
+                    self.shutdown_state = ShutdownState::WriteEof;
+                }
+                ShutdownState::WriteEof => {
+                    if self.pending_frame.is_none() {
+                        let frame = match self.encode_frame(&[], PendingFrameKind::Eof) {
+                            Ok(frame) => frame,
+                            Err(error) => return Poll::Ready(Err(error)),
+                        };
+                        self.pending_frame = Some(frame);
+                        self.wake_read();
+                    }
+                    match self.poll_pending_frame() {
+                        Poll::Ready(Ok(())) => self.wake_read(),
+                        other => return other,
+                    }
+                }
+                ShutdownState::Flush => match self.poll_inner_flush() {
+                    Poll::Ready(Ok(())) => {
+                        self.shutdown_state = ShutdownState::Shutdown;
+                        self.wake_read();
+                    }
+                    other => return other,
+                },
+                ShutdownState::Shutdown => match self.poll_inner_shutdown() {
+                    Poll::Ready(Ok(())) => {
+                        self.shutdown_state = ShutdownState::Done;
+                        self.wake_read();
+                    }
+                    other => return other,
+                },
+                ShutdownState::Done => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    fn poll_read_impl(&mut self, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if matches!(self.read_state, ReadState::Eof) {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(error) = self.read_poison.as_ref().map(StoredIoError::to_error) {
+            return Poll::Ready(Err(error));
+        }
+        if let Some(error) = self.poisoned_error() {
+            return Poll::Ready(Err(error));
+        }
+        if self.pending_frame.is_some() {
+            match self.poll_pending_frame() {
+                Poll::Ready(Ok(())) => self.wake_write(),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => {}
+            }
+        }
+        loop {
+            if self.read_pos < self.read_buf.len() {
+                let n = std::cmp::min(buf.remaining(), self.read_buf.len() - self.read_pos);
+                buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
+                self.read_pos += n;
+                return Poll::Ready(Ok(()));
+            }
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            match self.advance_read() {
+                Ok(Some(chunk)) if chunk.is_empty() => {
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(Some(chunk)) => {
+                    self.read_buf = chunk;
+                    self.read_pos = 0;
+                }
+                Ok(None) => return Poll::Pending,
+                Err(error) => {
+                    self.read_poison = Some(StoredIoError::from_error(&error));
+                    self.wake_write();
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+    }
 }
 
 impl AsyncWrite for VmessStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
+        cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        let data = buf.to_vec();
-        match tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let mut off = 0;
-                while off < data.len() {
-                    let end = (off + 0x3fff - 16).min(data.len());
-                    this.write_chunk(&data[off..end]).await?;
-                    off = end;
-                }
-                Ok::<(), anyhow::Error>(())
-            })
-        }) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(e) => Poll::Ready(Err(io::Error::other(e))),
+        self.register_write_waker(cx.waker());
+        let result = self.poll_write_impl(buf);
+        if result.is_ready() {
+            self.write_waker = None;
         }
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        self.register_write_waker(cx.waker());
+        let result = self.poll_flush_impl();
+        if result.is_ready() {
+            self.write_waker = None;
+        }
+        result
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        // AEAD-encrypted empty chunk = EOF signal
-        let this = &mut *self;
-        let _ = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async { this.write_chunk(&[]).await })
-        });
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        self.register_write_waker(cx.waker());
+        let result = self.poll_shutdown_impl();
+        if result.is_ready() {
+            self.write_waker = None;
+        }
+        result
     }
 }
 
@@ -655,26 +988,12 @@ impl AsyncRead for VmessStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        loop {
-            if self.read_pos < self.read_buf.len() {
-                let n = std::cmp::min(buf.remaining(), self.read_buf.len() - self.read_pos);
-                buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
-                self.read_pos += n;
-                return Poll::Ready(Ok(()));
-            }
-            match self.advance_read(cx) {
-                Ok(Some(chunk)) if chunk.is_empty() => {
-                    // Zero-length chunk = VMess end-of-stream signal (clean EOF).
-                    return Poll::Ready(Ok(()));
-                }
-                Ok(Some(chunk)) => {
-                    self.read_buf = chunk;
-                    self.read_pos = 0;
-                }
-                Ok(None) => return Poll::Pending,
-                Err(e) => return Poll::Ready(Err(e)),
-            }
+        self.register_read_waker(cx.waker());
+        let result = self.poll_read_impl(buf);
+        if result.is_ready() {
+            self.read_waker = None;
         }
+        result
     }
 }
 
@@ -811,7 +1130,243 @@ fn append_addr(out: &mut Vec<u8>, host: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use std::collections::VecDeque;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::task::Waker;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
+
+    #[derive(Clone)]
+    enum WriteAction {
+        Limit(usize),
+        PendingOnce,
+        PendingForever,
+        Gate(Arc<IoGate>),
+        Error(io::ErrorKind),
+    }
+
+    struct IoGate {
+        ready: AtomicBool,
+        polls: AtomicUsize,
+        waker: Mutex<Option<Waker>>,
+    }
+
+    impl IoGate {
+        fn closed() -> Arc<Self> {
+            Arc::new(Self {
+                ready: AtomicBool::new(false),
+                polls: AtomicUsize::new(0),
+                waker: Mutex::new(None),
+            })
+        }
+
+        fn poll(&self, cx: &TaskContext<'_>) -> bool {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            if self.ready.load(Ordering::SeqCst) {
+                true
+            } else {
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                false
+            }
+        }
+
+        fn open(&self) {
+            self.ready.store(true, Ordering::SeqCst);
+            if let Some(waker) = self.waker.lock().unwrap().take() {
+                waker.wake();
+            }
+        }
+    }
+
+    struct TestIoState {
+        wire: Vec<u8>,
+        writes: VecDeque<WriteAction>,
+        flush_error: Option<io::ErrorKind>,
+        shutdown_error: Option<io::ErrorKind>,
+        flush_gate: Option<Arc<IoGate>>,
+        read_gate: Option<Arc<IoGate>>,
+        flushes: usize,
+        shutdowns: usize,
+        reads: usize,
+    }
+
+    struct TestIo {
+        state: Arc<Mutex<TestIoState>>,
+        write_polled: Arc<Notify>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for TestIo {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncRead for TestIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let gate = {
+                let mut state = self.state.lock().unwrap();
+                state.reads += 1;
+                state.read_gate.clone()
+            };
+            if gate.as_ref().is_some_and(|gate| gate.poll(cx)) {
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for TestIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.write_polled.notify_one();
+            let mut state = self.state.lock().unwrap();
+            let action = state
+                .writes
+                .pop_front()
+                .unwrap_or(WriteAction::Limit(usize::MAX));
+            match action {
+                WriteAction::Limit(limit) => {
+                    let written = buf.len().min(limit);
+                    state.wire.extend_from_slice(&buf[..written]);
+                    Poll::Ready(Ok(written))
+                }
+                WriteAction::PendingOnce => Poll::Pending,
+                WriteAction::PendingForever => {
+                    state.writes.push_front(WriteAction::PendingForever);
+                    Poll::Pending
+                }
+                WriteAction::Gate(gate) => {
+                    if gate.poll(cx) {
+                        state.wire.extend_from_slice(buf);
+                        Poll::Ready(Ok(buf.len()))
+                    } else {
+                        state.writes.push_front(WriteAction::Gate(gate));
+                        Poll::Pending
+                    }
+                }
+                WriteAction::Error(kind) => {
+                    Poll::Ready(Err(io::Error::new(kind, "test write error")))
+                }
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            let (error, gate) = {
+                let mut state = self.state.lock().unwrap();
+                state.flushes += 1;
+                (state.flush_error, state.flush_gate.clone())
+            };
+            if gate.as_ref().is_some_and(|gate| !gate.poll(cx)) {
+                return Poll::Pending;
+            }
+            match error {
+                Some(kind) => Poll::Ready(Err(io::Error::new(kind, "test flush error"))),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            let mut state = self.state.lock().unwrap();
+            state.shutdowns += 1;
+            match state.shutdown_error {
+                Some(kind) => Poll::Ready(Err(io::Error::new(kind, "test shutdown error"))),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    fn test_stream(
+        writes: impl IntoIterator<Item = WriteAction>,
+        flush_error: Option<io::ErrorKind>,
+        shutdown_error: Option<io::ErrorKind>,
+    ) -> (
+        VmessStream,
+        Arc<Mutex<TestIoState>>,
+        Arc<Notify>,
+        Arc<AtomicBool>,
+    ) {
+        let state = Arc::new(Mutex::new(TestIoState {
+            wire: Vec::new(),
+            writes: writes.into_iter().collect(),
+            flush_error,
+            shutdown_error,
+            flush_gate: None,
+            read_gate: None,
+            flushes: 0,
+            shutdowns: 0,
+            reads: 0,
+        }));
+        let write_polled = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let inner = TestIo {
+            state: Arc::clone(&state),
+            write_polled: Arc::clone(&write_polled),
+            dropped: Arc::clone(&dropped),
+        };
+        (
+            VmessStream {
+                inner: AnyStream::new(inner),
+                security: VmessSecurity::Aes128Gcm,
+                req_key: [0x11; 16],
+                req_iv: [0x22; 16],
+                resp_key: [0x33; 16],
+                resp_iv: [0x44; 16],
+                resp_header: 0,
+                read_state: ReadState::Eof,
+                write_count: 0,
+                read_count: 0,
+                read_buf: Vec::new(),
+                read_pos: 0,
+                read_waker: None,
+                write_waker: None,
+                pending_frame: None,
+                write_poison: None,
+                read_poison: None,
+                shutdown_state: ShutdownState::Open,
+            },
+            state,
+            write_polled,
+            dropped,
+        )
+    }
+
+    fn decrypt_frames(wire: &[u8]) -> Vec<Vec<u8>> {
+        let key = [0x11; 16];
+        let iv = [0x22; 16];
+        let aead = Aes128Gcm::new_from_slice(&key).unwrap();
+        let mut frames = Vec::new();
+        let mut offset = 0;
+        let mut count = 0u16;
+        while offset < wire.len() {
+            let ciphertext_len = u16::from_be_bytes([wire[offset], wire[offset + 1]]) as usize;
+            offset += 2;
+            let end = offset + ciphertext_len;
+            let nonce = VmessStream::aead_nonce(count, &iv);
+            frames.push(
+                aead.decrypt(Nonce::from_slice(&nonce), &wire[offset..end])
+                    .unwrap(),
+            );
+            count = count.wrapping_add(1);
+            offset = end;
+        }
+        frames
+    }
+
+    fn test_context() -> TaskContext<'static> {
+        TaskContext::from_waker(Waker::noop())
+    }
 
     #[test]
     fn uuid_parse() {
@@ -842,6 +1397,542 @@ mod tests {
             hex::encode(out),
             "53e9d7e1bd7bd25022b71ead07d8a596efc8a845c7888652fd684b4903dc8892"
         );
+    }
+
+    #[test]
+    fn accepted_write_is_owned_and_resumes_without_reencoding() {
+        let (mut stream, state, _, _) = test_stream(
+            [WriteAction::Limit(5), WriteAction::PendingOnce],
+            None,
+            None,
+        );
+        let payload = b"one vmess payload";
+        let mut cx = test_context();
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, payload),
+            Poll::Ready(Ok(written)) if written == payload.len()
+        ));
+        assert_eq!(stream.write_count, 1);
+        assert!(state.lock().unwrap().wire.is_empty());
+
+        assert!(Pin::new(&mut stream).poll_flush(&mut cx).is_pending());
+        assert_eq!(state.lock().unwrap().wire.len(), 5);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(stream.write_count, 1);
+        assert_eq!(
+            decrypt_frames(&state.lock().unwrap().wire),
+            vec![payload.to_vec()]
+        );
+    }
+
+    #[test]
+    fn write_cancelled_before_takeover_is_not_sent() {
+        let (mut stream, state, _, _) = test_stream([WriteAction::PendingOnce], None, None);
+        let mut cx = test_context();
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"owned"),
+            Poll::Ready(Ok(written)) if written == b"owned".len()
+        ));
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut cx, b"cancelled-before-takeover")
+                .is_pending()
+        );
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(stream.write_count, 1);
+        assert_eq!(
+            decrypt_frames(&state.lock().unwrap().wire),
+            vec![b"owned".to_vec()]
+        );
+    }
+
+    #[test]
+    fn large_write_accepts_only_one_maximum_payload() {
+        let (mut stream, state, _, _) = test_stream([], None, None);
+        let payload = vec![0x5a; MAX_BODY_PLAINTEXT + 31];
+        let mut cx = test_context();
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &payload),
+            Poll::Ready(Ok(written)) if written == MAX_BODY_PLAINTEXT
+        ));
+        assert_eq!(stream.write_count, 1);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(
+            decrypt_frames(&state.lock().unwrap().wire),
+            [payload[..MAX_BODY_PLAINTEXT].to_vec()]
+        );
+    }
+
+    #[test]
+    fn write_zero_is_reported() {
+        let (mut stream, _, _, _) = test_stream([WriteAction::Limit(0)], None, None);
+        let mut cx = test_context();
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"payload"),
+            Poll::Ready(Ok(7))
+        ));
+        let Poll::Ready(Err(error)) = Pin::new(&mut stream).poll_flush(&mut cx) else {
+            panic!("expected deferred write-zero error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[tokio::test]
+    async fn udp_writes_preserve_datagram_frame_boundaries() {
+        let (mut stream, state, _, _) = test_stream([], None, None);
+
+        stream.write_all(b"abc").await.unwrap();
+        stream.write_all(b"abcdef").await.unwrap();
+        stream.flush().await.unwrap();
+
+        assert_eq!(
+            decrypt_frames(&state.lock().unwrap().wire),
+            vec![b"abc".to_vec(), b"abcdef".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_write_all_preserves_bytes_across_frames() {
+        let (mut stream, state, _, _) = test_stream([], None, None);
+        let payload = vec![0x5a; MAX_BODY_PLAINTEXT * 2 + 31];
+
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let frames = decrypt_frames(&state.lock().unwrap().wire);
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|frame| frame.len() <= MAX_BODY_PLAINTEXT));
+        assert_eq!(frames.concat(), payload);
+    }
+
+    #[tokio::test]
+    async fn write_all_without_flush_is_drained_before_read() {
+        let (mut stream, state, _, _) = test_stream([], None, None);
+        stream.read_state = ReadState::RespLen {
+            buf: [0; 18],
+            filled: 0,
+        };
+
+        stream.write_all(b"request before response").await.unwrap();
+        let mut response = [0u8; 1];
+        let mut read_buf = ReadBuf::new(&mut response);
+        let mut cx = test_context();
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read(&mut cx, &mut read_buf)
+                .is_pending()
+        );
+
+        assert_eq!(
+            decrypt_frames(&state.lock().unwrap().wire),
+            vec![b"request before response".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_write_wakes_split_reader_to_drive_request() {
+        let gate = IoGate::closed();
+        let (mut stream, state, _, _) =
+            test_stream([WriteAction::Gate(Arc::clone(&gate))], None, None);
+        stream.read_state = ReadState::RespLen {
+            buf: [0; 18],
+            filled: 0,
+        };
+        let (mut read, mut write) = tokio::io::split(stream);
+        let reader = tokio::spawn(async move {
+            let mut response = [0u8; 1];
+            read.read(&mut response).await
+        });
+
+        tokio::time::timeout(Duration::from_millis(250), async {
+            while state.lock().unwrap().reads == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("split reader was not polled");
+
+        let payload = vec![0x5a; MAX_BODY_PLAINTEXT + 31];
+        let writer_payload = payload.clone();
+        let writer = tokio::spawn(async move { write.write_all(&writer_payload).await });
+        tokio::time::timeout(Duration::from_millis(250), async {
+            while gate.polls.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pending frame was not polled by both writer and takeover reader");
+        assert!(!writer.is_finished());
+
+        gate.open();
+        tokio::time::timeout(Duration::from_millis(250), writer)
+            .await
+            .expect("split writer was not woken after the gate opened")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(250), async {
+            while state.lock().unwrap().wire.len() < payload.len() + 36 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("split reader did not drain all accepted frames");
+
+        let frames = decrypt_frames(&state.lock().unwrap().wire);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.concat(), payload);
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn split_flush_survives_reader_takeover_then_abort() {
+        let gate = IoGate::closed();
+        let (mut stream, state, _, _) =
+            test_stream([WriteAction::Gate(Arc::clone(&gate))], None, None);
+        stream.read_state = ReadState::RespLen {
+            buf: [0; 18],
+            filled: 0,
+        };
+        let (mut read, mut write) = tokio::io::split(stream);
+        let reader = tokio::spawn(async move {
+            let mut response = [0u8; 1];
+            read.read(&mut response).await
+        });
+        tokio::time::timeout(Duration::from_millis(250), async {
+            while state.lock().unwrap().reads == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("split reader was not registered");
+
+        let payload = b"flush takeover".to_vec();
+        let writer = tokio::spawn(async move {
+            write.write_all(&payload).await?;
+            write.flush().await
+        });
+        tokio::time::timeout(Duration::from_millis(250), async {
+            while gate.polls.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader did not take over the pending flush frame");
+
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        gate.open();
+        tokio::time::timeout(Duration::from_millis(250), writer)
+            .await
+            .expect("active writer was not woken after reader cancellation")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decrypt_frames(&state.lock().unwrap().wire),
+            vec![b"flush takeover".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn split_shutdown_survives_reader_takeover() {
+        let gate = IoGate::closed();
+        let (mut stream, state, _, _) =
+            test_stream([WriteAction::Gate(Arc::clone(&gate))], None, None);
+        stream.read_state = ReadState::RespLen {
+            buf: [0; 18],
+            filled: 0,
+        };
+        let (mut read, mut write) = tokio::io::split(stream);
+        let reader = tokio::spawn(async move {
+            let mut response = [0u8; 1];
+            read.read(&mut response).await
+        });
+        tokio::time::timeout(Duration::from_millis(250), async {
+            while state.lock().unwrap().reads == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("split reader was not registered");
+
+        let writer = tokio::spawn(async move {
+            write.write_all(b"shutdown takeover").await?;
+            write.shutdown().await
+        });
+        tokio::time::timeout(Duration::from_millis(250), async {
+            while gate.polls.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader did not take over the pending shutdown frame");
+        gate.open();
+        tokio::time::timeout(Duration::from_millis(250), writer)
+            .await
+            .expect("shutdown writer was not woken")
+            .unwrap()
+            .unwrap();
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            decrypt_frames(&state.lock().unwrap().wire),
+            vec![b"shutdown takeover".to_vec(), Vec::new()]
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_like_read_poll_cannot_steal_flush_wakeup() {
+        let gate = IoGate::closed();
+        let (mut stream, state, _, _) = test_stream([], None, None);
+        stream.read_state = ReadState::RespLen {
+            buf: [0; 18],
+            filled: 0,
+        };
+        {
+            let mut state = state.lock().unwrap();
+            state.flush_gate = Some(Arc::clone(&gate));
+            state.read_gate = Some(Arc::clone(&gate));
+        }
+        let (mut read, mut write) = tokio::io::split(stream);
+        let reader = tokio::spawn(async move {
+            let mut response = [0u8; 1];
+            read.read(&mut response).await
+        });
+        tokio::time::timeout(Duration::from_millis(250), async {
+            while gate.polls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader did not enter the WS-like inner read");
+
+        let writer = tokio::spawn(async move {
+            write.write_all(b"ws-like flush").await?;
+            write.flush().await
+        });
+        tokio::time::timeout(Duration::from_millis(250), async {
+            while gate.polls.load(Ordering::SeqCst) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader did not overwrite the inner flush waiter");
+
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        gate.open();
+        tokio::time::timeout(Duration::from_millis(250), writer)
+            .await
+            .expect("combined waker did not preserve the flush waiter")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn cancelled_shutdown_eof_can_be_drained_by_read() {
+        let (mut stream, state, _, _) = test_stream([WriteAction::PendingOnce], None, None);
+        stream.read_state = ReadState::RespLen {
+            buf: [0; 18],
+            filled: 0,
+        };
+        let mut cx = test_context();
+
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
+        assert_eq!(stream.shutdown_state, ShutdownState::WriteEof);
+        assert_eq!(stream.write_count, 1);
+        assert!(
+            stream
+                .pending_frame
+                .as_ref()
+                .is_some_and(|pending| pending.kind == PendingFrameKind::Eof)
+        );
+
+        let mut response = [0u8; 1];
+        let mut read_buf = ReadBuf::new(&mut response);
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read(&mut cx, &mut read_buf)
+                .is_pending()
+        );
+        assert!(stream.pending_frame.is_none());
+        assert_eq!(stream.shutdown_state, ShutdownState::Flush);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(stream.write_count, 1);
+        assert_eq!(
+            decrypt_frames(&state.lock().unwrap().wire),
+            vec![Vec::<u8>::new()]
+        );
+    }
+
+    #[test]
+    fn aead_eof_and_read_errors_are_sticky() {
+        let (mut eof_stream, _, _, _) = test_stream([], None, None);
+        let aead = Aes128Gcm::new_from_slice(&eof_stream.resp_key).unwrap();
+        let nonce = VmessStream::aead_nonce(0, &eof_stream.resp_iv);
+        let ciphertext = aead.encrypt(Nonce::from_slice(&nonce), &[][..]).unwrap();
+        eof_stream.read_state = ReadState::ChunkBody {
+            filled: ciphertext.len(),
+            buf: ciphertext,
+        };
+        let mut cx = test_context();
+        let mut byte = [0u8; 1];
+        let mut read_buf = ReadBuf::new(&mut byte);
+        assert!(matches!(
+            Pin::new(&mut eof_stream).poll_read(&mut cx, &mut read_buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(eof_stream.read_count, 1);
+        eof_stream.write_poison = Some(StoredIoError {
+            kind: io::ErrorKind::BrokenPipe,
+            message: "later write failure".to_string(),
+        });
+        let mut read_buf = ReadBuf::new(&mut byte);
+        assert!(matches!(
+            Pin::new(&mut eof_stream).poll_read(&mut cx, &mut read_buf),
+            Poll::Ready(Ok(()))
+        ));
+
+        let (mut failed, _, _, _) = test_stream([], None, None);
+        failed.read_state = ReadState::ChunkBody {
+            buf: vec![0; 16],
+            filled: 16,
+        };
+        let mut read_buf = ReadBuf::new(&mut byte);
+        let Poll::Ready(Err(first)) = Pin::new(&mut failed).poll_read(&mut cx, &mut read_buf)
+        else {
+            panic!("expected AEAD authentication failure");
+        };
+        assert_eq!(failed.read_count, 0);
+        let mut read_buf = ReadBuf::new(&mut byte);
+        let Poll::Ready(Err(second)) = Pin::new(&mut failed).poll_read(&mut cx, &mut read_buf)
+        else {
+            panic!("expected sticky AEAD authentication failure");
+        };
+        assert_eq!(failed.read_count, 0);
+        assert_eq!(first.kind(), second.kind());
+        assert_eq!(first.to_string(), second.to_string());
+    }
+
+    #[test]
+    fn shutdown_drains_data_and_sends_eof_once() {
+        let (mut stream, state, _, _) = test_stream(
+            [WriteAction::Limit(4), WriteAction::PendingOnce],
+            None,
+            None,
+        );
+        let payload = b"pending data";
+        let mut cx = test_context();
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, payload),
+            Poll::Ready(Ok(written)) if written == payload.len()
+        ));
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(stream.write_count, 2);
+        let state = state.lock().unwrap();
+        assert_eq!(
+            decrypt_frames(&state.wire),
+            vec![payload.to_vec(), Vec::new()]
+        );
+        assert_eq!(state.flushes, 1);
+        assert_eq!(state.shutdowns, 1);
+    }
+
+    #[test]
+    fn shutdown_resumes_a_partial_eof_frame_without_reencoding() {
+        let (mut stream, state, _, _) = test_stream(
+            [WriteAction::Limit(4), WriteAction::PendingOnce],
+            None,
+            None,
+        );
+        let mut cx = test_context();
+
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
+        assert_eq!(stream.write_count, 1);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(stream.write_count, 1);
+        assert_eq!(
+            decrypt_frames(&state.lock().unwrap().wire),
+            vec![Vec::<u8>::new()]
+        );
+    }
+
+    #[test]
+    fn shutdown_propagates_write_flush_and_shutdown_errors() {
+        let mut cx = test_context();
+        let (mut write_error, _, _, _) =
+            test_stream([WriteAction::Error(io::ErrorKind::BrokenPipe)], None, None);
+        let Poll::Ready(Err(error)) = Pin::new(&mut write_error).poll_shutdown(&mut cx) else {
+            panic!("expected EOF write error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+
+        let (mut flush_error, _, _, _) =
+            test_stream([], Some(io::ErrorKind::ConnectionReset), None);
+        let Poll::Ready(Err(error)) = Pin::new(&mut flush_error).poll_shutdown(&mut cx) else {
+            panic!("expected flush error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+
+        let (mut shutdown_error, _, _, _) =
+            test_stream([], None, Some(io::ErrorKind::NotConnected));
+        let Poll::Ready(Err(error)) = Pin::new(&mut shutdown_error).poll_shutdown(&mut cx) else {
+            panic!("expected shutdown error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[tokio::test]
+    async fn permanently_pending_write_is_abortable() {
+        let (mut stream, _, write_polled, dropped) =
+            test_stream([WriteAction::PendingForever], None, None);
+        let task = tokio::spawn(async move {
+            stream.write_all(b"accepted").await?;
+            stream.flush().await
+        });
+
+        tokio::time::timeout(Duration::from_millis(250), write_polled.notified())
+            .await
+            .expect("write was not polled");
+        task.abort();
+        let error = tokio::time::timeout(Duration::from_millis(250), task)
+            .await
+            .expect("aborted write did not join")
+            .expect_err("aborted write unexpectedly completed");
+        assert!(error.is_cancelled());
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
