@@ -1317,7 +1317,13 @@ impl PolicyEngine {
                 let mut last_err = None;
                 for member in order {
                     match self
-                        .dial_inner(&member, target_host, target_port, chain.clone(), resolved_ip)
+                        .dial_inner(
+                            &member,
+                            target_host,
+                            target_port,
+                            chain.clone(),
+                            resolved_ip,
+                        )
                         .await
                     {
                         Ok(s) => {
@@ -1356,7 +1362,13 @@ impl PolicyEngine {
                 let mut last_err = None;
                 for member in order {
                     match self
-                        .dial_inner(&member, target_host, target_port, chain.clone(), resolved_ip)
+                        .dial_inner(
+                            &member,
+                            target_host,
+                            target_port,
+                            chain.clone(),
+                            resolved_ip,
+                        )
                         .await
                     {
                         Ok(s) => {
@@ -1386,7 +1398,13 @@ impl PolicyEngine {
                     .with_context(|| format!("load-balance group `{}`", group.name))?;
                 debug!(group = %group.name, %member, host = %target_host, "load-balance");
                 match self
-                    .dial_inner(&member, target_host, target_port, chain.clone(), resolved_ip)
+                    .dial_inner(
+                        &member,
+                        target_host,
+                        target_port,
+                        chain.clone(),
+                        resolved_ip,
+                    )
                     .await
                 {
                     Ok(s) => Ok(s),
@@ -1397,7 +1415,13 @@ impl PolicyEngine {
                         rest.retain(|m| !m.eq_ignore_ascii_case(&member));
                         for alt in rest {
                             if let Ok(s) = self
-                                .dial_inner(&alt, target_host, target_port, chain.clone(), resolved_ip)
+                                .dial_inner(
+                                    &alt,
+                                    target_host,
+                                    target_port,
+                                    chain.clone(),
+                                    resolved_ip,
+                                )
                                 .await
                             {
                                 return Ok(s);

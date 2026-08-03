@@ -601,6 +601,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_builtin_ruleset_references() {
+        let system = parse_rule_line("RULE-SET,SYSTEM,DIRECT").unwrap();
+        assert_eq!(system.rtype, "RULE-SET");
+        assert_eq!(system.value.as_deref(), Some("SYSTEM"));
+        assert_eq!(system.policy.as_deref(), Some("DIRECT"));
+
+        let lan = parse_rule_line("RULE-SET,lan,Private,no-resolve").unwrap();
+        assert_eq!(lan.value.as_deref(), Some("lan"));
+        assert_eq!(lan.policy.as_deref(), Some("Private"));
+        assert!(
+            lan.flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("no-resolve"))
+        );
+    }
+
+    #[test]
     fn parse_final() {
         let r = parse_rule_line("FINAL,Proxy").unwrap();
         assert_eq!(r.rtype, "FINAL");

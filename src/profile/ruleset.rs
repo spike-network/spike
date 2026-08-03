@@ -16,6 +16,65 @@ use std::path::{Path, PathBuf};
 /// Built-in ruleset names that do not map to files.
 pub const BUILTIN_RULESETS: &[&str] = &["SYSTEM", "LAN"];
 
+// Surge's published built-in ruleset snapshots. Keep these entries policy-free:
+// expansion attaches the policy and modifiers from the referencing RULE-SET.
+// Source: https://manual.nssurge.com/rule/ruleset.html
+const SYSTEM_RULESET: &[&str] = &[
+    "USER-AGENT,*com.apple.mobileme.fmip1",
+    "USER-AGENT,*WeatherFoundation*",
+    "USER-AGENT,%E5%9C%B0%E5%9B%BE*",
+    "USER-AGENT,%E8%AE%BE%E7%BD%AE*",
+    "USER-AGENT,com.apple.geod*",
+    "USER-AGENT,com.apple.Maps",
+    "USER-AGENT,FindMyFriends*",
+    "USER-AGENT,FindMyiPhone*",
+    "USER-AGENT,FMDClient*",
+    "USER-AGENT,FMFD*",
+    "USER-AGENT,fmflocatord*",
+    "USER-AGENT,geod*",
+    "USER-AGENT,locationd*",
+    "USER-AGENT,Maps*",
+    "DOMAIN,api.smoot.apple.com",
+    "DOMAIN,captive.apple.com",
+    "DOMAIN,configuration.apple.com",
+    "DOMAIN,guzzoni.apple.com",
+    "DOMAIN,smp-device-content.apple.com",
+    "DOMAIN,xp.apple.com",
+    "DOMAIN-SUFFIX,ess.apple.com",
+    "DOMAIN-SUFFIX,push-apple.com.akadns.net",
+    "DOMAIN-SUFFIX,push.apple.com",
+    "DOMAIN,aod.itunes.apple.com",
+    "DOMAIN,mesu.apple.com",
+    "DOMAIN,api.smoot.apple.cn",
+    "DOMAIN,gs-loc.apple.com",
+    "DOMAIN,mvod.itunes.apple.com",
+    "DOMAIN,streamingaudio.itunes.apple.com",
+    "DOMAIN-SUFFIX,lcdn-locator.apple.com",
+    "DOMAIN-SUFFIX,lcdn-registration.apple.com",
+    "DOMAIN-SUFFIX,ls.apple.com",
+    "PROCESS-NAME,trustd",
+];
+
+const LAN_RULESET: &[&str] = &[
+    "DOMAIN-SUFFIX,local",
+    "IP-CIDR,192.168.0.0/16",
+    "IP-CIDR,10.0.0.0/8",
+    "IP-CIDR,172.16.0.0/12",
+    "IP-CIDR,127.0.0.0/8",
+    "IP-CIDR,100.64.0.0/10",
+    "IP-CIDR6,fe80::/10",
+];
+
+fn builtin_ruleset(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    if name.eq_ignore_ascii_case("SYSTEM") {
+        Some(("SYSTEM", SYSTEM_RULESET))
+    } else if name.eq_ignore_ascii_case("LAN") {
+        Some(("LAN", LAN_RULESET))
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExpandOptions {
     /// Base directory for relative paths (profile parent by default).
@@ -172,16 +231,35 @@ fn expand_one(
     let policy = policy.unwrap();
 
     // Built-ins
-    if BUILTIN_RULESETS
-        .iter()
-        .any(|b| b.eq_ignore_ascii_case(&ref_name))
-    {
-        report.rules.push(ExpandedRule {
-            rule: rule.clone(),
-            origin: format!("builtin:{ref_name}"),
-            line: Some(line),
-            file: file.map(|p| p.to_path_buf()),
-        });
+    if let Some((builtin_name, entries)) = builtin_ruleset(&ref_name) {
+        let origin = format!("builtin:{builtin_name}");
+        for (index, body) in entries.iter().enumerate() {
+            let full = format_set_body_line(body, &policy);
+            match parse_rule_line(&full) {
+                Ok(mut sub) => {
+                    for flag in &rule.flags {
+                        if !sub.flags.iter().any(|item| item.eq_ignore_ascii_case(flag)) {
+                            sub.flags.push(flag.clone());
+                        }
+                    }
+                    report.rules.push(ExpandedRule {
+                        rule: sub,
+                        origin: origin.clone(),
+                        line: Some(index + 1),
+                        file: None,
+                    });
+                }
+                Err(message) => report.diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    message: format!(
+                        "invalid built-in RULE-SET {builtin_name} entry: {message} ({body})"
+                    ),
+                    line: Some(line),
+                    file: file.map(|path| path.to_path_buf()),
+                    section: Some("Rule".into()),
+                }),
+            }
+        }
         return;
     }
 
@@ -659,6 +737,76 @@ mod tests {
         assert!(report.rules.iter().any(|r| {
             r.rule.rtype == "DOMAIN" && r.rule.value.as_deref() == Some("example.com")
         }));
+    }
+
+    #[test]
+    fn expand_builtin_rulesets_into_runtime_rules() {
+        let profile = crate::profile::parse_str(
+            "[Rule]\nRULE-SET,lan,Private,no-resolve\nRULE-SET,SYSTEM,System\nFINAL,DIRECT\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let report = expand_profile_rules(&profile, &ExpandOptions::default());
+
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.severity != Severity::Error),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(
+            report
+                .rules
+                .iter()
+                .all(|expanded| !expanded.rule.rtype.eq_ignore_ascii_case("RULE-SET"))
+        );
+        let local = report
+            .rules
+            .iter()
+            .find(|expanded| {
+                expanded.rule.rtype == "DOMAIN-SUFFIX"
+                    && expanded.rule.value.as_deref() == Some("local")
+            })
+            .unwrap();
+        assert_eq!(local.rule.policy.as_deref(), Some("Private"));
+        assert_eq!(local.origin, "builtin:LAN");
+        assert!(
+            local
+                .rule
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("no-resolve"))
+        );
+
+        let captive = report
+            .rules
+            .iter()
+            .find(|expanded| expanded.rule.value.as_deref() == Some("captive.apple.com"))
+            .unwrap();
+        assert_eq!(captive.rule.policy.as_deref(), Some("System"));
+        assert_eq!(captive.origin, "builtin:SYSTEM");
+        assert!(report.rules.iter().any(|expanded| {
+            expanded.rule.rtype == "PROCESS-NAME"
+                && expanded.rule.value.as_deref() == Some("trustd")
+        }));
+        assert_eq!(
+            report
+                .rules
+                .iter()
+                .filter(|expanded| expanded.origin == "builtin:LAN")
+                .count(),
+            LAN_RULESET.len()
+        );
+        assert_eq!(
+            report
+                .rules
+                .iter()
+                .filter(|expanded| expanded.origin == "builtin:SYSTEM")
+                .count(),
+            SYSTEM_RULESET.len()
+        );
     }
 
     #[test]

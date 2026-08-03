@@ -343,7 +343,10 @@ pub(crate) fn idle_timeout_duration(error: &anyhow::Error) -> Option<Duration> {
 
 async fn wait_for_idle(mut signal: IdleSignal, timeout: Duration) {
     loop {
-        let deadline = signal.last_activity().max(*signal.receiver.borrow_and_update()) + timeout;
+        let deadline = signal
+            .last_activity()
+            .max(*signal.receiver.borrow_and_update())
+            + timeout;
         match tokio::time::timeout_at(deadline, signal.receiver.changed()).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => std::future::pending::<()>().await,

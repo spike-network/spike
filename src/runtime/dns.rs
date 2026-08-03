@@ -1088,10 +1088,7 @@ async fn dot_connect(addr: SocketAddr, sni: &str, skip_cert: bool) -> Result<Dot
     let connector = TlsConnector::from(config);
     let name =
         ServerName::try_from(sni.to_string()).map_err(|e| anyhow::anyhow!("DoT SNI: {e}"))?;
-    connector
-        .connect(name, tcp)
-        .await
-        .context("DoT handshake")
+    connector.connect(name, tcp).await.context("DoT handshake")
 }
 
 async fn dot_exchange(tls: &mut DotStream, query: &[u8]) -> Result<Vec<u8>> {

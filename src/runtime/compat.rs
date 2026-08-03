@@ -601,15 +601,36 @@ fn scan_rule_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
         return;
     };
     match parse_rule_line(value) {
-        Ok(rule) => push_classified(
-            findings,
-            CapabilityCategory::Rule,
-            rule.rtype.to_ascii_uppercase(),
-            rule_classification(&rule.rtype),
-            None,
-            entry.file().map(display_path),
-            Some(entry.line()),
-        ),
+        Ok(rule) => {
+            let builtin = if rule.rtype.eq_ignore_ascii_case("RULE-SET") {
+                rule.value.as_deref().and_then(|name| {
+                    if name.eq_ignore_ascii_case("LAN") {
+                        Some(classified(
+                            CapabilityStatus::Active,
+                            "built-in LAN rules expand to .local and the published IPv4/IPv6 local ranges",
+                        ))
+                    } else if name.eq_ignore_ascii_case("SYSTEM") {
+                        Some(classified(
+                            CapabilityStatus::Partial,
+                            "built-in SYSTEM rules expand to the published domain, user-agent, and process rules; explicit inbounds lack process metadata",
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            push_classified(
+                findings,
+                CapabilityCategory::Rule,
+                rule.rtype.to_ascii_uppercase(),
+                builtin.unwrap_or_else(|| rule_classification(&rule.rtype)),
+                builtin.and(rule.value),
+                entry.file().map(display_path),
+                Some(entry.line()),
+            );
+        }
         Err(error) => push_dynamic(
             findings,
             CapabilityCategory::Rule,
@@ -1039,5 +1060,27 @@ enabled = true
             .find(|finding| finding.name == "ipv6-vif")
             .unwrap();
         assert_eq!(ipv6.status, CapabilityStatus::ParseOnly);
+    }
+
+    #[test]
+    fn builtin_rulesets_report_their_runtime_limits() {
+        let profile = parse_str(
+            "[Rule]\nRULE-SET,LAN,DIRECT\nRULE-SET,SYSTEM,DIRECT\nFINAL,DIRECT\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+        let rulesets: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.name == "RULE-SET")
+            .collect();
+
+        assert_eq!(rulesets.len(), 2);
+        assert_eq!(rulesets[0].subject.as_deref(), Some("LAN"));
+        assert_eq!(rulesets[0].status, CapabilityStatus::Active);
+        assert!(rulesets[0].reason.contains("IPv4/IPv6 local ranges"));
+        assert_eq!(rulesets[1].subject.as_deref(), Some("SYSTEM"));
+        assert_eq!(rulesets[1].status, CapabilityStatus::Partial);
+        assert!(rulesets[1].reason.contains("lack process metadata"));
     }
 }

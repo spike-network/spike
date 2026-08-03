@@ -1349,6 +1349,113 @@ FINAL,DIRECT
     }
 
     #[test]
+    fn builtin_lan_ruleset_matches_local_names_and_addresses() {
+        let r = router("[Rule]\nRULE-SET,LAN,PRIVATE\nFINAL,PROXY\n");
+
+        for host in [
+            "printer.local",
+            "192.168.1.10",
+            "10.42.0.1",
+            "172.31.255.254",
+            "127.0.0.1",
+            "100.127.0.1",
+            "fe80::1",
+        ] {
+            assert_eq!(
+                r.match_policy(&RequestMeta {
+                    host: host.into(),
+                    port: 443,
+                    ..Default::default()
+                }),
+                "PRIVATE",
+                "built-in LAN ruleset did not match {host}"
+            );
+        }
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "example.com".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "PROXY"
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_lan_ruleset_resolves_domains_unless_disabled() {
+        let mut config = crate::runtime::dns::DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "router.example".into(),
+            vec!["192.168.50.1".parse().unwrap()],
+        );
+        let dns = DnsResolver::new(config);
+
+        let resolved = router("[Rule]\nRULE-SET,LAN,PRIVATE\nFINAL,PROXY\n")
+            .match_meta_async(
+                RequestMeta {
+                    host: "router.example".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                Some(dns.as_ref()),
+                None,
+            )
+            .await;
+        assert_eq!(resolved.policy, "PRIVATE");
+        assert_eq!(resolved.rule_type, "IP-CIDR");
+        assert_eq!(resolved.resolved_ip.as_deref(), Some("192.168.50.1"));
+
+        let not_resolved = router("[Rule]\nRULE-SET,LAN,PRIVATE,no-resolve\nFINAL,PROXY\n")
+            .match_meta_async(
+                RequestMeta {
+                    host: "router.example".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                Some(dns.as_ref()),
+                None,
+            )
+            .await;
+        assert_eq!(not_resolved.policy, "PROXY");
+        assert_eq!(not_resolved.resolved_ip, None);
+    }
+
+    #[test]
+    fn builtin_system_ruleset_matches_published_entries() {
+        let r = router("[Rule]\nRULE-SET,SYSTEM,SYSTEM_DIRECT\nFINAL,PROXY\n");
+
+        for meta in [
+            RequestMeta {
+                host: "captive.apple.com".into(),
+                port: 443,
+                ..Default::default()
+            },
+            RequestMeta {
+                host: "courier.push.apple.com".into(),
+                port: 5223,
+                ..Default::default()
+            },
+            RequestMeta {
+                host: "unrelated.example".into(),
+                port: 80,
+                user_agent: Some("WeatherFoundation/1.0".into()),
+                ..Default::default()
+            },
+            RequestMeta {
+                host: "unrelated.example".into(),
+                port: 443,
+                process_name: Some("trustd".into()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(r.match_policy(&meta), "SYSTEM_DIRECT");
+        }
+    }
+
+    #[test]
     fn unmatched_route_reports_the_default_action() {
         let r = router(
             r#"

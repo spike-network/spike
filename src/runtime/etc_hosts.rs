@@ -48,7 +48,9 @@ fn parse_hosts(text: &str) -> HashMap<String, Vec<IpAddr>> {
 fn snapshot() -> Arc<HashMap<String, Vec<IpAddr>>> {
     static CACHE: OnceLock<Mutex<Option<HostsCache>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     if let Some(entry) = guard.as_mut() {
         if entry.checked_at.elapsed() < RECHECK_INTERVAL {
@@ -94,7 +96,10 @@ mod tests {
         let map = parse_hosts("127.0.0.1 LocalHost alias.example. # comment\n::1 localhost\n");
         assert_eq!(
             map.get("localhost").unwrap(),
-            &vec!["127.0.0.1".parse::<IpAddr>().unwrap(), "::1".parse().unwrap()]
+            &vec![
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse().unwrap()
+            ]
         );
         assert_eq!(
             map.get("alias.example").unwrap(),
