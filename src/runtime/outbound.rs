@@ -16,11 +16,17 @@ use anyhow::{Context, Result, bail};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
+use std::hash::Hash;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, lookup_host};
+
+/// Defensive ceiling for addresses retained from one resolution and raced by
+/// one TCP dial. Real DNS responses are normally much smaller; bounding this
+/// list prevents a hostile response from multiplying rule scans and sockets.
+pub(crate) const MAX_TCP_DIAL_CANDIDATES: usize = 32;
 
 /// Shared dial options from `[General]`.
 #[derive(Debug, Clone, Copy)]
@@ -70,7 +76,14 @@ impl std::fmt::Debug for ResolvedAddresses {
 
 impl ResolvedAddresses {
     pub(crate) fn resolved(addresses: impl IntoIterator<Item = std::net::IpAddr>) -> Self {
-        Self::Resolved(addresses.into_iter().collect::<Vec<_>>().into())
+        Self::Resolved(
+            interleave_families_limited(
+                addresses,
+                std::net::IpAddr::is_ipv6,
+                MAX_TCP_DIAL_CANDIDATES,
+            )
+            .into(),
+        )
     }
 
     pub(crate) fn deferred(resolver: Arc<DnsResolver>) -> Self {
@@ -124,11 +137,12 @@ async fn tcp_connect_inner(
     let candidates = match authoritative {
         None => resolve_addresses(host, port, opts).await?,
         Some(addresses) => {
-            let candidates = addresses
-                .into_iter()
-                .filter(|ip| opts.ipv6 || ip.is_ipv4())
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect::<Vec<_>>();
+            let candidates = interleave_address_families(
+                addresses
+                    .into_iter()
+                    .filter(|ip| opts.ipv6 || ip.is_ipv4())
+                    .map(|ip| SocketAddr::new(ip, port)),
+            );
             if candidates.is_empty() {
                 bail!(
                     "configured resolution returned no usable addresses for {host}:{port} (ipv6={})",
@@ -164,7 +178,7 @@ async fn race_candidates<T, Connect, Connecting>(
     connect: Connect,
 ) -> std::io::Result<T>
 where
-    Connect: Fn(SocketAddr) -> Connecting + Copy,
+    Connect: Fn(SocketAddr) -> Connecting,
     Connecting: Future<Output = (SocketAddr, std::io::Result<T>)>,
 {
     let mut pending = interleave_address_families(candidates).into_iter();
@@ -211,26 +225,51 @@ where
     }
 }
 
-fn interleave_address_families(candidates: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    let mut seen = HashSet::new();
+fn interleave_address_families(
+    candidates: impl IntoIterator<Item = SocketAddr>,
+) -> Vec<SocketAddr> {
+    interleave_families_limited(candidates, SocketAddr::is_ipv6, MAX_TCP_DIAL_CANDIDATES)
+}
+
+fn interleave_families_limited<T, F>(
+    values: impl IntoIterator<Item = T>,
+    is_ipv6: F,
+    limit: usize,
+) -> Vec<T>
+where
+    T: Copy + Eq + Hash,
+    F: Fn(&T) -> bool,
+{
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    // Keep at most `limit` entries from either family while scanning. This
+    // preserves the resolver's first-family preference and intra-family order,
+    // without letting a long run of one family hide the other behind the cap.
+    let mut seen = HashSet::with_capacity(limit.saturating_mul(2));
     let mut ipv4 = VecDeque::new();
     let mut ipv6 = VecDeque::new();
     let mut first_is_ipv6 = None;
-    for candidate in candidates {
-        if !seen.insert(candidate) {
+    for value in values {
+        let queue = if is_ipv6(&value) {
+            &mut ipv6
+        } else {
+            &mut ipv4
+        };
+        if queue.len() >= limit || !seen.insert(value) {
             continue;
         }
-        first_is_ipv6.get_or_insert(candidate.is_ipv6());
-        if candidate.is_ipv6() {
-            ipv6.push_back(candidate);
-        } else {
-            ipv4.push_back(candidate);
+        first_is_ipv6.get_or_insert_with(|| is_ipv6(&value));
+        queue.push_back(value);
+        if ipv4.len() == limit && ipv6.len() == limit {
+            break;
         }
     }
 
     let mut use_ipv6 = first_is_ipv6.unwrap_or(false);
-    let mut ordered = Vec::with_capacity(ipv4.len() + ipv6.len());
-    while !ipv4.is_empty() || !ipv6.is_empty() {
+    let mut ordered = Vec::with_capacity(limit.min(ipv4.len() + ipv6.len()));
+    while ordered.len() < limit && (!ipv4.is_empty() || !ipv6.is_empty()) {
         let candidate = if use_ipv6 {
             ipv6.pop_front().or_else(|| ipv4.pop_front())
         } else {
@@ -257,25 +296,21 @@ pub(crate) async fn resolve_addresses(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let mut candidates: Vec<SocketAddr> = Vec::new();
+    let mut candidates = Vec::new();
     if opts.read_etc_hosts {
-        for ip in lookup_etc_hosts(host) {
-            if !opts.ipv6 && ip.is_ipv6() {
-                continue;
-            }
-            candidates.push(SocketAddr::new(ip, port));
-        }
+        candidates = interleave_address_families(
+            lookup_etc_hosts(host)
+                .into_iter()
+                .filter(|ip| opts.ipv6 || ip.is_ipv4())
+                .map(|ip| SocketAddr::new(ip, port)),
+        );
     }
     if candidates.is_empty() {
-        let addrs: Vec<SocketAddr> = lookup_host((host, port))
+        let addrs = lookup_host((host, port))
             .await
-            .with_context(|| format!("resolve {host}:{port}"))?
-            .collect();
-        candidates = if opts.ipv6 {
-            addrs
-        } else {
-            addrs.into_iter().filter(|a| a.is_ipv4()).collect()
-        };
+            .with_context(|| format!("resolve {host}:{port}"))?;
+        candidates =
+            interleave_address_families(addrs.filter(|address| opts.ipv6 || address.is_ipv4()));
     }
     if candidates.is_empty() {
         bail!("no usable addresses for {host}:{port} (ipv6={})", opts.ipv6);
@@ -1194,6 +1229,14 @@ fn base64_encode(input: &str) -> String {
 mod parse_tests {
     use super::*;
 
+    struct AttemptDrop(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for AttemptDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     #[tokio::test]
     async fn resolved_addresses_do_not_fall_back_to_system_dns() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1300,26 +1343,93 @@ mod parse_tests {
         );
     }
 
+    #[test]
+    fn resolved_candidates_are_bounded_without_hiding_the_second_family() {
+        let addresses = (1..=40)
+            .map(|suffix| {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                    0x2001, 0xdb8, 0, 0, 0, 0, 0, suffix,
+                ))
+            })
+            .chain(
+                (1..=40)
+                    .map(|suffix| std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, suffix))),
+            );
+        let resolved = ResolvedAddresses::resolved(addresses);
+        let candidates = resolved.addresses().unwrap();
+
+        assert_eq!(candidates.len(), MAX_TCP_DIAL_CANDIDATES);
+        assert!(
+            candidates
+                .chunks_exact(2)
+                .all(|pair| pair[0].is_ipv6() && pair[1].is_ipv4())
+        );
+        assert_eq!(
+            candidates[0],
+            "2001:db8::1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            candidates[1],
+            "192.0.2.1".parse::<std::net::IpAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn candidate_race_never_starts_more_than_the_limit() {
+        let candidates = (1..=64)
+            .map(|suffix| SocketAddr::new(std::net::Ipv4Addr::new(192, 0, 2, suffix).into(), 443))
+            .collect();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_count = Arc::clone(&attempts);
+
+        let error = race_candidates(candidates, move |address| {
+            attempt_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                (
+                    address,
+                    Err::<SocketAddr, _>(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "simulated refusal",
+                    )),
+                )
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_TCP_DIAL_CANDIDATES
+        );
+    }
+
     #[tokio::test]
     async fn stalled_first_family_does_not_block_the_other_family() {
         let slow = "[2001:db8::1]:443".parse().unwrap();
         let fast = "192.0.2.1:443".parse().unwrap();
         let started = std::time::Instant::now();
+        let slow_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_drops = Arc::clone(&slow_drops);
 
         let winner = tokio::time::timeout(
             Duration::from_secs(1),
-            race_candidates(vec![slow, fast], move |address| async move {
-                if address == slow {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    (
-                        address,
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "simulated stalled address",
-                        )),
-                    )
-                } else {
-                    (address, Ok(address))
+            race_candidates(vec![slow, fast], move |address| {
+                let attempt_drops = Arc::clone(&attempt_drops);
+                async move {
+                    let _drop = (address == slow).then(|| AttemptDrop(attempt_drops));
+                    if address == slow {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        (
+                            address,
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "simulated stalled address",
+                            )),
+                        )
+                    } else {
+                        (address, Ok(address))
+                    }
                 }
             }),
         )
@@ -1329,6 +1439,34 @@ mod parse_tests {
 
         assert_eq!(winner, fast);
         assert!(started.elapsed() >= HAPPY_EYEBALLS_DELAY);
+        assert_eq!(
+            slow_drops.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "returning the winner must drop the stalled connection future"
+        );
+    }
+
+    #[tokio::test]
+    async fn outer_deadline_drops_pending_connection_attempts() {
+        let address = "192.0.2.1:443".parse().unwrap();
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_drops = Arc::clone(&drops);
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(10),
+            race_candidates(vec![address], move |address| {
+                let attempt_drops = Arc::clone(&attempt_drops);
+                async move {
+                    let _drop = AttemptDrop(attempt_drops);
+                    std::future::pending::<()>().await;
+                    (address, Ok(address))
+                }
+            }),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     async fn assert_chained_protocol_starts_with_tls(outbound: Outbound) {

@@ -1544,6 +1544,38 @@ FINAL,DIRECT
         );
     }
 
+    #[tokio::test]
+    async fn route_compatibility_scan_is_bounded() {
+        let mut config = crate::runtime::dns::DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "many.example".into(),
+            (1..=64)
+                .map(|suffix| std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, suffix)))
+                .collect(),
+        );
+        let dns = DnsResolver::new(config);
+        let detail = router("[Rule]\nIP-CIDR,192.0.2.0/24,DIRECT\nFINAL,PROXY\n")
+            .match_meta_async(
+                RequestMeta {
+                    host: "many.example".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                Some(dns.as_ref()),
+                None,
+            )
+            .await;
+
+        assert_eq!(detail.policy, "DIRECT");
+        assert_eq!(
+            detail.resolved_addresses.addresses().unwrap().len(),
+            crate::runtime::outbound::MAX_TCP_DIAL_CANDIDATES
+        );
+    }
+
     #[test]
     fn builtin_system_ruleset_matches_published_entries() {
         let r = router("[Rule]\nRULE-SET,SYSTEM,SYSTEM_DIRECT\nFINAL,PROXY\n");
