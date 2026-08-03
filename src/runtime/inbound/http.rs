@@ -894,19 +894,26 @@ fn escape_html(value: &str) -> String {
 
 /// Copy one direction until EOF, then signal EOF on the write side so the
 /// peer observes a clean shutdown instead of hanging on an open connection.
+const INITIAL_RELAY_BUFFER_SIZE: usize = 8 * 1024;
+const MAX_RELAY_BUFFER_SIZE: usize = 32 * 1024;
+
 async fn copy_then_shutdown<R, W>(read: &mut R, write: &mut W) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    // 32KiB: fewer syscalls/wakeups per byte on high-throughput streams.
-    let mut buf = vec![0u8; 32 * 1024];
+    // Keep idle and low-volume connections cheap, while allowing sustained
+    // transfers to grow to the larger throughput-oriented buffer.
+    let mut buf = vec![0u8; INITIAL_RELAY_BUFFER_SIZE];
     loop {
         let n = read.read(&mut buf).await?;
         if n == 0 {
             break;
         }
         write.write_all(&buf[..n]).await?;
+        if n == buf.len() && buf.len() < MAX_RELAY_BUFFER_SIZE {
+            buf.resize((buf.len() * 2).min(MAX_RELAY_BUFFER_SIZE), 0);
+        }
     }
     write.shutdown().await
 }
@@ -1206,6 +1213,29 @@ mod tests {
         }
     }
 
+    struct BufferRecordingReader {
+        remaining: usize,
+        requested: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl AsyncRead for BufferRecordingReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.requested
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(buffer.remaining());
+            let read = self.remaining.min(buffer.remaining());
+            static ZEROES: [u8; MAX_RELAY_BUFFER_SIZE] = [0; MAX_RELAY_BUFFER_SIZE];
+            buffer.put_slice(&ZEROES[..read]);
+            self.remaining -= read;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
     #[test]
     fn rejects_ambiguous_request_framing() {
         assert!(
@@ -1376,6 +1406,45 @@ mod tests {
         relay(WrappedResettingStream, WrappedResettingStream)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_buffer_grows_only_for_sustained_full_reads() {
+        let small_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut small = BufferRecordingReader {
+            remaining: 1,
+            requested: Arc::clone(&small_requests),
+        };
+        copy_then_shutdown(&mut small, &mut tokio::io::sink())
+            .await
+            .unwrap();
+        assert_eq!(
+            *small_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            [INITIAL_RELAY_BUFFER_SIZE, INITIAL_RELAY_BUFFER_SIZE]
+        );
+
+        let large_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut large = BufferRecordingReader {
+            remaining: MAX_RELAY_BUFFER_SIZE * 2,
+            requested: Arc::clone(&large_requests),
+        };
+        copy_then_shutdown(&mut large, &mut tokio::io::sink())
+            .await
+            .unwrap();
+        let requests = large_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            &requests[..3],
+            &[
+                INITIAL_RELAY_BUFFER_SIZE,
+                INITIAL_RELAY_BUFFER_SIZE * 2,
+                MAX_RELAY_BUFFER_SIZE,
+            ]
+        );
+        assert!(requests.iter().all(|size| *size <= MAX_RELAY_BUFFER_SIZE));
     }
 
     #[test]
