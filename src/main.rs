@@ -191,6 +191,9 @@ enum Commands {
         /// Control API port override
         #[arg(long)]
         api_port: Option<u16>,
+        /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
+        #[arg(long, value_name = "USERNAME:PASSWORD")]
+        proxy_auth: Option<ProxyAuth>,
         /// Require TUN, forwarding, capability, ip, and nft gateway prerequisites
         #[arg(long)]
         gateway: bool,
@@ -983,6 +986,7 @@ fn run() -> Result<ExitCode> {
             http_port,
             socks_port,
             api_port,
+            proxy_auth,
             gateway,
             json,
         } => {
@@ -995,6 +999,7 @@ fn run() -> Result<ExitCode> {
                 http_port,
                 socks_port,
                 api_port,
+                proxy_auth,
                 gateway,
             }));
             if json {

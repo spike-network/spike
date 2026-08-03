@@ -10,7 +10,7 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::group_test_tasks::GroupTestTaskManager;
 use crate::runtime::linux_route::LinuxRouteManager;
 use crate::runtime::linux_tproxy::LinuxTproxyManager;
-use crate::runtime::listen::ListenPlan;
+use crate::runtime::listen::{ListenPlan, ListenerSecurityConfig};
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
 use crate::runtime::provider_refresh::{
     ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL, retry_backoff,
@@ -95,15 +95,15 @@ impl StartupSettings {
             .map(|(address, kind)| format!("{kind}://{address}"))
             .collect();
         data_listeners.sort();
-        let control_tcp = plan
-            .api_port
-            .map(|port| {
-                format!("{}:{port}", plan.api_host)
-                    .parse::<std::net::SocketAddr>()
-                    .map(|address| address.to_string())
-                    .context("candidate control API listen address is invalid")
-            })
-            .transpose()?;
+        let control_tcp = if plan.api_port.is_some() {
+            Some(
+                plan.api_addr()
+                    .context("candidate control API listen address is invalid")?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         Ok(Self {
             data_listeners,
             control_tcp,
@@ -127,6 +127,8 @@ impl StartupSettings {
 pub(crate) struct ReloadRuntimeConfig {
     effective: crate::runtime::EffectiveConfigOptions,
     startup: StartupSettings,
+    candidate_listener_security: ListenerSecurityConfig,
+    active_listener_security: ListenerSecurityConfig,
 }
 
 impl ReloadRuntimeConfig {
@@ -134,21 +136,26 @@ impl ReloadRuntimeConfig {
         plan: &ListenPlan,
         effective: crate::runtime::EffectiveConfigOptions,
     ) -> Result<Self> {
+        let candidate_listener_security = ListenerSecurityConfig::new(
+            effective.listen.clone(),
+            effective.mixed_port,
+            effective.http_port,
+            effective.socks_port,
+            effective.api_port,
+            effective.proxy_auth.is_some(),
+        );
+        let active_listener_security =
+            ListenerSecurityConfig::for_active_plan(plan.clone(), effective.proxy_auth.is_some());
         Ok(Self {
             effective,
             startup: StartupSettings::from_plan(plan)?,
+            candidate_listener_security,
+            active_listener_security,
         })
     }
 
     fn candidate_startup(&self, profile: &crate::profile::Profile) -> Result<StartupSettings> {
-        StartupSettings::from_plan(&ListenPlan::from_profile_and_cli(
-            profile,
-            &self.effective.listen,
-            self.effective.mixed_port,
-            self.effective.http_port,
-            self.effective.socks_port,
-            self.effective.api_port,
-        ))
+        StartupSettings::from_plan(&self.candidate_listener_security.plan(profile))
     }
 }
 
@@ -347,6 +354,10 @@ impl ControlPlane {
             &self.directories,
             SnapshotLoadOptions {
                 gateway_config: self.transparent.gateway_config.as_ref(),
+                listener_security: Some(&self.transparent.reload_config.active_listener_security),
+                candidate_listener_security: Some(
+                    &self.transparent.reload_config.candidate_listener_security,
+                ),
                 allow_stale_on_error: true,
                 force_provider_refresh: false,
                 policy_path_cache_only: true,
@@ -458,6 +469,10 @@ impl ControlPlane {
             &self.directories,
             SnapshotLoadOptions {
                 gateway_config: self.transparent.gateway_config.as_ref(),
+                listener_security: Some(&self.transparent.reload_config.active_listener_security),
+                candidate_listener_security: Some(
+                    &self.transparent.reload_config.candidate_listener_security,
+                ),
                 allow_stale_on_error: !scheduled_provider_refresh,
                 force_provider_refresh,
                 policy_path_cache_only: !scheduled_provider_refresh,
@@ -1203,6 +1218,7 @@ pub async fn load_snapshot(
     selection_store: &SelectionStore,
     directories: &crate::runtime::RuntimeDirectories,
     gateway_config: Option<&GatewayRuntimeConfig>,
+    listener_security: &ListenerSecurityConfig,
     runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<Arc<RuntimeSnapshot>> {
     load_snapshot_at_revision(
@@ -1213,6 +1229,8 @@ pub async fn load_snapshot(
         directories,
         SnapshotLoadOptions {
             gateway_config,
+            listener_security: Some(listener_security),
+            candidate_listener_security: None,
             allow_stale_on_error: true,
             force_provider_refresh: false,
             policy_path_cache_only: true,
@@ -1231,6 +1249,8 @@ pub async fn load_snapshot(
 #[derive(Clone, Copy)]
 struct SnapshotLoadOptions<'a> {
     gateway_config: Option<&'a GatewayRuntimeConfig>,
+    listener_security: Option<&'a ListenerSecurityConfig>,
+    candidate_listener_security: Option<&'a ListenerSecurityConfig>,
     allow_stale_on_error: bool,
     force_provider_refresh: bool,
     policy_path_cache_only: bool,
@@ -1264,13 +1284,26 @@ async fn load_snapshot_at_revision(
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;
 
+    let general = GeneralSettings::from_profile(&profile);
+    // Keep this gate ahead of gateway activation and the DNS hijack spawn below:
+    // an unsafe or invalid public listener must leave network/capture state untouched.
+    for listener_security in [
+        options.listener_security,
+        options.candidate_listener_security,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        listener_security
+            .validate(&profile, general.proxy_restricted_to_lan)
+            .context("validate listener security")?;
+    }
+
     let gateway = options
         .gateway_config
         .map(|config| GatewayRuntimePolicy::activate(&profile, config).map(Arc::new))
         .transpose()
         .context("activate Linux gateway policy")?;
-
-    let general = GeneralSettings::from_profile(&profile);
     let base_dir = profile_path
         .parent()
         .unwrap_or_else(|| Path::new("."))

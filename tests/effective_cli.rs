@@ -102,6 +102,36 @@ fn effective_command_reports_runtime_limit_overrides() {
 }
 
 #[test]
+fn effective_command_enforces_public_listener_security() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/fixtures/synthetic/effective-config.conf");
+    let unsafe_output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .arg("effective")
+        .arg("-f")
+        .arg(&fixture)
+        .args(["--listen", "0.0.0.0"])
+        .output()
+        .unwrap();
+    assert!(!unsafe_output.status.success());
+    assert!(
+        String::from_utf8_lossy(&unsafe_output.stderr).contains("unsafe listener configuration")
+    );
+
+    let authenticated = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .arg("effective")
+        .arg("-f")
+        .arg(fixture)
+        .args(["--listen", "0.0.0.0", "--proxy-auth", "alice:secret"])
+        .output()
+        .unwrap();
+    assert!(
+        authenticated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&authenticated.stderr)
+    );
+}
+
+#[test]
 fn effective_command_rejects_runtime_limits_outside_boundaries() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("testdata/fixtures/synthetic/effective-config.conf");

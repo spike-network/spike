@@ -56,4 +56,4 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD ["/bin/sh", "-ec", "test \"$(readlink /proc/1/exe)\" = /usr/local/bin/spike"]
 
 ENTRYPOINT ["/usr/local/bin/spike"]
-CMD ["run", "--file", "/config/profile.conf", "--listen", "0.0.0.0"]
+CMD ["run", "--file", "/config/profile.conf"]

@@ -2,6 +2,7 @@
 
 use crate::profile::{Entry, Profile};
 use crate::runtime::general::GeneralSettings;
+use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
 
 #[derive(Debug, Clone)]
@@ -25,6 +26,111 @@ pub struct ListenPlan {
     pub wifi_socks_port: Option<u16>,
     /// Optional basic auth for Wi‑Fi HTTP proxy.
     pub wifi_http_auth: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListenerSecurityReport {
+    pub unauthenticated_public_control: Option<SocketAddr>,
+    pub unrestricted_public_data: Vec<(SocketAddr, &'static str)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListenerSecurityConfig {
+    plan: ListenerSecurityPlan,
+    shared_proxy_auth: bool,
+}
+
+#[derive(Debug, Clone)]
+enum ListenerSecurityPlan {
+    Dynamic {
+        cli_host: String,
+        cli_mixed: Option<u16>,
+        cli_http: Option<u16>,
+        cli_socks: Option<u16>,
+        cli_api: Option<u16>,
+    },
+    Fixed(ListenPlan),
+}
+
+impl ListenerSecurityConfig {
+    pub fn new(
+        cli_host: String,
+        cli_mixed: Option<u16>,
+        cli_http: Option<u16>,
+        cli_socks: Option<u16>,
+        cli_api: Option<u16>,
+        shared_proxy_auth: bool,
+    ) -> Self {
+        Self {
+            plan: ListenerSecurityPlan::Dynamic {
+                cli_host,
+                cli_mixed,
+                cli_http,
+                cli_socks,
+                cli_api,
+            },
+            shared_proxy_auth,
+        }
+    }
+
+    pub fn for_active_plan(plan: ListenPlan, shared_proxy_auth: bool) -> Self {
+        Self {
+            plan: ListenerSecurityPlan::Fixed(plan),
+            shared_proxy_auth,
+        }
+    }
+
+    pub fn plan(&self, profile: &Profile) -> ListenPlan {
+        match &self.plan {
+            ListenerSecurityPlan::Dynamic {
+                cli_host,
+                cli_mixed,
+                cli_http,
+                cli_socks,
+                cli_api,
+            } => ListenPlan::from_profile_and_cli(
+                profile, cli_host, *cli_mixed, *cli_http, *cli_socks, *cli_api,
+            ),
+            ListenerSecurityPlan::Fixed(plan) => plan.clone(),
+        }
+    }
+
+    pub fn validate(&self, profile: &Profile, proxy_restricted_to_lan: bool) -> Result<()> {
+        self.plan(profile)
+            .validate_security(self.shared_proxy_auth, proxy_restricted_to_lan)
+    }
+}
+
+impl ListenerSecurityReport {
+    pub fn is_safe(&self) -> bool {
+        self.unauthenticated_public_control.is_none() && self.unrestricted_public_data.is_empty()
+    }
+
+    pub fn ensure_safe(&self) -> Result<()> {
+        let mut issues = Vec::new();
+        if let Some(address) = self.unauthenticated_public_control {
+            issues.push(format!(
+                "control API tcp://{address} is non-loopback and has no authentication; configure http-api=<password>@<host>:{} or bind the API to 127.0.0.1/[::1]",
+                address.port()
+            ));
+        }
+        if !self.unrestricted_public_data.is_empty() {
+            let listeners = self
+                .unrestricted_public_data
+                .iter()
+                .map(|(address, kind)| format!("{kind} tcp://{address}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            issues.push(format!(
+                "explicit proxy listener(s) are non-loopback without an access guard: {listeners}; use --proxy-auth USERNAME:PASSWORD, set proxy-restricted-to-lan=true, or bind them to 127.0.0.1/[::1]"
+            ));
+        }
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            bail!("unsafe listener configuration: {}", issues.join("; "))
+        }
+    }
 }
 
 impl ListenPlan {
@@ -149,7 +255,7 @@ impl ListenPlan {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut push = |host: &str, port: u16, kind: &'static str| {
-            if let Ok(a) = format!("{host}:{port}").parse::<SocketAddr>()
+            if let Ok(a) = format_host_port(host, port).parse::<SocketAddr>()
                 && seen.insert(a)
             {
                 out.push((a, kind));
@@ -177,6 +283,83 @@ impl ListenPlan {
             push("0.0.0.0", p, "wifi-socks");
         }
         out
+    }
+
+    pub fn api_addr(&self) -> Option<SocketAddr> {
+        self.api_port.and_then(|port| {
+            format_host_port(&self.api_host, port)
+                .parse::<SocketAddr>()
+                .ok()
+        })
+    }
+
+    pub fn api_authenticated(&self) -> bool {
+        self.api_password
+            .as_deref()
+            .is_some_and(|password| !password.is_empty())
+    }
+
+    pub fn security_report(
+        &self,
+        shared_proxy_auth: bool,
+        proxy_restricted_to_lan: bool,
+    ) -> ListenerSecurityReport {
+        let unauthenticated_public_control = self
+            .api_addr()
+            .filter(|address| !address.ip().is_loopback() && !self.api_authenticated());
+        let unrestricted_public_data = if shared_proxy_auth || proxy_restricted_to_lan {
+            Vec::new()
+        } else {
+            self.data_addrs()
+                .into_iter()
+                .filter(|(address, kind)| !kind.starts_with("wifi-") && !address.ip().is_loopback())
+                .collect()
+        };
+        ListenerSecurityReport {
+            unauthenticated_public_control,
+            unrestricted_public_data,
+        }
+    }
+
+    pub fn validate_security(
+        &self,
+        shared_proxy_auth: bool,
+        proxy_restricted_to_lan: bool,
+    ) -> Result<()> {
+        for (port, kind) in [
+            (self.mixed_port, "mixed"),
+            (self.http_port, "http"),
+            (self.socks_port, "socks"),
+        ] {
+            if let Some(port) = port {
+                format_host_port(&self.host, port)
+                    .parse::<SocketAddr>()
+                    .with_context(|| {
+                        format!(
+                            "invalid {kind} proxy listen address; use an IPv4 or IPv6 literal instead of {:?}",
+                            self.host
+                        )
+                    })?;
+            }
+        }
+        if self.api_port.is_some() {
+            self.api_addr().with_context(|| {
+                format!(
+                    "invalid control API listen address; use an IPv4 or IPv6 literal instead of {:?}",
+                    self.api_host
+                )
+            })?;
+        }
+        self.security_report(shared_proxy_auth, proxy_restricted_to_lan)
+            .ensure_safe()
+    }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -248,6 +431,138 @@ mod tests {
         .unwrap();
         let plan = ListenPlan::from_profile_and_cli(&p, "127.0.0.1", None, None, None, None);
         assert_eq!(plan.api_port, None);
+    }
+
+    #[test]
+    fn listener_security_classifies_ipv4_and_ipv6_loopback_and_wildcards() {
+        let profile = parse_str(
+            "[General]\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for host in ["127.0.0.1", "::1"] {
+            let plan =
+                ListenPlan::from_profile_and_cli(&profile, host, None, None, None, Some(6170));
+            assert!(plan.security_report(false, false).is_safe(), "{host}");
+        }
+
+        for host in ["0.0.0.0", "::", "192.168.1.10", "2001:db8::10"] {
+            let plan =
+                ListenPlan::from_profile_and_cli(&profile, host, None, None, None, Some(6170));
+            let report = plan.security_report(false, false);
+            assert!(report.unauthenticated_public_control.is_some(), "{host}");
+            assert_eq!(report.unrestricted_public_data.len(), 1, "{host}");
+        }
+    }
+
+    #[test]
+    fn authentication_or_lan_restriction_allows_public_data_listener() {
+        let profile = parse_str(
+            "[General]\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = ListenPlan::from_profile_and_cli(&profile, "0.0.0.0", None, None, None, None);
+        assert!(plan.validate_security(true, false).is_ok());
+        assert!(plan.validate_security(false, true).is_ok());
+        assert!(plan.validate_security(false, false).is_err());
+    }
+
+    #[test]
+    fn wifi_listener_relies_on_its_existing_lan_only_guard() {
+        let profile = parse_str(
+            "[General]\nallow-wifi-access = true\nwifi-access-http-port = 6153\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = ListenPlan::from_profile_and_cli(&profile, "127.0.0.1", None, None, None, None);
+        assert!(plan.validate_security(false, false).is_ok());
+        assert!(
+            plan.data_addrs()
+                .iter()
+                .any(|(address, kind)| *kind == "wifi-http" && address.ip().is_unspecified())
+        );
+    }
+
+    #[test]
+    fn empty_control_password_does_not_guard_public_api() {
+        let profile = parse_str(
+            "[General]\nhttp-api = @0.0.0.0:6170\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = ListenPlan::from_profile_and_cli(&profile, "127.0.0.1", None, None, None, None);
+        assert!(!plan.api_authenticated());
+        assert!(
+            plan.security_report(false, false)
+                .unauthenticated_public_control
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn active_public_listener_cannot_lose_its_reload_guard() {
+        let initial = parse_str(
+            "[General]\nhttp-listen = 0.0.0.0:6152\nproxy-restricted-to-lan = true\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let candidate = parse_str(
+            "[General]\nhttp-listen = 127.0.0.1:6152\nproxy-restricted-to-lan = false\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let active =
+            ListenPlan::from_profile_and_cli(&initial, "127.0.0.1", None, None, None, None);
+        let security = ListenerSecurityConfig::for_active_plan(active, false);
+        assert!(security.validate(&candidate, false).is_err());
+    }
+
+    #[test]
+    fn enabled_listener_with_unparseable_host_fails_validation() {
+        let profile = parse_str(
+            "[General]\nhttp-api = secret@control.example:6170\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan =
+            ListenPlan::from_profile_and_cli(&profile, "proxy.example", None, None, None, None);
+        let error = plan.validate_security(false, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid mixed proxy listen address")
+        );
+
+        let plan = ListenPlan::from_profile_and_cli(&profile, "127.0.0.1", None, None, None, None);
+        let error = plan.validate_security(false, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid control API listen address")
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! accepted by the profile whitelist and simply ignored here until wired.
 
 use crate::profile::{Entry, Profile};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 use tracing::warn;
 
@@ -721,20 +721,23 @@ impl GeneralSettings {
 
 fn is_lan_or_loopback(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                // 169.254.0.0/16 (Ipv4Addr::is_link_local needs MSRV 1.84; keep 1.75)
-                || (v4.octets()[0] == 169 && v4.octets()[1] == 254)
-                // CGNAT 100.64.0.0/10
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
-        }
+        IpAddr::V4(v4) => is_lan_or_loopback_v4(v4),
         IpAddr::V6(v6) => {
-            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 (is_unique_local needs MSRV 1.84; keep 1.75)
-            || (v6.segments()[0] & 0xffc0) == 0xfe80
-            // link-local
+            v6.to_ipv4_mapped().is_some_and(is_lan_or_loopback_v4)
+                || v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 (is_unique_local needs MSRV 1.84; keep 1.75)
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local
         }
     }
+}
+
+fn is_lan_or_loopback_v4(v4: Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_private()
+        // 169.254.0.0/16 (Ipv4Addr::is_link_local needs MSRV 1.84; keep 1.75)
+        || (v4.octets()[0] == 169 && v4.octets()[1] == 254)
+        // CGNAT 100.64.0.0/10
+        || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
 }
 
 /// True for single-label names like `router` / `nas` (no dots, not an IP).
@@ -920,7 +923,7 @@ FINAL,DIRECT
 
     #[test]
     fn proxy_restricted_to_lan() {
-        use std::net::{Ipv4Addr, SocketAddr};
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
         let p = parse_str(
             "[General]\nproxy-restricted-to-lan = true\n[Rule]\nFINAL,DIRECT\n",
             &ParseOptions {
@@ -934,9 +937,30 @@ FINAL,DIRECT
         let lan: SocketAddr = (Ipv4Addr::new(192, 168, 1, 2), 1234).into();
         let loopback: SocketAddr = (Ipv4Addr::LOCALHOST, 1234).into();
         let public: SocketAddr = (Ipv4Addr::new(8, 8, 8, 8), 1234).into();
+        let ipv6_lan: SocketAddr = ("fd00::1".parse::<Ipv6Addr>().unwrap(), 1234).into();
+        let ipv6_link_local: SocketAddr = ("fe80::1".parse::<Ipv6Addr>().unwrap(), 1234).into();
+        let ipv6_loopback: SocketAddr = (Ipv6Addr::LOCALHOST, 1234).into();
+        let ipv6_public: SocketAddr =
+            ("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap(), 1234).into();
+        let mapped_loopback: SocketAddr =
+            ("::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap(), 1234).into();
+        let mapped_lan: SocketAddr =
+            ("::ffff:192.168.1.1".parse::<Ipv6Addr>().unwrap(), 1234).into();
+        let mapped_cgnat: SocketAddr =
+            ("::ffff:100.64.0.1".parse::<Ipv6Addr>().unwrap(), 1234).into();
+        let mapped_public: SocketAddr =
+            ("::ffff:8.8.8.8".parse::<Ipv6Addr>().unwrap(), 1234).into();
         assert!(g.allow_client(lan));
         assert!(g.allow_client(loopback));
         assert!(!g.allow_client(public));
+        assert!(g.allow_client(ipv6_lan));
+        assert!(g.allow_client(ipv6_link_local));
+        assert!(g.allow_client(ipv6_loopback));
+        assert!(!g.allow_client(ipv6_public));
+        assert!(g.allow_client(mapped_loopback));
+        assert!(g.allow_client(mapped_lan));
+        assert!(g.allow_client(mapped_cgnat));
+        assert!(!g.allow_client(mapped_public));
     }
 
     #[test]

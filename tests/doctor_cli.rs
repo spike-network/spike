@@ -94,6 +94,7 @@ fn doctor_json_has_stable_checks_and_actionable_concerns() {
         "profile.validation",
         "profile.compatibility",
         "port.data",
+        "data.security",
         "port.api",
         "port.dns",
         "dns.configuration",
@@ -126,6 +127,58 @@ fn doctor_json_has_stable_checks_and_actionable_concerns() {
         + report["summary"]["failures"].as_u64().unwrap()
         + report["summary"]["skipped"].as_u64().unwrap();
     assert_eq!(counted as usize, checks.len());
+}
+
+#[test]
+fn doctor_enforces_the_same_public_data_listener_guard_as_run() {
+    let root = TempRoot::new("public-listener-security");
+    let profile = root.profile();
+    let output = doctor_command(&root)
+        .arg("--json")
+        .arg("--listen")
+        .arg("0.0.0.0")
+        .arg("--mixed-port")
+        .arg("0")
+        .arg("-f")
+        .arg(&profile)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let data_security = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "data.security")
+        .unwrap();
+    assert_eq!(data_security["status"], "fail");
+    assert!(
+        data_security["remediation"][0]
+            .as_str()
+            .unwrap()
+            .contains("--proxy-auth")
+    );
+
+    let authenticated = doctor_command(&root)
+        .arg("--json")
+        .arg("--listen")
+        .arg("0.0.0.0")
+        .arg("--mixed-port")
+        .arg("0")
+        .arg("--proxy-auth")
+        .arg("alice:secret")
+        .arg("-f")
+        .arg(profile)
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&authenticated.stdout).unwrap();
+    let data_security = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "data.security")
+        .unwrap();
+    assert_eq!(data_security["status"], "pass");
 }
 
 #[test]

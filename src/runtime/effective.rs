@@ -227,6 +227,10 @@ pub fn effective_config(
         options.socks_port,
         options.api_port,
     );
+    plan.validate_security(
+        options.proxy_auth.is_some(),
+        general.proxy_restricted_to_lan,
+    )?;
     let dns = DnsConfig::from_general(profile, &general);
     let groups = compile_groups(profile)?;
     validate_selections(&groups, &options.selects)?;

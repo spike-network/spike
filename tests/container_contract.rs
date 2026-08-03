@@ -49,7 +49,8 @@ fn runtime_defaults_are_non_root_read_only_compatible_and_health_checked() {
     assert!(DOCKERFILE.contains("HEALTHCHECK --interval=30s"));
     assert!(DOCKERFILE.contains("STOPSIGNAL SIGTERM"));
     assert!(DOCKERFILE.contains("ENTRYPOINT [\"/usr/local/bin/spike\"]"));
-    assert!(DOCKERFILE.contains(
+    assert!(DOCKERFILE.contains("CMD [\"run\", \"--file\", \"/config/profile.conf\"]"));
+    assert!(!DOCKERFILE.contains(
         "CMD [\"run\", \"--file\", \"/config/profile.conf\", \"--listen\", \"0.0.0.0\"]"
     ));
 }

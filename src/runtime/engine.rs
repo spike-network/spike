@@ -8,7 +8,7 @@ use crate::runtime::gateway::GatewayRuntimeConfig;
 use crate::runtime::inbound;
 use crate::runtime::linux_route::LinuxRouteManager;
 use crate::runtime::linux_tproxy::LinuxTproxyManager;
-use crate::runtime::listen::ListenPlan;
+use crate::runtime::listen::ListenerSecurityConfig;
 use crate::runtime::readiness::RuntimeReadiness;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
@@ -207,6 +207,14 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     opts.limits.validate()?;
     opts.directories.validate_for_profile(&opts.profile)?;
     opts.directories.prepare()?;
+    let listener_security = ListenerSecurityConfig::new(
+        opts.listen.clone(),
+        opts.mixed_port,
+        opts.http_port,
+        opts.socks_port,
+        opts.api_port,
+        opts.proxy_auth.is_some(),
+    );
     // Initial load (also sets up tracing)
     let selection_store = SelectionStore::open(&opts.profile, &opts.directories.state_dir).await;
     let gateway_config = transparent_capture.then(|| {
@@ -222,6 +230,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         &selection_store,
         &opts.directories,
         gateway_config.as_ref(),
+        &listener_security,
         &runtime_metrics,
     )
     .await?;
@@ -305,14 +314,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         .transpose()?;
 
     // Listen plan from profile
-    let plan = ListenPlan::from_profile_and_cli(
-        &snap.profile,
-        &opts.listen,
-        opts.mixed_port,
-        opts.http_port,
-        opts.socks_port,
-        opts.api_port,
-    );
+    let plan = listener_security.plan(&snap.profile);
     let reload_config = ReloadRuntimeConfig::new(
         &plan,
         crate::runtime::EffectiveConfigOptions {
@@ -450,10 +452,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let control_permits = Arc::new(tokio::sync::Semaphore::new(
         opts.limits.max_control_connections,
     ));
-    if let Some(api) = plan.api_port {
-        let addr: std::net::SocketAddr = format!("{}:{}", plan.api_host, api)
-            .parse()
-            .context("api listen addr")?;
+    if plan.api_port.is_some() {
+        let addr = plan.api_addr().context("api listen addr")?;
         let plane_api = Arc::clone(&plane);
         let password = plan.api_password.clone();
         let dashboard = plan.api_web_dashboard;

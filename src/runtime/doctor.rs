@@ -1,6 +1,7 @@
 //! Read-only diagnostics for Linux headless deployments.
 
 use crate::profile::{Entry, ParseOptions, Profile, ValidateOptions, parse_str, validate};
+use crate::runtime::ProxyAuth;
 use crate::runtime::capture::CapturePlanReport;
 use crate::runtime::compat::compat_report;
 use crate::runtime::directories::{RuntimeDirectories, probe_writable_directory};
@@ -27,6 +28,7 @@ pub struct DoctorOptions {
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    pub proxy_auth: Option<ProxyAuth>,
     /// Treat Linux gateway prerequisites as required instead of advisory.
     pub gateway: bool,
 }
@@ -41,6 +43,7 @@ impl Default for DoctorOptions {
             http_port: None,
             socks_port: None,
             api_port: None,
+            proxy_auth: None,
             gateway: false,
         }
     }
@@ -150,6 +153,12 @@ pub async fn doctor(options: DoctorOptions) -> DoctorReport {
     let capture_plan = check_capture_plan(profile, profile_available, &options, &mut checks);
 
     let privileged_ports = check_ports(&plan, &dns, &mut checks);
+    check_data_listener_security(
+        &plan,
+        options.proxy_auth.is_some(),
+        general.proxy_restricted_to_lan,
+        &mut checks,
+    );
     check_dns(&general, &dns, &options, &mut checks);
     check_certificates(profile, &general, &mut checks);
     check_api(profile, &plan, &mut checks);
@@ -639,6 +648,87 @@ fn check_ports(plan: &ListenPlan, dns: &DnsConfig, checks: &mut Vec<DoctorCheck>
     privileged.into_iter().collect()
 }
 
+fn check_data_listener_security(
+    plan: &ListenPlan,
+    shared_proxy_auth: bool,
+    proxy_restricted_to_lan: bool,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let explicit: Vec<_> = plan
+        .data_addrs()
+        .into_iter()
+        .filter(|(_, kind)| !kind.starts_with("wifi-"))
+        .collect();
+    if explicit.is_empty()
+        && (plan.mixed_port.is_some() || plan.http_port.is_some() || plan.socks_port.is_some())
+    {
+        checks.push(
+            DoctorCheck::new(
+                "data.security",
+                "data",
+                DoctorStatus::Fail,
+                "explicit proxy listener address cannot be evaluated",
+            )
+            .details([format!("host={}", plan.host)])
+            .remediation([
+                "use an IPv4 or IPv6 literal with --listen or the Profile listener setting".into(),
+            ]),
+        );
+        return;
+    }
+    let public_explicit: Vec<_> = explicit
+        .into_iter()
+        .filter(|(address, _)| !address.ip().is_loopback())
+        .collect();
+    if public_explicit.is_empty() {
+        checks.push(DoctorCheck::new(
+            "data.security",
+            "data",
+            DoctorStatus::Pass,
+            "explicit proxy listeners are loopback-only",
+        ));
+        return;
+    }
+
+    let details = public_explicit
+        .iter()
+        .map(|(address, kind)| format!("{kind} tcp://{address}"));
+    if shared_proxy_auth {
+        checks.push(
+            DoctorCheck::new(
+                "data.security",
+                "data",
+                DoctorStatus::Pass,
+                "non-loopback explicit proxy listeners require shared authentication",
+            )
+            .details(details),
+        );
+    } else if proxy_restricted_to_lan {
+        checks.push(
+            DoctorCheck::new(
+                "data.security",
+                "data",
+                DoctorStatus::Pass,
+                "non-loopback explicit proxy listeners are restricted to LAN clients",
+            )
+            .details(details),
+        );
+    } else {
+        checks.push(
+            DoctorCheck::new(
+                "data.security",
+                "data",
+                DoctorStatus::Fail,
+                "non-loopback explicit proxy listeners have no access guard",
+            )
+            .details(details)
+            .remediation([
+                "add --proxy-auth USERNAME:PASSWORD, set proxy-restricted-to-lan=true, or bind explicit listeners to 127.0.0.1/[::1]".into(),
+            ]),
+        );
+    }
+}
+
 fn check_tcp_ports(
     id: &str,
     label: &str,
@@ -1044,10 +1134,7 @@ fn check_api(profile: &Profile, plan: &ListenPlan, checks: &mut Vec<DoctorCheck>
         );
         return;
     };
-    let authenticated = plan
-        .api_password
-        .as_deref()
-        .is_some_and(|password| !password.is_empty());
+    let authenticated = plan.api_authenticated();
     if !address.ip().is_loopback() && !authenticated {
         checks.push(
             DoctorCheck::new(
