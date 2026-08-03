@@ -7,6 +7,7 @@
 //! Outbounds: DIRECT, SS AEAD-2017 / SS2022, SOCKS5 / SOCKS5-TLS, Trojan
 //! (+ optional WS), Hysteria2, TUIC, and VMess.
 
+use crate::runtime::dns::DnsResolver;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
@@ -33,6 +34,8 @@ const MAX_ROUTE_CACHE_ENTRIES: usize = 512;
 // Short TTL keeps rule matching off the hot path while still refreshing
 // time-dependent routing inputs. Group state uses an explicit generation.
 pub(crate) const UDP_ROUTE_CACHE_TTL: Duration = Duration::from_secs(5);
+const DIRECT_ADDRESS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_DIRECT_ADDRESS_CACHE_ENTRIES: usize = 512;
 
 type SessionKey = (SocketAddr, String); // (client, policy)
 
@@ -46,6 +49,89 @@ struct CachedUdpRoute {
     smart_group: Option<String>,
     selection_generation: u64,
     resolved_at: Instant,
+}
+
+struct CachedDirectAddresses {
+    addresses: Arc<[SocketAddr]>,
+    resolved_at: Instant,
+}
+
+#[derive(Default)]
+struct DirectAddressCache {
+    entries: HashMap<(String, u16), CachedDirectAddresses>,
+}
+
+impl DirectAddressCache {
+    async fn resolve(
+        &mut self,
+        resolver: Option<&DnsResolver>,
+        host: &str,
+        port: u16,
+        opts: DialOptions,
+    ) -> Result<Arc<[SocketAddr]>> {
+        let key = (normalize_destination_host(host), port);
+        if let Some(addresses) = self.get(&key, Instant::now()) {
+            return Ok(addresses);
+        }
+
+        let addresses = tokio::time::timeout(opts.timeout, async {
+            if let Some(resolver) = resolver {
+                Ok(resolver
+                    .resolve(host)
+                    .await
+                    .into_iter()
+                    .filter(|address| opts.ipv6 || address.is_ipv4())
+                    .map(|address| SocketAddr::new(address, port))
+                    .collect::<Vec<_>>())
+            } else {
+                crate::runtime::outbound::resolve_addresses(host, port, opts).await
+            }
+        })
+        .await
+        .with_context(|| format!("resolve UDP destination {host}:{port} timed out"))??;
+        let addresses: Arc<[SocketAddr]> = addresses.into();
+        self.insert(key, Arc::clone(&addresses), Instant::now());
+        Ok(addresses)
+    }
+
+    fn get(&self, key: &(String, u16), now: Instant) -> Option<Arc<[SocketAddr]>> {
+        self.entries.get(key).and_then(|cached| {
+            (now.saturating_duration_since(cached.resolved_at) < DIRECT_ADDRESS_CACHE_TTL)
+                .then(|| Arc::clone(&cached.addresses))
+        })
+    }
+
+    fn insert(&mut self, key: (String, u16), addresses: Arc<[SocketAddr]>, now: Instant) {
+        if self.entries.len() >= MAX_DIRECT_ADDRESS_CACHE_ENTRIES {
+            self.entries.retain(|_, cached| {
+                now.saturating_duration_since(cached.resolved_at) < DIRECT_ADDRESS_CACHE_TTL
+            });
+            if self.entries.len() >= MAX_DIRECT_ADDRESS_CACHE_ENTRIES
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, cached)| cached.resolved_at)
+                    .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedDirectAddresses {
+                addresses,
+                resolved_at: now,
+            },
+        );
+    }
+}
+
+fn normalize_destination_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 pub(crate) type UdpSessionPacket = (String, u16, Vec<u8>);
 
@@ -101,6 +187,11 @@ struct SmartDatagramObserver {
 struct SmartDatagramContext {
     group: String,
     target_host: String,
+}
+
+struct OpenDatagramContext {
+    smart: Option<SmartDatagramContext>,
+    resolver: Option<Arc<DnsResolver>>,
 }
 
 enum PreparedUnderlying {
@@ -252,6 +343,7 @@ impl Drop for PolicyDatagram {
 
 pub(crate) struct UdpSessionRoute {
     pub engine: Arc<PolicyEngine>,
+    pub resolver: Arc<DnsResolver>,
     pub policy: String,
     pub group: String,
     pub rule: String,
@@ -475,6 +567,7 @@ async fn handle_client_udp(
             },
             UdpSessionRoute {
                 engine: Arc::clone(engine),
+                resolver: Arc::clone(&ctx.dns),
                 policy: route.policy.clone(),
                 group: route.group.clone(),
                 rule: route.rule.clone(),
@@ -546,6 +639,7 @@ pub(crate) async fn open_udp_session(
 ) -> Result<UdpSessionHandle> {
     let UdpSessionRoute {
         engine,
+        resolver,
         policy,
         group,
         rule,
@@ -564,10 +658,13 @@ pub(crate) async fn open_udp_session(
         vec![policy.clone()],
         idle_timeout,
         dial_options,
-        smart_group.map(|group| SmartDatagramContext {
-            group,
-            target_host: smart_target_host,
-        }),
+        OpenDatagramContext {
+            smart: smart_group.map(|group| SmartDatagramContext {
+                group,
+                target_host: smart_target_host,
+            }),
+            resolver: Some(resolver),
+        },
     )
     .await?;
     let (tx, rx) = mpsc::channel::<UdpSessionPacket>(256);
@@ -633,9 +730,29 @@ pub(crate) fn open_policy_datagram<'a>(
     engine: &'a Arc<PolicyEngine>,
     policy: &'a str,
     target_host: &'a str,
+    chain: Vec<String>,
+    idle_timeout: Duration,
+    dial_options: DialOptions,
+) -> PolicyDatagramFuture<'a> {
+    open_policy_datagram_inner(
+        engine,
+        policy,
+        target_host,
+        chain,
+        idle_timeout,
+        dial_options,
+        None,
+    )
+}
+
+fn open_policy_datagram_inner<'a>(
+    engine: &'a Arc<PolicyEngine>,
+    policy: &'a str,
+    target_host: &'a str,
     mut chain: Vec<String>,
     idle_timeout: Duration,
     dial_options: DialOptions,
+    resolver: Option<Arc<DnsResolver>>,
 ) -> PolicyDatagramFuture<'a> {
     Box::pin(async move {
         if chain
@@ -657,10 +774,13 @@ pub(crate) fn open_policy_datagram<'a>(
             chain,
             idle_timeout,
             dial_options,
-            resolved.smart_group.map(|group| SmartDatagramContext {
-                group,
-                target_host: target_host.to_string(),
-            }),
+            OpenDatagramContext {
+                smart: resolved.smart_group.map(|group| SmartDatagramContext {
+                    group,
+                    target_host: target_host.to_string(),
+                }),
+                resolver,
+            },
         )
         .await
     })
@@ -673,8 +793,9 @@ async fn open_leaf_datagram(
     mut chain: Vec<String>,
     idle_timeout: Duration,
     dial_options: DialOptions,
-    smart_context: Option<SmartDatagramContext>,
+    context: OpenDatagramContext,
 ) -> Result<PolicyDatagram> {
+    let OpenDatagramContext { smart, resolver } = context;
     if !chain
         .last()
         .is_some_and(|policy| policy.eq_ignore_ascii_case(leaf_name))
@@ -712,13 +833,14 @@ async fn open_leaf_datagram(
         }
         match &leaf.outbound {
             Outbound::Shadowsocks { server, .. } => PreparedUnderlying::Datagram(
-                open_policy_datagram(
+                open_policy_datagram_inner(
                     engine,
                     underlying,
                     server,
                     chain,
                     idle_timeout,
                     dial_options,
+                    resolver.clone(),
                 )
                 .await
                 .with_context(|| {
@@ -726,13 +848,14 @@ async fn open_leaf_datagram(
                 })?,
             ),
             Outbound::Hysteria2 { server, .. } => PreparedUnderlying::Datagram(
-                open_policy_datagram(
+                open_policy_datagram_inner(
                     engine,
                     underlying,
                     server,
                     chain,
                     idle_timeout,
                     dial_options,
+                    resolver.clone(),
                 )
                 .await
                 .with_context(|| {
@@ -740,13 +863,14 @@ async fn open_leaf_datagram(
                 })?,
             ),
             Outbound::Tuic { server, .. } => PreparedUnderlying::Datagram(
-                open_policy_datagram(
+                open_policy_datagram_inner(
                     engine,
                     underlying,
                     server,
                     chain,
                     idle_timeout,
                     dial_options,
+                    resolver.clone(),
                 )
                 .await
                 .with_context(|| {
@@ -760,13 +884,14 @@ async fn open_leaf_datagram(
                     .with_context(|| {
                         format!("SOCKS5 control underlying-proxy `{underlying}` for `{leaf_name}`")
                     })?;
-                let datagram = open_policy_datagram(
+                let datagram = open_policy_datagram_inner(
                     engine,
                     underlying,
                     server,
                     chain,
                     idle_timeout,
                     dial_options,
+                    resolver.clone(),
                 )
                 .await
                 .with_context(|| {
@@ -807,6 +932,7 @@ async fn open_leaf_datagram(
             rx,
             idle_timeout,
             dial_options,
+            resolver,
         )
         .await;
         let _ = done_tx.send(result);
@@ -816,7 +942,7 @@ async fn open_leaf_datagram(
         rx: reply_rx,
         done,
         task,
-        smart_observer: smart_context.map(|context| SmartDatagramObserver {
+        smart_observer: smart.map(|context| SmartDatagramObserver {
             engine: Arc::downgrade(engine),
             group: context.group,
             member: leaf_name.to_string(),
@@ -834,10 +960,13 @@ async fn run_outbound_session(
     rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
     opts: DialOptions,
+    resolver: Option<Arc<DnsResolver>>,
 ) -> Result<()> {
     match outbound {
         Outbound::Direct => match underlying {
-            PreparedUnderlying::None => session_direct(reply_sink, rx, idle_timeout, opts).await,
+            PreparedUnderlying::None => {
+                session_direct(reply_sink, rx, idle_timeout, opts, resolver).await
+            }
             PreparedUnderlying::Datagram(_)
             | PreparedUnderlying::Stream(_)
             | PreparedUnderlying::Socks5 { .. } => {
@@ -1193,6 +1322,7 @@ async fn session_direct(
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
     opts: DialOptions,
+    resolver: Option<Arc<DnsResolver>>,
 ) -> Result<()> {
     let ipv4 = UdpSocket::bind("0.0.0.0:0").await?;
     let ipv6 = if opts.ipv6 {
@@ -1202,26 +1332,30 @@ async fn session_direct(
     };
     let mut ipv4_buf = vec![0u8; 65535];
     let mut ipv6_buf = vec![0u8; 65535];
+    let mut destinations = DirectAddressCache::default();
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
-                let destinations = tokio::time::timeout(
-                    opts.timeout,
-                    crate::runtime::outbound::resolve_addresses(&host, port, opts),
-                )
-                .await
-                .with_context(|| format!("resolve {host}:{port} timed out"))??;
-                let Some(destination) = destinations.first() else {
+                let resolved = destinations
+                    .resolve(resolver.as_deref(), &host, port, opts)
+                    .await?;
+                if resolved.is_empty() {
+                    debug!(%host, port, "direct UDP destination resolution returned no addresses");
                     continue;
-                };
-                let socket = if destination.is_ipv4() {
-                    &ipv4
-                } else {
-                    ipv6.as_ref().context("IPv6 UDP socket is unavailable")?
-                };
-                if let Err(e) = socket.send_to(&payload, destination).await {
-                    debug!(error = %e, "direct udp send");
+                }
+                for destination in resolved.iter() {
+                    let socket = if destination.is_ipv4() {
+                        &ipv4
+                    } else {
+                        ipv6.as_ref().context("IPv6 UDP socket is unavailable")?
+                    };
+                    match socket.send_to(&payload, destination).await {
+                        Ok(_) => break,
+                        Err(error) => {
+                            debug!(%destination, %error, "direct UDP candidate send failed");
+                        }
+                    }
                 }
             }
             r = ipv4.recv_from(&mut ipv4_buf) => {
@@ -2363,6 +2497,122 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
     }
 
     #[tokio::test]
+    async fn direct_address_cache_is_keyed_by_host_and_port() {
+        let mut config = crate::runtime::dns::DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config
+            .static_hosts
+            .insert("cached.example".into(), vec!["127.0.0.1".parse().unwrap()]);
+        let resolver = DnsResolver::new(config);
+        let mut cache = DirectAddressCache::default();
+
+        let first = cache
+            .resolve(
+                Some(resolver.as_ref()),
+                "CACHED.EXAMPLE.",
+                53,
+                DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        let cached = cache
+            .resolve(
+                Some(resolver.as_ref()),
+                "cached.example",
+                53,
+                DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        let other_port = cache
+            .resolve(
+                Some(resolver.as_ref()),
+                "cached.example",
+                5353,
+                DialOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        assert!(Arc::ptr_eq(&first, &cached));
+        assert!(!Arc::ptr_eq(&first, &other_port));
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn direct_address_cache_is_ttl_bounded_and_size_bounded() {
+        let mut cache = DirectAddressCache::default();
+        let started = Instant::now();
+        let addresses: Arc<[SocketAddr]> = vec!["127.0.0.1:53".parse().unwrap()].into();
+        let first_key = ("host-0.example".to_string(), 53);
+        cache.insert(first_key.clone(), Arc::clone(&addresses), started);
+
+        assert!(
+            cache
+                .get(
+                    &first_key,
+                    started + DIRECT_ADDRESS_CACHE_TTL - Duration::from_millis(1),
+                )
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(&first_key, started + DIRECT_ADDRESS_CACHE_TTL)
+                .is_none()
+        );
+
+        for index in 1..=MAX_DIRECT_ADDRESS_CACHE_ENTRIES {
+            cache.insert(
+                (format!("host-{index}.example"), 53),
+                Arc::clone(&addresses),
+                started + Duration::from_millis(index as u64),
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_DIRECT_ADDRESS_CACHE_ENTRIES);
+        assert!(!cache.entries.contains_key(&first_key));
+    }
+
+    #[tokio::test]
+    async fn direct_session_does_not_fall_back_after_configured_dns_failure() {
+        let trap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let trap_port = trap.local_addr().unwrap().port();
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let (reply_sender, _reply_receiver) = mpsc::channel(1);
+        let (sender, receiver) = mpsc::channel(1);
+        let session = tokio::spawn(session_direct(
+            UdpReplySink::Channel(reply_sender),
+            receiver,
+            Duration::from_secs(1),
+            DialOptions::default(),
+            Some(resolver),
+        ));
+
+        sender
+            .send(("localhost".into(), trap_port, b"must not leak".to_vec()))
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), trap.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "configured DNS failure fell back to the system localhost mapping"
+        );
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(1), session)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn direct_session_uses_configured_idle_timeout() {
         let (reply_sender, _reply_receiver) = mpsc::channel(1);
         let (_sender, receiver) = mpsc::channel(1);
@@ -2375,6 +2625,7 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
                 receiver,
                 Duration::from_millis(25),
                 DialOptions::default(),
+                None,
             ),
         )
         .await

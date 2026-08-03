@@ -422,6 +422,7 @@ async fn handle_datagram(
             },
             UdpSessionRoute {
                 engine: Arc::clone(&snapshot.engine),
+                resolver: Arc::clone(&snapshot.dns),
                 policy: route.policy,
                 group,
                 rule: route.rule,
