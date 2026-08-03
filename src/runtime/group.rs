@@ -4,6 +4,7 @@ use crate::runtime::outbound::{self, Outbound};
 use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
 use crate::runtime::proxy_headers::{self, ProxyHeader};
 use crate::runtime::stream::AnyStream;
+use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::io;
@@ -154,6 +155,12 @@ struct GroupRuntimeState {
     smart_last_selected: HashMap<String, String>,
 }
 
+struct PolicyExplainContext<'a> {
+    target_host: &'a str,
+    protocol: &'a str,
+    state: &'a GroupRuntimeState,
+}
+
 /// Engine that resolves policies (including groups) at dial time.
 #[derive(Debug)]
 pub struct PolicyEngine {
@@ -249,6 +256,289 @@ impl PolicyEngine {
                 .or_else(|| st.smart_last_selected.get(&g.name).cloned())
                 .or_else(|| g.members.first().cloned()),
             _ => g.members.first().cloned(),
+        }
+    }
+
+    /// Preview the route selected by current in-memory state without dialing,
+    /// probing, advancing cursors, or changing sticky/group selections.
+    pub(crate) async fn explain_policy(
+        &self,
+        policy: &str,
+        target_host: &str,
+        protocol: &str,
+    ) -> ControlRouteResolution {
+        let state = self.state.read().await;
+        let mut resolution = ControlRouteResolution {
+            policy_chain: Vec::new(),
+            groups: Vec::new(),
+            underlying_chain: Vec::new(),
+            final_node: None,
+            outbound_type: None,
+            builtin_action: None,
+            error: None,
+        };
+        if let Err(error) = self.explain_policy_inner(
+            policy,
+            "policy",
+            &PolicyExplainContext {
+                target_host,
+                protocol,
+                state: &state,
+            },
+            &mut Vec::new(),
+            &mut resolution,
+        ) {
+            resolution.error = Some(error.to_string());
+        }
+        resolution
+    }
+
+    fn explain_policy_inner(
+        &self,
+        policy: &str,
+        stage: &str,
+        context: &PolicyExplainContext<'_>,
+        visited: &mut Vec<String>,
+        resolution: &mut ControlRouteResolution,
+    ) -> Result<()> {
+        if visited.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
+            bail!("policy group nesting too deep at `{policy}`");
+        }
+        if let Some(cycle_start) = visited
+            .iter()
+            .position(|candidate| candidate.eq_ignore_ascii_case(policy))
+        {
+            let mut cycle = visited[cycle_start..].to_vec();
+            cycle.push(policy.to_string());
+            bail!("policy chain cycle: {}", cycle.join(" -> "));
+        }
+
+        if let Some(group) = self.table.find_group(policy) {
+            visited.push(group.name.clone());
+            resolution.policy_chain.push(group.name.clone());
+            let (selected, basis) = self.preview_group_member(
+                group,
+                context.target_host,
+                context.protocol,
+                context.state,
+            )?;
+            resolution.groups.push(ControlRouteGroupStep {
+                name: group.name.clone(),
+                kind: group.kind.as_str().into(),
+                selected: selected.clone(),
+                stage: stage.into(),
+                basis: basis.into(),
+            });
+            self.explain_policy_inner(&selected, stage, context, visited, resolution)?;
+            visited.pop();
+            return Ok(());
+        }
+
+        let leaf_entry = self
+            .table
+            .leaves
+            .get_key_value(policy)
+            .or_else(|| {
+                self.table
+                    .leaves
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(policy))
+            })
+            .with_context(|| format!("unknown policy `{policy}`"))?;
+        let (leaf_name, leaf) = leaf_entry;
+        visited.push(leaf_name.clone());
+        resolution.policy_chain.push(leaf_name.clone());
+
+        if stage == "policy"
+            && resolution.final_node.is_none()
+            && resolution.builtin_action.is_none()
+        {
+            match &leaf.outbound {
+                Outbound::Direct => resolution.builtin_action = Some("direct".into()),
+                Outbound::Reject => resolution.builtin_action = Some("reject".into()),
+                outbound => {
+                    resolution.final_node = Some(leaf_name.clone());
+                    resolution.outbound_type = Some(outbound.kind().into());
+                }
+            }
+        }
+
+        if let Some(underlying) = &leaf.underlying {
+            let underlying_start = resolution.policy_chain.len();
+            let underlying_result =
+                self.explain_policy_inner(underlying, "underlying", context, visited, resolution);
+            if stage == "policy" {
+                resolution
+                    .underlying_chain
+                    .extend(resolution.policy_chain[underlying_start..].iter().cloned());
+            }
+            underlying_result?;
+        }
+        visited.pop();
+        Ok(())
+    }
+
+    fn preview_group_member<'a>(
+        &self,
+        group: &'a GroupDef,
+        target_host: &str,
+        protocol: &str,
+        state: &'a GroupRuntimeState,
+    ) -> Result<(String, &'static str)> {
+        let first_or_default = || {
+            group
+                .members
+                .first()
+                .cloned()
+                .or_else(|| group.default_member.clone())
+                .with_context(|| format!("policy group `{}` has no members", group.name))
+        };
+        match group.kind {
+            GroupKind::Select | GroupKind::Other => {
+                if let Some(selected) = state.selected.get(&group.name) {
+                    return Ok((selected.clone(), "manual_selection"));
+                }
+                if let Some(default) = &group.default_member {
+                    return Ok((default.clone(), "configured_default"));
+                }
+                Ok((first_or_default()?, "first_member"))
+            }
+            GroupKind::Fallback => {
+                let selected = group
+                    .members
+                    .iter()
+                    .find(|member| {
+                        state
+                            .health
+                            .get(&health_key(&group.name, member))
+                            .is_none_or(|health| health.alive)
+                    })
+                    .cloned()
+                    .or_else(|| group.members.first().cloned())
+                    .or_else(|| group.default_member.clone())
+                    .with_context(|| format!("fallback group `{}` has no members", group.name))?;
+                Ok((selected, "current_health_order"))
+            }
+            GroupKind::UrlTest => {
+                let mut measured = group
+                    .members
+                    .iter()
+                    .filter_map(|member| {
+                        let health = state.health.get(&health_key(&group.name, member))?;
+                        (health.alive && !health.in_cooldown())
+                            .then_some((member.clone(), health.rtt_ms?))
+                    })
+                    .collect::<Vec<_>>();
+                measured.sort_by_key(|(_, rtt)| *rtt);
+                if let Some((_, best_rtt)) = measured.first()
+                    && let Some(winner) = state.url_test_winner.get(&group.name)
+                    && let Some((_, winner_rtt)) = measured
+                        .iter()
+                        .find(|(member, _)| member.eq_ignore_ascii_case(winner))
+                    && *winner_rtt <= best_rtt.saturating_add(group.tolerance_ms)
+                {
+                    return Ok((winner.clone(), "winner_within_tolerance"));
+                }
+                if let Some((member, _)) = measured.first() {
+                    return Ok((member.clone(), "lowest_measured_latency"));
+                }
+                Ok((first_or_default()?, "first_unmeasured_member"))
+            }
+            GroupKind::LoadBalance => {
+                let alive = group
+                    .members
+                    .iter()
+                    .filter(|member| {
+                        state
+                            .health
+                            .get(&health_key(&group.name, member))
+                            .is_none_or(|health| health.alive)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let pool = if alive.is_empty() {
+                    group.members.clone()
+                } else {
+                    alive
+                };
+                if pool.is_empty() {
+                    return Ok((first_or_default()?, "configured_default"));
+                }
+                if group.persistent {
+                    let sticky_key =
+                        format!("{}\\0{}", group.name, target_host.to_ascii_lowercase());
+                    if let Some(member) = state.sticky.get(&sticky_key)
+                        && pool
+                            .iter()
+                            .any(|candidate| candidate.eq_ignore_ascii_case(member))
+                    {
+                        return Ok((member.clone(), "existing_host_affinity"));
+                    }
+                    let index = fnv_hash(target_host) as usize % pool.len();
+                    return Ok((pool[index].clone(), "host_hash_preview"));
+                }
+                let cursor = state.round_robin.get(&group.name).copied().unwrap_or(0);
+                Ok((
+                    pool[cursor as usize % pool.len()].clone(),
+                    "round_robin_preview",
+                ))
+            }
+            GroupKind::Smart => {
+                if let Some(selected) = state.selected.get(&group.name) {
+                    return Ok((selected.clone(), "manual_selection"));
+                }
+                let site_key = smart_site_key(&group.name, target_host, protocol);
+                if let Some(site) = state.smart_sites.get(&site_key)
+                    && site.success
+                    && site.recorded_at.elapsed() < Duration::from_secs(30 * 60)
+                    && group
+                        .members
+                        .iter()
+                        .any(|member| member.eq_ignore_ascii_case(&site.member))
+                {
+                    return Ok((site.member.clone(), "site_affinity"));
+                }
+
+                let now = Instant::now();
+                let mut candidates = group
+                    .members
+                    .iter()
+                    .map(|member| {
+                        let health = state.health.get(&health_key(&group.name, member));
+                        let priority = group.smart_priority_adjustment(member);
+                        let score = health.and_then(|health| health.smart_score(priority));
+                        let use_score = health.map_or(0.0, |health| health.decayed_use_score(now));
+                        let cooling = health.is_some_and(MemberHealth::in_cooldown);
+                        (member.clone(), priority, score, use_score, cooling)
+                    })
+                    .collect::<Vec<_>>();
+                candidates.sort_by(|left, right| {
+                    (left.1 != 0.0)
+                        .cmp(&(right.1 != 0.0))
+                        .then_with(|| left.4.cmp(&right.4))
+                        .then_with(|| {
+                            left.2
+                                .unwrap_or(f64::INFINITY)
+                                .total_cmp(&right.2.unwrap_or(f64::INFINITY))
+                        })
+                        .then_with(|| left.3.total_cmp(&right.3))
+                        .then_with(|| left.0.cmp(&right.0))
+                });
+                let usable = candidates
+                    .iter()
+                    .filter(|candidate| !candidate.4)
+                    .collect::<Vec<_>>();
+                let pool = if usable.is_empty() {
+                    candidates.iter().collect::<Vec<_>>()
+                } else {
+                    usable
+                };
+                let cursor = state.smart_cursor.get(&group.name).copied().unwrap_or(0);
+                let candidate = pool
+                    .get(cursor as usize % pool.len().max(1))
+                    .with_context(|| format!("smart group `{}` has no members", group.name))?;
+                Ok((candidate.0.clone(), "smart_score_preview"))
+            }
         }
     }
 
@@ -2358,6 +2648,73 @@ mod tests {
         )
         .unwrap();
         PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    }
+
+    #[tokio::test]
+    async fn route_explanation_resolves_nested_groups_and_underlying_chain() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Exit = http, 127.0.0.1, 8080, underlying-proxy=Transport
+Transport = socks5, 127.0.0.1, 1080, underlying-proxy=Foundation
+Foundation = http, 127.0.0.1, 8081
+[Proxy Group]
+Outer = select, Inner
+Inner = select, Exit
+"#,
+        );
+
+        let explanation = engine.explain_policy("Outer", "example.com", "TCP").await;
+        assert_eq!(
+            explanation.policy_chain,
+            ["Outer", "Inner", "Exit", "Transport", "Foundation"]
+        );
+        assert_eq!(explanation.underlying_chain, ["Transport", "Foundation"]);
+        assert_eq!(explanation.final_node.as_deref(), Some("Exit"));
+        assert_eq!(explanation.outbound_type.as_deref(), Some("http"));
+        assert_eq!(explanation.builtin_action, None);
+        assert_eq!(explanation.error, None);
+        assert_eq!(explanation.groups.len(), 2);
+        assert!(explanation.groups.iter().all(|step| step.stage == "policy"));
+    }
+
+    #[tokio::test]
+    async fn route_explanation_reports_builtin_and_unresolved_paths() {
+        let engine = engine_from_profile("");
+        let direct = engine.explain_policy("DIRECT", "example.com", "TCP").await;
+        assert_eq!(direct.builtin_action.as_deref(), Some("direct"));
+        assert_eq!(direct.policy_chain, ["DIRECT"]);
+
+        let reject = engine
+            .explain_policy("REJECT-DROP", "example.com", "TCP")
+            .await;
+        assert_eq!(reject.builtin_action.as_deref(), Some("reject"));
+        assert_eq!(reject.policy_chain, ["REJECT-DROP"]);
+
+        let unknown = engine.explain_policy("Missing", "example.com", "TCP").await;
+        assert_eq!(unknown.policy_chain.len(), 0);
+        assert!(unknown.error.as_deref().unwrap().contains("unknown policy"));
+    }
+
+    #[tokio::test]
+    async fn route_explanation_does_not_advance_group_runtime_state() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8080
+B = http, 127.0.0.1, 8081
+[Proxy Group]
+Balance = load-balance, A, B
+"#,
+        );
+
+        let first = engine.explain_policy("Balance", "example.com", "TCP").await;
+        let second = engine.explain_policy("Balance", "example.com", "TCP").await;
+        assert_eq!(first, second);
+        let state = engine.state.read().await;
+        assert!(state.round_robin.is_empty());
+        assert!(state.sticky.is_empty());
+        assert!(state.last_eval.is_empty());
     }
 
     async fn start_http_connect_proxy() -> (u16, tokio::task::JoinHandle<()>) {

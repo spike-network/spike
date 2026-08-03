@@ -284,6 +284,26 @@ pub enum Outbound {
 }
 
 impl Outbound {
+    /// Stable protocol label used by diagnostics and control-plane schemas.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Reject => "reject",
+            Self::Http { tls: false, .. } => "http",
+            Self::Http { tls: true, .. } => "https",
+            Self::Socks5 { tls: false, .. } => "socks5",
+            Self::Socks5 { tls: true, .. } => "socks5-tls",
+            Self::Shadowsocks { .. } => "shadowsocks",
+            Self::Trojan { .. } => "trojan",
+            Self::Snell { .. } => "snell",
+            Self::AnyTls { .. } => "anytls",
+            Self::Hysteria2 { .. } => "hysteria2",
+            Self::Tuic { .. } => "tuic",
+            Self::Vmess { .. } => "vmess",
+            Self::H2Connect { .. } => "h2-connect",
+        }
+    }
+
     /// Remote proxy endpoint for byte-stream `underlying-proxy` chaining.
     /// QUIC outbounds use their server fields through the datagram path instead.
     pub fn proxy_endpoint(&self) -> Option<(&str, u16)> {

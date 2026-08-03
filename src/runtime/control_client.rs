@@ -24,6 +24,7 @@ pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -433,6 +434,98 @@ pub struct ControlDnsFlush {
     pub fake_ip_entries_removed: usize,
 }
 
+/// Input accepted by the versioned runtime route explanation endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRouteExplainRequest {
+    pub host: String,
+    pub port: u16,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Normalized request context returned with every route explanation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRouteContext {
+    pub host: String,
+    pub port: u16,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// The ordered rule selected by the active router.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlMatchedRule {
+    /// Stable runtime label, matching the data-plane log convention.
+    pub id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_ip: Option<IpAddr>,
+}
+
+/// One policy-group decision made while previewing the current route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRouteGroupStep {
+    pub name: String,
+    pub kind: String,
+    pub selected: String,
+    /// `policy` for the rule policy path, `underlying` for a transport path.
+    pub stage: String,
+    pub basis: String,
+}
+
+/// Read-only resolution of the rule policy through groups and underlying proxies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRouteResolution {
+    /// Dial-order policy names, including group, leaf, and underlying layers.
+    pub policy_chain: Vec<String>,
+    pub groups: Vec<ControlRouteGroupStep>,
+    /// The suffix of `policy_chain` used to reach the outer proxy's server.
+    pub underlying_chain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_type: Option<String>,
+    /// `direct` or `reject` when the route terminates in a built-in action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Stable schema returned by `POST /rules/explain` and `spike rule match`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRouteExplanation {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub context: ControlRouteContext,
+    pub matched_rule: ControlMatchedRule,
+    pub rule_policy: String,
+    pub resolution: ControlRouteResolution,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlEvent {
     pub sequence: u64,
@@ -502,6 +595,8 @@ pub enum ControlClientError {
     InvalidConnection(String),
     #[error("control API returned an incompatible DNS payload: {0}")]
     InvalidDns(String),
+    #[error("control API returned an incompatible route explanation: {0}")]
+    InvalidRoute(String),
 }
 
 impl ControlClientError {
@@ -517,7 +612,8 @@ impl ControlClientError {
             | Self::InvalidReload(_)
             | Self::InvalidGroup(_)
             | Self::InvalidConnection(_)
-            | Self::InvalidDns(_) => ControlFailureKind::Error,
+            | Self::InvalidDns(_)
+            | Self::InvalidRoute(_) => ControlFailureKind::Error,
         }
     }
 }
@@ -678,6 +774,35 @@ impl ControlApiClient {
             ));
         }
         Ok(reload)
+    }
+
+    pub fn explain_route(
+        &self,
+        request: &ControlRouteExplainRequest,
+    ) -> Result<ControlRouteExplanation, ControlClientError> {
+        let explanation: ControlRouteExplanation = self.post_json_body("rules/explain", request)?;
+        if explanation.schema_version != CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION {
+            return Err(ControlClientError::InvalidRoute(format!(
+                "schema version {} is not supported (expected {CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION})",
+                explanation.schema_version
+            )));
+        }
+        if explanation.context.host.is_empty()
+            || explanation.context.port == 0
+            || explanation.context.protocol.is_empty()
+            || explanation.matched_rule.id.is_empty()
+            || explanation.matched_rule.kind.is_empty()
+            || explanation.rule_policy.is_empty()
+            || explanation.ok != explanation.resolution.error.is_none()
+            || (explanation.ok
+                && explanation.resolution.final_node.is_none()
+                && explanation.resolution.builtin_action.is_none())
+        {
+            return Err(ControlClientError::InvalidRoute(
+                "route explanation invariants are invalid".into(),
+            ));
+        }
+        Ok(explanation)
     }
 
     pub fn refresh_providers(&self) -> Result<ControlProviderRefreshResult, ControlClientError> {
@@ -893,17 +1018,20 @@ impl ControlApiClient {
         self.request_json(Method::DELETE, path)
     }
 
-    pub fn post_json_body<T: DeserializeOwned>(
+    pub fn post_json_body<T: DeserializeOwned, B: Serialize + ?Sized>(
         &self,
         path: &str,
-        body: &serde_json::Value,
+        body: &B,
     ) -> Result<T, ControlClientError> {
         let endpoint = self.endpoint(path)?;
+        let body = serde_json::to_vec(body).map_err(|error| {
+            ControlClientError::Configuration(format!("cannot encode request JSON: {error}"))
+        })?;
         let request = self
             .client
             .post(endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body.to_string());
+            .body(body);
         self.execute_json(endpoint, request)
     }
 

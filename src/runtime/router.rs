@@ -23,7 +23,7 @@ use tracing::{debug, info};
 /// Compiled matcher over expanded rules.
 #[derive(Debug, Clone)]
 pub struct Router {
-    rules: Vec<MatchRule>,
+    rules: Vec<CompiledMatchRule>,
     /// Named scripts from `[Script]` (name → body) for SCRIPT rules.
     scripts: HashMap<String, String>,
 }
@@ -56,6 +56,12 @@ pub struct MatchDetail {
     pub rule_type: String,
     pub rule_value: Option<String>,
     pub resolved_ip: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledMatchRule {
+    matcher: MatchRule,
+    value: Option<String>,
 }
 
 // --- compiled rules ---
@@ -998,8 +1004,8 @@ fn normalize_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn needs_resolve(rules: &[MatchRule]) -> bool {
-    rules.iter().any(|r| match r {
+fn needs_resolve(rules: &[CompiledMatchRule]) -> bool {
+    rules.iter().any(|compiled| match &compiled.matcher {
         MatchRule::IpCidr { no_resolve, .. } => !no_resolve,
         MatchRule::GeoIp { no_resolve, .. } => !no_resolve,
         MatchRule::IpAsn { no_resolve, .. } => !no_resolve,
@@ -1168,7 +1174,10 @@ impl Router {
         let rules = report
             .rules
             .into_iter()
-            .map(|ExpandedRule { rule, .. }| compile_rule(&rule))
+            .map(|ExpandedRule { rule, .. }| CompiledMatchRule {
+                value: rule.value.clone(),
+                matcher: compile_rule(&rule),
+            })
             .collect();
         Self { rules, scripts }
     }
@@ -1232,7 +1241,8 @@ impl Router {
             ip,
         };
 
-        for (idx, rule) in self.rules.iter().enumerate() {
+        for (idx, compiled) in self.rules.iter().enumerate() {
+            let rule = &compiled.matcher;
             if ctx.rule(rule) {
                 let policy = match rule {
                     MatchRule::Domain { policy, .. }
@@ -1261,7 +1271,7 @@ impl Router {
                     policy,
                     rule_index: Some(idx),
                     rule_type: rule_type_name(rule).into(),
-                    rule_value: None,
+                    rule_value: compiled.value.clone(),
                     resolved_ip: ip.map(|i| i.to_string()),
                 };
             }
@@ -1310,6 +1320,40 @@ FINAL,DIRECT
             }),
             "REJECT"
         );
+        let detail = r.match_detail(
+            &RequestMeta {
+                host: "www.example.com".into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(detail.rule_index, Some(0));
+        assert_eq!(detail.rule_type, "DOMAIN-SUFFIX");
+        assert_eq!(detail.rule_value.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn unmatched_route_reports_the_default_action() {
+        let r = router(
+            r#"
+[Rule]
+DOMAIN,only.example,REJECT
+"#,
+        );
+        let detail = r.match_detail(
+            &RequestMeta {
+                host: "other.example".into(),
+                port: 443,
+                protocol: Some("TCP".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(detail.policy, "DIRECT");
+        assert_eq!(detail.rule_index, None);
+        assert_eq!(detail.rule_type, "DEFAULT");
+        assert_eq!(detail.rule_value, None);
     }
 
     #[test]

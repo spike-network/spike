@@ -1085,6 +1085,7 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/metrics.json", get(control_metrics_json))
         .route("/providers/refresh", post(control_provider_refresh))
         .route("/rules/match", get(control_rule_match))
+        .route("/rules/explain", post(control_route_explain))
         .fallback(control_not_found)
         .layer(RequestBodyLimitLayer::new(MAX_CONTROL_BODY_BYTES))
         .layer(RequestBodyTimeoutLayer::new(CONTROL_READ_TIMEOUT))
@@ -1780,6 +1781,91 @@ async fn control_rule_match(
         .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
         .await;
     control_json(StatusCode::OK, detail)
+}
+
+async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<crate::runtime::ControlRouteExplainRequest>(&body)
+    {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid route context JSON"),
+    };
+    let host = request
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 {
+        return control_error(StatusCode::BAD_REQUEST, "host must contain 1 to 253 bytes");
+    }
+    if request.port == 0 {
+        return control_error(StatusCode::BAD_REQUEST, "port must be greater than zero");
+    }
+    let protocol = request.protocol.trim().to_ascii_uppercase();
+    if protocol.is_empty()
+        || protocol.len() > 16
+        || !protocol
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            "protocol must be a 1 to 16 character alphanumeric tag",
+        );
+    }
+    if request.in_port == Some(0) {
+        return control_error(StatusCode::BAD_REQUEST, "in_port must be greater than zero");
+    }
+
+    let snap = state.plane.current();
+    let mut meta = crate::runtime::router::RequestMeta {
+        host: host.clone(),
+        port: request.port,
+        ip: request.destination_ip,
+        src_ip: request.source_ip,
+        in_port: request.in_port,
+        protocol: Some(protocol.clone()),
+        user_agent: request.user_agent.clone(),
+        url: request.url.clone(),
+        ..Default::default()
+    };
+    let detail = snap
+        .router
+        .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
+        .await;
+    let resolution = snap
+        .engine
+        .explain_policy(&detail.policy, &host, &protocol)
+        .await;
+    let matched_rule = crate::runtime::ControlMatchedRule {
+        id: detail.rule_index.map_or_else(
+            || "DEFAULT".into(),
+            |index| format!("{}#{index}", detail.rule_type),
+        ),
+        kind: detail.rule_type,
+        index: detail.rule_index,
+        value: detail.rule_value,
+        resolved_ip: detail.resolved_ip.and_then(|ip| ip.parse().ok()),
+    };
+    let explanation = crate::runtime::ControlRouteExplanation {
+        schema_version: crate::runtime::CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION,
+        ok: resolution.error.is_none(),
+        revision: snap.revision,
+        context: crate::runtime::ControlRouteContext {
+            host,
+            port: request.port,
+            protocol,
+            source_ip: request.source_ip,
+            in_port: request.in_port,
+            destination_ip: request.destination_ip,
+            user_agent: request.user_agent,
+            url: request.url,
+        },
+        matched_rule,
+        rule_policy: detail.policy,
+        resolution,
+    };
+    control_json(StatusCode::OK, explanation)
 }
 
 async fn control_not_found() -> Response {

@@ -7,10 +7,11 @@ use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CapturePlanReport, CompatReport,
     ControlApiClient, ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections,
     ControlDnsFlush, ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
-    ControlGroups, ControlReload, ControlSocketConfig, ControlStatus, DEFAULT_CONTROL_SOCKET_MODE,
-    DEFAULT_CONTROL_SOCKET_NAME, DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
-    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
+    ControlGroups, ControlReload, ControlRouteExplainRequest, ControlRouteExplanation,
+    ControlSocketConfig, ControlStatus, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
+    DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
+    DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
     DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides,
     DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
     LinuxRouteConfig, LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits,
@@ -340,6 +341,11 @@ enum Commands {
     Dns {
         #[command(subcommand)]
         command: DnsCmd,
+    },
+    /// Explain routing decisions made by a running instance
+    Rule {
+        #[command(subcommand)]
+        command: RuleCmd,
     },
 }
 
@@ -719,6 +725,41 @@ enum DnsCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable DNS flush result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RuleCmd {
+    /// Explain the current rule, group, and underlying-proxy route
+    Match {
+        #[arg(value_name = "HOST")]
+        host: String,
+        /// Destination port
+        #[arg(long, default_value_t = 443)]
+        port: u16,
+        /// Router protocol tag such as TCP, UDP, HTTP, HTTPS, or QUIC
+        #[arg(long, default_value = "TCP")]
+        protocol: String,
+        /// Client/source IP used by SRC-IP rules
+        #[arg(long = "source", visible_alias = "client", value_name = "IP")]
+        source_ip: Option<std::net::IpAddr>,
+        /// Inbound listener port used by IN-PORT rules
+        #[arg(long, value_name = "PORT")]
+        in_port: Option<u16>,
+        /// Known destination IP; avoids DNS resolution for IP-based rules
+        #[arg(long, value_name = "IP")]
+        destination_ip: Option<std::net::IpAddr>,
+        /// User-Agent context used by USER-AGENT rules
+        #[arg(long, value_name = "VALUE")]
+        user_agent: Option<String>,
+        /// Full request URL used by URL-REGEX rules
+        #[arg(long = "request-url", value_name = "URL")]
+        request_url: Option<String>,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print the stable route explanation as JSON
         #[arg(long)]
         json: bool,
     },
@@ -1141,6 +1182,7 @@ fn run() -> Result<ExitCode> {
         Commands::Connection { command } => run_connection_command(command, &directories),
         Commands::Group { command } => run_group_command(command, &directories),
         Commands::Dns { command } => run_dns_command(command, &directories),
+        Commands::Rule { command } => run_rule_command(command, &directories),
     }
 }
 
@@ -1330,6 +1372,112 @@ fn run_dns_command(command: DnsCmd, directories: &RuntimeDirectories) -> Result<
                 Err(error) => Ok(report_control_error(error)),
             }
         }
+    }
+}
+
+fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Result<ExitCode> {
+    match command {
+        RuleCmd::Match {
+            host,
+            port,
+            protocol,
+            source_ip,
+            in_port,
+            destination_ip,
+            user_agent,
+            request_url,
+            client,
+            json,
+        } => {
+            let request = ControlRouteExplainRequest {
+                host,
+                port,
+                protocol,
+                source_ip,
+                in_port,
+                destination_ip,
+                user_agent,
+                url: request_url,
+            };
+            match client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| client.explain_route(&request))
+            {
+                Ok(explanation) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&explanation)?);
+                    } else {
+                        print_control_route_explanation(&explanation);
+                    }
+                    Ok(if explanation.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    })
+                }
+                Err(error) => Ok(report_control_error(error)),
+            }
+        }
+    }
+}
+
+fn print_control_route_explanation(explanation: &ControlRouteExplanation) {
+    let context = &explanation.context;
+    println!(
+        "route: {}:{} protocol={} revision={}",
+        context.host, context.port, context.protocol, explanation.revision
+    );
+    if let Some(source_ip) = context.source_ip {
+        println!("source: {source_ip}");
+    }
+    println!(
+        "rule: {}{} -> {}",
+        explanation.matched_rule.id,
+        explanation
+            .matched_rule
+            .value
+            .as_deref()
+            .map(|value| format!(" ({})", single_line(value)))
+            .unwrap_or_default(),
+        single_line(&explanation.rule_policy)
+    );
+    for group in &explanation.resolution.groups {
+        println!(
+            "group: {} [{}; {}; {}] -> {}",
+            single_line(&group.name),
+            group.kind,
+            group.stage,
+            group.basis,
+            single_line(&group.selected)
+        );
+    }
+    if !explanation.resolution.policy_chain.is_empty() {
+        println!(
+            "chain: {}",
+            explanation
+                .resolution
+                .policy_chain
+                .iter()
+                .map(|policy| single_line(policy))
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        );
+    }
+    if let Some(action) = &explanation.resolution.builtin_action {
+        println!("action: {action}");
+    } else if let Some(node) = &explanation.resolution.final_node {
+        println!(
+            "node: {} ({})",
+            single_line(node),
+            explanation
+                .resolution
+                .outbound_type
+                .as_deref()
+                .unwrap_or("unknown")
+        );
+    }
+    if let Some(error) = &explanation.resolution.error {
+        println!("unresolved: {}", single_line(error));
     }
 }
 

@@ -1,0 +1,203 @@
+//! End-to-end contract for versioned, read-only runtime route explanations.
+
+use serde_json::Value;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const CONTROL_PASSWORD: &str = "control-secret";
+
+struct RunningSpike {
+    child: Child,
+    profile: PathBuf,
+    writable_root: PathBuf,
+    base_url: String,
+}
+
+impl RunningSpike {
+    fn start() -> Self {
+        let listeners: Vec<_> = (0..2)
+            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+            .collect();
+        let ports: Vec<_> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap().port())
+            .collect();
+        drop(listeners);
+
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let profile = std::env::temp_dir().join(format!("spike-rule-cli-{unique}.conf"));
+        let writable_root = std::env::temp_dir().join(format!("spike-rule-cli-{unique}"));
+        let cache = writable_root.join("cache");
+        let state = writable_root.join("state");
+        let runtime = writable_root.join("runtime");
+        std::fs::write(
+            &profile,
+            format!(
+                "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+                 [Proxy]\nExit = http, 127.0.0.1, 8080, underlying-proxy=Foundation\n\
+                 Foundation = socks5, 127.0.0.1, 1080\n\
+                 [Proxy Group]\nNested = select, Exit\n\
+                 [Rule]\nSRC-IP,192.0.2.0/24,Nested\n\
+                 DOMAIN,rejected.test,REJECT\n\
+                 DOMAIN,missing.test,Missing\n"
+            ),
+        )
+        .unwrap();
+
+        let mixed_address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0]));
+        let api_address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
+        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args([
+                "run",
+                "--file",
+                profile.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1",
+                "--mixed-port",
+                &mixed_address.port().to_string(),
+                "--api-port",
+                &api_address.port().to_string(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--runtime-dir",
+                runtime.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut running = Self {
+            child,
+            profile,
+            writable_root,
+            base_url: format!("http://{api_address}"),
+        };
+        for _ in 0..200 {
+            if TcpStream::connect(api_address).is_ok() {
+                return running;
+            }
+            if let Some(status) = running.child.try_wait().unwrap() {
+                panic!("Spike exited before control API startup: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("Spike control API on {api_address} did not become ready");
+    }
+
+    fn rule(&self, args: &[&str], authenticated: bool) -> Output {
+        let mut command_args = vec!["rule"];
+        command_args.extend_from_slice(args);
+        command_args.extend_from_slice(&["--url", self.base_url.as_str()]);
+        if authenticated {
+            command_args.extend_from_slice(&["--bearer", CONTROL_PASSWORD]);
+        }
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(command_args)
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for RunningSpike {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.profile);
+        let _ = std::fs::remove_dir_all(&self.writable_root);
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn rule_match_explains_context_groups_underlying_builtins_and_auth() {
+    let runtime = RunningSpike::start();
+
+    let proxied = runtime.rule(
+        &[
+            "match",
+            "service.test",
+            "--source",
+            "192.0.2.10",
+            "--protocol",
+            "https",
+            "--json",
+        ],
+        true,
+    );
+    assert!(proxied.status.success(), "{}", stderr(&proxied));
+    let proxied: Value = serde_json::from_slice(&proxied.stdout).unwrap();
+    assert_eq!(proxied["schema_version"], 1);
+    assert_eq!(proxied["ok"], true);
+    assert_eq!(proxied["revision"], 1);
+    assert_eq!(proxied["context"]["host"], "service.test");
+    assert_eq!(proxied["context"]["protocol"], "HTTPS");
+    assert_eq!(proxied["context"]["source_ip"], "192.0.2.10");
+    assert_eq!(proxied["matched_rule"]["id"], "SRC-IP#0");
+    assert_eq!(proxied["matched_rule"]["value"], "192.0.2.0/24");
+    assert_eq!(proxied["rule_policy"], "Nested");
+    assert_eq!(
+        proxied["resolution"]["policy_chain"],
+        serde_json::json!(["Nested", "Exit", "Foundation"])
+    );
+    assert_eq!(
+        proxied["resolution"]["underlying_chain"],
+        serde_json::json!(["Foundation"])
+    );
+    assert_eq!(proxied["resolution"]["groups"][0]["selected"], "Exit");
+    assert_eq!(proxied["resolution"]["final_node"], "Exit");
+    assert_eq!(proxied["resolution"]["outbound_type"], "http");
+
+    let rejected = runtime.rule(&["match", "rejected.test", "--json"], true);
+    assert!(rejected.status.success(), "{}", stderr(&rejected));
+    let rejected: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(rejected["matched_rule"]["id"], "DOMAIN#1");
+    assert_eq!(rejected["resolution"]["builtin_action"], "reject");
+
+    let unmatched = runtime.rule(&["match", "unmatched.test", "--json"], true);
+    assert!(unmatched.status.success(), "{}", stderr(&unmatched));
+    let unmatched: Value = serde_json::from_slice(&unmatched.stdout).unwrap();
+    assert_eq!(unmatched["matched_rule"]["id"], "DEFAULT");
+    assert_eq!(unmatched["rule_policy"], "DIRECT");
+    assert_eq!(unmatched["resolution"]["builtin_action"], "direct");
+
+    let unresolved = runtime.rule(&["match", "missing.test", "--json"], true);
+    assert_eq!(unresolved.status.code(), Some(1), "{}", stderr(&unresolved));
+    let unresolved: Value = serde_json::from_slice(&unresolved.stdout).unwrap();
+    assert_eq!(unresolved["ok"], false);
+    assert_eq!(unresolved["rule_policy"], "Missing");
+    assert!(
+        unresolved["resolution"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown policy")
+    );
+
+    let text = runtime.rule(&["match", "rejected.test"], true);
+    assert!(text.status.success(), "{}", stderr(&text));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("rule: DOMAIN#1 (rejected.test) -> REJECT"));
+    assert!(text.contains("action: reject"));
+
+    let unauthorized = runtime.rule(&["match", "unmatched.test", "--json"], false);
+    assert_eq!(
+        unauthorized.status.code(),
+        Some(4),
+        "{}",
+        stderr(&unauthorized)
+    );
+}
