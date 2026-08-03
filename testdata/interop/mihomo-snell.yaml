@@ -23,3 +23,12 @@ listeners:
     obfs-opts:
       mode: http
       host: snell.example
+  - name: snell-v5-http-obfs
+    type: snell
+    port: 8391
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 5
+    obfs-opts:
+      mode: http
+      host: snell.example

@@ -859,16 +859,16 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             let obfs = param_str(p, "obfs");
             let obfs_host = param_str(p, "obfs-host");
             let obfs_uri = param_str(p, "obfs-uri");
-            if version != 4
-                && (reuse || obfs.is_some() || obfs_host.is_some() || obfs_uri.is_some())
-            {
-                bail!("Snell reuse and obfs parameters are supported only with version=4");
-            }
-            if obfs
-                .as_deref()
-                .is_some_and(|mode| !mode.eq_ignore_ascii_case("http"))
-            {
-                bail!("Snell v4 obfs only supports `http`");
+            // Surge: v4/v5 reject TLS obfuscating; HTTP simple-obfs is allowed.
+            if let Some(mode) = obfs.as_deref() {
+                if mode.eq_ignore_ascii_case("tls") {
+                    bail!(
+                        "Snell version {version} does not support TLS obfuscating (Surge rejects obfs=tls on v4/v5)"
+                    );
+                }
+                if !mode.eq_ignore_ascii_case("http") {
+                    bail!("Snell obfs only supports `http`, got `{mode}`");
+                }
             }
             Ok(Outbound::Snell {
                 server: p
@@ -1303,6 +1303,19 @@ mod tests {
 
     #[test]
     fn snell_rejects_incompatible_versions_and_options() {
+        // Surge allows v5+reuse; Spike runtime shares the v4/v5 wire path.
+        let v5_reuse =
+            outbound_from_proxy_body("snell, 1.2.3.4, 11280, psk=secret, version=5, reuse=true")
+                .unwrap();
+        assert!(matches!(
+            v5_reuse,
+            Outbound::Snell {
+                version: 5,
+                reuse: true,
+                ..
+            }
+        ));
+
         for (body, expected) in [
             ("snell, 1.2.3.4, 11280, psk=secret", "required version"),
             (
@@ -1314,11 +1327,15 @@ mod tests {
                 "Snell v6 is not implemented",
             ),
             (
-                "snell, 1.2.3.4, 11280, psk=secret, version=5, reuse=true",
-                "only with version=4",
+                "snell, 1.2.3.4, 11280, psk=secret, version=4, obfs=tls",
+                "does not support TLS obfuscating",
             ),
             (
-                "snell, 1.2.3.4, 11280, psk=secret, version=4, obfs=tls",
+                "snell, 1.2.3.4, 11280, psk=secret, version=5, obfs=tls",
+                "does not support TLS obfuscating",
+            ),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, version=4, obfs=ws",
                 "only supports `http`",
             ),
         ] {

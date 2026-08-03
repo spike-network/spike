@@ -714,6 +714,8 @@ fn validate_snell_parameters(
     err: &impl Fn(String) -> Diagnostic,
     diags: &mut Vec<Diagnostic>,
 ) {
+    // Spike fail-closes versions outside its v4/v5 TCP subset. Within that
+    // subset, Surge permits the reuse flag and HTTP obfs but rejects TLS obfs.
     let Some(version_value) = parsed
         .params
         .iter()
@@ -742,30 +744,20 @@ fn validate_snell_parameters(
             .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
             .map(|(_, value)| value.as_str())
     };
-    if version != 4 {
-        let reuse = parameter("reuse").is_some_and(is_enabled_boolish);
-        let has_obfs = ["obfs", "obfs-host", "obfs-uri"]
-            .into_iter()
-            .any(|key| parameter(key).is_some());
-        if reuse || has_obfs {
+
+    // Surge: v4/v5 reject TLS obfuscating; HTTP obfs is accepted. Spike only
+    // implements simple-obfs HTTP in front of the shared v4/v5 AEAD path.
+    if let Some(obfs) = parameter("obfs") {
+        if obfs.eq_ignore_ascii_case("tls") {
             diags.push(err(format!(
-                "proxy `{name}` (snell): reuse and obfs parameters require version=4"
+                "proxy `{name}` (snell): version {version} does not support TLS obfuscating (Surge rejects obfs=tls on v4/v5)"
+            )));
+        } else if !obfs.eq_ignore_ascii_case("http") {
+            diags.push(err(format!(
+                "proxy `{name}` (snell): obfs only supports `http`, got `{obfs}`"
             )));
         }
-    } else if let Some(obfs) = parameter("obfs")
-        && !obfs.eq_ignore_ascii_case("http")
-    {
-        diags.push(err(format!(
-            "proxy `{name}` (snell): obfs only supports `http`, got `{obfs}`"
-        )));
     }
-}
-
-fn is_enabled_boolish(value: &str) -> bool {
-    matches!(
-        value.to_ascii_lowercase().as_str(),
-        "true" | "yes" | "on" | "1"
-    )
 }
 
 fn is_boolish(v: &str) -> bool {
@@ -880,8 +872,15 @@ mod tests {
 
     #[test]
     fn validate_snell_version_specific_parameters() {
+        // Align with Surge: v5+reuse is valid; v4+obfs=tls is rejected; v6 unsupported by Spike.
         let profile = parse_str(
-            "[Proxy]\nV6 = snell, 1.2.3.4, 8000, psk=secret, version=6\nV5 = snell, 1.2.3.4, 8000, psk=secret, version=5, reuse=true\nV4 = snell, 1.2.3.4, 8000, psk=secret, version=4, obfs=tls\n[Rule]\nFINAL,V6\n",
+            "[Proxy]\n\
+V6 = snell, 1.2.3.4, 8000, psk=secret, version=6\n\
+V5Reuse = snell, 1.2.3.4, 8000, psk=secret, version=5, reuse=true\n\
+V5HttpObfs = snell, 1.2.3.4, 8000, psk=secret, version=5, obfs=http, obfs-host=cdn.example.com\n\
+V4Tls = snell, 1.2.3.4, 8000, psk=secret, version=4, obfs=tls\n\
+V4Http = snell, 1.2.3.4, 8000, psk=secret, version=4, reuse=true, obfs=http\n\
+[Rule]\nFINAL,V6\n",
             &ParseOptions {
                 expand_includes: false,
                 ..Default::default()
@@ -889,16 +888,28 @@ mod tests {
         )
         .unwrap();
         let diags = validate_proxies(&profile, false, true);
-        assert!(diags.iter().any(|diag| diag.message.contains("version 6")));
         assert!(
-            diags
-                .iter()
-                .any(|diag| diag.message.contains("require version=4"))
+            diags.iter().any(|diag| diag.message.contains("version 6")),
+            "expected v6 unsupported: {diags:?}"
         );
         assert!(
-            diags
-                .iter()
-                .any(|diag| diag.message.contains("only supports `http`"))
+            !diags.iter().any(|diag| diag.message.contains("V5Reuse")),
+            "v5+reuse must be accepted like Surge: {diags:?}"
+        );
+        assert!(
+            !diags.iter().any(|diag| diag.message.contains("V5HttpObfs")),
+            "v5+obfs=http must be accepted: {diags:?}"
+        );
+        assert!(
+            !diags.iter().any(|diag| diag.message.contains("V4Http")),
+            "v4+reuse+obfs=http must be accepted: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|diag| {
+                diag.message.contains("V4Tls")
+                    && diag.message.contains("does not support TLS obfuscating")
+            }),
+            "expected TLS obfs rejection: {diags:?}"
         );
     }
 }

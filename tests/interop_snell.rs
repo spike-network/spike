@@ -15,14 +15,17 @@ const ORIGIN_HOST: &str = "origin.test";
 const PASSWORD: &str = "interop-password";
 const SNELL_V4_PORT: u16 = 8388;
 const SNELL_V5_PORT: u16 = 8389;
-const SNELL_OBFS_PORT: u16 = 8390;
+const SNELL_V4_OBFS_PORT: u16 = 8390;
+const SNELL_V5_OBFS_PORT: u16 = 8391;
 
 #[derive(Clone, Copy)]
 enum SnellCase {
     V4,
     V5,
     V4Reuse,
+    V5Reuse,
     V4HttpObfs,
+    V5HttpObfs,
     WrongPsk,
 }
 
@@ -112,7 +115,8 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
             .network(&network)
             .publish(PublishedPort::tcp(SNELL_V4_PORT))
             .publish(PublishedPort::tcp(SNELL_V5_PORT))
-            .publish(PublishedPort::tcp(SNELL_OBFS_PORT))
+            .publish(PublishedPort::tcp(SNELL_V4_OBFS_PORT))
+            .publish(PublishedPort::tcp(SNELL_V5_OBFS_PORT))
             .mount_read_only(
                 fixture("mihomo-snell.yaml"),
                 "/root/.config/mihomo/config.yaml",
@@ -120,7 +124,12 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
             .command(["-f", "/root/.config/mihomo/config.yaml"]),
     )
     .unwrap();
-    for port in [SNELL_V4_PORT, SNELL_V5_PORT, SNELL_OBFS_PORT] {
+    for port in [
+        SNELL_V4_PORT,
+        SNELL_V5_PORT,
+        SNELL_V4_OBFS_PORT,
+        SNELL_V5_OBFS_PORT,
+    ] {
         snell.wait_for_tcp(port, Duration::from_secs(30)).unwrap();
     }
 
@@ -128,10 +137,17 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
         (SNELL_V4_PORT, SnellCase::V4, "Snell v4", false),
         (SNELL_V5_PORT, SnellCase::V5, "Snell v5", false),
         (SNELL_V4_PORT, SnellCase::V4Reuse, "Snell v4 reuse", true),
+        (SNELL_V5_PORT, SnellCase::V5Reuse, "Snell v5 reuse", true),
         (
-            SNELL_OBFS_PORT,
+            SNELL_V4_OBFS_PORT,
             SnellCase::V4HttpObfs,
             "Snell v4 HTTP obfs",
+            false,
+        ),
+        (
+            SNELL_V5_OBFS_PORT,
+            SnellCase::V5HttpObfs,
+            "Snell v5 HTTP obfs",
             false,
         ),
     ];
@@ -153,7 +169,7 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        4,
+        6,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -186,8 +202,15 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
         SnellCase::V4Reuse => format!(
             "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=4, reuse=true"
         ),
+        SnellCase::V5Reuse => format!(
+            "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=5, reuse=true"
+        ),
         SnellCase::V4HttpObfs => format!(
             "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=4, \
+             obfs=http, obfs-host=snell.example, obfs-uri=/snell"
+        ),
+        SnellCase::V5HttpObfs => format!(
+            "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=5, \
              obfs=http, obfs-host=snell.example, obfs-uri=/snell"
         ),
         SnellCase::WrongPsk => {
