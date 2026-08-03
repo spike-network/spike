@@ -179,9 +179,13 @@ impl ConnectionActivityMarker {
     }
 
     pub(crate) fn mark(&self) {
+        self.record_activity_millis(monotonic_millis());
+    }
+
+    fn record_activity_millis(&self, activity_millis: u64) {
         self.counters
             .last_activity_millis
-            .store(monotonic_millis(), Ordering::Relaxed);
+            .fetch_max(activity_millis, Ordering::Relaxed);
     }
 
     fn idle_for(&self) -> Duration {
@@ -954,6 +958,19 @@ mod auth_tests {
                 upload_bytes_total: u64::MAX,
                 download_bytes_total: u64::MAX,
             }
+        );
+    }
+
+    #[test]
+    fn out_of_order_marks_do_not_make_shutdown_activity_older() {
+        let marker = ConnectionActivityMarker::new(RuntimeMetrics::new());
+        let initial = marker.counters.last_activity_millis.load(Ordering::Relaxed);
+        marker.record_activity_millis(initial + 2);
+        marker.record_activity_millis(initial + 1);
+
+        assert_eq!(
+            marker.counters.last_activity_millis.load(Ordering::Relaxed),
+            initial + 2
         );
     }
 

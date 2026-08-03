@@ -157,8 +157,8 @@ impl IdleSignal {
 
 impl ConnectionActivity {
     pub(crate) fn channel() -> (Self, IdleSignal) {
-        let (sender, receiver) = watch::channel(Instant::now());
         let epoch = Instant::now();
+        let (sender, receiver) = watch::channel(epoch);
         let last_activity_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
         (
             Self {
@@ -191,7 +191,7 @@ impl ConnectionActivity {
         use std::sync::atomic::Ordering;
         let now = Instant::now();
         let elapsed_us = now.duration_since(self.epoch).as_micros() as u64;
-        self.last_activity_us.store(elapsed_us, Ordering::Relaxed);
+        self.record_elapsed_us(elapsed_us);
         if let Some(marker) = self.connection_marker.get() {
             marker.mark();
         }
@@ -204,6 +204,13 @@ impl ConnectionActivity {
         {
             self.sender.send_replace(now);
         }
+    }
+
+    fn record_elapsed_us(&self, elapsed_us: u64) {
+        // Client and remote halves mark the same connection concurrently. A
+        // delayed older call must not overwrite a newer activity timestamp.
+        self.last_activity_us
+            .fetch_max(elapsed_us, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn add_upload_bytes(&self, bytes: usize) {
@@ -459,6 +466,18 @@ mod tests {
 
         let (result, ()) = tokio::join!(reader, writer);
         assert_eq!(result.unwrap(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn out_of_order_activity_marks_do_not_move_the_deadline_backwards() {
+        let (activity, signal) = ConnectionActivity::channel();
+        activity.record_elapsed_us(200_000);
+        activity.record_elapsed_us(100_000);
+
+        assert_eq!(
+            signal.last_activity(),
+            activity.epoch + Duration::from_millis(200)
+        );
     }
 
     #[tokio::test]
