@@ -73,7 +73,10 @@ async fn tcp_connect_inner(
         && host.parse::<std::net::IpAddr>().is_err()
     {
         match TcpStream::connect(SocketAddr::new(ip, port)).await {
-            Ok(s) => return Ok(s),
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
             Err(e) => {
                 tracing::debug!(%host, %ip, error = %e, "pre-resolved dial failed; re-resolving")
             }
@@ -83,7 +86,10 @@ async fn tcp_connect_inner(
     let mut last_err = None;
     for addr in candidates {
         match TcpStream::connect(addr).await {
-            Ok(s) => return Ok(s),
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
             Err(e) => last_err = Some(e),
         }
     }

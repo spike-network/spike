@@ -588,6 +588,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                         continue;
                     }
                 };
+                let _ = socket.set_nodelay(true);
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
                     tracing::error_span!(
                         "data_plane",
@@ -639,6 +640,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                         continue;
                     }
                 };
+                let _ = socket.set_nodelay(true);
                 let destination = match socket.local_addr() {
                     Ok(destination) if destination.is_ipv4() => destination,
                     Ok(destination) => {
