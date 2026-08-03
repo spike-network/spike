@@ -13,6 +13,9 @@ use crate::runtime::tuic::{self, TuicConfig};
 use crate::runtime::udp_relay::PolicyDatagram;
 use crate::runtime::vmess::{self, VmessSecurity};
 use anyhow::{Context, Result, bail};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,19 +146,102 @@ async fn connect_candidates(
     port: u16,
     candidates: Vec<SocketAddr>,
 ) -> Result<TcpStream> {
-    let mut last_error = None;
-    for candidate in candidates {
-        match TcpStream::connect(candidate).await {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
+    if candidates.is_empty() {
+        bail!("no usable addresses for {host}:{port}");
+    }
+    let stream = race_candidates(candidates, |candidate| async move {
+        (candidate, TcpStream::connect(candidate).await)
+    })
+    .await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
+async fn race_candidates<T, Connect, Connecting>(
+    candidates: Vec<SocketAddr>,
+    connect: Connect,
+) -> std::io::Result<T>
+where
+    Connect: Fn(SocketAddr) -> Connecting + Copy,
+    Connecting: Future<Output = (SocketAddr, std::io::Result<T>)>,
+{
+    let mut pending = interleave_address_families(candidates).into_iter();
+    let first = pending.next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no TCP candidates")
+    })?;
+    let mut attempts = FuturesUnordered::new();
+    attempts.push(connect(first));
+    let delay = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
+    tokio::pin!(delay);
+
+    loop {
+        tokio::select! {
+            result = attempts.next(), if !attempts.is_empty() => {
+                let Some((address, result)) = result else {
+                    continue;
+                };
+                match result {
+                    Ok(value) => return Ok(value),
+                    Err(error) => {
+                        tracing::debug!(%address, %error, "TCP candidate failed");
+                        if attempts.is_empty() {
+                            if let Some(next) = pending.next() {
+                                attempts.push(connect(next));
+                                delay.as_mut().reset(
+                                    tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY,
+                                );
+                            } else {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
             }
-            Err(error) => last_error = Some(error),
+            _ = &mut delay, if !pending.as_slice().is_empty() => {
+                if let Some(next) = pending.next() {
+                    attempts.push(connect(next));
+                    delay.as_mut().reset(
+                        tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY,
+                    );
+                }
+            }
         }
     }
-    Err(last_error
-        .map(Into::into)
-        .unwrap_or_else(|| anyhow::anyhow!("no usable addresses for {host}:{port}")))
+}
+
+fn interleave_address_families(candidates: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    let mut ipv4 = VecDeque::new();
+    let mut ipv6 = VecDeque::new();
+    let mut first_is_ipv6 = None;
+    for candidate in candidates {
+        if !seen.insert(candidate) {
+            continue;
+        }
+        first_is_ipv6.get_or_insert(candidate.is_ipv6());
+        if candidate.is_ipv6() {
+            ipv6.push_back(candidate);
+        } else {
+            ipv4.push_back(candidate);
+        }
+    }
+
+    let mut use_ipv6 = first_is_ipv6.unwrap_or(false);
+    let mut ordered = Vec::with_capacity(ipv4.len() + ipv6.len());
+    while !ipv4.is_empty() || !ipv6.is_empty() {
+        let candidate = if use_ipv6 {
+            ipv6.pop_front().or_else(|| ipv4.pop_front())
+        } else {
+            ipv4.pop_front().or_else(|| ipv6.pop_front())
+        };
+        if let Some(candidate) = candidate {
+            ordered.push(candidate);
+        }
+        use_ipv6 = !use_ipv6;
+    }
+    ordered
 }
 
 pub(crate) async fn resolve_addresses(
@@ -1191,6 +1277,58 @@ mod parse_tests {
 
         assert_eq!(stream.peer_addr().unwrap().ip().to_string(), "127.0.0.1");
         accept.await.unwrap();
+    }
+
+    #[test]
+    fn candidates_preserve_resolver_preference_and_alternate_families() {
+        let addresses = interleave_address_families(vec![
+            "[2001:db8::1]:443".parse().unwrap(),
+            "[2001:db8::2]:443".parse().unwrap(),
+            "192.0.2.1:443".parse().unwrap(),
+            "192.0.2.2:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+        ]);
+
+        assert_eq!(
+            addresses,
+            vec![
+                "[2001:db8::1]:443".parse().unwrap(),
+                "192.0.2.1:443".parse().unwrap(),
+                "[2001:db8::2]:443".parse().unwrap(),
+                "192.0.2.2:443".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_first_family_does_not_block_the_other_family() {
+        let slow = "[2001:db8::1]:443".parse().unwrap();
+        let fast = "192.0.2.1:443".parse().unwrap();
+        let started = std::time::Instant::now();
+
+        let winner = tokio::time::timeout(
+            Duration::from_secs(1),
+            race_candidates(vec![slow, fast], move |address| async move {
+                if address == slow {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    (
+                        address,
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "simulated stalled address",
+                        )),
+                    )
+                } else {
+                    (address, Ok(address))
+                }
+            }),
+        )
+        .await
+        .expect("alternate family should start before the first attempt times out")
+        .unwrap();
+
+        assert_eq!(winner, fast);
+        assert!(started.elapsed() >= HAPPY_EYEBALLS_DELAY);
     }
 
     async fn assert_chained_protocol_starts_with_tls(outbound: Outbound) {
