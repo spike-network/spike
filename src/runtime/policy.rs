@@ -126,10 +126,67 @@ pub struct PolicyTable {
     pub test_timeout: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyNameKind {
+    Builtin,
+    Proxy,
+    Group,
+}
+
+impl PolicyNameKind {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Builtin => "built-in policy",
+            Self::Proxy => "[Proxy] entry",
+            Self::Group => "[Proxy Group] entry",
+        }
+    }
+}
+
+struct RegisteredPolicyName {
+    spelling: String,
+    kind: PolicyNameKind,
+}
+
+fn register_policy_name(
+    names: &mut HashMap<String, RegisteredPolicyName>,
+    name: &str,
+    kind: PolicyNameKind,
+) -> Result<()> {
+    let folded = name.to_ascii_lowercase();
+    let Some(existing) = names.get(&folded) else {
+        names.insert(
+            folded,
+            RegisteredPolicyName {
+                spelling: name.to_string(),
+                kind,
+            },
+        );
+        return Ok(());
+    };
+
+    // Preserve the existing handling for exact repeated entries within one
+    // section. Profile validation reports ordinary duplicates, while exact
+    // requirement-conditional definitions are intentionally accepted.
+    if existing.kind == kind && existing.spelling == name {
+        return Ok(());
+    }
+
+    bail!(
+        "policy name collision: {} `{}` conflicts with {} `{}`; policy names are ASCII case-insensitive",
+        kind.description(),
+        name,
+        existing.kind.description(),
+        existing.spelling,
+    )
+}
+
 impl PolicyTable {
     pub fn from_profile(profile: &Profile) -> Result<Self> {
+        let mut policy_names = HashMap::new();
         let mut leaves: HashMap<String, LeafPolicy> = HashMap::new();
         for name in BUILTIN_POLICIES {
+            register_policy_name(&mut policy_names, name, PolicyNameKind::Builtin)?;
             let outbound = if name.eq_ignore_ascii_case("DIRECT") {
                 Outbound::Direct
             } else if is_builtin_reject_policy(name) {
@@ -145,6 +202,7 @@ impl PolicyTable {
         for section in profile.sections_named("Proxy") {
             for entry in &section.entries {
                 if let Entry::Named { name, body, .. } = entry {
+                    register_policy_name(&mut policy_names, name, PolicyNameKind::Proxy)?;
                     let leaf =
                         leaf_from_proxy_body(body).with_context(|| format!("proxy `{name}`"))?;
                     leaves.insert(name.clone(), leaf);
@@ -166,6 +224,7 @@ impl PolicyTable {
         for section in profile.sections_named("Proxy Group") {
             for entry in &section.entries {
                 if let Entry::Named { name, body, .. } = entry {
+                    register_policy_name(&mut policy_names, name, PolicyNameKind::Group)?;
                     let g = parse_group_body(body).map_err(|e| anyhow::anyhow!(e))?;
                     let def = group_def_from_parsed(name, &g, &leaf_names)?;
                     if !groups.contains_key(name) {
@@ -187,6 +246,7 @@ impl PolicyTable {
             proxy_test_url,
             test_timeout,
         };
+        table.validate_compiled_policy_names()?;
         table.reexpand_include_other_groups()?;
         table.validate_smart_group_constraints()?;
         Ok(table)
@@ -326,6 +386,10 @@ impl PolicyTable {
             }
         }
 
+        // Keep dynamic provider injection under the same global namespace
+        // invariant as statically configured leaves and groups.
+        self.validate_compiled_policy_names()?;
+
         // Re-expand include-other-group now that remote members exist
         self.reexpand_include_other_groups()?;
         self.validate_smart_group_constraints()?;
@@ -335,6 +399,21 @@ impl PolicyTable {
 
     fn reexpand_include_other_groups(&mut self) -> Result<()> {
         expand_group_definitions(&mut self.groups)
+    }
+
+    fn validate_compiled_policy_names(&self) -> Result<()> {
+        let mut names = HashMap::new();
+        let mut leaves = self.leaves.keys().collect::<Vec<_>>();
+        leaves.sort_by_key(|name| name.to_ascii_lowercase());
+        for name in leaves {
+            register_policy_name(&mut names, name, PolicyNameKind::Proxy)?;
+        }
+        let mut groups = self.groups.keys().collect::<Vec<_>>();
+        groups.sort_by_key(|name| name.to_ascii_lowercase());
+        for name in groups {
+            register_policy_name(&mut names, name, PolicyNameKind::Group)?;
+        }
+        Ok(())
     }
 
     fn validate_smart_group_constraints(&self) -> Result<()> {
@@ -1399,6 +1478,74 @@ mod tests {
     }
 
     #[test]
+    fn policy_table_rejects_case_insensitive_name_collisions() {
+        for (source, expected_names) in [
+            (
+                "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nShared = select, DIRECT\n",
+                ("Shared", "Shared"),
+            ),
+            (
+                "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nshared = select, DIRECT\n",
+                ("Shared", "shared"),
+            ),
+            (
+                "[Proxy]\nNode = http, 127.0.0.1, 8000\nnode = http, 127.0.0.1, 8001\n",
+                ("Node", "node"),
+            ),
+            (
+                "[Proxy Group]\nGroup = select, DIRECT\ngroup = select, DIRECT\n",
+                ("Group", "group"),
+            ),
+            (
+                "[Proxy]\ndirect = http, 127.0.0.1, 8000\n",
+                ("DIRECT", "direct"),
+            ),
+        ] {
+            let profile = parse_str(
+                source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let error = PolicyTable::from_profile(&profile).unwrap_err().to_string();
+            assert!(error.contains("policy name collision"), "{error}");
+            assert!(error.contains(expected_names.0), "{error}");
+            assert!(error.contains(expected_names.1), "{error}");
+            assert!(error.contains("ASCII case-insensitive"), "{error}");
+        }
+    }
+
+    #[test]
+    fn exact_same_namespace_names_keep_existing_last_wins_behavior() {
+        let profile = parse_str(
+            r#"
+[Proxy]
+Node = http, first.example, 8000
+Node = http, second.example, 8001
+[Proxy Group]
+Group = select, DIRECT
+Group = select, Node
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        assert!(matches!(
+            &table.find_leaf("Node").unwrap().outbound,
+            Outbound::Http { server, port, .. }
+                if server == "second.example" && *port == 8001
+        ));
+        assert_eq!(table.find_group("Group").unwrap().members, ["Node"]);
+        assert_eq!(table.group_order, ["Group"]);
+    }
+
+    #[test]
     fn compile_select_group() {
         let p = parse_str(
             r#"
@@ -1551,6 +1698,48 @@ Provider = select, policy-path=policy-path/nodes.list
         assert!(report.ok());
         assert_eq!(report.proxies_added, 2);
         assert_eq!(table.find_group("Filtered").unwrap().members, ["NodeA"]);
+    }
+
+    #[tokio::test]
+    async fn policy_path_names_are_scoped_away_from_case_insensitive_group_collisions() {
+        let profile = parse_str(
+            r#"
+[Proxy Group]
+nodea = select, DIRECT
+Provider = select, policy-path=policy-path/nodes.list
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut table = PolicyTable::from_profile(&profile).unwrap();
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures/synthetic");
+
+        let report = table
+            .load_policy_paths(
+                &profile,
+                crate::runtime::policy_path::PolicyPathLoadOptions {
+                    base_dir: fixture_dir,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(report.ok());
+        assert!(table.find_leaf("Provider/NodeA").is_some());
+        assert!(
+            table
+                .find_group("Provider")
+                .unwrap()
+                .members
+                .iter()
+                .any(|member| member == "Provider/NodeA")
+        );
+        table.validate_compiled_policy_names().unwrap();
     }
 
     #[test]

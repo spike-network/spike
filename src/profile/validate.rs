@@ -112,6 +112,7 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
     if options.unique_policy_names {
         check_unique_named(&mut diags, profile, "Proxy");
         check_unique_named(&mut diags, profile, "Proxy Group");
+        check_case_insensitive_policy_names(&mut diags, profile);
     }
 
     // Collect policy universe
@@ -262,6 +263,103 @@ fn check_unique_named(diags: &mut Vec<Diagnostic>, profile: &Profile, section_na
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PolicyNameKind {
+    Builtin,
+    Proxy,
+    Group,
+}
+
+impl PolicyNameKind {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Builtin => "built-in policy",
+            Self::Proxy => "[Proxy] entry",
+            Self::Group => "[Proxy Group] entry",
+        }
+    }
+}
+
+struct SeenPolicyName {
+    spelling: String,
+    kind: PolicyNameKind,
+    line: Option<usize>,
+    file: Option<PathBuf>,
+}
+
+fn check_case_insensitive_policy_names(diags: &mut Vec<Diagnostic>, profile: &Profile) {
+    let mut seen = BTreeMap::<String, SeenPolicyName>::new();
+    for builtin in crate::profile::BUILTIN_POLICIES {
+        seen.insert(
+            builtin.to_ascii_lowercase(),
+            SeenPolicyName {
+                spelling: (*builtin).to_string(),
+                kind: PolicyNameKind::Builtin,
+                line: None,
+                file: None,
+            },
+        );
+    }
+
+    for (section_name, kind) in [
+        ("Proxy", PolicyNameKind::Proxy),
+        ("Proxy Group", PolicyNameKind::Group),
+    ] {
+        for section in profile.sections_named(section_name) {
+            for entry in &section.entries {
+                let Entry::Named {
+                    name, line, file, ..
+                } = entry
+                else {
+                    continue;
+                };
+                let folded = name.to_ascii_lowercase();
+                let Some(existing) = seen.get(&folded) else {
+                    seen.insert(
+                        folded,
+                        SeenPolicyName {
+                            spelling: name.clone(),
+                            kind,
+                            line: Some(*line),
+                            file: file.clone(),
+                        },
+                    );
+                    continue;
+                };
+
+                // Exact repeated definitions in one section are handled by
+                // `check_unique_named`, including its requirement semantics.
+                if existing.kind == kind && existing.spelling == *name {
+                    continue;
+                }
+
+                let first_location = existing.line.map_or_else(String::new, |line| {
+                    format!(
+                        " (first at line {line}{})",
+                        existing
+                            .file
+                            .as_ref()
+                            .map(|path| format!(" in {}", path.display()))
+                            .unwrap_or_default()
+                    )
+                });
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    message: format!(
+                        "policy name collision: {} `{name}` conflicts with {} `{}`{first_location}; policy names are ASCII case-insensitive",
+                        kind.description(),
+                        existing.kind.description(),
+                        existing.spelling,
+                    ),
+                    line: Some(*line),
+                    file: file.clone(),
+                    section: Some(section_name.into()),
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +402,36 @@ mod tests {
                 .iter()
                 .any(|d| d.message.contains("duplicate"))
         );
+    }
+
+    #[test]
+    fn policy_name_collisions_are_validation_errors() {
+        for source in [
+            "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nShared = select, DIRECT\n",
+            "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nshared = select, DIRECT\n",
+            "[Proxy]\nNode = http, 127.0.0.1, 8000\nnode = http, 127.0.0.1, 8001\n",
+            "[Proxy Group]\nGroup = select, DIRECT\ngroup = select, DIRECT\n",
+            "[Proxy]\ndirect = http, 127.0.0.1, 8000\n",
+        ] {
+            let profile = parse_str(
+                source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let report = validate(&profile, &ValidateOptions::default());
+            assert!(
+                report.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.severity == Severity::Error
+                        && diagnostic.message.contains("policy name collision")
+                        && diagnostic.message.contains("ASCII case-insensitive")
+                }),
+                "missing collision diagnostic for {source:?}: {:?}",
+                report.diagnostics
+            );
+        }
     }
 
     #[test]
