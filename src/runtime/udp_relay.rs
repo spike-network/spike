@@ -29,8 +29,23 @@ use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, info, warn};
 
 const MAX_SESSIONS_PER_ASSOCIATE: usize = 256;
+const MAX_ROUTE_CACHE_ENTRIES: usize = 512;
+// Short TTL: keeps per-packet matching off the hot path while still following
+// group selection / health changes quickly.
+const ROUTE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 type SessionKey = (SocketAddr, String); // (client, policy)
+
+/// Cached rule-match + group resolution for one `(dest_host, dest_port)`.
+struct CachedUdpRoute {
+    policy: String,
+    rule: String,
+    group: String,
+    leaf_name: String,
+    leaf: LeafPolicy,
+    smart_group: Option<String>,
+    resolved_at: Instant,
+}
 pub(crate) type UdpSessionPacket = (String, u16, Vec<u8>);
 
 type PolicyDatagramFuture<'a> =
@@ -302,6 +317,7 @@ where
     let mut ctrl_buf = [0u8; 1];
     let mut buf = vec![0u8; 65535];
     let mut sessions: HashMap<SessionKey, UdpSessionHandle> = HashMap::new();
+    let mut route_cache: HashMap<(String, u16), CachedUdpRoute> = HashMap::new();
     let mut client_source =
         (requested_udp_port != 0).then(|| SocketAddr::new(peer.ip(), requested_udp_port));
 
@@ -334,6 +350,7 @@ where
                     &engine,
                     &conn_log,
                     &mut sessions,
+                    &mut route_cache,
                 ).await {
                     debug!(error = %e, "socks5 udp packet drop");
                 }
@@ -370,20 +387,46 @@ async fn handle_client_udp(
     engine: &Arc<PolicyEngine>,
     conn_log: &Arc<ConnectionLog>,
     sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
+    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
-    let route = resolve_policy_meta(
-        &ctx.general,
-        &ctx.router,
-        &ctx.dns,
-        &ctx.geoip,
-        base_meta(from, ctx.in_port, &host, port, "UDP"),
-    )
-    .await;
-    let policy = route.policy;
-    let group = group_for_policy(engine, &policy);
-    let resolved = engine.resolve_udp_leaf(&policy, &host).await?;
-    let key = (from, format!("{policy}\0{}", resolved.leaf_name));
+    let cache_key = (host.clone(), port);
+    let fresh = route_cache
+        .get(&cache_key)
+        .is_some_and(|cached| cached.resolved_at.elapsed() < ROUTE_CACHE_TTL);
+    if !fresh {
+        let route = resolve_policy_meta(
+            &ctx.general,
+            &ctx.router,
+            &ctx.dns,
+            &ctx.geoip,
+            base_meta(from, ctx.in_port, &host, port, "UDP"),
+        )
+        .await;
+        let policy = route.policy;
+        let group = group_for_policy(engine, &policy);
+        let resolved = engine.resolve_udp_leaf(&policy, &host).await?;
+        if route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES {
+            route_cache.retain(|_, cached| cached.resolved_at.elapsed() < ROUTE_CACHE_TTL);
+            if route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES {
+                route_cache.clear();
+            }
+        }
+        route_cache.insert(
+            cache_key.clone(),
+            CachedUdpRoute {
+                policy,
+                rule: route.rule,
+                group,
+                leaf_name: resolved.leaf_name,
+                leaf: resolved.leaf,
+                smart_group: resolved.smart_group,
+                resolved_at: Instant::now(),
+            },
+        );
+    }
+    let route = &route_cache[&cache_key];
+    let key = (from, format!("{}\0{}", route.policy, route.leaf_name));
 
     // Prune closed sessions
     sessions.retain(|_, handle| !handle.is_closed());
@@ -399,18 +442,18 @@ async fn handle_client_udp(
             },
             UdpSessionLog {
                 peer: from.to_string(),
-                host: resolved.leaf_name.clone(),
+                host: route.leaf_name.clone(),
                 port: 0,
                 kind: "socks5-udp-session",
             },
             UdpSessionRoute {
                 engine: Arc::clone(engine),
-                policy: policy.clone(),
-                group,
-                rule: route.rule,
-                leaf_name: resolved.leaf_name,
-                leaf: resolved.leaf,
-                smart_group: resolved.smart_group,
+                policy: route.policy.clone(),
+                group: route.group.clone(),
+                rule: route.rule.clone(),
+                leaf_name: route.leaf_name.clone(),
+                leaf: route.leaf.clone(),
+                smart_group: route.smart_group.clone(),
                 smart_target_host: host.clone(),
             },
             conn_log.clone(),
