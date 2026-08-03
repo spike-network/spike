@@ -33,6 +33,7 @@ mod port_hopping;
 mod provider_refresh;
 mod proxy_headers;
 mod quinn_datagram;
+mod readiness;
 mod remote_cache;
 mod remote_include;
 mod router;
@@ -68,15 +69,16 @@ pub use control_client::{
     CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION, CONTROL_EVENT_SCHEMA_VERSION,
     CONTROL_GROUP_SCHEMA_VERSION, CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
     CONTROL_METRICS_SCHEMA_VERSION, CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
-    CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth,
-    ControlClientError, ControlConnection, ControlConnectionKill, ControlConnectionMetrics,
-    ControlConnections, ControlDnsFlush, ControlDnsMetrics, ControlDnsQuery, ControlDnsStep,
-    ControlEvent, ControlEventMetrics, ControlEvents, ControlFailureKind, ControlGroup,
-    ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask,
-    ControlGroupTestTaskMetrics, ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups,
-    ControlLogEntry, ControlLogs, ControlMetrics, ControlProviderRefresh,
-    ControlProviderRefreshResult, ControlReload, ControlSmartGroup, ControlSmartMember,
-    ControlStatus,
+    CONTROL_READINESS_SCHEMA_VERSION, CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION,
+    ControlApiClient, ControlAuth, ControlClientError, ControlConnection, ControlConnectionKill,
+    ControlConnectionMetrics, ControlConnections, ControlDnsFlush, ControlDnsMetrics,
+    ControlDnsQuery, ControlDnsStep, ControlEvent, ControlEventMetrics, ControlEvents,
+    ControlFailureKind, ControlGroup, ControlGroupSelection, ControlGroupTest,
+    ControlGroupTestResult, ControlGroupTestTask, ControlGroupTestTaskMetrics,
+    ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlLogEntry, ControlLogs,
+    ControlMetrics, ControlProviderRefresh, ControlProviderRefreshResult, ControlReadiness,
+    ControlReadinessCheck, ControlReadinessStatus, ControlReload, ControlSmartGroup,
+    ControlSmartMember, ControlStatus,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use doctor::{

@@ -3,6 +3,7 @@
 
 use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::inbound::{group_for_policy, resolve_policy_meta};
+use crate::runtime::readiness::RuntimeComponentGuard;
 use crate::runtime::router::RequestMeta;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::tun_tcp::{TunPacketSink, TunUdpDatagram, TunUdpFlow, TunUdpIo};
@@ -39,16 +40,13 @@ impl TunUdpRuntime {
         conn_log: Arc<ConnectionLog>,
         semaphore: Arc<Semaphore>,
         idle_timeout: Duration,
+        readiness_guard: RuntimeComponentGuard,
     ) -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run_manager(
-            io,
-            state,
-            conn_log,
-            semaphore,
-            idle_timeout,
-            command_rx,
-        ));
+        let task = tokio::spawn(async move {
+            let _readiness_guard = readiness_guard;
+            run_manager(io, state, conn_log, semaphore, idle_timeout, command_rx).await
+        });
         Self {
             commands,
             task,

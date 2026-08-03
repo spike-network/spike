@@ -1,6 +1,7 @@
 //! IPv4 TCP/UDP flow adaptation around one Linux TUN queue.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::runtime::readiness::RuntimeComponentGuard;
 use crate::runtime::{TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result, bail};
 use smoltcp::iface::{
@@ -104,7 +105,11 @@ pub(crate) struct TunTcpRuntime {
 }
 
 impl TunTcpRuntime {
-    pub(crate) fn start(device: TunDevice, semaphore: Arc<Semaphore>) -> Result<Self> {
+    pub(crate) fn start(
+        device: TunDevice,
+        semaphore: Arc<Semaphore>,
+        readiness_guard: RuntimeComponentGuard,
+    ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         {
             device
@@ -116,18 +121,22 @@ impl TunTcpRuntime {
             let (udp_tx, udp_incoming) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
             let (packet_tx, packet_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
             let (commands, command_rx) = mpsc::unbounded_channel();
-            let task = tokio::spawn(run_linux_driver(
-                device,
-                shared,
-                semaphore,
-                DriverChannels {
-                    accepted: accepted_tx,
-                    udp_incoming: udp_tx,
-                    udp_outbound: packet_rx,
-                    commands: command_rx,
-                },
-                config.mtu as usize,
-            ));
+            let task = tokio::spawn(async move {
+                let _readiness_guard = readiness_guard;
+                run_linux_driver(
+                    device,
+                    shared,
+                    semaphore,
+                    DriverChannels {
+                        accepted: accepted_tx,
+                        udp_incoming: udp_tx,
+                        udp_outbound: packet_rx,
+                        commands: command_rx,
+                    },
+                    config.mtu as usize,
+                )
+                .await
+            });
             Ok(Self {
                 accepted,
                 udp_io: Some(TunUdpIo {
@@ -145,7 +154,7 @@ impl TunTcpRuntime {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (device, semaphore);
+            let _ = (device, semaphore, readiness_guard);
             bail!("TUN forwarding is supported only on Linux")
         }
     }

@@ -261,6 +261,57 @@ fn status_queries_the_real_authenticated_runtime_endpoint() {
 }
 
 #[test]
+fn readiness_is_authenticated_and_keeps_health_as_liveness() {
+    let runtime = RunningSpike::start();
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    let unauthenticated = client
+        .get(format!("{}/ready", runtime.base_url))
+        .send()
+        .unwrap();
+    assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let health_response = client
+        .get(format!("{}/health", runtime.base_url))
+        .bearer_auth("control-secret")
+        .send()
+        .unwrap();
+    let health: Value = serde_json::from_reader(health_response).unwrap();
+    assert_eq!(health, serde_json::json!({ "ok": true }));
+
+    let readiness = (0..100)
+        .find_map(|_| {
+            let response = client
+                .get(format!("{}/ready", runtime.base_url))
+                .bearer_auth("control-secret")
+                .send()
+                .unwrap();
+            if response.status() == reqwest::StatusCode::OK {
+                Some(serde_json::from_reader::<_, Value>(response).unwrap())
+            } else {
+                assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+                std::thread::sleep(Duration::from_millis(10));
+                None
+            }
+        })
+        .expect("runtime never became ready");
+    assert_eq!(readiness["schema_version"], 1);
+    assert_eq!(readiness["ok"], true);
+    assert_eq!(readiness["status"], "ready");
+    assert_eq!(readiness["revision"], 1);
+    assert_eq!(readiness["checks"][0]["name"], "snapshot");
+    assert_eq!(readiness["checks"][1]["name"], "runtime");
+    assert_eq!(readiness["checks"][2]["name"], "listeners");
+    assert_eq!(readiness["checks"][2]["expected"], 1);
+    assert_eq!(readiness["checks"][2]["active"], 1);
+    assert_eq!(readiness["checks"][3]["name"], "capture");
+    assert_eq!(readiness["checks"][3]["expected"], 0);
+}
+
+#[test]
 fn status_supports_basic_auth_and_text_output() {
     let server = MockApi::start("200 OK", STATUS_WITH_REFRESH_BODY);
     let output = spike(&[

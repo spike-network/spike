@@ -14,6 +14,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_READINESS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION: u32 = 1;
@@ -113,6 +114,40 @@ pub struct ControlStatus {
     pub gateway: Option<GatewayPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_refresh: Option<ControlProviderRefresh>,
+}
+
+/// Overall and per-check state returned by `/ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlReadinessStatus {
+    Ready,
+    Degraded,
+    NotReady,
+}
+
+/// One stable, low-cardinality runtime readiness check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReadinessCheck {
+    pub name: String,
+    pub status: ControlReadinessStatus,
+    /// Stable machine-readable reason code. It never contains paths or addresses.
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<usize>,
+}
+
+/// Stable `/ready` response for supervisors and orchestration probes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReadiness {
+    pub schema_version: u32,
+    /// Whether the runtime may receive new traffic. Degraded runtimes remain ready.
+    pub ok: bool,
+    pub status: ControlReadinessStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    pub checks: Vec<ControlReadinessCheck>,
 }
 
 /// Scheduler state and cumulative provider refresh counters.

@@ -15,6 +15,7 @@ use crate::runtime::provider_refresh::{
     ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL, retry_backoff,
     scheduled_delay,
 };
+use crate::runtime::readiness::{ComponentCounts, RuntimePhase, RuntimeReadiness};
 use crate::runtime::router::Router;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
@@ -105,19 +106,23 @@ pub struct ControlPlane {
     provider_refresh_lock: tokio::sync::Mutex<()>,
     reload_lock: tokio::sync::Mutex<()>,
     transparent: TransparentControl,
+    readiness: Arc<RuntimeReadiness>,
 }
 
 impl ControlPlane {
     pub(crate) fn new(
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         conn_log: Arc<ConnectionLog>,
-        profile_path: PathBuf,
         directories: crate::runtime::RuntimeDirectories,
         selection_store: Arc<SelectionStore>,
         events: Arc<RuntimeEventLog>,
         transparent: TransparentControl,
+        readiness: Arc<RuntimeReadiness>,
     ) -> Self {
-        let provider_refresh = state.load().provider_refresh;
+        let current = state.load();
+        let provider_refresh = current.provider_refresh;
+        let profile_path = current.profile_path.clone();
+        drop(current);
         let group_tests = GroupTestTaskManager::new(Arc::clone(&events), 100, 4);
         let started_at = Instant::now();
         let started_at_unix = SystemTime::now()
@@ -139,7 +144,15 @@ impl ControlPlane {
             provider_refresh_lock: tokio::sync::Mutex::new(()),
             reload_lock: tokio::sync::Mutex::new(()),
             transparent,
+            readiness,
         }
+    }
+
+    pub fn readiness(&self) -> crate::runtime::ControlReadiness {
+        let snap = self.state.load_full();
+        let runtime = self.readiness.snapshot();
+        let provider = self.provider_refresh_status();
+        readiness_report(snap.revision, runtime, &provider)
     }
 
     pub fn start_group_test(
@@ -510,6 +523,101 @@ pub(crate) enum ProviderRefreshRequestError {
     Busy,
     #[error(transparent)]
     Failed(anyhow::Error),
+}
+
+fn readiness_report(
+    revision: u64,
+    runtime: crate::runtime::readiness::RuntimeReadinessSnapshot,
+    provider: &crate::runtime::ControlProviderRefresh,
+) -> crate::runtime::ControlReadiness {
+    use crate::runtime::ControlReadinessStatus::{Degraded, NotReady, Ready};
+
+    let mut checks = Vec::with_capacity(5);
+    let snapshot_ready = revision > 0;
+    checks.push(crate::runtime::ControlReadinessCheck {
+        name: "snapshot".into(),
+        status: if snapshot_ready { Ready } else { NotReady },
+        reason: if snapshot_ready {
+            "active_snapshot"
+        } else {
+            "snapshot_unavailable"
+        }
+        .into(),
+        expected: Some(1),
+        active: Some(usize::from(snapshot_ready)),
+    });
+
+    let (runtime_status, runtime_reason) = match runtime.phase {
+        RuntimePhase::Starting => (NotReady, "runtime_starting"),
+        RuntimePhase::Serving => (Ready, "runtime_serving"),
+        RuntimePhase::ShuttingDown => (NotReady, "runtime_shutting_down"),
+    };
+    checks.push(crate::runtime::ControlReadinessCheck {
+        name: "runtime".into(),
+        status: runtime_status,
+        reason: runtime_reason.into(),
+        expected: None,
+        active: None,
+    });
+    checks.push(component_readiness_check("listeners", runtime.listeners));
+    checks.push(component_readiness_check("capture", runtime.capture));
+
+    let (provider_status, provider_reason) = if !provider.enabled {
+        (Ready, "provider_refresh_not_configured")
+    } else if provider.consecutive_failures > 0 {
+        // The active transaction snapshot remains usable after refresh failures.
+        // Surface the operator signal without taking the data plane out of service.
+        (Degraded, "provider_refresh_failed")
+    } else if provider.refreshing {
+        (Ready, "provider_refresh_in_progress")
+    } else {
+        (Ready, "provider_refresh_healthy")
+    };
+    checks.push(crate::runtime::ControlReadinessCheck {
+        name: "providers".into(),
+        status: provider_status,
+        reason: provider_reason.into(),
+        expected: None,
+        active: None,
+    });
+
+    let ok = checks.iter().all(|check| check.status != NotReady);
+    let status = if !ok {
+        NotReady
+    } else if checks.iter().any(|check| check.status == Degraded) {
+        Degraded
+    } else {
+        Ready
+    };
+    crate::runtime::ControlReadiness {
+        schema_version: crate::runtime::CONTROL_READINESS_SCHEMA_VERSION,
+        ok,
+        status,
+        revision: snapshot_ready.then_some(revision),
+        checks,
+    }
+}
+
+fn component_readiness_check(
+    name: &'static str,
+    counts: ComponentCounts,
+) -> crate::runtime::ControlReadinessCheck {
+    use crate::runtime::ControlReadinessStatus::{NotReady, Ready};
+
+    let (status, reason) = if counts.expected == 0 {
+        (Ready, format!("{name}_not_configured"))
+    } else if counts.active == counts.expected {
+        (Ready, format!("all_expected_{name}_active"))
+    } else {
+        (NotReady, format!("expected_{name}_inactive"))
+    };
+    crate::runtime::ControlReadinessCheck {
+        name: name.into(),
+        status,
+        reason,
+        expected: Some(counts.expected),
+        active: Some(counts.active),
+    }
 }
 
 pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
@@ -909,6 +1017,7 @@ fn control_router(state: ControlApiState) -> AxumRouter {
     AxumRouter::new()
         .route("/", get(control_root))
         .route("/health", get(control_health))
+        .route("/ready", get(control_readiness))
         .route("/status", get(control_status))
         .route("/connections", get(control_connections))
         .route("/connections/{id}", delete(control_connection_kill))
@@ -1034,6 +1143,16 @@ async fn control_root(State(state): State<ControlApiState>) -> Response {
 
 async fn control_health() -> Response {
     control_json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+async fn control_readiness(State(state): State<ControlApiState>) -> Response {
+    let readiness = state.plane.readiness();
+    let status = if readiness.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    control_json(status, readiness)
 }
 
 async fn control_status(State(state): State<ControlApiState>) -> Response {
@@ -1631,6 +1750,28 @@ mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
 
+    fn provider_status(
+        enabled: bool,
+        consecutive_failures: u32,
+    ) -> crate::runtime::ControlProviderRefresh {
+        crate::runtime::ControlProviderRefresh {
+            enabled,
+            policy_providers: usize::from(enabled),
+            ruleset_providers: 0,
+            interval_seconds: enabled.then_some(3600),
+            next_attempt_unix: None,
+            refreshing: false,
+            backoff_seconds: None,
+            last_attempt_unix: None,
+            last_success_unix: None,
+            last_result: (consecutive_failures > 0).then(|| "error".into()),
+            attempts_total: u64::from(consecutive_failures),
+            successes_total: 0,
+            failures_total: u64::from(consecutive_failures),
+            consecutive_failures,
+        }
+    }
+
     fn table_with_external_group() -> PolicyTable {
         let profile = parse_str(
             "[Proxy Group]\nRemote = select, policy-path=https://example.test/list\n",
@@ -1665,5 +1806,61 @@ mod tests {
             .members
             .push("DIRECT".to_string());
         assert!(ensure_policy_paths_complete(&complete, &PolicyPathReport::default()).is_ok());
+    }
+
+    #[test]
+    fn readiness_transitions_without_failing_on_provider_refresh() {
+        use crate::runtime::ControlReadinessStatus::{Degraded, NotReady, Ready};
+
+        let runtime = RuntimeReadiness::new(1, 1);
+        let starting = readiness_report(1, runtime.snapshot(), &provider_status(false, 0));
+        assert!(!starting.ok);
+        assert_eq!(starting.status, NotReady);
+        assert_eq!(starting.revision, Some(1));
+
+        let listener = runtime.listener_guard();
+        let capture = runtime.capture_guard();
+        runtime.mark_serving();
+        let ready = readiness_report(1, runtime.snapshot(), &provider_status(false, 0));
+        assert!(ready.ok);
+        assert_eq!(ready.status, Ready);
+
+        let degraded = readiness_report(1, runtime.snapshot(), &provider_status(true, 2));
+        assert!(degraded.ok);
+        assert_eq!(degraded.status, Degraded);
+        assert_eq!(
+            degraded
+                .checks
+                .iter()
+                .find(|check| check.name == "providers")
+                .map(|check| check.reason.as_str()),
+            Some("provider_refresh_failed")
+        );
+
+        drop(listener);
+        let listener_lost = readiness_report(1, runtime.snapshot(), &provider_status(false, 0));
+        assert!(!listener_lost.ok);
+        assert_eq!(listener_lost.status, NotReady);
+        assert_eq!(
+            listener_lost
+                .checks
+                .iter()
+                .find(|check| check.name == "listeners")
+                .map(|check| (check.active, check.expected)),
+            Some((Some(0), Some(1)))
+        );
+
+        runtime.begin_shutdown();
+        let stopping = readiness_report(1, runtime.snapshot(), &provider_status(false, 0));
+        assert_eq!(stopping.status, NotReady);
+        assert_eq!(
+            stopping
+                .checks
+                .iter()
+                .find(|check| check.name == "runtime")
+                .map(|check| check.reason.as_str()),
+            Some("runtime_shutting_down")
+        );
+        drop(capture);
     }
 }

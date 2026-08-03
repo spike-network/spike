@@ -7,6 +7,7 @@ use crate::runtime::inbound;
 use crate::runtime::linux_route::LinuxRouteManager;
 use crate::runtime::linux_tproxy::LinuxTproxyManager;
 use crate::runtime::listen::ListenPlan;
+use crate::runtime::readiness::RuntimeReadiness;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::tproxy::{TproxyListeners, TproxyPlanReport, current_effective_uid};
@@ -307,6 +308,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.socks_port,
         opts.api_port,
     );
+    let addrs = plan.data_addrs();
+    let expected_capture_tasks = if transparent_capture { 2 } else { 0 };
+    let readiness = RuntimeReadiness::new(addrs.len(), expected_capture_tasks);
     let conn_log = ConnectionLog::new_with_events(200, Arc::clone(&events));
     let state = Arc::new(ArcSwap::from(snap));
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
@@ -315,7 +319,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         .clone()
         .map(TunDevice::open)
         .transpose()?
-        .map(|device| TunTcpRuntime::start(device, Arc::clone(&conn_sem)))
+        .map(|device| {
+            TunTcpRuntime::start(device, Arc::clone(&conn_sem), readiness.capture_guard())
+        })
         .transpose()?;
     let mut tun_udp_runtime = match tun_runtime.as_mut() {
         Some(runtime) => Some(TunUdpRuntime::start(
@@ -324,6 +330,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             Arc::clone(&conn_log),
             Arc::clone(&conn_sem),
             opts.limits.udp_session_idle_timeout,
+            readiness.capture_guard(),
         )),
         None => None,
     };
@@ -343,6 +350,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     Arc::clone(&conn_log),
                     Arc::clone(&conn_sem),
                     opts.limits.udp_session_idle_timeout,
+                    readiness.capture_guard(),
                 )),
             )
         }
@@ -399,11 +407,11 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let plane = Arc::new(ControlPlane::new(
         Arc::clone(&state),
         Arc::clone(&conn_log),
-        opts.profile.clone(),
         opts.directories.clone(),
         selection_store,
         Arc::clone(&events),
         TransparentControl::new(linux_routes, linux_tproxy, gateway_config),
+        Arc::clone(&readiness),
     ));
     events.publish(
         "runtime.started",
@@ -479,7 +487,6 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         });
     }
 
-    let addrs = plan.data_addrs();
     if addrs.is_empty() && tun_runtime.is_none() && tproxy_tcp_listener.is_none() {
         anyhow::bail!("no listen ports configured");
     }
@@ -509,7 +516,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     for (listener, kind) in listeners {
         let sem = Arc::clone(&conn_sem);
         let accepted_tx = accepted_tx.clone();
+        let readiness_guard = readiness.listener_guard();
         listener_tasks.spawn(async move {
+            let _readiness_guard = readiness_guard;
             let mut err_count = 0u32;
             loop {
                 let (socket, peer) = match listener.accept().await {
@@ -558,7 +567,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     if let Some(listener) = tproxy_tcp_listener {
         let sem = Arc::clone(&conn_sem);
         let tproxy_accepted_tx = tproxy_accepted_tx.clone();
+        let readiness_guard = readiness.capture_guard();
         listener_tasks.spawn(async move {
+            let _readiness_guard = readiness_guard;
             let mut err_count = 0_u32;
             loop {
                 let (socket, peer) = match listener.accept().await {
@@ -608,6 +619,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
 
     let mut connection_tasks = JoinSet::new();
     let mut shutdown_signals = ShutdownSignals::new()?;
+    readiness.mark_serving();
     let signal = loop {
         tokio::select! {
             result = shutdown_signals.recv() => break result?,
@@ -657,6 +669,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         }
     };
 
+    readiness.begin_shutdown();
     let signal_name = signal.as_str();
     let shutdown_grace = signal.grace_period(opts.limits.shutdown_deadline);
     info!(
