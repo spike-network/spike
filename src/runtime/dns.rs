@@ -1147,6 +1147,10 @@ pub struct HijackServers {
 }
 
 impl HijackServers {
+    pub(crate) fn empty() -> Self {
+        Self { aborts: Vec::new() }
+    }
+
     /// Abort all hijack listeners (safe under Arc — uses AbortHandle).
     pub fn abort(&self) {
         for a in &self.aborts {

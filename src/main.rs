@@ -7,11 +7,11 @@ use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CapturePlanReport, CompatReport,
     ControlApiClient, ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections,
     ControlDnsFlush, ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
-    ControlGroups, ControlReload, ControlRouteExplainRequest, ControlRouteExplanation,
-    ControlSocketConfig, ControlStatus, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
-    DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
-    DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
+    ControlGroups, ControlReload, ControlReloadPreview, ControlRouteExplainRequest,
+    ControlRouteExplanation, ControlSocketConfig, ControlStatus, DEFAULT_CONTROL_SOCKET_MODE,
+    DEFAULT_CONTROL_SOCKET_NAME, DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
+    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
     DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides,
     DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
     LinuxRouteConfig, LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits,
@@ -326,6 +326,9 @@ enum Commands {
         /// Print the stable reload result as JSON
         #[arg(long)]
         json: bool,
+        /// Compile and classify the candidate without changing the runtime
+        #[arg(long)]
+        preview: bool,
     },
     /// Fetch live/recent connections from a running spike API
     Connections {
@@ -1148,20 +1151,43 @@ fn run() -> Result<ExitCode> {
                 Err(error) => Ok(report_control_error(error)),
             }
         }
-        Commands::Reload { client, json } => {
-            match client
-                .into_client(&directories.runtime_dir)
-                .and_then(|client| client.reload())
-            {
-                Ok(reload) => {
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&reload)?);
-                    } else {
-                        print_control_reload(&reload);
+        Commands::Reload {
+            client,
+            json,
+            preview,
+        } => {
+            let client = match client.into_client(&directories.runtime_dir) {
+                Ok(client) => client,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            if preview {
+                match client.preview_reload() {
+                    Ok(result) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&result)?);
+                        } else {
+                            print_control_reload_preview(&result);
+                        }
+                        Ok(if result.ok {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::from(CONTROL_EXIT_ERROR)
+                        })
                     }
-                    Ok(ExitCode::SUCCESS)
+                    Err(error) => Ok(report_control_error(error)),
                 }
-                Err(error) => Ok(report_control_error(error)),
+            } else {
+                match client.reload() {
+                    Ok(reload) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&reload)?);
+                        } else {
+                            print_control_reload(&reload);
+                        }
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(error) => Ok(report_control_error(error)),
+                }
             }
         }
         Commands::Connections { mut client } => {
@@ -1917,6 +1943,58 @@ fn print_control_reload(reload: &ControlReload) {
     println!("groups: {}", reload.groups);
     println!("leaves: {}", reload.leaves);
     println!("rules: {}", reload.rules);
+    println!(
+        "classification: {}",
+        reload_classification_name(reload.classification)
+    );
+    print_reload_changes("hot_applied", &reload.hot_applied);
+    print_reload_changes("restart_required", &reload.restart_required);
+}
+
+fn print_control_reload_preview(preview: &ControlReloadPreview) {
+    println!(
+        "reload preview: {}",
+        if preview.ok { "ok" } else { "invalid" }
+    );
+    println!("current_revision: {}", preview.current_revision);
+    if let Some(candidate_revision) = preview.candidate_revision {
+        println!("candidate_revision: {candidate_revision}");
+    }
+    println!(
+        "classification: {}",
+        reload_classification_name(preview.classification)
+    );
+    print_reload_changes("hot_applied", &preview.hot_applied);
+    print_reload_changes("restart_required", &preview.restart_required);
+    for error in &preview.errors {
+        println!("error: {}: {}", error.code, error.message);
+    }
+}
+
+fn print_reload_changes(label: &str, changes: &[spike_core::runtime::ControlReloadChange]) {
+    if changes.is_empty() {
+        println!("{label}: none");
+        return;
+    }
+    println!("{label}:");
+    for change in changes {
+        println!("  {}: {} -> {}", change.field, change.before, change.after);
+    }
+}
+
+fn reload_classification_name(
+    classification: spike_core::runtime::ControlReloadClassification,
+) -> &'static str {
+    use spike_core::runtime::ControlReloadClassification::{
+        HotApply, Invalid, Mixed, NoChange, RestartRequired,
+    };
+    match classification {
+        NoChange => "no_change",
+        HotApply => "hot_apply",
+        RestartRequired => "restart_required",
+        Mixed => "mixed",
+        Invalid => "invalid",
+    }
 }
 
 fn report_control_error(error: ControlClientError) -> ExitCode {

@@ -51,6 +51,17 @@ pub async fn load_profile_with_cache(
     options: &ParseOptions,
     cache_root: &Path,
 ) -> Result<Profile> {
+    load_profile_with_cache_mode(path, options, cache_root, false, true).await
+}
+
+/// Parse a Profile with explicit remote read and cache-mutation policy.
+pub(crate) async fn load_profile_with_cache_mode(
+    path: &Path,
+    options: &ParseOptions,
+    cache_root: &Path,
+    cache_only: bool,
+    cache_writes: bool,
+) -> Result<Profile> {
     let discovered =
         parse_file(path, options).with_context(|| format!("parse {}", path.display()))?;
     if !options.expand_includes {
@@ -78,6 +89,8 @@ pub async fn load_profile_with_cache(
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let remote_options = RemoteCacheOptions {
         cache_dir: cache_root.to_path_buf(),
+        cache_only,
+        cache_writes,
         ..Default::default()
     };
     let mut loaded = HashMap::<String, LoadedDocument>::new();
@@ -134,7 +147,9 @@ pub async fn load_profile_with_cache(
                 },
             )
             .map_err(|error| {
-                remote_cache::discard_cache_file(&cache_path);
+                if cache_writes {
+                    remote_cache::discard_cache_file(&cache_path);
+                }
                 anyhow::anyhow!(
                     "parse remote include {}: {}",
                     display_url(&next.url),
@@ -220,6 +235,7 @@ fn remote_parse_error_kind(error: &crate::profile::ParseError) -> &'static str {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn only_include_entries_are_discovered() {
@@ -251,5 +267,45 @@ mod tests {
             .unwrap(),
             "https://example.test/shared/proxies.conf"
         );
+    }
+
+    #[tokio::test]
+    async fn cache_only_preview_never_discards_an_invalid_cache_entry() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-remote-include-preview-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile = root.join("profile.conf");
+        let cache = root.join("cache");
+        let url = "http://127.0.0.1:9/private?token=secret";
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            &profile,
+            format!("[Proxy]\n#!include {url}\n[Rule]\nFINAL,DIRECT\n"),
+        )
+        .unwrap();
+        let cache_file = remote_cache::cache_file(&cache, "include", url);
+        std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        std::fs::write(&cache_file, "[Proxy\n").unwrap();
+
+        let error = load_profile_with_cache_mode(
+            &profile,
+            &ParseOptions {
+                expand_includes: true,
+                ..Default::default()
+            },
+            &cache,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("parse remote include"));
+        assert_eq!(std::fs::read_to_string(&cache_file).unwrap(), "[Proxy\n");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

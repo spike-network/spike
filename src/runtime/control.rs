@@ -10,6 +10,7 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::group_test_tasks::GroupTestTaskManager;
 use crate::runtime::linux_route::LinuxRouteManager;
 use crate::runtime::linux_tproxy::LinuxTproxyManager;
+use crate::runtime::listen::ListenPlan;
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
 use crate::runtime::provider_refresh::{
     ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL, retry_backoff,
@@ -74,6 +75,81 @@ pub(crate) struct TransparentControl {
     routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
     tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
     gateway_config: Option<GatewayRuntimeConfig>,
+    reload_config: ReloadRuntimeConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartupSettings {
+    data_listeners: Vec<String>,
+    control_tcp: Option<String>,
+    control_auth: Option<blake3::Hash>,
+    control_dashboard: bool,
+    wifi_http_auth: Option<blake3::Hash>,
+}
+
+impl StartupSettings {
+    fn from_plan(plan: &ListenPlan) -> Result<Self> {
+        let mut data_listeners: Vec<_> = plan
+            .data_addrs()
+            .into_iter()
+            .map(|(address, kind)| format!("{kind}://{address}"))
+            .collect();
+        data_listeners.sort();
+        let control_tcp = plan
+            .api_port
+            .map(|port| {
+                format!("{}:{port}", plan.api_host)
+                    .parse::<std::net::SocketAddr>()
+                    .map(|address| address.to_string())
+                    .context("candidate control API listen address is invalid")
+            })
+            .transpose()?;
+        Ok(Self {
+            data_listeners,
+            control_tcp,
+            control_auth: plan
+                .api_password
+                .as_deref()
+                .map(|password| blake3::hash(password.as_bytes())),
+            control_dashboard: plan.api_web_dashboard,
+            wifi_http_auth: plan.wifi_http_auth.as_ref().map(|(username, password)| {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(username.as_bytes());
+                hasher.update(&[0]);
+                hasher.update(password.as_bytes());
+                hasher.finalize()
+            }),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReloadRuntimeConfig {
+    effective: crate::runtime::EffectiveConfigOptions,
+    startup: StartupSettings,
+}
+
+impl ReloadRuntimeConfig {
+    pub(crate) fn new(
+        plan: &ListenPlan,
+        effective: crate::runtime::EffectiveConfigOptions,
+    ) -> Result<Self> {
+        Ok(Self {
+            effective,
+            startup: StartupSettings::from_plan(plan)?,
+        })
+    }
+
+    fn candidate_startup(&self, profile: &crate::profile::Profile) -> Result<StartupSettings> {
+        StartupSettings::from_plan(&ListenPlan::from_profile_and_cli(
+            profile,
+            &self.effective.listen,
+            self.effective.mixed_port,
+            self.effective.http_port,
+            self.effective.socks_port,
+            self.effective.api_port,
+        ))
+    }
 }
 
 impl TransparentControl {
@@ -81,11 +157,13 @@ impl TransparentControl {
         routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
         tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
         gateway_config: Option<GatewayRuntimeConfig>,
+        reload_config: ReloadRuntimeConfig,
     ) -> Self {
         Self {
             routes,
             tproxy,
             gateway_config,
+            reload_config,
         }
     }
 }
@@ -238,6 +316,51 @@ impl ControlPlane {
         }
     }
 
+    pub async fn preview_reload(&self) -> crate::runtime::ControlReloadPreview {
+        let _reload_guard = self.reload_lock.lock().await;
+        let current = self.state.load_full();
+        let Some(revision) = current.revision.checked_add(1) else {
+            return invalid_reload_preview(current.revision, "revision_exhausted");
+        };
+        let candidate = load_snapshot_at_revision(
+            &self.profile_path,
+            Vec::new(),
+            revision,
+            &self.selection_store,
+            &self.directories,
+            SnapshotLoadOptions {
+                gateway_config: self.transparent.gateway_config.as_ref(),
+                allow_stale_on_error: true,
+                force_provider_refresh: false,
+                policy_path_cache_only: true,
+                remote_cache_only: false,
+                remote_cache_writes: false,
+                require_complete_policy_paths: false,
+                activate_runtime_state: false,
+                reuse_geoip: Some(&current.geoip),
+            },
+        )
+        .await;
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(_) => return invalid_reload_preview(current.revision, "invalid_candidate"),
+        };
+        let changes = match reload_changes(&current, &candidate, &self.transparent.reload_config) {
+            Ok(changes) => changes,
+            Err(_) => return invalid_reload_preview(current.revision, "invalid_candidate"),
+        };
+        crate::runtime::ControlReloadPreview {
+            schema_version: crate::runtime::CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,
+            ok: true,
+            classification: changes.classification(),
+            current_revision: current.revision,
+            candidate_revision: Some(candidate.revision),
+            hot_applied: changes.hot_applied,
+            restart_required: changes.restart_required,
+            errors: Vec::new(),
+        }
+    }
+
     pub(crate) async fn force_refresh_providers(
         &self,
     ) -> std::result::Result<
@@ -318,10 +441,16 @@ impl ControlPlane {
                 allow_stale_on_error: !scheduled_provider_refresh,
                 force_provider_refresh,
                 policy_path_cache_only: !scheduled_provider_refresh,
+                remote_cache_only: false,
+                remote_cache_writes: true,
                 require_complete_policy_paths: scheduled_provider_refresh,
+                activate_runtime_state: true,
+                reuse_geoip: None,
             },
         )
         .await?;
+        let current = self.state.load_full();
+        let changes = reload_changes(&current, &snap, &self.transparent.reload_config)?;
         let reload = crate::runtime::ControlReload {
             schema_version: crate::runtime::CONTROL_RELOAD_SCHEMA_VERSION,
             ok: true,
@@ -338,6 +467,9 @@ impl ControlPlane {
             groups: snap.engine.table().groups.len(),
             leaves: snap.engine.table().leaves.len(),
             rules: snap.router.rule_count(),
+            classification: changes.classification(),
+            hot_applied: changes.hot_applied,
+            restart_required: changes.restart_required,
         };
         if let Some(routes) = &self.transparent.routes {
             let gateway = snap
@@ -512,6 +644,282 @@ impl ControlPlane {
         };
         self.events.publish("dns.flushed", &flushed);
         flushed
+    }
+}
+
+#[derive(Debug)]
+struct ReloadChanges {
+    hot_applied: Vec<crate::runtime::ControlReloadChange>,
+    restart_required: Vec<crate::runtime::ControlReloadChange>,
+}
+
+impl ReloadChanges {
+    fn classification(&self) -> crate::runtime::ControlReloadClassification {
+        use crate::runtime::ControlReloadClassification::{
+            HotApply, Mixed, NoChange, RestartRequired,
+        };
+        match (
+            self.hot_applied.is_empty(),
+            self.restart_required.is_empty(),
+        ) {
+            (true, true) => NoChange,
+            (false, true) => HotApply,
+            (true, false) => RestartRequired,
+            (false, false) => Mixed,
+        }
+    }
+}
+
+fn invalid_reload_preview(
+    current_revision: u64,
+    code: &str,
+) -> crate::runtime::ControlReloadPreview {
+    crate::runtime::ControlReloadPreview {
+        schema_version: crate::runtime::CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,
+        ok: false,
+        classification: crate::runtime::ControlReloadClassification::Invalid,
+        current_revision,
+        candidate_revision: None,
+        hot_applied: Vec::new(),
+        restart_required: Vec::new(),
+        errors: vec![crate::runtime::ControlReloadIssue {
+            code: code.into(),
+            message: "candidate profile could not be compiled; active runtime is unchanged".into(),
+        }],
+    }
+}
+
+fn reload_changes(
+    current: &RuntimeSnapshot,
+    candidate: &RuntimeSnapshot,
+    config: &ReloadRuntimeConfig,
+) -> Result<ReloadChanges> {
+    let current_effective = serde_json::to_value(crate::runtime::effective_config(
+        &current.profile,
+        &current.profile_path,
+        &config.effective,
+    )?)?;
+    let candidate_effective = serde_json::to_value(crate::runtime::effective_config(
+        &candidate.profile,
+        &candidate.profile_path,
+        &config.effective,
+    )?)?;
+    let mut hot_applied = Vec::new();
+    for (field, key) in [
+        ("snapshot.dns", "dns"),
+        ("snapshot.outbounds", "outbounds"),
+        ("snapshot.groups", "groups"),
+        ("snapshot.rules", "rules"),
+        ("snapshot.providers", "providers"),
+        ("snapshot.runtime", "runtime"),
+    ] {
+        let before = normalize_reload_value(key, &current_effective[key]);
+        let after = normalize_reload_value(key, &candidate_effective[key]);
+        if before != after
+            || raw_reload_category_changed(field, &current.profile, &candidate.profile)
+        {
+            hot_applied.push(crate::runtime::ControlReloadChange {
+                field: field.into(),
+                before: reload_value_summary(&before),
+                after: reload_value_summary(&after),
+            });
+        }
+    }
+
+    let candidate_startup = config.candidate_startup(&candidate.profile)?;
+    let mut restart_required = Vec::new();
+    push_startup_change(
+        &mut restart_required,
+        "listeners.data",
+        &config.startup.data_listeners,
+        &candidate_startup.data_listeners,
+        |value| {
+            if value.is_empty() {
+                "disabled".into()
+            } else {
+                value.join(",")
+            }
+        },
+    );
+    push_startup_change(
+        &mut restart_required,
+        "listeners.control_tcp",
+        &config.startup.control_tcp,
+        &candidate_startup.control_tcp,
+        |value| value.clone().unwrap_or_else(|| "disabled".into()),
+    );
+    push_startup_change(
+        &mut restart_required,
+        "control.authentication",
+        &config.startup.control_auth,
+        &candidate_startup.control_auth,
+        |value| {
+            if value.is_some() {
+                "configured".into()
+            } else {
+                "disabled".into()
+            }
+        },
+    );
+    push_startup_change(
+        &mut restart_required,
+        "control.dashboard",
+        &config.startup.control_dashboard,
+        &candidate_startup.control_dashboard,
+        |value| value.to_string(),
+    );
+    push_startup_change(
+        &mut restart_required,
+        "listeners.wifi_http_authentication",
+        &config.startup.wifi_http_auth,
+        &candidate_startup.wifi_http_auth,
+        |value| {
+            if value.is_some() {
+                "configured".into()
+            } else {
+                "disabled".into()
+            }
+        },
+    );
+
+    Ok(ReloadChanges {
+        hot_applied,
+        restart_required,
+    })
+}
+
+fn raw_reload_category_changed(
+    field: &str,
+    current: &crate::profile::Profile,
+    candidate: &crate::profile::Profile,
+) -> bool {
+    let names: &[&str] = match field {
+        "snapshot.outbounds" => &["Proxy"],
+        "snapshot.groups" => &["Proxy Group"],
+        "snapshot.rules" => &["Rule", "Ruleset"],
+        "snapshot.runtime" => &["General"],
+        _ => return false,
+    };
+    reload_category_fingerprint(current, names) != reload_category_fingerprint(candidate, names)
+}
+
+fn reload_category_fingerprint(
+    profile: &crate::profile::Profile,
+    section_names: &[&str],
+) -> blake3::Hash {
+    use crate::profile::Entry;
+
+    let mut hasher = blake3::Hasher::new();
+    for section in &profile.sections {
+        if !section_names
+            .iter()
+            .any(|name| section.name.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        hasher.update(section.name.to_ascii_lowercase().as_bytes());
+        hasher.update(&[0]);
+        if let Some(argument) = section.arg.as_deref() {
+            hasher.update(argument.as_bytes());
+        }
+        hasher.update(&[0]);
+        for entry in &section.entries {
+            match entry {
+                Entry::KeyValue { key, value, .. } => {
+                    if section.name.eq_ignore_ascii_case("General")
+                        && (startup_only_general_key(key) || !sensitive_general_reload_key(key))
+                    {
+                        continue;
+                    }
+                    hasher.update(b"key\0");
+                    hasher.update(key.to_ascii_lowercase().as_bytes());
+                    hasher.update(&[0]);
+                    hasher.update(value.trim().as_bytes());
+                }
+                Entry::Named { name, body, .. } => {
+                    hasher.update(b"named\0");
+                    hasher.update(name.as_bytes());
+                    hasher.update(&[0]);
+                    hasher.update(body.trim().as_bytes());
+                }
+                Entry::List { value, .. } => {
+                    hasher.update(b"list\0");
+                    hasher.update(value.trim().as_bytes());
+                }
+                Entry::Include { .. } | Entry::Comment { .. } => continue,
+            }
+            hasher.update(&[0xff]);
+        }
+    }
+    hasher.finalize()
+}
+
+fn sensitive_general_reload_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "encrypted-dns-server" | "geoip-maxmind-url" | "proxy-test-url" | "internet-test-url"
+    )
+}
+
+fn startup_only_general_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "mixed-port"
+            | "port"
+            | "http-port"
+            | "http-listen"
+            | "http-listen-port"
+            | "socks-port"
+            | "socks5-port"
+            | "socks-listen-port"
+            | "socks5-listen"
+            | "http-api"
+            | "external-controller-access"
+            | "http-api-web-dashboard"
+            | "allow-wifi-access"
+            | "wifi-access-http-port"
+            | "wifi-access-socks5-port"
+            | "wifi-access-http-auth"
+    )
+}
+
+fn normalize_reload_value(key: &str, value: &serde_json::Value) -> serde_json::Value {
+    let mut value = value.clone();
+    if key == "rules"
+        && let Some(rules) = value.as_array_mut()
+    {
+        for rule in rules {
+            if let Some(rule) = rule.as_object_mut() {
+                rule.remove("origin");
+                rule.remove("source");
+                rule.remove("line");
+            }
+        }
+    }
+    value
+}
+
+fn reload_value_summary(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Array(values) => format!("{} entries", values.len()),
+        serde_json::Value::Object(values) => format!("{} fields", values.len()),
+        _ => "changed".into(),
+    }
+}
+
+fn push_startup_change<T: PartialEq, F: Fn(&T) -> String>(
+    changes: &mut Vec<crate::runtime::ControlReloadChange>,
+    field: &str,
+    before: &T,
+    after: &T,
+    summary: F,
+) {
+    if before != after {
+        changes.push(crate::runtime::ControlReloadChange {
+            field: field.into(),
+            before: summary(before),
+            after: summary(after),
+        });
     }
 }
 
@@ -708,7 +1116,11 @@ pub async fn load_snapshot(
             allow_stale_on_error: true,
             force_provider_refresh: false,
             policy_path_cache_only: true,
+            remote_cache_only: false,
+            remote_cache_writes: true,
             require_complete_policy_paths: false,
+            activate_runtime_state: true,
+            reuse_geoip: None,
         },
     )
     .await
@@ -720,7 +1132,11 @@ struct SnapshotLoadOptions<'a> {
     allow_stale_on_error: bool,
     force_provider_refresh: bool,
     policy_path_cache_only: bool,
+    remote_cache_only: bool,
+    remote_cache_writes: bool,
     require_complete_policy_paths: bool,
+    activate_runtime_state: bool,
+    reuse_geoip: Option<&'a Arc<GeoDb>>,
 }
 
 async fn load_snapshot_at_revision(
@@ -731,13 +1147,15 @@ async fn load_snapshot_at_revision(
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
-    let profile = crate::runtime::remote_include::load_profile_with_cache(
+    let profile = crate::runtime::remote_include::load_profile_with_cache_mode(
         profile_path,
         &ParseOptions {
             expand_includes: true,
             ..Default::default()
         },
         &directories.cache_dir,
+        options.remote_cache_only,
+        options.remote_cache_writes,
     )
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;
@@ -793,6 +1211,8 @@ async fn load_snapshot_at_revision(
         cache_dir: directories.cache_dir.clone(),
         allow_stale_on_error: options.allow_stale_on_error,
         force_refresh: options.force_provider_refresh,
+        cache_only: options.remote_cache_only,
+        cache_writes: options.remote_cache_writes,
         ..Default::default()
     };
     let (router, rulesets_loaded) =
@@ -806,18 +1226,31 @@ async fn load_snapshot_at_revision(
     let dns_cfg = DnsConfig::from_general(&profile, &general);
     let dns = DnsResolver::new(dns_cfg);
     // hijack-dns UDP/TCP listeners (may require CAP_NET_BIND_SERVICE for :53)
-    let hijack = crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns));
+    let hijack = if options.activate_runtime_state {
+        crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns))
+    } else {
+        HijackServers::empty()
+    };
 
-    let geoip = geoip::load_geoip(
-        general.geoip_maxmind_url.as_deref(),
-        general.disable_geoip_db_auto_update,
-        &directories.cache_dir,
-    )
-    .await;
+    let geoip = match options.reuse_geoip {
+        Some(geoip) => Arc::clone(geoip),
+        None => {
+            geoip::load_geoip(
+                general.geoip_maxmind_url.as_deref(),
+                general.disable_geoip_db_auto_update,
+                &directories.cache_dir,
+            )
+            .await
+        }
+    };
 
     // Apply and persist selections only after every fallible snapshot dependency
     // has loaded, so a failed reload cannot mutate the state used by the next one.
-    let selection_warnings = apply_group_selections(&engine, selection_store, selects).await;
+    let selection_warnings = if options.activate_runtime_state {
+        apply_group_selections(&engine, selection_store, selects).await
+    } else {
+        Vec::new()
+    };
 
     let loaded_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1078,6 +1511,7 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/dns/query", post(control_dns_query))
         .route("/dns/flush", post(control_dns_flush))
         .route("/reload", post(control_reload).put(control_reload))
+        .route("/reload/preview", post(control_reload_preview))
         .route("/select", post(control_select))
         .route("/logs", get(control_logs))
         .route("/logs/stream", get(control_log_stream))
@@ -1619,6 +2053,10 @@ async fn control_reload(State(state): State<ControlApiState>) -> Response {
         Ok(reload) => control_json(StatusCode::OK, reload),
         Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
     }
+}
+
+async fn control_reload_preview(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.preview_reload().await)
 }
 
 async fn control_provider_refresh(State(state): State<ControlApiState>) -> Response {

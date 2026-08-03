@@ -15,6 +15,8 @@ const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub struct RemoteCacheOptions {
     pub cache_dir: PathBuf,
     pub force_refresh: bool,
+    /// Persist fetched resources and create cache directories.
+    pub cache_writes: bool,
     /// Read an existing cache entry without attempting network access.
     pub cache_only: bool,
     /// Permit a failed network fetch to return an older validated cache file.
@@ -29,6 +31,7 @@ impl Default for RemoteCacheOptions {
         Self {
             cache_dir: default_cache_root().join("remote"),
             force_refresh: false,
+            cache_writes: true,
             cache_only: false,
             allow_stale_on_error: true,
             timeout: Duration::from_secs(30),
@@ -130,8 +133,9 @@ async fn fetch_url_cached(
         debug!(url = %safe_url, %namespace, "remote cache-only hit");
         return Ok((text, cache_path));
     }
-    let mut cache_writable = true;
-    if let Some(parent) = cache_path.parent()
+    let mut cache_writable = opts.cache_writes;
+    if cache_writable
+        && let Some(parent) = cache_path.parent()
         && let Err(error) = crate::runtime::directories::ensure_private_directory(parent)
     {
         cache_writable = false;
@@ -504,6 +508,40 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn no_store_fetch_does_not_create_or_replace_cache() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\ncandidate",
+                )
+                .await
+                .unwrap();
+        });
+        let url = format!("http://127.0.0.1:{port}/preview");
+        let cache_dir = temp_dir("no-store");
+        let opts = RemoteCacheOptions {
+            cache_dir: cache_dir.clone(),
+            cache_writes: false,
+            ..Default::default()
+        };
+
+        let (text, cache_path) = load_text(&url, Path::new("."), "preview", Duration::ZERO, &opts)
+            .await
+            .unwrap();
+        assert_eq!(text, "candidate");
+        assert!(!cache_path.exists());
+        assert!(!cache_dir.exists());
+        server.await.unwrap();
     }
 
     #[test]

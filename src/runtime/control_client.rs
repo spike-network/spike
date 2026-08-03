@@ -17,6 +17,7 @@ use std::time::Duration;
 pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_READINESS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
@@ -244,6 +245,54 @@ pub struct ControlReload {
     pub groups: usize,
     pub leaves: usize,
     pub rules: usize,
+    pub classification: ControlReloadClassification,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_applied: Vec<ControlReloadChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_required: Vec<ControlReloadChange>,
+}
+
+/// Stable, secret-free reload result classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlReloadClassification {
+    NoChange,
+    HotApply,
+    RestartRequired,
+    Mixed,
+    Invalid,
+}
+
+/// One bounded reload difference. Values are summaries, never raw configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReloadChange {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// Stable result returned by `POST /reload/preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReloadPreview {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub classification: ControlReloadClassification,
+    pub current_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_applied: Vec<ControlReloadChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_required: Vec<ControlReloadChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ControlReloadIssue>,
+}
+
+/// Stable invalid-candidate issue without parser lines or secret-bearing values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReloadIssue {
+    pub code: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -773,7 +822,47 @@ impl ControlApiClient {
                 "server reported reload ok=false".into(),
             ));
         }
+        if reload.classification
+            != classification_for_changes(&reload.hot_applied, &reload.restart_required)
+            || reload.classification == ControlReloadClassification::Invalid
+        {
+            return Err(ControlClientError::InvalidReload(
+                "reload change classification is invalid".into(),
+            ));
+        }
         Ok(reload)
+    }
+
+    pub fn preview_reload(&self) -> Result<ControlReloadPreview, ControlClientError> {
+        let preview: ControlReloadPreview = self.post_json("reload/preview")?;
+        if preview.schema_version != CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION {
+            return Err(ControlClientError::InvalidReload(format!(
+                "reload preview schema version {} is not supported (expected {CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION})",
+                preview.schema_version
+            )));
+        }
+        let valid_shape = match preview.classification {
+            ControlReloadClassification::Invalid => {
+                !preview.ok
+                    && preview.candidate_revision.is_none()
+                    && preview.hot_applied.is_empty()
+                    && preview.restart_required.is_empty()
+                    && !preview.errors.is_empty()
+            }
+            _ => {
+                preview.ok
+                    && preview.candidate_revision.is_some()
+                    && preview.errors.is_empty()
+                    && classification_for_changes(&preview.hot_applied, &preview.restart_required)
+                        == preview.classification
+            }
+        };
+        if !valid_shape {
+            return Err(ControlClientError::InvalidReload(
+                "reload preview invariants are invalid".into(),
+            ));
+        }
+        Ok(preview)
     }
 
     pub fn explain_route(
@@ -1092,6 +1181,18 @@ impl ControlApiClient {
             ),
             None => endpoint.to_string(),
         }
+    }
+}
+
+fn classification_for_changes(
+    hot_applied: &[ControlReloadChange],
+    restart_required: &[ControlReloadChange],
+) -> ControlReloadClassification {
+    match (hot_applied.is_empty(), restart_required.is_empty()) {
+        (true, true) => ControlReloadClassification::NoChange,
+        (false, true) => ControlReloadClassification::HotApply,
+        (true, false) => ControlReloadClassification::RestartRequired,
+        (false, false) => ControlReloadClassification::Mixed,
     }
 }
 

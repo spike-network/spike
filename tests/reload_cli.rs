@@ -12,11 +12,14 @@ struct RunningSpike {
     child: Child,
     profile: PathBuf,
     base_url: String,
+    candidate_wifi_port: u16,
+    #[cfg(unix)]
+    socket: PathBuf,
 }
 
 impl RunningSpike {
     fn start() -> Self {
-        let listeners: Vec<_> = (0..2)
+        let listeners: Vec<_> = (0..3)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
             .collect();
         let ports: Vec<_> = listeners
@@ -37,6 +40,7 @@ impl RunningSpike {
             &profile,
             format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+                 [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-secret\n\
                  [Rule]\nDOMAIN,keep.test,REJECT\nFINAL,DIRECT\n"
             ),
         )
@@ -44,18 +48,24 @@ impl RunningSpike {
 
         let mixed_port = ports[0];
         let api_port = ports[1];
+        let candidate_wifi_port = ports[2];
+        #[cfg(unix)]
+        let socket = profile.with_extension("sock");
+        let mut args = vec![
+            "run".to_string(),
+            "--file".to_string(),
+            profile.display().to_string(),
+            "--listen".to_string(),
+            "127.0.0.1".to_string(),
+            "--mixed-port".to_string(),
+            mixed_port.to_string(),
+            "--api-port".to_string(),
+            api_port.to_string(),
+        ];
+        #[cfg(unix)]
+        args.extend(["--api-socket".to_string(), socket.display().to_string()]);
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--mixed-port",
-                &mixed_port.to_string(),
-                "--api-port",
-                &api_port.to_string(),
-            ])
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -66,6 +76,9 @@ impl RunningSpike {
             child,
             profile,
             base_url: format!("http://{address}"),
+            candidate_wifi_port,
+            #[cfg(unix)]
+            socket,
         };
         for _ in 0..200 {
             if TcpStream::connect(address).is_ok() {
@@ -84,6 +97,22 @@ impl RunningSpike {
             command,
             "--url",
             self.base_url.as_str(),
+            "--bearer",
+            CONTROL_PASSWORD,
+        ];
+        args.extend_from_slice(extra);
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn cli_socket(&self, command: &str, extra: &[&str]) -> Output {
+        let mut args = vec![
+            command,
+            "--socket",
+            self.socket.to_str().unwrap(),
             "--bearer",
             CONTROL_PASSWORD,
         ];
@@ -118,6 +147,18 @@ impl RunningSpike {
         let response: Value = serde_json::from_str(&response).unwrap();
         response["policy"].as_str().unwrap().to_string()
     }
+
+    fn authorized_with(&self, password: &str) -> bool {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{}/status", self.base_url))
+            .bearer_auth(password)
+            .send()
+            .is_ok_and(|response| response.status().is_success())
+    }
 }
 
 impl Drop for RunningSpike {
@@ -125,6 +166,8 @@ impl Drop for RunningSpike {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.profile);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.socket);
     }
 }
 
@@ -140,25 +183,143 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
     assert_eq!(initial["rules"], 2);
     assert_eq!(runtime.matched_policy("keep.test"), "REJECT");
 
+    let preview = runtime.cli("reload", &["--preview", "--json"]);
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["schema_version"], 1);
+    assert_eq!(preview["classification"], "no_change");
+    assert_eq!(preview["current_revision"], 1);
+    assert_eq!(preview["candidate_revision"], 2);
+    assert_eq!(runtime.status()["revision"], 1);
+
+    #[cfg(unix)]
+    {
+        let socket_preview = runtime.cli_socket("reload", &["--preview"]);
+        assert!(
+            socket_preview.status.success(),
+            "{}",
+            stderr(&socket_preview)
+        );
+        let text = String::from_utf8_lossy(&socket_preview.stdout);
+        assert!(text.contains("classification: no_change"), "{text}");
+        assert_eq!(runtime.status()["revision"], 1);
+    }
+
+    std::fs::write(
+        &runtime.profile,
+        format!(
+            "[General]\nloglevel = error\nhttp-api = next-secret@0.0.0.0:1\n\
+             allow-wifi-access = true\nwifi-access-http-port = {}\n\
+             [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-secret\n\
+             [Rule]\nDOMAIN,keep.test,REJECT\nFINAL,DIRECT\n",
+            runtime.candidate_wifi_port
+        ),
+    )
+    .unwrap();
+    let listener_preview = runtime.cli("reload", &["--preview", "--json"]);
+    assert!(
+        listener_preview.status.success(),
+        "{}",
+        stderr(&listener_preview)
+    );
+    let listener_preview: Value = serde_json::from_slice(&listener_preview.stdout).unwrap();
+    assert_eq!(listener_preview["classification"], "restart_required");
+    assert!(listener_preview["hot_applied"].is_null());
+    assert_eq!(runtime.status()["revision"], 1);
+
+    std::fs::write(
+        &runtime.profile,
+        format!(
+            "[General]\nloglevel = error\nhttp-api = next-secret@0.0.0.0:1\n\
+             allow-wifi-access = true\nwifi-access-http-port = {}\n\
+             [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-next-secret\n\
+             [Rule]\nDOMAIN,keep.test,REJECT\nDOMAIN,new.test,REJECT\nFINAL,DIRECT\n",
+            runtime.candidate_wifi_port
+        ),
+    )
+    .unwrap();
+    let mixed_preview = runtime.cli("reload", &["--preview", "--json"]);
+    assert!(mixed_preview.status.success(), "{}", stderr(&mixed_preview));
+    let preview_text = String::from_utf8_lossy(&mixed_preview.stdout);
+    assert!(!preview_text.contains(CONTROL_PASSWORD));
+    assert!(!preview_text.contains("next-secret"));
+    assert!(!preview_text.contains("outbound-secret"));
+    let mixed_preview: Value = serde_json::from_slice(&mixed_preview.stdout).unwrap();
+    assert_eq!(mixed_preview["classification"], "mixed");
+    assert!(
+        mixed_preview["hot_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "snapshot.rules")
+    );
+    assert!(
+        mixed_preview["hot_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "snapshot.outbounds")
+    );
+    assert!(
+        mixed_preview["restart_required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "listeners.data")
+    );
+    assert!(
+        mixed_preview["restart_required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "control.authentication")
+    );
+    assert_eq!(runtime.status()["revision"], 1);
+    assert_eq!(runtime.matched_policy("new.test"), "DIRECT");
+
     let json_reload = runtime.cli("reload", &["--json"]);
     assert!(json_reload.status.success(), "{}", stderr(&json_reload));
     let json: Value = serde_json::from_slice(&json_reload.stdout).unwrap();
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["revision"], 2);
-    assert_eq!(json["rules"], 2);
+    assert_eq!(json["rules"], 3);
+    assert_eq!(json["classification"], "mixed");
+    assert!(!json["restart_required"].as_array().unwrap().is_empty());
     assert!(json["message"].as_str().unwrap().starts_with("reloaded "));
+    assert_eq!(runtime.matched_policy("new.test"), "REJECT");
+    assert!(runtime.authorized_with(CONTROL_PASSWORD));
+    assert!(!runtime.authorized_with("next-secret"));
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, runtime.candidate_wifi_port)).is_err());
 
     let text_reload = runtime.cli("reload", &[]);
     assert!(text_reload.status.success(), "{}", stderr(&text_reload));
     let text = String::from_utf8_lossy(&text_reload.stdout);
     assert!(text.contains("reload: ok\n"), "{text}");
     assert!(text.contains("revision: 3\n"), "{text}");
+    assert!(text.contains("restart_required:"), "{text}");
 
     std::fs::write(
         &runtime.profile,
         "#!include spike-reload-intentionally-missing.conf\n",
     )
     .unwrap();
+    let invalid_preview = runtime.cli("reload", &["--preview", "--json"]);
+    assert_eq!(
+        invalid_preview.status.code(),
+        Some(5),
+        "{}",
+        stderr(&invalid_preview)
+    );
+    let invalid: Value = serde_json::from_slice(&invalid_preview.stdout).unwrap();
+    assert_eq!(invalid["classification"], "invalid");
+    assert_eq!(invalid["current_revision"], 3);
+    assert_eq!(invalid["errors"][0]["code"], "invalid_candidate");
+    assert!(
+        !String::from_utf8_lossy(&invalid_preview.stdout)
+            .contains("spike-reload-intentionally-missing")
+    );
+    assert_eq!(runtime.status()["revision"], 3);
+
     let failed_reload = runtime.cli("reload", &[]);
     assert_eq!(
         failed_reload.status.code(),
@@ -170,6 +331,6 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
 
     let after_failure = runtime.status();
     assert_eq!(after_failure["revision"], 3);
-    assert_eq!(after_failure["rules"], 2);
+    assert_eq!(after_failure["rules"], 3);
     assert_eq!(runtime.matched_policy("keep.test"), "REJECT");
 }

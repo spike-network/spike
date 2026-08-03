@@ -1,6 +1,8 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
-use crate::runtime::control::{self, ControlPlane, RuntimeSnapshot, TransparentControl};
+use crate::runtime::control::{
+    self, ControlPlane, ReloadRuntimeConfig, RuntimeSnapshot, TransparentControl,
+};
 use crate::runtime::events::{RuntimeEventLayer, RuntimeEventLog};
 use crate::runtime::gateway::GatewayRuntimeConfig;
 use crate::runtime::inbound;
@@ -309,6 +311,20 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.socks_port,
         opts.api_port,
     );
+    let reload_config = ReloadRuntimeConfig::new(
+        &plan,
+        crate::runtime::EffectiveConfigOptions {
+            listen: opts.listen.clone(),
+            mixed_port: opts.mixed_port,
+            http_port: opts.http_port,
+            socks_port: opts.socks_port,
+            api_port: opts.api_port,
+            proxy_auth: opts.proxy_auth.clone(),
+            limits: opts.limits,
+            selects: Vec::new(),
+            directories: opts.directories.clone(),
+        },
+    )?;
     let addrs = plan.data_addrs();
     let expected_capture_tasks = if transparent_capture { 2 } else { 0 };
     let readiness = RuntimeReadiness::new(addrs.len(), expected_capture_tasks);
@@ -411,7 +427,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.directories.clone(),
         selection_store,
         Arc::clone(&events),
-        TransparentControl::new(linux_routes, linux_tproxy, gateway_config),
+        TransparentControl::new(linux_routes, linux_tproxy, gateway_config, reload_config),
         Arc::clone(&readiness),
     ));
     events.publish(
