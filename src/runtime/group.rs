@@ -531,12 +531,6 @@ fn policy_generation_index(table: &PolicyTable) -> PolicyGenerationIndex {
     }
 }
 
-#[derive(Clone, Copy)]
-enum PolicyGenerationEvent {
-    Health,
-    Selection,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeFlightOutcome {
     Running,
@@ -735,7 +729,7 @@ impl PolicyEngine {
         self.dial_opts
     }
 
-    fn bump_policy_generation(&self, group: &str, event: PolicyGenerationEvent) {
+    fn bump_policy_generation(&self, group: &str) {
         let root = policy_identity_key(group);
         if !self.policy_generations.contains_key(&root) {
             return;
@@ -752,9 +746,7 @@ impl PolicyEngine {
             if let Some(dependents) = self.group_dependents.get(&policy) {
                 pending.extend(dependents.iter().cloned());
             }
-            if matches!(event, PolicyGenerationEvent::Selection)
-                && let Some(dependents) = self.underlying_dependents.get(&policy)
-            {
+            if let Some(dependents) = self.underlying_dependents.get(&policy) {
                 pending.extend(dependents.iter().cloned());
             }
         }
@@ -813,7 +805,7 @@ impl PolicyEngine {
         }
         drop(st);
         if changed {
-            self.bump_policy_generation(&group, PolicyGenerationEvent::Selection);
+            self.bump_policy_generation(&group);
         }
         crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok((group, member))
@@ -835,7 +827,7 @@ impl PolicyEngine {
         let group = group.name.clone();
         let changed = self.state.write().await.selected.remove(&group).is_some();
         if changed {
-            self.bump_policy_generation(&group, PolicyGenerationEvent::Selection);
+            self.bump_policy_generation(&group);
         }
         crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok(group)
@@ -1304,7 +1296,7 @@ impl PolicyEngine {
         }
         drop(state);
         if changed {
-            self.bump_policy_generation(group, PolicyGenerationEvent::Selection);
+            self.bump_policy_generation(group);
         }
         changed
     }
@@ -2500,7 +2492,7 @@ impl PolicyEngine {
             .insert(group.to_string(), member.to_string());
         drop(state);
         if route_changed {
-            self.bump_policy_generation(group, PolicyGenerationEvent::Health);
+            self.bump_policy_generation(group);
         }
     }
 
@@ -2540,7 +2532,7 @@ impl PolicyEngine {
         );
         drop(state);
         if route_changed {
-            self.bump_policy_generation(group, PolicyGenerationEvent::Health);
+            self.bump_policy_generation(group);
         }
     }
 
@@ -2575,7 +2567,7 @@ impl PolicyEngine {
         );
         drop(state);
         if route_changed {
-            self.bump_policy_generation(group, PolicyGenerationEvent::Health);
+            self.bump_policy_generation(group);
         }
     }
 
@@ -3002,7 +2994,7 @@ impl PolicyEngine {
         }
         drop(st);
         if route_changed {
-            self.bump_policy_generation(group, PolicyGenerationEvent::Health);
+            self.bump_policy_generation(group);
         }
     }
 
@@ -3015,7 +3007,7 @@ impl PolicyEngine {
         h.checked_at = Some(Instant::now());
         drop(st);
         if route_changed {
-            self.bump_policy_generation(group, PolicyGenerationEvent::Health);
+            self.bump_policy_generation(group);
         }
     }
 
@@ -5171,7 +5163,7 @@ B = select, DIRECT, REJECT
     }
 
     #[tokio::test]
-    async fn health_events_do_not_cross_underlying_edges_but_selection_does() {
+    async fn health_and_selection_events_cross_only_policy_dependency_edges() {
         let engine = engine_from_profile(
             r#"
 [Proxy]
@@ -5182,20 +5174,29 @@ Under = fallback, DIRECT, REJECT
 Winner = url-test, DIRECT, REJECT
 Top = select, Outer
 WinnerTop = select, WinnerOuter
+Unrelated = select, DIRECT, REJECT
 "#,
         );
         let under = engine.policy_generation("Under").unwrap();
         let outer = engine.policy_generation("Outer").unwrap();
         let top = engine.policy_generation("Top").unwrap();
+        let unrelated = engine.policy_generation("Unrelated").unwrap();
 
-        engine.mark_dead("Under", "REJECT").await;
+        engine.mark_dead("Under", "DIRECT").await;
         assert_ne!(engine.policy_generation("Under").unwrap(), under);
-        assert_eq!(engine.policy_generation("Outer").unwrap(), outer);
-        assert_eq!(engine.policy_generation("Top").unwrap(), top);
-
-        engine.select_member("Under", "REJECT").await.unwrap();
         assert_ne!(engine.policy_generation("Outer").unwrap(), outer);
         assert_ne!(engine.policy_generation("Top").unwrap(), top);
+        assert_eq!(engine.policy_generation("Unrelated").unwrap(), unrelated);
+
+        let outer_after_health = engine.policy_generation("Outer").unwrap();
+        let top_after_health = engine.policy_generation("Top").unwrap();
+        engine.select_member("Under", "REJECT").await.unwrap();
+        assert_ne!(
+            engine.policy_generation("Outer").unwrap(),
+            outer_after_health
+        );
+        assert_ne!(engine.policy_generation("Top").unwrap(), top_after_health);
+        assert_eq!(engine.policy_generation("Unrelated").unwrap(), unrelated);
 
         let winner_outer = engine.policy_generation("WinnerOuter").unwrap();
         let winner_top = engine.policy_generation("WinnerTop").unwrap();

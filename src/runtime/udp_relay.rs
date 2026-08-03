@@ -3146,6 +3146,43 @@ Top = select, Outer
     }
 
     #[tokio::test]
+    async fn underlying_health_change_rekeys_only_dependent_udp_routes() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Relay = ss, 127.0.0.1, 10001, encrypt-method=aes-128-gcm, password=x, udp-relay=true, underlying-proxy=Under
+[Proxy Group]
+Under = fallback, DIRECT, REJECT
+Root = select, Relay
+Unrelated = select, DIRECT, REJECT
+"#,
+        );
+        let mut route = cached_route_for_test(&engine, "Root", "example.com").await;
+        let source = addr(1, 40_000);
+        let first_key = udp_session_key(source, &route);
+        let root_generation = engine.policy_generation("Root").unwrap();
+        let relay_generation = engine.policy_generation("Relay").unwrap();
+        let unrelated_generation = engine.policy_generation("Unrelated").unwrap();
+        assert_eq!(route.leaf_name, "Relay");
+
+        engine.mark_member_dead_for_test("Under", "DIRECT").await;
+
+        assert_ne!(engine.policy_generation("Root").unwrap(), root_generation);
+        assert_ne!(engine.policy_generation("Relay").unwrap(), relay_generation);
+        assert_eq!(
+            engine.policy_generation("Unrelated").unwrap(),
+            unrelated_generation
+        );
+        assert!(
+            refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+                .await
+                .unwrap()
+        );
+        assert_eq!(route.leaf_name, "Relay");
+        assert_ne!(udp_session_key(source, &route), first_key);
+    }
+
+    #[tokio::test]
     async fn changing_smart_group_context_rekeys_the_same_leaf() {
         let engine = engine_from_profile(
             r#"
