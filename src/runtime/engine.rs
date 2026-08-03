@@ -865,7 +865,7 @@ fn track_connection(
             )
             .await
             {
-                error!(%peer, error = %e, "connection error");
+                error!(%peer, error = %format_args!("{e:#}"), "connection error");
             }
         }
         .instrument(span),
@@ -921,7 +921,7 @@ fn track_tun_connection(
             )
             .await
             {
-                error!(peer = %source, target = %destination, error = %error, "TUN TCP connection error");
+                error!(peer = %source, target = %destination, error = %format_args!("{error:#}"), "TUN TCP connection error");
             }
         }
         .instrument(span),
@@ -977,7 +977,7 @@ fn track_tproxy_connection(
             )
             .await
             {
-                error!(%peer, target = %destination, error = %error, "TPROXY TCP connection error");
+                error!(%peer, target = %destination, error = %format_args!("{error:#}"), "TPROXY TCP connection error");
             }
         }
         .instrument(span),

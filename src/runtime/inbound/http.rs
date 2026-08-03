@@ -940,13 +940,25 @@ fn finish_relay_task(
 }
 
 fn is_expected_relay_close(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::NotConnected
-    )
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(source) = current {
+        if source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::NotConnected
+                )
+            })
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
 }
 
 struct RelayTasks {
@@ -1042,6 +1054,8 @@ mod tests {
 
     struct ResettingStream;
 
+    struct WrappedResettingStream;
+
     #[test]
     fn basic_proxy_auth_is_case_insensitive_and_rejects_duplicates() {
         let auth = ProxyAuth::new("alice", "s3cret");
@@ -1100,6 +1114,42 @@ mod tests {
     }
 
     impl AsyncWrite for ResettingStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buffer: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncRead for WrappedResettingStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            _buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+            let wrapped = anyhow::Error::new(reset).context("wrapped protocol read");
+            std::task::Poll::Ready(Err(std::io::Error::other(wrapped)))
+        }
+    }
+
+    impl AsyncWrite for WrappedResettingStream {
         fn poll_write(
             self: std::pin::Pin<&mut Self>,
             _context: &mut std::task::Context<'_>,
@@ -1290,6 +1340,9 @@ mod tests {
     #[tokio::test]
     async fn relay_accepts_common_peer_disconnects() {
         relay(ResettingStream, ResettingStream).await.unwrap();
+        relay(WrappedResettingStream, WrappedResettingStream)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
