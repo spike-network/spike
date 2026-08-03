@@ -35,7 +35,7 @@ pub const FLAG_MODIFIERS: &[&str] = &[
     "no-resolve",
     "extended-matching",
     "force-remote-dns", // community / occasional
-    "dns-failed",       // FINAL,POLICY,dns-failed — only match when DNS failed
+    "dns-failed",       // FINAL,POLICY,dns-failed — permit FINAL after DNS failure
     "extended-routing", // occasional
     "pre-matching",     // evaluate before DNS / early in the rule pipeline
 ];

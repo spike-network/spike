@@ -145,7 +145,7 @@ enum MatchRule {
     },
     Final {
         policy: String,
-        dns_failed_only: bool,
+        accepts_dns_failure: bool,
     },
     Skip,
 }
@@ -488,7 +488,7 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
         }
         "FINAL" => MatchRule::Final {
             policy,
-            dns_failed_only: has_flag(&rule.flags, "dns-failed"),
+            accepts_dns_failure: has_flag(&rule.flags, "dns-failed"),
         },
         _ => MatchRule::Skip,
     }
@@ -983,14 +983,9 @@ impl MatchCtx<'_> {
             MatchRule::Or { children, .. } => children.iter().any(|c| self.cond(c)),
             MatchRule::Not { child, .. } => !self.cond(child),
             MatchRule::Final {
-                dns_failed_only, ..
-            } => {
-                if *dns_failed_only {
-                    self.meta.dns_failed
-                } else {
-                    true
-                }
-            }
+                accepts_dns_failure,
+                ..
+            } => !self.meta.dns_failed || *accepts_dns_failure,
             MatchRule::Skip => false,
         }
     }
@@ -1452,26 +1447,25 @@ FINAL,DIRECT
     }
 
     #[test]
-    fn final_dns_failed() {
-        let r = router("[Rule]\nFINAL,FALLBACK,dns-failed\n");
-        // dns_failed false → no match → DEFAULT DIRECT
+    fn final_dns_failed_option_does_not_restrict_normal_final_match() {
+        let r = router("[Rule]\nGEOIP,CN,DIRECT\nFINAL, 🌐 Proxy, dns-failed\n");
         assert_eq!(
             r.match_policy(&RequestMeta {
-                host: "x.com".into(),
+                host: "bbc.com".into(),
                 port: 80,
                 dns_failed: false,
                 ..Default::default()
             }),
-            "DIRECT"
+            "🌐 Proxy"
         );
         assert_eq!(
             r.match_policy(&RequestMeta {
-                host: "x.com".into(),
+                host: "bbc.com".into(),
                 port: 80,
                 dns_failed: true,
                 ..Default::default()
             }),
-            "FALLBACK"
+            "🌐 Proxy"
         );
     }
 
