@@ -1,4 +1,4 @@
-//! Static contracts for the tag-driven Linux release workflow.
+//! Static contracts for the tag-driven and manually retriggered Linux release workflow.
 
 const WORKFLOW: &str = include_str!("../.github/workflows/release.yml");
 const PACKAGER: &str = include_str!("../scripts/package-release.sh");
@@ -6,7 +6,7 @@ const PACKAGER: &str = include_str!("../scripts/package-release.sh");
 #[test]
 fn workflow_builds_both_supported_linux_architectures_from_tags() {
     assert!(WORKFLOW.contains("tags:\n      - \"v*\""));
-    assert!(!WORKFLOW.contains("workflow_dispatch:"));
+    assert!(WORKFLOW.contains("workflow_dispatch:\n    inputs:\n      tag:"));
     assert!(!WORKFLOW.contains("pull_request:"));
     assert!(
         WORKFLOW.contains("runner: ubuntu-24.04\n            target: x86_64-unknown-linux-musl")
@@ -18,6 +18,16 @@ fn workflow_builds_both_supported_linux_architectures_from_tags() {
     assert!(WORKFLOW.contains("cargo build --locked --release --target"));
     assert!(WORKFLOW.contains("test \"$(\"${binary}\" --version)\""));
     assert!(WORKFLOW.contains("readelf --program-headers"));
+}
+
+#[test]
+fn manual_release_reuses_the_existing_tag_validation() {
+    assert!(WORKFLOW.contains("RELEASE_TAG: ${{ inputs.tag || github.ref_name }}"));
+    assert!(WORKFLOW.contains("ref: ${{ inputs.tag || github.ref }}"));
+    assert!(WORKFLOW.contains("commit=\"$(git rev-parse \"refs/tags/${tag}^{commit}\")\""));
+    assert!(WORKFLOW.contains("test \"${commit}\" = \"$(git rev-parse 'HEAD^{commit}')\""));
+    assert!(WORKFLOW.contains("test \"${tag}\" = \"v${version}\""));
+    assert!(WORKFLOW.contains("gh release view \"${tag}\""));
 }
 
 #[test]
