@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -413,11 +413,19 @@ pub(crate) struct UdpSessionHandle {
 struct UdpSessionTracking {
     conn_log: Arc<ConnectionLog>,
     id: u64,
+    outcome: Arc<Mutex<Option<UdpSessionOutcome>>>,
 }
 
-struct AbortingUdpSession {
+#[derive(Clone)]
+struct UdpSessionOutcome {
+    ok: bool,
+    error: Option<String>,
+}
+
+struct ReapingUdpSession {
     task: JoinHandle<()>,
     tracking: Option<UdpSessionTracking>,
+    intentional: bool,
 }
 
 impl UdpSessionHandle {
@@ -434,27 +442,12 @@ impl UdpSessionHandle {
     }
 
     pub(crate) async fn shutdown(mut self) {
-        self.suppress_smart_failure.store(true, Ordering::Release);
-        drop(self.tx.take());
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let Some(mut task) = self.task.take() else {
+        let Some(reaping) = self.take_reaping(true, false) else {
             return;
         };
-        let tracking = self.tracking.take();
         // The owned reaper survives cancellation of the caller. Otherwise a
-        // cancelled manager shutdown could detach `task` and lose `tracking`.
-        let reaper = tokio::spawn(async move {
-            if tokio::time::timeout(UDP_SESSION_SHUTDOWN_GRACE, &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                let _ = tokio::time::timeout(UDP_SESSION_SHUTDOWN_GRACE, &mut task).await;
-            }
-            finish_udp_session_tracking(tracking).await;
-        });
+        // cancelled manager shutdown could detach the task and lose tracking.
+        let reaper = reaping.spawn_reaper();
         let _ = reaper.await;
     }
 
@@ -466,44 +459,67 @@ impl UdpSessionHandle {
         let _ = self.begin_abort().spawn_reaper().await;
     }
 
-    fn begin_abort(mut self) -> AbortingUdpSession {
-        self.take_aborting()
+    fn begin_abort(mut self) -> ReapingUdpSession {
+        self.take_reaping(true, true)
             .expect("live UDP session handle must own its task")
     }
 
-    fn take_aborting(&mut self) -> Option<AbortingUdpSession> {
-        self.suppress_smart_failure.store(true, Ordering::Release);
+    fn begin_reap(mut self) -> ReapingUdpSession {
+        self.take_reaping(false, false)
+            .expect("closed UDP session handle must own its task")
+    }
+
+    fn take_reaping(
+        &mut self,
+        intentional: bool,
+        abort_immediately: bool,
+    ) -> Option<ReapingUdpSession> {
+        if intentional {
+            self.suppress_smart_failure.store(true, Ordering::Release);
+        }
         drop(self.tx.take());
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
         let task = self.task.take()?;
-        task.abort();
-        Some(AbortingUdpSession {
+        if abort_immediately {
+            task.abort();
+        }
+        Some(ReapingUdpSession {
             task,
             tracking: self.tracking.take(),
+            intentional,
         })
     }
 }
 
 impl Drop for UdpSessionHandle {
     fn drop(&mut self) {
-        let Some(aborting) = self.take_aborting() else {
+        let Some(reaping) = self.take_reaping(true, true) else {
             return;
         };
         // Dropping a HashMap, an unpolled shutdown future, or a cancelled
         // packet handler must not detach the transport or leak its live
         // ConnectionLog entry. The reaper is strictly bounded.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(aborting.finish());
+            runtime.spawn(reaping.finish());
         }
     }
 }
 
-impl AbortingUdpSession {
+impl ReapingUdpSession {
     async fn finish(mut self) {
-        let _ = tokio::time::timeout(UDP_SESSION_SHUTDOWN_GRACE, &mut self.task).await;
-        finish_udp_session_tracking(self.tracking).await;
+        let task_result =
+            match tokio::time::timeout(UDP_SESSION_SHUTDOWN_GRACE, &mut self.task).await {
+                Ok(result) => Some(result),
+                Err(_) => {
+                    self.task.abort();
+                    tokio::time::timeout(UDP_SESSION_SHUTDOWN_GRACE, &mut self.task)
+                        .await
+                        .ok()
+                }
+            };
+        finish_udp_session_tracking(self.tracking, self.intentional, task_result).await;
     }
 
     fn spawn_reaper(self) -> JoinHandle<()> {
@@ -511,12 +527,40 @@ impl AbortingUdpSession {
     }
 }
 
-async fn finish_udp_session_tracking(tracking: Option<UdpSessionTracking>) {
+async fn finish_udp_session_tracking(
+    tracking: Option<UdpSessionTracking>,
+    intentional: bool,
+    task_result: Option<Result<(), tokio::task::JoinError>>,
+) {
     if let Some(tracking) = tracking {
         // The session task normally finishes its own record. `finish` is
         // idempotent, so this also closes the live entry if cancellation
         // aborted the task before it reached its epilogue.
-        tracking.conn_log.finish(tracking.id, true, None).await;
+        let outcome = tracking
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let (ok, error) = if let Some(outcome) = outcome {
+            (outcome.ok, outcome.error)
+        } else if let Some(Err(error)) = task_result.as_ref()
+            && error.is_panic()
+        {
+            (false, Some(format!("UDP session task panicked: {error}")))
+        } else if intentional {
+            (true, None)
+        } else {
+            let detail = match task_result {
+                Some(Err(error)) => format!(": {error}"),
+                Some(Ok(())) => " without reporting an outcome".to_string(),
+                None => " and did not stop before the cleanup deadline".to_string(),
+            };
+            (
+                false,
+                Some(format!("UDP session task stopped unexpectedly{detail}")),
+            )
+        };
+        tracking.conn_log.finish(tracking.id, ok, error).await;
     }
 }
 
@@ -851,6 +895,22 @@ async fn abort_udp_session_handles(handles: impl IntoIterator<Item = UdpSessionH
     }
 }
 
+async fn reap_closed_udp_sessions(sessions: &mut HashMap<SessionKey, UdpSessionHandle>) {
+    let closed = sessions
+        .iter()
+        .filter(|(_, handle)| handle.is_closed())
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    let reapers = closed
+        .into_iter()
+        .filter_map(|key| sessions.remove(&key))
+        .map(|handle| handle.begin_reap().spawn_reaper())
+        .collect::<Vec<_>>();
+    for reaper in reapers {
+        let _ = reaper.await;
+    }
+}
+
 fn bind_udp_source(
     control_peer: SocketAddr,
     bound_source: &mut Option<SocketAddr>,
@@ -1014,8 +1074,10 @@ async fn handle_client_udp(
     let route = &route_cache[&cache_key];
     let key = udp_session_key(from, route);
 
-    // Prune closed sessions
-    sessions.retain(|_, handle| !handle.is_closed());
+    // A closed sender means the task reached an outcome or stopped
+    // unexpectedly. Join it before fallback tracking cleanup so a real
+    // transport failure cannot be overwritten with a synthetic success.
+    reap_closed_udp_sessions(sessions).await;
 
     if !sessions.contains_key(&key) {
         if sessions.len() >= MAX_SESSIONS_PER_ASSOCIATE {
@@ -1334,6 +1396,8 @@ pub(crate) async fn open_udp_session(
     .await?;
     let (tx, rx) = mpsc::channel::<UdpSessionPacket>(256);
     let (stop, mut stopped) = oneshot::channel();
+    let outcome = Arc::new(Mutex::new(None));
+    let task_outcome = Arc::clone(&outcome);
     let mut connection = conn_log
         .start(log.peer, log.host, log.port, policy.clone(), log.kind)
         .await;
@@ -1352,8 +1416,8 @@ pub(crate) async fn open_udp_session(
         async move {
             let _permit = permit;
             info!(leaf = %leaf_name, kind = log.kind, "UDP session");
-            let operation = async move {
-                let mut rx = rx;
+            let mut rx = rx;
+            let operation = async {
                 loop {
                     tokio::select! {
                         message = rx.recv() => {
@@ -1382,9 +1446,22 @@ pub(crate) async fn open_udp_session(
                 Ok(())
             };
             let result = connection.run(operation).await;
-            let ok = result.is_ok();
-            let err = result.err().map(|error| error.to_string());
-            task_conn_log.finish(cid, ok, err).await;
+            let outcome = UdpSessionOutcome {
+                ok: result.is_ok(),
+                error: result.err().map(|error| error.to_string()),
+            };
+            *task_outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome.clone());
+            // Publish the outcome and release transport resources before
+            // closing the receiver. Another runtime worker can observe
+            // `tx.is_closed()` immediately.
+            drop(datagram);
+            drop(reply_sink);
+            drop(stopped);
+            drop(_permit);
+            drop(rx);
+            task_conn_log.finish(cid, outcome.ok, outcome.error).await;
         }
         .instrument(span),
     );
@@ -1394,7 +1471,11 @@ pub(crate) async fn open_udp_session(
         stop: Some(stop),
         task: Some(task),
         suppress_smart_failure,
-        tracking: Some(UdpSessionTracking { conn_log, id: cid }),
+        tracking: Some(UdpSessionTracking {
+            conn_log,
+            id: cid,
+            outcome,
+        }),
     })
 }
 
@@ -2799,6 +2880,7 @@ mod tests {
         handle.tracking = Some(UdpSessionTracking {
             conn_log: Arc::clone(conn_log),
             id,
+            outcome: Arc::new(Mutex::new(None)),
         });
         (handle, dropped, id)
     }
@@ -3461,11 +3543,100 @@ Top = select, SmartA, SmartB
 
         let (_, live, recent) = conn_log.snapshot().await;
         assert!(live.is_empty());
-        assert!(recent.iter().any(|connection| connection.id == id));
+        let record = recent
+            .iter()
+            .find(|connection| connection.id == id)
+            .expect("aborted UDP session was not recorded");
+        assert!(record.ok);
+        assert_eq!(record.error, None);
         let metrics = conn_log.metrics().await;
         assert_eq!(metrics.started_total, 1);
         assert_eq!(metrics.finished_total, 1);
+        assert_eq!(metrics.succeeded_total, 1);
         assert_eq!(metrics.live, 0);
+    }
+
+    #[tokio::test]
+    async fn closed_session_reap_preserves_failure_while_tracking_is_blocked() {
+        const FAILURE: &str = "synthetic UDP transport failure";
+
+        let conn_log = ConnectionLog::new(16);
+        let connection = conn_log
+            .start(
+                "127.0.0.1:40000".into(),
+                "example.com".into(),
+                53,
+                "G".into(),
+                "test-udp-session",
+            )
+            .await;
+        let id = connection.id();
+        let (lock_acquired_tx, lock_acquired_rx) = oneshot::channel();
+        let (release_lock_tx, release_lock_rx) = oneshot::channel();
+        let blocked_log = Arc::clone(&conn_log);
+        let lock_task = tokio::spawn(async move {
+            blocked_log
+                .hold_finish_lock_for_test(lock_acquired_tx, release_lock_rx)
+                .await;
+        });
+        lock_acquired_rx.await.unwrap();
+
+        let outcome = Arc::new(Mutex::new(None));
+        let task_outcome = Arc::clone(&outcome);
+        let task_log = Arc::clone(&conn_log);
+        let (tx, rx) = mpsc::channel(1);
+        let (stop, stopped) = oneshot::channel();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _stopped = stopped;
+            let outcome = UdpSessionOutcome {
+                ok: false,
+                error: Some(FAILURE.to_string()),
+            };
+            *task_outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome.clone());
+            drop(rx);
+            let _ = closed_tx.send(());
+            task_log.finish(id, outcome.ok, outcome.error).await;
+        });
+        let handle = UdpSessionHandle {
+            tx: Some(tx),
+            stop: Some(stop),
+            task: Some(task),
+            suppress_smart_failure: Arc::new(AtomicBool::new(false)),
+            tracking: Some(UdpSessionTracking {
+                conn_log: Arc::clone(&conn_log),
+                id,
+                outcome,
+            }),
+        };
+        let key = test_session_key(1);
+        let mut sessions = HashMap::from([(key, handle)]);
+        closed_rx.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(reap_closed_udp_sessions(&mut sessions), async move {
+                tokio::task::yield_now().await;
+                release_lock_tx.send(()).unwrap();
+            });
+        })
+        .await
+        .expect("closed session cleanup remained blocked");
+        lock_task.await.unwrap();
+
+        assert!(sessions.is_empty());
+        let (_, live, recent) = conn_log.snapshot().await;
+        assert!(live.is_empty());
+        let record = recent
+            .iter()
+            .find(|connection| connection.id == id)
+            .expect("failed UDP session was not recorded");
+        assert!(!record.ok);
+        assert_eq!(record.error.as_deref(), Some(FAILURE));
+        let metrics = conn_log.metrics().await;
+        assert_eq!(metrics.succeeded_total, 0);
+        assert_eq!(metrics.failed_total, 1);
     }
 
     #[tokio::test]

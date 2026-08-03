@@ -454,6 +454,17 @@ impl ConnectionLog {
             .await;
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hold_finish_lock_for_test(
+        &self,
+        acquired: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let _state = self.state.write().await;
+        let _ = acquired.send(());
+        let _ = release.await;
+    }
+
     async fn finish_inner(
         &self,
         id: u64,
