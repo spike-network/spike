@@ -13,6 +13,7 @@ mod dns;
 mod doctor;
 mod effective;
 mod engine;
+mod etc_hosts;
 mod events;
 mod gateway;
 mod gecko;

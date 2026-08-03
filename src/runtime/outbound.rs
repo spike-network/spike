@@ -131,51 +131,9 @@ pub(crate) async fn resolve_addresses(
     Ok(candidates)
 }
 
-/// Best-effort parse of the system hosts file.
+/// Best-effort lookup in the cached system hosts file.
 fn lookup_etc_hosts(host: &str) -> Vec<std::net::IpAddr> {
-    let path = if cfg!(windows) {
-        r"C:\Windows\System32\drivers\etc\hosts"
-    } else {
-        "/etc/hosts"
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let want = host.trim_end_matches('.').to_ascii_lowercase();
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(ip_s) = parts.next() else {
-            continue;
-        };
-        let Ok(ip) = ip_s.parse::<std::net::IpAddr>() else {
-            continue;
-        };
-        for name in parts {
-            if name.trim_end_matches('.').eq_ignore_ascii_case(&want) {
-                out.push(ip);
-            }
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod hosts_tests {
-    use super::*;
-
-    #[test]
-    fn etc_hosts_parses_localhost_if_present() {
-        // Most systems map localhost; if file missing, empty is ok.
-        let ips = lookup_etc_hosts("localhost");
-        if !ips.is_empty() {
-            assert!(ips.iter().any(|i| i.is_loopback()));
-        }
-    }
+    crate::runtime::etc_hosts::lookup(host)
 }
 
 #[derive(Debug, Clone)]

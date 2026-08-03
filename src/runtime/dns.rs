@@ -18,7 +18,6 @@ use crate::runtime::general::{GeneralSettings, HostList};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -1632,33 +1631,7 @@ fn record_dns_step(
 }
 
 fn lookup_etc_hosts(host: &str) -> Vec<IpAddr> {
-    let path = if cfg!(windows) {
-        Path::new(r"C:\Windows\System32\drivers\etc\hosts")
-    } else {
-        Path::new("/etc/hosts")
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let host_l = host.to_ascii_lowercase();
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(ip_s) = parts.next() else { continue };
-        let Ok(ip) = ip_s.parse::<IpAddr>() else {
-            continue;
-        };
-        for name in parts {
-            if name.to_ascii_lowercase() == host_l {
-                out.push(ip);
-            }
-        }
-    }
-    out
+    crate::runtime::etc_hosts::lookup(host)
 }
 
 async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Vec<IpAddr>> {
