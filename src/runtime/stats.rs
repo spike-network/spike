@@ -3,7 +3,7 @@
 use crate::runtime::ControlConnection;
 use crate::runtime::events::RuntimeEventLog;
 use anyhow::{Result, bail};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -305,7 +305,7 @@ struct LiveConn {
 #[derive(Debug, Default)]
 struct ConnectionState {
     sequence: u64,
-    live: std::collections::BTreeMap<u64, LiveConn>,
+    live: HashMap<u64, LiveConn>,
     recent: VecDeque<ControlConnection>,
     started_total: u64,
     finished_total: u64,
@@ -375,7 +375,7 @@ impl ConnectionLog {
             next_id: AtomicU64::new(1),
             state: RwLock::new(ConnectionState {
                 sequence: 0,
-                live: std::collections::BTreeMap::new(),
+                live: HashMap::new(),
                 recent: VecDeque::with_capacity(max_recent.min(256)),
                 ..Default::default()
             }),
@@ -577,7 +577,8 @@ impl ConnectionLog {
 
     pub async fn snapshot(&self) -> (u64, Vec<ControlConnection>, Vec<ControlConnection>) {
         let state = self.state.read().await;
-        let live = state
+        let sequence = state.sequence;
+        let mut live: Vec<_> = state
             .live
             .values()
             .map(|connection| ControlConnection {
@@ -598,7 +599,12 @@ impl ConnectionLog {
             })
             .collect();
         let recent = state.recent.iter().cloned().collect();
-        (state.sequence, live, recent)
+        drop(state);
+        // The former Vec/BTreeMap storage exposed connections in start order.
+        // Keep that stable API order while using a hash index for hot lookups;
+        // sort after releasing the state lock so snapshots do not stall writes.
+        live.sort_unstable_by_key(|connection| connection.id);
+        (sequence, live, recent)
     }
 
     pub(crate) async fn metrics(&self) -> ConnectionMetricsSnapshot {
@@ -882,6 +888,59 @@ mod auth_tests {
                 active_download_bytes: 0,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn live_index_preserves_snapshot_order_and_finish_accounting() {
+        let log = ConnectionLog::new(16);
+        let first = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "first.example".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        let second = log
+            .start(
+                "127.0.0.1:1001".into(),
+                "second.example".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        let third = log
+            .start(
+                "127.0.0.1:1002".into(),
+                "third.example".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+
+        log.finish(second.id(), true, None).await;
+        let (_, live, recent) = log.snapshot().await;
+        assert_eq!(
+            live.iter()
+                .map(|connection| connection.id)
+                .collect::<Vec<_>>(),
+            [first.id(), third.id()]
+        );
+        assert_eq!(
+            recent
+                .iter()
+                .map(|connection| connection.id)
+                .collect::<Vec<_>>(),
+            [second.id()]
+        );
+        let metrics = log.metrics().await;
+        assert_eq!(metrics.live, 2);
+        assert_eq!(metrics.started_total, 3);
+        assert_eq!(metrics.finished_total, 1);
+        assert_eq!(metrics.succeeded_total, 1);
     }
 
     #[tokio::test]
