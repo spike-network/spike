@@ -301,7 +301,7 @@ struct LiveConn {
 #[derive(Debug, Default)]
 struct ConnectionState {
     sequence: u64,
-    live: Vec<LiveConn>,
+    live: std::collections::BTreeMap<u64, LiveConn>,
     recent: VecDeque<ControlConnection>,
     started_total: u64,
     finished_total: u64,
@@ -371,7 +371,7 @@ impl ConnectionLog {
             next_id: AtomicU64::new(1),
             state: RwLock::new(ConnectionState {
                 sequence: 0,
-                live: Vec::new(),
+                live: std::collections::BTreeMap::new(),
                 recent: VecDeque::with_capacity(max_recent.min(256)),
                 ..Default::default()
             }),
@@ -401,19 +401,22 @@ impl ConnectionLog {
         let (cancellation, receiver) = watch::channel(ConnectionCancellation::None);
         let activity = ConnectionActivityMarker::new(Arc::clone(&self.runtime_metrics));
         let mut state = self.state.write().await;
-        state.live.push(LiveConn {
+        state.live.insert(
             id,
-            peer: peer.clone(),
-            host: host.clone(),
-            port,
-            policy: policy.clone(),
-            kind: kind.to_string(),
-            started: Instant::now(),
-            started_unix_ms,
-            cancellation,
-            cancellation_reason: ConnectionCancellation::None,
-            activity: activity.clone(),
-        });
+            LiveConn {
+                id,
+                peer: peer.clone(),
+                host: host.clone(),
+                port,
+                policy: policy.clone(),
+                kind: kind.to_string(),
+                started: Instant::now(),
+                started_unix_ms,
+                cancellation,
+                cancellation_reason: ConnectionCancellation::None,
+                activity: activity.clone(),
+            },
+        );
         state.started_total = state.started_total.saturating_add(1);
         state.sequence = state.sequence.saturating_add(1);
         drop(state);
@@ -455,8 +458,7 @@ impl ConnectionLog {
         end_reason: Option<String>,
     ) {
         let mut state = self.state.write().await;
-        if let Some(position) = state.live.iter().position(|connection| connection.id == id) {
-            let connection = state.live.remove(position);
+        if let Some(connection) = state.live.remove(&id) {
             let (ok, error, end_reason) = match connection.cancellation_reason {
                 ConnectionCancellation::None => (ok, error, end_reason),
                 ConnectionCancellation::Control => (
@@ -510,7 +512,7 @@ impl ConnectionLog {
 
     pub async fn kill(&self, id: u64) -> KillConnectionStatus {
         let mut state = self.state.write().await;
-        if let Some(connection) = state.live.iter_mut().find(|connection| connection.id == id) {
+        if let Some(connection) = state.live.get_mut(&id) {
             if connection.cancellation_reason != ConnectionCancellation::None {
                 return KillConnectionStatus::AlreadyRequested;
             }
@@ -544,7 +546,7 @@ impl ConnectionLog {
         let mut idle = 0;
         let mut recently_active = 0;
         let mut cancelled_idle = 0;
-        for connection in &mut state.live {
+        for connection in state.live.values_mut() {
             if connection.activity.idle_for() >= idle_threshold {
                 idle += 1;
                 if connection.cancellation_reason == ConnectionCancellation::None {
@@ -573,7 +575,7 @@ impl ConnectionLog {
         let state = self.state.read().await;
         let live = state
             .live
-            .iter()
+            .values()
             .map(|connection| ControlConnection {
                 id: connection.id,
                 peer: connection.peer.clone(),
@@ -600,7 +602,7 @@ impl ConnectionLog {
         let (active_upload_bytes, active_download_bytes) =
             state
                 .live
-                .iter()
+                .values()
                 .fold((0_u64, 0_u64), |(upload, download), connection| {
                     let (connection_upload, connection_download) = connection.activity.bytes();
                     (
