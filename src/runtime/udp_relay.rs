@@ -19,6 +19,7 @@ use crate::runtime::stream::AnyStream;
 use crate::runtime::tproxy::TproxyUdpReplySocket;
 use crate::runtime::tuic::{TuicConfig, TuicUdpConn};
 use anyhow::{Context, Result, bail};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,9 +92,143 @@ impl CachedDirectAddresses {
     }
 }
 
+enum DirectHostAddresses {
+    One {
+        port: u16,
+        cached: CachedDirectAddresses,
+    },
+    Many(Vec<(u16, CachedDirectAddresses)>),
+}
+
+impl DirectHostAddresses {
+    fn get(&self, port: u16) -> Option<&CachedDirectAddresses> {
+        match self {
+            Self::One {
+                port: cached_port,
+                cached,
+            } => (*cached_port == port).then_some(cached),
+            Self::Many(entries) => entries
+                .iter()
+                .find_map(|(cached_port, cached)| (*cached_port == port).then_some(cached)),
+        }
+    }
+
+    fn contains(&self, port: u16) -> bool {
+        self.get(port).is_some()
+    }
+
+    /// Inserts one port and reports whether the host gained a new entry.
+    fn insert(&mut self, port: u16, cached: CachedDirectAddresses) -> bool {
+        match self {
+            Self::One {
+                port: cached_port,
+                cached: existing,
+            } if *cached_port == port => {
+                *existing = cached;
+                false
+            }
+            Self::One { .. } => {
+                let previous = std::mem::replace(self, Self::Many(Vec::new()));
+                let Self::One {
+                    port: previous_port,
+                    cached: previous_cached,
+                } = previous
+                else {
+                    unreachable!("matched direct host entry changed variant")
+                };
+                *self = Self::Many(vec![(previous_port, previous_cached), (port, cached)]);
+                true
+            }
+            Self::Many(entries) => {
+                if let Some((_, existing)) = entries
+                    .iter_mut()
+                    .find(|(cached_port, _)| *cached_port == port)
+                {
+                    *existing = cached;
+                    false
+                } else {
+                    entries.push((port, cached));
+                    true
+                }
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::One { .. } => 1,
+            Self::Many(entries) => entries.len(),
+        }
+    }
+
+    fn retain_fresh(&mut self, now: Instant) -> bool {
+        match self {
+            Self::One { cached, .. } => cached.is_fresh(now),
+            Self::Many(entries) => {
+                entries.retain(|(_, cached)| cached.is_fresh(now));
+                match entries.len() {
+                    0 => false,
+                    1 => {
+                        let (port, cached) = entries.pop().expect("one direct host entry remains");
+                        *self = Self::One { port, cached };
+                        true
+                    }
+                    _ => true,
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, port: u16) -> Option<CachedDirectAddresses> {
+        match self {
+            Self::One {
+                port: cached_port, ..
+            } if *cached_port == port => {
+                let previous = std::mem::replace(self, Self::Many(Vec::new()));
+                let Self::One { cached, .. } = previous else {
+                    unreachable!("matched direct host entry changed variant")
+                };
+                Some(cached)
+            }
+            Self::One { .. } => None,
+            Self::Many(entries) => {
+                let index = entries
+                    .iter()
+                    .position(|(cached_port, _)| *cached_port == port)?;
+                let (_, cached) = entries.swap_remove(index);
+                if entries.len() == 1 {
+                    let (remaining_port, remaining_cached) =
+                        entries.pop().expect("one direct host entry remains");
+                    *self = Self::One {
+                        port: remaining_port,
+                        cached: remaining_cached,
+                    };
+                }
+                Some(cached)
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Many(entries) if entries.is_empty())
+    }
+
+    fn oldest(&self) -> (u16, Instant) {
+        match self {
+            Self::One { port, cached } => (*port, cached.resolved_at),
+            Self::Many(entries) => entries
+                .iter()
+                .min_by_key(|(_, cached)| cached.resolved_at)
+                .map(|(port, cached)| (*port, cached.resolved_at))
+                .expect("multi-port direct host cache cannot be empty"),
+        }
+    }
+}
+
 #[derive(Default)]
 struct DirectAddressCache {
-    entries: HashMap<(String, u16), CachedDirectAddresses>,
+    entries: HashMap<String, DirectHostAddresses>,
+    entry_count: usize,
 }
 
 impl DirectAddressCache {
@@ -104,9 +239,14 @@ impl DirectAddressCache {
         port: u16,
         opts: DialOptions,
     ) -> Result<Arc<[SocketAddr]>> {
-        let key = (normalize_destination_host(host), port);
+        let normalized_host = normalize_destination_host(host);
         let resolver_token = resolver.map(DnsResolver::cache_token);
-        if let Some(addresses) = self.get(&key, Instant::now(), resolver_token) {
+        if let Some(addresses) = self.get(
+            normalized_host.as_ref(),
+            port,
+            Instant::now(),
+            resolver_token,
+        ) {
             return Ok(addresses);
         }
 
@@ -133,23 +273,30 @@ impl DirectAddressCache {
             .collect::<Vec<_>>()
             .into();
         if resolver_token.is_none() || addresses.is_empty() {
-            self.insert(key, Arc::clone(&addresses), Instant::now(), resolver_token);
+            self.insert(
+                normalized_host,
+                port,
+                Arc::clone(&addresses),
+                Instant::now(),
+                resolver_token,
+            );
         } else {
             // DnsResolver already owns the authoritative positive cache. A
             // second 60-second layer here would survive `/dns/flush` and can
             // extend a nearly-expired resolver entry past its own lifetime.
-            self.entries.remove(&key);
+            self.remove(normalized_host.as_ref(), port);
         }
         Ok(addresses)
     }
 
     fn get(
         &self,
-        key: &(String, u16),
+        host: &str,
+        port: u16,
         now: Instant,
         resolver_token: Option<DnsCacheToken>,
     ) -> Option<Arc<[SocketAddr]>> {
-        self.entries.get(key).and_then(|cached| {
+        self.entries.get(host)?.get(port).and_then(|cached| {
             let source_matches = cached.resolver_token == resolver_token;
             let configured_entry_is_negative =
                 resolver_token.is_none() || cached.addresses.is_empty();
@@ -160,40 +307,94 @@ impl DirectAddressCache {
 
     fn insert(
         &mut self,
-        key: (String, u16),
+        host: Cow<'_, str>,
+        port: u16,
         addresses: Arc<[SocketAddr]>,
         now: Instant,
         resolver_token: Option<DnsCacheToken>,
     ) {
-        if self.entries.len() >= MAX_DIRECT_ADDRESS_CACHE_ENTRIES {
-            self.entries.retain(|_, cached| cached.is_fresh(now));
-            if self.entries.len() >= MAX_DIRECT_ADDRESS_CACHE_ENTRIES
-                && let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, cached)| cached.resolved_at)
-                    .map(|(key, _)| key.clone())
-            {
-                self.entries.remove(&oldest);
+        if self.entry_count >= MAX_DIRECT_ADDRESS_CACHE_ENTRIES {
+            self.retain_fresh(now);
+            let replacing = self
+                .entries
+                .get(host.as_ref())
+                .is_some_and(|ports| ports.contains(port));
+            if self.entry_count >= MAX_DIRECT_ADDRESS_CACHE_ENTRIES && !replacing {
+                self.evict_oldest();
             }
         }
-        self.entries.insert(
-            key,
-            CachedDirectAddresses {
-                addresses,
-                resolved_at: now,
-                resolver_token,
-            },
-        );
+
+        let cached = CachedDirectAddresses {
+            addresses,
+            resolved_at: now,
+            resolver_token,
+        };
+        if let Some(ports) = self.entries.get_mut(host.as_ref()) {
+            if ports.insert(port, cached) {
+                self.entry_count += 1;
+            }
+        } else {
+            self.entries
+                .insert(host.into_owned(), DirectHostAddresses::One { port, cached });
+            self.entry_count += 1;
+        }
+    }
+
+    fn remove(&mut self, host: &str, port: u16) -> Option<CachedDirectAddresses> {
+        let mut remove_host = false;
+        let removed = self.entries.get_mut(host).and_then(|ports| {
+            let removed = ports.remove(port);
+            remove_host = ports.is_empty();
+            removed
+        });
+        if remove_host {
+            self.entries.remove(host);
+        }
+        if removed.is_some() {
+            self.entry_count -= 1;
+        }
+        removed
+    }
+
+    fn retain_fresh(&mut self, now: Instant) {
+        let mut entry_count = 0;
+        self.entries.retain(|_, ports| {
+            let keep = ports.retain_fresh(now);
+            if keep {
+                entry_count += ports.len();
+            }
+            keep
+        });
+        self.entry_count = entry_count;
+    }
+
+    fn evict_oldest(&mut self) {
+        let oldest = self
+            .entries
+            .iter()
+            .map(|(host, ports)| {
+                let (port, resolved_at) = ports.oldest();
+                (host, port, resolved_at)
+            })
+            .min_by_key(|(_, _, resolved_at)| *resolved_at)
+            .map(|(host, port, _)| (host.clone(), port));
+        if let Some((host, port)) = oldest {
+            self.remove(&host, port);
+        }
     }
 }
 
-fn normalize_destination_host(host: &str) -> String {
-    host.trim()
+fn normalize_destination_host(host: &str) -> Cow<'_, str> {
+    let host = host
+        .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+        .trim_end_matches('.');
+    if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
 }
 
 pub(crate) type UdpSessionPacket = (String, u16, Vec<u8>);
@@ -3938,6 +4139,18 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
         );
     }
 
+    #[test]
+    fn direct_cache_normalization_borrows_canonical_hosts() {
+        assert!(matches!(
+            normalize_destination_host("cached.example"),
+            Cow::Borrowed("cached.example")
+        ));
+
+        let normalized = normalize_destination_host(" CACHED.EXAMPLE. ");
+        assert!(matches!(&normalized, Cow::Owned(_)));
+        assert_eq!(normalized, "cached.example");
+    }
+
     #[tokio::test]
     async fn system_direct_resolution_keeps_bounded_positive_cache() {
         let mut cache = DirectAddressCache::default();
@@ -3951,8 +4164,15 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
             .unwrap();
 
         assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.entries.values().next().unwrap().resolver_token, None);
+        assert_eq!(cache.entry_count, 1);
+        let cached = cache.entries["127.0.0.1"]
+            .get(53)
+            .expect("system address is cached");
+        assert_eq!(cached.resolver_token, None);
+        assert!(matches!(
+            cache.entries["127.0.0.1"],
+            DirectHostAddresses::One { port: 53, .. }
+        ));
     }
 
     #[tokio::test]
@@ -3994,12 +4214,23 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
         let started = Instant::now();
         let addresses: Arc<[SocketAddr]> = vec!["127.0.0.1:53".parse().unwrap()].into();
         let first_key = ("host-0.example".to_string(), 53);
-        cache.insert(first_key.clone(), Arc::clone(&addresses), started, None);
+        cache.insert(
+            Cow::Owned(first_key.0.clone()),
+            first_key.1,
+            Arc::clone(&addresses),
+            started,
+            None,
+        );
+        assert!(matches!(
+            cache.entries[&first_key.0],
+            DirectHostAddresses::One { port: 53, .. }
+        ));
 
         assert!(
             cache
                 .get(
-                    &first_key,
+                    &first_key.0,
+                    first_key.1,
                     started + DIRECT_ADDRESS_CACHE_POSITIVE_TTL - Duration::from_millis(1),
                     None,
                 )
@@ -4008,19 +4239,39 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
         assert!(
             cache
                 .get(
-                    &first_key,
+                    &first_key.0,
+                    first_key.1,
                     started + DIRECT_ADDRESS_CACHE_POSITIVE_TTL,
                     None,
                 )
                 .is_none()
         );
+        cache.insert(
+            Cow::Borrowed(&first_key.0),
+            5353,
+            Arc::clone(&addresses),
+            started,
+            None,
+        );
+        assert_eq!(cache.entry_count, 2);
+        assert!(matches!(
+            &cache.entries[&first_key.0],
+            DirectHostAddresses::Many(entries) if entries.len() == 2
+        ));
 
         let negative_key = ("negative.example".to_string(), 53);
-        cache.insert(negative_key.clone(), Arc::from([]), started, None);
+        cache.insert(
+            Cow::Owned(negative_key.0.clone()),
+            negative_key.1,
+            Arc::from([]),
+            started,
+            None,
+        );
         assert!(
             cache
                 .get(
-                    &negative_key,
+                    &negative_key.0,
+                    negative_key.1,
                     started + DIRECT_ADDRESS_CACHE_NEGATIVE_TTL - Duration::from_millis(1),
                     None,
                 )
@@ -4029,7 +4280,8 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
         assert!(
             cache
                 .get(
-                    &negative_key,
+                    &negative_key.0,
+                    negative_key.1,
                     started + DIRECT_ADDRESS_CACHE_NEGATIVE_TTL,
                     None,
                 )
@@ -4038,14 +4290,24 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
 
         for index in 1..=MAX_DIRECT_ADDRESS_CACHE_ENTRIES {
             cache.insert(
-                (format!("host-{index}.example"), 53),
+                Cow::Owned(format!("host-{index}.example")),
+                53,
                 Arc::clone(&addresses),
                 started + Duration::from_millis(index as u64),
                 None,
             );
         }
-        assert_eq!(cache.entries.len(), MAX_DIRECT_ADDRESS_CACHE_ENTRIES);
-        assert!(!cache.entries.contains_key(&first_key));
+        assert_eq!(cache.entry_count, MAX_DIRECT_ADDRESS_CACHE_ENTRIES);
+        assert!(
+            cache
+                .entries
+                .get(&first_key.0)
+                .is_none_or(|ports| !ports.contains(first_key.1))
+        );
+
+        cache.retain_fresh(started + DIRECT_ADDRESS_CACHE_POSITIVE_TTL + Duration::from_secs(1));
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.entry_count, 0);
     }
 
     #[tokio::test]
@@ -4171,7 +4433,7 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
             .await
             .unwrap();
         assert!(missing.is_empty());
-        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entry_count, 1);
 
         let resolved = cache
             .resolve(
