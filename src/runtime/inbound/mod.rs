@@ -12,7 +12,8 @@ use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::ConnectionActivityMarker;
-use anyhow::{Result, bail};
+use anyhow::Result;
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -109,6 +110,7 @@ pub(crate) struct InboundCtx {
 pub(crate) struct ConnectionActivity {
     sender: watch::Sender<Instant>,
     connection_marker: Arc<std::sync::OnceLock<ConnectionActivityMarker>>,
+    connection_id: Arc<std::sync::OnceLock<u64>>,
 }
 
 impl ConnectionActivity {
@@ -118,14 +120,20 @@ impl ConnectionActivity {
             Self {
                 sender,
                 connection_marker: Arc::new(std::sync::OnceLock::new()),
+                connection_id: Arc::new(std::sync::OnceLock::new()),
             },
             receiver,
         )
     }
 
-    pub(crate) fn bind(&self, marker: ConnectionActivityMarker) {
+    pub(crate) fn bind(&self, connection_id: u64, marker: ConnectionActivityMarker) {
         marker.mark();
         let _ = self.connection_marker.set(marker);
+        let _ = self.connection_id.set(connection_id);
+    }
+
+    pub(crate) fn connection_id(&self) -> Option<u64> {
+        self.connection_id.get().copied()
     }
 
     pub(crate) fn mark(&self) {
@@ -198,9 +206,32 @@ where
         biased;
         result = operation => result,
         _ = wait_for_idle(activity, timeout) => {
-            bail!("TCP connection idle timeout after {} ms", timeout.as_millis())
+            Err(TcpIdleTimeout { timeout }.into())
         }
     }
+}
+
+#[derive(Debug)]
+struct TcpIdleTimeout {
+    timeout: Duration,
+}
+
+impl fmt::Display for TcpIdleTimeout {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "TCP connection idle timeout after {} ms",
+            self.timeout.as_millis()
+        )
+    }
+}
+
+impl std::error::Error for TcpIdleTimeout {}
+
+pub(crate) fn idle_timeout_duration(error: &anyhow::Error) -> Option<Duration> {
+    error
+        .downcast_ref::<TcpIdleTimeout>()
+        .map(|timeout| timeout.timeout)
 }
 
 async fn wait_for_idle(mut activity: watch::Receiver<Instant>, timeout: Duration) {

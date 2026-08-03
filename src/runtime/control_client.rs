@@ -155,6 +155,8 @@ pub struct ControlConnectionMetrics {
     pub finished_total: u64,
     pub succeeded_total: u64,
     pub failed_total: u64,
+    #[serde(default)]
+    pub idle_timeouts_total: u64,
     pub kill_requests_total: u64,
 }
 
@@ -336,6 +338,8 @@ pub struct ControlConnection {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
     pub started_unix_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u128>,
@@ -572,6 +576,7 @@ impl ControlApiClient {
                     .succeeded_total
                     .saturating_add(connections.failed_total)
             || connections.started_total != connections.finished_total.saturating_add(live)
+            || connections.idle_timeouts_total > connections.succeeded_total
             || connections.kill_requests_total > connections.started_total
             || u64::try_from(metrics.events.retained).unwrap_or(u64::MAX) > metrics.events.sequence
             || metrics

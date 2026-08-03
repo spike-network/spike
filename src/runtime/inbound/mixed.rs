@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tracing::debug;
+use tracing::{debug, info};
 
 use super::http;
 use super::socks5;
@@ -37,26 +37,40 @@ pub async fn handle_connection(
     let in_port = client.local_addr()?.port();
     let (activity, activity_receiver) = ConnectionActivity::channel();
     let client = ActivityStream::new(client, activity.clone());
-    enforce_idle_timeout(
+    let result = enforce_idle_timeout(
         handle_connection_inner(
             client,
             peer,
             router,
             engine,
-            conn_log,
+            Arc::clone(&conn_log),
             general,
             dns,
             geoip,
             listener_kind,
             proxy_auth,
             in_port,
-            activity,
+            activity.clone(),
             udp_session_idle_timeout,
         ),
         activity_receiver,
         tcp_idle_timeout,
     )
-    .await
+    .await;
+    if let Err(error) = &result
+        && let Some(timeout) = super::idle_timeout_duration(error)
+    {
+        if let Some(connection_id) = activity.connection_id() {
+            conn_log.finish_idle_timeout(connection_id).await;
+        }
+        info!(
+            %peer,
+            timeout_ms = timeout.as_millis(),
+            "connection closed after idle timeout"
+        );
+        return Ok(());
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -99,8 +99,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 "connect",
             )
             .await;
-        ctx.activity.bind(connection.activity_marker());
         let cid = connection.id();
+        ctx.activity.bind(cid, connection.activity_marker());
         record_data_plane_route(cid, &engine, &route);
         info!(%peer, %host, port, %policy_name, id = cid, "HTTP CONNECT");
         if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
@@ -198,8 +198,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             "http",
         )
         .await;
-    ctx.activity.bind(connection.activity_marker());
     let cid = connection.id();
+    ctx.activity.bind(cid, connection.activity_marker());
     record_data_plane_route(cid, &engine, &route);
     info!(%peer, %method, %host, port, %policy_name, id = cid, "HTTP request");
     if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {

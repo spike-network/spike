@@ -1046,8 +1046,8 @@ where
             kind,
         )
         .await;
-    activity.bind(connection.activity_marker());
     let connection_id = connection.id();
+    activity.bind(connection_id, connection.activity_marker());
     inbound::record_data_plane_route(connection_id, &engine, &route);
     info!(
         peer = %source,
@@ -1079,6 +1079,18 @@ where
         })
         .await;
     let killed = connection.kill_requested();
+    if let Err(error) = &result
+        && let Some(timeout) = inbound::idle_timeout_duration(error)
+    {
+        conn_log.finish_idle_timeout(connection_id).await;
+        info!(
+            peer = %source,
+            target = %destination,
+            timeout_ms = timeout.as_millis(),
+            "transparent TCP flow closed after idle timeout"
+        );
+        return Ok(());
+    }
     conn_log
         .finish(
             connection_id,

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 struct ChildGuard {
     child: Child,
@@ -64,6 +64,33 @@ async fn assert_closed(stream: &mut TcpStream) {
     if let Ok(read) = result {
         assert_eq!(read, 0, "closed connection returned data");
     }
+}
+
+async fn response_headers(stream: &mut TcpStream) -> Vec<u8> {
+    let mut response = Vec::new();
+    loop {
+        let byte = stream.read_u8().await.unwrap();
+        response.push(byte);
+        if response.ends_with(b"\r\n\r\n") {
+            return response;
+        }
+    }
+}
+
+async fn control_json(port: u16, path: &str) -> serde_json::Value {
+    let mut stream = TcpStream::connect(loopback(port)).await.unwrap();
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let body = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| &response[position + 4..])
+        .unwrap();
+    serde_json::from_slice(body).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -146,4 +173,72 @@ async fn configured_data_control_and_tcp_idle_limits_are_enforced() {
     let mut response = Vec::new();
     next_control.read_to_end(&mut response).await.unwrap();
     assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn established_idle_tunnel_finishes_without_a_failed_or_live_record() {
+    let ports = reserve_ports(2);
+    let [http_port, api_port] = ports.as_slice() else {
+        unreachable!();
+    };
+    let (http_port, api_port) = (*http_port, *api_port);
+    let origin = TcpListener::bind(loopback(0)).await.unwrap();
+    let origin_port = origin.local_addr().unwrap().port();
+    let origin_task = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        bytes
+    });
+
+    let profile = temp_profile();
+    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "run",
+            "--file",
+            profile.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1",
+            "--http-port",
+            &http_port.to_string(),
+            "--api-port",
+            &api_port.to_string(),
+            "--tcp-idle-timeout",
+            "1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _runtime = ChildGuard { child, profile };
+    wait_for_listener(http_port).await;
+    wait_for_listener(api_port).await;
+
+    let mut tunnel = TcpStream::connect(loopback(http_port)).await.unwrap();
+    tunnel
+        .write_all(
+            format!(
+                "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let response = response_headers(&mut tunnel).await;
+    assert!(response.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
+    assert_closed(&mut tunnel).await;
+
+    let connections = control_json(api_port, "/connections").await;
+    assert!(connections["live"].as_array().unwrap().is_empty());
+    assert_eq!(connections["recent"][0]["ok"], true);
+    assert_eq!(connections["recent"][0]["end_reason"], "idle_timeout");
+    assert!(connections["recent"][0].get("error").is_none());
+
+    let metrics = control_json(api_port, "/metrics.json").await;
+    assert_eq!(metrics["connections"]["live"], 0);
+    assert_eq!(metrics["connections"]["succeeded_total"], 1);
+    assert_eq!(metrics["connections"]["failed_total"], 0);
+    assert_eq!(metrics["connections"]["idle_timeouts_total"], 1);
+    assert!(origin_task.await.unwrap().is_empty());
 }

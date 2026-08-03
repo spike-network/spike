@@ -128,6 +128,7 @@ struct ConnectionState {
     finished_total: u64,
     succeeded_total: u64,
     failed_total: u64,
+    idle_timeouts_total: u64,
     kill_requests_total: u64,
 }
 
@@ -138,6 +139,7 @@ pub(crate) struct ConnectionMetricsSnapshot {
     pub finished_total: u64,
     pub succeeded_total: u64,
     pub failed_total: u64,
+    pub idle_timeouts_total: u64,
     pub kill_requests_total: u64,
 }
 
@@ -242,18 +244,38 @@ impl ConnectionLog {
     }
 
     pub async fn finish(&self, id: u64, ok: bool, error: Option<String>) {
+        self.finish_inner(id, ok, error, None).await;
+    }
+
+    pub async fn finish_idle_timeout(&self, id: u64) {
+        self.finish_inner(id, true, None, Some("idle_timeout".to_string()))
+            .await;
+    }
+
+    async fn finish_inner(
+        &self,
+        id: u64,
+        ok: bool,
+        error: Option<String>,
+        end_reason: Option<String>,
+    ) {
         let mut state = self.state.write().await;
         if let Some(position) = state.live.iter().position(|connection| connection.id == id) {
             let connection = state.live.remove(position);
-            let (ok, error) = match connection.cancellation_reason {
-                ConnectionCancellation::None => (ok, error),
-                ConnectionCancellation::Control => {
-                    (false, Some(CONNECTION_KILLED_ERROR.to_string()))
-                }
-                ConnectionCancellation::Shutdown => {
-                    (false, Some(CONNECTION_SHUTDOWN_ERROR.to_string()))
-                }
+            let (ok, error, end_reason) = match connection.cancellation_reason {
+                ConnectionCancellation::None => (ok, error, end_reason),
+                ConnectionCancellation::Control => (
+                    false,
+                    Some(CONNECTION_KILLED_ERROR.to_string()),
+                    Some("killed".to_string()),
+                ),
+                ConnectionCancellation::Shutdown => (
+                    false,
+                    Some(CONNECTION_SHUTDOWN_ERROR.to_string()),
+                    Some("shutdown".to_string()),
+                ),
             };
+            let idle_timeout = end_reason.as_deref() == Some("idle_timeout");
             let record = ControlConnection {
                 id: connection.id,
                 peer: connection.peer,
@@ -263,6 +285,7 @@ impl ConnectionLog {
                 kind: connection.kind,
                 ok,
                 error,
+                end_reason,
                 started_unix_ms: connection.started_unix_ms,
                 duration_ms: Some(connection.started.elapsed().as_millis()),
                 kill_requested: connection.cancellation_reason == ConnectionCancellation::Control,
@@ -276,6 +299,9 @@ impl ConnectionLog {
                 state.succeeded_total = state.succeeded_total.saturating_add(1);
             } else {
                 state.failed_total = state.failed_total.saturating_add(1);
+            }
+            if idle_timeout {
+                state.idle_timeouts_total = state.idle_timeouts_total.saturating_add(1);
             }
             state.sequence = state.sequence.saturating_add(1);
             drop(state);
@@ -360,6 +386,7 @@ impl ConnectionLog {
                 kind: connection.kind.clone(),
                 ok: true,
                 error: None,
+                end_reason: None,
                 started_unix_ms: connection.started_unix_ms,
                 duration_ms: Some(connection.started.elapsed().as_millis()),
                 kill_requested: connection.cancellation_reason == ConnectionCancellation::Control,
@@ -377,6 +404,7 @@ impl ConnectionLog {
             finished_total: state.finished_total,
             succeeded_total: state.succeeded_total,
             failed_total: state.failed_total,
+            idle_timeouts_total: state.idle_timeouts_total,
             kill_requests_total: state.kill_requests_total,
         }
     }
@@ -579,6 +607,7 @@ mod auth_tests {
         assert!(!recent[0].ok);
         assert!(recent[0].kill_requested);
         assert_eq!(recent[0].error.as_deref(), Some(CONNECTION_KILLED_ERROR));
+        assert_eq!(recent[0].end_reason.as_deref(), Some("killed"));
         assert_eq!(
             log.metrics().await,
             ConnectionMetricsSnapshot {
@@ -587,11 +616,48 @@ mod auth_tests {
                 finished_total: 1,
                 succeeded_total: 0,
                 failed_total: 1,
+                idle_timeouts_total: 0,
                 kill_requests_total: 1,
             }
         );
         assert_eq!(log.kill(id).await, KillConnectionStatus::AlreadyRequested);
         assert_eq!(log.kill(id + 1).await, KillConnectionStatus::NotFound);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_is_a_successful_terminal_state() {
+        let log = ConnectionLog::new(16);
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "push.example".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        let id = connection.id();
+
+        log.finish_idle_timeout(id).await;
+
+        let (_, live, recent) = log.snapshot().await;
+        assert!(live.is_empty());
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].ok);
+        assert!(recent[0].error.is_none());
+        assert_eq!(recent[0].end_reason.as_deref(), Some("idle_timeout"));
+        assert_eq!(
+            log.metrics().await,
+            ConnectionMetricsSnapshot {
+                live: 0,
+                started_total: 1,
+                finished_total: 1,
+                succeeded_total: 1,
+                failed_total: 0,
+                idle_timeouts_total: 1,
+                kill_requests_total: 0,
+            }
+        );
     }
 
     #[tokio::test]
