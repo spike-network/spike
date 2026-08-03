@@ -686,11 +686,13 @@ fn domain_match(host: &str, rule: &str, extended: bool) -> bool {
 }
 
 fn domain_suffix_match(host: &str, suffix: &str, extended: bool) -> bool {
-    if extended {
-        host == suffix || host.ends_with(suffix) || host.ends_with(&format!(".{suffix}"))
-    } else {
-        host == suffix || host.ends_with(&format!(".{suffix}"))
+    if host == suffix || (extended && host.ends_with(suffix)) {
+        return true;
     }
+    // `.suffix` without allocating: suffix match with a dot boundary before it.
+    host.len() > suffix.len()
+        && host.ends_with(suffix)
+        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
 }
 
 fn protocol_match(req_proto: Option<&str>, rule: &str) -> bool {
@@ -830,19 +832,17 @@ struct MatchCtx<'a> {
     geoip: Option<&'a GeoDb>,
     scripts: &'a HashMap<String, String>,
     ip: Option<IpAddr>,
+    /// Normalized (lowercased, bracket-stripped) `meta.host`, computed once.
+    host: &'a str,
 }
 
 impl MatchCtx<'_> {
     fn cond(&self, c: &MatchCond) -> bool {
-        let host = self.meta.host.to_ascii_lowercase();
-        let host = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
+        let host = self.host;
         match c {
-            MatchCond::Domain { host: h, extended } => domain_match(&host, h, *extended),
+            MatchCond::Domain { host: h, extended } => domain_match(host, h, *extended),
             MatchCond::DomainSuffix { suffix, extended } => {
-                domain_suffix_match(&host, suffix, *extended)
+                domain_suffix_match(host, suffix, *extended)
             }
             MatchCond::DomainKeyword { keyword } => host.contains(keyword),
             MatchCond::IpCidr { net, .. } => {
@@ -916,16 +916,11 @@ impl MatchCtx<'_> {
         match r {
             MatchRule::Domain {
                 host: h, extended, ..
-            } => {
-                let host = normalize_host(&self.meta.host);
-                domain_match(&host, h, *extended)
-            }
+            } => domain_match(self.host, h, *extended),
             MatchRule::DomainSuffix {
                 suffix, extended, ..
-            } => domain_suffix_match(&normalize_host(&self.meta.host), suffix, *extended),
-            MatchRule::DomainKeyword { keyword, .. } => {
-                normalize_host(&self.meta.host).contains(keyword)
-            }
+            } => domain_suffix_match(self.host, suffix, *extended),
+            MatchRule::DomainKeyword { keyword, .. } => self.host.contains(keyword),
             MatchRule::IpCidr { net, .. } => self
                 .ip
                 .or(self.meta.ip)
@@ -1220,6 +1215,7 @@ impl Router {
                 geoip,
                 scripts: &self.scripts,
                 ip: meta.ip,
+                host: &host_cmp,
             };
             if let Some(detail) = Self::eval_rule(&ctx, idx, compiled) {
                 return detail;
@@ -1239,12 +1235,14 @@ impl Router {
     }
 
     fn match_detail(&self, meta: &RequestMeta, geoip: Option<&GeoDb>) -> MatchDetail {
-        let ip = meta.ip.or_else(|| normalize_host(&meta.host).parse().ok());
+        let host_cmp = normalize_host(&meta.host);
+        let ip = meta.ip.or_else(|| host_cmp.parse().ok());
         let ctx = MatchCtx {
             meta,
             geoip,
             scripts: &self.scripts,
             ip,
+            host: &host_cmp,
         };
 
         for (idx, compiled) in self.rules.iter().enumerate() {
