@@ -392,6 +392,7 @@ async fn dial_vmess_over_cmd(
         resp_key: resp_body_key,
         resp_iv: resp_body_iv,
         resp_header,
+        packet_mode: cmd == CMD_UDP,
         read_state: ReadState::RespLen {
             buf: [0u8; 18],
             filled: 0,
@@ -495,6 +496,7 @@ struct VmessStream {
     resp_iv: [u8; 16],
     /// Random byte echoed in the AEAD response header.
     resp_header: u8,
+    packet_mode: bool,
     read_state: ReadState,
     write_count: u16,
     read_count: u16,
@@ -803,6 +805,15 @@ impl VmessStream {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "vmess stream is shutting down",
+            )));
+        }
+        if self.packet_mode && buf.len() > MAX_BODY_PLAINTEXT {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "VMess UDP datagram is too large: {} > {MAX_BODY_PLAINTEXT}",
+                    buf.len()
+                ),
             )));
         }
         if self.pending_frame.is_some() {
@@ -1324,6 +1335,7 @@ mod tests {
                 resp_key: [0x33; 16],
                 resp_iv: [0x44; 16],
                 resp_header: 0,
+                packet_mode: false,
                 read_state: ReadState::Eof,
                 write_count: 0,
                 read_count: 0,
@@ -1493,6 +1505,7 @@ mod tests {
     #[tokio::test]
     async fn udp_writes_preserve_datagram_frame_boundaries() {
         let (mut stream, state, _, _) = test_stream([], None, None);
+        stream.packet_mode = true;
 
         stream.write_all(b"abc").await.unwrap();
         stream.write_all(b"abcdef").await.unwrap();
@@ -1501,6 +1514,73 @@ mod tests {
         assert_eq!(
             decrypt_frames(&state.lock().unwrap().wire),
             vec![b"abc".to_vec(), b"abcdef".to_vec()]
+        );
+    }
+
+    #[test]
+    fn udp_maximum_datagram_is_one_frame_and_oversize_has_no_side_effects() {
+        let (mut stream, state, _, _) = test_stream([], None, None);
+        stream.packet_mode = true;
+        let mut cx = test_context();
+        let oversized = vec![0x41; MAX_BODY_PLAINTEXT + 1];
+
+        let Poll::Ready(Err(error)) = Pin::new(&mut stream).poll_write(&mut cx, &oversized) else {
+            panic!("expected oversized VMess UDP datagram to be rejected");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(stream.write_count, 0);
+        assert!(stream.pending_frame.is_none());
+        assert!(state.lock().unwrap().wire.is_empty());
+
+        let maximum = vec![0x5a; MAX_BODY_PLAINTEXT];
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &maximum),
+            Poll::Ready(Ok(written)) if written == maximum.len()
+        ));
+        assert_eq!(stream.write_count, 1);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(decrypt_frames(&state.lock().unwrap().wire), vec![maximum]);
+    }
+
+    #[test]
+    fn udp_oversize_does_not_touch_an_existing_partial_frame() {
+        let (mut stream, state, _, _) = test_stream(
+            [WriteAction::Limit(5), WriteAction::PendingOnce],
+            None,
+            None,
+        );
+        stream.packet_mode = true;
+        let mut cx = test_context();
+        let first = b"existing datagram";
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, first),
+            Poll::Ready(Ok(written)) if written == first.len()
+        ));
+        assert!(Pin::new(&mut stream).poll_flush(&mut cx).is_pending());
+        let offset = stream.pending_frame.as_ref().unwrap().offset;
+        let wire_before = state.lock().unwrap().wire.clone();
+        let count_before = stream.write_count;
+
+        let oversized = vec![0x42; MAX_BODY_PLAINTEXT + 1];
+        let Poll::Ready(Err(error)) = Pin::new(&mut stream).poll_write(&mut cx, &oversized) else {
+            panic!("expected oversized VMess UDP datagram to be rejected");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(stream.write_count, count_before);
+        assert_eq!(stream.pending_frame.as_ref().unwrap().offset, offset);
+        assert_eq!(state.lock().unwrap().wire, wire_before);
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(
+            decrypt_frames(&state.lock().unwrap().wire),
+            vec![first.to_vec()]
         );
     }
 

@@ -2028,6 +2028,16 @@ async fn run_outbound_session(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VmessUdpFailureStage {
+    WriteDatagram,
+    Flush,
+}
+
+fn vmess_udp_failure_drops_tunnel(stage: VmessUdpFailureStage, error: &std::io::Error) -> bool {
+    stage == VmessUdpFailureStage::Flush || error.kind() != std::io::ErrorKind::InvalidInput
+}
+
 /// Per-destination VMess UDP (CMD=0x02) tunnels multiplexed on one policy session.
 #[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_vmess(
@@ -2110,10 +2120,18 @@ async fn session_vmess(
                     // Write as one VMess data chunk (= one UDP datagram)
                     if let Err(e) = t.write_all(&payload).await {
                         debug!(error = %e, "vmess-udp write");
-                        tunnels.remove(&key);
+                        if vmess_udp_failure_drops_tunnel(VmessUdpFailureStage::WriteDatagram, &e) {
+                            tunnels.remove(&key);
+                        }
                         continue;
                     }
-                    let _ = t.flush().await;
+                    if let Err(e) = t.flush().await {
+                        debug!(error = %e, "vmess-udp flush");
+                        if vmess_udp_failure_drops_tunnel(VmessUdpFailureStage::Flush, &e) {
+                            tunnels.remove(&key);
+                        }
+                        continue;
+                    }
                     // Try short read for reply
                     match tokio::time::timeout(
                         std::time::Duration::from_millis(500),
@@ -2800,6 +2818,25 @@ mod tests {
 
     fn addr(a: u8, port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, a)), port)
+    }
+
+    #[test]
+    fn vmess_udp_only_keeps_tunnel_for_local_datagram_rejection() {
+        let invalid = std::io::Error::new(std::io::ErrorKind::InvalidInput, "oversized datagram");
+        let broken = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "transport failed");
+
+        assert!(!vmess_udp_failure_drops_tunnel(
+            VmessUdpFailureStage::WriteDatagram,
+            &invalid
+        ));
+        assert!(vmess_udp_failure_drops_tunnel(
+            VmessUdpFailureStage::WriteDatagram,
+            &broken
+        ));
+        assert!(vmess_udp_failure_drops_tunnel(
+            VmessUdpFailureStage::Flush,
+            &invalid
+        ));
     }
 
     async fn spawn_dns_answer_sequence(
