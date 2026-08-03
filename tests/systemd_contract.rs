@@ -29,7 +29,7 @@ fn service_runs_in_foreground_and_maps_systemd_lifecycle_events() {
     assert_eq!(
         setting("Service", "ExecStart"),
         Some(
-            "/usr/local/bin/spike --cache-dir /var/cache/spike --state-dir /var/lib/spike --runtime-dir /run/spike run --file /etc/spike/profile.conf"
+            "/usr/local/bin/spike --cache-dir /var/cache/spike --state-dir /var/lib/spike --runtime-dir /run/spike run --file /etc/spike/profile.conf --api-socket"
         )
     );
     assert!(!UNIT.contains("--daemon"));

@@ -7,6 +7,7 @@ mod capture;
 mod compat;
 mod control;
 mod control_client;
+mod control_socket;
 mod directories;
 mod dns;
 mod doctor;
@@ -79,6 +80,9 @@ pub use control_client::{
     ControlMetrics, ControlProviderRefresh, ControlProviderRefreshResult, ControlReadiness,
     ControlReadinessCheck, ControlReadinessStatus, ControlReload, ControlSmartGroup,
     ControlSmartMember, ControlStatus,
+};
+pub use control_socket::{
+    ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use doctor::{

@@ -960,7 +960,7 @@ pub async fn serve_control_api(
     addr: std::net::SocketAddr,
     password: Option<String>,
     web_dashboard: bool,
-    max_connections: usize,
+    connection_permits: Arc<Semaphore>,
 ) -> Result<()> {
     use tokio::net::TcpListener;
 
@@ -971,7 +971,7 @@ pub async fn serve_control_api(
         web_dashboard,
     };
     let app = control_router(state.clone());
-    let connection_permits = Arc::new(Semaphore::new(max_connections));
+    let max_connections = connection_permits.available_permits();
     info!(
         %addr,
         auth = state.password.is_some(),
@@ -980,37 +980,78 @@ pub async fn serve_control_api(
         "spike control API listening"
     );
     loop {
-        let (mut socket, _) = listener.accept().await?;
-        let permit = match Arc::clone(&connection_permits).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                let _ = socket
-                    .write_all(
-                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 19\r\nConnection: close\r\n\r\ncontrol API is busy",
-                    )
-                    .await;
-                continue;
-            }
-        };
-        let service = app
-            .clone()
-            .map_request(|request: hyper::Request<hyper::body::Incoming>| request.map(Body::new));
-        tokio::spawn(async move {
-            let _permit = permit;
-            let io = hyper_util::rt::TokioIo::new(socket);
-            let service = hyper_util::service::TowerToHyperService::new(service);
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .half_close(true)
-                .keep_alive(false)
-                .max_buf_size(MAX_CONTROL_HEADER_BYTES)
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(CONTROL_READ_TIMEOUT);
-            if let Err(error) = builder.serve_connection(io, service).await {
-                tracing::debug!(%error, "control API connection closed");
-            }
-        });
+        let (socket, _) = listener.accept().await?;
+        serve_control_connection(socket, &app, &connection_permits).await;
     }
+}
+
+#[cfg(unix)]
+pub async fn serve_control_api_unix(
+    plane: Arc<ControlPlane>,
+    listener: crate::runtime::control_socket::ControlUnixListener,
+    path: std::path::PathBuf,
+    mode: u32,
+    password: Option<String>,
+    web_dashboard: bool,
+    connection_permits: Arc<Semaphore>,
+) -> Result<()> {
+    let state = ControlApiState {
+        plane,
+        password: password.map(Arc::from),
+        web_dashboard,
+    };
+    let app = control_router(state.clone());
+    let max_connections = connection_permits.available_permits();
+    info!(
+        path = %path.display(),
+        mode = %format_args!("{mode:04o}"),
+        auth = state.password.is_some(),
+        web_dashboard,
+        max_connections,
+        "spike control API listening on Unix socket"
+    );
+    loop {
+        let (socket, _) = listener.accept().await?;
+        serve_control_connection(socket, &app, &connection_permits).await;
+    }
+}
+
+async fn serve_control_connection<Socket>(
+    mut socket: Socket,
+    app: &AxumRouter,
+    connection_permits: &Arc<Semaphore>,
+) where
+    Socket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let permit = match Arc::clone(connection_permits).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 19\r\nConnection: close\r\n\r\ncontrol API is busy",
+                )
+                .await;
+            return;
+        }
+    };
+    let service = app
+        .clone()
+        .map_request(|request: hyper::Request<hyper::body::Incoming>| request.map(Body::new));
+    tokio::spawn(async move {
+        let _permit = permit;
+        let io = hyper_util::rt::TokioIo::new(socket);
+        let service = hyper_util::service::TowerToHyperService::new(service);
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        builder
+            .half_close(true)
+            .keep_alive(false)
+            .max_buf_size(MAX_CONTROL_HEADER_BYTES)
+            .timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(CONTROL_READ_TIMEOUT);
+        if let Err(error) = builder.serve_connection(io, service).await {
+            tracing::debug!(%error, "control API connection closed");
+        }
+    });
 }
 
 fn control_router(state: ControlApiState) -> AxumRouter {

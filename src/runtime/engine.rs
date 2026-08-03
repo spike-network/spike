@@ -15,8 +15,8 @@ use crate::runtime::tproxy_udp::TproxyUdpRuntime;
 use crate::runtime::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
 use crate::runtime::tun_udp::TunUdpRuntime;
 use crate::runtime::{
-    GatewayConfig, LinuxRouteConfig, ProxyAuth, RuntimeDirectories, RuntimeLimits, TproxyConfig,
-    TproxyMode, TunDevice, TunDeviceConfig,
+    ControlSocketConfig, GatewayConfig, LinuxRouteConfig, ProxyAuth, RuntimeDirectories,
+    RuntimeLimits, TproxyConfig, TproxyMode, TunDevice, TunDeviceConfig,
 };
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
@@ -48,6 +48,7 @@ pub struct RunOptions {
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    pub api_socket: Option<ControlSocketConfig>,
     pub log_format: LogFormat,
     pub directories: RuntimeDirectories,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
@@ -427,6 +428,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
 
     // Control API
+    let mut control_tasks = JoinSet::new();
+    let control_permits = Arc::new(tokio::sync::Semaphore::new(
+        opts.limits.max_control_connections,
+    ));
     if let Some(api) = plan.api_port {
         let addr: std::net::SocketAddr = format!("{}:{}", plan.api_host, api)
             .parse()
@@ -434,16 +439,46 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         let plane_api = Arc::clone(&plane);
         let password = plan.api_password.clone();
         let dashboard = plan.api_web_dashboard;
-        let max_connections = opts.limits.max_control_connections;
-        tokio::spawn(async move {
+        let connection_permits = Arc::clone(&control_permits);
+        control_tasks.spawn(async move {
             if let Err(e) =
-                control::serve_control_api(plane_api, addr, password, dashboard, max_connections)
+                control::serve_control_api(plane_api, addr, password, dashboard, connection_permits)
                     .await
             {
                 error!(error = %e, "control API exited");
             }
         });
     }
+    #[cfg(unix)]
+    if let Some(config) = opts.api_socket.as_ref() {
+        let listener = crate::runtime::control_socket::ControlUnixListener::bind(config).await?;
+        let plane_api = Arc::clone(&plane);
+        let password = plan.api_password.clone();
+        let dashboard = plan.api_web_dashboard;
+        let connection_permits = Arc::clone(&control_permits);
+        let path = config.path.clone();
+        let mode = config.mode;
+        control_tasks.spawn(async move {
+            if let Err(error) = control::serve_control_api_unix(
+                plane_api,
+                listener,
+                path,
+                mode,
+                password,
+                dashboard,
+                connection_permits,
+            )
+            .await
+            {
+                error!(%error, "Unix control API exited");
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    ensure!(
+        opts.api_socket.is_none(),
+        "Unix control API sockets are not supported on this platform"
+    );
 
     // SIGHUP → reload (Unix)
     {
@@ -692,6 +727,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
     listener_tasks.abort_all();
     while listener_tasks.join_next().await.is_some() {}
+    control_tasks.abort_all();
+    while control_tasks.join_next().await.is_some() {}
 
     while let Ok(accepted) = accepted_rx.try_recv() {
         track_connection(

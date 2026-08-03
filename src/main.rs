@@ -7,18 +7,19 @@ use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CapturePlanReport, CompatReport,
     ControlApiClient, ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections,
     ControlDnsFlush, ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
-    ControlGroups, ControlReload, ControlStatus, DEFAULT_LINUX_ROUTE_PRIORITY,
-    DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
-    DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT,
-    DEFAULT_TPROXY_ROUTE_TABLE, DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-    DirectoryOverrides, DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig,
-    GatewayPlan, LinuxRouteConfig, LogFormat, ProxyAuth, RunOptions, RuntimeDirectories,
-    RuntimeLimits, TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig, TunIpv4Address,
+    ControlGroups, ControlReload, ControlSocketConfig, ControlStatus, DEFAULT_CONTROL_SOCKET_MODE,
+    DEFAULT_CONTROL_SOCKET_NAME, DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
+    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
+    DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides,
+    DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
+    LinuxRouteConfig, LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits,
+    TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig, TunIpv4Address,
     current_effective_uid, doctor, effective_config, load_profile_with_cache, run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
@@ -26,6 +27,7 @@ use std::time::Duration;
 const CONTROL_EXIT_UNAVAILABLE: u8 = 3;
 const CONTROL_EXIT_AUTHENTICATION: u8 = 4;
 const CONTROL_EXIT_ERROR: u8 = 5;
+const DEFAULT_CONTROL_URL: &str = "http://127.0.0.1:6153";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -242,6 +244,17 @@ enum Commands {
         /// Control API port (disabled unless CLI or profile enables it)
         #[arg(long)]
         api_port: Option<u16>,
+        /// Enable the control API on a Unix socket (default: runtime/control.sock)
+        #[arg(long, value_name = "PATH", num_args = 0..=1)]
+        api_socket: Option<Option<PathBuf>>,
+        /// Unix control socket permissions in octal (default: 0600)
+        #[arg(
+            long,
+            value_name = "MODE",
+            requires = "api_socket",
+            value_parser = parse_socket_mode
+        )]
+        api_socket_mode: Option<u32>,
         /// Runtime log encoding
         #[arg(long, value_enum, default_value_t = LogFormatArg::Text)]
         log_format: LogFormatArg,
@@ -337,9 +350,12 @@ struct ControlClientArgs {
         long,
         visible_alias = "api-url",
         value_name = "URL",
-        default_value = "http://127.0.0.1:6153"
+        conflicts_with = "socket"
     )]
-    url: String,
+    url: Option<String>,
+    /// Use a Unix control socket (default: runtime/control.sock)
+    #[arg(long, value_name = "PATH", num_args = 0..=1)]
+    socket: Option<Option<PathBuf>>,
     /// Authenticate with an HTTP Bearer token
     #[arg(long, value_name = "TOKEN", conflicts_with = "basic")]
     bearer: Option<SecretValue>,
@@ -352,7 +368,7 @@ struct ControlClientArgs {
 }
 
 impl ControlClientArgs {
-    fn into_client(self) -> Result<ControlApiClient, ControlClientError> {
+    fn into_client(self, runtime_dir: &Path) -> Result<ControlApiClient, ControlClientError> {
         let auth = match (self.bearer, self.basic) {
             (Some(token), None) => Some(ControlAuth::bearer(token.0)),
             (None, Some(credentials)) => Some(ControlAuth::basic(
@@ -366,7 +382,22 @@ impl ControlClientArgs {
                 ));
             }
         };
-        ControlApiClient::new(&self.url, auth, Duration::from_secs(self.timeout))
+        let timeout = Duration::from_secs(self.timeout);
+        match resolve_control_socket_path(self.socket, runtime_dir).map_err(|detail| {
+            ControlClientError::Configuration(format!("invalid control API socket: {detail}"))
+        })? {
+            #[cfg(unix)]
+            Some(path) => ControlApiClient::new_unix_socket(&path, auth, timeout),
+            #[cfg(not(unix))]
+            Some(_) => Err(ControlClientError::Configuration(
+                "Unix control API sockets are not supported on this platform".into(),
+            )),
+            None => ControlApiClient::new(
+                self.url.as_deref().unwrap_or(DEFAULT_CONTROL_URL),
+                auth,
+                timeout,
+            ),
+        }
     }
 }
 
@@ -529,6 +560,28 @@ fn parse_u32_auto(value: &str) -> std::result::Result<u32, String> {
     }
 }
 
+fn parse_socket_mode(value: &str) -> std::result::Result<u32, String> {
+    let value = value.trim().strip_prefix("0o").unwrap_or(value.trim());
+    let mode = u32::from_str_radix(value, 8)
+        .map_err(|_| "socket mode must be an octal value such as 0600 or 0660".to_string())?;
+    if mode & !0o777 != 0 || mode & 0o600 != 0o600 {
+        return Err("socket mode must grant owner read/write and stay within 0777".into());
+    }
+    Ok(mode)
+}
+
+fn resolve_control_socket_path(
+    requested: Option<Option<PathBuf>>,
+    runtime_dir: &Path,
+) -> std::result::Result<Option<PathBuf>, String> {
+    match requested {
+        None => Ok(None),
+        Some(None) => Ok(Some(runtime_dir.join(DEFAULT_CONTROL_SOCKET_NAME))),
+        Some(Some(path)) if path.is_absolute() => Ok(Some(path)),
+        Some(Some(path)) => Err(format!("path must be absolute: {}", path.display())),
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum CompatDiagnosticSeverity {
     Warning,
@@ -549,7 +602,7 @@ enum GroupCmd {
         #[arg(
             short = 'f',
             long = "file",
-            conflicts_with_all = ["url", "bearer", "basic", "timeout"]
+            conflicts_with_all = ["url", "socket", "bearer", "basic", "timeout"]
         )]
         file: Option<PathBuf>,
         /// Force re-fetch remote policy-path in offline profile mode
@@ -946,6 +999,8 @@ fn run() -> Result<ExitCode> {
             http_port,
             socks_port,
             api_port,
+            api_socket,
+            api_socket_mode,
             log_format,
             proxy_auth,
             tun,
@@ -1005,6 +1060,15 @@ fn run() -> Result<ExitCode> {
                     Ok::<_, anyhow::Error>(config)
                 })
                 .transpose()?;
+            let api_socket = resolve_control_socket_path(api_socket, &directories.runtime_dir)
+                .map_err(anyhow::Error::msg)?
+                .map(|path| {
+                    ControlSocketConfig::new(
+                        path,
+                        api_socket_mode.unwrap_or(DEFAULT_CONTROL_SOCKET_MODE),
+                    )
+                })
+                .transpose()?;
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(runtime_run(RunOptions {
@@ -1014,6 +1078,7 @@ fn run() -> Result<ExitCode> {
                 http_port,
                 socks_port,
                 api_port,
+                api_socket,
                 log_format: log_format.into(),
                 directories,
                 proxy_auth,
@@ -1027,7 +1092,10 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Status { client, json } => {
-            match client.into_client().and_then(|client| client.status()) {
+            match client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| client.status())
+            {
                 Ok(status) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&status)?);
@@ -1040,7 +1108,10 @@ fn run() -> Result<ExitCode> {
             }
         }
         Commands::Reload { client, json } => {
-            match client.into_client().and_then(|client| client.reload()) {
+            match client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| client.reload())
+            {
                 Ok(reload) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&reload)?);
@@ -1053,8 +1124,13 @@ fn run() -> Result<ExitCode> {
             }
         }
         Commands::Connections { mut client } => {
-            client.url = legacy_endpoint_base_url(&client.url, "connections");
-            match client.into_client().and_then(|client| client.connections()) {
+            if let Some(url) = client.url.as_mut() {
+                *url = legacy_endpoint_base_url(url, "connections");
+            }
+            match client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| client.connections())
+            {
                 Ok(connections) => {
                     println!("{}", serde_json::to_string_pretty(&connections)?);
                     Ok(ExitCode::SUCCESS)
@@ -1062,9 +1138,9 @@ fn run() -> Result<ExitCode> {
                 Err(error) => Ok(report_control_error(error)),
             }
         }
-        Commands::Connection { command } => run_connection_command(command),
+        Commands::Connection { command } => run_connection_command(command, &directories),
         Commands::Group { command } => run_group_command(command, &directories),
-        Commands::Dns { command } => run_dns_command(command),
+        Commands::Dns { command } => run_dns_command(command, &directories),
     }
 }
 
@@ -1081,7 +1157,10 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
             client,
             json,
             ..
-        } => match client.into_client().and_then(|client| client.groups()) {
+        } => match client
+            .into_client(&directories.runtime_dir)
+            .and_then(|client| client.groups())
+        {
             Ok(groups) => {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&groups)?);
@@ -1098,7 +1177,7 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
             client,
             json,
         } => match client
-            .into_client()
+            .into_client(&directories.runtime_dir)
             .and_then(|client| client.select_group(&group, &member))
         {
             Ok(selection) => {
@@ -1117,7 +1196,7 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
             client,
             json,
         } => match client
-            .into_client()
+            .into_client(&directories.runtime_dir)
             .and_then(|client| client.test_group(&group, member.as_deref()))
         {
             Ok(test) => {
@@ -1137,10 +1216,16 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
     }
 }
 
-fn run_connection_command(command: ConnectionCmd) -> Result<ExitCode> {
+fn run_connection_command(
+    command: ConnectionCmd,
+    directories: &RuntimeDirectories,
+) -> Result<ExitCode> {
     match command {
         ConnectionCmd::List { client, json } => {
-            match client.into_client().and_then(|client| client.connections()) {
+            match client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| client.connections())
+            {
                 Ok(connections) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&connections)?);
@@ -1158,7 +1243,7 @@ fn run_connection_command(command: ConnectionCmd) -> Result<ExitCode> {
             count,
             json,
         } => {
-            let client = match client.into_client() {
+            let client = match client.into_client(&directories.runtime_dir) {
                 Ok(client) => client,
                 Err(error) => return Ok(report_control_error(error)),
             };
@@ -1186,7 +1271,7 @@ fn run_connection_command(command: ConnectionCmd) -> Result<ExitCode> {
         }
         ConnectionCmd::Kill { id, client, json } => {
             match client
-                .into_client()
+                .into_client(&directories.runtime_dir)
                 .and_then(|client| client.kill_connection(id))
             {
                 Ok(killed) => {
@@ -1203,7 +1288,7 @@ fn run_connection_command(command: ConnectionCmd) -> Result<ExitCode> {
     }
 }
 
-fn run_dns_command(command: DnsCmd) -> Result<ExitCode> {
+fn run_dns_command(command: DnsCmd, directories: &RuntimeDirectories) -> Result<ExitCode> {
     match command {
         DnsCmd::Query {
             name,
@@ -1212,7 +1297,7 @@ fn run_dns_command(command: DnsCmd) -> Result<ExitCode> {
             client,
             json,
         } => match client
-            .into_client()
+            .into_client(&directories.runtime_dir)
             .and_then(|client| client.query_dns(&name, qtype.as_str(), client_mode))
         {
             Ok(query) => {
@@ -1230,7 +1315,10 @@ fn run_dns_command(command: DnsCmd) -> Result<ExitCode> {
             Err(error) => Ok(report_control_error(error)),
         },
         DnsCmd::Flush { client, json } => {
-            match client.into_client().and_then(|client| client.flush_dns()) {
+            match client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| client.flush_dns())
+            {
                 Ok(flushed) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&flushed)?);

@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
@@ -526,6 +527,7 @@ pub struct ControlApiClient {
     base_url: Url,
     auth: Option<ControlAuth>,
     client: Client,
+    unix_socket: Option<PathBuf>,
 }
 
 impl ControlApiClient {
@@ -533,6 +535,30 @@ impl ControlApiClient {
         base_url: &str,
         auth: Option<ControlAuth>,
         timeout: Duration,
+    ) -> Result<Self, ControlClientError> {
+        Self::build(base_url, auth, timeout, None)
+    }
+
+    #[cfg(unix)]
+    pub fn new_unix_socket(
+        path: &Path,
+        auth: Option<ControlAuth>,
+        timeout: Duration,
+    ) -> Result<Self, ControlClientError> {
+        if !path.is_absolute() {
+            return Err(ControlClientError::Configuration(format!(
+                "control API socket path must be absolute: {}",
+                path.display()
+            )));
+        }
+        Self::build("http://localhost", auth, timeout, Some(path.to_path_buf()))
+    }
+
+    fn build(
+        base_url: &str,
+        auth: Option<ControlAuth>,
+        timeout: Duration,
+        unix_socket: Option<PathBuf>,
     ) -> Result<Self, ControlClientError> {
         if timeout.is_zero() {
             return Err(ControlClientError::Configuration(
@@ -570,18 +596,29 @@ impl ControlApiClient {
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .user_agent(concat!("spike/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("spike/", env!("CARGO_PKG_VERSION")));
+        #[cfg(unix)]
+        let client = match unix_socket.as_ref() {
+            Some(path) => client.unix_socket(path.as_path()),
+            None => client,
+        };
+        let client = client
             .build()
             .map_err(|error| ControlClientError::Configuration(error.to_string()))?;
         Ok(Self {
             base_url,
             auth,
             client,
+            unix_socket,
         })
     }
 
     pub fn base_url(&self) -> &Url {
         &self.base_url
+    }
+
+    pub fn unix_socket(&self) -> Option<&Path> {
+        self.unix_socket.as_deref()
     }
 
     pub fn status(&self) -> Result<ControlStatus, ControlClientError> {
@@ -885,14 +922,15 @@ impl ControlApiClient {
         endpoint: Url,
         request: RequestBuilder,
     ) -> Result<T, ControlClientError> {
+        let endpoint_label = self.endpoint_label(&endpoint);
         let response =
             self.authorize(request)
                 .send()
                 .map_err(|error| ControlClientError::Unavailable {
-                    endpoint: endpoint.to_string(),
+                    endpoint: endpoint_label.clone(),
                     detail: transport_error_detail(&error),
                 })?;
-        decode_json_response(response, &endpoint)
+        decode_json_response(response, &endpoint_label)
     }
 
     fn endpoint(&self, path: &str) -> Result<Url, ControlClientError> {
@@ -914,6 +952,17 @@ impl ControlApiClient {
                 request.basic_auth(username, Some(password))
             }
             None => request,
+        }
+    }
+
+    fn endpoint_label(&self, endpoint: &Url) -> String {
+        match self.unix_socket.as_ref() {
+            Some(path) => format!(
+                "unix://{}/{}",
+                path.display(),
+                endpoint.path().trim_start_matches('/')
+            ),
+            None => endpoint.to_string(),
         }
     }
 }
@@ -1026,12 +1075,12 @@ fn validate_group_test_task(task: &ControlGroupTestTask) -> Result<(), ControlCl
 
 fn decode_json_response<T: DeserializeOwned>(
     response: Response,
-    endpoint: &Url,
+    endpoint: &str,
 ) -> Result<T, ControlClientError> {
     let status = response.status();
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return Err(ControlClientError::Authentication {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
         });
     }
     if matches!(
@@ -1039,31 +1088,31 @@ fn decode_json_response<T: DeserializeOwned>(
         StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
     ) {
         return Err(ControlClientError::Unavailable {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             detail: format!("HTTP {status}"),
         });
     }
     let body = read_response_body(response, endpoint)?;
     if !status.is_success() {
         return Err(ControlClientError::Api {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             status: status.as_u16(),
             detail: response_error_detail(&body),
         });
     }
     serde_json::from_slice(&body).map_err(|error| ControlClientError::InvalidJson {
-        endpoint: endpoint.to_string(),
+        endpoint: endpoint.into(),
         detail: error.to_string(),
     })
 }
 
-fn read_response_body(response: Response, endpoint: &Url) -> Result<Vec<u8>, ControlClientError> {
+fn read_response_body(response: Response, endpoint: &str) -> Result<Vec<u8>, ControlClientError> {
     if response
         .content_length()
         .is_some_and(|length| length > MAX_CONTROL_RESPONSE_BYTES as u64)
     {
         return Err(ControlClientError::ResponseTooLarge {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             limit: MAX_CONTROL_RESPONSE_BYTES,
         });
     }
@@ -1072,12 +1121,12 @@ fn read_response_body(response: Response, endpoint: &Url) -> Result<Vec<u8>, Con
         .take((MAX_CONTROL_RESPONSE_BYTES + 1) as u64)
         .read_to_end(&mut body)
         .map_err(|error| ControlClientError::Unavailable {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             detail: format!("response read failed: {error}"),
         })?;
     if body.len() > MAX_CONTROL_RESPONSE_BYTES {
         return Err(ControlClientError::ResponseTooLarge {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             limit: MAX_CONTROL_RESPONSE_BYTES,
         });
     }
@@ -1146,6 +1195,29 @@ mod tests {
                 .unwrap();
         assert_eq!(error.kind(), ControlFailureKind::Error);
         assert!(!error.to_string().contains("secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_client_preserves_http_paths_and_reports_the_socket() {
+        let path = PathBuf::from("/run/spike/control.sock");
+        let client =
+            ControlApiClient::new_unix_socket(&path, None, Duration::from_secs(1)).unwrap();
+        assert_eq!(client.unix_socket(), Some(path.as_path()));
+        let endpoint = client.endpoint("status").unwrap();
+        assert_eq!(endpoint.as_str(), "http://localhost/status");
+        assert_eq!(
+            client.endpoint_label(&endpoint),
+            "unix:///run/spike/control.sock/status"
+        );
+        assert!(
+            ControlApiClient::new_unix_socket(
+                Path::new("control.sock"),
+                None,
+                Duration::from_secs(1)
+            )
+            .is_err()
+        );
     }
 
     #[test]
