@@ -156,6 +156,43 @@ impl LoggedRuntime {
         assert!(response.ends_with("\r\n\r\nok"), "{response}");
     }
 
+    fn connect_request(&self, origin: SocketAddr) {
+        let mut stream = TcpStream::connect(self.mixed_address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "CONNECT {origin} HTTP/1.1\r\n\
+             Host: {origin}\r\n\
+             Proxy-Authorization: Basic {AUTH_HEADER}\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        loop {
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).unwrap();
+            response.push(byte[0]);
+            if response.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(
+            response.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        write!(
+            stream,
+            "GET /through-tunnel HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.ends_with("\r\n\r\nok"), "{response}");
+    }
+
     fn invalid_request(&self) {
         let mut stream = TcpStream::connect(self.mixed_address).unwrap();
         stream
@@ -252,6 +289,26 @@ fn text_logging_remains_the_default_compatible_format() {
 }
 
 #[test]
+fn text_logs_keep_one_policy_field_and_a_stable_policy_chain() {
+    let origin = OriginServer::start();
+    let runtime = LoggedRuntime::start(None, "verbose");
+    runtime.connect_request(origin.address);
+    origin.finish();
+    let logs = runtime.finish();
+    let relay = logs
+        .lines()
+        .find(|line| line.contains("relay: spawning two copy tasks"))
+        .expect("missing relay debug event");
+
+    assert_eq!(relay.matches(" policy=").count(), 1, "{relay}");
+    assert!(relay.contains("policy=\"ROUTE\""), "{relay}");
+    assert!(
+        relay.contains("policy_chain=\"ROUTE -> DIRECT\""),
+        "{relay}"
+    );
+}
+
+#[test]
 fn warning_only_json_logs_keep_pre_route_context_fields() {
     let runtime = LoggedRuntime::start(Some("json"), "warning");
     runtime.invalid_request();
@@ -263,8 +320,7 @@ fn warning_only_json_logs_keep_pre_route_context_fields() {
         .expect("missing invalid request warning");
     let span = warning["span"].as_object().expect("missing current span");
     assert_eq!(span["name"], "data_plane");
-    assert_eq!(span["connection"], 0);
-    assert_eq!(span["group"], "");
-    assert_eq!(span["policy"], "");
-    assert_eq!(span["rule"], "unmatched");
+    for field in ["connection", "group", "policy", "policy_chain", "rule"] {
+        assert!(!span.contains_key(field), "unexpected {field} in {warning}");
+    }
 }

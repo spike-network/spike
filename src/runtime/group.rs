@@ -583,6 +583,7 @@ impl PolicyEngine {
                         })?,
                 )
             } else {
+                record_policy_chain(&chain);
                 None
             };
             let stream =
@@ -725,7 +726,9 @@ impl PolicyEngine {
         target_port: u16,
         chain: Vec<String>,
     ) -> Result<AnyStream> {
-        tracing::Span::current().record("policy", policy);
+        if leaf.underlying.is_none() {
+            record_policy_chain(&chain);
+        }
         if let Some(underlying) = &leaf.underlying {
             let server = match &leaf.outbound {
                 outbound::Outbound::Hysteria2 { server, .. }
@@ -748,7 +751,6 @@ impl PolicyEngine {
                 )
                 .await
                 .with_context(|| format!("datagram underlying-proxy `{underlying}` to {server}"))?;
-                tracing::Span::current().record("policy", policy);
                 return outbound::dial_with_datagram(
                     &leaf.outbound,
                     datagram,
@@ -825,8 +827,6 @@ impl PolicyEngine {
         } else {
             None
         };
-        // An underlying policy may have updated the span while it was dialed.
-        tracing::Span::current().record("policy", policy);
         outbound::dial_with_transport(
             &leaf.outbound,
             transport,
@@ -1862,6 +1862,10 @@ impl PolicyEngine {
         h.fail_streak = h.fail_streak.saturating_add(1);
         h.checked_at = Some(Instant::now());
     }
+}
+
+fn record_policy_chain(chain: &[String]) {
+    tracing::Span::current().record("policy_chain", chain.join(" -> ").as_str());
 }
 
 type SmartDialOutcome = (String, Duration, Result<AnyStream>);

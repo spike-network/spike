@@ -528,6 +528,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                         connection = 0_u64,
                         group = "",
                         policy = "",
+                        policy_chain = tracing::field::Empty,
                         rule = "unmatched"
                     )
                     .in_scope(|| {
@@ -818,14 +819,16 @@ fn track_connection(
     let state = Arc::clone(state);
     let conn_log = Arc::clone(conn_log);
     let proxy_auth = proxy_auth.clone();
-    // Use an ERROR-level span so warning/error-only filters still retain
-    // correlation fields on every emitted data-plane event.
+    // Use an ERROR-level span so warning/error-only filters retain the span.
+    // Route fields start empty and are recorded once after matching; seeding
+    // placeholder values would make the text formatter append duplicate keys.
     let span = tracing::error_span!(
         "data_plane",
-        connection = 0_u64,
-        group = "",
-        policy = "",
-        rule = "unmatched"
+        connection = tracing::field::Empty,
+        group = tracing::field::Empty,
+        policy = tracing::field::Empty,
+        policy_chain = tracing::field::Empty,
+        rule = tracing::field::Empty
     );
     tasks.spawn(
         async move {
@@ -880,10 +883,11 @@ fn track_tun_connection(
     let conn_log = Arc::clone(conn_log);
     let span = tracing::error_span!(
         "data_plane",
-        connection = 0_u64,
-        group = "",
-        policy = "",
-        rule = "unmatched"
+        connection = tracing::field::Empty,
+        group = tracing::field::Empty,
+        policy = tracing::field::Empty,
+        policy_chain = tracing::field::Empty,
+        rule = tracing::field::Empty
     );
     tasks.spawn(
         async move {
@@ -935,10 +939,11 @@ fn track_tproxy_connection(
     let conn_log = Arc::clone(conn_log);
     let span = tracing::error_span!(
         "data_plane",
-        connection = 0_u64,
-        group = "",
-        policy = "",
-        rule = "unmatched"
+        connection = tracing::field::Empty,
+        group = tracing::field::Empty,
+        policy = tracing::field::Empty,
+        policy_chain = tracing::field::Empty,
+        rule = tracing::field::Empty
     );
     tasks.spawn(
         async move {
