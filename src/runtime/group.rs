@@ -3,6 +3,7 @@
 use crate::runtime::outbound::{self, Outbound};
 use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
 use crate::runtime::proxy_headers::{self, ProxyHeader};
+use crate::runtime::stats::RuntimeMetrics;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail};
@@ -167,6 +168,7 @@ pub struct PolicyEngine {
     table: PolicyTable,
     state: RwLock<GroupRuntimeState>,
     dial_opts: outbound::DialOptions,
+    metrics: Arc<RuntimeMetrics>,
 }
 
 impl PolicyEngine {
@@ -175,10 +177,19 @@ impl PolicyEngine {
     }
 
     pub fn with_dial_opts(table: PolicyTable, dial_opts: outbound::DialOptions) -> Arc<Self> {
+        Self::with_dial_opts_and_metrics(table, dial_opts, RuntimeMetrics::new())
+    }
+
+    pub(crate) fn with_dial_opts_and_metrics(
+        table: PolicyTable,
+        dial_opts: outbound::DialOptions,
+        metrics: Arc<RuntimeMetrics>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             table,
             state: RwLock::new(GroupRuntimeState::default()),
             dial_opts,
+            metrics,
         })
     }
 
@@ -728,8 +739,12 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
     ) -> Result<AnyStream> {
-        self.dial_inner(policy, target_host, target_port, Vec::new())
-            .await
+        let started = Instant::now();
+        let result = self
+            .dial_inner(policy, target_host, target_port, Vec::new())
+            .await;
+        self.metrics.observe_outbound_connect(started.elapsed());
+        result
     }
 
     /// Dial for an explicit absolute-form HTTP request. An HTTP proxy leaf can
@@ -741,8 +756,12 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
     ) -> Result<HttpDial> {
-        self.dial_http_inner(policy, target_host, target_port, Vec::new())
-            .await
+        let started = Instant::now();
+        let result = self
+            .dial_http_inner(policy, target_host, target_port, Vec::new())
+            .await;
+        self.metrics.observe_outbound_connect(started.elapsed());
+        result
     }
 
     fn dial_http_inner<'a>(
@@ -2108,6 +2127,13 @@ impl PolicyEngine {
     }
 
     async fn probe_member(self: &Arc<Self>, group: &GroupDef, member: &str) -> Result<u64> {
+        let started = Instant::now();
+        let result = self.probe_member_inner(group, member).await;
+        self.metrics.observe_group_probe(started.elapsed());
+        result
+    }
+
+    async fn probe_member_inner(self: &Arc<Self>, group: &GroupDef, member: &str) -> Result<u64> {
         let leaf = match self.resolve_to_leaf(member, 0) {
             Ok(o) => o,
             Err(e) => {
@@ -3078,6 +3104,43 @@ G = url-test, Leaf, timeout=1
         let error = results[0].error.as_deref().unwrap();
         assert!(error.contains("underlying-proxy"));
         assert!(error.contains("rejected by policy"));
+        assert_eq!(engine.metrics.latency_snapshot().group_probe.count, 1);
+    }
+
+    #[tokio::test]
+    async fn timed_out_group_probe_is_included_in_latency_histogram() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stalled_proxy = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Leaf = http, 127.0.0.1, {port}, test-url=http://probe.example.test/204, test-timeout=0.05
+[Proxy Group]
+G = url-test, Leaf
+"#
+        ));
+
+        let results = engine.test_group("G", Some("Leaf")).await.unwrap();
+        stalled_proxy.abort();
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].ok);
+        assert!(
+            results[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("probe timeout")
+        );
+        let latency = engine.metrics.latency_snapshot();
+        assert_eq!(latency.group_probe.count, 1);
+        assert_eq!(latency.group_probe.buckets.last().copied(), Some(1));
+        assert_eq!(latency.outbound_connect.count, 1);
     }
 
     #[tokio::test]

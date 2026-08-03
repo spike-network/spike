@@ -490,11 +490,14 @@ pub(crate) async fn open_udp_session(
                                 break;
                             };
                             activity.mark();
+                            activity.add_upload_bytes(payload.len());
                             datagram.send(host, port, payload).await?;
                         }
                         reply = datagram.recv() => {
                             let (host, port, payload) = reply?;
                             activity.mark();
+                            activity.add_download_bytes(payload.len());
+                            activity.record_first_remote_byte();
                             reply_sink.send(&host, port, &payload).await?;
                         }
                         _ = tokio::time::sleep(idle_timeout) => {

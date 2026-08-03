@@ -77,13 +77,14 @@ pub use control_client::{
     ControlDnsFlush, ControlDnsMetrics, ControlDnsQuery, ControlDnsStep, ControlEvent,
     ControlEventMetrics, ControlEvents, ControlFailureKind, ControlGroup, ControlGroupSelection,
     ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask, ControlGroupTestTaskMetrics,
-    ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlLogEntry, ControlLogs,
+    ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlLatencyBucket,
+    ControlLatencyHistogram, ControlLatencyMetrics, ControlLogEntry, ControlLogs,
     ControlMatchedRule, ControlMetrics, ControlProviderRefresh, ControlProviderRefreshResult,
     ControlReadiness, ControlReadinessCheck, ControlReadinessStatus, ControlReload,
     ControlReloadChange, ControlReloadClassification, ControlReloadIssue, ControlReloadPreview,
     ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
     ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup, ControlSmartMember,
-    ControlStatus,
+    ControlStatus, ControlTrafficMetrics,
 };
 pub use control_socket::{
     ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,

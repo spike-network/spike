@@ -6,9 +6,137 @@ use anyhow::{Result, bail};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, watch};
+
+pub(crate) const LATENCY_BUCKETS_MS: [u64; 12] = [
+    5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000,
+];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TrafficMetricsSnapshot {
+    pub upload_bytes_total: u64,
+    pub download_bytes_total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LatencyHistogramSnapshot {
+    pub buckets: [u64; LATENCY_BUCKETS_MS.len()],
+    pub count: u64,
+    pub sum_microseconds: u64,
+}
+
+#[derive(Debug, Default)]
+struct LatencyHistogramState {
+    buckets: [u64; LATENCY_BUCKETS_MS.len()],
+    count: u64,
+    sum_microseconds: u64,
+}
+
+#[derive(Debug, Default)]
+struct LatencyHistogram {
+    state: StdMutex<LatencyHistogramState>,
+}
+
+impl LatencyHistogram {
+    fn observe(&self, duration: Duration) {
+        let microseconds = duration.as_micros().min(u64::MAX as u128) as u64;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = LATENCY_BUCKETS_MS
+            .iter()
+            .position(|upper| microseconds <= upper.saturating_mul(1_000))
+        {
+            state.buckets[index] = state.buckets[index].saturating_add(1);
+        }
+        state.sum_microseconds = state.sum_microseconds.saturating_add(microseconds);
+        state.count = state.count.saturating_add(1);
+    }
+
+    fn snapshot(&self) -> LatencyHistogramSnapshot {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cumulative = 0_u64;
+        let buckets = std::array::from_fn(|index| {
+            cumulative = cumulative.saturating_add(state.buckets[index]);
+            cumulative
+        });
+        LatencyHistogramSnapshot {
+            buckets,
+            count: state.count,
+            sum_microseconds: state.sum_microseconds,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RuntimeLatencyMetricsSnapshot {
+    pub outbound_connect: LatencyHistogramSnapshot,
+    pub first_remote_byte: LatencyHistogramSnapshot,
+    pub group_probe: LatencyHistogramSnapshot,
+}
+
+/// Process-local, low-cardinality traffic and latency counters shared across
+/// transactional runtime snapshot reloads.
+#[derive(Debug, Default)]
+pub(crate) struct RuntimeMetrics {
+    upload_bytes_total: AtomicU64,
+    download_bytes_total: AtomicU64,
+    outbound_connect: LatencyHistogram,
+    first_remote_byte: LatencyHistogram,
+    group_probe: LatencyHistogram,
+}
+
+impl RuntimeMetrics {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn add_upload_bytes(&self, bytes: u64) {
+        saturating_atomic_add(&self.upload_bytes_total, bytes);
+    }
+
+    fn add_download_bytes(&self, bytes: u64) {
+        saturating_atomic_add(&self.download_bytes_total, bytes);
+    }
+
+    pub(crate) fn observe_outbound_connect(&self, duration: Duration) {
+        self.outbound_connect.observe(duration);
+    }
+
+    pub(crate) fn observe_group_probe(&self, duration: Duration) {
+        self.group_probe.observe(duration);
+    }
+
+    pub(crate) fn traffic_snapshot(&self) -> TrafficMetricsSnapshot {
+        TrafficMetricsSnapshot {
+            upload_bytes_total: self.upload_bytes_total.load(Ordering::Relaxed),
+            download_bytes_total: self.download_bytes_total.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn latency_snapshot(&self) -> RuntimeLatencyMetricsSnapshot {
+        RuntimeLatencyMetricsSnapshot {
+            outbound_connect: self.outbound_connect.snapshot(),
+            first_remote_byte: self.first_remote_byte.snapshot(),
+            group_probe: self.group_probe.snapshot(),
+        }
+    }
+}
+
+fn saturating_atomic_add(counter: &AtomicU64, amount: u64) {
+    if amount == 0 {
+        return;
+    }
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(amount))
+    });
+}
 
 pub(crate) const CONNECTION_KILLED_ERROR: &str = "connection killed by control API";
 pub(crate) const CONNECTION_SHUTDOWN_ERROR: &str = "connection closed during shutdown";
@@ -23,24 +151,75 @@ enum ConnectionCancellation {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectionActivityMarker {
-    last_activity_millis: Arc<AtomicU64>,
+    counters: Arc<ConnectionCounters>,
+    started: Instant,
+    runtime_metrics: Arc<RuntimeMetrics>,
+}
+
+#[derive(Debug)]
+struct ConnectionCounters {
+    last_activity_millis: AtomicU64,
+    upload_bytes: AtomicU64,
+    download_bytes: AtomicU64,
+    first_remote_byte_recorded: std::sync::atomic::AtomicBool,
 }
 
 impl ConnectionActivityMarker {
-    fn new() -> Self {
+    fn new(runtime_metrics: Arc<RuntimeMetrics>) -> Self {
         Self {
-            last_activity_millis: Arc::new(AtomicU64::new(monotonic_millis())),
+            counters: Arc::new(ConnectionCounters {
+                last_activity_millis: AtomicU64::new(monotonic_millis()),
+                upload_bytes: AtomicU64::new(0),
+                download_bytes: AtomicU64::new(0),
+                first_remote_byte_recorded: std::sync::atomic::AtomicBool::new(false),
+            }),
+            started: Instant::now(),
+            runtime_metrics,
         }
     }
 
     pub(crate) fn mark(&self) {
-        self.last_activity_millis
+        self.counters
+            .last_activity_millis
             .store(monotonic_millis(), Ordering::Relaxed);
     }
 
     fn idle_for(&self) -> Duration {
         Duration::from_millis(
-            monotonic_millis().saturating_sub(self.last_activity_millis.load(Ordering::Relaxed)),
+            monotonic_millis()
+                .saturating_sub(self.counters.last_activity_millis.load(Ordering::Relaxed)),
+        )
+    }
+
+    pub(crate) fn add_upload_bytes(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.runtime_metrics.add_upload_bytes(bytes);
+        saturating_atomic_add(&self.counters.upload_bytes, bytes);
+    }
+
+    pub(crate) fn add_download_bytes(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.runtime_metrics.add_download_bytes(bytes);
+        saturating_atomic_add(&self.counters.download_bytes, bytes);
+    }
+
+    pub(crate) fn record_first_remote_byte(&self) {
+        if self
+            .counters
+            .first_remote_byte_recorded
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.runtime_metrics
+                .first_remote_byte
+                .observe(self.started.elapsed());
+        }
+    }
+
+    fn bytes(&self) -> (u64, u64) {
+        (
+            self.counters.upload_bytes.load(Ordering::Relaxed),
+            self.counters.download_bytes.load(Ordering::Relaxed),
         )
     }
 }
@@ -141,6 +320,8 @@ pub(crate) struct ConnectionMetricsSnapshot {
     pub failed_total: u64,
     pub idle_timeouts_total: u64,
     pub kill_requests_total: u64,
+    pub active_upload_bytes: u64,
+    pub active_download_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,19 +345,28 @@ pub struct ConnectionLog {
     state: RwLock<ConnectionState>,
     max_recent: usize,
     events: Option<Arc<RuntimeEventLog>>,
+    runtime_metrics: Arc<RuntimeMetrics>,
 }
 
 impl ConnectionLog {
     #[cfg(test)]
     pub fn new(max_recent: usize) -> Arc<Self> {
-        Self::new_inner(max_recent, None)
+        Self::new_inner(max_recent, None, RuntimeMetrics::new())
     }
 
-    pub(crate) fn new_with_events(max_recent: usize, events: Arc<RuntimeEventLog>) -> Arc<Self> {
-        Self::new_inner(max_recent, Some(events))
+    pub(crate) fn new_with_events(
+        max_recent: usize,
+        events: Arc<RuntimeEventLog>,
+        runtime_metrics: Arc<RuntimeMetrics>,
+    ) -> Arc<Self> {
+        Self::new_inner(max_recent, Some(events), runtime_metrics)
     }
 
-    fn new_inner(max_recent: usize, events: Option<Arc<RuntimeEventLog>>) -> Arc<Self> {
+    fn new_inner(
+        max_recent: usize,
+        events: Option<Arc<RuntimeEventLog>>,
+        runtime_metrics: Arc<RuntimeMetrics>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             state: RwLock::new(ConnectionState {
@@ -187,7 +377,12 @@ impl ConnectionLog {
             }),
             max_recent: max_recent.max(16),
             events,
+            runtime_metrics,
         })
+    }
+
+    pub(crate) fn runtime_metrics(&self) -> Arc<RuntimeMetrics> {
+        Arc::clone(&self.runtime_metrics)
     }
 
     pub async fn start(
@@ -204,7 +399,7 @@ impl ConnectionLog {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let (cancellation, receiver) = watch::channel(ConnectionCancellation::None);
-        let activity = ConnectionActivityMarker::new();
+        let activity = ConnectionActivityMarker::new(Arc::clone(&self.runtime_metrics));
         let mut state = self.state.write().await;
         state.live.push(LiveConn {
             id,
@@ -289,6 +484,8 @@ impl ConnectionLog {
                 started_unix_ms: connection.started_unix_ms,
                 duration_ms: Some(connection.started.elapsed().as_millis()),
                 kill_requested: connection.cancellation_reason == ConnectionCancellation::Control,
+                upload_bytes: connection.activity.bytes().0,
+                download_bytes: connection.activity.bytes().1,
             };
             state.recent.push_front(record.clone());
             while state.recent.len() > self.max_recent {
@@ -390,6 +587,8 @@ impl ConnectionLog {
                 started_unix_ms: connection.started_unix_ms,
                 duration_ms: Some(connection.started.elapsed().as_millis()),
                 kill_requested: connection.cancellation_reason == ConnectionCancellation::Control,
+                upload_bytes: connection.activity.bytes().0,
+                download_bytes: connection.activity.bytes().1,
             })
             .collect();
         let recent = state.recent.iter().cloned().collect();
@@ -398,6 +597,17 @@ impl ConnectionLog {
 
     pub(crate) async fn metrics(&self) -> ConnectionMetricsSnapshot {
         let state = self.state.read().await;
+        let (active_upload_bytes, active_download_bytes) =
+            state
+                .live
+                .iter()
+                .fold((0_u64, 0_u64), |(upload, download), connection| {
+                    let (connection_upload, connection_download) = connection.activity.bytes();
+                    (
+                        upload.saturating_add(connection_upload),
+                        download.saturating_add(connection_download),
+                    )
+                });
         ConnectionMetricsSnapshot {
             live: state.live.len(),
             started_total: state.started_total,
@@ -406,6 +616,8 @@ impl ConnectionLog {
             failed_total: state.failed_total,
             idle_timeouts_total: state.idle_timeouts_total,
             kill_requests_total: state.kill_requests_total,
+            active_upload_bytes,
+            active_download_bytes,
         }
     }
 }
@@ -456,7 +668,7 @@ async function refresh(){
     }
     const table=document.createElement('table');
     const header=document.createElement('tr');
-    for(const label of ['id','peer','dest','policy','kind','status']){
+    for(const label of ['id','peer','dest','policy','kind','upload','download','status']){
       const th=document.createElement('th');
       th.textContent=label;
       header.appendChild(th);
@@ -469,6 +681,8 @@ async function refresh(){
       addCell(row,`${c.host}:${c.port}`);
       addCell(row,c.policy);
       addCell(row,c.kind);
+      addCell(row,c.upload_bytes);
+      addCell(row,c.download_bytes);
       const status=document.createElement('td');
       const marker=document.createElement('span');
       marker.textContent=c.live?'live':(c.ok?'ok':'fail');
@@ -618,6 +832,8 @@ mod auth_tests {
                 failed_total: 1,
                 idle_timeouts_total: 0,
                 kill_requests_total: 1,
+                active_upload_bytes: 0,
+                active_download_bytes: 0,
             }
         );
         assert_eq!(log.kill(id).await, KillConnectionStatus::AlreadyRequested);
@@ -656,6 +872,8 @@ mod auth_tests {
                 failed_total: 0,
                 idle_timeouts_total: 1,
                 kill_requests_total: 0,
+                active_upload_bytes: 0,
+                active_download_bytes: 0,
             }
         );
     }
@@ -703,5 +921,88 @@ mod auth_tests {
             .await
             .unwrap_err();
         assert_eq!(active_error.to_string(), CONNECTION_KILLED_ERROR);
+    }
+
+    #[test]
+    fn byte_counters_saturate_without_wrapping() {
+        let metrics = RuntimeMetrics::new();
+        let marker = ConnectionActivityMarker::new(Arc::clone(&metrics));
+        marker
+            .counters
+            .upload_bytes
+            .store(u64::MAX - 2, Ordering::Relaxed);
+        marker
+            .counters
+            .download_bytes
+            .store(u64::MAX - 2, Ordering::Relaxed);
+        metrics
+            .upload_bytes_total
+            .store(u64::MAX - 2, Ordering::Relaxed);
+        metrics
+            .download_bytes_total
+            .store(u64::MAX - 2, Ordering::Relaxed);
+
+        marker.add_upload_bytes(10);
+        marker.add_download_bytes(10);
+
+        assert_eq!(marker.bytes(), (u64::MAX, u64::MAX));
+        assert_eq!(
+            metrics.traffic_snapshot(),
+            TrafficMetricsSnapshot {
+                upload_bytes_total: u64::MAX,
+                download_bytes_total: u64::MAX,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_traffic_and_histogram_snapshots_are_consistent() {
+        const TASKS: u64 = 8;
+        const OBSERVATIONS: u64 = 1_000;
+
+        let log = ConnectionLog::new(16);
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "stream.example".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        let marker = connection.activity_marker();
+        let metrics = log.runtime_metrics();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..TASKS {
+            let marker = marker.clone();
+            let metrics = Arc::clone(&metrics);
+            tasks.spawn(async move {
+                for _ in 0..OBSERVATIONS {
+                    marker.add_upload_bytes(1);
+                    marker.add_download_bytes(2);
+                    metrics.observe_outbound_connect(Duration::from_millis(50));
+                }
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+
+        let expected = TASKS * OBSERVATIONS;
+        let connection_metrics = log.metrics().await;
+        assert_eq!(connection_metrics.active_upload_bytes, expected);
+        assert_eq!(connection_metrics.active_download_bytes, expected * 2);
+        assert_eq!(
+            metrics.traffic_snapshot(),
+            TrafficMetricsSnapshot {
+                upload_bytes_total: expected,
+                download_bytes_total: expected * 2,
+            }
+        );
+        let histogram = metrics.latency_snapshot().outbound_connect;
+        assert_eq!(histogram.count, expected);
+        assert_eq!(histogram.sum_microseconds, expected * 50_000);
+        assert_eq!(histogram.buckets.last().copied(), Some(expected));
+        assert!(histogram.buckets.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 }

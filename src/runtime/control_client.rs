@@ -198,6 +198,34 @@ pub struct ControlConnectionMetrics {
     pub kill_requests_total: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTrafficMetrics {
+    pub upload_bytes_total: u64,
+    pub download_bytes_total: u64,
+    pub active_upload_bytes: u64,
+    pub active_download_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlLatencyBucket {
+    pub upper_bound_ms: u64,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlLatencyHistogram {
+    pub buckets: Vec<ControlLatencyBucket>,
+    pub count: u64,
+    pub sum_microseconds: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlLatencyMetrics {
+    pub outbound_connect: ControlLatencyHistogram,
+    pub first_remote_byte: ControlLatencyHistogram,
+    pub group_probe: ControlLatencyHistogram,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlDnsMetrics {
     pub cache_entries: usize,
@@ -227,6 +255,10 @@ pub struct ControlMetrics {
     pub started_at_unix: u64,
     pub uptime_seconds: u64,
     pub connections: ControlConnectionMetrics,
+    #[serde(default)]
+    pub traffic: ControlTrafficMetrics,
+    #[serde(default)]
+    pub latency: ControlLatencyMetrics,
     pub dns: ControlDnsMetrics,
     pub events: ControlEventMetrics,
     pub group_tests: ControlGroupTestTaskMetrics,
@@ -431,6 +463,10 @@ pub struct ControlConnection {
     pub duration_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub kill_requested: bool,
+    #[serde(default)]
+    pub upload_bytes: u64,
+    #[serde(default)]
+    pub download_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -497,6 +497,16 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     assert_eq!(metrics_json["revision"], 1);
     assert!(metrics_json["events"]["sequence"].as_u64().unwrap() > 0);
     assert_eq!(metrics_json["group_tests"]["completed"], 1);
+    assert!(metrics_json["traffic"]["upload_bytes_total"].is_u64());
+    assert!(metrics_json["traffic"]["download_bytes_total"].is_u64());
+    assert_eq!(metrics_json["latency"]["group_probe"]["count"], 1);
+    assert_eq!(
+        metrics_json["latency"]["group_probe"]["buckets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
 
     let prometheus = raw_control_request(
         api_port,
@@ -514,6 +524,11 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     let prometheus = String::from_utf8_lossy(response_body(&prometheus));
     assert!(prometheus.contains("spike_runtime_revision 1\n"));
     assert!(prometheus.contains("spike_group_test_tasks{status=\"completed\"} 1\n"));
+    assert!(prometheus.contains("spike_traffic_upload_bytes_total "));
+    assert!(prometheus.contains("spike_traffic_download_bytes_total "));
+    assert!(prometheus.contains("spike_outbound_connect_duration_seconds_bucket{le=\"0.005\"}"));
+    assert!(prometheus.contains("spike_first_remote_byte_duration_seconds_count "));
+    assert!(prometheus.contains("spike_group_probe_duration_seconds_count 1\n"));
 
     let provider_refresh = raw_control_request(
         api_port,

@@ -215,12 +215,14 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             opts.tun.iter().map(|tun| tun.ipv4_address.address()),
         )
     });
+    let runtime_metrics = crate::runtime::stats::RuntimeMetrics::new();
     let snap = control::load_snapshot(
         &opts.profile,
         opts.selects.clone(),
         &selection_store,
         &opts.directories,
         gateway_config.as_ref(),
+        &runtime_metrics,
     )
     .await?;
 
@@ -328,7 +330,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let addrs = plan.data_addrs();
     let expected_capture_tasks = if transparent_capture { 2 } else { 0 };
     let readiness = RuntimeReadiness::new(addrs.len(), expected_capture_tasks);
-    let conn_log = ConnectionLog::new_with_events(200, Arc::clone(&events));
+    let conn_log = ConnectionLog::new_with_events(200, Arc::clone(&events), runtime_metrics);
     let state = Arc::new(ArcSwap::from(snap));
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
     let mut tun_runtime = opts
@@ -1145,7 +1147,7 @@ where
             let remote = engine.dial(&policy_name, &host, destination.port()).await?;
             inbound::log_outbound_connected(&remote);
             let client = inbound::ActivityStream::new(client, activity.clone());
-            let remote = inbound::ActivityStream::new(remote, activity);
+            let remote = inbound::ActivityStream::remote(remote, activity);
             inbound::enforce_idle_timeout(
                 inbound::relay(client, remote),
                 activity_receiver,

@@ -258,6 +258,9 @@ impl ControlPlane {
     pub async fn metrics(&self) -> crate::runtime::ControlMetrics {
         let snap = self.state.load_full();
         let connections = self.conn_log.metrics().await;
+        let runtime_metrics = self.conn_log.runtime_metrics();
+        let traffic = runtime_metrics.traffic_snapshot();
+        let latency = runtime_metrics.latency_snapshot();
         let dns = snap.dns.metrics().await;
         let (event_sequence, retained_events) = self.events.metrics();
         let group_tests = self.group_tests.metrics();
@@ -275,6 +278,17 @@ impl ControlPlane {
                 failed_total: connections.failed_total,
                 idle_timeouts_total: connections.idle_timeouts_total,
                 kill_requests_total: connections.kill_requests_total,
+            },
+            traffic: crate::runtime::ControlTrafficMetrics {
+                upload_bytes_total: traffic.upload_bytes_total,
+                download_bytes_total: traffic.download_bytes_total,
+                active_upload_bytes: connections.active_upload_bytes,
+                active_download_bytes: connections.active_download_bytes,
+            },
+            latency: crate::runtime::ControlLatencyMetrics {
+                outbound_connect: control_latency_histogram(latency.outbound_connect),
+                first_remote_byte: control_latency_histogram(latency.first_remote_byte),
+                group_probe: control_latency_histogram(latency.group_probe),
             },
             dns: crate::runtime::ControlDnsMetrics {
                 cache_entries: dns.cache_entries,
@@ -322,6 +336,7 @@ impl ControlPlane {
         let Some(revision) = current.revision.checked_add(1) else {
             return invalid_reload_preview(current.revision, "revision_exhausted");
         };
+        let runtime_metrics = self.conn_log.runtime_metrics();
         let candidate = load_snapshot_at_revision(
             &self.profile_path,
             Vec::new(),
@@ -338,6 +353,7 @@ impl ControlPlane {
                 require_complete_policy_paths: false,
                 activate_runtime_state: false,
                 reuse_geoip: Some(&current.geoip),
+                runtime_metrics: &runtime_metrics,
             },
         )
         .await;
@@ -430,6 +446,7 @@ impl ControlPlane {
             .revision
             .checked_add(1)
             .context("runtime revision exhausted")?;
+        let runtime_metrics = self.conn_log.runtime_metrics();
         let snap = load_snapshot_at_revision(
             &self.profile_path,
             Vec::new(),
@@ -446,6 +463,7 @@ impl ControlPlane {
                 require_complete_policy_paths: scheduled_provider_refresh,
                 activate_runtime_state: true,
                 reuse_geoip: None,
+                runtime_metrics: &runtime_metrics,
             },
         )
         .await?;
@@ -644,6 +662,25 @@ impl ControlPlane {
         };
         self.events.publish("dns.flushed", &flushed);
         flushed
+    }
+}
+
+fn control_latency_histogram(
+    snapshot: crate::runtime::stats::LatencyHistogramSnapshot,
+) -> crate::runtime::ControlLatencyHistogram {
+    crate::runtime::ControlLatencyHistogram {
+        buckets: crate::runtime::stats::LATENCY_BUCKETS_MS
+            .into_iter()
+            .zip(snapshot.buckets)
+            .map(
+                |(upper_bound_ms, count)| crate::runtime::ControlLatencyBucket {
+                    upper_bound_ms,
+                    count,
+                },
+            )
+            .collect(),
+        count: snapshot.count,
+        sum_microseconds: snapshot.sum_microseconds,
     }
 }
 
@@ -1104,6 +1141,7 @@ pub async fn load_snapshot(
     selection_store: &SelectionStore,
     directories: &crate::runtime::RuntimeDirectories,
     gateway_config: Option<&GatewayRuntimeConfig>,
+    runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<Arc<RuntimeSnapshot>> {
     load_snapshot_at_revision(
         profile_path,
@@ -1121,6 +1159,7 @@ pub async fn load_snapshot(
             require_complete_policy_paths: false,
             activate_runtime_state: true,
             reuse_geoip: None,
+            runtime_metrics,
         },
     )
     .await
@@ -1137,6 +1176,7 @@ struct SnapshotLoadOptions<'a> {
     require_complete_policy_paths: bool,
     activate_runtime_state: bool,
     reuse_geoip: Option<&'a Arc<GeoDb>>,
+    runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
 }
 
 async fn load_snapshot_at_revision(
@@ -1198,13 +1238,14 @@ async fn load_snapshot_at_revision(
         );
     }
 
-    let engine = PolicyEngine::with_dial_opts(
+    let engine = PolicyEngine::with_dial_opts_and_metrics(
         table,
         crate::runtime::outbound::DialOptions {
             ipv6: general.ipv6,
             read_etc_hosts: general.read_etc_hosts,
             ..Default::default()
         },
+        Arc::clone(options.runtime_metrics),
     );
 
     let remote_opts = crate::runtime::remote_cache::RemoteCacheOptions {
@@ -1673,7 +1714,7 @@ async fn control_metrics_prometheus(State(state): State<ControlApiState>) -> Res
 }
 
 fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
-    format!(
+    let mut output = format!(
         concat!(
             "# HELP spike_build_info Spike build information.\n",
             "# TYPE spike_build_info gauge\n",
@@ -1708,6 +1749,18 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
             "# HELP spike_connection_kill_requests_total Accepted connection cancellation requests.\n",
             "# TYPE spike_connection_kill_requests_total counter\n",
             "spike_connection_kill_requests_total {}\n",
+            "# HELP spike_traffic_upload_bytes_total Bytes received from data-plane clients.\n",
+            "# TYPE spike_traffic_upload_bytes_total counter\n",
+            "spike_traffic_upload_bytes_total {}\n",
+            "# HELP spike_traffic_download_bytes_total Bytes sent to data-plane clients.\n",
+            "# TYPE spike_traffic_download_bytes_total counter\n",
+            "spike_traffic_download_bytes_total {}\n",
+            "# HELP spike_connections_active_upload_bytes Bytes received on live data-plane connections.\n",
+            "# TYPE spike_connections_active_upload_bytes gauge\n",
+            "spike_connections_active_upload_bytes {}\n",
+            "# HELP spike_connections_active_download_bytes Bytes sent on live data-plane connections.\n",
+            "# TYPE spike_connections_active_download_bytes gauge\n",
+            "spike_connections_active_download_bytes {}\n",
             "# HELP spike_dns_cache_entries Current real-address DNS cache entries.\n",
             "# TYPE spike_dns_cache_entries gauge\n",
             "spike_dns_cache_entries {}\n",
@@ -1761,6 +1814,10 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
         metrics.connections.failed_total,
         metrics.connections.idle_timeouts_total,
         metrics.connections.kill_requests_total,
+        metrics.traffic.upload_bytes_total,
+        metrics.traffic.download_bytes_total,
+        metrics.traffic.active_upload_bytes,
+        metrics.traffic.active_download_bytes,
         metrics.dns.cache_entries,
         metrics.dns.fake_ip_entries,
         metrics.events.sequence,
@@ -1778,7 +1835,49 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
         metrics.provider_refresh.successes_total,
         metrics.provider_refresh.failures_total,
         metrics.provider_refresh.consecutive_failures,
-    )
+    );
+    append_prometheus_histogram(
+        &mut output,
+        "spike_outbound_connect_duration_seconds",
+        "Completed top-level outbound dial latency; successes and failures are included.",
+        &metrics.latency.outbound_connect,
+    );
+    append_prometheus_histogram(
+        &mut output,
+        "spike_first_remote_byte_duration_seconds",
+        "Latency from connection tracking start to the first remote payload byte.",
+        &metrics.latency.first_remote_byte,
+    );
+    append_prometheus_histogram(
+        &mut output,
+        "spike_group_probe_duration_seconds",
+        "Completed group probe latency; successes, failures, and timeouts are included.",
+        &metrics.latency.group_probe,
+    );
+    output
+}
+
+fn append_prometheus_histogram(
+    output: &mut String,
+    name: &str,
+    help: &str,
+    histogram: &crate::runtime::ControlLatencyHistogram,
+) {
+    use std::fmt::Write as _;
+
+    let _ = writeln!(output, "# HELP {name} {help}");
+    let _ = writeln!(output, "# TYPE {name} histogram");
+    for bucket in &histogram.buckets {
+        let seconds = bucket.upper_bound_ms as f64 / 1_000.0;
+        let _ = writeln!(output, "{name}_bucket{{le=\"{seconds}\"}} {}", bucket.count);
+    }
+    let _ = writeln!(output, "{name}_bucket{{le=\"+Inf\"}} {}", histogram.count);
+    let _ = writeln!(output, "{name}_count {}", histogram.count);
+    let _ = writeln!(
+        output,
+        "{name}_sum {}",
+        histogram.sum_microseconds as f64 / 1_000_000.0
+    );
 }
 
 async fn control_connections(State(state): State<ControlApiState>) -> Response {

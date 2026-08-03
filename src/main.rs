@@ -1606,7 +1606,7 @@ fn print_control_connections(connections: &ControlConnections) {
 
 fn print_control_connection(connection: &spike_core::runtime::ControlConnection, status: &str) {
     println!(
-        "#{}  status={}  peer={}  destination={}:{}  policy={}  kind={}  duration_ms={}{}",
+        "#{}  status={}  peer={}  destination={}:{}  policy={}  kind={}  duration_ms={}  upload_bytes={}  download_bytes={}{}",
         connection.id,
         if connection.kill_requested && status == "live" {
             "kill-requested"
@@ -1622,6 +1622,8 @@ fn print_control_connection(connection: &spike_core::runtime::ControlConnection,
             .duration_ms
             .map(|duration| duration.to_string())
             .unwrap_or_else(|| "-".into()),
+        connection.upload_bytes,
+        connection.download_bytes,
         connection
             .error
             .as_deref()

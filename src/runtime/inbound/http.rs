@@ -3,7 +3,8 @@
 use crate::runtime::ProxyAuth;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
 use crate::runtime::inbound::{
-    InboundCtx, base_meta, log_outbound_connected, record_data_plane_route, resolve_policy_meta,
+    ActivityStream, InboundCtx, base_meta, log_outbound_connected, record_data_plane_route,
+    resolve_policy_meta,
 };
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
@@ -116,14 +117,16 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             return Ok(());
         }
         match connection.run(engine.dial(&policy_name, &host, port)).await {
-            Ok(mut remote) => {
+            Ok(remote) => {
                 log_outbound_connected(&remote);
+                let mut remote = ActivityStream::remote(remote, ctx.activity.clone());
                 let result = connection
                     .run(async {
                         client
                             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                             .await?;
                         if !rest.is_empty() {
+                            ctx.activity.add_upload_bytes(rest.len());
                             remote.write_all(&rest).await?;
                         }
                         relay(client, remote).await
@@ -222,7 +225,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     {
         Ok(dial) => {
             log_outbound_connected(&dial.stream);
-            let mut remote = dial.stream;
+            let mut remote = ActivityStream::remote(dial.stream, ctx.activity.clone());
             let out = match dial.forward {
                 Some(forward) => build_proxy_request_head(
                     &method, &target, &version, &host, port, &headers, &forward,
@@ -238,9 +241,14 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     match headers.body {
                         RequestBodyKind::None => {}
                         RequestBodyKind::ContentLength(length) => {
+                            ctx.activity.add_upload_bytes(
+                                rest.len()
+                                    .min(usize::try_from(length).unwrap_or(usize::MAX)),
+                            );
                             forward_content_length(&mut client, &mut remote, &rest, length).await?;
                         }
                         RequestBodyKind::Chunked => {
+                            ctx.activity.add_upload_bytes(rest.len());
                             forward_chunked_body(&mut client, &mut remote, rest).await?;
                         }
                     }

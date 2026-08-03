@@ -214,6 +214,7 @@ fn connection_watch_and_concurrent_kill_enforce_auth_and_close_the_flow() {
     assert_eq!(snapshot["schema_version"], 1);
     assert_eq!(snapshot["live"].as_array().unwrap().len(), 1);
     let id = snapshot["live"][0]["id"].as_u64().unwrap();
+    assert_eq!(snapshot["live"][0]["upload_bytes"], 0);
 
     let unauthorized = connection_command(
         &runtime.base_url,
@@ -230,6 +231,11 @@ fn connection_watch_and_concurrent_kill_enforce_auth_and_close_the_flow() {
     let mut echoed = [0u8; 10];
     tunnel.read_exact(&mut echoed).unwrap();
     assert_eq!(&echoed, b"still-live");
+
+    let traffic = connection_snapshot(&runtime.base_url);
+    let live = &traffic["live"][0];
+    assert!(live["upload_bytes"].as_u64().unwrap() >= 10);
+    assert!(live["download_bytes"].as_u64().unwrap() >= 10);
 
     let watch = connection_command(
         &runtime.base_url,
@@ -294,6 +300,8 @@ fn connection_watch_and_concurrent_kill_enforce_auth_and_close_the_flow() {
                 .unwrap();
             assert_eq!(record["ok"], false);
             assert_eq!(record["kill_requested"], true);
+            assert!(record["upload_bytes"].as_u64().unwrap() >= 10);
+            assert!(record["download_bytes"].as_u64().unwrap() >= 10);
             assert!(
                 record["error"]
                     .as_str()

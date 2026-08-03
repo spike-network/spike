@@ -156,16 +156,41 @@ impl ConnectionActivity {
             marker.mark();
         }
     }
+
+    pub(crate) fn add_upload_bytes(&self, bytes: usize) {
+        if let Some(marker) = self.connection_marker.get() {
+            marker.add_upload_bytes(bytes);
+        }
+    }
 }
 
 pub(crate) struct ActivityStream<S> {
     inner: S,
     activity: ConnectionActivity,
+    role: ActivityStreamRole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityStreamRole {
+    Client,
+    Remote,
 }
 
 impl<S> ActivityStream<S> {
     pub(crate) fn new(inner: S, activity: ConnectionActivity) -> Self {
-        Self { inner, activity }
+        Self {
+            inner,
+            activity,
+            role: ActivityStreamRole::Client,
+        }
+    }
+
+    pub(crate) fn remote(inner: S, activity: ConnectionActivity) -> Self {
+        Self {
+            inner,
+            activity,
+            role: ActivityStreamRole::Remote,
+        }
     }
 }
 
@@ -179,7 +204,20 @@ impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<S> {
         let filled = buf.filled().len();
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
         if matches!(&result, Poll::Ready(Ok(()))) && buf.filled().len() > filled {
+            let read = buf.filled().len() - filled;
             this.activity.mark();
+            match this.role {
+                ActivityStreamRole::Client => {
+                    if let Some(marker) = this.activity.connection_marker.get() {
+                        marker.add_upload_bytes(read);
+                    }
+                }
+                ActivityStreamRole::Remote => {
+                    if let Some(marker) = this.activity.connection_marker.get() {
+                        marker.record_first_remote_byte();
+                    }
+                }
+            }
         }
         result
     }
@@ -195,6 +233,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
         let result = Pin::new(&mut this.inner).poll_write(cx, buf);
         if matches!(&result, Poll::Ready(Ok(written)) if *written > 0) {
             this.activity.mark();
+            if this.role == ActivityStreamRole::Client
+                && let Poll::Ready(Ok(written)) = &result
+                && let Some(marker) = this.activity.connection_marker.get()
+            {
+                marker.add_download_bytes(*written);
+            }
         }
         result
     }
@@ -267,7 +311,59 @@ async fn wait_for_idle(mut activity: watch::Receiver<Instant>, timeout: Duration
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::stats::ConnectionLog;
+    use std::io::Cursor;
+    use std::sync::Mutex as StdMutex;
+    use std::task::Poll;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct PartialIo {
+        input: Cursor<Vec<u8>>,
+        output: Arc<StdMutex<Vec<u8>>>,
+        max_write: usize,
+    }
+
+    impl AsyncRead for PartialIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let available = buf.initialize_unfilled();
+            let read = std::io::Read::read(&mut self.input, available)?;
+            buf.advance(read);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for PartialIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let written = buf.len().min(self.max_write);
+            self.output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(&buf[..written]);
+            Poll::Ready(Ok(written))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[tokio::test]
     async fn idle_timeout_closes_an_inactive_stream() {
@@ -312,5 +408,88 @@ mod tests {
 
         let (result, ()) = tokio::join!(reader, writer);
         assert_eq!(result.unwrap(), [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn client_traffic_counts_partial_writes_and_eof_once() {
+        let log = ConnectionLog::new(16);
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "example.test".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        let id = connection.id();
+        let (activity, _receiver) = ConnectionActivity::channel();
+        activity.bind(id, connection.activity_marker());
+        let output = Arc::new(StdMutex::new(Vec::new()));
+        let mut stream = ActivityStream::new(
+            PartialIo {
+                input: Cursor::new(b"upload".to_vec()),
+                output: Arc::clone(&output),
+                max_write: 2,
+            },
+            activity,
+        );
+
+        let mut input = Vec::new();
+        stream.read_to_end(&mut input).await.unwrap();
+        stream.write_all(b"download").await.unwrap();
+        assert_eq!(input, b"upload");
+        assert_eq!(
+            output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice(),
+            b"download"
+        );
+
+        let (_, live, _) = log.snapshot().await;
+        assert_eq!(live[0].upload_bytes, 6);
+        assert_eq!(live[0].download_bytes, 8);
+        let metrics = log.metrics().await;
+        assert_eq!(metrics.active_upload_bytes, 6);
+        assert_eq!(metrics.active_download_bytes, 8);
+        let traffic = log.runtime_metrics().traffic_snapshot();
+        assert_eq!(traffic.upload_bytes_total, 6);
+        assert_eq!(traffic.download_bytes_total, 8);
+
+        log.finish(id, true, None).await;
+        let (_, live, recent) = log.snapshot().await;
+        assert!(live.is_empty());
+        assert_eq!(recent[0].upload_bytes, 6);
+        assert_eq!(recent[0].download_bytes, 8);
+    }
+
+    #[tokio::test]
+    async fn first_remote_byte_is_observed_once_for_a_long_lived_stream() {
+        let log = ConnectionLog::new(16);
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "example.test".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        let (activity, _receiver) = ConnectionActivity::channel();
+        activity.bind(connection.id(), connection.activity_marker());
+        let (stream, mut peer) = tokio::io::duplex(16);
+        let mut stream = ActivityStream::remote(stream, activity);
+
+        peer.write_all(b"a").await.unwrap();
+        let mut first = [0_u8; 1];
+        stream.read_exact(&mut first).await.unwrap();
+        peer.write_all(b"bc").await.unwrap();
+        let mut rest = [0_u8; 2];
+        stream.read_exact(&mut rest).await.unwrap();
+
+        let latency = log.runtime_metrics().latency_snapshot();
+        assert_eq!(latency.first_remote_byte.count, 1);
+        assert_eq!(latency.first_remote_byte.buckets.last().copied(), Some(1));
     }
 }
