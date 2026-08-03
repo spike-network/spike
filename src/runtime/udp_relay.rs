@@ -516,7 +516,9 @@ async fn handle_client_udp(
             // Record the generation before resolving. If state changes during
             // the await, the stored generation is already stale and the next
             // packet refreshes the leaf.
-            let resolved = engine.resolve_udp_leaf(&policy, &host).await?;
+            let resolved = engine
+                .resolve_udp_leaf_with_resolver(&policy, &host, Some(Arc::clone(&ctx.dns)))
+                .await?;
             if !route_cache.contains_key(&cache_key) && route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES
             {
                 route_cache.retain(|_, cached| cached.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL);
@@ -542,7 +544,7 @@ async fn handle_client_udp(
         let cached = route_cache
             .get_mut(&cache_key)
             .context("fresh UDP route cache entry disappeared")?;
-        refresh_cached_udp_leaf(engine, cached, &host).await?;
+        refresh_cached_udp_leaf(engine, cached, &host, Some(Arc::clone(&ctx.dns))).await?;
     }
     let route = &route_cache[&cache_key];
     let key = udp_session_key(from, route);
@@ -594,12 +596,15 @@ async fn refresh_cached_udp_leaf(
     engine: &Arc<PolicyEngine>,
     route: &mut CachedUdpRoute,
     host: &str,
+    resolver: Option<Arc<DnsResolver>>,
 ) -> Result<bool> {
     let selection_generation = engine.selection_generation();
     if route.selection_generation == selection_generation {
         return Ok(false);
     }
-    let resolved = engine.resolve_udp_leaf(&route.policy, host).await?;
+    let resolved = engine
+        .resolve_udp_leaf_with_resolver(&route.policy, host, resolver)
+        .await?;
     route.leaf_name = resolved.leaf_name;
     route.leaf = resolved.leaf;
     route.smart_group = resolved.smart_group;
@@ -766,7 +771,9 @@ fn open_policy_datagram_inner<'a>(
             bail!("UDP policy chain is deeper than 64 nodes at `{policy}`");
         }
         chain.push(policy.to_string());
-        let resolved = engine.resolve_udp_leaf(policy, target_host).await?;
+        let resolved = engine
+            .resolve_udp_leaf_with_resolver(policy, target_host, resolver.clone())
+            .await?;
         open_leaf_datagram(
             engine,
             &resolved.leaf_name,
@@ -2063,12 +2070,12 @@ mod tests {
         ));
 
         assert!(
-            !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+            !refresh_cached_udp_leaf(&engine, &mut route, "example.com", None)
                 .await
                 .unwrap()
         );
         assert!(
-            !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+            !refresh_cached_udp_leaf(&engine, &mut route, "example.com", None)
                 .await
                 .unwrap()
         );
@@ -2088,13 +2095,13 @@ mod tests {
 
         engine.select_member("G", "REJECT").await.unwrap();
         assert!(
-            refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+            refresh_cached_udp_leaf(&engine, &mut route, "example.com", None)
                 .await
                 .unwrap()
         );
         assert_eq!(route.leaf_name, "REJECT");
         assert!(
-            !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+            !refresh_cached_udp_leaf(&engine, &mut route, "example.com", None)
                 .await
                 .unwrap()
         );
@@ -2119,7 +2126,7 @@ Top = select, Outer
 
         engine.select_member("Under", "REJECT").await.unwrap();
         assert!(
-            refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+            refresh_cached_udp_leaf(&engine, &mut route, "example.com", None)
                 .await
                 .unwrap()
         );

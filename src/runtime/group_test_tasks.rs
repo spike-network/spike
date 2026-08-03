@@ -1,5 +1,6 @@
 //! Bounded asynchronous proxy-group probe tasks for web/API controllers.
 
+use crate::runtime::dns::DnsResolver;
 use crate::runtime::events::RuntimeEventLog;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::policy::GroupDef;
@@ -20,6 +21,15 @@ const MAX_INFLIGHT_PROBES: usize = 4;
 struct TaskEntry {
     task: ControlGroupTestTask,
     cancel: watch::Sender<bool>,
+}
+
+struct GroupTestRun {
+    engine: Arc<PolicyEngine>,
+    resolver: Arc<DnsResolver>,
+    definition: GroupDef,
+    members: Vec<String>,
+    testing_all: bool,
+    cancellation: watch::Receiver<bool>,
 }
 
 #[derive(Default)]
@@ -63,6 +73,7 @@ impl GroupTestTaskManager {
     pub(crate) fn start(
         self: &Arc<Self>,
         engine: Arc<PolicyEngine>,
+        resolver: Arc<DnsResolver>,
         revision: u64,
         group: &str,
         member: Option<&str>,
@@ -108,7 +119,17 @@ impl GroupTestTaskManager {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             manager
-                .run(id, engine, definition, members, testing_all, receiver)
+                .run(
+                    id,
+                    GroupTestRun {
+                        engine,
+                        resolver,
+                        definition,
+                        members,
+                        testing_all,
+                        cancellation: receiver,
+                    },
+                )
                 .await;
         });
         Ok(task)
@@ -192,15 +213,15 @@ impl GroupTestTaskManager {
         metrics
     }
 
-    async fn run(
-        self: Arc<Self>,
-        id: u64,
-        engine: Arc<PolicyEngine>,
-        definition: GroupDef,
-        members: Vec<String>,
-        testing_all: bool,
-        mut cancellation: watch::Receiver<bool>,
-    ) {
+    async fn run(self: Arc<Self>, id: u64, run: GroupTestRun) {
+        let GroupTestRun {
+            engine,
+            resolver,
+            definition,
+            members,
+            testing_all,
+            mut cancellation,
+        } = run;
         let permit = tokio::select! {
             permit = Arc::clone(&self.active).acquire_owned() => match permit {
                 Ok(permit) => permit,
@@ -229,6 +250,7 @@ impl GroupTestTaskManager {
                 spawn_probe(
                     &mut probes,
                     Arc::clone(&engine),
+                    Arc::clone(&resolver),
                     definition.name.clone(),
                     index,
                     member,
@@ -277,6 +299,7 @@ impl GroupTestTaskManager {
                         spawn_probe(
                             &mut probes,
                             Arc::clone(&engine),
+                            Arc::clone(&resolver),
                             definition.name.clone(),
                             index,
                             member,
@@ -382,12 +405,15 @@ fn group_members(
 fn spawn_probe(
     probes: &mut JoinSet<Result<(usize, ControlGroupTestResult)>>,
     engine: Arc<PolicyEngine>,
+    resolver: Arc<DnsResolver>,
     group: String,
     index: usize,
     member: String,
 ) {
     probes.spawn(async move {
-        let mut results = engine.test_group(&group, Some(&member)).await?;
+        let mut results = engine
+            .test_group(&group, Some(&member), Some(resolver))
+            .await?;
         let result = results
             .pop()
             .context("single-member group test returned no result")?;
@@ -464,7 +490,15 @@ mod tests {
     async fn queued_tasks_can_be_cancelled_idempotently() {
         let events = RuntimeEventLog::new(64);
         let manager = GroupTestTaskManager::new(events, 16, 0);
-        let task = manager.start(engine(), 1, "G", Some("DIRECT")).unwrap();
+        let task = manager
+            .start(
+                engine(),
+                DnsResolver::new(Default::default()),
+                1,
+                "G",
+                Some("DIRECT"),
+            )
+            .unwrap();
         assert_eq!(task.status, ControlGroupTestTaskStatus::Queued);
         assert!(manager.cancel(task.id).unwrap().cancel_requested);
         assert!(manager.cancel(task.id).unwrap().cancel_requested);

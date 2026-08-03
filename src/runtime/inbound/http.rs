@@ -117,7 +117,13 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             return Ok(());
         }
         match connection
-            .run(engine.dial_with_resolution(&policy_name, &host, port, route.resolved_addresses))
+            .run(engine.dial_with_resolution(
+                &policy_name,
+                &host,
+                port,
+                route.resolved_addresses,
+                Some(Arc::clone(&ctx.dns)),
+            ))
             .await
         {
             Ok(remote) => {
@@ -223,7 +229,13 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         return Ok(());
     }
     match connection
-        .run(engine.dial_http_with_resolution(&policy_name, &host, port, route.resolved_addresses))
+        .run(engine.dial_http_with_resolution(
+            &policy_name,
+            &host,
+            port,
+            route.resolved_addresses,
+            Some(Arc::clone(&ctx.dns)),
+        ))
         .await
     {
         Ok(dial) => {

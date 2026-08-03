@@ -1,5 +1,6 @@
 //! Proxy group runtime: select / url-test / fallback / load-balance.
 
+use crate::runtime::dns::DnsResolver;
 use crate::runtime::outbound::{self, Outbound, ResolvedAddresses};
 use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
 use crate::runtime::proxy_headers::{self, ProxyHeader};
@@ -30,6 +31,21 @@ type UdpLeafFuture<'a> =
 
 type HttpDialFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<HttpDial>> + Send + 'a>>;
+
+#[derive(Clone)]
+struct DialContext {
+    target_addresses: ResolvedAddresses,
+    probe_resolver: Option<Arc<DnsResolver>>,
+}
+
+impl DialContext {
+    fn unresolved(probe_resolver: Option<Arc<DnsResolver>>) -> Self {
+        Self {
+            target_addresses: ResolvedAddresses::Unresolved,
+            probe_resolver,
+        }
+    }
+}
 
 pub(crate) struct HttpDial {
     pub stream: AnyStream,
@@ -711,6 +727,7 @@ impl PolicyEngine {
         self: &Arc<Self>,
         group: &str,
         member: Option<&str>,
+        resolver: Option<Arc<DnsResolver>>,
     ) -> Result<Vec<GroupProbeResult>> {
         use tokio::task::JoinSet;
 
@@ -752,7 +769,7 @@ impl PolicyEngine {
         let mut probes = JoinSet::new();
         for _ in 0..MAX_INFLIGHT {
             if let Some((index, member)) = pending.next() {
-                spawn_group_probe(&mut probes, self, &group, index, member);
+                spawn_group_probe(&mut probes, self, &group, index, member, resolver.clone());
             }
         }
 
@@ -761,7 +778,7 @@ impl PolicyEngine {
             let result = probe.context("group probe task failed")?;
             results.push(result);
             if let Some((index, member)) = pending.next() {
-                spawn_group_probe(&mut probes, self, &group, index, member);
+                spawn_group_probe(&mut probes, self, &group, index, member, resolver.clone());
             }
         }
         results.sort_by_key(|(index, _)| *index);
@@ -815,6 +832,7 @@ impl PolicyEngine {
             target_host,
             target_port,
             ResolvedAddresses::Unresolved,
+            None,
         )
         .await
     }
@@ -834,6 +852,7 @@ impl PolicyEngine {
             target_host,
             target_port,
             ResolvedAddresses::resolved(resolved_ip),
+            None,
         )
         .await
     }
@@ -844,6 +863,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         resolved_addresses: ResolvedAddresses,
+        probe_resolver: Option<Arc<DnsResolver>>,
     ) -> Result<AnyStream> {
         let started = Instant::now();
         let result = self
@@ -852,7 +872,10 @@ impl PolicyEngine {
                 target_host,
                 target_port,
                 Vec::new(),
-                resolved_addresses,
+                DialContext {
+                    target_addresses: resolved_addresses,
+                    probe_resolver,
+                },
             )
             .await;
         self.metrics.observe_outbound_connect(started.elapsed());
@@ -862,6 +885,7 @@ impl PolicyEngine {
     /// Dial for an explicit absolute-form HTTP request. An HTTP proxy leaf can
     /// return its raw proxy connection when `always-use-connect` is disabled;
     /// all other leaves retain normal tunnel semantics.
+    #[cfg(test)]
     pub(crate) async fn dial_http(
         self: &Arc<Self>,
         policy: &str,
@@ -873,6 +897,7 @@ impl PolicyEngine {
             target_host,
             target_port,
             ResolvedAddresses::Unresolved,
+            None,
         )
         .await
     }
@@ -883,6 +908,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         resolved_addresses: ResolvedAddresses,
+        probe_resolver: Option<Arc<DnsResolver>>,
     ) -> Result<HttpDial> {
         let started = Instant::now();
         let result = self
@@ -891,7 +917,10 @@ impl PolicyEngine {
                 target_host,
                 target_port,
                 Vec::new(),
-                resolved_addresses,
+                DialContext {
+                    target_addresses: resolved_addresses,
+                    probe_resolver,
+                },
             )
             .await;
         self.metrics.observe_outbound_connect(started.elapsed());
@@ -904,10 +933,10 @@ impl PolicyEngine {
         target_host: &'a str,
         target_port: u16,
         chain: Vec<String>,
-        resolved_addresses: ResolvedAddresses,
+        dial_context: DialContext,
     ) -> HttpDialFuture<'a> {
         Box::pin(async move {
-            self.dial_http_inner_impl(policy, target_host, target_port, chain, resolved_addresses)
+            self.dial_http_inner_impl(policy, target_host, target_port, chain, dial_context)
                 .await
         })
     }
@@ -918,7 +947,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         mut chain: Vec<String>,
-        resolved_addresses: ResolvedAddresses,
+        dial_context: DialContext,
     ) -> Result<HttpDial> {
         if chain.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
             bail!("policy group nesting too deep at `{policy}`");
@@ -935,14 +964,7 @@ impl PolicyEngine {
 
         if let Some(leaf) = self.table.find_leaf(policy).cloned() {
             return self
-                .dial_http_leaf(
-                    policy,
-                    &leaf,
-                    target_host,
-                    target_port,
-                    chain,
-                    resolved_addresses,
-                )
+                .dial_http_leaf(policy, &leaf, target_host, target_port, chain, dial_context)
                 .await;
         }
 
@@ -954,7 +976,7 @@ impl PolicyEngine {
         if let Some(member) = self.manual_override(&group).await {
             debug!(group = %group.name, %member, "automatic group manual override");
             return self
-                .dial_http_inner(&member, target_host, target_port, chain, resolved_addresses)
+                .dial_http_inner(&member, target_host, target_port, chain, dial_context)
                 .await
                 .with_context(|| {
                     format!("policy group `{}` manual override `{member}`", group.name)
@@ -963,7 +985,7 @@ impl PolicyEngine {
         match group.kind {
             GroupKind::Select | GroupKind::Other => {
                 let member = self.pick_select_or_heuristic(&group).await?;
-                self.dial_http_inner(&member, target_host, target_port, chain, resolved_addresses)
+                self.dial_http_inner(&member, target_host, target_port, chain, dial_context)
                     .await
                     .with_context(|| {
                         format!(
@@ -984,23 +1006,30 @@ impl PolicyEngine {
                             .unwrap_or(true)
                     };
                     if needs_probe {
-                        self.run_probes_parallel(&group).await;
+                        self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
+                            .await;
                     }
                 } else {
-                    self.kick_background_probes(&group);
+                    self.kick_background_probes(&group, dial_context.probe_resolver.clone());
                 }
-                self.dial_http_smart(&group, target_host, target_port, chain, resolved_addresses)
+                self.dial_http_smart(&group, target_host, target_port, chain, dial_context)
                     .await
             }
             GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance => {
-                let resolved = self.resolve_udp_leaf(policy, target_host).await?;
+                let resolved = self
+                    .resolve_udp_leaf_with_resolver(
+                        policy,
+                        target_host,
+                        dial_context.probe_resolver.clone(),
+                    )
+                    .await?;
                 self.dial_http_leaf(
                     &resolved.leaf_name,
                     &resolved.leaf,
                     target_host,
                     target_port,
                     chain,
-                    resolved_addresses,
+                    dial_context,
                 )
                 .await
             }
@@ -1014,7 +1043,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         mut chain: Vec<String>,
-        resolved_addresses: ResolvedAddresses,
+        dial_context: DialContext,
     ) -> Result<HttpDial> {
         if !chain
             .last()
@@ -1047,7 +1076,7 @@ impl PolicyEngine {
                         server,
                         *port,
                         chain.clone(),
-                        ResolvedAddresses::Unresolved,
+                        DialContext::unresolved(dial_context.probe_resolver.clone()),
                     )
                     .await
                     .with_context(|| {
@@ -1083,7 +1112,7 @@ impl PolicyEngine {
                 target_host,
                 target_port,
                 chain,
-                resolved_addresses,
+                dial_context,
             )
             .await?;
         Ok(HttpDial {
@@ -1106,7 +1135,7 @@ impl PolicyEngine {
             target_host,
             target_port,
             chain,
-            ResolvedAddresses::Unresolved,
+            DialContext::unresolved(None),
         )
         .await
     }
@@ -1114,12 +1143,24 @@ impl PolicyEngine {
     /// Resolve a policy group to the concrete leaf a datagram session should
     /// use. Returning the leaf name lets callers replace an existing session
     /// when a manual selection or health-based winner changes.
+    #[cfg(test)]
     pub(crate) async fn resolve_udp_leaf(
         self: &Arc<Self>,
         policy: &str,
         target_host: &str,
     ) -> Result<ResolvedUdpLeaf> {
-        self.resolve_udp_leaf_inner(policy, target_host, 0).await
+        self.resolve_udp_leaf_with_resolver(policy, target_host, None)
+            .await
+    }
+
+    pub(crate) async fn resolve_udp_leaf_with_resolver(
+        self: &Arc<Self>,
+        policy: &str,
+        target_host: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<ResolvedUdpLeaf> {
+        self.resolve_udp_leaf_inner(policy, target_host, 0, resolver)
+            .await
     }
 
     fn resolve_udp_leaf_inner<'a>(
@@ -1127,6 +1168,7 @@ impl PolicyEngine {
         policy: &'a str,
         target_host: &'a str,
         depth: u8,
+        resolver: Option<Arc<DnsResolver>>,
     ) -> UdpLeafFuture<'a> {
         Box::pin(async move {
             if depth >= MAX_POLICY_CHAIN_HOPS {
@@ -1153,7 +1195,7 @@ impl PolicyEngine {
                         self.pick_select_or_heuristic(&group).await?
                     }
                     GroupKind::Fallback => {
-                        self.kick_background_probes(&group);
+                        self.kick_background_probes(&group, resolver.clone());
                         self.fallback_order(&group)
                             .await
                             .into_iter()
@@ -1173,10 +1215,10 @@ impl PolicyEngine {
                                     .unwrap_or(true)
                             };
                             if needs_probe {
-                                self.run_probes_parallel(&group).await;
+                                self.run_probes_parallel(&group, resolver.clone()).await;
                             }
                         } else {
-                            self.kick_background_probes(&group);
+                            self.kick_background_probes(&group, resolver.clone());
                         }
                         self.url_test_dial_order(&group)
                             .await
@@ -1187,12 +1229,12 @@ impl PolicyEngine {
                             })?
                     }
                     GroupKind::LoadBalance => {
-                        self.kick_background_probes(&group);
+                        self.kick_background_probes(&group, resolver.clone());
                         self.pick_load_balance(&group, target_host).await?
                     }
                     GroupKind::Smart => {
                         self.prepare_smart_group(&group).await;
-                        self.kick_background_probes(&group);
+                        self.kick_background_probes(&group, resolver.clone());
                         self.smart_dial_order(&group, target_host, "UDP")
                             .await
                             .into_iter()
@@ -1205,7 +1247,7 @@ impl PolicyEngine {
             };
 
             let mut resolved = self
-                .resolve_udp_leaf_inner(&member, target_host, depth + 1)
+                .resolve_udp_leaf_inner(&member, target_host, depth + 1, resolver)
                 .await
                 .with_context(|| format!("udp group `{}` member `{member}`", group.name))?;
             if group.kind == GroupKind::Smart {
@@ -1222,7 +1264,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         chain: Vec<String>,
-        resolved_addresses: ResolvedAddresses,
+        dial_context: DialContext,
     ) -> Result<AnyStream> {
         if let Some(underlying) = &leaf.underlying {
             let server = match &leaf.outbound {
@@ -1295,7 +1337,7 @@ impl PolicyEngine {
                                 server,
                                 *port,
                                 chain.clone(),
-                                ResolvedAddresses::Unresolved,
+                                DialContext::unresolved(dial_context.probe_resolver.clone()),
                             )
                             .await
                             .with_context(|| {
@@ -1330,7 +1372,13 @@ impl PolicyEngine {
                 "dial via underlying-proxy"
             );
             let transport = self
-                .dial_inner(und, srv, port, chain.clone(), ResolvedAddresses::Unresolved)
+                .dial_inner(
+                    und,
+                    srv,
+                    port,
+                    chain.clone(),
+                    DialContext::unresolved(dial_context.probe_resolver.clone()),
+                )
                 .await
                 .with_context(|| format!("underlying-proxy `{und}` to {srv}:{port}"))?;
             let route_chain = transport
@@ -1348,7 +1396,7 @@ impl PolicyEngine {
                 target_host,
                 target_port,
                 self.dial_opts,
-                resolved_addresses,
+                dial_context.target_addresses,
             )
             .await,
             policy,
@@ -1362,12 +1410,12 @@ impl PolicyEngine {
         target_host: &'a str,
         target_port: u16,
         chain: Vec<String>,
-        resolved_addresses: ResolvedAddresses,
+        dial_context: DialContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AnyStream>> + Send + 'a>> {
         let engine = Arc::clone(self);
         Box::pin(async move {
             engine
-                .dial_inner_impl(policy, target_host, target_port, chain, resolved_addresses)
+                .dial_inner_impl(policy, target_host, target_port, chain, dial_context)
                 .await
         })
     }
@@ -1378,7 +1426,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         mut chain: Vec<String>,
-        resolved_addresses: ResolvedAddresses,
+        dial_context: DialContext,
     ) -> Result<AnyStream> {
         if chain.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
             bail!("policy group nesting too deep at `{policy}`");
@@ -1396,14 +1444,7 @@ impl PolicyEngine {
         if let Some(leaf) = self.table.find_leaf(policy) {
             let leaf = leaf.clone();
             return self
-                .dial_leaf(
-                    policy,
-                    &leaf,
-                    target_host,
-                    target_port,
-                    chain,
-                    resolved_addresses,
-                )
+                .dial_leaf(policy, &leaf, target_host, target_port, chain, dial_context)
                 .await
                 .with_context(|| format!("dial leaf `{policy}` -> {target_host}:{target_port}"));
         }
@@ -1415,7 +1456,7 @@ impl PolicyEngine {
         if let Some(member) = self.manual_override(&group).await {
             debug!(group = %group.name, %member, "automatic group manual override");
             return self
-                .dial_inner(&member, target_host, target_port, chain, resolved_addresses)
+                .dial_inner(&member, target_host, target_port, chain, dial_context)
                 .await
                 .with_context(|| {
                     format!("policy group `{}` manual override `{member}`", group.name)
@@ -1431,7 +1472,7 @@ impl PolicyEngine {
                     .await
                     .with_context(|| format!("selection group `{}`", group.name))?;
                 debug!(group = %group.name, %member, "selection group member");
-                self.dial_inner(&member, target_host, target_port, chain, resolved_addresses)
+                self.dial_inner(&member, target_host, target_port, chain, dial_context)
                     .await
                     .with_context(|| {
                         format!(
@@ -1442,7 +1483,7 @@ impl PolicyEngine {
             }
             GroupKind::Fallback => {
                 // Do not block on health probes — try members immediately.
-                self.kick_background_probes(&group);
+                self.kick_background_probes(&group, dial_context.probe_resolver.clone());
                 let order = self.fallback_order(&group).await;
                 let mut last_err = None;
                 for member in order {
@@ -1452,7 +1493,7 @@ impl PolicyEngine {
                             target_host,
                             target_port,
                             chain.clone(),
-                            resolved_addresses.clone(),
+                            dial_context.clone(),
                         )
                         .await
                     {
@@ -1481,11 +1522,12 @@ impl PolicyEngine {
                             .unwrap_or(true)
                     };
                     if need {
-                        self.run_probes_parallel(&group).await;
+                        self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
+                            .await;
                     }
                 } else {
                     // Default Surge-like: dial immediately, probe in background.
-                    self.kick_background_probes(&group);
+                    self.kick_background_probes(&group, dial_context.probe_resolver.clone());
                 }
                 let order = self.url_test_dial_order(&group).await;
                 debug!(group = %group.name, ?order, "url-test dial order");
@@ -1497,7 +1539,7 @@ impl PolicyEngine {
                             target_host,
                             target_port,
                             chain.clone(),
-                            resolved_addresses.clone(),
+                            dial_context.clone(),
                         )
                         .await
                     {
@@ -1517,7 +1559,7 @@ impl PolicyEngine {
                     .with_context(|| format!("url-test group `{}`", group.name))
             }
             GroupKind::LoadBalance => {
-                self.kick_background_probes(&group);
+                self.kick_background_probes(&group, dial_context.probe_resolver.clone());
                 let member = self
                     .pick_load_balance(&group, target_host)
                     .await
@@ -1529,7 +1571,7 @@ impl PolicyEngine {
                         target_host,
                         target_port,
                         chain.clone(),
-                        resolved_addresses.clone(),
+                        dial_context.clone(),
                     )
                     .await
                 {
@@ -1546,7 +1588,7 @@ impl PolicyEngine {
                                     target_host,
                                     target_port,
                                     chain.clone(),
-                                    resolved_addresses.clone(),
+                                    dial_context.clone(),
                                 )
                                 .await
                             {
@@ -1569,12 +1611,13 @@ impl PolicyEngine {
                             .unwrap_or(true)
                     };
                     if needs_probe {
-                        self.run_probes_parallel(&group).await;
+                        self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
+                            .await;
                     }
                 } else {
-                    self.kick_background_probes(&group);
+                    self.kick_background_probes(&group, dial_context.probe_resolver.clone());
                 }
-                self.dial_smart(&group, target_host, target_port, chain, resolved_addresses)
+                self.dial_smart(&group, target_host, target_port, chain, dial_context)
                     .await
             }
         }
@@ -1778,7 +1821,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         chain: Vec<String>,
-        resolved_addresses: ResolvedAddresses,
+        dial_context: DialContext,
     ) -> Result<AnyStream> {
         use tokio::task::JoinSet;
 
@@ -1797,7 +1840,7 @@ impl PolicyEngine {
             target_port,
             chain.clone(),
             group.timeout,
-            resolved_addresses.clone(),
+            dial_context.clone(),
         );
         let delay = tokio::time::sleep(backup_delay);
         tokio::pin!(delay);
@@ -1850,7 +1893,7 @@ impl PolicyEngine {
                                     target_port,
                                     chain.clone(),
                                     group.timeout,
-                                    resolved_addresses.clone(),
+                                    dial_context.clone(),
                                 );
                             }
                         }
@@ -1868,7 +1911,7 @@ impl PolicyEngine {
                             target_port,
                             chain.clone(),
                             group.timeout,
-                            resolved_addresses.clone(),
+                            dial_context.clone(),
                         );
                     }
                 }
@@ -1884,7 +1927,7 @@ impl PolicyEngine {
                         target_port,
                         chain.clone(),
                         group.timeout,
-                        resolved_addresses.clone(),
+                        dial_context.clone(),
                     );
                 } else {
                     return Err(last_error
@@ -1901,7 +1944,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         chain: Vec<String>,
-        resolved_addresses: ResolvedAddresses,
+        dial_context: DialContext,
     ) -> Result<HttpDial> {
         use tokio::task::JoinSet;
 
@@ -1920,7 +1963,7 @@ impl PolicyEngine {
             target_port,
             chain.clone(),
             group.timeout,
-            resolved_addresses.clone(),
+            dial_context.clone(),
         );
         let delay = tokio::time::sleep(backup_delay);
         tokio::pin!(delay);
@@ -1968,7 +2011,7 @@ impl PolicyEngine {
                                     target_port,
                                     chain.clone(),
                                     group.timeout,
-                                    resolved_addresses.clone(),
+                                    dial_context.clone(),
                                 );
                             }
                         }
@@ -1985,7 +2028,7 @@ impl PolicyEngine {
                             target_port,
                             chain.clone(),
                             group.timeout,
-                            resolved_addresses.clone(),
+                            dial_context.clone(),
                         );
                     }
                 }
@@ -2001,7 +2044,7 @@ impl PolicyEngine {
                         target_port,
                         chain.clone(),
                         group.timeout,
-                        resolved_addresses.clone(),
+                        dial_context.clone(),
                     );
                 } else {
                     return Err(last_error
@@ -2313,7 +2356,11 @@ impl PolicyEngine {
 
     /// Fire-and-forget health probes (parallel, capped). Never blocks dial path
     /// unless `evaluate_before_use` is set (caller awaits `run_probes_parallel`).
-    fn kick_background_probes(self: &Arc<Self>, group: &GroupDef) {
+    fn kick_background_probes(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        resolver: Option<Arc<DnsResolver>>,
+    ) {
         if group.evaluate_before_use {
             return; // handled synchronously on dial path
         }
@@ -2333,11 +2380,15 @@ impl PolicyEngine {
         let engine = Arc::clone(self);
         let group = group.clone();
         tokio::spawn(async move {
-            engine.run_probes_parallel(&group).await;
+            engine.run_probes_parallel(&group, resolver).await;
         });
     }
 
-    async fn run_probes_parallel(self: &Arc<Self>, group: &GroupDef) {
+    async fn run_probes_parallel(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        resolver: Option<Arc<DnsResolver>>,
+    ) {
         use tokio::task::JoinSet;
         let mut set = JoinSet::new();
         const MAX_INFLIGHT: usize = 4;
@@ -2352,8 +2403,9 @@ impl PolicyEngine {
             if let Some(m) = iter.next() {
                 let eng = Arc::clone(self);
                 let g = group.clone();
+                let resolver = resolver.clone();
                 set.spawn(async move {
-                    let _ = eng.probe_member(&g, &m).await;
+                    let _ = eng.probe_member(&g, &m, resolver).await;
                 });
             }
         }
@@ -2361,8 +2413,9 @@ impl PolicyEngine {
             if let Some(m) = iter.next() {
                 let eng = Arc::clone(self);
                 let g = group.clone();
+                let resolver = resolver.clone();
                 set.spawn(async move {
-                    let _ = eng.probe_member(&g, &m).await;
+                    let _ = eng.probe_member(&g, &m, resolver).await;
                 });
             }
         }
@@ -2376,14 +2429,24 @@ impl PolicyEngine {
         }
     }
 
-    async fn probe_member(self: &Arc<Self>, group: &GroupDef, member: &str) -> Result<u64> {
+    async fn probe_member(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        member: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<u64> {
         let started = Instant::now();
-        let result = self.probe_member_inner(group, member).await;
+        let result = self.probe_member_inner(group, member, resolver).await;
         self.metrics.observe_group_probe(started.elapsed());
         result
     }
 
-    async fn probe_member_inner(self: &Arc<Self>, group: &GroupDef, member: &str) -> Result<u64> {
+    async fn probe_member_inner(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        member: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<u64> {
         let leaf = match self.resolve_to_leaf(member, 0) {
             Ok(o) => o,
             Err(e) => {
@@ -2399,7 +2462,7 @@ impl PolicyEngine {
         let test_url = probe_test_url(&leaf, group, &self.table.proxy_test_url);
         let to = probe_timeout(&leaf, group, self.table.test_timeout);
         let start = Instant::now();
-        let result = timeout(to, probe_policy(self, member, test_url)).await;
+        let result = timeout(to, probe_policy(self, member, test_url, resolver)).await;
         match result {
             Ok(Ok(())) => {
                 let rtt = start.elapsed().as_millis() as u64;
@@ -2508,7 +2571,7 @@ fn spawn_smart_dial(
     target_port: u16,
     chain: Vec<String>,
     attempt_timeout: Duration,
-    resolved_addresses: ResolvedAddresses,
+    dial_context: DialContext,
 ) {
     let engine = Arc::clone(engine);
     let target_host = target_host.to_string();
@@ -2516,13 +2579,7 @@ fn spawn_smart_dial(
         let started = Instant::now();
         let result = timeout(
             attempt_timeout,
-            engine.dial_inner(
-                &member,
-                &target_host,
-                target_port,
-                chain,
-                resolved_addresses,
-            ),
+            engine.dial_inner(&member, &target_host, target_port, chain, dial_context),
         )
         .await
         .map_err(|_| anyhow::anyhow!("smart connector timed out after {attempt_timeout:?}"))
@@ -2540,7 +2597,7 @@ fn spawn_smart_http_dial(
     target_port: u16,
     chain: Vec<String>,
     attempt_timeout: Duration,
-    resolved_addresses: ResolvedAddresses,
+    dial_context: DialContext,
 ) {
     let engine = Arc::clone(engine);
     let target_host = target_host.to_string();
@@ -2555,7 +2612,7 @@ fn spawn_smart_http_dial(
                     &target_host,
                     target_port,
                     chain,
-                    resolved_addresses,
+                    dial_context,
                 ),
             )
             .await
@@ -2711,12 +2768,13 @@ fn spawn_group_probe(
     group: &GroupDef,
     index: usize,
     member: String,
+    resolver: Option<Arc<DnsResolver>>,
 ) {
     let engine = Arc::clone(engine);
     let group = group.clone();
     probes.spawn(async move {
         let started = Instant::now();
-        let outcome = engine.probe_member(&group, &member).await;
+        let outcome = engine.probe_member(&group, &member, resolver).await;
         let result = match outcome {
             Ok(latency_ms) => GroupProbeResult {
                 member,
@@ -2777,19 +2835,28 @@ fn fnv_hash(s: &str) -> u64 {
 /// Probe through the same policy resolution path as real traffic, including
 /// nested groups and `underlying-proxy`. A direct HTTP proxy keeps its native
 /// absolute-form request behavior for plain HTTP test URLs.
-async fn probe_policy(engine: &Arc<PolicyEngine>, policy: &str, test_url: &str) -> Result<()> {
+async fn probe_policy(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    test_url: &str,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<()> {
     let (host, port, path, is_https_url) = parse_http_url_ex(test_url)?;
+    let resolved_addresses = resolver.clone().map_or_else(
+        || ResolvedAddresses::Unresolved,
+        ResolvedAddresses::deferred,
+    );
     let (mut stream, forward) = if is_https_url {
         (
             engine
-                .dial(policy, &host, port)
+                .dial_with_resolution(policy, &host, port, resolved_addresses, resolver.clone())
                 .await
                 .with_context(|| format!("probe policy `{policy}`"))?,
             None,
         )
     } else {
         let dial = engine
-            .dial_http(policy, &host, port)
+            .dial_http_with_resolution(policy, &host, port, resolved_addresses, resolver)
             .await
             .with_context(|| format!("probe policy `{policy}`"))?;
         (dial.stream, dial.forward)
@@ -3493,7 +3560,7 @@ G = url-test, Leaf, timeout=1
 "#
         ));
 
-        let results = engine.test_group("G", Some("Leaf")).await.unwrap();
+        let results = engine.test_group("G", Some("Leaf"), None).await.unwrap();
         mock_proxy.abort();
         assert_eq!(results.len(), 1);
         assert!(!results[0].ok);
@@ -3501,6 +3568,90 @@ G = url-test, Leaf, timeout=1
         assert!(error.contains("underlying-proxy"));
         assert!(error.contains("rejected by policy"));
         assert_eq!(engine.metrics.latency_snapshot().group_probe.count, 1);
+    }
+
+    #[tokio::test]
+    async fn direct_group_probe_does_not_fall_back_after_configured_dns_failure() {
+        let trap = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let trap_port = trap.local_addr().unwrap().port();
+        let engine = engine_from_profile(&format!(
+            r#"
+[General]
+proxy-test-url = http://localhost:{trap_port}/probe
+test-timeout = 0.2
+[Proxy Group]
+G = url-test, DIRECT
+"#
+        ));
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+
+        let results = engine
+            .test_group("G", Some("DIRECT"), Some(resolver))
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].ok);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), trap.accept())
+                .await
+                .is_err(),
+            "DIRECT probe fell back to the system localhost mapping"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_group_probe_keeps_target_hostname_for_remote_resolution() {
+        let proxy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn(async move {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0u8; 256];
+                let length = stream.read(&mut chunk).await.unwrap();
+                assert!(length > 0, "probe closed before request headers");
+                request.extend_from_slice(&chunk[..length]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(
+                request.starts_with(b"HEAD http://localhost:9/probe HTTP/1.1\r\n"),
+                "{}",
+                String::from_utf8_lossy(&request)
+            );
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Leaf = http, 127.0.0.1, {proxy_port}, test-url=http://localhost:9/probe
+[Proxy Group]
+G = url-test, Leaf, timeout=1
+"#
+        ));
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+
+        let results = engine
+            .test_group("G", Some("Leaf"), Some(resolver))
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].ok, "{:?}", results[0].error);
+        proxy_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -3522,7 +3673,7 @@ G = url-test, Leaf
 "#
         ));
 
-        let results = engine.test_group("G", Some("Leaf")).await.unwrap();
+        let results = engine.test_group("G", Some("Leaf"), None).await.unwrap();
         stalled_proxy.abort();
         assert_eq!(results.len(), 1);
         assert!(!results[0].ok);

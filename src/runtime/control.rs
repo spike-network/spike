@@ -248,8 +248,13 @@ impl ControlPlane {
         member: Option<&str>,
     ) -> Result<crate::runtime::ControlGroupTestTask> {
         let snap = self.state.load_full();
-        self.group_tests
-            .start(Arc::clone(&snap.engine), snap.revision, group, member)
+        self.group_tests.start(
+            Arc::clone(&snap.engine),
+            Arc::clone(&snap.dns),
+            snap.revision,
+            group,
+            member,
+        )
     }
 
     pub fn group_test_task(&self, id: u64) -> Option<crate::runtime::ControlGroupTestTask> {
@@ -679,7 +684,10 @@ impl ControlPlane {
             .find_group(group)
             .with_context(|| format!("unknown group `{group}`"))?;
         let group = definition.name.clone();
-        let results = snap.engine.test_group(&group, member).await?;
+        let results = snap
+            .engine
+            .test_group(&group, member, Some(Arc::clone(&snap.dns)))
+            .await?;
         let results: Vec<_> = results
             .into_iter()
             .map(|result| crate::runtime::ControlGroupTestResult {

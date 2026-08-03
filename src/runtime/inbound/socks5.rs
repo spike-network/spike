@@ -89,6 +89,7 @@ where
                     &host,
                     port,
                     route.resolved_addresses,
+                    Some(Arc::clone(&ctx.dns)),
                 ))
                 .await
             {

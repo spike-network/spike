@@ -1152,6 +1152,7 @@ where
                     &host,
                     destination.port(),
                     route.resolved_addresses,
+                    Some(Arc::clone(&dns)),
                 )
                 .await?;
             inbound::log_outbound_connected(&remote);

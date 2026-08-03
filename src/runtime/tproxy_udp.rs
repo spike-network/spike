@@ -370,7 +370,7 @@ async fn handle_datagram(
     let group = group_for_policy(&snapshot.engine, &route.policy);
     let resolved = snapshot
         .engine
-        .resolve_udp_leaf(&route.policy, &host)
+        .resolve_udp_leaf_with_resolver(&route.policy, &host, Some(Arc::clone(&snapshot.dns)))
         .await?;
     let session_route = SessionRouteState {
         identity: SessionRouteIdentity {
