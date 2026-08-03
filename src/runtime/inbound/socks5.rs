@@ -84,7 +84,12 @@ where
             info!(%peer, %host, port, %policy_name, id = cid, "SOCKS5 CONNECT");
 
             match connection
-                .run(engine.dial_with_ip(&policy_name, &host, port, route.ip))
+                .run(engine.dial_with_resolution(
+                    &policy_name,
+                    &host,
+                    port,
+                    route.resolved_addresses,
+                ))
                 .await
             {
                 Ok(remote) => {

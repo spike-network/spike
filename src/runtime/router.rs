@@ -11,6 +11,7 @@ use crate::profile::{
 use crate::profile::{ParsedRule, parse_rule_line, split_rule_csv};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
+use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Result, bail};
 use regex::Regex;
@@ -56,6 +57,10 @@ pub struct MatchDetail {
     pub rule_type: String,
     pub rule_value: Option<String>,
     pub resolved_ip: Option<String>,
+    /// Full authoritative result used internally by DIRECT dialing. The
+    /// public control schema retains `resolved_ip` for compatibility.
+    #[serde(skip)]
+    pub(crate) resolved_addresses: ResolvedAddresses,
 }
 
 #[derive(Debug, Clone)]
@@ -1196,6 +1201,10 @@ impl Router {
         if meta.ip.is_none() {
             meta.ip = host_cmp.parse().ok();
         }
+        let mut resolved_addresses = meta.ip.map_or_else(
+            || ResolvedAddresses::Unresolved,
+            |ip| ResolvedAddresses::resolved([ip]),
+        );
 
         // Resolve lazily: only when a rule that needs a resolved IP is reached
         // and no earlier rule matched, so domain-rule hits skip DNS entirely.
@@ -1204,10 +1213,12 @@ impl Router {
             if !resolve_attempted && rule_needs_resolve(&compiled.matcher) {
                 resolve_attempted = true;
                 if let Some(dns) = dns {
-                    match dns.resolve_one(&host_cmp).await {
-                        Some(ip) => meta.ip = Some(ip),
-                        None => meta.dns_failed = true,
+                    let addresses = dns.resolve(&host_cmp).await;
+                    meta.ip = addresses.first().copied();
+                    if addresses.is_empty() {
+                        meta.dns_failed = true;
                     }
+                    resolved_addresses = ResolvedAddresses::resolved(addresses);
                 }
             }
             let ctx = MatchCtx {
@@ -1217,11 +1228,12 @@ impl Router {
                 ip: meta.ip,
                 host: &host_cmp,
             };
-            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled) {
-                return detail;
+            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
+                return self.retain_compatible_addresses(meta, geoip, detail, resolved_addresses);
             }
         }
-        Self::default_detail(meta.ip)
+        let detail = Self::default_detail(meta.ip, resolved_addresses.clone());
+        self.retain_compatible_addresses(meta, geoip, detail, resolved_addresses)
     }
 
     /// Full match with pre-built meta (preferred by inbound).
@@ -1249,6 +1261,10 @@ impl Router {
     fn match_detail(&self, meta: &RequestMeta, geoip: Option<&GeoDb>) -> MatchDetail {
         let host_cmp = normalize_host(&meta.host);
         let ip = meta.ip.or_else(|| host_cmp.parse().ok());
+        let resolved_addresses = ip.map_or_else(
+            || ResolvedAddresses::Unresolved,
+            |ip| ResolvedAddresses::resolved([ip]),
+        );
         let ctx = MatchCtx {
             meta,
             geoip,
@@ -1258,14 +1274,19 @@ impl Router {
         };
 
         for (idx, compiled) in self.rules.iter().enumerate() {
-            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled) {
+            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
                 return detail;
             }
         }
-        Self::default_detail(ip)
+        Self::default_detail(ip, resolved_addresses)
     }
 
-    fn eval_rule(ctx: &MatchCtx, idx: usize, compiled: &CompiledMatchRule) -> Option<MatchDetail> {
+    fn eval_rule(
+        ctx: &MatchCtx,
+        idx: usize,
+        compiled: &CompiledMatchRule,
+        resolved_addresses: &ResolvedAddresses,
+    ) -> Option<MatchDetail> {
         let rule = &compiled.matcher;
         if !ctx.rule(rule) {
             return None;
@@ -1299,17 +1320,47 @@ impl Router {
             rule_type: rule_type_name(rule).into(),
             rule_value: compiled.value.clone(),
             resolved_ip: ctx.ip.map(|i| i.to_string()),
+            resolved_addresses: resolved_addresses.clone(),
         })
     }
 
-    fn default_detail(ip: Option<IpAddr>) -> MatchDetail {
+    fn default_detail(ip: Option<IpAddr>, resolved_addresses: ResolvedAddresses) -> MatchDetail {
         MatchDetail {
             policy: "DIRECT".into(),
             rule_index: None,
             rule_type: "DEFAULT".into(),
             rule_value: None,
             resolved_ip: ip.map(|i| i.to_string()),
+            resolved_addresses,
         }
+    }
+
+    fn retain_compatible_addresses(
+        &self,
+        meta: &RequestMeta,
+        geoip: Option<&GeoDb>,
+        mut detail: MatchDetail,
+        resolved_addresses: ResolvedAddresses,
+    ) -> MatchDetail {
+        let Some(addresses) = resolved_addresses.addresses() else {
+            detail.resolved_addresses = resolved_addresses;
+            return detail;
+        };
+        if addresses.len() <= 1 {
+            detail.resolved_addresses = resolved_addresses;
+            return detail;
+        }
+
+        // An IP rule can choose a different policy for another address in the
+        // same DNS response. Only candidates whose complete route resolves to
+        // the selected policy may race at the DIRECT leaf.
+        let compatible = addresses.iter().copied().filter(|address| {
+            let mut candidate = meta.clone();
+            candidate.ip = Some(*address);
+            self.match_detail(&candidate, geoip).policy == detail.policy
+        });
+        detail.resolved_addresses = ResolvedAddresses::resolved(compatible);
+        detail
     }
 }
 
@@ -1401,7 +1452,7 @@ FINAL,DIRECT
         };
         config.static_hosts.insert(
             "router.example".into(),
-            vec!["192.168.50.1".parse().unwrap()],
+            vec!["192.168.50.1".parse().unwrap(), "10.0.0.2".parse().unwrap()],
         );
         let dns = DnsResolver::new(config);
 
@@ -1419,6 +1470,10 @@ FINAL,DIRECT
         assert_eq!(resolved.policy, "PRIVATE");
         assert_eq!(resolved.rule_type, "IP-CIDR");
         assert_eq!(resolved.resolved_ip.as_deref(), Some("192.168.50.1"));
+        assert_eq!(
+            resolved.resolved_addresses.addresses(),
+            Some(["192.168.50.1".parse().unwrap(), "10.0.0.2".parse().unwrap(),].as_slice())
+        );
 
         let not_resolved = router("[Rule]\nRULE-SET,LAN,PRIVATE,no-resolve\nFINAL,PROXY\n")
             .match_meta_async(
@@ -1433,6 +1488,60 @@ FINAL,DIRECT
             .await;
         assert_eq!(not_resolved.policy, "PROXY");
         assert_eq!(not_resolved.resolved_ip, None);
+        assert!(not_resolved.resolved_addresses.is_unresolved());
+    }
+
+    #[tokio::test]
+    async fn failed_configured_resolution_is_not_unresolved() {
+        let dns = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let detail = router("[Rule]\nIP-CIDR,10.0.0.0/8,DIRECT\nFINAL,PROXY,dns-failed\n")
+            .match_meta_async(
+                RequestMeta {
+                    host: "must-not-leak.invalid".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                Some(dns.as_ref()),
+                None,
+            )
+            .await;
+
+        assert_eq!(detail.policy, "PROXY");
+        assert_eq!(detail.resolved_addresses.addresses(), Some([].as_slice()));
+    }
+
+    #[tokio::test]
+    async fn carried_addresses_cannot_change_the_selected_ip_policy() {
+        let mut config = crate::runtime::dns::DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "mixed.example".into(),
+            vec!["10.0.0.1".parse().unwrap(), "192.0.2.1".parse().unwrap()],
+        );
+        let dns = DnsResolver::new(config);
+        let detail = router("[Rule]\nIP-CIDR,10.0.0.0/8,DIRECT\nFINAL,PROXY\n")
+            .match_meta_async(
+                RequestMeta {
+                    host: "mixed.example".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                Some(dns.as_ref()),
+                None,
+            )
+            .await;
+
+        assert_eq!(detail.policy, "DIRECT");
+        assert_eq!(
+            detail.resolved_addresses.addresses(),
+            Some(["10.0.0.1".parse().unwrap()].as_slice())
+        );
     }
 
     #[test]

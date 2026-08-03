@@ -117,7 +117,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             return Ok(());
         }
         match connection
-            .run(engine.dial_with_ip(&policy_name, &host, port, route.ip))
+            .run(engine.dial_with_resolution(&policy_name, &host, port, route.resolved_addresses))
             .await
         {
             Ok(remote) => {
@@ -223,7 +223,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         return Ok(());
     }
     match connection
-        .run(engine.dial_http(&policy_name, &host, port))
+        .run(engine.dial_http_with_resolution(&policy_name, &host, port, route.resolved_addresses))
         .await
     {
         Ok(dial) => {

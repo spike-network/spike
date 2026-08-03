@@ -10,6 +10,7 @@ use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::ConnectionActivityMarker;
 use crate::runtime::stream::AnyStream;
@@ -29,14 +30,15 @@ use tokio::time::Instant;
 pub(crate) struct ResolvedPolicy {
     pub policy: String,
     pub rule: String,
-    /// Destination IP resolved during rule matching, if any.
-    pub ip: Option<std::net::IpAddr>,
+    /// Complete resolution state from rule matching. `Resolved([])` means the
+    /// configured resolver failed and DIRECT must not retry through system DNS.
+    pub resolved_addresses: ResolvedAddresses,
 }
 
 pub(crate) async fn resolve_policy_meta(
     general: &GeneralSettings,
     router: &Router,
-    dns: &DnsResolver,
+    dns: &Arc<DnsResolver>,
     geoip: &GeoDb,
     meta: RequestMeta,
 ) -> ResolvedPolicy {
@@ -44,16 +46,21 @@ pub(crate) async fn resolve_policy_meta(
         return ResolvedPolicy {
             policy: p.to_string(),
             rule: "PRE-RULE".into(),
-            ip: None,
+            resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
         };
     }
     let detail = router.match_meta_async(meta, Some(dns), Some(geoip)).await;
+    let resolved_addresses = if detail.resolved_addresses.is_unresolved() {
+        ResolvedAddresses::deferred(Arc::clone(dns))
+    } else {
+        detail.resolved_addresses
+    };
     ResolvedPolicy {
         rule: match detail.rule_index {
             Some(index) => format!("{}#{index}", detail.rule_type),
             None => detail.rule_type,
         },
-        ip: detail.resolved_ip.as_deref().and_then(|s| s.parse().ok()),
+        resolved_addresses,
         policy: detail.policy,
     }
 }

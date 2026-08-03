@@ -651,10 +651,6 @@ impl DnsResolver {
         self.resolve_inner(host, /*allow_fake*/ false).await
     }
 
-    pub async fn resolve_one(&self, host: &str) -> Option<IpAddr> {
-        self.resolve(host).await.into_iter().next()
-    }
-
     /// Resolve for DNS hijack answers: may return fake-IP unless always-real-ip.
     pub async fn resolve_for_client(&self, host: &str, qtype: u16) -> Vec<IpAddr> {
         let host_l = normalize_name(host);

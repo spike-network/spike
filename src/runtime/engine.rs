@@ -1147,7 +1147,12 @@ where
     let result = connection
         .run(async {
             let remote = engine
-                .dial_with_ip(&policy_name, &host, destination.port(), route.ip)
+                .dial_with_resolution(
+                    &policy_name,
+                    &host,
+                    destination.port(),
+                    route.resolved_addresses,
+                )
                 .await?;
             inbound::log_outbound_connected(&remote);
             let client = inbound::ActivityStream::new(client, activity.clone());

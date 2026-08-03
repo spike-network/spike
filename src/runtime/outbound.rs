@@ -1,6 +1,7 @@
 //! Outbound connectors: DIRECT, REJECT, HTTP, SOCKS5, Shadowsocks, Trojan.
 
 use crate::runtime::anytls;
+use crate::runtime::dns::DnsResolver;
 use crate::runtime::hysteria2::{self, Hy2Config};
 use crate::runtime::port_hopping::PortHoppingConfig;
 use crate::runtime::proxy_headers;
@@ -13,6 +14,7 @@ use crate::runtime::udp_relay::PolicyDatagram;
 use crate::runtime::vmess::{self, VmessSecurity};
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, lookup_host};
@@ -38,24 +40,67 @@ impl Default for DialOptions {
     }
 }
 
-/// Connect to `host:port`, optionally filtering out IPv6 results.
-pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<TcpStream> {
-    tcp_connect_with_ip(host, port, opts, None).await
+/// Resolution state carried from routing to the final DIRECT leaf.
+///
+/// `Resolved([])` is intentionally distinct from `Unresolved`: the former
+/// means the configured resolver was consulted and failed, so DIRECT must not
+/// leak the hostname to the system resolver as a fallback.
+#[derive(Clone, Default)]
+pub(crate) enum ResolvedAddresses {
+    #[default]
+    Unresolved,
+    Deferred(Arc<DnsResolver>),
+    Resolved(Arc<[std::net::IpAddr]>),
 }
 
-/// Like [`tcp_connect`], but tries `resolved_ip` (from rule matching) first to
-/// avoid resolving the host a second time.
-pub(crate) async fn tcp_connect_with_ip(
+impl std::fmt::Debug for ResolvedAddresses {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unresolved => formatter.write_str("Unresolved"),
+            Self::Deferred(_) => formatter.write_str("Deferred(..)"),
+            Self::Resolved(addresses) => {
+                formatter.debug_tuple("Resolved").field(addresses).finish()
+            }
+        }
+    }
+}
+
+impl ResolvedAddresses {
+    pub(crate) fn resolved(addresses: impl IntoIterator<Item = std::net::IpAddr>) -> Self {
+        Self::Resolved(addresses.into_iter().collect::<Vec<_>>().into())
+    }
+
+    pub(crate) fn deferred(resolver: Arc<DnsResolver>) -> Self {
+        Self::Deferred(resolver)
+    }
+
+    pub(crate) fn is_unresolved(&self) -> bool {
+        matches!(self, Self::Unresolved)
+    }
+
+    pub(crate) fn addresses(&self) -> Option<&[std::net::IpAddr]> {
+        match self {
+            Self::Unresolved | Self::Deferred(_) => None,
+            Self::Resolved(addresses) => Some(addresses),
+        }
+    }
+}
+
+/// Connect to `host:port`, optionally filtering out IPv6 results.
+pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<TcpStream> {
+    tcp_connect_with_addresses(host, port, opts, ResolvedAddresses::Unresolved).await
+}
+
+/// Like [`tcp_connect`], with the explicit resolution state produced during
+/// rule matching or encrypted-DNS endpoint bootstrap.
+pub(crate) async fn tcp_connect_with_addresses(
     host: &str,
     port: u16,
     opts: DialOptions,
-    resolved_ip: Option<std::net::IpAddr>,
+    resolved: ResolvedAddresses,
 ) -> Result<TcpStream> {
-    let result = tokio::time::timeout(
-        opts.timeout,
-        tcp_connect_inner(host, port, opts, resolved_ip),
-    )
-    .await;
+    let result =
+        tokio::time::timeout(opts.timeout, tcp_connect_inner(host, port, opts, resolved)).await;
     match result {
         Ok(inner) => inner,
         Err(_) => bail!("connect {host}:{port} timed out after {:?}", opts.timeout),
@@ -66,36 +111,51 @@ async fn tcp_connect_inner(
     host: &str,
     port: u16,
     opts: DialOptions,
-    resolved_ip: Option<std::net::IpAddr>,
+    resolved: ResolvedAddresses,
 ) -> Result<TcpStream> {
-    if let Some(ip) = resolved_ip
-        && (opts.ipv6 || ip.is_ipv4())
-        && host.parse::<std::net::IpAddr>().is_err()
-    {
-        match TcpStream::connect(SocketAddr::new(ip, port)).await {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                return Ok(s);
+    let authoritative = match resolved {
+        ResolvedAddresses::Unresolved => None,
+        ResolvedAddresses::Deferred(resolver) => Some(resolver.resolve(host).await),
+        ResolvedAddresses::Resolved(addresses) => Some(addresses.to_vec()),
+    };
+    let candidates = match authoritative {
+        None => resolve_addresses(host, port, opts).await?,
+        Some(addresses) => {
+            let candidates = addresses
+                .into_iter()
+                .filter(|ip| opts.ipv6 || ip.is_ipv4())
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                bail!(
+                    "configured resolution returned no usable addresses for {host}:{port} (ipv6={})",
+                    opts.ipv6
+                );
             }
-            Err(e) => {
-                tracing::debug!(%host, %ip, error = %e, "pre-resolved dial failed; re-resolving")
+            candidates
+        }
+    };
+    connect_candidates(host, port, candidates).await
+}
+
+async fn connect_candidates(
+    host: &str,
+    port: u16,
+    candidates: Vec<SocketAddr>,
+) -> Result<TcpStream> {
+    let mut last_error = None;
+    for candidate in candidates {
+        match TcpStream::connect(candidate).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
             }
+            Err(error) => last_error = Some(error),
         }
     }
-    let candidates = resolve_addresses(host, port, opts).await?;
-    let mut last_err = None;
-    for addr in candidates {
-        match TcpStream::connect(addr).await {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                return Ok(s);
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err
-        .map(|e| e.into())
-        .unwrap_or_else(|| anyhow::anyhow!("connect {host}:{port} failed")))
+    Err(last_error
+        .map(Into::into)
+        .unwrap_or_else(|| anyhow::anyhow!("no usable addresses for {host}:{port}")))
 }
 
 pub(crate) async fn resolve_addresses(
@@ -401,7 +461,7 @@ pub async fn dial_with_transport(
     target_host: &str,
     target_port: u16,
     opts: DialOptions,
-    resolved_ip: Option<std::net::IpAddr>,
+    resolved: ResolvedAddresses,
 ) -> Result<AnyStream> {
     match outbound {
         Outbound::Reject => bail!("rejected by policy"),
@@ -410,7 +470,7 @@ pub async fn dial_with_transport(
                 // underlying on DIRECT is unusual; treat transport as already the target.
                 return Ok(t);
             }
-            let s = tcp_connect_with_ip(target_host, target_port, opts, resolved_ip)
+            let s = tcp_connect_with_addresses(target_host, target_port, opts, resolved)
                 .await
                 .with_context(|| format!("DIRECT connect {target_host}:{target_port}"))?;
             Ok(AnyStream::new(s))
@@ -1048,6 +1108,91 @@ fn base64_encode(input: &str) -> String {
 mod parse_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn resolved_addresses_do_not_fall_back_to_system_dns() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let opts = DialOptions {
+            ipv6: true,
+            timeout: Duration::from_secs(1),
+            ..DialOptions::default()
+        };
+
+        // `localhost` would reach the listener through the system resolver.
+        // The supplied IPv6 address intentionally has no listener; falling
+        // back to the IPv4 localhost mapping would therefore turn this
+        // expected error into a successful connection to another address.
+        tcp_connect_with_addresses(
+            "localhost",
+            port,
+            opts,
+            ResolvedAddresses::resolved(["::1".parse().unwrap()]),
+        )
+        .await
+        .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn empty_resolved_result_does_not_fall_back_to_system_dns() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let error = tcp_connect_with_addresses(
+            "localhost",
+            port,
+            DialOptions::default(),
+            ResolvedAddresses::resolved([]),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("no usable addresses"));
+    }
+
+    #[tokio::test]
+    async fn deferred_configured_resolution_fails_closed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+
+        let error = tcp_connect_with_addresses(
+            "localhost",
+            port,
+            DialOptions::default(),
+            ResolvedAddresses::deferred(resolver),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("no usable addresses"));
+    }
+
+    #[tokio::test]
+    async fn all_configured_resolution_candidates_are_usable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+        let stream = tcp_connect_with_addresses(
+            "does-not-resolve.invalid",
+            port,
+            DialOptions {
+                ipv6: true,
+                ..DialOptions::default()
+            },
+            ResolvedAddresses::resolved(["::1".parse().unwrap(), "127.0.0.1".parse().unwrap()]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stream.peer_addr().unwrap().ip().to_string(), "127.0.0.1");
+        accept.await.unwrap();
+    }
+
     async fn assert_chained_protocol_starts_with_tls(outbound: Outbound) {
         let (client, mut server) = tokio::io::duplex(16 * 1024);
         let dial = dial_with_transport(
@@ -1056,7 +1201,7 @@ mod parse_tests {
             "target.example",
             443,
             DialOptions::default(),
-            None,
+            ResolvedAddresses::Unresolved,
         );
         let inspect = async move {
             let mut record = [0u8; 3];
