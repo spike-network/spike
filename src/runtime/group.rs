@@ -291,6 +291,7 @@ fn smart_order(
     });
 
     let mut order = Vec::with_capacity(candidates.len());
+    let mut ordered_members = HashSet::with_capacity(candidates.len());
     let mut absolute_priority = candidates
         .iter()
         .filter(|candidate| !candidate.cooling && candidate.priority == 0.0)
@@ -302,7 +303,7 @@ fn smart_order(
             .then_with(|| left.member.cmp(&right.member))
     });
     for candidate in absolute_priority {
-        push_unique_member(&mut order, candidate.member);
+        push_unique_member(&mut order, &mut ordered_members, candidate.member);
     }
 
     if let Some(sticky) = sticky
@@ -311,7 +312,7 @@ fn smart_order(
                 && (!candidate.cooling && (candidate.score.is_none() || near_member(candidate)))
         })
     {
-        order.push(sticky);
+        push_unique_member(&mut order, &mut ordered_members, sticky);
     }
 
     let mut untested = candidates
@@ -354,7 +355,7 @@ fn smart_order(
         primary_pool.rotate_left(cursor as usize % length);
     }
     for candidate in untested.into_iter().chain(near) {
-        push_unique_member(&mut order, candidate.member);
+        push_unique_member(&mut order, &mut ordered_members, candidate.member);
     }
 
     candidates.sort_by(|left, right| {
@@ -368,7 +369,7 @@ fn smart_order(
             .then_with(|| left.member.cmp(&right.member))
     });
     for candidate in candidates {
-        push_unique_member(&mut order, candidate.member);
+        push_unique_member(&mut order, &mut ordered_members, candidate.member);
     }
     (order, advance_cursor)
 }
@@ -1474,7 +1475,6 @@ impl PolicyEngine {
                     })
             }
             GroupKind::Smart => {
-                self.prepare_smart_group(&group).await;
                 if group.evaluate_before_use {
                     self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
                         .await;
@@ -1827,7 +1827,6 @@ impl PolicyEngine {
                         self.pick_load_balance(&group, target_host).await?
                     }
                     GroupKind::Smart => {
-                        self.prepare_smart_group(&group).await;
                         self.kick_background_probes(&group, resolver.clone());
                         self.smart_dial_order(&group, target_host, "UDP")
                             .await
@@ -2194,7 +2193,6 @@ impl PolicyEngine {
                 }
             }
             GroupKind::Smart => {
-                self.prepare_smart_group(&group).await;
                 if group.evaluate_before_use {
                     self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
                         .await;
@@ -2204,16 +2202,6 @@ impl PolicyEngine {
                 self.dial_smart(&group, target_host, target_port, chain, dial_context)
                     .await
             }
-        }
-    }
-
-    async fn prepare_smart_group(&self, group: &GroupDef) {
-        let mut state = self.state.write().await;
-        for member in &group.members {
-            state
-                .health
-                .entry(health_key(&group.name, member))
-                .or_default();
         }
     }
 
@@ -3106,11 +3094,12 @@ fn spawn_smart_http_dial(
     });
 }
 
-fn push_unique_member(members: &mut Vec<String>, member: String) {
-    if !members
-        .iter()
-        .any(|existing| existing.eq_ignore_ascii_case(&member))
-    {
+fn push_unique_member(
+    members: &mut Vec<String>,
+    ordered_members: &mut HashSet<String>,
+    member: String,
+) {
+    if ordered_members.insert(policy_identity_key(&member)) {
         members.push(member);
     }
 }
@@ -4150,10 +4139,36 @@ Adaptive = smart, A, B, policy-priority="^B$:0"
 "#,
         );
         let group = engine.table().find_group("Adaptive").unwrap();
-        engine.prepare_smart_group(group).await;
+        assert!(engine.state.read().await.health.is_empty());
 
         let order = engine.smart_dial_order(group, "example.com", "TCP").await;
         assert_eq!(order.first().map(String::as_str), Some("B"));
+        assert!(engine.state.read().await.health.is_empty());
+    }
+
+    #[test]
+    fn smart_order_deduplicates_priority_and_sticky_members() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B, policy-priority="^B$:0"
+"#,
+        );
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let now = Instant::now();
+        let mut state = GroupRuntimeState::default();
+        state.insert_smart_site(
+            smart_site_key("Adaptive", "example.com", "TCP"),
+            smart_site_record("B", true, Some(5), now),
+        );
+
+        let order = smart_order(group, "example.com", "TCP", &state, now, 0).0;
+        assert_eq!(order.first().map(String::as_str), Some("B"));
+        assert_eq!(order.iter().filter(|member| *member == "B").count(), 1);
+        assert_eq!(order.len(), group.members.len());
     }
 
     #[test]

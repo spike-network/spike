@@ -414,8 +414,12 @@ fn validate_one_group(
                         });
                         continue;
                     };
-                    let valid_pattern =
-                        !pattern.trim().is_empty() && regex::Regex::new(pattern).is_ok();
+                    let pattern = pattern.trim();
+                    let valid_pattern = !pattern.is_empty()
+                        && regex::RegexBuilder::new(pattern)
+                            .case_insensitive(true)
+                            .build()
+                            .is_ok();
                     let valid_adjustment = adjustment
                         .trim()
                         .parse::<f64>()

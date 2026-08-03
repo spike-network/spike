@@ -8,6 +8,7 @@ use crate::runtime::remote_cache;
 use crate::runtime::ss::SsMethod;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +43,17 @@ impl GroupKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SmartPriorityRule {
     pub pattern: String,
     pub adjustment: f64,
+    matcher: Arc<regex::Regex>,
+}
+
+impl PartialEq for SmartPriorityRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern && self.adjustment == other.adjustment
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -81,12 +89,7 @@ impl GroupDef {
     pub fn smart_priority_adjustment(&self, member: &str) -> f64 {
         self.smart_priorities
             .iter()
-            .find(|rule| {
-                regex::RegexBuilder::new(&rule.pattern)
-                    .case_insensitive(true)
-                    .build()
-                    .is_ok_and(|pattern| pattern.is_match(member))
-            })
+            .find(|rule| rule.matcher.is_match(member))
             .map_or(1.0, |rule| rule.adjustment)
     }
 }
@@ -674,16 +677,17 @@ fn parse_smart_priorities(value: &str) -> Result<Vec<SmartPriorityRule>> {
                 .trim()
                 .parse::<f64>()
                 .with_context(|| format!("invalid policy-priority adjustment in `{rule}`"))?;
-            if pattern.is_empty()
-                || !adjustment.is_finite()
-                || adjustment < 0.0
-                || regex::Regex::new(pattern).is_err()
-            {
+            if pattern.is_empty() || !adjustment.is_finite() || adjustment < 0.0 {
                 bail!("invalid policy-priority rule `{rule}`");
             }
+            let matcher = regex::RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .build()
+                .map_err(|_| anyhow::anyhow!("invalid policy-priority rule `{rule}`"))?;
             Ok(SmartPriorityRule {
                 pattern: pattern.to_string(),
                 adjustment,
+                matcher: Arc::new(matcher),
             })
         })
         .collect()
@@ -1620,6 +1624,12 @@ Adaptive = smart, HK Premium, US Standard, policy-priority="^HK:0;Standard$:1.5"
         assert_eq!(group.smart_priority_adjustment("hk premium"), 0.0);
         assert_eq!(group.smart_priority_adjustment("US STANDARD"), 1.5);
         assert_eq!(group.smart_priority_adjustment("other"), 1.0);
+
+        let cloned = group.smart_priorities[0].clone();
+        assert!(Arc::ptr_eq(
+            &group.smart_priorities[0].matcher,
+            &cloned.matcher
+        ));
     }
 
     #[test]
