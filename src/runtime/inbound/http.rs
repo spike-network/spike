@@ -899,7 +899,8 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; 8192];
+    // 32KiB: fewer syscalls/wakeups per byte on high-throughput streams.
+    let mut buf = vec![0u8; 32 * 1024];
     loop {
         let n = read.read(&mut buf).await?;
         if n == 0 {
