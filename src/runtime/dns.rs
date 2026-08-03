@@ -878,7 +878,7 @@ impl DnsResolver {
         let started = Instant::now();
         if ips.is_empty() {
             if self.cfg.read_etc_hosts {
-                ips.extend(lookup_etc_hosts(&host));
+                ips.extend(lookup_etc_hosts(&host).await);
                 if !ips.is_empty() {
                     source = "etc-hosts";
                 }
@@ -1238,7 +1238,7 @@ impl DnsResolver {
             return Some(ip);
         }
         if self.cfg.read_etc_hosts
-            && let Some(ip) = first_usable_ip(lookup_etc_hosts(&host), self.cfg.ipv6)
+            && let Some(ip) = first_usable_ip(lookup_etc_hosts(&host).await, self.cfg.ipv6)
         {
             return Some(ip);
         }
@@ -2083,8 +2083,8 @@ fn record_dns_step(
     });
 }
 
-fn lookup_etc_hosts(host: &str) -> Vec<IpAddr> {
-    crate::runtime::etc_hosts::lookup(host)
+async fn lookup_etc_hosts(host: &str) -> Vec<IpAddr> {
+    crate::runtime::etc_hosts::lookup(host).await
 }
 
 async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Vec<IpAddr>> {

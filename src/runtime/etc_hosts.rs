@@ -3,14 +3,17 @@
 //! The file is parsed at most once per recheck interval. Periodic reads avoid
 //! indefinitely stale entries when an editor atomically replaces the file or
 //! preserves its timestamp, while hot paths still avoid filesystem access.
-//! Refresh I/O is single-flight and happens outside the cache lock; transient
+//! Refresh I/O is single-flight and happens on Tokio's blocking pool; transient
 //! read failures retain the last successful snapshot.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+
+use tokio::sync::Notify;
 
 const RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -21,24 +24,101 @@ struct HostsCache {
     refreshing: Option<u64>,
 }
 
+#[derive(Default)]
 enum HostsCacheState {
+    #[default]
     Empty,
-    Initializing,
+    Initializing(Arc<Notify>),
     Ready(HostsCache),
 }
 
+#[derive(Default)]
 struct HostsCacheStore {
     state: Mutex<HostsCacheState>,
-    initialized: Condvar,
 }
 
-impl Default for HostsCacheStore {
-    fn default() -> Self {
+type HostsSnapshot = Arc<HashMap<String, Vec<IpAddr>>>;
+type InitialWaiter = Pin<Box<tokio::sync::futures::OwnedNotified>>;
+
+enum LoadFlight {
+    Initial(Arc<Notify>),
+    Refresh(u64),
+}
+
+struct LoadFlightGuard {
+    cache: Arc<HostsCacheStore>,
+    flight: Option<LoadFlight>,
+}
+
+impl LoadFlightGuard {
+    fn initial(cache: Arc<HostsCacheStore>, initialized: Arc<Notify>) -> Self {
         Self {
-            state: Mutex::new(HostsCacheState::Empty),
-            initialized: Condvar::new(),
+            cache,
+            flight: Some(LoadFlight::Initial(initialized)),
         }
     }
+
+    fn refresh(cache: Arc<HostsCacheStore>, token: u64) -> Self {
+        Self {
+            cache,
+            flight: Some(LoadFlight::Refresh(token)),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.flight = None;
+    }
+}
+
+impl Drop for LoadFlightGuard {
+    fn drop(&mut self) {
+        let Some(flight) = self.flight.take() else {
+            return;
+        };
+        match flight {
+            LoadFlight::Initial(initialized) => {
+                let reset = {
+                    let mut guard = self
+                        .cache
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if matches!(&*guard, HostsCacheState::Initializing(current) if Arc::ptr_eq(current, &initialized))
+                    {
+                        *guard = HostsCacheState::Empty;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if reset {
+                    initialized.notify_waiters();
+                }
+            }
+            LoadFlight::Refresh(token) => {
+                let mut guard = self
+                    .cache
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let HostsCacheState::Ready(entry) = &mut *guard
+                    && entry.refreshing == Some(token)
+                {
+                    // Keep checked_at unchanged so the next runtime retries
+                    // the abandoned refresh immediately.
+                    entry.refreshing = None;
+                }
+            }
+        }
+    }
+}
+
+fn initial_waiter(initialized: &Arc<Notify>) -> InitialWaiter {
+    let mut waiter = Box::pin(Arc::clone(initialized).notified_owned());
+    // Register while holding the state lock. Otherwise notify_waiters could
+    // run after the state check but before this future is first polled.
+    waiter.as_mut().enable();
+    waiter
 }
 
 fn hosts_path() -> &'static Path {
@@ -69,131 +149,213 @@ fn parse_hosts(text: &str) -> HashMap<String, Vec<IpAddr>> {
     map
 }
 
-fn snapshot_from(
-    cache: &HostsCacheStore,
-    path: &Path,
-    now: Instant,
-) -> Arc<HashMap<String, Vec<IpAddr>>> {
-    snapshot_with_loader(cache, now, || std::fs::read_to_string(path))
-}
-
-fn snapshot_with_loader<F>(
-    cache: &HostsCacheStore,
+async fn snapshot_with_loader<F>(
+    cache: Arc<HostsCacheStore>,
     now: Instant,
     loader: F,
-) -> Arc<HashMap<String, Vec<IpAddr>>>
+) -> HostsSnapshot
 where
-    F: FnOnce() -> std::io::Result<String>,
+    F: FnOnce() -> std::io::Result<String> + Send + 'static,
 {
-    enum Refresh {
-        Initial,
-        Existing(u64),
+    enum Action {
+        Return(HostsSnapshot),
+        Wait(InitialWaiter),
+        StartInitial(Arc<Notify>),
+        StartRefresh { stale: HostsSnapshot, token: u64 },
     }
 
-    let refresh = {
-        let mut guard = cache
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
+    let mut loader = Some(loader);
+    loop {
+        let action = {
+            let mut guard = cache
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             match &mut *guard {
                 HostsCacheState::Empty => {
-                    *guard = HostsCacheState::Initializing;
-                    break Refresh::Initial;
+                    let initialized = Arc::new(Notify::new());
+                    *guard = HostsCacheState::Initializing(Arc::clone(&initialized));
+                    Action::StartInitial(initialized)
                 }
-                HostsCacheState::Initializing => {
-                    // There is no stale snapshot on the first read. Wait for
-                    // the single loader rather than leaking an upstream DNS
-                    // lookup for a name that may be present in `/etc/hosts`.
-                    guard = cache
-                        .initialized
-                        .wait(guard)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                HostsCacheState::Initializing(initialized) => {
+                    Action::Wait(initial_waiter(initialized))
                 }
                 HostsCacheState::Ready(entry)
                     if now.saturating_duration_since(entry.checked_at) < RECHECK_INTERVAL =>
                 {
-                    return Arc::clone(&entry.map);
+                    Action::Return(Arc::clone(&entry.map))
                 }
                 HostsCacheState::Ready(entry) if entry.refreshing.is_some() => {
-                    return Arc::clone(&entry.map);
+                    Action::Return(Arc::clone(&entry.map))
                 }
                 HostsCacheState::Ready(entry) => {
                     let token = entry.refresh_token.wrapping_add(1);
                     entry.refresh_token = token;
                     entry.refreshing = Some(token);
-                    break Refresh::Existing(token);
+                    Action::StartRefresh {
+                        stale: Arc::clone(&entry.map),
+                        token,
+                    }
                 }
             }
-        }
-    };
+        };
 
-    // `/etc/hosts` is small, but both file I/O and parsing must stay outside
-    // the process-wide lock so concurrent DNS/dial lookups can use stale data.
-    let refreshed = loader().map(|text| Arc::new(parse_hosts(&text)));
-
-    let mut guard = cache
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let completed_at = now.max(Instant::now());
-    match (&mut *guard, refresh) {
-        (state @ HostsCacheState::Initializing, Refresh::Initial) => {
-            let map = refreshed.unwrap_or_else(|_| Arc::new(HashMap::new()));
-            *state = HostsCacheState::Ready(HostsCache {
-                checked_at: completed_at,
-                map: Arc::clone(&map),
-                refresh_token: 1,
-                refreshing: None,
-            });
-            cache.initialized.notify_all();
-            map
-        }
-        (HostsCacheState::Ready(entry), Refresh::Existing(token))
-            if entry.refreshing == Some(token) =>
-        {
-            if let Ok(map) = refreshed {
-                entry.map = map;
+        match action {
+            Action::Return(map) => return map,
+            Action::Wait(waiter) => waiter.await,
+            Action::StartInitial(initialized) => {
+                let task = spawn_initial_load(
+                    Arc::clone(&cache),
+                    now,
+                    initialized,
+                    loader.take().expect("initial hosts loader is available"),
+                );
+                return task.await.unwrap_or_else(|_| Arc::new(HashMap::new()));
             }
-            // Success and failure both back off. On failure the last-good map
-            // remains authoritative until the next check.
-            entry.checked_at = completed_at;
-            entry.refreshing = None;
-            Arc::clone(&entry.map)
+            Action::StartRefresh { stale, token } => {
+                let task = spawn_refresh(
+                    Arc::clone(&cache),
+                    now,
+                    token,
+                    Arc::clone(&stale),
+                    loader.take().expect("hosts refresh loader is available"),
+                );
+                return task.await.unwrap_or(stale);
+            }
         }
-        (HostsCacheState::Ready(entry), _) => {
-            // A newer refresh won the race. Never let an older read replace it.
-            Arc::clone(&entry.map)
-        }
-        _ => unreachable!("hosts cache state changed during refresh"),
     }
 }
 
-fn snapshot() -> Arc<HashMap<String, Vec<IpAddr>>> {
-    static CACHE: OnceLock<HostsCacheStore> = OnceLock::new();
-    snapshot_from(
-        CACHE.get_or_init(HostsCacheStore::default),
-        hosts_path(),
+fn spawn_initial_load<F>(
+    cache: Arc<HostsCacheStore>,
+    started_at: Instant,
+    initialized: Arc<Notify>,
+    loader: F,
+) -> tokio::task::JoinHandle<HostsSnapshot>
+where
+    F: FnOnce() -> std::io::Result<String> + Send + 'static,
+{
+    // Construct the guard before spawning so dropping an unpolled task still
+    // restores the cache state.
+    let mut flight = LoadFlightGuard::initial(Arc::clone(&cache), Arc::clone(&initialized));
+    tokio::spawn(async move {
+        let refreshed = load_hosts(loader).await;
+        let map = refreshed.unwrap_or_else(|_| Arc::new(HashMap::new()));
+        let completed_at = started_at.max(Instant::now());
+        {
+            let mut guard = cache
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(&*guard, HostsCacheState::Initializing(current) if Arc::ptr_eq(current, &initialized))
+            {
+                *guard = HostsCacheState::Ready(HostsCache {
+                    checked_at: completed_at,
+                    map: Arc::clone(&map),
+                    refresh_token: 1,
+                    refreshing: None,
+                });
+            }
+        }
+        initialized.notify_waiters();
+        flight.disarm();
+        map
+    })
+}
+
+fn spawn_refresh<F>(
+    cache: Arc<HostsCacheStore>,
+    started_at: Instant,
+    token: u64,
+    stale: HostsSnapshot,
+    loader: F,
+) -> tokio::task::JoinHandle<HostsSnapshot>
+where
+    F: FnOnce() -> std::io::Result<String> + Send + 'static,
+{
+    // See spawn_initial_load: this guard must live in the future before its
+    // first poll so runtime shutdown cannot strand the refresh token.
+    let mut flight = LoadFlightGuard::refresh(Arc::clone(&cache), token);
+    tokio::spawn(async move {
+        let refreshed = load_hosts(loader).await;
+        let completed_at = started_at.max(Instant::now());
+        let map = {
+            let mut guard = cache
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let HostsCacheState::Ready(entry) = &mut *guard
+                && entry.refreshing == Some(token)
+            {
+                if let Ok(map) = refreshed {
+                    entry.map = map;
+                }
+                // Success and failure both back off. On failure the last-good map
+                // remains authoritative until the next check.
+                entry.checked_at = completed_at;
+                entry.refreshing = None;
+                Arc::clone(&entry.map)
+            } else {
+                stale
+            }
+        };
+        flight.disarm();
+        map
+    })
+}
+
+async fn load_hosts<F>(loader: F) -> std::io::Result<HostsSnapshot>
+where
+    F: FnOnce() -> std::io::Result<String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || loader().map(|text| Arc::new(parse_hosts(&text))))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+async fn snapshot() -> Arc<HashMap<String, Vec<IpAddr>>> {
+    static CACHE: OnceLock<Arc<HostsCacheStore>> = OnceLock::new();
+    let path = hosts_path();
+    snapshot_with_loader(
+        Arc::clone(CACHE.get_or_init(|| Arc::new(HostsCacheStore::default()))),
         Instant::now(),
+        move || std::fs::read_to_string(path),
     )
+    .await
 }
 
 /// Best-effort lookup of `host` in the system hosts file.
-pub(crate) fn lookup(host: &str) -> Vec<IpAddr> {
+pub(crate) async fn lookup(host: &str) -> Vec<IpAddr> {
     let want = host.trim_end_matches('.').to_ascii_lowercase();
-    snapshot().get(&want).cloned().unwrap_or_default()
+    snapshot().await.get(&want).cloned().unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
     use super::*;
 
-    fn checked_at(cache: &HostsCacheStore) -> Instant {
+    fn cache_status(cache: &HostsCacheStore) -> (Instant, bool) {
         let guard = cache.state.lock().unwrap();
         let HostsCacheState::Ready(entry) = &*guard else {
             panic!("hosts cache is not ready");
         };
-        entry.checked_at
+        (entry.checked_at, entry.refreshing.is_some())
+    }
+
+    async fn wait_until_refresh_finishes(cache: &HostsCacheStore) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !cache_status(cache).1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("hosts refresh did not finish");
     }
 
     #[test]
@@ -212,159 +374,433 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lookup_localhost_if_present() {
-        let ips = lookup("localhost");
+    #[tokio::test]
+    async fn lookup_localhost_if_present() {
+        let ips = lookup("localhost").await;
         if !ips.is_empty() {
             assert!(ips.iter().any(|ip| ip.is_loopback()));
         }
     }
 
-    #[test]
-    fn refreshes_after_interval_without_relying_on_file_metadata() {
-        let path = std::env::temp_dir().join(format!(
-            "spike-hosts-cache-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let cache = HostsCacheStore::default();
-        let started = Instant::now();
-
-        std::fs::write(&path, "192.0.2.1 same.test\n").unwrap();
-        let first = snapshot_from(&cache, &path, started);
-        assert_eq!(
-            first.get("same.test").unwrap(),
-            &vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
-        );
-        let checked_at = checked_at(&cache);
-
-        // Keep the replacement the same length: freshness must not depend on
-        // a size change (or on filesystem timestamp granularity).
-        std::fs::write(&path, "192.0.2.2 same.test\n").unwrap();
-        let still_cached = snapshot_from(
-            &cache,
-            &path,
-            checked_at + RECHECK_INTERVAL - std::time::Duration::from_millis(1),
-        );
-        assert_eq!(
-            still_cached.get("same.test").unwrap(),
-            &vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
-        );
-
-        let refreshed = snapshot_from(&cache, &path, checked_at + RECHECK_INTERVAL);
-        assert_eq!(
-            refreshed.get("same.test").unwrap(),
-            &vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn refresh_failure_keeps_last_good_snapshot_and_backs_off() {
-        let path = std::env::temp_dir().join(format!(
-            "spike-hosts-stale-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let cache = HostsCacheStore::default();
-        let started = Instant::now();
-
-        std::fs::write(&path, "192.0.2.1 stable.test\n").unwrap();
-        let first = snapshot_from(&cache, &path, started);
-        assert_eq!(
-            first.get("stable.test").unwrap(),
-            &vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
-        );
-        let first_checked_at = checked_at(&cache);
-
-        std::fs::remove_file(&path).unwrap();
-        let stale = snapshot_from(&cache, &path, first_checked_at + RECHECK_INTERVAL);
-        assert_eq!(stale.get("stable.test"), first.get("stable.test"));
-        let failed_checked_at = checked_at(&cache);
-
-        std::fs::write(&path, "192.0.2.2 stable.test\n").unwrap();
-        let backed_off = snapshot_from(
-            &cache,
-            &path,
-            failed_checked_at + std::time::Duration::from_secs(1),
-        );
-        assert_eq!(backed_off.get("stable.test"), first.get("stable.test"));
-
-        let recovered = snapshot_from(&cache, &path, failed_checked_at + RECHECK_INTERVAL);
-        assert_eq!(
-            recovered.get("stable.test").unwrap(),
-            &vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn concurrent_refresh_is_single_flight_and_does_not_hold_the_lock() {
+    #[tokio::test]
+    async fn hot_snapshot_does_not_start_loader() {
         let cache = Arc::new(HostsCacheStore::default());
         let started = Instant::now();
-        let first =
-            snapshot_with_loader(&cache, started, || Ok("192.0.2.1 concurrent.test\n".into()));
-        let first_checked_at = checked_at(&cache);
-        let (refresh_started_tx, refresh_started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let worker_cache = Arc::clone(&cache);
-        let worker = std::thread::spawn(move || {
-            snapshot_with_loader(&worker_cache, first_checked_at + RECHECK_INTERVAL, || {
-                refresh_started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                Ok("192.0.2.2 concurrent.test\n".into())
-            })
-        });
+        let first = snapshot_with_loader(Arc::clone(&cache), started, || {
+            Ok("192.0.2.1 hot.test\n".into())
+        })
+        .await;
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loader_loads = Arc::clone(&loads);
+        let cached = snapshot_with_loader(
+            cache,
+            started + RECHECK_INTERVAL - Duration::from_millis(1),
+            move || {
+                loader_loads.fetch_add(1, Ordering::Relaxed);
+                panic!("hot cache hit started a loader")
+            },
+        )
+        .await;
 
-        refresh_started_rx.recv().unwrap();
-        assert!(
-            cache.state.try_lock().is_ok(),
-            "hosts refresh held the cache lock"
-        );
-        let concurrent = snapshot_with_loader(&cache, first_checked_at + RECHECK_INTERVAL, || {
-            panic!("a concurrent lookup started a second hosts refresh")
-        });
-        assert_eq!(
-            concurrent.get("concurrent.test"),
-            first.get("concurrent.test")
-        );
-
-        release_tx.send(()).unwrap();
-        let refreshed = worker.join().unwrap();
-        assert_eq!(
-            refreshed.get("concurrent.test").unwrap(),
-            &vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
-        );
+        assert!(Arc::ptr_eq(&first, &cached));
+        assert_eq!(loads.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn concurrent_initial_lookup_waits_for_the_first_snapshot() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_initial_lookup_is_async_and_single_flight() {
         let cache = Arc::new(HostsCacheStore::default());
-        let (load_started_tx, load_started_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let worker_cache = Arc::clone(&cache);
-        let worker = std::thread::spawn(move || {
-            snapshot_with_loader(&worker_cache, Instant::now(), || {
-                load_started_tx.send(()).unwrap();
+        let leader_cache = Arc::clone(&cache);
+        let leader = tokio::spawn(snapshot_with_loader(
+            leader_cache,
+            Instant::now(),
+            move || {
+                started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 Ok("192.0.2.1 initial.test\n".into())
-            })
-        });
+            },
+        ));
+        started_rx.await.unwrap();
 
-        load_started_rx.recv().unwrap();
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            release_tx.send(()).unwrap();
-        });
-        let concurrent = snapshot_with_loader(&cache, Instant::now(), || {
-            panic!("a concurrent initial lookup started another hosts read")
-        });
+        let follower_cache = Arc::clone(&cache);
+        let follower = tokio::spawn(snapshot_with_loader(follower_cache, Instant::now(), || {
+            panic!("concurrent initial lookup started a second loader")
+        }));
+        let tick_started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            tick_started.elapsed() < Duration::from_millis(250),
+            "initial follower blocked the single-thread runtime"
+        );
+        assert!(!follower.is_finished());
+
+        release_tx.send(()).unwrap();
+        let first = leader.await.unwrap();
+        let concurrent = follower.await.unwrap();
+        assert!(Arc::ptr_eq(&first, &concurrent));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_initial_caller_does_not_cancel_the_load() {
+        let cache = Arc::new(HostsCacheStore::default());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let leader_cache = Arc::clone(&cache);
+        let leader = tokio::spawn(snapshot_with_loader(
+            leader_cache,
+            Instant::now(),
+            move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok("192.0.2.1 cancelled.test\n".into())
+            },
+        ));
+        started_rx.await.unwrap();
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+
+        let follower_cache = Arc::clone(&cache);
+        let follower = tokio::spawn(snapshot_with_loader(follower_cache, Instant::now(), || {
+            panic!("cancelled leader allowed a second loader")
+        }));
+        release_tx.send(()).unwrap();
+        let snapshot = tokio::time::timeout(Duration::from_secs(1), follower)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            concurrent.get("initial.test").unwrap(),
+            snapshot.get("cancelled.test").unwrap(),
             &vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
         );
+    }
 
-        releaser.join().unwrap();
-        assert_eq!(worker.join().unwrap().as_ref(), concurrent.as_ref());
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborted_unpolled_initial_task_resets_state_and_wakes_waiters() {
+        let cache = Arc::new(HostsCacheStore::default());
+        let initialized = Arc::new(Notify::new());
+        let waiter = {
+            let mut guard = cache.state.lock().unwrap();
+            *guard = HostsCacheState::Initializing(Arc::clone(&initialized));
+            initial_waiter(&initialized)
+        };
+        let task = spawn_initial_load(Arc::clone(&cache), Instant::now(), initialized, || {
+            panic!("aborted initial loader was polled")
+        });
+
+        // A current-thread runtime cannot poll the spawned task before this
+        // synchronous abort, exercising the guard stored in an unpolled future.
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("cancelled initial flight did not wake waiters");
+        assert!(matches!(
+            *cache.state.lock().unwrap(),
+            HostsCacheState::Empty
+        ));
+
+        let recovered = snapshot_with_loader(cache, Instant::now(), || {
+            Ok("192.0.2.2 recovered.test\n".into())
+        })
+        .await;
+        assert_eq!(
+            recovered.get("recovered.test").unwrap(),
+            &vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn runtime_shutdown_recovers_initial_flight_in_a_new_runtime() {
+        let cache = Arc::new(HostsCacheStore::default());
+        let initialized = Arc::new(Notify::new());
+        *cache.state.lock().unwrap() = HostsCacheState::Initializing(Arc::clone(&initialized));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let task =
+                spawn_initial_load(Arc::clone(&cache), Instant::now(), initialized, move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok("192.0.2.1 abandoned.test\n".into())
+                });
+            drop(task);
+            started_rx.await.unwrap();
+        });
+        runtime.shutdown_timeout(Duration::from_millis(25));
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            *cache.state.lock().unwrap(),
+            HostsCacheState::Empty
+        ));
+
+        let next_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let recovered = next_runtime.block_on(snapshot_with_loader(cache, Instant::now(), || {
+            Ok("192.0.2.2 next-runtime.test\n".into())
+        }));
+        assert_eq!(
+            recovered.get("next-runtime.test").unwrap(),
+            &vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn panicked_initial_loader_publishes_empty_snapshot_and_wakes_followers() {
+        let cache = Arc::new(HostsCacheStore::default());
+        let loads = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let leader_cache = Arc::clone(&cache);
+        let leader_loads = Arc::clone(&loads);
+        let leader = tokio::spawn(snapshot_with_loader(
+            leader_cache,
+            Instant::now(),
+            move || {
+                leader_loads.fetch_add(1, Ordering::Relaxed);
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                panic!("initial hosts loader panicked")
+            },
+        ));
+        started_rx.await.unwrap();
+
+        let follower_loads = Arc::clone(&loads);
+        let follower = tokio::spawn(snapshot_with_loader(
+            Arc::clone(&cache),
+            Instant::now(),
+            move || {
+                follower_loads.fetch_add(1, Ordering::Relaxed);
+                panic!("follower started a replacement loader")
+            },
+        ));
+        release_tx.send(()).unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(1), leader)
+            .await
+            .unwrap()
+            .unwrap();
+        let concurrent = tokio::time::timeout(Duration::from_secs(1), follower)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.is_empty());
+        assert!(Arc::ptr_eq(&first, &concurrent));
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+        assert!(!cache_status(&cache).1);
+    }
+
+    #[tokio::test]
+    async fn expired_leader_waits_for_fresh_while_followers_use_stale() {
+        let cache = Arc::new(HostsCacheStore::default());
+        let started = Instant::now();
+        let first = snapshot_with_loader(Arc::clone(&cache), started, || {
+            Ok("192.0.2.1 stale.test\n".into())
+        })
+        .await;
+        let checked_at = cache_status(&cache).0;
+        let (refresh_started_tx, refresh_started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let leader_cache = Arc::clone(&cache);
+        let leader = tokio::spawn(snapshot_with_loader(
+            leader_cache,
+            checked_at + RECHECK_INTERVAL,
+            move || {
+                refresh_started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok("192.0.2.2 stale.test\n".into())
+            },
+        ));
+        refresh_started_rx.await.unwrap();
+        assert!(!leader.is_finished());
+
+        let concurrent = tokio::time::timeout(
+            Duration::from_millis(100),
+            snapshot_with_loader(Arc::clone(&cache), checked_at + RECHECK_INTERVAL, || {
+                panic!("concurrent stale lookup started another refresh")
+            }),
+        )
+        .await
+        .expect("stale lookup waited for the in-flight refresh");
+        assert!(Arc::ptr_eq(&first, &concurrent));
+
+        release_tx.send(()).unwrap();
+        let refreshed = leader.await.unwrap();
+        assert_eq!(
+            refreshed.get("stale.test").unwrap(),
+            &vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
+        );
+        let cached = snapshot_with_loader(cache, checked_at + RECHECK_INTERVAL, || {
+            panic!("completed refresh was not cached")
+        })
+        .await;
+        assert!(Arc::ptr_eq(&refreshed, &cached));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_refresh_leader_does_not_cancel_the_load() {
+        let cache = Arc::new(HostsCacheStore::default());
+        let first = snapshot_with_loader(Arc::clone(&cache), Instant::now(), || {
+            Ok("192.0.2.1 refresh-detach.test\n".into())
+        })
+        .await;
+        let checked_at = cache_status(&cache).0;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let leader_cache = Arc::clone(&cache);
+        let leader = tokio::spawn(snapshot_with_loader(
+            leader_cache,
+            checked_at + RECHECK_INTERVAL,
+            move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok("192.0.2.2 refresh-detach.test\n".into())
+            },
+        ));
+        started_rx.await.unwrap();
+
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        let concurrent =
+            snapshot_with_loader(Arc::clone(&cache), checked_at + RECHECK_INTERVAL, || {
+                panic!("cancelled refresh leader started another loader")
+            })
+            .await;
+        assert!(Arc::ptr_eq(&first, &concurrent));
+
+        release_tx.send(()).unwrap();
+        wait_until_refresh_finishes(&cache).await;
+        let refreshed = snapshot_with_loader(cache, checked_at + RECHECK_INTERVAL, || {
+            panic!("detached refresh was not cached")
+        })
+        .await;
+        assert_eq!(
+            refreshed.get("refresh-detach.test").unwrap(),
+            &vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborted_unpolled_refresh_clears_only_its_token() {
+        let cache = Arc::new(HostsCacheStore::default());
+        let first = snapshot_with_loader(Arc::clone(&cache), Instant::now(), || {
+            Ok("192.0.2.1 refresh-cancel.test\n".into())
+        })
+        .await;
+        let checked_at = cache_status(&cache).0;
+        let token = {
+            let mut guard = cache.state.lock().unwrap();
+            let HostsCacheState::Ready(entry) = &mut *guard else {
+                panic!("hosts cache is not ready");
+            };
+            let token = entry.refresh_token.wrapping_add(1);
+            entry.refresh_token = token;
+            entry.refreshing = Some(token);
+            token
+        };
+        let task = spawn_refresh(
+            Arc::clone(&cache),
+            checked_at + RECHECK_INTERVAL,
+            token,
+            first,
+            || panic!("aborted refresh loader was polled"),
+        );
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(cache_status(&cache), (checked_at, false));
+
+        let recovered = snapshot_with_loader(cache, checked_at + RECHECK_INTERVAL, || {
+            Ok("192.0.2.2 refresh-cancel.test\n".into())
+        })
+        .await;
+        assert_eq!(
+            recovered.get("refresh-cancel.test").unwrap(),
+            &vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_keeps_last_good_snapshot_and_backs_off() {
+        let cache = Arc::new(HostsCacheStore::default());
+        let started = Instant::now();
+        let first = snapshot_with_loader(Arc::clone(&cache), started, || {
+            Ok("192.0.2.1 stable.test\n".into())
+        })
+        .await;
+        let first_checked_at = cache_status(&cache).0;
+
+        let stale = snapshot_with_loader(
+            Arc::clone(&cache),
+            first_checked_at + RECHECK_INTERVAL,
+            || Err(std::io::Error::other("read failed")),
+        )
+        .await;
+        assert!(Arc::ptr_eq(&first, &stale));
+        wait_until_refresh_finishes(&cache).await;
+        let failed_checked_at = cache_status(&cache).0;
+
+        let backed_off =
+            snapshot_with_loader(cache, failed_checked_at + Duration::from_secs(1), || {
+                panic!("failed refresh did not back off")
+            })
+            .await;
+        assert!(Arc::ptr_eq(&first, &backed_off));
+        assert_eq!(
+            backed_off.get("stable.test").unwrap(),
+            &vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn panicked_refresh_keeps_last_good_snapshot_and_backs_off() {
+        let cache = Arc::new(HostsCacheStore::default());
+        let started = Instant::now();
+        let first = snapshot_with_loader(Arc::clone(&cache), started, || {
+            Ok("192.0.2.1 panic.test\n".into())
+        })
+        .await;
+        let first_checked_at = cache_status(&cache).0;
+        let loads = Arc::new(AtomicUsize::new(0));
+        let refresh_loads = Arc::clone(&loads);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let refresh_cache = Arc::clone(&cache);
+        let refresh = tokio::spawn(snapshot_with_loader(
+            refresh_cache,
+            first_checked_at + RECHECK_INTERVAL,
+            move || {
+                refresh_loads.fetch_add(1, Ordering::Relaxed);
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                panic!("hosts refresh loader panicked")
+            },
+        ));
+        started_rx.await.unwrap();
+        release_tx.send(()).unwrap();
+        let stale = refresh.await.unwrap();
+        assert!(Arc::ptr_eq(&first, &stale));
+        let failed_checked_at = cache_status(&cache).0;
+
+        let backed_off_loads = Arc::clone(&loads);
+        let backed_off = snapshot_with_loader(
+            cache,
+            failed_checked_at + Duration::from_secs(1),
+            move || {
+                backed_off_loads.fetch_add(1, Ordering::Relaxed);
+                panic!("panicked refresh did not back off")
+            },
+        )
+        .await;
+        assert!(Arc::ptr_eq(&first, &backed_off));
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
     }
 }

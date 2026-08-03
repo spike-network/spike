@@ -313,6 +313,7 @@ pub(crate) async fn resolve_addresses(
     if opts.read_etc_hosts {
         candidates = interleave_address_families(
             lookup_etc_hosts(host)
+                .await
                 .into_iter()
                 .filter(|ip| opts.ipv6 || ip.is_ipv4())
                 .map(|ip| SocketAddr::new(ip, port)),
@@ -332,8 +333,8 @@ pub(crate) async fn resolve_addresses(
 }
 
 /// Best-effort lookup in the cached system hosts file.
-fn lookup_etc_hosts(host: &str) -> Vec<std::net::IpAddr> {
-    crate::runtime::etc_hosts::lookup(host)
+async fn lookup_etc_hosts(host: &str) -> Vec<std::net::IpAddr> {
+    crate::runtime::etc_hosts::lookup(host).await
 }
 
 #[derive(Debug, Clone)]
