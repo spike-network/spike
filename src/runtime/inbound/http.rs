@@ -919,20 +919,39 @@ where
         remote_to_client,
     };
     let (c2r, r2c) = tokio::join!(&mut tasks.client_to_remote, &mut tasks.remote_to_client);
-    finish_relay_task("client->remote", c2r)?;
-    finish_relay_task("remote->client", r2c)?;
-    Ok(())
+    finish_relay_tasks(c2r, r2c)
+}
+
+fn finish_relay_tasks(
+    client_to_remote: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
+    remote_to_client: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    let client_closed = relay_task_ended_normally(&client_to_remote);
+    finish_relay_task("client->remote", client_to_remote, false)?;
+    finish_relay_task("remote->client", remote_to_client, client_closed)
+}
+
+fn relay_task_ended_normally(
+    result: &std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> bool {
+    matches!(result, Ok(Ok(())))
+        || matches!(result, Ok(Err(error)) if is_expected_relay_close(error))
 }
 
 fn finish_relay_task(
     direction: &'static str,
     result: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
+    peer_closed: bool,
 ) -> Result<()> {
     let result = result.with_context(|| format!("relay {direction} task failed"))?;
     match result {
         Ok(()) => Ok(()),
         Err(error) if is_expected_relay_close(&error) => {
             tracing::debug!(direction, error = %error, "relay peer closed");
+            Ok(())
+        }
+        Err(error) if peer_closed && crate::runtime::snell::is_reply_error(&error) => {
+            tracing::debug!(direction, error = %error, "relay peer cancelled during Snell reply");
             Ok(())
         }
         Err(error) => Err(error).with_context(|| format!("relay {direction} I/O failed")),
@@ -1343,6 +1362,38 @@ mod tests {
         relay(WrappedResettingStream, WrappedResettingStream)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn relay_accepts_snell_eof_after_client_closes() {
+        let client_to_remote = Ok(Ok(()));
+        let remote_to_client = Ok(Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            crate::runtime::snell::ReplyError::Closed,
+        )));
+
+        finish_relay_tasks(client_to_remote, remote_to_client).unwrap();
+    }
+
+    #[test]
+    fn relay_accepts_snell_rejection_after_client_closes() {
+        let client_to_remote = Ok(Ok(()));
+        let remote_to_client = Ok(Err(std::io::Error::other(
+            crate::runtime::snell::ReplyError::Rejected,
+        )));
+
+        finish_relay_tasks(client_to_remote, remote_to_client).unwrap();
+    }
+
+    #[test]
+    fn relay_rejects_snell_eof_while_client_is_open() {
+        let remote_to_client = Ok(Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            crate::runtime::snell::ReplyError::Closed,
+        )));
+
+        let error = finish_relay_task("remote->client", remote_to_client, false).unwrap_err();
+        assert!(format!("{error:#}").contains("snell closed before reply"));
     }
 
     #[tokio::test]

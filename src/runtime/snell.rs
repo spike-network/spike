@@ -41,6 +41,42 @@ const RESP_ERROR: u8 = 2;
 const INITIAL_PAD_MIN: usize = 0x100;
 const INITIAL_PAD_SPAN: usize = 0x100;
 
+#[derive(Debug)]
+pub(crate) enum ReplyError {
+    Closed,
+    Rejected,
+    Unknown(u8),
+}
+
+impl std::fmt::Display for ReplyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => formatter.write_str("snell closed before reply"),
+            Self::Rejected => formatter.write_str("snell server returned error"),
+            Self::Unknown(status) => write!(formatter, "snell unknown response 0x{status:02x}"),
+        }
+    }
+}
+
+impl std::error::Error for ReplyError {}
+
+pub(crate) fn is_reply_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(source) = current {
+        if source.downcast_ref::<ReplyError>().is_some() {
+            return true;
+        }
+        if let Some(error) = source.downcast_ref::<io::Error>()
+            && let Some(inner) = error.get_ref()
+        {
+            current = Some(inner);
+            continue;
+        }
+        current = source.source();
+    }
+    false
+}
+
 fn snell_kdf(psk: &[u8], salt: &[u8]) -> Result<[u8; 16]> {
     // Argon2id t=3, m=8 KiB, p=1 → 32 bytes, take first 16 for AES-128-GCM
     let params =
@@ -460,14 +496,10 @@ impl AsyncRead for SnellConn {
                     match status {
                         RESP_TUNNEL | RESP_PONG => {}
                         RESP_ERROR => {
-                            return Poll::Ready(Err(io::Error::other(
-                                "snell server returned error",
-                            )));
+                            return Poll::Ready(Err(io::Error::other(ReplyError::Rejected)));
                         }
                         other => {
-                            return Poll::Ready(Err(io::Error::other(format!(
-                                "snell unknown response 0x{other:02x}"
-                            ))));
+                            return Poll::Ready(Err(io::Error::other(ReplyError::Unknown(other))));
                         }
                     }
                     continue;
@@ -501,7 +533,7 @@ impl AsyncRead for SnellConn {
                             if !self.reply_done {
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
-                                    "snell closed before reply",
+                                    ReplyError::Closed,
                                 )));
                             }
                             self.read_eof = true;
