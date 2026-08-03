@@ -425,10 +425,11 @@ fn compile_groups(profile: &Profile) -> Result<HashMap<String, GroupDef>> {
             let parsed = parse_group_body(body)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("proxy group `{name}`"))?;
-            let group = group_def_from_parsed(name, &parsed, &leaf_names, &groups)?;
+            let group = group_def_from_parsed(name, &parsed, &leaf_names)?;
             groups.insert(name.clone(), group);
         }
     }
+    super::policy::expand_group_definitions(&mut groups)?;
     Ok(groups)
 }
 

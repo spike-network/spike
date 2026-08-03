@@ -45,6 +45,10 @@ pub struct GroupDef {
     pub name: String,
     pub kind: GroupKind,
     pub members: Vec<String>,
+    /// Members owned by this group before `include-other-group` expansion.
+    direct_members: Vec<String>,
+    /// Groups whose members are imported into this group.
+    include_other_groups: Vec<String>,
     pub interval: Duration,
     pub timeout: Duration,
     pub tolerance_ms: u64,
@@ -150,7 +154,7 @@ impl PolicyTable {
             for entry in &section.entries {
                 if let Entry::Named { name, body, .. } = entry {
                     let g = parse_group_body(body).map_err(|e| anyhow::anyhow!(e))?;
-                    let def = group_def_from_parsed(name, &g, &leaf_names, &groups)?;
+                    let def = group_def_from_parsed(name, &g, &leaf_names)?;
                     groups.insert(name.clone(), def);
                 }
             }
@@ -166,7 +170,7 @@ impl PolicyTable {
             proxy_test_url,
             test_timeout,
         };
-        table.reexpand_include_other_groups(profile);
+        table.reexpand_include_other_groups()?;
         table.validate_smart_group_constraints()?;
         Ok(table)
     }
@@ -204,7 +208,7 @@ impl PolicyTable {
     /// aggregator groups pick up newly imported members.
     pub async fn load_policy_paths(
         &mut self,
-        profile: &Profile,
+        _profile: &Profile,
         opts: crate::runtime::policy_path::PolicyPathLoadOptions,
     ) -> Result<PolicyPathReport> {
         use crate::runtime::policy_path::{
@@ -262,9 +266,12 @@ impl PolicyTable {
                             Ok(ob) => {
                                 self.leaves.insert(name.clone(), ob);
                                 if let Some(g) = self.groups.get_mut(&group_name)
-                                    && !g.members.iter().any(|m| m.eq_ignore_ascii_case(&name))
+                                    && !g
+                                        .direct_members
+                                        .iter()
+                                        .any(|m| m.eq_ignore_ascii_case(&name))
                                 {
-                                    g.members.push(name.clone());
+                                    g.direct_members.push(name.clone());
                                 }
                                 added += 1;
                             }
@@ -303,75 +310,14 @@ impl PolicyTable {
         }
 
         // Re-expand include-other-group now that remote members exist
-        self.reexpand_include_other_groups(profile);
+        self.reexpand_include_other_groups()?;
         self.validate_smart_group_constraints()?;
 
         Ok(report)
     }
 
-    fn reexpand_include_other_groups(&mut self, profile: &Profile) {
-        // Rebuild members for groups that use include-other-group, preserving
-        // explicit members and policy-path imports already present.
-        for section in profile.sections_named("Proxy Group") {
-            for entry in &section.entries {
-                let crate::profile::Entry::Named { name, body, .. } = entry else {
-                    continue;
-                };
-                let Ok(g) = parse_group_body(body) else {
-                    continue;
-                };
-                let Some(raw) = g
-                    .params
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("include-other-group"))
-                    .map(|(_, v)| v.clone())
-                else {
-                    continue;
-                };
-                let Some(target) = self.groups.get(name).map(|x| x.name.clone()) else {
-                    continue;
-                };
-                let mut extra = Vec::new();
-                let raw = raw.trim().trim_matches('"');
-                let included_groups = raw
-                    .split(',')
-                    .map(|name| name.trim().trim_matches('"').trim().to_string())
-                    .filter(|name| !name.is_empty())
-                    .collect::<Vec<_>>();
-                for gname in raw.split(',') {
-                    let gname = gname.trim().trim_matches('"').trim();
-                    if gname.is_empty() {
-                        continue;
-                    }
-                    if let Some(other) = self
-                        .groups
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(gname))
-                        .map(|(_, v)| v)
-                    {
-                        if other.members.is_empty() {
-                            extra.push(other.name.clone());
-                        } else {
-                            extra.extend(other.members.iter().cloned());
-                        }
-                    } else {
-                        extra.push(gname.to_string());
-                    }
-                }
-                if let Some(tg) = self.groups.get_mut(&target) {
-                    tg.members.retain(|member| {
-                        !included_groups
-                            .iter()
-                            .any(|included| included.eq_ignore_ascii_case(member))
-                    });
-                    for m in extra {
-                        if !tg.members.iter().any(|x| x.eq_ignore_ascii_case(&m)) {
-                            tg.members.push(m);
-                        }
-                    }
-                }
-            }
-        }
+    fn reexpand_include_other_groups(&mut self) -> Result<()> {
+        expand_group_definitions(&mut self.groups)
     }
 
     fn validate_smart_group_constraints(&self) -> Result<()> {
@@ -424,6 +370,72 @@ impl PolicyTable {
     }
 }
 
+pub(super) fn expand_group_definitions(groups: &mut HashMap<String, GroupDef>) -> Result<()> {
+    let mut expanded = HashMap::new();
+    for name in groups.keys() {
+        expand_group_members(name, groups, &mut expanded, &mut Vec::new())?;
+    }
+    for (name, members) in expanded {
+        if let Some(group) = groups.get_mut(&name) {
+            group.members = members;
+        }
+    }
+    Ok(())
+}
+
+fn expand_group_members(
+    name: &str,
+    groups: &HashMap<String, GroupDef>,
+    expanded: &mut HashMap<String, Vec<String>>,
+    stack: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    let Some((canonical_name, group)) = groups
+        .iter()
+        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+    else {
+        bail!("include-other-group references undefined policy group `{name}`");
+    };
+    if let Some(members) = expanded.get(canonical_name) {
+        return Ok(members.clone());
+    }
+    if let Some(cycle_start) = stack
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(canonical_name))
+    {
+        let mut cycle = stack[cycle_start..].to_vec();
+        cycle.push(canonical_name.clone());
+        bail!("include-other-group cycle detected: {}", cycle.join(" -> "));
+    }
+
+    let direct_members = group.direct_members.clone();
+    let included_groups = group.include_other_groups.clone();
+    let filter = group.policy_regex_filter.clone();
+    stack.push(canonical_name.clone());
+
+    let mut members = direct_members;
+    for included_name in included_groups {
+        let included_members = expand_group_members(&included_name, groups, expanded, stack)
+            .with_context(|| {
+                format!("proxy group `{canonical_name}` include-other-group `{included_name}`")
+            })?;
+        for member in included_members {
+            if !crate::runtime::policy_path::name_matches_filter(&member, filter.as_deref()) {
+                continue;
+            }
+            if !members
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(&member))
+            {
+                members.push(member);
+            }
+        }
+    }
+
+    stack.pop();
+    expanded.insert(canonical_name.clone(), members.clone());
+    Ok(members)
+}
+
 /// Summary of policy-path loading.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyPathReport {
@@ -444,7 +456,6 @@ pub(super) fn group_def_from_parsed(
     name: &str,
     g: &crate::profile::ParsedGroup,
     leaf_names: &[String],
-    existing_groups: &HashMap<String, GroupDef>,
 ) -> Result<GroupDef> {
     let kind = match g.type_name.to_ascii_lowercase().as_str() {
         "select" => GroupKind::Select,
@@ -477,39 +488,16 @@ pub(super) fn group_def_from_parsed(
         }
     }
 
-    // include-other-group="A,B"
-    if let Some(raw) = param(&g.params, "include-other-group") {
-        let raw = raw.trim().trim_matches('"');
-        for gname in raw.split(',') {
-            let gname = gname.trim().trim_matches('"').trim();
-            if gname.is_empty() {
-                continue;
-            }
-            if let Some(other) = existing_groups
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(gname))
-                .map(|(_, v)| v)
-            {
-                if other.members.is_empty() {
-                    // Nested group with remote policy-path only: keep group name
-                    if !members.iter().any(|x| x.eq_ignore_ascii_case(gname)) {
-                        members.push(other.name.clone());
-                    }
-                } else {
-                    for m in &other.members {
-                        if !members.iter().any(|x| x.eq_ignore_ascii_case(m)) {
-                            members.push(m.clone());
-                        }
-                    }
-                }
-            } else {
-                // forward reference: keep group name as member (nested dial)
-                if !members.iter().any(|x| x.eq_ignore_ascii_case(gname)) {
-                    members.push(gname.to_string());
-                }
-            }
-        }
-    }
+    let include_other_groups = param(&g.params, "include-other-group")
+        .map(|raw| {
+            raw.trim()
+                .trim_matches('"')
+                .split(',')
+                .map(|group| group.trim().trim_matches('"').trim().to_string())
+                .filter(|group| !group.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let interval = param(&g.params, "interval")
         .and_then(|s| s.parse::<u64>().ok())
@@ -555,7 +543,9 @@ pub(super) fn group_def_from_parsed(
     Ok(GroupDef {
         name: name.to_string(),
         kind,
+        direct_members: members.clone(),
         members,
+        include_other_groups,
         interval,
         timeout,
         tolerance_ms,
@@ -1464,6 +1454,105 @@ Adaptive = smart, HK Premium, US Standard, policy-priority="^HK:0;Standard$:1.5"
         assert_eq!(group.smart_priority_adjustment("hk premium"), 0.0);
         assert_eq!(group.smart_priority_adjustment("US STANDARD"), 1.5);
         assert_eq!(group.smart_priority_adjustment("other"), 1.0);
+    }
+
+    #[test]
+    fn smart_include_other_group_flattens_forward_references_and_filters_members() {
+        let profile = parse_str(
+            r#"
+[Proxy]
+🇯🇵 FCLD 01 = http, 127.0.0.1, 8080
+🇺🇸 FCLD 01 = http, 127.0.0.1, 8081
+[Proxy Group]
+🇯🇵 All = smart, include-other-group="🇯🇵 FCLD"
+🇯🇵 FCLD = smart, include-other-group="☁️ FCLD", policy-regex-filter=🇯🇵
+☁️ FCLD = select, 🇯🇵 FCLD 01, 🇺🇸 FCLD 01
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        assert_eq!(table.find_group("🇯🇵 FCLD").unwrap().members, ["🇯🇵 FCLD 01"]);
+        assert_eq!(table.find_group("🇯🇵 All").unwrap().members, ["🇯🇵 FCLD 01"]);
+    }
+
+    #[test]
+    fn smart_include_other_group_leaves_pending_provider_empty() {
+        let profile = parse_str(
+            r#"
+[Proxy Group]
+🇯🇵 FCLD = smart, include-other-group="☁️ FCLD", policy-regex-filter=🇯🇵
+☁️ FCLD = select, policy-path=https://provider.example.test/fcld.list
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        assert!(table.find_group("🇯🇵 FCLD").unwrap().members.is_empty());
+    }
+
+    #[tokio::test]
+    async fn smart_include_other_group_expands_members_after_policy_path_load() {
+        let profile = parse_str(
+            r#"
+[Proxy Group]
+Filtered = smart, include-other-group=Provider, policy-regex-filter=NodeA
+Provider = select, policy-path=policy-path/nodes.list
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut table = PolicyTable::from_profile(&profile).unwrap();
+        assert!(table.find_group("Filtered").unwrap().members.is_empty());
+
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures/synthetic");
+        let report = table
+            .load_policy_paths(
+                &profile,
+                crate::runtime::policy_path::PolicyPathLoadOptions {
+                    base_dir: fixture_dir,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(report.ok());
+        assert_eq!(report.proxies_added, 2);
+        assert_eq!(table.find_group("Filtered").unwrap().members, ["NodeA"]);
+    }
+
+    #[test]
+    fn include_other_group_preserves_separately_declared_group_member() {
+        let profile = parse_str(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8080
+[Proxy Group]
+Source = select, A
+Target = select, Source, include-other-group=Source
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        assert_eq!(table.find_group("Target").unwrap().members, ["Source", "A"]);
     }
 
     #[test]
