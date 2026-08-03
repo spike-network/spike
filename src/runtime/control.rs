@@ -183,6 +183,7 @@ pub struct ControlPlane {
     provider_refresh_notify: tokio::sync::Notify,
     provider_refresh_lock: tokio::sync::Mutex<()>,
     reload_lock: tokio::sync::Mutex<()>,
+    selection_lock: tokio::sync::Mutex<()>,
     transparent: TransparentControl,
     readiness: Arc<RuntimeReadiness>,
 }
@@ -221,6 +222,7 @@ impl ControlPlane {
             provider_refresh_notify: tokio::sync::Notify::new(),
             provider_refresh_lock: tokio::sync::Mutex::new(()),
             reload_lock: tokio::sync::Mutex::new(()),
+            selection_lock: tokio::sync::Mutex::new(()),
             transparent,
             readiness,
         }
@@ -352,6 +354,7 @@ impl ControlPlane {
                 remote_cache_writes: false,
                 require_complete_policy_paths: false,
                 activate_runtime_state: false,
+                activate_selection_state: false,
                 reuse_geoip: Some(&current.geoip),
                 runtime_metrics: &runtime_metrics,
             },
@@ -462,6 +465,7 @@ impl ControlPlane {
                 remote_cache_writes: true,
                 require_complete_policy_paths: scheduled_provider_refresh,
                 activate_runtime_state: true,
+                activate_selection_state: false,
                 reuse_geoip: None,
                 runtime_metrics: &runtime_metrics,
             },
@@ -511,10 +515,19 @@ impl ControlPlane {
                 .reconcile(&snap.profile, gateway.plan())
                 .context("apply reloaded Linux TPROXY plan")?;
         }
+        // Provider downloads are intentionally complete before taking this
+        // short lock. Re-apply the latest persisted choices under the same
+        // lock as the snapshot swap so a selection made while the candidate
+        // was loading cannot be lost at activation.
+        let (prev, selection_warnings) = {
+            let _selection_guard = self.selection_lock.lock().await;
+            let selection_warnings =
+                apply_group_selections(&snap.engine, &self.selection_store, Vec::new()).await;
+            (self.state.swap(snap), selection_warnings)
+        };
         // Abort previous hijack listeners so :53 can re-bind.
-        let prev = self.state.swap(snap);
         prev.hijack.abort();
-        log_selection_warnings(&self.current());
+        log_selection_warning_entries(&selection_warnings);
         if scheduled_provider_refresh {
             info!(
                 revision = reload.revision,
@@ -545,7 +558,7 @@ impl ControlPlane {
         group: &str,
         member: &str,
     ) -> Result<crate::runtime::ControlGroupSelection> {
-        let _reload_guard = self.reload_lock.lock().await;
+        let _selection_guard = self.selection_lock.lock().await;
         let snap = self.state.load_full();
         let (group, member) = snap.engine.canonical_selection(group, member)?;
         let override_active = snap
@@ -574,7 +587,7 @@ impl ControlPlane {
         &self,
         group: &str,
     ) -> Result<crate::runtime::ControlGroupSelection> {
-        let _reload_guard = self.reload_lock.lock().await;
+        let _selection_guard = self.selection_lock.lock().await;
         let snap = self.state.load_full();
         let definition = snap
             .engine
@@ -1207,6 +1220,7 @@ pub async fn load_snapshot(
             remote_cache_writes: true,
             require_complete_policy_paths: false,
             activate_runtime_state: true,
+            activate_selection_state: true,
             reuse_geoip: None,
             runtime_metrics,
         },
@@ -1224,6 +1238,7 @@ struct SnapshotLoadOptions<'a> {
     remote_cache_writes: bool,
     require_complete_policy_paths: bool,
     activate_runtime_state: bool,
+    activate_selection_state: bool,
     reuse_geoip: Option<&'a Arc<GeoDb>>,
     runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
 }
@@ -1336,7 +1351,7 @@ async fn load_snapshot_at_revision(
 
     // Apply and persist selections only after every fallible snapshot dependency
     // has loaded, so a failed reload cannot mutate the state used by the next one.
-    let selection_warnings = if options.activate_runtime_state {
+    let selection_warnings = if options.activate_selection_state {
         apply_group_selections(&engine, selection_store, selects).await
     } else {
         Vec::new()
@@ -1423,7 +1438,11 @@ async fn apply_group_selections(
 }
 
 pub(crate) fn log_selection_warnings(snapshot: &RuntimeSnapshot) {
-    for warning in &snapshot.selection_warnings {
+    log_selection_warning_entries(&snapshot.selection_warnings);
+}
+
+fn log_selection_warning_entries(warnings: &[SelectionWarning]) {
+    for warning in warnings {
         warn!(
             source = warning.source,
             group = warning.group.as_deref().unwrap_or(""),

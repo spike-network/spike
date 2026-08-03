@@ -8,7 +8,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CONTROL_PASSWORD: &str = "control-secret";
 
@@ -22,6 +22,7 @@ struct ProviderServer {
     address: SocketAddr,
     response: Arc<Mutex<ProviderResponse>>,
     policy_requests: Arc<AtomicU64>,
+    block_policy_fetches: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -36,9 +37,11 @@ impl ProviderServer {
             rules_body: "DOMAIN,blocked.example\n".to_string(),
         }));
         let policy_requests = Arc::new(AtomicU64::new(0));
+        let block_policy_fetches = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_response = Arc::clone(&response);
         let thread_requests = Arc::clone(&policy_requests);
+        let thread_block_policy_fetches = Arc::clone(&block_policy_fetches);
         let thread_stop = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
@@ -64,6 +67,11 @@ impl ProviderServer {
                             .unwrap_or("/");
                         let (status, body) = if path == "/policies" {
                             thread_requests.fetch_add(1, Ordering::Relaxed);
+                            while thread_block_policy_fetches.load(Ordering::Relaxed)
+                                && !thread_stop.load(Ordering::Relaxed)
+                            {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
                             let response = thread_response.lock().unwrap();
                             ("200 OK", response.policy_body.clone())
                         } else if path == "/rules" {
@@ -89,6 +97,7 @@ impl ProviderServer {
             address,
             response,
             policy_requests,
+            block_policy_fetches,
             stop,
             thread: Some(thread),
         }
@@ -108,6 +117,20 @@ impl ProviderServer {
 
     fn serve_rules(&self, domain: &str) {
         self.response.lock().unwrap().rules_body = format!("DOMAIN,{domain}\n");
+    }
+
+    fn set_policy_fetch_blocked(&self, blocked: bool) {
+        self.block_policy_fetches.store(blocked, Ordering::Relaxed);
+    }
+
+    fn wait_for_policy_request(&self) {
+        for _ in 0..240 {
+            if self.policy_requests.load(Ordering::Relaxed) > 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for a policy provider request");
     }
 }
 
@@ -152,6 +175,7 @@ impl RunningSpike {
             format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
                  [Proxy Group]\nRemote = select, policy-path={}, update-interval={update_interval}\n\
+                 Ops = select, DIRECT, REJECT\n\
                  [Rule]\nRULE-SET,{},REJECT\nFINAL,Remote\n",
                 server.url("/policies"),
                 server.url("/rules")
@@ -312,6 +336,18 @@ fn selected_members(groups: &Value) -> Vec<String> {
         .collect()
 }
 
+fn selected_group_member<'a>(groups: &'a Value, name: &str) -> Option<&'a str> {
+    groups["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|group| {
+            (group["name"] == name)
+                .then(|| group["selected"].as_str())
+                .flatten()
+        })
+}
+
 fn wait_for_status(
     runtime: &RunningSpike,
     predicate: impl Fn(&Value) -> bool,
@@ -446,4 +482,32 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
         logs.contains("provider refresh failed; keeping active snapshot"),
         "{logs}"
     );
+}
+
+#[test]
+fn provider_refresh_does_not_block_or_overwrite_group_selection() {
+    let server = ProviderServer::start("Node-A");
+    server.set_policy_fetch_blocked(true);
+    let runtime = RunningSpike::start_with_interval(&server, 60);
+    server.wait_for_policy_request();
+    let refreshing = wait_for_status(
+        &runtime,
+        |status| status["provider_refresh"]["refreshing"] == true,
+        "blocked provider refresh",
+    );
+    assert_eq!(refreshing["revision"], 1);
+
+    let started = Instant::now();
+    let selected = runtime.control_json(&["group", "select", "Ops", "REJECT"]);
+    let elapsed = started.elapsed();
+    assert_eq!(selected["member"], "REJECT");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "selection waited for provider I/O: {elapsed:?}"
+    );
+
+    server.set_policy_fetch_blocked(false);
+    wait_for_member(&runtime, "Node-A");
+    let groups = runtime.groups();
+    assert_eq!(selected_group_member(&groups, "Ops"), Some("REJECT"));
 }
