@@ -1033,34 +1033,99 @@ impl DnsResolver {
     }
 }
 
-async fn query_dot(addr: SocketAddr, sni: &str, query: &[u8], skip_cert: bool) -> Result<Vec<u8>> {
+type DotStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+type DotKey = (SocketAddr, String, bool);
+
+struct DotConn {
+    tls: DotStream,
+    last_used: Instant,
+}
+
+const DOT_POOL_MAX_PER_KEY: usize = 4;
+// Public DoT servers close idle connections quickly; treat older ones as dead.
+const DOT_IDLE_MAX: Duration = Duration::from_secs(20);
+
+fn dot_pool() -> &'static std::sync::Mutex<HashMap<DotKey, Vec<DotConn>>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<DotKey, Vec<DotConn>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(Default::default)
+}
+
+fn dot_pool_take(key: &DotKey) -> Option<DotStream> {
+    let mut pool = dot_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let list = pool.get_mut(key)?;
+    while let Some(conn) = list.pop() {
+        if conn.last_used.elapsed() < DOT_IDLE_MAX {
+            return Some(conn.tls);
+        }
+    }
+    None
+}
+
+fn dot_pool_put(key: DotKey, tls: DotStream) {
+    let mut pool = dot_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let list = pool.entry(key).or_default();
+    if list.len() < DOT_POOL_MAX_PER_KEY {
+        list.push(DotConn {
+            tls,
+            last_used: Instant::now(),
+        });
+    }
+}
+
+async fn dot_connect(addr: SocketAddr, sni: &str, skip_cert: bool) -> Result<DotStream> {
     use rustls_pki_types::ServerName;
     use tokio_rustls::TlsConnector;
 
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("DoT connect {addr}"))?;
+    let config = build_tls_client(skip_cert)?;
+    let connector = TlsConnector::from(config);
+    let name =
+        ServerName::try_from(sni.to_string()).map_err(|e| anyhow::anyhow!("DoT SNI: {e}"))?;
+    connector
+        .connect(name, tcp)
+        .await
+        .context("DoT handshake")
+}
+
+async fn dot_exchange(tls: &mut DotStream, query: &[u8]) -> Result<Vec<u8>> {
+    // DNS over TLS: 2-byte length prefix
+    let len = query.len() as u16;
+    tls.write_all(&len.to_be_bytes()).await?;
+    tls.write_all(query).await?;
+    tls.flush().await?;
+
+    let mut len_buf = [0u8; 2];
+    tls.read_exact(&mut len_buf).await?;
+    let rlen = u16::from_be_bytes(len_buf) as usize;
+    let mut resp = vec![0u8; rlen];
+    tls.read_exact(&mut resp).await?;
+    Ok(resp)
+}
+
+async fn query_dot(addr: SocketAddr, sni: &str, query: &[u8], skip_cert: bool) -> Result<Vec<u8>> {
     let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let tcp = tokio::net::TcpStream::connect(addr)
-            .await
-            .with_context(|| format!("DoT connect {addr}"))?;
-        let config = build_tls_client(skip_cert)?;
-        let connector = TlsConnector::from(config);
-        let name =
-            ServerName::try_from(sni.to_string()).map_err(|e| anyhow::anyhow!("DoT SNI: {e}"))?;
-        let mut tls = connector
-            .connect(name, tcp)
-            .await
-            .context("DoT handshake")?;
-
-        // DNS over TLS: 2-byte length prefix
-        let len = query.len() as u16;
-        tls.write_all(&len.to_be_bytes()).await?;
-        tls.write_all(query).await?;
-        tls.flush().await?;
-
-        let mut len_buf = [0u8; 2];
-        tls.read_exact(&mut len_buf).await?;
-        let rlen = u16::from_be_bytes(len_buf) as usize;
-        let mut resp = vec![0u8; rlen];
-        tls.read_exact(&mut resp).await?;
+        let key = (addr, sni.to_string(), skip_cert);
+        if let Some(mut tls) = dot_pool_take(&key) {
+            match dot_exchange(&mut tls, query).await {
+                Ok(resp) => {
+                    dot_pool_put(key, tls);
+                    return Ok(resp);
+                }
+                Err(error) => {
+                    tracing::debug!(%addr, %error, "pooled DoT connection failed; reconnecting")
+                }
+            }
+        }
+        let mut tls = dot_connect(addr, sni, skip_cert).await?;
+        let resp = dot_exchange(&mut tls, query).await?;
+        dot_pool_put(key, tls);
         Ok(resp)
     })
     .await;
