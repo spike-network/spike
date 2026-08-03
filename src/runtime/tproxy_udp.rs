@@ -108,7 +108,7 @@ impl SessionRouteState {
     }
 
     fn same_transport(&self, other: &Self) -> bool {
-        self.identity == other.identity
+        self.identity == other.identity && self.selection_generation == other.selection_generation
     }
 }
 
@@ -454,7 +454,7 @@ struct TransparentUdpFlow {
 mod tests {
     use super::*;
 
-    fn route() -> SessionRouteState {
+    fn route_state() -> SessionRouteState {
         SessionRouteState {
             identity: SessionRouteIdentity {
                 revision: 7,
@@ -469,7 +469,7 @@ mod tests {
 
     #[test]
     fn tproxy_session_route_reuses_leaf_until_revision_or_generation_changes() {
-        let mut route = route();
+        let mut route = route_state();
         assert!(route.is_fresh(7, 11));
         assert!(route.leaf_is_current(7, "G", 11));
 
@@ -482,5 +482,9 @@ mod tests {
         assert!(!route.leaf_is_current(8, "G", 11));
         assert!(!route.leaf_is_current(7, "G", 12));
         assert!(!route.leaf_is_current(7, "Other", 11));
+
+        let mut changed_generation = route_state();
+        changed_generation.selection_generation = 12;
+        assert!(!route.same_transport(&changed_generation));
     }
 }

@@ -453,7 +453,7 @@ async fn handle_client_udp(
         refresh_cached_udp_leaf(engine, cached, &host).await?;
     }
     let route = &route_cache[&cache_key];
-    let key = (from, format!("{}\0{}", route.policy, route.leaf_name));
+    let key = udp_session_key(from, route);
 
     // Prune closed sessions
     sessions.retain(|_, handle| !handle.is_closed());
@@ -523,6 +523,16 @@ fn cached_leaf_is_current(
         route.policy.eq_ignore_ascii_case(policy)
             && route.selection_generation == selection_generation
     })
+}
+
+fn udp_session_key(from: SocketAddr, route: &CachedUdpRoute) -> SessionKey {
+    (
+        from,
+        format!(
+            "{}\0{}\0{}",
+            route.policy, route.leaf_name, route.selection_generation
+        ),
+    )
 }
 
 pub(crate) async fn open_udp_session(
@@ -1950,6 +1960,33 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn underlying_selection_change_rekeys_an_unchanged_outer_leaf() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Outer = ss, 127.0.0.1, 10001, encrypt-method=aes-128-gcm, password=x, udp-relay=true, underlying-proxy=Under
+[Proxy Group]
+Under = select, DIRECT, REJECT
+Top = select, Outer
+"#,
+        );
+        engine.select_member("Under", "DIRECT").await.unwrap();
+        let mut route = cached_route_for_test(&engine, "Top", "example.com").await;
+        let source = addr(1, 40_000);
+        let first_key = udp_session_key(source, &route);
+        assert_eq!(route.leaf_name, "Outer");
+
+        engine.select_member("Under", "REJECT").await.unwrap();
+        assert!(
+            refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+                .await
+                .unwrap()
+        );
+        assert_eq!(route.leaf_name, "Outer");
+        assert_ne!(udp_session_key(source, &route), first_key);
     }
 
     #[tokio::test]
