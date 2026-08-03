@@ -29,6 +29,7 @@ pub const COMMON_GROUP_PARAMS: &[&str] = &[
     "policy-path",
     "policy-path-regex-filter",
     "external-policy-modifier", // apply params to each policy-path entry
+    "external-policy-name-prefix",
     "update-interval",
     "hidden",
     "no-alert",

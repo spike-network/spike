@@ -2107,8 +2107,11 @@ fn print_compat_diagnostic(finding: &CapabilityFinding, severity: CompatDiagnost
         CapabilityCategory::Section => "section",
         CapabilityCategory::GeneralKey => "General key",
         CapabilityCategory::Rule => "rule",
+        CapabilityCategory::RuleModifier => "rule modifier",
         CapabilityCategory::Group => "group",
+        CapabilityCategory::GroupParameter => "group parameter",
         CapabilityCategory::ProxyType => "proxy type",
+        CapabilityCategory::ProxyParameter => "proxy parameter",
     };
     let subject = finding
         .subject

@@ -56,6 +56,7 @@ pub const COMMON_PROXY_PARAMS: &[&str] = &[
     // Chaining / TLS common
     "underlying-proxy",
     "skip-cert-verify",
+    "skip-server-cert-verify",
     "sni",
     "server-cert-fingerprint-sha256",
     "alpn",
@@ -153,6 +154,7 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "ws-headers",
             "encrypt-method",
             "vmess-aead",
+            "tls",
         ],
         supports_udp_flag: false,
     },
@@ -184,6 +186,7 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         required_params: &["password"],
         optional_params: &[
             "download-bandwidth",
+            "upload-bandwidth",
             "port-hopping",
             "port-hopping-interval",
             "salamander-password",

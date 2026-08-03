@@ -1,12 +1,12 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "profile": "compat-fixture.conf",
   "parsed": true,
   "summary": {
-    "total": 24,
+    "total": 26,
     "active": 7,
     "partial": 7,
-    "parse_only": 7,
+    "parse_only": 9,
     "unsupported": 3
   },
   "capabilities": [
@@ -117,6 +117,24 @@
       "name": "ssh",
       "status": "parse-only",
       "reason": "proxy schema is accepted but no runtime dialer exists",
+      "subject": "Shell",
+      "source": "<string>",
+      "line": 11
+    },
+    {
+      "category": "proxy-parameter",
+      "name": "password",
+      "status": "parse-only",
+      "reason": "parameter is accepted, but its proxy type has no runtime dialer",
+      "subject": "Shell",
+      "source": "<string>",
+      "line": 11
+    },
+    {
+      "category": "proxy-parameter",
+      "name": "username",
+      "status": "parse-only",
+      "reason": "parameter is accepted, but its proxy type has no runtime dialer",
       "subject": "Shell",
       "source": "<string>",
       "line": 11

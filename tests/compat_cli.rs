@@ -62,6 +62,57 @@ fn strict_compat_allows_active_and_partial_capabilities() {
 }
 
 #[test]
+fn strict_compat_rejects_parse_only_proxy_parameters_and_rule_modifiers() {
+    let output = check("compat-parameters.conf", &["--compat-strict"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(
+            "compat error: proxy parameter `interface` (Edge): parameter is accepted by the proxy schema but not consumed"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "compat error: rule modifier `pre-matching` (IP-CIDR): modifier is parsed but not consumed"
+        ),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn partial_parameter_policy_controls_parameter_diagnostics() {
+    let output = check("compat-parameters.conf", &["--compat-partial", "error"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(
+            "compat error: group parameter `policy-regex-filter` (Auto): parameter is consumed with documented matching or provider limitations"
+        ),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn compat_json_includes_active_parameter_occurrences() {
+    let output = check("compat-parameters.conf", &["--compat"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| {
+                finding["category"] == "group-parameter"
+                    && finding["name"] == "hidden"
+                    && finding["status"] == "active"
+            })
+    );
+}
+
+#[test]
 fn partial_capabilities_can_warn_without_failing() {
     let output = check("run-mvp.conf", &["--compat-partial", "warn"]);
     assert!(output.status.success(), "{}", stderr(&output));

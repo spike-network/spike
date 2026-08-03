@@ -1,4 +1,7 @@
-use spike_core::profile::{GENERAL_KEYS, GROUP_TYPES, PROXY_TYPES, RULE_TYPES};
+use spike_core::profile::{
+    COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, FLAG_MODIFIERS, GENERAL_KEYS, GROUP_TYPES,
+    PROXY_TYPES, RULE_TYPES,
+};
 use spike_core::runtime::{CapabilityCategory, CapabilityStatus, capability_inventory};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -48,6 +51,37 @@ fn schema_capabilities_have_explicit_registry_entries() {
     assert_schema_matches_registry(
         CapabilityCategory::ProxyType,
         PROXY_TYPES.iter().map(|schema| schema.name),
+    );
+    assert_schema_matches_registry(
+        CapabilityCategory::ProxyParameter,
+        COMMON_PROXY_PARAMS
+            .iter()
+            .copied()
+            .chain(
+                PROXY_TYPES
+                    .iter()
+                    .flat_map(|schema| {
+                        schema
+                            .required_params
+                            .iter()
+                            .chain(schema.optional_params.iter())
+                    })
+                    .copied(),
+            )
+            .chain(["username", "password"]),
+    );
+    assert_schema_matches_registry(
+        CapabilityCategory::GroupParameter,
+        COMMON_GROUP_PARAMS.iter().copied().chain(
+            GROUP_TYPES
+                .iter()
+                .flat_map(|schema| schema.params.iter())
+                .copied(),
+        ),
+    );
+    assert_schema_matches_registry(
+        CapabilityCategory::RuleModifier,
+        FLAG_MODIFIERS.iter().copied(),
     );
 }
 
@@ -228,7 +262,10 @@ const fn category_name(category: CapabilityCategory) -> &'static str {
         CapabilityCategory::Section => "section",
         CapabilityCategory::GeneralKey => "general",
         CapabilityCategory::Rule => "rule",
+        CapabilityCategory::RuleModifier => "rule-modifier",
         CapabilityCategory::Group => "group",
+        CapabilityCategory::GroupParameter => "group-parameter",
         CapabilityCategory::ProxyType => "proxy",
+        CapabilityCategory::ProxyParameter => "proxy-parameter",
     }
 }

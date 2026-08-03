@@ -1,8 +1,9 @@
 //! Effective Surge profile capability classification.
 
 use crate::profile::{
-    Entry, Profile, SectionKind, lookup_general_key, lookup_group_type, lookup_proxy_type,
-    lookup_rule_type, parse_group_body, parse_proxy_body, parse_rule_line,
+    COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, Entry, Profile, SectionKind, lookup_general_key,
+    lookup_group_type, lookup_proxy_type, lookup_rule_type, parse_group_body, parse_proxy_body,
+    parse_rule_line,
 };
 use crate::runtime::policy::outbound_from_proxy_body;
 use serde::Serialize;
@@ -10,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Version of the machine-readable compatibility report shape.
-pub const COMPAT_REPORT_SCHEMA_VERSION: u32 = 1;
+pub const COMPAT_REPORT_SCHEMA_VERSION: u32 = 2;
 
 /// Kind of profile capability found in the user's effective profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -20,8 +21,11 @@ pub enum CapabilityCategory {
     Section,
     GeneralKey,
     Rule,
+    RuleModifier,
     Group,
+    GroupParameter,
     ProxyType,
+    ProxyParameter,
 }
 
 /// Runtime effect of a parsed profile capability.
@@ -266,6 +270,100 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("external", CapabilityStatus::ParseOnly),
 ];
 
+const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
+    registered("interface", CapabilityStatus::ParseOnly),
+    registered("allow-other-interface", CapabilityStatus::ParseOnly),
+    registered("dns-follow-interface", CapabilityStatus::ParseOnly),
+    registered("no-error-alert", CapabilityStatus::ParseOnly),
+    registered("ip-version", CapabilityStatus::ParseOnly),
+    registered("hybrid", CapabilityStatus::ParseOnly),
+    registered("tfo", CapabilityStatus::ParseOnly),
+    registered("tos", CapabilityStatus::ParseOnly),
+    registered("ecn", CapabilityStatus::ParseOnly),
+    registered("block-quic", CapabilityStatus::ParseOnly),
+    registered("test-url", CapabilityStatus::Active),
+    registered("test-timeout", CapabilityStatus::Active),
+    registered("test-udp", CapabilityStatus::ParseOnly),
+    registered("underlying-proxy", CapabilityStatus::Active),
+    registered("skip-cert-verify", CapabilityStatus::Partial),
+    registered("skip-server-cert-verify", CapabilityStatus::Partial),
+    registered("sni", CapabilityStatus::Partial),
+    registered("server-cert-fingerprint-sha256", CapabilityStatus::Partial),
+    registered("alpn", CapabilityStatus::Partial),
+    registered("client-cert", CapabilityStatus::Unsupported),
+    registered("shadow-tls-password", CapabilityStatus::Unsupported),
+    registered("shadow-tls-sni", CapabilityStatus::Unsupported),
+    registered("shadow-tls-version", CapabilityStatus::Unsupported),
+    registered("always-use-connect", CapabilityStatus::Active),
+    registered("headers", CapabilityStatus::Active),
+    registered("max-streams", CapabilityStatus::Active),
+    registered("udp-relay", CapabilityStatus::Partial),
+    registered("skip-common-name-verify", CapabilityStatus::Active),
+    registered("encrypt-method", CapabilityStatus::Partial),
+    registered("password", CapabilityStatus::Active),
+    registered("obfs", CapabilityStatus::Partial),
+    registered("obfs-host", CapabilityStatus::Active),
+    registered("obfs-uri", CapabilityStatus::Active),
+    registered("udp-port", CapabilityStatus::Active),
+    registered("psk", CapabilityStatus::Active),
+    registered("version", CapabilityStatus::Partial),
+    registered("reuse", CapabilityStatus::Active),
+    registered("username", CapabilityStatus::Active),
+    registered("ws", CapabilityStatus::Active),
+    registered("ws-path", CapabilityStatus::Active),
+    registered("ws-headers", CapabilityStatus::Active),
+    registered("vmess-aead", CapabilityStatus::Partial),
+    registered("tls", CapabilityStatus::Active),
+    registered("token", CapabilityStatus::Active),
+    registered("port-hopping", CapabilityStatus::Active),
+    registered("port-hopping-interval", CapabilityStatus::Active),
+    registered("uuid", CapabilityStatus::Active),
+    registered("download-bandwidth", CapabilityStatus::Active),
+    registered("upload-bandwidth", CapabilityStatus::Active),
+    registered("salamander-password", CapabilityStatus::Active),
+    registered("gecko-password", CapabilityStatus::Active),
+    registered("private-key", CapabilityStatus::ParseOnly),
+    registered("idle-timeout", CapabilityStatus::ParseOnly),
+    registered("server-fingerprint", CapabilityStatus::ParseOnly),
+    registered("section-name", CapabilityStatus::ParseOnly),
+    registered("exec", CapabilityStatus::ParseOnly),
+    registered("local-port", CapabilityStatus::ParseOnly),
+    registered("addresses", CapabilityStatus::ParseOnly),
+    registered("args", CapabilityStatus::ParseOnly),
+];
+
+const GROUP_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
+    registered("include-all-proxies", CapabilityStatus::Active),
+    registered("include-other-group", CapabilityStatus::Active),
+    registered("policy-regex-filter", CapabilityStatus::Partial),
+    registered("policy-path", CapabilityStatus::Partial),
+    registered("policy-path-regex-filter", CapabilityStatus::Partial),
+    registered("external-policy-modifier", CapabilityStatus::Active),
+    registered("external-policy-name-prefix", CapabilityStatus::Active),
+    registered("update-interval", CapabilityStatus::Active),
+    registered("hidden", CapabilityStatus::Active),
+    registered("no-alert", CapabilityStatus::ParseOnly),
+    registered("icon-url", CapabilityStatus::ParseOnly),
+    registered("url", CapabilityStatus::Active),
+    registered("interval", CapabilityStatus::Active),
+    registered("timeout", CapabilityStatus::Active),
+    registered("evaluate-before-use", CapabilityStatus::Active),
+    registered("tolerance", CapabilityStatus::Active),
+    registered("persistent", CapabilityStatus::Active),
+    registered("default", CapabilityStatus::Active),
+    registered("cellular", CapabilityStatus::ParseOnly),
+    registered("policy-priority", CapabilityStatus::Active),
+];
+
+const RULE_MODIFIER_CAPABILITIES: &[CapabilityRegistration] = &[
+    registered("no-resolve", CapabilityStatus::Active),
+    registered("extended-matching", CapabilityStatus::Active),
+    registered("force-remote-dns", CapabilityStatus::ParseOnly),
+    registered("dns-failed", CapabilityStatus::Active),
+    registered("extended-routing", CapabilityStatus::ParseOnly),
+    registered("pre-matching", CapabilityStatus::ParseOnly),
+];
+
 const fn classified(status: CapabilityStatus, reason: &'static str) -> Classification {
     Classification { status, reason }
 }
@@ -280,8 +378,11 @@ pub fn capability_inventory() -> Vec<CapabilityInventoryEntry> {
     let mut inventory = Vec::with_capacity(
         GENERAL_CAPABILITIES.len()
             + RULE_CAPABILITIES.len()
+            + RULE_MODIFIER_CAPABILITIES.len()
             + GROUP_CAPABILITIES.len()
-            + PROXY_CAPABILITIES.len(),
+            + GROUP_PARAMETER_CAPABILITIES.len()
+            + PROXY_CAPABILITIES.len()
+            + PROXY_PARAMETER_CAPABILITIES.len(),
     );
     inventory.extend(GENERAL_CAPABILITIES.iter().map(|registration| {
         inventory_entry(
@@ -297,6 +398,13 @@ pub fn capability_inventory() -> Vec<CapabilityInventoryEntry> {
             rule_classification(registration.name),
         )
     }));
+    inventory.extend(RULE_MODIFIER_CAPABILITIES.iter().map(|registration| {
+        inventory_entry(
+            CapabilityCategory::RuleModifier,
+            *registration,
+            rule_modifier_inventory_classification(registration.name),
+        )
+    }));
     inventory.extend(GROUP_CAPABILITIES.iter().map(|registration| {
         inventory_entry(
             CapabilityCategory::Group,
@@ -304,11 +412,25 @@ pub fn capability_inventory() -> Vec<CapabilityInventoryEntry> {
             group_classification(registration.name),
         )
     }));
+    inventory.extend(GROUP_PARAMETER_CAPABILITIES.iter().map(|registration| {
+        inventory_entry(
+            CapabilityCategory::GroupParameter,
+            *registration,
+            group_parameter_inventory_classification(registration.name),
+        )
+    }));
     inventory.extend(PROXY_CAPABILITIES.iter().map(|registration| {
         inventory_entry(
             CapabilityCategory::ProxyType,
             *registration,
             proxy_type_classification(registration.name),
+        )
+    }));
+    inventory.extend(PROXY_PARAMETER_CAPABILITIES.iter().map(|registration| {
+        inventory_entry(
+            CapabilityCategory::ProxyParameter,
+            *registration,
+            proxy_parameter_inventory_classification(registration.name),
         )
     }));
     inventory
@@ -543,6 +665,7 @@ fn scan_proxy_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
     };
     let type_name = parsed.type_name.to_ascii_lowercase();
     let base = proxy_type_classification(&type_name);
+    let mut type_was_reported = false;
     if matches!(
         base.status,
         CapabilityStatus::Active | CapabilityStatus::Partial
@@ -551,23 +674,37 @@ fn scan_proxy_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
         push_dynamic(
             findings,
             CapabilityCategory::ProxyType,
-            type_name,
+            type_name.clone(),
             CapabilityStatus::Unsupported,
             format!("runtime rejected definition: {error}"),
             Some(name.clone()),
             entry,
         );
-        return;
+        type_was_reported = true;
     }
-    push_classified(
-        findings,
-        CapabilityCategory::ProxyType,
-        type_name,
-        base,
-        Some(name.clone()),
-        entry.file().map(display_path),
-        Some(entry.line()),
-    );
+    if !type_was_reported {
+        push_classified(
+            findings,
+            CapabilityCategory::ProxyType,
+            type_name.clone(),
+            base,
+            Some(name.clone()),
+            entry.file().map(display_path),
+            Some(entry.line()),
+        );
+    }
+    for (parameter, value) in &parsed.params {
+        let parameter = parameter.to_ascii_lowercase();
+        push_classified(
+            findings,
+            CapabilityCategory::ProxyParameter,
+            parameter.clone(),
+            proxy_parameter_classification(&parsed, &parameter, value),
+            Some(name.clone()),
+            entry.file().map(display_path),
+            Some(entry.line()),
+        );
+    }
 }
 
 fn scan_group_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
@@ -575,15 +712,30 @@ fn scan_group_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
         return;
     };
     match parse_group_body(body) {
-        Ok(group) => push_classified(
-            findings,
-            CapabilityCategory::Group,
-            group.type_name.to_ascii_lowercase(),
-            group_classification(&group.type_name),
-            Some(name.clone()),
-            entry.file().map(display_path),
-            Some(entry.line()),
-        ),
+        Ok(group) => {
+            let type_name = group.type_name.to_ascii_lowercase();
+            push_classified(
+                findings,
+                CapabilityCategory::Group,
+                type_name.clone(),
+                group_classification(&type_name),
+                Some(name.clone()),
+                entry.file().map(display_path),
+                Some(entry.line()),
+            );
+            for (parameter, value) in &group.params {
+                let parameter = parameter.to_ascii_lowercase();
+                push_classified(
+                    findings,
+                    CapabilityCategory::GroupParameter,
+                    parameter.clone(),
+                    group_parameter_classification(&group, &parameter, value),
+                    Some(name.clone()),
+                    entry.file().map(display_path),
+                    Some(entry.line()),
+                );
+            }
+        }
         Err(error) => push_dynamic(
             findings,
             CapabilityCategory::Group,
@@ -602,6 +754,7 @@ fn scan_rule_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
     };
     match parse_rule_line(value) {
         Ok(rule) => {
+            let rule_type = rule.rtype.to_ascii_uppercase();
             let builtin = if rule.rtype.eq_ignore_ascii_case("RULE-SET") {
                 rule.value.as_deref().and_then(|name| {
                     if name.eq_ignore_ascii_case("LAN") {
@@ -624,12 +777,38 @@ fn scan_rule_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
             push_classified(
                 findings,
                 CapabilityCategory::Rule,
-                rule.rtype.to_ascii_uppercase(),
+                rule_type.clone(),
                 builtin.unwrap_or_else(|| rule_classification(&rule.rtype)),
-                builtin.and(rule.value),
+                builtin.and_then(|_| rule.value.clone()),
                 entry.file().map(display_path),
                 Some(entry.line()),
             );
+            for modifier in &rule.flags {
+                let modifier = modifier.to_ascii_lowercase();
+                push_classified(
+                    findings,
+                    CapabilityCategory::RuleModifier,
+                    modifier.clone(),
+                    rule_modifier_classification(&rule_type, &modifier),
+                    Some(rule_type.clone()),
+                    entry.file().map(display_path),
+                    Some(entry.line()),
+                );
+            }
+            for (parameter, _) in &rule.params {
+                push_classified(
+                    findings,
+                    CapabilityCategory::RuleModifier,
+                    parameter.to_ascii_lowercase(),
+                    classified(
+                        CapabilityStatus::Unsupported,
+                        "key=value rule parameters are preserved but have no registered runtime semantics",
+                    ),
+                    Some(rule_type.clone()),
+                    entry.file().map(display_path),
+                    Some(entry.line()),
+                );
+            }
         }
         Err(error) => push_dynamic(
             findings,
@@ -967,6 +1146,659 @@ fn proxy_type_classification(name: &str) -> Classification {
     }
 }
 
+fn proxy_parameter_inventory_classification(name: &str) -> Classification {
+    registration_classification(
+        PROXY_PARAMETER_CAPABILITIES,
+        name,
+        "parameter is consumed by at least one supported proxy runtime path",
+        "parameter is consumed only for the documented proxy types or value subset",
+        "parameter is accepted by the proxy schema but not consumed by the runtime",
+        "parameter requests a feature that the runtime rejects instead of silently ignoring",
+    )
+}
+
+fn proxy_parameter_classification(
+    proxy: &crate::profile::ParsedProxy,
+    name: &str,
+    value: &str,
+) -> Classification {
+    let proxy_type = proxy.type_name.to_ascii_lowercase();
+    let proxy_type = proxy_type.as_str();
+    let registered = proxy_parameter_inventory_classification(name);
+    if registered.reason == MISSING_REGISTRY_ENTRY {
+        return classified(
+            CapabilityStatus::Unsupported,
+            "unknown proxy parameter has no registered runtime semantics",
+        );
+    }
+    if registered.status == CapabilityStatus::Unsupported {
+        return registered;
+    }
+
+    if !proxy_parameter_allowed_for_type(proxy_type, name) {
+        return classified(
+            CapabilityStatus::Unsupported,
+            "parameter is not valid for this proxy type",
+        );
+    }
+
+    let proxy_type_status = proxy_type_classification(proxy_type);
+    if proxy_type_status.status == CapabilityStatus::Unsupported {
+        return classified(
+            CapabilityStatus::Unsupported,
+            "parameter belongs to a proxy type without a registered runtime dialer",
+        );
+    }
+    if proxy_type_status.status == CapabilityStatus::ParseOnly {
+        return classified(
+            CapabilityStatus::ParseOnly,
+            "parameter is accepted, but its proxy type has no runtime dialer",
+        );
+    }
+
+    match name {
+        "interface"
+        | "allow-other-interface"
+        | "dns-follow-interface"
+        | "no-error-alert"
+        | "ip-version"
+        | "hybrid"
+        | "tfo"
+        | "tos"
+        | "ecn"
+        | "block-quic"
+        | "test-udp" => classified(
+            CapabilityStatus::ParseOnly,
+            "parameter is accepted by the proxy schema but not consumed by the runtime",
+        ),
+        "test-url" | "test-timeout" => classified(
+            CapabilityStatus::Active,
+            "configures health probing for this proxy policy",
+        ),
+        "underlying-proxy" if proxy_type == "direct" || value.trim().is_empty() => classified(
+            CapabilityStatus::Unsupported,
+            "DIRECT cannot wrap an underlying policy and an empty chain target has no runtime meaning",
+        ),
+        "underlying-proxy" => classified(
+            CapabilityStatus::Active,
+            "builds the recursive TCP and datagram policy chain",
+        ),
+        "skip-cert-verify"
+        | "skip-server-cert-verify"
+        | "sni"
+        | "server-cert-fingerprint-sha256"
+        | "alpn" => {
+            if proxy_uses_tls_parameter(proxy, name) {
+                classified(
+                    CapabilityStatus::Active,
+                    "parameter is consumed by this TLS-capable proxy dialer",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "parameter is accepted but this proxy type has no matching TLS wrapper",
+                )
+            }
+        }
+        "username" => {
+            if matches!(
+                proxy_type,
+                "http"
+                    | "https"
+                    | "h2-connect"
+                    | "socks5"
+                    | "socks5-tls"
+                    | "vmess"
+                    | "trust-tunnel"
+                    | "tuic-v5"
+            ) {
+                registered
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "credential parameter is accepted but not read by this proxy dialer",
+                )
+            }
+        }
+        "password" => {
+            if matches!(
+                proxy_type,
+                "http"
+                    | "https"
+                    | "h2-connect"
+                    | "socks5"
+                    | "socks5-tls"
+                    | "ss"
+                    | "trojan"
+                    | "anytls"
+                    | "hysteria2"
+                    | "trust-tunnel"
+                    | "tuic-v5"
+            ) {
+                registered
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "credential parameter is accepted but not read by this proxy dialer",
+                )
+            }
+        }
+        "udp-relay" => {
+            if matches!(proxy_type, "socks5" | "socks5-tls" | "ss") {
+                classified(
+                    CapabilityStatus::Active,
+                    "flag enables this proxy dialer's datagram relay path",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "proxy datagram support is selected by the runtime capability, not this flag",
+                )
+            }
+        }
+        "encrypt-method" => encrypt_method_classification(proxy_type, value),
+        "obfs" => obfs_classification(proxy_type, value),
+        "obfs-host" => {
+            if proxy_has_active_obfs(proxy) {
+                classified(
+                    CapabilityStatus::Active,
+                    "configures the host used by the selected obfuscation transport",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "obfs-host is not consumed without an active obfuscation transport",
+                )
+            }
+        }
+        "obfs-uri" => {
+            if proxy_has_http_obfs(proxy) {
+                classified(
+                    CapabilityStatus::Active,
+                    "configures the request path used by HTTP obfuscation",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "obfs-uri is only consumed when obfs=http",
+                )
+            }
+        }
+        "ws-path" | "ws-headers" => {
+            if proxy_param_truthy(proxy, "ws") {
+                classified(
+                    CapabilityStatus::Active,
+                    "parameter configures the enabled WebSocket transport",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "WebSocket transport parameter is not consumed unless ws is enabled",
+                )
+            }
+        }
+        "port-hopping-interval" => {
+            if proxy_param_nonempty(proxy, "port-hopping") {
+                classified(
+                    CapabilityStatus::Active,
+                    "configures the enabled port-hopping schedule",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "port-hopping-interval is not consumed without port-hopping",
+                )
+            }
+        }
+        "udp-port" => {
+            if proxy_param_truthy(proxy, "udp-relay") {
+                classified(
+                    CapabilityStatus::Active,
+                    "overrides the enabled Shadowsocks UDP relay server port",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "udp-port is not consumed while UDP relay is disabled",
+                )
+            }
+        }
+        "version" => {
+            if proxy_type == "snell" && matches!(value.trim(), "4" | "5") {
+                classified(
+                    CapabilityStatus::Active,
+                    "selects an implemented Snell wire version",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::Unsupported,
+                    "requested Snell version has no compatible runtime wire implementation",
+                )
+            }
+        }
+        "vmess-aead" => {
+            if matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            ) {
+                classified(
+                    CapabilityStatus::Active,
+                    "selects the implemented VMess AEAD wire format",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::Unsupported,
+                    "legacy or invalid VMess AEAD selection is rejected by the runtime",
+                )
+            }
+        }
+        _ => registered,
+    }
+}
+
+fn encrypt_method_classification(proxy_type: &str, value: &str) -> Classification {
+    let value = value.trim().to_ascii_lowercase();
+    let active = match proxy_type {
+        "ss" => matches!(
+            value.as_str(),
+            "aes-128-gcm"
+                | "aes-256-gcm"
+                | "chacha20-ietf-poly1305"
+                | "chacha20-poly1305"
+                | "2022-blake3-aes-128-gcm"
+                | "2022-blake3-aes-256-gcm"
+                | "2022-blake3-chacha20-poly1305"
+        ),
+        "vmess" => matches!(
+            value.as_str(),
+            "auto" | "aes-128-gcm" | "chacha20-poly1305" | "chacha20-ietf-poly1305" | "chacha20"
+        ),
+        _ => false,
+    };
+    if active {
+        classified(
+            CapabilityStatus::Active,
+            "selects a cipher implemented by this proxy dialer",
+        )
+    } else {
+        classified(
+            CapabilityStatus::Unsupported,
+            "requested cipher is not implemented by this proxy dialer",
+        )
+    }
+}
+
+fn obfs_classification(proxy_type: &str, value: &str) -> Classification {
+    let value = value.trim().to_ascii_lowercase();
+    if (proxy_type == "ss" && matches!(value.as_str(), "http" | "tls"))
+        || (proxy_type == "snell" && value == "http")
+    {
+        classified(
+            CapabilityStatus::Active,
+            "selects an obfuscation mode implemented by this proxy dialer",
+        )
+    } else {
+        classified(
+            CapabilityStatus::Unsupported,
+            "requested obfuscation mode is not implemented by this proxy dialer",
+        )
+    }
+}
+
+fn proxy_parameter_allowed_for_type(proxy_type: &str, name: &str) -> bool {
+    if COMMON_PROXY_PARAMS
+        .iter()
+        .any(|parameter| parameter.eq_ignore_ascii_case(name))
+        || matches!(name, "username" | "password")
+    {
+        return true;
+    }
+    lookup_proxy_type(proxy_type).is_some_and(|schema| {
+        schema
+            .required_params
+            .iter()
+            .chain(schema.optional_params.iter())
+            .any(|parameter| parameter.eq_ignore_ascii_case(name))
+    })
+}
+
+fn proxy_uses_tls_parameter(proxy: &crate::profile::ParsedProxy, name: &str) -> bool {
+    let proxy_type = proxy.type_name.to_ascii_lowercase();
+    let proxy_type = proxy_type.as_str();
+    if name == "skip-server-cert-verify" && proxy_type == "socks5-tls" {
+        return false;
+    }
+    if proxy_type == "vmess" {
+        return name == "sni"
+            || proxy_param(proxy, "sni").is_some()
+            || proxy_param_truthy(proxy, "tls");
+    }
+    matches!(
+        proxy_type,
+        "https"
+            | "h2-connect"
+            | "socks5-tls"
+            | "trojan"
+            | "vmess"
+            | "anytls"
+            | "hysteria2"
+            | "tuic"
+            | "tuic-v5"
+            | "trust-tunnel"
+    )
+}
+
+fn proxy_param<'a>(proxy: &'a crate::profile::ParsedProxy, name: &str) -> Option<&'a str> {
+    proxy
+        .params
+        .iter()
+        .find(|(parameter, _)| parameter.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn proxy_param_truthy(proxy: &crate::profile::ParsedProxy, name: &str) -> bool {
+    proxy_param(proxy, name).is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        )
+    })
+}
+
+fn proxy_param_nonempty(proxy: &crate::profile::ParsedProxy, name: &str) -> bool {
+    proxy_param(proxy, name).is_some_and(|value| !value.trim().is_empty())
+}
+
+fn proxy_obfs_mode(proxy: &crate::profile::ParsedProxy) -> Option<&str> {
+    proxy_param(proxy, "obfs")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn proxy_has_active_obfs(proxy: &crate::profile::ParsedProxy) -> bool {
+    let proxy_type = proxy.type_name.to_ascii_lowercase();
+    proxy_obfs_mode(proxy).is_some_and(|mode| {
+        (proxy_type == "ss" && matches!(mode.to_ascii_lowercase().as_str(), "http" | "tls"))
+            || (proxy_type == "snell" && mode.eq_ignore_ascii_case("http"))
+    })
+}
+
+fn proxy_has_http_obfs(proxy: &crate::profile::ParsedProxy) -> bool {
+    matches!(
+        proxy.type_name.to_ascii_lowercase().as_str(),
+        "ss" | "snell"
+    ) && proxy_obfs_mode(proxy).is_some_and(|mode| mode.eq_ignore_ascii_case("http"))
+}
+
+fn group_parameter_inventory_classification(name: &str) -> Classification {
+    registration_classification(
+        GROUP_PARAMETER_CAPABILITIES,
+        name,
+        "parameter is consumed by the current proxy-group runtime",
+        "parameter is consumed with documented matching or provider limitations",
+        "parameter is accepted by the proxy-group schema but not consumed by the runtime",
+        "parameter has no usable proxy-group runtime semantics",
+    )
+}
+
+fn group_parameter_classification(
+    group: &crate::profile::ParsedGroup,
+    name: &str,
+    value: &str,
+) -> Classification {
+    let group_type = group.type_name.to_ascii_lowercase();
+    let group_type = group_type.as_str();
+    if name.contains(':') {
+        return classified(
+            CapabilityStatus::ParseOnly,
+            "network condition mapping is preserved but advanced group selection is not implemented",
+        );
+    }
+
+    let registered = group_parameter_inventory_classification(name);
+    if registered.reason == MISSING_REGISTRY_ENTRY {
+        return classified(
+            CapabilityStatus::Unsupported,
+            "unknown proxy-group parameter has no registered runtime semantics",
+        );
+    }
+    if !group_parameter_allowed_for_type(group_type, name) {
+        return classified(
+            CapabilityStatus::Unsupported,
+            "parameter is not valid for this proxy-group type",
+        );
+    }
+    if group_classification(group_type).status == CapabilityStatus::Unsupported {
+        return classified(
+            CapabilityStatus::Unsupported,
+            "parameter belongs to an unknown proxy-group type",
+        );
+    }
+
+    match name {
+        "evaluate-before-use" if matches!(group_type, "url-test" | "url" | "smart") => classified(
+            CapabilityStatus::Active,
+            "controls synchronous first-use probing for this automatic group",
+        ),
+        "evaluate-before-use" => classified(
+            CapabilityStatus::ParseOnly,
+            "parameter has no supported first-use probing semantics for this group type",
+        ),
+        "interval"
+            if matches!(group_type, "fallback" | "load-balance")
+                && group_param_truthy(group, "evaluate-before-use") =>
+        {
+            classified(
+                CapabilityStatus::ParseOnly,
+                "evaluate-before-use suppresses background probes, but this group has no synchronous first-use probe path",
+            )
+        }
+        "interval"
+            if matches!(
+                group_type,
+                "url-test" | "url" | "fallback" | "load-balance" | "smart"
+            ) =>
+        {
+            classified(
+                CapabilityStatus::Active,
+                "configures this automatic group's background or first-use probe interval",
+            )
+        }
+        "interval" => classified(
+            CapabilityStatus::ParseOnly,
+            "selection and network-context groups do not schedule automatic probes",
+        ),
+        "policy-path" if value.trim().is_empty() => classified(
+            CapabilityStatus::Unsupported,
+            "empty policy-path cannot load a provider",
+        ),
+        "policy-path" if looks_like_url(value) => classified(
+            CapabilityStatus::Partial,
+            "remote provider loading is cache-first and refreshes asynchronously",
+        ),
+        "policy-path" => classified(
+            CapabilityStatus::Active,
+            "local provider file is loaded when the policy table is built",
+        ),
+        "policy-regex-filter" => {
+            if group_param_truthy(group, "include-all-proxies")
+                || group_has_policy_path(group)
+                || group_has_include_other_group(group)
+            {
+                registered
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "filter is not consumed without include-all-proxies, include-other-group, or policy-path",
+                )
+            }
+        }
+        "policy-path-regex-filter" if group_param(group, "policy-regex-filter").is_some() => {
+            classified(
+                CapabilityStatus::ParseOnly,
+                "policy-path-regex-filter is shadowed by policy-regex-filter",
+            )
+        }
+        "policy-path-regex-filter" => provider_parameter_classification(
+            group,
+            CapabilityStatus::Partial,
+            "provider filter uses the documented simplified matching subset",
+        ),
+        "external-policy-modifier" | "external-policy-name-prefix" => {
+            provider_parameter_classification(
+                group,
+                CapabilityStatus::Active,
+                "parameter transforms entries imported from policy-path",
+            )
+        }
+        "update-interval" => {
+            if group_remote_policy_path(group) {
+                classified(
+                    CapabilityStatus::Active,
+                    "configures remote policy-path cache freshness and refresh scheduling",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "update-interval is only consumed by a remote policy-path",
+                )
+            }
+        }
+        "include-other-group" if value.trim().trim_matches('"').trim().is_empty() => classified(
+            CapabilityStatus::ParseOnly,
+            "empty include-other-group does not import any members",
+        ),
+        _ => registered,
+    }
+}
+
+fn group_parameter_allowed_for_type(group_type: &str, name: &str) -> bool {
+    if COMMON_GROUP_PARAMS
+        .iter()
+        .any(|parameter| parameter.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    lookup_group_type(group_type).is_some_and(|schema| {
+        schema
+            .params
+            .iter()
+            .any(|parameter| parameter.eq_ignore_ascii_case(name))
+    })
+}
+
+fn group_param<'a>(group: &'a crate::profile::ParsedGroup, name: &str) -> Option<&'a str> {
+    group
+        .params
+        .iter()
+        .find(|(parameter, _)| parameter.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn group_param_truthy(group: &crate::profile::ParsedGroup, name: &str) -> bool {
+    group_param(group, name).is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        )
+    })
+}
+
+fn group_has_policy_path(group: &crate::profile::ParsedGroup) -> bool {
+    group_param(group, "policy-path").is_some_and(|value| !value.trim().is_empty())
+}
+
+fn group_has_include_other_group(group: &crate::profile::ParsedGroup) -> bool {
+    group_param(group, "include-other-group").is_some_and(|value| {
+        value
+            .trim()
+            .trim_matches('"')
+            .split(',')
+            .any(|name| !name.trim().trim_matches('"').trim().is_empty())
+    })
+}
+
+fn group_remote_policy_path(group: &crate::profile::ParsedGroup) -> bool {
+    group_param(group, "policy-path").is_some_and(looks_like_url)
+}
+
+fn provider_parameter_classification(
+    group: &crate::profile::ParsedGroup,
+    active_status: CapabilityStatus,
+    active_reason: &'static str,
+) -> Classification {
+    if group_has_policy_path(group) {
+        classified(active_status, active_reason)
+    } else {
+        classified(
+            CapabilityStatus::ParseOnly,
+            "provider parameter is not consumed without policy-path",
+        )
+    }
+}
+
+fn rule_modifier_inventory_classification(name: &str) -> Classification {
+    registration_classification(
+        RULE_MODIFIER_CAPABILITIES,
+        name,
+        "modifier is consumed by the ordered router for supported rule types",
+        "modifier is consumed with documented rule-context limitations",
+        "modifier is parsed but not consumed by the ordered router",
+        "modifier has no registered rule runtime semantics",
+    )
+}
+
+fn rule_modifier_classification(rule_type: &str, name: &str) -> Classification {
+    let registered = rule_modifier_inventory_classification(name);
+    if registered.reason == MISSING_REGISTRY_ENTRY {
+        return classified(
+            CapabilityStatus::Unsupported,
+            "unknown rule modifier has no registered runtime semantics",
+        );
+    }
+    match name {
+        "no-resolve" | "extended-matching" if matches!(rule_type, "DOMAIN-SET" | "RULE-SET") => {
+            classified(
+                CapabilityStatus::Partial,
+                "modifier is propagated to expanded set entries and only affects compatible child rules",
+            )
+        }
+        "no-resolve" if matches!(rule_type, "IP-CIDR" | "IP-CIDR6" | "GEOIP" | "IP-ASN") => {
+            registered
+        }
+        "extended-matching" if matches!(rule_type, "DOMAIN" | "DOMAIN-SUFFIX") => registered,
+        "dns-failed" if rule_type == "FINAL" => registered,
+        "force-remote-dns" | "extended-routing" | "pre-matching" => registered,
+        _ => classified(
+            CapabilityStatus::ParseOnly,
+            "modifier is accepted on this rule line but has no runtime effect in this context",
+        ),
+    }
+}
+
+fn registration_classification(
+    registrations: &[CapabilityRegistration],
+    name: &str,
+    active_reason: &'static str,
+    partial_reason: &'static str,
+    parse_only_reason: &'static str,
+    unsupported_reason: &'static str,
+) -> Classification {
+    let Some(registration) = registrations
+        .iter()
+        .find(|registration| registration.name.eq_ignore_ascii_case(name))
+    else {
+        return classified(CapabilityStatus::Unsupported, MISSING_REGISTRY_ENTRY);
+    };
+    let reason = match registration.status {
+        CapabilityStatus::Active => active_reason,
+        CapabilityStatus::Partial => partial_reason,
+        CapabilityStatus::ParseOnly => parse_only_reason,
+        CapabilityStatus::Unsupported => unsupported_reason,
+    };
+    classified(registration.status, reason)
+}
+
 fn looks_like_url(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
@@ -1038,6 +1870,460 @@ enabled = true
         assert_eq!(proxy.name, "ss");
         assert_eq!(proxy.status, CapabilityStatus::Unsupported);
         assert!(proxy.reason.contains("unsupported shadowsocks method"));
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "encrypt-method",
+            "Bad",
+            CapabilityStatus::Unsupported,
+        );
+    }
+
+    #[test]
+    fn parameter_and_modifier_capabilities_are_reported_per_occurrence() {
+        let profile = parse_str(
+            "[Proxy]\n\
+             Edge = http, proxy.example, 8080, interface=en0, ip-version=prefer-v4, tfo=true, tos=16, ecn=true, block-quic=on, test-udp=true, test-url=https://example.com/generate_204, underlying-proxy=DIRECT\n\
+             [Proxy Group]\n\
+             Auto = url-test, Edge, include-all-proxies=true, policy-regex-filter=^Edge$, hidden=true, no-alert=true\n\
+             [Rule]\n\
+             IP-CIDR,10.0.0.0/8,Auto,no-resolve,pre-matching,force-remote-dns,extended-routing\n\
+             FINAL,Auto,dns-failed\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        for parameter in [
+            "interface",
+            "ip-version",
+            "tfo",
+            "tos",
+            "ecn",
+            "block-quic",
+            "test-udp",
+        ] {
+            assert_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                CapabilityStatus::ParseOnly,
+            );
+        }
+        for parameter in ["test-url", "underlying-proxy"] {
+            assert_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                CapabilityStatus::Active,
+            );
+        }
+
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "policy-regex-filter",
+            CapabilityStatus::Partial,
+        );
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "hidden",
+            CapabilityStatus::Active,
+        );
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "no-alert",
+            CapabilityStatus::ParseOnly,
+        );
+
+        for modifier in ["pre-matching", "force-remote-dns", "extended-routing"] {
+            assert_finding_status(
+                &findings,
+                CapabilityCategory::RuleModifier,
+                modifier,
+                CapabilityStatus::ParseOnly,
+            );
+        }
+        for modifier in ["no-resolve", "dns-failed"] {
+            assert_finding_status(
+                &findings,
+                CapabilityCategory::RuleModifier,
+                modifier,
+                CapabilityStatus::Active,
+            );
+        }
+    }
+
+    #[test]
+    fn context_sensitive_proxy_parameters_report_effective_runtime_status() {
+        let profile = parse_str(
+            "[Proxy]\n\
+             Tls = https, proxy.example, 443, sni=proxy.example, skip-cert-verify=true, skip-server-cert-verify=true, server-cert-fingerprint-sha256=0000000000000000000000000000000000000000000000000000000000000000, alpn=h2\n\
+             Socks = socks5, proxy.example, 1080, udp-relay=true\n\
+             SocksTls = socks5-tls, proxy.example, 1081, skip-server-cert-verify=true\n\
+             Ss = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, udp-relay=true, udp-port=8389\n\
+             SsNoUdp = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, udp-port=8389\n\
+             SsNoObfs = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, obfs-host=unused.example, obfs-uri=/unused\n\
+             SsTlsObfs = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, obfs=tls, obfs-host=tls.example, obfs-uri=/unused\n\
+             SsHttpObfs = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, obfs=http, obfs-host=http.example, obfs-uri=/active\n\
+             Trojan = trojan, proxy.example, 443, password=secret, udp-relay=true, ws-path=/unused, ws-headers=Host:unused.example\n\
+             TrojanWs = trojan, proxy.example, 443, password=secret, ws=true, ws-path=/active, ws-headers=Host:active.example\n\
+             Snell = snell, proxy.example, 443, psk=secret, version=4, obfs=http\n\
+             Vmess = vmess, proxy.example, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, encrypt-method=auto, vmess-aead=true\n\
+             VmessPlain = vmess, proxy.example, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, skip-cert-verify=true, server-cert-fingerprint-sha256=0000000000000000000000000000000000000000000000000000000000000000, alpn=h2, ws-path=/unused, ws-headers=Host:unused.example\n\
+             VmessTls = vmess, proxy.example, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, tls=true, skip-cert-verify=true, server-cert-fingerprint-sha256=0000000000000000000000000000000000000000000000000000000000000000, alpn=h2\n\
+             VmessWs = vmess, proxy.example, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, ws=true, ws-path=/active, ws-headers=Host:active.example\n\
+             HyNoHop = hysteria2, proxy.example, 443, password=secret, port-hopping-interval=15\n\
+             HyHop = hysteria2, proxy.example, 443, password=secret, port-hopping=28000;29000, port-hopping-interval=15\n\
+             Shell = ssh, proxy.example, 22, username=root, password=secret, token=invalid\n\
+             Plain = direct, sni=unused.example, underlying-proxy=Tls\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        for parameter in [
+            "sni",
+            "skip-cert-verify",
+            "skip-server-cert-verify",
+            "server-cert-fingerprint-sha256",
+            "alpn",
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                "Tls",
+                CapabilityStatus::Active,
+            );
+        }
+        for subject in ["Socks", "Ss"] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                "udp-relay",
+                subject,
+                CapabilityStatus::Active,
+            );
+        }
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "udp-relay",
+            "Trojan",
+            CapabilityStatus::ParseOnly,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "sni",
+            "Plain",
+            CapabilityStatus::ParseOnly,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "underlying-proxy",
+            "Plain",
+            CapabilityStatus::Unsupported,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "skip-server-cert-verify",
+            "SocksTls",
+            CapabilityStatus::ParseOnly,
+        );
+        for (parameter, subject) in [
+            ("encrypt-method", "Ss"),
+            ("version", "Snell"),
+            ("obfs", "Snell"),
+            ("encrypt-method", "Vmess"),
+            ("vmess-aead", "Vmess"),
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                subject,
+                CapabilityStatus::Active,
+            );
+        }
+        for (parameter, subject) in [
+            ("skip-cert-verify", "VmessPlain"),
+            ("server-cert-fingerprint-sha256", "VmessPlain"),
+            ("alpn", "VmessPlain"),
+            ("ws-path", "VmessPlain"),
+            ("ws-headers", "VmessPlain"),
+            ("ws-path", "Trojan"),
+            ("ws-headers", "Trojan"),
+            ("obfs-host", "SsNoObfs"),
+            ("obfs-uri", "SsNoObfs"),
+            ("obfs-uri", "SsTlsObfs"),
+            ("port-hopping-interval", "HyNoHop"),
+            ("udp-port", "SsNoUdp"),
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                subject,
+                CapabilityStatus::ParseOnly,
+            );
+        }
+        for (parameter, subject) in [
+            ("skip-cert-verify", "VmessTls"),
+            ("server-cert-fingerprint-sha256", "VmessTls"),
+            ("alpn", "VmessTls"),
+            ("ws-path", "VmessWs"),
+            ("ws-headers", "VmessWs"),
+            ("ws-path", "TrojanWs"),
+            ("ws-headers", "TrojanWs"),
+            ("obfs-host", "SsTlsObfs"),
+            ("obfs-host", "SsHttpObfs"),
+            ("obfs-uri", "SsHttpObfs"),
+            ("port-hopping-interval", "HyHop"),
+            ("udp-port", "Ss"),
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                subject,
+                CapabilityStatus::Active,
+            );
+        }
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "token",
+            "Shell",
+            CapabilityStatus::Unsupported,
+        );
+    }
+
+    #[test]
+    fn context_sensitive_group_parameters_follow_runtime_consumers() {
+        let profile = parse_str(
+            "[Proxy]\n\
+             Leaf = direct\n\
+             [Proxy Group]\n\
+             Manual = select, Leaf, interval=60, evaluate-before-use=true, url=https://example.com/generate_204, timeout=3, update-interval=120, external-policy-name-prefix=Remote-, external-policy-modifier=password=secret, policy-path-regex-filter=^HK$\n\
+             Auto = url-test, Leaf, interval=60, evaluate-before-use=true\n\
+             FallbackBlocked = fallback, Leaf, interval=60, evaluate-before-use=true\n\
+             LoadBalanceBlocked = load-balance, Leaf, interval=60, evaluate-before-use=true\n\
+             Remote = select, Leaf, policy-path=https://provider.example/list, update-interval=120, external-policy-name-prefix=Remote-, external-policy-modifier=password=secret, policy-path-regex-filter=^HK$\n\
+             Shadowed = select, Leaf, policy-path=https://provider.example/list, policy-regex-filter=^Preferred$, policy-path-regex-filter=^Ignored$\n\
+             Local = select, Leaf, policy-path=local.list, update-interval=120\n\
+             Included = select, Leaf, include-all-proxies=true, policy-regex-filter=^Leaf$\n\
+             Source = select, Leaf\n\
+             Imported = select, Leaf, include-other-group=Source, policy-regex-filter=^Leaf$\n\
+             EmptyImport = select, Leaf, include-other-group=\"\", policy-regex-filter=^Leaf$\n\
+             UnusedFilter = select, Leaf, policy-regex-filter=^Leaf$\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        for parameter in [
+            "interval",
+            "evaluate-before-use",
+            "update-interval",
+            "external-policy-name-prefix",
+            "external-policy-modifier",
+            "policy-path-regex-filter",
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::GroupParameter,
+                parameter,
+                "Manual",
+                CapabilityStatus::ParseOnly,
+            );
+        }
+        for parameter in ["url", "timeout"] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::GroupParameter,
+                parameter,
+                "Manual",
+                CapabilityStatus::Active,
+            );
+        }
+        for parameter in ["interval", "evaluate-before-use"] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::GroupParameter,
+                parameter,
+                "Auto",
+                CapabilityStatus::Active,
+            );
+        }
+        for subject in ["FallbackBlocked", "LoadBalanceBlocked"] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::GroupParameter,
+                "interval",
+                subject,
+                CapabilityStatus::ParseOnly,
+            );
+        }
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "policy-path",
+            "Remote",
+            CapabilityStatus::Partial,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "policy-path-regex-filter",
+            "Remote",
+            CapabilityStatus::Partial,
+        );
+        for parameter in [
+            "update-interval",
+            "external-policy-name-prefix",
+            "external-policy-modifier",
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::GroupParameter,
+                parameter,
+                "Remote",
+                CapabilityStatus::Active,
+            );
+        }
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "policy-path",
+            "Local",
+            CapabilityStatus::Active,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "update-interval",
+            "Local",
+            CapabilityStatus::ParseOnly,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "policy-regex-filter",
+            "Included",
+            CapabilityStatus::Partial,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "policy-regex-filter",
+            "Imported",
+            CapabilityStatus::Partial,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "policy-regex-filter",
+            "EmptyImport",
+            CapabilityStatus::ParseOnly,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "policy-regex-filter",
+            "UnusedFilter",
+            CapabilityStatus::ParseOnly,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "policy-regex-filter",
+            "Shadowed",
+            CapabilityStatus::Partial,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "policy-path-regex-filter",
+            "Shadowed",
+            CapabilityStatus::ParseOnly,
+        );
+    }
+
+    #[test]
+    fn set_rule_modifiers_are_partial_until_child_rules_are_known() {
+        let profile = parse_str(
+            "[Rule]\n\
+             RULE-SET,Remote,DIRECT,no-resolve,extended-matching\n\
+             DOMAIN-SET,Domains,DIRECT,no-resolve,extended-matching\n\
+             IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n\
+             DOMAIN-SUFFIX,example.com,DIRECT,extended-matching\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        for subject in ["RULE-SET", "DOMAIN-SET"] {
+            for modifier in ["no-resolve", "extended-matching"] {
+                assert_subject_finding_status(
+                    &findings,
+                    CapabilityCategory::RuleModifier,
+                    modifier,
+                    subject,
+                    CapabilityStatus::Partial,
+                );
+            }
+        }
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::RuleModifier,
+            "no-resolve",
+            "IP-CIDR",
+            CapabilityStatus::Active,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::RuleModifier,
+            "extended-matching",
+            "DOMAIN-SUFFIX",
+            CapabilityStatus::Active,
+        );
+    }
+
+    #[test]
+    fn unknown_parameters_are_reported_as_unsupported() {
+        let profile = parse_str(
+            "[Proxy]\nEdge = direct, future-option=true\n\
+             [Proxy Group]\nDefault = select, Edge, future-group-option=true\n\
+             [Rule]\nDOMAIN,example.com,Default,future-rule-option=true\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "future-option",
+            CapabilityStatus::Unsupported,
+        );
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "future-group-option",
+            CapabilityStatus::Unsupported,
+        );
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::RuleModifier,
+            "future-rule-option",
+            CapabilityStatus::Unsupported,
+        );
     }
 
     #[test]
@@ -1064,7 +2350,6 @@ enabled = true
             .unwrap();
         assert_eq!(ipv6.status, CapabilityStatus::ParseOnly);
     }
-
     #[test]
     fn builtin_rulesets_report_their_runtime_limits() {
         let profile = parse_str(
@@ -1085,5 +2370,36 @@ enabled = true
         assert_eq!(rulesets[1].subject.as_deref(), Some("SYSTEM"));
         assert_eq!(rulesets[1].status, CapabilityStatus::Partial);
         assert!(rulesets[1].reason.contains("lack process metadata"));
+    }
+
+    fn assert_finding_status(
+        findings: &[CapabilityFinding],
+        category: CapabilityCategory,
+        name: &str,
+        status: CapabilityStatus,
+    ) {
+        let finding = findings
+            .iter()
+            .find(|finding| finding.category == category && finding.name == name)
+            .unwrap_or_else(|| panic!("missing {category:?} capability `{name}`"));
+        assert_eq!(finding.status, status, "unexpected finding: {finding:?}");
+    }
+
+    fn assert_subject_finding_status(
+        findings: &[CapabilityFinding],
+        category: CapabilityCategory,
+        name: &str,
+        subject: &str,
+        status: CapabilityStatus,
+    ) {
+        let finding = findings
+            .iter()
+            .find(|finding| {
+                finding.category == category
+                    && finding.name == name
+                    && finding.subject.as_deref() == Some(subject)
+            })
+            .unwrap_or_else(|| panic!("missing {category:?} capability `{name}` for `{subject}`"));
+        assert_eq!(finding.status, status, "unexpected finding: {finding:?}");
     }
 }
