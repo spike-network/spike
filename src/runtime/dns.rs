@@ -27,6 +27,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -44,6 +45,16 @@ pub(crate) const MAX_HIJACK_INFLIGHT: usize = 256;
 const MAX_DNS_MESSAGE_SIZE: usize = u16::MAX as usize;
 const MAX_UDP_DNS_PAYLOAD: usize = 4096;
 const DNS_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+static NEXT_DNS_RESOLVER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Identifies one resolver instance and the current lifetime of its real-IP
+/// cache. Consumers with auxiliary negative caches use this token so a flush
+/// or runtime reload invalidates their entries immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DnsCacheToken {
+    resolver_id: u64,
+    epoch: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DnsHijackRule {
@@ -539,6 +550,8 @@ struct RealResolution {
 pub struct DnsResolver {
     cfg: DnsConfig,
     cache: RwLock<HashMap<String, CacheEntry>>,
+    cache_resolver_id: u64,
+    cache_epoch: AtomicU64,
     fake: RwLock<FakeIpPool>,
     http: reqwest::Client,
     dot_pool: DotPool,
@@ -600,6 +613,8 @@ impl DnsResolver {
         Arc::new(Self {
             cfg,
             cache: RwLock::new(HashMap::new()),
+            cache_resolver_id: NEXT_DNS_RESOLVER_ID.fetch_add(1, Ordering::Relaxed),
+            cache_epoch: AtomicU64::new(1),
             fake: RwLock::new(FakeIpPool::new()),
             http,
             dot_pool: DotPool::default(),
@@ -609,6 +624,13 @@ impl DnsResolver {
 
     pub fn config(&self) -> &DnsConfig {
         &self.cfg
+    }
+
+    pub(crate) fn cache_token(&self) -> DnsCacheToken {
+        DnsCacheToken {
+            resolver_id: self.cache_resolver_id,
+            epoch: self.cache_epoch.load(Ordering::Acquire),
+        }
     }
 
     fn encrypted_dns_enabled(&self) -> bool {
@@ -770,6 +792,7 @@ impl DnsResolver {
             let mut cache = self.cache.write().await;
             let removed = cache.len();
             cache.clear();
+            self.cache_epoch.fetch_add(1, Ordering::Release);
             removed
         };
         let fake_ip_entries_removed = self.fake.write().await.clear();
@@ -815,8 +838,12 @@ impl DnsResolver {
         record_dns_step(&mut steps, trace, "literal", "miss", started);
 
         let started = Instant::now();
-        {
+        let resolution_epoch = {
             let cache = self.cache.read().await;
+            // Reading the epoch while holding the cache read lock gives flush
+            // a clear linearization point. A query that started before flush
+            // may finish, but cannot repopulate the cleared cache afterwards.
+            let epoch = self.cache_epoch.load(Ordering::Acquire);
             if let Some(entry) = cache.get(&host)
                 && entry.expires > Instant::now()
             {
@@ -828,7 +855,8 @@ impl DnsResolver {
                     steps,
                 };
             }
-        }
+            epoch
+        };
         record_dns_step(&mut steps, trace, "cache", "miss", started);
 
         let mut ips = Vec::new();
@@ -1027,15 +1055,17 @@ impl DnsResolver {
 
         if !ips.is_empty() {
             let mut cache = self.cache.write().await;
-            insert_cache_entry(
-                &mut cache,
-                host,
-                CacheEntry {
-                    ips: ips.clone(),
-                    expires: Instant::now() + DEFAULT_TTL,
-                },
-                MAX_DNS_CACHE_ENTRIES,
-            );
+            if self.cache_epoch.load(Ordering::Acquire) == resolution_epoch {
+                insert_cache_entry(
+                    &mut cache,
+                    host,
+                    CacheEntry {
+                        ips: ips.clone(),
+                        expires: Instant::now() + DEFAULT_TTL,
+                    },
+                    MAX_DNS_CACHE_ENTRIES,
+                );
+            }
         }
         RealResolution {
             source: if ips.is_empty() { "none" } else { source },
@@ -3110,6 +3140,55 @@ mod tests {
         assert!(aaaa.addresses.is_empty());
         assert_eq!(aaaa.steps[0].stage, "fake-ip");
         assert_eq!(aaaa.steps[0].status, "aaaa-suppressed");
+    }
+
+    #[tokio::test]
+    async fn query_started_before_flush_cannot_repopulate_real_ip_cache() {
+        let dns = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let dns_address = dns.local_addr().unwrap();
+        let (query_seen_tx, query_seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut query = [0u8; 512];
+            let (length, peer) = dns.recv_from(&mut query).await.unwrap();
+            query_seen_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            let mut response = query[..length].to_vec();
+            response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+            response[6..8].copy_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&[0xc0, 0x0c]);
+            response.extend_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&60u32.to_be_bytes());
+            response.extend_from_slice(&4u16.to_be_bytes());
+            response.extend_from_slice(&[192, 0, 2, 77]);
+            dns.send_to(&response, peer).await.unwrap();
+        });
+        let mut config = DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config
+            .domain_servers
+            .insert("racing.test".into(), vec![dns_address]);
+        let resolver = DnsResolver::new(config);
+        let old_token = resolver.cache_token();
+        let querying = {
+            let resolver = Arc::clone(&resolver);
+            tokio::spawn(async move { resolver.resolve("racing.test").await })
+        };
+
+        query_seen_rx.await.unwrap();
+        resolver.flush().await;
+        assert_ne!(resolver.cache_token(), old_token);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            querying.await.unwrap(),
+            vec!["192.0.2.77".parse::<IpAddr>().unwrap()]
+        );
+        assert!(resolver.cache.read().await.is_empty());
+        server.await.unwrap();
     }
 
     #[test]

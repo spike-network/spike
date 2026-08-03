@@ -7,7 +7,7 @@
 //! Outbounds: DIRECT, SS AEAD-2017 / SS2022, SOCKS5 / SOCKS5-TLS, Trojan
 //! (+ optional WS), Hysteria2, TUIC, and VMess.
 
-use crate::runtime::dns::DnsResolver;
+use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
@@ -56,6 +56,7 @@ struct CachedUdpRoute {
 struct CachedDirectAddresses {
     addresses: Arc<[SocketAddr]>,
     resolved_at: Instant,
+    resolver_token: Option<DnsCacheToken>,
 }
 
 impl CachedDirectAddresses {
@@ -83,7 +84,8 @@ impl DirectAddressCache {
         opts: DialOptions,
     ) -> Result<Arc<[SocketAddr]>> {
         let key = (normalize_destination_host(host), port);
-        if let Some(addresses) = self.get(&key, Instant::now()) {
+        let resolver_token = resolver.map(DnsResolver::cache_token);
+        if let Some(addresses) = self.get(&key, Instant::now(), resolver_token) {
             return Ok(addresses);
         }
 
@@ -109,17 +111,39 @@ impl DirectAddressCache {
             .take(MAX_DIRECT_ADDRESSES_PER_DESTINATION)
             .collect::<Vec<_>>()
             .into();
-        self.insert(key, Arc::clone(&addresses), Instant::now());
+        if resolver_token.is_none() || addresses.is_empty() {
+            self.insert(key, Arc::clone(&addresses), Instant::now(), resolver_token);
+        } else {
+            // DnsResolver already owns the authoritative positive cache. A
+            // second 60-second layer here would survive `/dns/flush` and can
+            // extend a nearly-expired resolver entry past its own lifetime.
+            self.entries.remove(&key);
+        }
         Ok(addresses)
     }
 
-    fn get(&self, key: &(String, u16), now: Instant) -> Option<Arc<[SocketAddr]>> {
-        self.entries
-            .get(key)
-            .and_then(|cached| cached.is_fresh(now).then(|| Arc::clone(&cached.addresses)))
+    fn get(
+        &self,
+        key: &(String, u16),
+        now: Instant,
+        resolver_token: Option<DnsCacheToken>,
+    ) -> Option<Arc<[SocketAddr]>> {
+        self.entries.get(key).and_then(|cached| {
+            let source_matches = cached.resolver_token == resolver_token;
+            let configured_entry_is_negative =
+                resolver_token.is_none() || cached.addresses.is_empty();
+            (source_matches && configured_entry_is_negative && cached.is_fresh(now))
+                .then(|| Arc::clone(&cached.addresses))
+        })
     }
 
-    fn insert(&mut self, key: (String, u16), addresses: Arc<[SocketAddr]>, now: Instant) {
+    fn insert(
+        &mut self,
+        key: (String, u16),
+        addresses: Arc<[SocketAddr]>,
+        now: Instant,
+        resolver_token: Option<DnsCacheToken>,
+    ) {
         if self.entries.len() >= MAX_DIRECT_ADDRESS_CACHE_ENTRIES {
             self.entries.retain(|_, cached| cached.is_fresh(now));
             if self.entries.len() >= MAX_DIRECT_ADDRESS_CACHE_ENTRIES
@@ -137,6 +161,7 @@ impl DirectAddressCache {
             CachedDirectAddresses {
                 addresses,
                 resolved_at: now,
+                resolver_token,
             },
         );
     }
@@ -2050,6 +2075,32 @@ mod tests {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, a)), port)
     }
 
+    async fn spawn_dns_answer_sequence(
+        answers: Vec<Option<[u8; 4]>>,
+    ) -> (SocketAddr, JoinHandle<()>) {
+        let dns = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = dns.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            for answer in answers {
+                let mut query = [0u8; 512];
+                let (length, peer) = dns.recv_from(&mut query).await.unwrap();
+                let mut response = query[..length].to_vec();
+                response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+                response[6..8].copy_from_slice(&u16::from(answer.is_some()).to_be_bytes());
+                if let Some(address) = answer {
+                    response.extend_from_slice(&[0xc0, 0x0c]);
+                    response.extend_from_slice(&1u16.to_be_bytes());
+                    response.extend_from_slice(&1u16.to_be_bytes());
+                    response.extend_from_slice(&60u32.to_be_bytes());
+                    response.extend_from_slice(&4u16.to_be_bytes());
+                    response.extend_from_slice(&address);
+                }
+                dns.send_to(&response, peer).await.unwrap();
+            }
+        });
+        (address, task)
+    }
+
     async fn cached_route_for_test(
         engine: &Arc<PolicyEngine>,
         policy: &str,
@@ -2668,7 +2719,7 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
     }
 
     #[tokio::test]
-    async fn direct_address_cache_is_keyed_by_host_and_port() {
+    async fn configured_direct_resolution_has_no_second_level_positive_cache() {
         let mut config = crate::runtime::dns::DnsConfig {
             read_etc_hosts: false,
             ..Default::default()
@@ -2688,7 +2739,7 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
             )
             .await
             .unwrap();
-        let cached = cache
+        let repeated = cache
             .resolve(
                 Some(resolver.as_ref()),
                 "cached.example",
@@ -2707,9 +2758,30 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
             .await
             .unwrap();
 
-        assert!(Arc::ptr_eq(&first, &cached));
-        assert!(!Arc::ptr_eq(&first, &other_port));
-        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(&*first, &["127.0.0.1:53".parse().unwrap()]);
+        assert_eq!(first.as_ref(), repeated.as_ref());
+        assert_eq!(&*other_port, &["127.0.0.1:5353".parse().unwrap()]);
+        assert!(
+            cache.entries.is_empty(),
+            "configured resolver positives must only live in DnsResolver"
+        );
+    }
+
+    #[tokio::test]
+    async fn system_direct_resolution_keeps_bounded_positive_cache() {
+        let mut cache = DirectAddressCache::default();
+        let first = cache
+            .resolve(None, "127.0.0.1", 53, DialOptions::default())
+            .await
+            .unwrap();
+        let second = cache
+            .resolve(None, "127.0.0.1", 53, DialOptions::default())
+            .await
+            .unwrap();
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries.values().next().unwrap().resolver_token, None);
     }
 
     #[tokio::test]
@@ -2751,35 +2823,45 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
         let started = Instant::now();
         let addresses: Arc<[SocketAddr]> = vec!["127.0.0.1:53".parse().unwrap()].into();
         let first_key = ("host-0.example".to_string(), 53);
-        cache.insert(first_key.clone(), Arc::clone(&addresses), started);
+        cache.insert(first_key.clone(), Arc::clone(&addresses), started, None);
 
         assert!(
             cache
                 .get(
                     &first_key,
                     started + DIRECT_ADDRESS_CACHE_POSITIVE_TTL - Duration::from_millis(1),
+                    None,
                 )
                 .is_some()
         );
         assert!(
             cache
-                .get(&first_key, started + DIRECT_ADDRESS_CACHE_POSITIVE_TTL)
+                .get(
+                    &first_key,
+                    started + DIRECT_ADDRESS_CACHE_POSITIVE_TTL,
+                    None,
+                )
                 .is_none()
         );
 
         let negative_key = ("negative.example".to_string(), 53);
-        cache.insert(negative_key.clone(), Arc::from([]), started);
+        cache.insert(negative_key.clone(), Arc::from([]), started, None);
         assert!(
             cache
                 .get(
                     &negative_key,
                     started + DIRECT_ADDRESS_CACHE_NEGATIVE_TTL - Duration::from_millis(1),
+                    None,
                 )
                 .is_some()
         );
         assert!(
             cache
-                .get(&negative_key, started + DIRECT_ADDRESS_CACHE_NEGATIVE_TTL,)
+                .get(
+                    &negative_key,
+                    started + DIRECT_ADDRESS_CACHE_NEGATIVE_TTL,
+                    None,
+                )
                 .is_none()
         );
 
@@ -2788,6 +2870,7 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
                 (format!("host-{index}.example"), 53),
                 Arc::clone(&addresses),
                 started + Duration::from_millis(index as u64),
+                None,
             );
         }
         assert_eq!(cache.entries.len(), MAX_DIRECT_ADDRESS_CACHE_ENTRIES);
@@ -2795,27 +2878,9 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
     }
 
     #[tokio::test]
-    async fn expired_negative_address_cache_retries_configured_resolver() {
-        let dns = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-        let dns_address = dns.local_addr().unwrap();
-        let dns_task = tokio::spawn(async move {
-            for answer in [None, Some([192, 0, 2, 44])] {
-                let mut query = [0u8; 512];
-                let (length, peer) = dns.recv_from(&mut query).await.unwrap();
-                let mut response = query[..length].to_vec();
-                response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
-                response[6..8].copy_from_slice(&u16::from(answer.is_some()).to_be_bytes());
-                if let Some(address) = answer {
-                    response.extend_from_slice(&[0xc0, 0x0c]);
-                    response.extend_from_slice(&1u16.to_be_bytes());
-                    response.extend_from_slice(&1u16.to_be_bytes());
-                    response.extend_from_slice(&60u32.to_be_bytes());
-                    response.extend_from_slice(&4u16.to_be_bytes());
-                    response.extend_from_slice(&address);
-                }
-                dns.send_to(&response, peer).await.unwrap();
-            }
-        });
+    async fn flush_invalidates_configured_negative_address_cache() {
+        let (dns_address, dns_task) =
+            spawn_dns_answer_sequence(vec![None, Some([192, 0, 2, 44])]).await;
         let mut config = crate::runtime::dns::DnsConfig {
             encrypted_configured: true,
             read_etc_hosts: false,
@@ -2848,13 +2913,7 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
             .unwrap();
         assert!(Arc::ptr_eq(&first, &still_cached));
 
-        cache
-            .entries
-            .get_mut(&("recovery.example".to_string(), 53))
-            .unwrap()
-            .resolved_at = Instant::now()
-            .checked_sub(DIRECT_ADDRESS_CACHE_NEGATIVE_TTL)
-            .unwrap();
+        resolver.flush().await;
         let recovered = cache
             .resolve(
                 Some(resolver.as_ref()),
@@ -2866,7 +2925,94 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
             .unwrap();
 
         assert_eq!(&*recovered, &["192.0.2.44:53".parse().unwrap()]);
+        assert!(cache.entries.is_empty());
         dns_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn flush_replaces_configured_positive_without_ttl_extension() {
+        let (dns_address, dns_task) =
+            spawn_dns_answer_sequence(vec![Some([192, 0, 2, 10]), Some([192, 0, 2, 20])]).await;
+        let mut config = crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config
+            .domain_servers
+            .insert("moving.example".into(), vec![dns_address]);
+        let resolver = DnsResolver::new(config);
+        let mut cache = DirectAddressCache::default();
+
+        let first = cache
+            .resolve(
+                Some(resolver.as_ref()),
+                "moving.example",
+                53,
+                DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&*first, &["192.0.2.10:53".parse().unwrap()]);
+        assert!(cache.entries.is_empty());
+
+        resolver.flush().await;
+        let second = cache
+            .resolve(
+                Some(resolver.as_ref()),
+                "moving.example",
+                53,
+                DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&*second, &["192.0.2.20:53".parse().unwrap()]);
+        assert!(cache.entries.is_empty());
+        dns_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_negative_cache_is_scoped_to_resolver_instance() {
+        let unavailable = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let mut replacement_config = crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        replacement_config.static_hosts.insert(
+            "replacement.example".into(),
+            vec!["192.0.2.55".parse().unwrap()],
+        );
+        let replacement = DnsResolver::new(replacement_config);
+        let mut cache = DirectAddressCache::default();
+
+        let missing = cache
+            .resolve(
+                Some(unavailable.as_ref()),
+                "replacement.example",
+                53,
+                DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(missing.is_empty());
+        assert_eq!(cache.entries.len(), 1);
+
+        let resolved = cache
+            .resolve(
+                Some(replacement.as_ref()),
+                "replacement.example",
+                53,
+                DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&*resolved, &["192.0.2.55:53".parse().unwrap()]);
+        assert!(cache.entries.is_empty());
     }
 
     #[tokio::test]
