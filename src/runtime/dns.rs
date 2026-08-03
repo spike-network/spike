@@ -541,6 +541,7 @@ pub struct DnsResolver {
     cache: RwLock<HashMap<String, CacheEntry>>,
     fake: RwLock<FakeIpPool>,
     http: reqwest::Client,
+    dot_pool: DotPool,
     outbound: Option<EncryptedDnsOutbound>,
 }
 
@@ -601,6 +602,7 @@ impl DnsResolver {
             cache: RwLock::new(HashMap::new()),
             fake: RwLock::new(FakeIpPool::new()),
             http,
+            dot_pool: DotPool::default(),
             outbound,
         })
     }
@@ -1098,7 +1100,7 @@ impl DnsResolver {
                         .find(|a| self.cfg.ipv6 || a.is_ipv4())
                         .context("no address for DoT host")?;
                 }
-                query_dot(addr, sni, query, self.cfg.skip_cert_verify).await
+                query_dot(&self.dot_pool, addr, sni, query, self.cfg.skip_cert_verify).await
             }
         }
     }
@@ -1384,36 +1386,47 @@ struct DotConn {
 const DOT_POOL_MAX_PER_KEY: usize = 4;
 // Public DoT servers close idle connections quickly; treat older ones as dead.
 const DOT_IDLE_MAX: Duration = Duration::from_secs(20);
+// A silently half-closed pooled connection must leave enough of the overall
+// query budget to establish a fresh connection and retry once.
+const DOT_REUSE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn dot_pool() -> &'static std::sync::Mutex<HashMap<DotKey, Vec<DotConn>>> {
-    static POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<DotKey, Vec<DotConn>>>> =
-        std::sync::OnceLock::new();
-    POOL.get_or_init(Default::default)
+#[derive(Default)]
+struct DotPool {
+    connections: std::sync::Mutex<HashMap<DotKey, Vec<DotConn>>>,
 }
 
-fn dot_pool_take(key: &DotKey) -> Option<DotStream> {
-    let mut pool = dot_pool()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let list = pool.get_mut(key)?;
-    while let Some(conn) = list.pop() {
-        if conn.last_used.elapsed() < DOT_IDLE_MAX {
-            return Some(conn.tls);
+impl DotPool {
+    fn take(&self, key: &DotKey) -> Option<DotStream> {
+        let mut pool = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let list = pool.get_mut(key)?;
+        while let Some(conn) = list.pop() {
+            if conn.last_used.elapsed() < DOT_IDLE_MAX {
+                return Some(conn.tls);
+            }
         }
+        pool.remove(key);
+        None
     }
-    None
-}
 
-fn dot_pool_put(key: DotKey, tls: DotStream) {
-    let mut pool = dot_pool()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let list = pool.entry(key).or_default();
-    if list.len() < DOT_POOL_MAX_PER_KEY {
-        list.push(DotConn {
-            tls,
-            last_used: Instant::now(),
+    fn put(&self, key: DotKey, tls: DotStream) {
+        let mut pool = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.retain(|_, list| {
+            list.retain(|conn| conn.last_used.elapsed() < DOT_IDLE_MAX);
+            !list.is_empty()
         });
+        let list = pool.entry(key).or_default();
+        if list.len() < DOT_POOL_MAX_PER_KEY {
+            list.push(DotConn {
+                tls,
+                last_used: Instant::now(),
+            });
+        }
     }
 }
 
@@ -1449,23 +1462,32 @@ where
     Ok(resp)
 }
 
-async fn query_dot(addr: SocketAddr, sni: &str, query: &[u8], skip_cert: bool) -> Result<Vec<u8>> {
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+async fn query_dot(
+    pool: &DotPool,
+    addr: SocketAddr,
+    sni: &str,
+    query: &[u8],
+    skip_cert: bool,
+) -> Result<Vec<u8>> {
+    let result = tokio::time::timeout(QUERY_TIMEOUT, async {
         let key = (addr, sni.to_string(), skip_cert);
-        if let Some(mut tls) = dot_pool_take(&key) {
-            match dot_exchange(&mut tls, query).await {
-                Ok(resp) => {
-                    dot_pool_put(key, tls);
+        if let Some(mut tls) = pool.take(&key) {
+            match tokio::time::timeout(DOT_REUSE_ATTEMPT_TIMEOUT, dot_exchange(&mut tls, query))
+                .await
+            {
+                Ok(Ok(resp)) => {
+                    pool.put(key, tls);
                     return Ok(resp);
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     tracing::debug!(%addr, %error, "pooled DoT connection failed; reconnecting")
                 }
+                Err(_) => tracing::debug!(%addr, "pooled DoT connection stalled; reconnecting"),
             }
         }
         let mut tls = dot_connect(addr, sni, skip_cert).await?;
         let resp = dot_exchange(&mut tls, query).await?;
-        dot_pool_put(key, tls);
+        pool.put(key, tls);
         Ok(resp)
     })
     .await;
@@ -2238,6 +2260,42 @@ mod tests {
         response
     }
 
+    fn dot_test_acceptor() -> tokio_rustls::TlsAcceptor {
+        let certified = rcgen::generate_simple_self_signed(vec!["dot.test".into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+
+    async fn read_dot_query<S>(stream: &mut S) -> Vec<u8>
+    where
+        S: AsyncRead + Unpin,
+    {
+        let length = stream.read_u16().await.unwrap() as usize;
+        let mut query = vec![0; length];
+        stream.read_exact(&mut query).await.unwrap();
+        query
+    }
+
+    async fn write_dot_response<S>(stream: &mut S, query: &[u8])
+    where
+        S: AsyncWrite + Unpin,
+    {
+        let response = a_response(query, Ipv4Addr::new(203, 0, 113, 53));
+        stream.write_u16(response.len() as u16).await.unwrap();
+        stream.write_all(&response).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
     async fn outbound_resolver(
         config: DnsConfig,
         rules: &str,
@@ -2581,6 +2639,78 @@ mod tests {
         );
         assert_eq!(bootstrap_task.await.unwrap(), "doh.test");
         doh_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pooled_dot_stall_reconnects_within_the_query_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = dot_test_acceptor();
+        let server = tokio::spawn(async move {
+            let (primary, _) = listener.accept().await.unwrap();
+            let mut primary = acceptor.accept(primary).await.unwrap();
+
+            let first = read_dot_query(&mut primary).await;
+            write_dot_response(&mut primary, &first).await;
+
+            // Accept the reused query but deliberately leave it unanswered,
+            // modelling a connection that became half-open while pooled.
+            let second = read_dot_query(&mut primary).await;
+            let (retry, _) = listener.accept().await.unwrap();
+            let mut retry = acceptor.accept(retry).await.unwrap();
+            let retried = read_dot_query(&mut retry).await;
+            assert_eq!(retried, second);
+            write_dot_response(&mut retry, &retried).await;
+        });
+
+        let pool = DotPool::default();
+        let first = build_query("first.test", 1).unwrap();
+        let response = query_dot(&pool, address, "dot.test", &first, true)
+            .await
+            .unwrap();
+        validate_dns_response(&first, &response).unwrap();
+
+        let second = build_query("second.test", 1).unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(6),
+            query_dot(&pool, address, "dot.test", &second, true),
+        )
+        .await
+        .expect("pooled DoT retry exhausted the query budget")
+        .unwrap();
+        validate_dns_response(&second, &response).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_dot_pool_closes_its_idle_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = dot_test_acceptor();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let query = read_dot_query(&mut stream).await;
+            write_dot_response(&mut stream, &query).await;
+            let mut byte = [0u8; 1];
+            stream.read(&mut byte).await
+        });
+
+        let pool = DotPool::default();
+        let query = build_query("drop.test", 1).unwrap();
+        query_dot(&pool, address, "dot.test", &query, true)
+            .await
+            .unwrap();
+        drop(pool);
+
+        let read = tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("dropping the DoT pool left its connection open")
+            .unwrap();
+        assert!(
+            matches!(read, Ok(0))
+                || read.is_err_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
     }
 
     #[tokio::test]
