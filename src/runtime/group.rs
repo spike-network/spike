@@ -8,7 +8,7 @@ use crate::runtime::stats::RuntimeMetrics;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +23,14 @@ use tracing::{debug, warn};
 
 /// How long a failed member stays deprioritized before optimistic retry.
 const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
+/// How long a successful smart route stays sticky for the same destination.
+const SMART_SITE_AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long smart destination feedback remains available for reporting.
+const SMART_SITE_RECORD_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Minimum interval between expired smart destination cache sweeps.
+const SMART_SITE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+/// Defensive ceiling for retained smart destination feedback.
+const MAX_SMART_SITE_RECORDS: usize = 10_000;
 /// Defensive ceiling for policy groups plus underlying-proxy layers.
 const MAX_POLICY_CHAIN_HOPS: u8 = 64;
 
@@ -278,7 +286,7 @@ fn smart_order(
 
     let site_key = smart_site_key(&group.name, target_host, protocol);
     let sticky = state.smart_sites.get(&site_key).and_then(|record| {
-        (record.success && now.duration_since(record.recorded_at) < Duration::from_secs(30 * 60))
+        (record.success && now.duration_since(record.recorded_at) < SMART_SITE_AFFINITY_TTL)
             .then(|| record.member.clone())
     });
 
@@ -389,10 +397,65 @@ struct GroupRuntimeState {
     round_robin: HashMap<String, u64>,
     /// Smart-group per-(group, protocol, hostname) affinity and feedback.
     smart_sites: HashMap<String, SmartSiteRecord>,
+    /// Smart destination keys ordered by feedback time for bounded eviction.
+    smart_sites_by_age: BTreeSet<(Instant, String)>,
+    /// Last expired-record sweep; capacity eviction is enforced on every insert.
+    last_smart_site_cleanup: Option<Instant>,
     /// Smart-group exploration cursor per group.
     smart_cursor: HashMap<String, u64>,
     /// Last connector selected successfully by each smart group.
     smart_last_selected: HashMap<String, String>,
+}
+
+impl GroupRuntimeState {
+    fn insert_smart_site(&mut self, key: String, record: SmartSiteRecord) {
+        let recorded_at = record.recorded_at;
+        if let Some(previous) = self.smart_sites.insert(key.clone(), record) {
+            let removed = self
+                .smart_sites_by_age
+                .remove(&(previous.recorded_at, key.clone()));
+            debug_assert!(removed, "smart site age index missed an overwritten record");
+        }
+        self.smart_sites_by_age.insert((recorded_at, key));
+
+        while self.smart_sites.len() > MAX_SMART_SITE_RECORDS {
+            let Some((_, oldest_key)) = self.smart_sites_by_age.pop_first() else {
+                debug_assert!(false, "smart site age index is unexpectedly empty");
+                break;
+            };
+            let removed = self.smart_sites.remove(&oldest_key);
+            debug_assert!(
+                removed.is_some(),
+                "smart site age index contained a stale key"
+            );
+        }
+    }
+
+    fn prune_expired_smart_sites_if_due(&mut self, now: Instant) {
+        if self.last_smart_site_cleanup.is_some_and(|last_cleanup| {
+            now.duration_since(last_cleanup) < SMART_SITE_CLEANUP_INTERVAL
+        }) {
+            return;
+        }
+        self.last_smart_site_cleanup = Some(now);
+
+        while self
+            .smart_sites_by_age
+            .first()
+            .is_some_and(|(recorded_at, _)| {
+                now.duration_since(*recorded_at) >= SMART_SITE_RECORD_TTL
+            })
+        {
+            let Some((_, expired_key)) = self.smart_sites_by_age.pop_first() else {
+                break;
+            };
+            let removed = self.smart_sites.remove(&expired_key);
+            debug_assert!(
+                removed.is_some(),
+                "smart site age index contained a stale key"
+            );
+        }
+    }
 }
 
 struct PolicyExplainContext<'a> {
@@ -1001,6 +1064,26 @@ impl PolicyEngine {
         }
         let now = Instant::now();
         let state = self.state.read().await;
+        let group_prefix = format!("{}\0", group.name.to_ascii_lowercase());
+        let mut latest_site_delay_by_member = HashMap::new();
+        let mut site_records = 0;
+        for (key, record) in &state.smart_sites {
+            if !key.starts_with(&group_prefix) {
+                continue;
+            }
+            site_records += 1;
+            if !record.success {
+                continue;
+            }
+            latest_site_delay_by_member
+                .entry(record.member.to_ascii_lowercase())
+                .and_modify(|latest: &mut (Instant, Option<u64>)| {
+                    if record.recorded_at >= latest.0 {
+                        *latest = (record.recorded_at, record.delay_ms);
+                    }
+                })
+                .or_insert((record.recorded_at, record.delay_ms));
+        }
         let snapshots = group
             .members
             .iter()
@@ -1011,16 +1094,9 @@ impl PolicyEngine {
                     .cloned()
                     .unwrap_or_default();
                 let use_score = health.decayed_use_score(now);
-                let last_site_delay_ms = state
-                    .smart_sites
-                    .iter()
-                    .filter(|(key, record)| {
-                        key.starts_with(&format!("{}\0", group.name.to_ascii_lowercase()))
-                            && record.success
-                            && record.member.eq_ignore_ascii_case(member)
-                    })
-                    .max_by_key(|(_, record)| record.recorded_at)
-                    .and_then(|(_, record)| record.delay_ms);
+                let last_site_delay_ms = latest_site_delay_by_member
+                    .get(&member.to_ascii_lowercase())
+                    .and_then(|(_, delay_ms)| *delay_ms);
                 (member.clone(), health, use_score, last_site_delay_ms)
             })
             .collect::<Vec<_>>();
@@ -1072,15 +1148,10 @@ impl PolicyEngine {
                 }
             })
             .collect();
-        let group_prefix = format!("{}\0", group.name.to_ascii_lowercase());
         Some(crate::runtime::ControlSmartGroup {
             most_used,
             last_selected: state.smart_last_selected.get(&group.name).cloned(),
-            site_records: state
-                .smart_sites
-                .keys()
-                .filter(|key| key.starts_with(&group_prefix))
-                .count(),
+            site_records,
             members,
         })
     }
@@ -2109,12 +2180,7 @@ impl PolicyEngine {
     ) -> Vec<String> {
         let now = Instant::now();
         let mut state = self.state.write().await;
-        state.smart_sites.retain(|_, record| {
-            now.duration_since(record.recorded_at) < Duration::from_secs(24 * 60 * 60)
-        });
-        if state.smart_sites.len() > 10_000 {
-            state.smart_sites.clear();
-        }
+        state.prune_expired_smart_sites_if_due(now);
         let cursor = state.smart_cursor.get(&group.name).copied().unwrap_or(0);
         let (order, advance_cursor) =
             smart_order(group, target_host, protocol, &state, now, cursor);
@@ -2423,7 +2489,7 @@ impl PolicyEngine {
                 .smart_last_selected
                 .insert(group.to_string(), member.to_string());
         }
-        state.smart_sites.insert(
+        state.insert_smart_site(
             smart_site_key(group, target_host, protocol),
             SmartSiteRecord {
                 member: member.to_string(),
@@ -2458,7 +2524,7 @@ impl PolicyEngine {
         let failure_weight =
             (0.2 * 2_f64.powi((health.fail_streak.saturating_sub(1)).min(2) as i32)).min(0.8);
         health.packet_loss_avg += (1.0 - health.packet_loss_avg) * failure_weight;
-        state.smart_sites.insert(
+        state.insert_smart_site(
             smart_site_key(group, target_host, protocol),
             SmartSiteRecord {
                 member: member.to_string(),
@@ -3380,6 +3446,20 @@ mod tests {
         PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
     }
 
+    fn smart_site_record(
+        member: &str,
+        success: bool,
+        delay_ms: Option<u64>,
+        recorded_at: Instant,
+    ) -> SmartSiteRecord {
+        SmartSiteRecord {
+            member: member.to_string(),
+            success,
+            delay_ms,
+            recorded_at,
+        }
+    }
+
     fn install_probe_batch_hook(engine: &PolicyEngine) -> Arc<ProbeBatchTestHook> {
         let hook = Arc::new(ProbeBatchTestHook::default());
         *engine
@@ -3977,6 +4057,199 @@ Adaptive = smart, A, B, policy-priority="^B$:0"
 
         let order = engine.smart_dial_order(group, "example.com", "TCP").await;
         assert_eq!(order.first().map(String::as_str), Some("B"));
+    }
+
+    #[test]
+    fn smart_site_cache_evicts_only_oldest_records() {
+        let started_at = Instant::now();
+        let mut state = GroupRuntimeState::default();
+        for index in 0..=MAX_SMART_SITE_RECORDS {
+            let key = format!("adaptive\0TCP\0site-{index}");
+            state.insert_smart_site(
+                key,
+                smart_site_record(
+                    "A",
+                    true,
+                    Some(index as u64),
+                    started_at + Duration::from_millis(index as u64),
+                ),
+            );
+        }
+
+        assert_eq!(state.smart_sites.len(), MAX_SMART_SITE_RECORDS);
+        assert_eq!(state.smart_sites_by_age.len(), MAX_SMART_SITE_RECORDS);
+        assert!(!state.smart_sites.contains_key("adaptive\0TCP\0site-0"));
+        assert!(state.smart_sites.contains_key("adaptive\0TCP\0site-1"));
+        assert!(state.smart_sites.contains_key("adaptive\0TCP\0site-10000"));
+
+        let refreshed_key = "adaptive\0TCP\0site-1".to_string();
+        state.insert_smart_site(
+            refreshed_key.clone(),
+            smart_site_record(
+                "B",
+                true,
+                Some(20_001),
+                started_at + Duration::from_millis(20_001),
+            ),
+        );
+        state.insert_smart_site(
+            "adaptive\0TCP\0site-new".to_string(),
+            smart_site_record(
+                "A",
+                true,
+                Some(20_002),
+                started_at + Duration::from_millis(20_002),
+            ),
+        );
+
+        assert_eq!(state.smart_sites.len(), MAX_SMART_SITE_RECORDS);
+        assert_eq!(state.smart_sites_by_age.len(), MAX_SMART_SITE_RECORDS);
+        assert!(state.smart_sites.contains_key(&refreshed_key));
+        assert!(!state.smart_sites.contains_key("adaptive\0TCP\0site-2"));
+        assert!(state.smart_sites.contains_key("adaptive\0TCP\0site-new"));
+    }
+
+    #[test]
+    fn smart_site_expiry_cleanup_is_interval_throttled() {
+        let now = Instant::now();
+        let mut state = GroupRuntimeState::default();
+        state.insert_smart_site(
+            "adaptive\0TCP\0expired".to_string(),
+            smart_site_record("A", true, Some(1), now - SMART_SITE_RECORD_TTL),
+        );
+        state.insert_smart_site(
+            "adaptive\0TCP\0boundary-fresh".to_string(),
+            smart_site_record(
+                "B",
+                true,
+                Some(2),
+                now - SMART_SITE_RECORD_TTL + Duration::from_millis(1),
+            ),
+        );
+        state.insert_smart_site(
+            "adaptive\0TCP\0fresh".to_string(),
+            smart_site_record("B", true, Some(3), now),
+        );
+
+        state.prune_expired_smart_sites_if_due(now);
+        assert!(!state.smart_sites.contains_key("adaptive\0TCP\0expired"));
+        assert!(
+            state
+                .smart_sites
+                .contains_key("adaptive\0TCP\0boundary-fresh")
+        );
+        assert!(state.smart_sites.contains_key("adaptive\0TCP\0fresh"));
+
+        state.insert_smart_site(
+            "adaptive\0TCP\0late-expired".to_string(),
+            smart_site_record("A", true, Some(4), now - SMART_SITE_RECORD_TTL),
+        );
+        state.prune_expired_smart_sites_if_due(
+            now + SMART_SITE_CLEANUP_INTERVAL - Duration::from_millis(1),
+        );
+        assert!(
+            state
+                .smart_sites
+                .contains_key("adaptive\0TCP\0late-expired")
+        );
+
+        state.prune_expired_smart_sites_if_due(now + SMART_SITE_CLEANUP_INTERVAL);
+        assert!(
+            !state
+                .smart_sites
+                .contains_key("adaptive\0TCP\0late-expired")
+        );
+        assert!(state.smart_sites.contains_key("adaptive\0TCP\0fresh"));
+        assert_eq!(state.smart_sites.len(), state.smart_sites_by_age.len());
+    }
+
+    #[test]
+    fn smart_site_affinity_keeps_case_and_strict_ttl_semantics() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+        );
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let now = Instant::now();
+        let mut state = GroupRuntimeState::default();
+        state.insert_smart_site(
+            smart_site_key("aDaPtIvE", "EXAMPLE.COM", "tcp"),
+            smart_site_record(
+                "b",
+                true,
+                Some(5),
+                now - SMART_SITE_AFFINITY_TTL + Duration::from_millis(1),
+            ),
+        );
+
+        let within_ttl = smart_order(group, "example.com", "TCP", &state, now, 0).0;
+        assert!(within_ttl[0].eq_ignore_ascii_case("B"));
+
+        let at_ttl = smart_order(
+            group,
+            "EXAMPLE.COM",
+            "tcp",
+            &state,
+            now + Duration::from_millis(1),
+            0,
+        )
+        .0;
+        assert_eq!(at_ttl.first().map(String::as_str), Some("A"));
+    }
+
+    #[tokio::test]
+    async fn smart_group_report_aggregates_sites_once_without_changing_semantics() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Alpha = http, 127.0.0.1, 8001
+Beta = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, Alpha, Beta
+AdaptiveExtra = smart, Alpha, Beta
+"#,
+        );
+        let now = Instant::now();
+        {
+            let mut state = engine.state.write().await;
+            state.insert_smart_site(
+                smart_site_key("ADAPTIVE", "old.example", "tcp"),
+                smart_site_record("aLpHa", true, Some(11), now - Duration::from_secs(3)),
+            );
+            state.insert_smart_site(
+                smart_site_key("adaptive", "new.example", "TCP"),
+                smart_site_record("ALPHA", true, Some(22), now - Duration::from_secs(2)),
+            );
+            state.insert_smart_site(
+                smart_site_key("Adaptive", "failed.example", "Tcp"),
+                smart_site_record("Alpha", false, None, now - Duration::from_secs(1)),
+            );
+            state.insert_smart_site(
+                smart_site_key("AdaptiveExtra", "other.example", "TCP"),
+                smart_site_record("Alpha", true, Some(99), now),
+            );
+        }
+
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let report = engine.smart_group_report(group).await.unwrap();
+        assert_eq!(report.site_records, 3);
+        let alpha = report
+            .members
+            .iter()
+            .find(|member| member.member == "Alpha")
+            .unwrap();
+        assert_eq!(alpha.last_site_delay_ms, Some(22));
+        let beta = report
+            .members
+            .iter()
+            .find(|member| member.member == "Beta")
+            .unwrap();
+        assert_eq!(beta.last_site_delay_ms, None);
     }
 
     #[tokio::test]
