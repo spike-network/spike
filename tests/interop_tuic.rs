@@ -317,9 +317,9 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
         .command([
             "-D",
             "-L",
-            "udp://:10000/tuic.test:8443",
+            "udp://:10000/tuic.test:8443?keepAlive=true&ttl=30s&readBufferSize=65535",
             "-L",
-            "udp://:10001/tuic.test:8443",
+            "udp://:10001/tuic.test:8443?keepAlive=true&ttl=30s&readBufferSize=65535",
         ]),
     )
     .unwrap();

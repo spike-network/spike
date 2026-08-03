@@ -219,9 +219,9 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
         .command([
             "-D",
             "-L",
-            "udp://:10000/hysteria2-plain:8443",
+            "udp://:10000/hysteria2-plain:8443?keepAlive=true&ttl=30s&readBufferSize=65535",
             "-L",
-            "udp://:10001/hysteria2-plain:8443",
+            "udp://:10001/hysteria2-plain:8443?keepAlive=true&ttl=30s&readBufferSize=65535",
         ]),
     )
     .unwrap();
