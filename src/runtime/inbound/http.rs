@@ -908,6 +908,7 @@ fn escape_html(value: &str) -> String {
 /// peer observes a clean shutdown instead of hanging on an open connection.
 const INITIAL_RELAY_BUFFER_SIZE: usize = 8 * 1024;
 const MAX_RELAY_BUFFER_SIZE: usize = 32 * 1024;
+const RELAY_TASK_ABORT_GRACE: std::time::Duration = std::time::Duration::from_millis(25);
 
 async fn copy_then_shutdown<R, W>(read: &mut R, write: &mut W) -> std::io::Result<()>
 where
@@ -951,19 +952,77 @@ where
         client_to_remote,
         remote_to_client,
     };
-    let (c2r, r2c) = tokio::join!(&mut tasks.client_to_remote, &mut tasks.remote_to_client);
-    finish_relay_tasks(c2r, r2c)
+    let first = tokio::select! {
+        biased;
+        result = &mut tasks.client_to_remote => FirstRelayTask::ClientToRemote(result),
+        result = &mut tasks.remote_to_client => FirstRelayTask::RemoteToClient(result),
+    };
+    match first {
+        FirstRelayTask::ClientToRemote(result) => {
+            match finish_relay_task("client->remote", result, false) {
+                Ok(RelayTaskCompletion::CleanEof) => {
+                    let result = (&mut tasks.remote_to_client).await;
+                    finish_relay_task("remote->client", result, true).map(|_| ())
+                }
+                Ok(RelayTaskCompletion::ExpectedDisconnect) => {
+                    abort_relay_task(&mut tasks.remote_to_client).await;
+                    Ok(())
+                }
+                Err(error) => {
+                    abort_relay_task(&mut tasks.remote_to_client).await;
+                    Err(error)
+                }
+            }
+        }
+        FirstRelayTask::RemoteToClient(result) => {
+            match finish_relay_task("remote->client", result, false) {
+                Ok(RelayTaskCompletion::CleanEof) => {
+                    let result = (&mut tasks.client_to_remote).await;
+                    finish_relay_task("client->remote", result, false).map(|_| ())
+                }
+                Ok(RelayTaskCompletion::ExpectedDisconnect) => {
+                    abort_relay_task(&mut tasks.client_to_remote).await;
+                    Ok(())
+                }
+                Err(error) => {
+                    abort_relay_task(&mut tasks.client_to_remote).await;
+                    Err(error)
+                }
+            }
+        }
+    }
 }
 
+enum FirstRelayTask {
+    ClientToRemote(std::result::Result<std::io::Result<()>, tokio::task::JoinError>),
+    RemoteToClient(std::result::Result<std::io::Result<()>, tokio::task::JoinError>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayTaskCompletion {
+    CleanEof,
+    ExpectedDisconnect,
+}
+
+async fn abort_relay_task(task: &mut tokio::task::JoinHandle<std::io::Result<()>>) {
+    task.abort();
+    // Cooperative I/O tasks normally stop immediately, but some protocol
+    // adapters can block inside a single poll. Never turn an already-known
+    // relay result into another unbounded wait while reclaiming its peer.
+    let _ = tokio::time::timeout(RELAY_TASK_ABORT_GRACE, task).await;
+}
+
+#[cfg(test)]
 fn finish_relay_tasks(
     client_to_remote: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
     remote_to_client: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
 ) -> Result<()> {
     let client_closed = relay_task_ended_normally(&client_to_remote);
     finish_relay_task("client->remote", client_to_remote, false)?;
-    finish_relay_task("remote->client", remote_to_client, client_closed)
+    finish_relay_task("remote->client", remote_to_client, client_closed).map(|_| ())
 }
 
+#[cfg(test)]
 fn relay_task_ended_normally(
     result: &std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
 ) -> bool {
@@ -975,17 +1034,17 @@ fn finish_relay_task(
     direction: &'static str,
     result: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
     peer_closed: bool,
-) -> Result<()> {
+) -> Result<RelayTaskCompletion> {
     let result = result.with_context(|| format!("relay {direction} task failed"))?;
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(RelayTaskCompletion::CleanEof),
         Err(error) if is_expected_relay_close(&error) => {
             tracing::debug!(direction, error = %error, "relay peer closed");
-            Ok(())
+            Ok(RelayTaskCompletion::ExpectedDisconnect)
         }
         Err(error) if peer_closed && crate::runtime::snell::is_reply_error(&error) => {
             tracing::debug!(direction, error = %error, "relay peer cancelled during Snell reply");
-            Ok(())
+            Ok(RelayTaskCompletion::ExpectedDisconnect)
         }
         Err(error) => Err(error).with_context(|| format!("relay {direction} I/O failed")),
     }
@@ -1101,12 +1160,64 @@ fn unbracket_uri_host(host: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct FailingStream;
 
     struct ResettingStream;
 
     struct WrappedResettingStream;
+
+    enum RelayTestRead {
+        Pending,
+        Panic,
+        Block {
+            started: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        },
+        FailAfterPeerStarts {
+            peer_started: Arc<AtomicBool>,
+        },
+    }
+
+    struct RelayTestStream {
+        read: RelayTestRead,
+        dropped: Option<Arc<AtomicBool>>,
+    }
+
+    impl RelayTestStream {
+        fn pending(dropped: Arc<AtomicBool>) -> Self {
+            Self {
+                read: RelayTestRead::Pending,
+                dropped: Some(dropped),
+            }
+        }
+
+        fn panicking() -> Self {
+            Self {
+                read: RelayTestRead::Panic,
+                dropped: None,
+            }
+        }
+
+        fn blocking(
+            started: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                read: RelayTestRead::Block { started, release },
+                dropped: Some(dropped),
+            }
+        }
+
+        fn fail_after_peer_starts(peer_started: Arc<AtomicBool>) -> Self {
+            Self {
+                read: RelayTestRead::FailAfterPeerStarts { peer_started },
+                dropped: None,
+            }
+        }
+    }
 
     #[test]
     fn basic_proxy_auth_is_case_insensitive_and_rejects_duplicates() {
@@ -1150,6 +1261,66 @@ mod tests {
             _context: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncRead for RelayTestStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            _buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match &self.read {
+                RelayTestRead::Pending => std::task::Poll::Pending,
+                RelayTestRead::Panic => panic!("synthetic read panic"),
+                RelayTestRead::Block { started, release } => {
+                    started.store(true, Ordering::Release);
+                    while !release.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    std::task::Poll::Pending
+                }
+                RelayTestRead::FailAfterPeerStarts { peer_started } => {
+                    while !peer_started.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    std::task::Poll::Ready(Err(std::io::Error::other(
+                        "synthetic coordinated read failure",
+                    )))
+                }
+            }
+        }
+    }
+
+    impl AsyncWrite for RelayTestStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buffer: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Drop for RelayTestStream {
+        fn drop(&mut self) {
+            if let Some(dropped) = &self.dropped {
+                dropped.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -1413,11 +1584,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_io_errors_abort_pending_peer_tasks() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pending = RelayTestStream::pending(Arc::clone(&dropped));
+
+        let error = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            relay(FailingStream, pending),
+        )
+        .await
+        .expect("relay should not wait for the pending peer task")
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("relay client->remote I/O failed"));
+        assert!(format!("{error:#}").contains("synthetic read failure"));
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pending = RelayTestStream::pending(Arc::clone(&dropped));
+        let error = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            relay(pending, FailingStream),
+        )
+        .await
+        .expect("relay should not wait for the pending peer task")
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("relay remote->client I/O failed"));
+        assert!(format!("{error:#}").contains("synthetic read failure"));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn relay_join_error_aborts_pending_peer_task() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pending = RelayTestStream::pending(Arc::clone(&dropped));
+
+        let error = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            relay(RelayTestStream::panicking(), pending),
+        )
+        .await
+        .expect("relay should not wait for the pending peer task")
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("relay client->remote task failed"));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_error_does_not_wait_forever_for_a_blocked_peer_poll() {
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let failing = RelayTestStream::fail_after_peer_starts(Arc::clone(&started));
+        let blocking =
+            RelayTestStream::blocking(started, Arc::clone(&release), Arc::clone(&dropped));
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            relay(failing, blocking),
+        )
+        .await;
+        release.store(true, Ordering::Release);
+        let error = result
+            .expect("relay should bound cleanup of a non-cooperative peer task")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("relay client->remote I/O failed"));
+        assert!(format!("{error:#}").contains("synthetic coordinated read failure"));
+
+        tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while !dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the aborted task should be reclaimed after its blocked poll returns");
+    }
+
+    #[tokio::test]
+    async fn relay_waits_for_reverse_data_after_clean_half_close() {
+        let (relay_client, mut client) = tokio::io::duplex(64);
+        let (relay_remote, mut remote) = tokio::io::duplex(64);
+        let relay_task = tokio::spawn(relay(relay_client, relay_remote));
+
+        client.shutdown().await.unwrap();
+        remote
+            .write_all(b"response after request EOF")
+            .await
+            .unwrap();
+        remote.shutdown().await.unwrap();
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"response after request EOF");
+        tokio::time::timeout(std::time::Duration::from_millis(250), relay_task)
+            .await
+            .expect("relay should finish after the reverse direction closes")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn relay_accepts_common_peer_disconnects() {
         relay(ResettingStream, ResettingStream).await.unwrap();
         relay(WrappedResettingStream, WrappedResettingStream)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_expected_disconnect_aborts_pending_peer_task() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pending = RelayTestStream::pending(Arc::clone(&dropped));
+
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            relay(ResettingStream, pending),
+        )
+        .await
+        .expect("an expected disconnect should terminate the relay")
+        .unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
