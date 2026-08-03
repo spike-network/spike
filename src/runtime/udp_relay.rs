@@ -8,7 +8,7 @@
 //! (+ optional WS), Hysteria2, TUIC, and VMess.
 
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
-use crate::runtime::group::PolicyEngine;
+use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
 use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
 use crate::runtime::outbound::{DialOptions, Outbound};
@@ -21,6 +21,7 @@ use crate::runtime::tuic::{TuicConfig, TuicUdpConn};
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -38,19 +39,39 @@ const DIRECT_ADDRESS_CACHE_POSITIVE_TTL: Duration = Duration::from_secs(60);
 const DIRECT_ADDRESS_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const MAX_DIRECT_ADDRESS_CACHE_ENTRIES: usize = 512;
 const MAX_DIRECT_ADDRESSES_PER_DESTINATION: usize = 32;
+const UDP_SESSION_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
-type SessionKey = (SocketAddr, String); // (client, policy)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    client: SocketAddr,
+    transport: Arc<UdpTransportIdentity>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct UdpTransportIdentity {
+    policy_key: String,
+    leaf_name: String,
+    leaf_generation: u64,
+    smart_group: Option<String>,
+    smart_target_host: Option<String>,
+}
 
 /// Cached rule match and concrete leaf for one `(dest_host, dest_port)`.
+#[derive(Clone)]
 struct CachedUdpRoute {
     policy: String,
+    policy_key: String,
     rule: String,
     group: String,
     leaf_name: String,
     leaf: LeafPolicy,
     smart_group: Option<String>,
-    selection_generation: u64,
+    smart_target_host: Option<String>,
+    group_choices: Vec<UdpGroupChoice>,
+    root_generation: u64,
+    leaf_generation: u64,
     resolved_at: Instant,
+    transport_identity: Arc<UdpTransportIdentity>,
 }
 
 struct CachedDirectAddresses {
@@ -174,33 +195,127 @@ fn normalize_destination_host(host: &str) -> String {
         .trim_end_matches('.')
         .to_ascii_lowercase()
 }
+
 pub(crate) type UdpSessionPacket = (String, u16, Vec<u8>);
 
 type PolicyDatagramFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<PolicyDatagram>> + Send + 'a>>;
 
 pub(crate) struct UdpSessionHandle {
-    tx: mpsc::Sender<UdpSessionPacket>,
-    stop: oneshot::Sender<()>,
+    tx: Option<mpsc::Sender<UdpSessionPacket>>,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+    suppress_smart_failure: Arc<AtomicBool>,
+    tracking: Option<UdpSessionTracking>,
+}
+
+struct UdpSessionTracking {
+    conn_log: Arc<ConnectionLog>,
+    id: u64,
+}
+
+struct AbortingUdpSession {
     task: JoinHandle<()>,
+    tracking: Option<UdpSessionTracking>,
 }
 
 impl UdpSessionHandle {
     pub(crate) fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+        self.tx.as_ref().is_none_or(mpsc::Sender::is_closed)
     }
 
     pub(crate) fn try_send(&self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
         self.tx
+            .as_ref()
+            .context("udp session is closed")?
             .try_send((host, port, payload))
             .map_err(|_| anyhow::anyhow!("udp session channel full or closed"))
     }
 
-    pub(crate) async fn shutdown(self) {
-        let Self { tx, stop, task } = self;
-        drop(tx);
-        let _ = stop.send(());
-        let _ = task.await;
+    pub(crate) async fn shutdown(mut self) {
+        self.suppress_smart_failure.store(true, Ordering::Release);
+        drop(self.tx.take());
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let Some(mut task) = self.task.take() else {
+            return;
+        };
+        let tracking = self.tracking.take();
+        // The owned reaper survives cancellation of the caller. Otherwise a
+        // cancelled manager shutdown could detach `task` and lose `tracking`.
+        let reaper = tokio::spawn(async move {
+            if tokio::time::timeout(UDP_SESSION_SHUTDOWN_GRACE, &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = tokio::time::timeout(UDP_SESSION_SHUTDOWN_GRACE, &mut task).await;
+            }
+            finish_udp_session_tracking(tracking).await;
+        });
+        let _ = reaper.await;
+    }
+
+    /// Retire a superseded route immediately without creating a detached
+    /// reaper task. This is used by SOCKS route churn, where repeated pinning
+    /// could otherwise accumulate shutdown futures behind a stuck send.
+    #[cfg(test)]
+    async fn abort(self) {
+        let _ = self.begin_abort().spawn_reaper().await;
+    }
+
+    fn begin_abort(mut self) -> AbortingUdpSession {
+        self.take_aborting()
+            .expect("live UDP session handle must own its task")
+    }
+
+    fn take_aborting(&mut self) -> Option<AbortingUdpSession> {
+        self.suppress_smart_failure.store(true, Ordering::Release);
+        drop(self.tx.take());
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let task = self.task.take()?;
+        task.abort();
+        Some(AbortingUdpSession {
+            task,
+            tracking: self.tracking.take(),
+        })
+    }
+}
+
+impl Drop for UdpSessionHandle {
+    fn drop(&mut self) {
+        let Some(aborting) = self.take_aborting() else {
+            return;
+        };
+        // Dropping a HashMap, an unpolled shutdown future, or a cancelled
+        // packet handler must not detach the transport or leak its live
+        // ConnectionLog entry. The reaper is strictly bounded.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(aborting.finish());
+        }
+    }
+}
+
+impl AbortingUdpSession {
+    async fn finish(mut self) {
+        let _ = tokio::time::timeout(UDP_SESSION_SHUTDOWN_GRACE, &mut self.task).await;
+        finish_udp_session_tracking(self.tracking).await;
+    }
+
+    fn spawn_reaper(self) -> JoinHandle<()> {
+        tokio::spawn(self.finish())
+    }
+}
+
+async fn finish_udp_session_tracking(tracking: Option<UdpSessionTracking>) {
+    if let Some(tracking) = tracking {
+        // The session task normally finishes its own record. `finish` is
+        // idempotent, so this also closes the live entry if cancellation
+        // aborted the task before it reached its epilogue.
+        tracking.conn_log.finish(tracking.id, true, None).await;
     }
 }
 
@@ -223,6 +338,7 @@ struct SmartDatagramObserver {
     target_host: String,
     first_sent_at: Option<Instant>,
     feedback_reported: bool,
+    suppress_failure: Arc<AtomicBool>,
 }
 
 struct SmartDatagramContext {
@@ -234,6 +350,7 @@ struct SmartDatagramContext {
 struct DatagramResolvers {
     target: Option<Arc<DnsResolver>>,
     probe: Option<Arc<DnsResolver>>,
+    suppress_smart_failure: Arc<AtomicBool>,
 }
 
 struct OpenDatagramContext {
@@ -351,7 +468,10 @@ impl PolicyDatagram {
         let Some(observer) = self.smart_observer.as_mut() else {
             return;
         };
-        if observer.feedback_reported || observer.first_sent_at.is_none() {
+        if observer.feedback_reported
+            || observer.first_sent_at.is_none()
+            || observer.suppress_failure.load(Ordering::Acquire)
+        {
             return;
         }
         observer.feedback_reported = true;
@@ -375,7 +495,10 @@ impl Drop for PolicyDatagram {
         let Some(observer) = self.smart_observer.as_mut() else {
             return;
         };
-        if observer.feedback_reported || observer.first_sent_at.is_none() {
+        if observer.feedback_reported
+            || observer.first_sent_at.is_none()
+            || observer.suppress_failure.load(Ordering::Acquire)
+        {
             return;
         }
         observer.feedback_reported = true;
@@ -465,6 +588,7 @@ where
     let mut buf = vec![0u8; 65535];
     let mut sessions: HashMap<SessionKey, UdpSessionHandle> = HashMap::new();
     let mut route_cache: HashMap<(String, u16), CachedUdpRoute> = HashMap::new();
+    let mut pending_policy_sweeps = HashSet::new();
     let mut client_source =
         (requested_udp_port != 0).then(|| SocketAddr::new(peer.ip(), requested_udp_port));
 
@@ -498,15 +622,32 @@ where
                     &conn_log,
                     &mut sessions,
                     &mut route_cache,
+                    &mut pending_policy_sweeps,
                 ).await {
                     debug!(error = %e, "socks5 udp packet drop");
                 }
             }
         }
     }
-    // Dropping session senders closes outbound tasks.
-    drop(sessions);
+    abort_udp_sessions(&mut sessions).await;
     Ok(())
+}
+
+async fn abort_udp_sessions(sessions: &mut HashMap<SessionKey, UdpSessionHandle>) {
+    abort_udp_session_handles(sessions.drain().map(|(_, session)| session)).await;
+}
+
+async fn abort_udp_session_handles(handles: impl IntoIterator<Item = UdpSessionHandle>) {
+    // Start every bounded reaper before awaiting any of them. Dropping this
+    // future only detaches the JoinHandles; Tokio keeps the owned reapers
+    // running, so ConnectionLog cleanup remains cancellation-safe.
+    let reapers = handles
+        .into_iter()
+        .map(|handle| handle.begin_abort().spawn_reaper())
+        .collect::<Vec<_>>();
+    for reaper in reapers {
+        let _ = reaper.await;
+    }
 }
 
 fn bind_udp_source(
@@ -536,9 +677,13 @@ async fn handle_client_udp(
     conn_log: &Arc<ConnectionLog>,
     sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
     route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
+    pending_policy_sweeps: &mut HashSet<String>,
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
     let cache_key = (host.clone(), port);
+    let mut sweep_sessions = false;
+    let mut sweep_association_sessions = false;
+    let mut reconcile_policy_keys = Vec::new();
     let fresh = route_cache
         .get(&cache_key)
         .is_some_and(|cached| cached.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL);
@@ -553,9 +698,11 @@ async fn handle_client_udp(
         .await;
         let policy = matched.policy;
         let group = group_for_policy(engine, &policy);
-        let selection_generation = engine.selection_generation();
+        let root_generation = engine
+            .policy_generation(&policy)
+            .with_context(|| format!("unknown UDP policy `{policy}`"))?;
         let leaf_is_current =
-            cached_leaf_is_current(route_cache.get(&cache_key), &policy, selection_generation);
+            cached_leaf_is_current(route_cache.get(&cache_key), &policy, root_generation);
         if leaf_is_current {
             // TTL expiry refreshes the rule match, not an otherwise-sticky
             // load-balance/smart choice for the active UDP flow.
@@ -563,6 +710,7 @@ async fn handle_client_udp(
                 .get_mut(&cache_key)
                 .context("matched UDP route cache entry disappeared")?;
             cached.policy = policy;
+            cached.policy_key = policy_identity_key(&cached.policy);
             cached.rule = matched.rule;
             cached.group = group;
             cached.resolved_at = Instant::now();
@@ -570,36 +718,98 @@ async fn handle_client_udp(
             // Record the generation before resolving. If state changes during
             // the await, the stored generation is already stale and the next
             // packet refreshes the leaf.
-            let resolved = engine
-                .resolve_udp_leaf_with_resolver(&policy, &host, Some(Arc::clone(&ctx.dns)))
-                .await?;
+            let previous_choices = route_cache
+                .get(&cache_key)
+                .filter(|route| route.policy.eq_ignore_ascii_case(&policy))
+                .map(|route| route.group_choices.clone());
+            let resolved = if let Some(previous) = previous_choices {
+                engine
+                    .revalidate_udp_leaf(&policy, &host, &previous)
+                    .await?
+            } else {
+                engine
+                    .resolve_udp_leaf_with_resolver(&policy, &host, Some(Arc::clone(&ctx.dns)))
+                    .await?
+            };
+            let leaf_generation = engine
+                .policy_generation(&resolved.leaf_name)
+                .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
+            let smart_target_host = resolved
+                .smart_group
+                .as_ref()
+                .map(|_| host.to_ascii_lowercase());
+            let policy_key = policy_identity_key(&policy);
+            if let Some(previous) = route_cache.get(&cache_key)
+                && previous.policy_key != policy_key
+            {
+                let previous_policy_key = previous.policy_key.clone();
+                pending_policy_sweeps.insert(previous_policy_key.clone());
+                reconcile_policy_keys.push(previous_policy_key);
+                sweep_association_sessions = true;
+            }
             if !route_cache.contains_key(&cache_key) && route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES
             {
-                route_cache.retain(|_, cached| cached.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL);
-                if route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES {
-                    route_cache.clear();
+                if let Some(evicted) = reclaim_udp_route_cache_capacity(route_cache) {
+                    pending_policy_sweeps.insert(evicted.policy_key.clone());
+                    reconcile_policy_keys.push(evicted.policy_key);
                 }
+                sweep_association_sessions = true;
             }
             route_cache.insert(
                 cache_key.clone(),
                 CachedUdpRoute {
+                    transport_identity: Arc::new(UdpTransportIdentity {
+                        policy_key: policy_key.clone(),
+                        leaf_name: resolved.leaf_name.clone(),
+                        leaf_generation,
+                        smart_group: resolved.smart_group.clone(),
+                        smart_target_host: smart_target_host.clone(),
+                    }),
+                    policy_key,
                     policy,
                     rule: matched.rule,
                     group,
                     leaf_name: resolved.leaf_name,
                     leaf: resolved.leaf,
                     smart_group: resolved.smart_group,
-                    selection_generation,
+                    smart_target_host,
+                    group_choices: resolved.group_choices,
+                    root_generation,
+                    leaf_generation,
                     resolved_at: Instant::now(),
                 },
             );
+            sweep_sessions = true;
         }
     } else {
         let cached = route_cache
             .get_mut(&cache_key)
             .context("fresh UDP route cache entry disappeared")?;
-        refresh_cached_udp_leaf(engine, cached, &host, Some(Arc::clone(&ctx.dns))).await?;
+        sweep_sessions = refresh_cached_udp_leaf(engine, cached, &host).await?;
     }
+    if sweep_sessions {
+        let policy_key = route_cache[&cache_key].policy_key.clone();
+        pending_policy_sweeps.insert(policy_key.clone());
+        reconcile_policy_keys.push(policy_key);
+    }
+    reconcile_policy_keys.extend(pending_policy_sweeps.iter().cloned());
+    if !reconcile_policy_keys.is_empty() {
+        reconcile_policy_keys.sort_unstable();
+        reconcile_policy_keys.dedup();
+        reconcile_pending_policy_sessions(
+            engine,
+            from,
+            route_cache,
+            sessions,
+            pending_policy_sweeps,
+            reconcile_policy_keys,
+        )
+        .await;
+    }
+    if sweep_association_sessions {
+        retire_unreferenced_association_sessions(from, route_cache, sessions).await;
+    }
+
     let route = &route_cache[&cache_key];
     let key = udp_session_key(from, route);
 
@@ -646,45 +856,235 @@ async fn handle_client_udp(
     Ok(())
 }
 
+async fn reconcile_pending_policy_sessions(
+    engine: &Arc<PolicyEngine>,
+    from: SocketAddr,
+    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
+    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
+    pending_policy_sweeps: &mut HashSet<String>,
+    policy_keys: Vec<String>,
+) {
+    // Persist every intent before the first await. If one policy refresh
+    // errors or this packet future is cancelled, later keys still retry on a
+    // subsequent association packet instead of losing their sweep request.
+    pending_policy_sweeps.extend(policy_keys.iter().cloned());
+    for policy_key in policy_keys {
+        if let Err(error) = reconcile_policy_sessions(
+            engine,
+            from,
+            &policy_key,
+            route_cache,
+            sessions,
+            pending_policy_sweeps,
+        )
+        .await
+        {
+            debug!(%policy_key, %error, "defer UDP policy session reconciliation");
+        }
+    }
+}
+
+fn evict_oldest_udp_route(
+    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
+) -> Option<CachedUdpRoute> {
+    let oldest = route_cache
+        .iter()
+        .min_by_key(|(_, route)| route.resolved_at)
+        .map(|(destination, _)| destination.clone())?;
+    route_cache.remove(&oldest)
+}
+
+fn reclaim_udp_route_cache_capacity(
+    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
+) -> Option<CachedUdpRoute> {
+    (route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES)
+        .then(|| evict_oldest_udp_route(route_cache))
+        .flatten()
+}
+
 async fn refresh_cached_udp_leaf(
     engine: &Arc<PolicyEngine>,
     route: &mut CachedUdpRoute,
     host: &str,
-    resolver: Option<Arc<DnsResolver>>,
 ) -> Result<bool> {
-    let selection_generation = engine.selection_generation();
-    if route.selection_generation == selection_generation {
+    let root_generation = engine
+        .policy_generation_by_key(&route.policy_key)
+        .with_context(|| format!("unknown UDP policy `{}`", route.policy))?;
+    if route.root_generation == root_generation {
         return Ok(false);
     }
     let resolved = engine
-        .resolve_udp_leaf_with_resolver(&route.policy, host, resolver)
+        .revalidate_udp_leaf(&route.policy, host, &route.group_choices)
         .await?;
+    let leaf_generation = engine
+        .policy_generation(&resolved.leaf_name)
+        .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
     route.leaf_name = resolved.leaf_name;
     route.leaf = resolved.leaf;
     route.smart_group = resolved.smart_group;
-    route.selection_generation = selection_generation;
+    route.smart_target_host = route
+        .smart_group
+        .as_ref()
+        .map(|_| host.to_ascii_lowercase());
+    route.group_choices = resolved.group_choices;
+    route.root_generation = root_generation;
+    route.leaf_generation = leaf_generation;
+    let identity = UdpTransportIdentity {
+        policy_key: route.policy_key.clone(),
+        leaf_name: route.leaf_name.clone(),
+        leaf_generation: route.leaf_generation,
+        smart_group: route.smart_group.clone(),
+        smart_target_host: route.smart_target_host.clone(),
+    };
+    if route.transport_identity.as_ref() != &identity {
+        route.transport_identity = Arc::new(identity);
+    }
+    // Even when the concrete leaf remains sticky, callers must run a stable
+    // policy-wide sweep so sessions for other destinations are not stranded.
     Ok(true)
+}
+
+/// Revalidate every cached destination for one root policy before retiring
+/// sessions. A generation bump may leave Smart/load-balance choices sticky,
+/// so treating not-yet-refreshed entries as unreferenced would interrupt live
+/// flows whose concrete transport did not change.
+#[cfg(test)]
+async fn refresh_cached_policy_routes(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
+) -> Result<bool> {
+    refresh_cached_policy_routes_by_key(engine, &policy_identity_key(policy), route_cache).await
+}
+
+async fn refresh_cached_policy_routes_by_key(
+    engine: &Arc<PolicyEngine>,
+    policy_key: &str,
+    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
+) -> Result<bool> {
+    let generation = engine
+        .policy_generation_by_key(policy_key)
+        .with_context(|| format!("unknown UDP policy key `{policy_key}`"))?;
+    let stale = route_cache
+        .iter()
+        .filter(|(_, route)| route.policy_key == policy_key && route.root_generation != generation)
+        .map(|(destination, _)| destination.clone())
+        .collect::<Vec<_>>();
+
+    for destination in stale {
+        let host = destination.0.clone();
+        let route = route_cache
+            .get_mut(&destination)
+            .context("cached UDP route disappeared during policy refresh")?;
+        refresh_cached_udp_leaf(engine, route, &host).await?;
+    }
+
+    // Generations only increase, so a different value means selection/health
+    // changed during the batch. Skip retirement rather than judging a mixed
+    // snapshot; the next packet retries with the new stable generation.
+    Ok(engine.policy_generation_by_key(policy_key) == Some(generation))
+}
+
+async fn reconcile_policy_sessions(
+    engine: &Arc<PolicyEngine>,
+    from: SocketAddr,
+    policy_key: &str,
+    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
+    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
+    pending_policy_sweeps: &mut HashSet<String>,
+) -> Result<()> {
+    let has_routes = route_cache
+        .values()
+        .any(|route| route.policy_key == policy_key);
+    if !has_routes || refresh_cached_policy_routes_by_key(engine, policy_key, route_cache).await? {
+        retire_unreferenced_policy_sessions_by_key(from, policy_key, route_cache, sessions).await;
+        pending_policy_sweeps.remove(policy_key);
+    } else {
+        // Policy-level dirtiness survives TTL rematches and destination cache
+        // updates. The next packet for any destination under this policy will
+        // retry the stable batch before another retirement decision.
+        pending_policy_sweeps.insert(policy_key.to_string());
+    }
+    Ok(())
 }
 
 fn cached_leaf_is_current(
     route: Option<&CachedUdpRoute>,
     policy: &str,
-    selection_generation: u64,
+    root_generation: u64,
 ) -> bool {
     route.is_some_and(|route| {
-        route.policy.eq_ignore_ascii_case(policy)
-            && route.selection_generation == selection_generation
+        route.policy.eq_ignore_ascii_case(policy) && route.root_generation == root_generation
     })
 }
 
 fn udp_session_key(from: SocketAddr, route: &CachedUdpRoute) -> SessionKey {
-    (
-        from,
-        format!(
-            "{}\0{}\0{}",
-            route.policy, route.leaf_name, route.selection_generation
-        ),
-    )
+    SessionKey {
+        client: from,
+        transport: Arc::clone(&route.transport_identity),
+    }
+}
+
+#[cfg(test)]
+async fn retire_unreferenced_policy_sessions(
+    from: SocketAddr,
+    policy: &str,
+    route_cache: &HashMap<(String, u16), CachedUdpRoute>,
+    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
+) {
+    let policy_key = policy_identity_key(policy);
+    retire_unreferenced_policy_sessions_by_key(from, &policy_key, route_cache, sessions).await;
+}
+
+async fn retire_unreferenced_policy_sessions_by_key(
+    from: SocketAddr,
+    policy_key: &str,
+    route_cache: &HashMap<(String, u16), CachedUdpRoute>,
+    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
+) {
+    let referenced = route_cache
+        .values()
+        .filter(|route| route.policy_key == policy_key)
+        .map(|route| udp_session_key(from, route))
+        .collect::<std::collections::HashSet<_>>();
+    let stale = sessions
+        .keys()
+        .filter(|key| {
+            key.client == from
+                && key.transport.policy_key == policy_key
+                && !referenced.contains(*key)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let handles = stale
+        .into_iter()
+        .filter_map(|key| sessions.remove(&key))
+        .collect::<Vec<_>>();
+    // Superseded transports must not linger until the idle timeout. Begin all
+    // aborts first and reap them concurrently under the same bounded grace,
+    // so a full 256-session association cannot accumulate 256 deadlines.
+    abort_udp_session_handles(handles).await;
+}
+
+async fn retire_unreferenced_association_sessions(
+    from: SocketAddr,
+    route_cache: &HashMap<(String, u16), CachedUdpRoute>,
+    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
+) {
+    let referenced = route_cache
+        .values()
+        .map(|route| udp_session_key(from, route))
+        .collect::<std::collections::HashSet<_>>();
+    let stale = sessions
+        .keys()
+        .filter(|key| key.client == from && !referenced.contains(*key))
+        .cloned()
+        .collect::<Vec<_>>();
+    let handles = stale
+        .into_iter()
+        .filter_map(|key| sessions.remove(&key))
+        .collect::<Vec<_>>();
+    abort_udp_session_handles(handles).await;
 }
 
 pub(crate) async fn open_udp_session(
@@ -710,6 +1110,7 @@ pub(crate) async fn open_udp_session(
     if leaf.outbound.is_reject() {
         bail!("udp rejected by policy `{policy}`");
     }
+    let suppress_smart_failure = Arc::new(AtomicBool::new(false));
     let mut datagram = open_leaf_datagram(
         &engine,
         &leaf_name,
@@ -725,6 +1126,7 @@ pub(crate) async fn open_udp_session(
             resolvers: DatagramResolvers {
                 target: Some(Arc::clone(&resolver)),
                 probe: Some(resolver),
+                suppress_smart_failure: Arc::clone(&suppress_smart_failure),
             },
         },
     )
@@ -735,6 +1137,7 @@ pub(crate) async fn open_udp_session(
         .start(log.peer, log.host, log.port, policy.clone(), log.kind)
         .await;
     let cid = connection.id();
+    let task_conn_log = Arc::clone(&conn_log);
     let activity = connection.activity_marker();
     let span = tracing::error_span!(
         "data_plane",
@@ -780,12 +1183,18 @@ pub(crate) async fn open_udp_session(
             let result = connection.run(operation).await;
             let ok = result.is_ok();
             let err = result.err().map(|error| error.to_string());
-            conn_log.finish(cid, ok, err).await;
+            task_conn_log.finish(cid, ok, err).await;
         }
         .instrument(span),
     );
 
-    Ok(UdpSessionHandle { tx, stop, task })
+    Ok(UdpSessionHandle {
+        tx: Some(tx),
+        stop: Some(stop),
+        task: Some(task),
+        suppress_smart_failure,
+        tracking: Some(UdpSessionTracking { conn_log, id: cid }),
+    })
 }
 
 pub(crate) fn open_policy_datagram<'a>(
@@ -807,6 +1216,7 @@ pub(crate) fn open_policy_datagram<'a>(
         DatagramResolvers {
             target: None,
             probe: probe_resolver,
+            suppress_smart_failure: Arc::new(AtomicBool::new(false)),
         },
     )
 }
@@ -864,6 +1274,7 @@ async fn open_leaf_datagram(
     context: OpenDatagramContext,
 ) -> Result<PolicyDatagram> {
     let OpenDatagramContext { smart, resolvers } = context;
+    let suppress_smart_failure = Arc::clone(&resolvers.suppress_smart_failure);
     if !chain
         .last()
         .is_some_and(|policy| policy.eq_ignore_ascii_case(leaf_name))
@@ -915,6 +1326,7 @@ async fn open_leaf_datagram(
                     DatagramResolvers {
                         target: None,
                         probe: resolvers.probe.clone(),
+                        suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
                     },
                 )
                 .await
@@ -933,6 +1345,7 @@ async fn open_leaf_datagram(
                     DatagramResolvers {
                         target: None,
                         probe: resolvers.probe.clone(),
+                        suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
                     },
                 )
                 .await
@@ -951,6 +1364,7 @@ async fn open_leaf_datagram(
                     DatagramResolvers {
                         target: None,
                         probe: resolvers.probe.clone(),
+                        suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
                     },
                 )
                 .await
@@ -981,6 +1395,7 @@ async fn open_leaf_datagram(
                     DatagramResolvers {
                         target: None,
                         probe: resolvers.probe.clone(),
+                        suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
                     },
                 )
                 .await
@@ -1041,6 +1456,7 @@ async fn open_leaf_datagram(
             target_host: context.target_host,
             first_sent_at: None,
             feedback_reported: false,
+            suppress_failure: Arc::clone(&suppress_smart_failure),
         }),
     })
 }
@@ -2101,23 +2517,154 @@ mod tests {
         (address, task)
     }
 
+    fn test_session_key(index: u64) -> SessionKey {
+        SessionKey {
+            client: addr(1, 40_000),
+            transport: Arc::new(UdpTransportIdentity {
+                policy_key: "g".into(),
+                leaf_name: format!("leaf-{index}"),
+                leaf_generation: index,
+                smart_group: None,
+                smart_target_host: None,
+            }),
+        }
+    }
+
+    fn dummy_session_handle() -> UdpSessionHandle {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (stop, mut stopped) = oneshot::channel();
+        let suppress_smart_failure = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut stopped => {}
+                _ = rx.recv() => {}
+            }
+        });
+        UdpSessionHandle {
+            tx: Some(tx),
+            stop: Some(stop),
+            task: Some(task),
+            suppress_smart_failure,
+            tracking: None,
+        }
+    }
+
+    struct DropNotify(Option<oneshot::Sender<()>>);
+
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            if let Some(notify) = self.0.take() {
+                let _ = notify.send(());
+            }
+        }
+    }
+
+    fn stuck_session_handle() -> (UdpSessionHandle, oneshot::Receiver<()>) {
+        let (tx, _rx) = mpsc::channel(1);
+        let (stop, _stopped) = oneshot::channel();
+        let (dropped, drop_notified) = oneshot::channel();
+        let suppress_smart_failure = Arc::new(AtomicBool::new(false));
+        let guard = DropNotify(Some(dropped));
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        (
+            UdpSessionHandle {
+                tx: Some(tx),
+                stop: Some(stop),
+                task: Some(task),
+                suppress_smart_failure,
+                tracking: None,
+            },
+            drop_notified,
+        )
+    }
+
+    async fn tracked_stuck_session_handle(
+        conn_log: &Arc<ConnectionLog>,
+    ) -> (UdpSessionHandle, oneshot::Receiver<()>, u64) {
+        let connection = conn_log
+            .start(
+                "127.0.0.1:40000".into(),
+                "example.com".into(),
+                53,
+                "G".into(),
+                "test-udp-session",
+            )
+            .await;
+        let id = connection.id();
+        let (mut handle, dropped) = stuck_session_handle();
+        handle.tracking = Some(UdpSessionTracking {
+            conn_log: Arc::clone(conn_log),
+            id,
+        });
+        (handle, dropped, id)
+    }
     async fn cached_route_for_test(
         engine: &Arc<PolicyEngine>,
         policy: &str,
         host: &str,
     ) -> CachedUdpRoute {
-        let selection_generation = engine.selection_generation();
+        let root_generation = engine.policy_generation(policy).unwrap();
         let resolved = engine.resolve_udp_leaf(policy, host).await.unwrap();
+        let leaf_generation = engine.policy_generation(&resolved.leaf_name).unwrap();
+        let smart_target_host = resolved
+            .smart_group
+            .as_ref()
+            .map(|_| host.to_ascii_lowercase());
+        let policy_key = policy_identity_key(policy);
+        let transport_identity = Arc::new(UdpTransportIdentity {
+            policy_key: policy_key.clone(),
+            leaf_name: resolved.leaf_name.clone(),
+            leaf_generation,
+            smart_group: resolved.smart_group.clone(),
+            smart_target_host: smart_target_host.clone(),
+        });
         CachedUdpRoute {
             policy: policy.into(),
+            policy_key,
             rule: "FINAL#0".into(),
             group: policy.into(),
             leaf_name: resolved.leaf_name,
             leaf: resolved.leaf,
             smart_group: resolved.smart_group,
-            selection_generation,
+            smart_target_host,
+            group_choices: resolved.group_choices,
+            root_generation,
+            leaf_generation,
             resolved_at: Instant::now(),
+            transport_identity,
         }
+    }
+
+    #[tokio::test]
+    async fn initial_udp_resolution_uses_the_canonical_leaf_name() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+MixedCase = http, 127.0.0.1, 8001
+[Proxy Group]
+RootGroup = select, mixedcase
+"#,
+        );
+
+        let direct = engine
+            .resolve_udp_leaf("MIXEDCASE", "example.com")
+            .await
+            .unwrap();
+        assert_eq!(direct.leaf_name, "MixedCase");
+
+        let nested = engine
+            .resolve_udp_leaf("rootgroup", "example.com")
+            .await
+            .unwrap();
+        assert_eq!(nested.leaf_name, "MixedCase");
+        let revalidated = engine
+            .revalidate_udp_leaf("ROOTGROUP", "example.com", &nested.group_choices)
+            .await
+            .unwrap();
+        assert_eq!(revalidated.leaf_name, nested.leaf_name);
     }
 
     async fn spawn_one_packet_ss_udp_proxy() -> (u16, JoinHandle<()>) {
@@ -2173,16 +2720,16 @@ mod tests {
         assert!(cached_leaf_is_current(
             Some(&route),
             "G",
-            engine.selection_generation()
+            engine.policy_generation("G").unwrap()
         ));
 
         assert!(
-            !refresh_cached_udp_leaf(&engine, &mut route, "example.com", None)
+            !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
                 .await
                 .unwrap()
         );
         assert!(
-            !refresh_cached_udp_leaf(&engine, &mut route, "example.com", None)
+            !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
                 .await
                 .unwrap()
         );
@@ -2202,16 +2749,47 @@ mod tests {
 
         engine.select_member("G", "REJECT").await.unwrap();
         assert!(
-            refresh_cached_udp_leaf(&engine, &mut route, "example.com", None)
+            refresh_cached_udp_leaf(&engine, &mut route, "example.com")
                 .await
                 .unwrap()
         );
         assert_eq!(route.leaf_name, "REJECT");
         assert!(
-            !refresh_cached_udp_leaf(&engine, &mut route, "example.com", None)
+            !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn unrelated_group_change_keeps_cached_route_and_session_key() {
+        let engine = engine_from_profile(
+            "[Proxy Group]\nA = select, DIRECT, REJECT\nB = select, DIRECT, REJECT\n",
+        );
+        engine.select_member("A", "DIRECT").await.unwrap();
+        let mut route = cached_route_for_test(&engine, "A", "example.com").await;
+        let source = addr(1, 40_000);
+        let key = udp_session_key(source, &route);
+
+        engine.select_member("B", "REJECT").await.unwrap();
+        assert!(
+            !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+                .await
+                .unwrap()
+        );
+        assert_eq!(udp_session_key(source, &route), key);
+    }
+
+    #[tokio::test]
+    async fn equivalent_policy_spelling_reuses_the_same_socks_session_key() {
+        let engine = engine_from_profile("[Proxy Group]\nMixedCase = select, DIRECT\n");
+        let mut route = cached_route_for_test(&engine, "MixedCase", "example.com").await;
+        let source = addr(1, 40_000);
+        let key = udp_session_key(source, &route);
+
+        route.policy = "mIXEDcASE".into();
+        route.policy_key = policy_identity_key(&route.policy);
+        assert_eq!(udp_session_key(source, &route), key);
     }
 
     #[tokio::test]
@@ -2233,12 +2811,479 @@ Top = select, Outer
 
         engine.select_member("Under", "REJECT").await.unwrap();
         assert!(
-            refresh_cached_udp_leaf(&engine, &mut route, "example.com", None)
+            refresh_cached_udp_leaf(&engine, &mut route, "example.com")
                 .await
                 .unwrap()
         );
         assert_eq!(route.leaf_name, "Outer");
         assert_ne!(udp_session_key(source, &route), first_key);
+    }
+
+    #[tokio::test]
+    async fn changing_smart_group_context_rekeys_the_same_leaf() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Shared = http, 127.0.0.1, 8001
+[Proxy Group]
+SmartA = smart, Shared
+SmartB = smart, Shared
+Top = select, SmartA, SmartB
+"#,
+        );
+        engine.select_member("Top", "SmartA").await.unwrap();
+        let mut route = cached_route_for_test(&engine, "Top", "example.com").await;
+        let source = addr(1, 40_000);
+        let first_key = udp_session_key(source, &route);
+        assert_eq!(route.smart_group.as_deref(), Some("SmartA"));
+
+        engine.select_member("Top", "SmartB").await.unwrap();
+        assert!(
+            refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+                .await
+                .unwrap()
+        );
+        assert_eq!(route.leaf_name, "Shared");
+        assert_eq!(route.smart_group.as_deref(), Some("SmartB"));
+        assert_ne!(udp_session_key(source, &route), first_key);
+    }
+
+    #[tokio::test]
+    async fn unchanged_transport_reuses_the_precomputed_session_identity() {
+        let engine = engine_from_profile(
+            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, evaluate-before-use=true\n",
+        );
+        let mut route = cached_route_for_test(&engine, "G", "example.com").await;
+        assert_eq!(route.leaf_name, "DIRECT");
+        let identity = Arc::clone(&route.transport_identity);
+
+        engine.mark_member_dead_for_test("G", "REJECT").await;
+        assert!(
+            refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+                .await
+                .unwrap()
+        );
+        assert_eq!(route.leaf_name, "DIRECT");
+        assert!(Arc::ptr_eq(&identity, &route.transport_identity));
+    }
+
+    #[tokio::test]
+    async fn policy_batch_preserves_a_sticky_destination_and_retires_only_changed_identity() {
+        let engine = engine_from_profile(
+            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, evaluate-before-use=true\n",
+        );
+        let source = addr(1, 40_000);
+        let first = cached_route_for_test(&engine, "G", "one.test").await;
+        let second = cached_route_for_test(&engine, "G", "two.test").await;
+        assert_eq!(first.leaf_name, "DIRECT");
+        assert_eq!(second.leaf_name, "REJECT");
+        let changed_key = udp_session_key(source, &first);
+        let sticky_key = udp_session_key(source, &second);
+        let (changed, changed_dropped) = stuck_session_handle();
+        let (sticky, mut sticky_dropped) = stuck_session_handle();
+        let mut route_cache = HashMap::from([
+            (("one.test".into(), 53), first),
+            (("two.test".into(), 53), second),
+        ]);
+        let mut sessions =
+            HashMap::from([(changed_key.clone(), changed), (sticky_key.clone(), sticky)]);
+
+        engine.mark_member_dead_for_test("G", "DIRECT").await;
+        assert!(
+            refresh_cached_policy_routes(&engine, "G", &mut route_cache)
+                .await
+                .unwrap()
+        );
+        assert_eq!(route_cache[&("one.test".into(), 53)].leaf_name, "REJECT");
+        assert_eq!(route_cache[&("two.test".into(), 53)].leaf_name, "REJECT");
+        retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
+
+        assert!(!sessions.contains_key(&changed_key));
+        tokio::time::timeout(Duration::from_secs(1), changed_dropped)
+            .await
+            .expect("changed transport was not retired")
+            .unwrap();
+        assert!(sessions.contains_key(&sticky_key));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut sticky_dropped)
+                .await
+                .is_err(),
+            "unchanged destination was interrupted"
+        );
+        abort_udp_sessions(&mut sessions).await;
+        sticky_dropped.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn generation_change_after_batch_does_not_make_cached_identities_unreferenced() {
+        let engine = engine_from_profile("[Proxy Group]\nG = select, DIRECT, REJECT\n");
+        engine.select_member("G", "DIRECT").await.unwrap();
+        let source = addr(1, 40_000);
+        let route = cached_route_for_test(&engine, "G", "one.test").await;
+        let key = udp_session_key(source, &route);
+        let mut route_cache = HashMap::from([(("one.test".into(), 53), route)]);
+        let (handle, dropped) = stuck_session_handle();
+        let mut sessions = HashMap::from([(key.clone(), handle)]);
+
+        // Model a generation bump after the stable batch check but before the
+        // retirement set is built. Cached identity remains referenced and may
+        // only be retired after the next read-only revalidation.
+        engine.select_member("G", "REJECT").await.unwrap();
+        retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
+        assert!(sessions.contains_key(&key));
+
+        let mut pending = HashSet::from([policy_identity_key("G")]);
+        let policy_key = policy_identity_key("G");
+        reconcile_policy_sessions(
+            &engine,
+            source,
+            &policy_key,
+            &mut route_cache,
+            &mut sessions,
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        assert!(pending.is_empty());
+        assert!(!sessions.contains_key(&key));
+        dropped.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_policy_sweep_survives_an_expired_route_and_retries_cleanup() {
+        let engine = engine_from_profile("[Proxy Group]\nG = select, DIRECT, REJECT\n");
+        engine.select_member("G", "DIRECT").await.unwrap();
+        let source = addr(1, 40_000);
+        let old = cached_route_for_test(&engine, "G", "old.test").await;
+        let old_key = udp_session_key(source, &old);
+        let (handle, dropped) = stuck_session_handle();
+        let mut sessions = HashMap::from([(old_key.clone(), handle)]);
+
+        engine.select_member("G", "REJECT").await.unwrap();
+        let mut current = cached_route_for_test(&engine, "G", "current.test").await;
+        current.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
+        let mut route_cache = HashMap::from([(("current.test".into(), 53), current)]);
+        let mut pending = HashSet::from([policy_identity_key("G")]);
+        let policy_key = policy_identity_key("G");
+
+        reconcile_policy_sessions(
+            &engine,
+            source,
+            &policy_key,
+            &mut route_cache,
+            &mut sessions,
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        assert!(pending.is_empty());
+        assert!(!sessions.contains_key(&old_key));
+        dropped.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn route_policy_transition_retires_the_orphaned_old_policy_session() {
+        let engine = engine_from_profile(
+            "[Proxy Group]\nOldGroup = select, DIRECT\nNewGroup = select, REJECT\n",
+        );
+        let source = addr(1, 40_000);
+        let destination = ("one.test".to_string(), 53);
+        let old_route = cached_route_for_test(&engine, "OldGroup", "one.test").await;
+        let old_key = udp_session_key(source, &old_route);
+        let old_policy_key = old_route.policy_key.clone();
+        let (old_session, dropped) = stuck_session_handle();
+        let mut sessions = HashMap::from([(old_key.clone(), old_session)]);
+        let mut route_cache = HashMap::from([(destination.clone(), old_route)]);
+        let new_route = cached_route_for_test(&engine, "NewGroup", "one.test").await;
+
+        let replaced_policy_key = route_cache
+            .get(&destination)
+            .filter(|route| route.policy_key != new_route.policy_key)
+            .map(|route| route.policy_key.clone())
+            .unwrap();
+        route_cache.insert(destination, new_route);
+        assert_eq!(replaced_policy_key, old_policy_key);
+
+        // Pending policies are processed on every association packet, even
+        // when the current packet now matches a different policy.
+        let mut pending = HashSet::from([replaced_policy_key.clone()]);
+        for policy_key in pending.clone() {
+            reconcile_policy_sessions(
+                &engine,
+                source,
+                &policy_key,
+                &mut route_cache,
+                &mut sessions,
+                &mut pending,
+            )
+            .await
+            .unwrap();
+        }
+        retire_unreferenced_association_sessions(source, &route_cache, &mut sessions).await;
+
+        assert!(pending.is_empty());
+        assert!(!sessions.contains_key(&old_key));
+        dropped.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bad_pending_policy_does_not_block_valid_session_cleanup() {
+        let engine = engine_from_profile("[Proxy Group]\nG = select, DIRECT\n");
+        let source = addr(1, 40_000);
+        let base = cached_route_for_test(&engine, "G", "example.com").await;
+        let valid_key = udp_session_key(source, &base);
+        let (valid_session, valid_dropped) = stuck_session_handle();
+        let mut first = base.clone();
+        first.policy_key = "missing-a".into();
+        let mut second = base;
+        second.policy_key = "missing-b".into();
+        let mut route_cache = HashMap::from([
+            (("a.test".into(), 53), first),
+            (("b.test".into(), 53), second),
+        ]);
+        let mut sessions = HashMap::from([(valid_key.clone(), valid_session)]);
+        let valid_policy_key = policy_identity_key("G");
+        let policy_keys = vec![
+            "missing-a".to_string(),
+            "missing-b".to_string(),
+            valid_policy_key.clone(),
+        ];
+        let mut pending = HashSet::new();
+
+        reconcile_pending_policy_sessions(
+            &engine,
+            source,
+            &mut route_cache,
+            &mut sessions,
+            &mut pending,
+            policy_keys,
+        )
+        .await;
+        assert_eq!(
+            pending,
+            HashSet::from(["missing-a".to_string(), "missing-b".to_string()])
+        );
+        assert!(!pending.contains(&valid_policy_key));
+        assert!(!sessions.contains_key(&valid_key));
+        valid_dropped.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_route_cache_evicts_only_the_oldest_entry_and_cleans_mixed_policy_sessions() {
+        let engine = engine_from_profile(
+            "[Proxy Group]\nOldOnly = select, DIRECT\nG = select, DIRECT\nH = select, REJECT\n",
+        );
+        let source = addr(1, 40_000);
+        let mut oldest = cached_route_for_test(&engine, "OldOnly", "old.test").await;
+        oldest.resolved_at = Instant::now() - Duration::from_secs(10);
+        let old_key = udp_session_key(source, &oldest);
+        let g_route = cached_route_for_test(&engine, "G", "g.test").await;
+        let g_key = udp_session_key(source, &g_route);
+        let h_route = cached_route_for_test(&engine, "H", "h.test").await;
+        let (old_session, old_dropped) = stuck_session_handle();
+        let (g_session, mut g_dropped) = stuck_session_handle();
+        let mut sessions =
+            HashMap::from([(old_key.clone(), old_session), (g_key.clone(), g_session)]);
+        let mut route_cache = HashMap::from([(("old.test".into(), 53), oldest)]);
+        for index in 1..MAX_ROUTE_CACHE_ENTRIES {
+            let mut route = if index % 2 == 0 {
+                g_route.clone()
+            } else {
+                h_route.clone()
+            };
+            route.resolved_at = Instant::now() - Duration::from_secs(6);
+            route_cache.insert((format!("host-{index}.test"), 53), route);
+        }
+        assert_eq!(route_cache.len(), MAX_ROUTE_CACHE_ENTRIES);
+
+        let evicted = reclaim_udp_route_cache_capacity(&mut route_cache).unwrap();
+        assert_eq!(evicted.policy, "OldOnly");
+        assert_eq!(route_cache.len(), MAX_ROUTE_CACHE_ENTRIES - 1);
+        assert!(route_cache.values().any(|route| route.policy == "G"));
+        assert!(route_cache.values().any(|route| route.policy == "H"));
+        retire_unreferenced_association_sessions(source, &route_cache, &mut sessions).await;
+
+        assert!(!sessions.contains_key(&old_key));
+        old_dropped.await.unwrap();
+        assert!(sessions.contains_key(&g_key));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut g_dropped)
+                .await
+                .is_err()
+        );
+        abort_udp_sessions(&mut sessions).await;
+        g_dropped.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_routes_do_not_keep_superseded_socks_sessions_alive() {
+        let engine =
+            engine_from_profile("[Proxy Group]\nG = select, DIRECT, REJECT\nH = select, DIRECT\n");
+        engine.select_member("G", "DIRECT").await.unwrap();
+        let source = addr(1, 40_000);
+        let first = cached_route_for_test(&engine, "G", "one.test").await;
+        let second = cached_route_for_test(&engine, "G", "two.test").await;
+        let unrelated = cached_route_for_test(&engine, "H", "other.test").await;
+        let old_key = udp_session_key(source, &first);
+        let unrelated_key = udp_session_key(source, &unrelated);
+        let (old_handle, old_dropped) = stuck_session_handle();
+        let mut route_cache = HashMap::from([
+            (("one.test".into(), 53), first),
+            (("two.test".into(), 53), second),
+            (("other.test".into(), 53), unrelated),
+        ]);
+        let mut sessions = HashMap::from([
+            (old_key.clone(), old_handle),
+            (unrelated_key.clone(), dummy_session_handle()),
+        ]);
+
+        engine.select_member("G", "REJECT").await.unwrap();
+        // A first packet for a new destination has no previous route key. Its
+        // current route must still retire sessions referenced only by stale
+        // entries for the same root policy.
+        let current = cached_route_for_test(&engine, "G", "new.test").await;
+        let current_key = udp_session_key(source, &current);
+        route_cache.insert(("new.test".into(), 53), current);
+        assert!(
+            refresh_cached_policy_routes(&engine, "G", &mut route_cache)
+                .await
+                .unwrap()
+        );
+        retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
+
+        assert!(!sessions.contains_key(&old_key));
+        tokio::time::timeout(Duration::from_secs(1), old_dropped)
+            .await
+            .expect("stuck superseded session was not aborted")
+            .unwrap();
+        assert!(sessions.contains_key(&unrelated_key));
+        let (current_handle, current_dropped) = stuck_session_handle();
+        sessions.insert(current_key.clone(), current_handle);
+
+        engine.select_member("G", "DIRECT").await.unwrap();
+        let next = cached_route_for_test(&engine, "G", "newer.test").await;
+        let next_key = udp_session_key(source, &next);
+        route_cache.insert(("newer.test".into(), 53), next);
+        assert!(
+            refresh_cached_policy_routes(&engine, "G", &mut route_cache)
+                .await
+                .unwrap()
+        );
+        retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
+        assert!(!sessions.contains_key(&current_key));
+        tokio::time::timeout(Duration::from_secs(1), current_dropped)
+            .await
+            .expect("repeated stuck session retirement accumulated a reaper")
+            .unwrap();
+        sessions.insert(next_key.clone(), dummy_session_handle());
+        assert!(sessions.contains_key(&next_key));
+        assert!(sessions.contains_key(&unrelated_key));
+        assert_eq!(sessions.len(), 2);
+
+        for (_, handle) in sessions {
+            handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_aborts_a_stuck_udp_session_after_the_deadline() {
+        let (handle, dropped) = stuck_session_handle();
+        tokio::time::timeout(
+            UDP_SESSION_SHUTDOWN_GRACE + Duration::from_secs(1),
+            handle.shutdown(),
+        )
+        .await
+        .expect("stuck UDP session shutdown exceeded its deadline");
+        dropped
+            .await
+            .expect("aborted UDP session task did not release its resources");
+    }
+
+    #[tokio::test]
+    async fn association_drain_reaps_many_stuck_sessions_under_one_deadline() {
+        const SESSION_COUNT: u64 = 32;
+        let conn_log = ConnectionLog::new(64);
+        let mut sessions = HashMap::new();
+        let mut dropped = Vec::new();
+        for index in 0..SESSION_COUNT {
+            let (handle, drop_notified, _) = tracked_stuck_session_handle(&conn_log).await;
+            sessions.insert(test_session_key(index), handle);
+            dropped.push(drop_notified);
+        }
+
+        tokio::time::timeout(
+            UDP_SESSION_SHUTDOWN_GRACE + Duration::from_secs(1),
+            abort_udp_sessions(&mut sessions),
+        )
+        .await
+        .expect("association drain multiplied the per-session deadline");
+        assert!(sessions.is_empty());
+        for drop_notified in dropped {
+            drop_notified.await.unwrap();
+        }
+        let (_, live, recent) = conn_log.snapshot().await;
+        assert!(live.is_empty());
+        assert_eq!(recent.len(), SESSION_COUNT as usize);
+        let metrics = conn_log.metrics().await;
+        assert_eq!(metrics.started_total, SESSION_COUNT);
+        assert_eq!(metrics.finished_total, SESSION_COUNT);
+        assert_eq!(metrics.live, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_shutdown_still_finishes_tracking_and_transport_cleanup() {
+        let conn_log = ConnectionLog::new(16);
+        let (handle, dropped, id) = tracked_stuck_session_handle(&conn_log).await;
+        let shutdown = tokio::spawn(handle.shutdown());
+        tokio::task::yield_now().await;
+        shutdown.abort();
+        let _ = shutdown.await;
+
+        tokio::time::timeout(Duration::from_secs(1), dropped)
+            .await
+            .expect("cancelled shutdown detached its UDP transport")
+            .unwrap();
+        let (_, live, recent) = conn_log.snapshot().await;
+        assert!(live.is_empty());
+        assert!(recent.iter().any(|connection| connection.id == id));
+        let metrics = conn_log.metrics().await;
+        assert_eq!(metrics.finished_total, 1);
+        assert_eq!(metrics.live, 0);
+    }
+
+    #[tokio::test]
+    async fn direct_abort_finishes_the_live_connection_record() {
+        let conn_log = ConnectionLog::new(16);
+        let (handle, dropped, id) = tracked_stuck_session_handle(&conn_log).await;
+        handle.abort().await;
+        dropped.await.unwrap();
+
+        let (_, live, recent) = conn_log.snapshot().await;
+        assert!(live.is_empty());
+        assert!(recent.iter().any(|connection| connection.id == id));
+        let metrics = conn_log.metrics().await;
+        assert_eq!(metrics.started_total, 1);
+        assert_eq!(metrics.finished_total, 1);
+        assert_eq!(metrics.live, 0);
+    }
+
+    #[tokio::test]
+    async fn current_second_destination_keeps_shared_socks_session_alive() {
+        let engine = engine_from_profile("[Proxy Group]\nG = select, DIRECT\nH = select, REJECT\n");
+        let source = addr(1, 40_000);
+        let old_route = cached_route_for_test(&engine, "G", "one.test").await;
+        let shared_route = cached_route_for_test(&engine, "G", "two.test").await;
+        let replacement = cached_route_for_test(&engine, "H", "one.test").await;
+        let old_key = udp_session_key(source, &old_route);
+        let route_cache = HashMap::from([
+            (("one.test".into(), 53), replacement),
+            (("two.test".into(), 53), shared_route),
+        ]);
+        let mut sessions = HashMap::from([(old_key.clone(), dummy_session_handle())]);
+
+        retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
+        assert!(sessions.contains_key(&old_key));
+        sessions.remove(&old_key).unwrap().shutdown().await;
     }
 
     #[tokio::test]
@@ -2297,6 +3342,7 @@ Adaptive = smart, A, B
                 target_host: "dns.example".into(),
                 first_sent_at: None,
                 feedback_reported: false,
+                suppress_failure: Arc::new(AtomicBool::new(false)),
             }),
         };
 
@@ -2318,6 +3364,130 @@ Adaptive = smart, A, B
             .unwrap();
         assert!(member.first_data_delay_ms.is_some());
         assert!(member.use_score > 0.0);
+    }
+
+    #[tokio::test]
+    async fn intentional_session_retirement_does_not_penalize_the_old_smart_member() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+        );
+        let suppress_smart_failure = Arc::new(AtomicBool::new(false));
+        let (tx, mut sent_rx) = mpsc::channel(1);
+        let (_reply_tx, reply_rx) = mpsc::channel(1);
+        let (done_tx, done) = oneshot::channel();
+        let datagram_task = tokio::spawn(async move {
+            let _packet = sent_rx.recv().await;
+            let _done_tx = done_tx;
+            std::future::pending::<()>().await;
+        });
+        let mut datagram = PolicyDatagram {
+            tx,
+            rx: reply_rx,
+            done,
+            task: datagram_task,
+            smart_observer: Some(SmartDatagramObserver {
+                engine: Arc::downgrade(&engine),
+                group: "Adaptive".into(),
+                member: "A".into(),
+                target_host: "dns.example".into(),
+                first_sent_at: None,
+                feedback_reported: false,
+                suppress_failure: Arc::clone(&suppress_smart_failure),
+            }),
+        };
+        datagram
+            .send("dns.example".into(), 53, b"query".to_vec())
+            .await
+            .unwrap();
+
+        let (dropped_tx, dropped) = oneshot::channel();
+        let guard = DropNotify(Some(dropped_tx));
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            let _datagram = datagram;
+            std::future::pending::<()>().await;
+        });
+        let (session_tx, _session_rx) = mpsc::channel(1);
+        let (stop, _stopped) = oneshot::channel();
+        UdpSessionHandle {
+            tx: Some(session_tx),
+            stop: Some(stop),
+            task: Some(task),
+            suppress_smart_failure,
+            tracking: None,
+        }
+        .abort()
+        .await;
+        dropped.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let report = engine.smart_group_report(group).await.unwrap();
+        let member = report
+            .members
+            .iter()
+            .find(|member| member.member == "A")
+            .unwrap();
+        assert!(member.alive);
+        assert_eq!(member.fail_streak, 0);
+        assert_eq!(report.site_records, 0);
+    }
+
+    #[tokio::test]
+    async fn real_policy_datagram_send_failure_still_penalizes_the_smart_member() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+        );
+        let (tx, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let (reply_tx, reply_rx) = mpsc::channel(1);
+        drop(reply_tx);
+        let (_done_tx, done) = oneshot::channel();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut datagram = PolicyDatagram {
+            tx,
+            rx: reply_rx,
+            done,
+            task,
+            smart_observer: Some(SmartDatagramObserver {
+                engine: Arc::downgrade(&engine),
+                group: "Adaptive".into(),
+                member: "A".into(),
+                target_host: "dns.example".into(),
+                first_sent_at: None,
+                feedback_reported: false,
+                suppress_failure: Arc::new(AtomicBool::new(false)),
+            }),
+        };
+
+        assert!(
+            datagram
+                .send("dns.example".into(), 53, b"query".to_vec())
+                .await
+                .is_err()
+        );
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let report = engine.smart_group_report(group).await.unwrap();
+        let member = report
+            .members
+            .iter()
+            .find(|member| member.member == "A")
+            .unwrap();
+        assert!(!member.alive);
+        assert_eq!(member.fail_streak, 1);
+        assert_eq!(report.site_records, 1);
     }
 
     #[tokio::test]
@@ -2397,6 +3567,7 @@ Outer = ss, localhost, 1, encrypt-method=aes-128-gcm, password=test-password, ud
             DatagramResolvers {
                 target: Some(destination_resolver),
                 probe: None,
+                suppress_smart_failure: Arc::new(AtomicBool::new(false)),
             },
         )
         .await

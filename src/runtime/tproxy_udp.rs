@@ -2,6 +2,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::runtime::control::RuntimeSnapshot;
+use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{group_for_policy, resolve_policy_meta};
 use crate::runtime::readiness::RuntimeComponentGuard;
 use crate::runtime::router::RequestMeta;
@@ -84,31 +85,35 @@ struct SessionRouteIdentity {
     revision: u64,
     policy: String,
     leaf_name: String,
+    leaf_generation: u64,
+    smart_group: Option<String>,
+    smart_target_host: Option<String>,
 }
 
 #[derive(Debug)]
 struct SessionRouteState {
     identity: SessionRouteIdentity,
-    selection_generation: u64,
+    root_generation: u64,
+    group_choices: Vec<UdpGroupChoice>,
     host: String,
     resolved_at: Instant,
 }
 
 impl SessionRouteState {
-    fn is_fresh(&self, revision: u64, selection_generation: u64) -> bool {
+    fn is_fresh(&self, revision: u64, root_generation: u64) -> bool {
         self.identity.revision == revision
-            && self.selection_generation == selection_generation
+            && self.root_generation == root_generation
             && self.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL
     }
 
-    fn leaf_is_current(&self, revision: u64, policy: &str, selection_generation: u64) -> bool {
+    fn leaf_is_current(&self, revision: u64, policy: &str, root_generation: u64) -> bool {
         self.identity.revision == revision
             && self.identity.policy.eq_ignore_ascii_case(policy)
-            && self.selection_generation == selection_generation
+            && self.root_generation == root_generation
     }
 
     fn same_transport(&self, other: &Self) -> bool {
-        self.identity == other.identity && self.selection_generation == other.selection_generation
+        self.identity == other.identity
     }
 }
 
@@ -301,13 +306,13 @@ async fn handle_datagram(
         destination: datagram.destination,
     };
     let destination = SocketAddr::V4(datagram.destination);
-    let selection_generation = snapshot.engine.selection_generation();
     if let Some(host) = sessions
         .get(&flow)
         .filter(|session| {
-            session
-                .route
-                .is_fresh(snapshot.revision, selection_generation)
+            snapshot
+                .engine
+                .policy_generation_by_key(&session.route.identity.policy)
+                .is_some_and(|generation| session.route.is_fresh(snapshot.revision, generation))
         })
         .map(|session| session.route.host.clone())
     {
@@ -347,15 +352,19 @@ async fn handle_datagram(
     if crate::runtime::general::GeneralSettings::is_reject_policy(&route.policy) {
         bail!("udp rejected by policy `{}`", route.policy);
     }
+    let root_generation = snapshot
+        .engine
+        .policy_generation(&route.policy)
+        .with_context(|| format!("unknown UDP policy `{}`", route.policy))?;
     if sessions.get(&flow).is_some_and(|session| {
         session
             .route
-            .leaf_is_current(snapshot.revision, &route.policy, selection_generation)
+            .leaf_is_current(snapshot.revision, &route.policy, root_generation)
     }) {
         let session = sessions
             .get_mut(&flow)
             .context("matched TPROXY UDP session disappeared")?;
-        session.route.identity.policy = route.policy;
+        session.route.identity.policy = policy_identity_key(&route.policy);
         session.route.host = host.clone();
         session.route.resolved_at = Instant::now();
         return send_session_packet(
@@ -368,17 +377,47 @@ async fn handle_datagram(
         );
     }
     let group = group_for_policy(&snapshot.engine, &route.policy);
-    let resolved = snapshot
+    let previous_choices = sessions
+        .get(&flow)
+        .filter(|session| {
+            session.route.identity.revision == snapshot.revision
+                && session
+                    .route
+                    .identity
+                    .policy
+                    .eq_ignore_ascii_case(&route.policy)
+        })
+        .map(|session| session.route.group_choices.clone());
+    let resolved = if let Some(previous) = previous_choices {
+        snapshot
+            .engine
+            .revalidate_udp_leaf(&route.policy, &host, &previous)
+            .await?
+    } else {
+        snapshot
+            .engine
+            .resolve_udp_leaf_with_resolver(&route.policy, &host, Some(Arc::clone(&snapshot.dns)))
+            .await?
+    };
+    let leaf_generation = snapshot
         .engine
-        .resolve_udp_leaf_with_resolver(&route.policy, &host, Some(Arc::clone(&snapshot.dns)))
-        .await?;
+        .policy_generation(&resolved.leaf_name)
+        .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
+    let smart_target_host = resolved
+        .smart_group
+        .as_ref()
+        .map(|_| host.to_ascii_lowercase());
     let session_route = SessionRouteState {
         identity: SessionRouteIdentity {
             revision: snapshot.revision,
-            policy: route.policy.clone(),
+            policy: policy_identity_key(&route.policy),
             leaf_name: resolved.leaf_name.clone(),
+            leaf_generation,
+            smart_group: resolved.smart_group.clone(),
+            smart_target_host,
         },
-        selection_generation,
+        root_generation,
+        group_choices: resolved.group_choices.clone(),
         host: host.clone(),
         resolved_at: Instant::now(),
     };
@@ -461,8 +500,12 @@ mod tests {
                 revision: 7,
                 policy: "G".into(),
                 leaf_name: "DIRECT".into(),
+                leaf_generation: 3,
+                smart_group: None,
+                smart_target_host: None,
             },
-            selection_generation: 11,
+            root_generation: 11,
+            group_choices: Vec::new(),
             host: "example.com".into(),
             resolved_at: Instant::now(),
         }
@@ -484,8 +527,24 @@ mod tests {
         assert!(!route.leaf_is_current(7, "G", 12));
         assert!(!route.leaf_is_current(7, "Other", 11));
 
-        let mut changed_generation = route_state();
-        changed_generation.selection_generation = 12;
-        assert!(!route.same_transport(&changed_generation));
+        let mut changed_root = route_state();
+        changed_root.root_generation = 12;
+        assert!(route.same_transport(&changed_root));
+
+        let mut changed_leaf = route_state();
+        changed_leaf.identity.leaf_generation = 4;
+        assert!(!route.same_transport(&changed_leaf));
+
+        let mut changed_smart_context = route_state();
+        changed_smart_context.identity.smart_group = Some("Adaptive".into());
+        changed_smart_context.identity.smart_target_host = Some("example.com".into());
+        assert!(!route.same_transport(&changed_smart_context));
+
+        let mut mixed_case = route_state();
+        mixed_case.identity.policy = policy_identity_key("MixedCaseGroup");
+        let first_packet_key = mixed_case.identity.policy.clone();
+        mixed_case.identity.policy = policy_identity_key("mIXEDcASEgROUP");
+        assert_eq!(mixed_case.identity.policy, first_packet_key);
+        assert!(mixed_case.leaf_is_current(7, "MIXEDCASEGROUP", 11));
     }
 }

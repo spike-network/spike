@@ -8,7 +8,7 @@ use crate::runtime::stats::RuntimeMetrics;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -64,6 +64,17 @@ pub(crate) struct ResolvedUdpLeaf {
     /// The smart group that selected this leaf, including through a select
     /// group. Smart groups cannot contain another group, so at most one exists.
     pub smart_group: Option<String>,
+    /// Concrete group choices used to reach this leaf. Cached UDP flows use
+    /// these choices for read-only revalidation without advancing selectors.
+    pub group_choices: Vec<UdpGroupChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UdpGroupChoice {
+    pub group: String,
+    pub member: String,
+    /// Whether this choice came from an explicit controller override.
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +154,217 @@ impl MemberHealth {
     }
 }
 
+#[derive(Clone)]
+struct SmartCandidate {
+    member: String,
+    score: Option<f64>,
+    priority: f64,
+    use_score: f64,
+    probe_rtt: Option<u64>,
+    cooling: bool,
+}
+
+fn url_test_order(group: &GroupDef, state: &GroupRuntimeState) -> Vec<String> {
+    let mut good: Vec<(String, u64)> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    let mut cooling: Vec<String> = Vec::new();
+    for member in &group.members {
+        let key = health_key(&group.name, member);
+        match state.health.get(&key) {
+            Some(health) if health.alive && health.rtt_ms.is_some() => {
+                good.push((member.clone(), health.rtt_ms.unwrap()));
+            }
+            Some(health) if health.in_cooldown() || !health.alive => {
+                cooling.push(member.clone());
+            }
+            _ => unknown.push(member.clone()),
+        }
+    }
+
+    if let Some((_, best)) = good.iter().min_by_key(|(_, rtt)| *rtt).cloned()
+        && let Some(current) = state.url_test_winner.get(&group.name)
+        && let Some((_, current_rtt)) = good.iter().find(|(member, _)| member == current)
+        && *current_rtt <= best.saturating_add(group.tolerance_ms)
+    {
+        let mut order = vec![current.clone()];
+        good.sort_by_key(|(_, rtt)| *rtt);
+        for (member, _) in &good {
+            if member != current {
+                order.push(member.clone());
+            }
+        }
+        order.extend(unknown);
+        order.extend(cooling);
+        return order;
+    }
+
+    good.sort_by_key(|(_, rtt)| *rtt);
+    let mut order = good
+        .into_iter()
+        .map(|(member, _)| member)
+        .collect::<Vec<_>>();
+    order.extend(unknown);
+    order.extend(cooling);
+    if order.is_empty()
+        && let Some(default) = &group.default_member
+    {
+        order.push(default.clone());
+    }
+    order
+}
+
+fn smart_order(
+    group: &GroupDef,
+    target_host: &str,
+    protocol: &str,
+    state: &GroupRuntimeState,
+    now: Instant,
+    cursor: u64,
+) -> (Vec<String>, bool) {
+    if let Some(selected) = state.selected.get(&group.name).cloned()
+        && group
+            .members
+            .iter()
+            .any(|member| member.eq_ignore_ascii_case(&selected))
+    {
+        let mut order = vec![selected.clone()];
+        order.extend(
+            group
+                .members
+                .iter()
+                .filter(|member| !member.eq_ignore_ascii_case(&selected))
+                .cloned(),
+        );
+        return (order, false);
+    }
+
+    let mut candidates = group
+        .members
+        .iter()
+        .map(|member| {
+            let health = state
+                .health
+                .get(&health_key(&group.name, member))
+                .cloned()
+                .unwrap_or_default();
+            let priority = group.smart_priority_adjustment(member);
+            SmartCandidate {
+                member: member.clone(),
+                score: health.smart_score(priority),
+                priority,
+                use_score: health.decayed_use_score(now),
+                probe_rtt: health.rtt_ms,
+                cooling: health.in_cooldown(),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let best = candidates
+        .iter()
+        .filter(|candidate| !candidate.cooling)
+        .filter_map(|candidate| candidate.score.map(|score| (score, candidate.priority)))
+        .min_by(|left, right| left.0.total_cmp(&right.0));
+    let window = best.map_or(group.tolerance_ms as f64, |(_, priority)| {
+        (group.tolerance_ms as f64).max(priority * 50.0)
+    });
+    let near_member = |candidate: &SmartCandidate| {
+        best.is_some_and(|(best_score, _)| {
+            !candidate.cooling
+                && candidate
+                    .score
+                    .is_some_and(|score| score - best_score <= window)
+        })
+    };
+
+    let site_key = smart_site_key(&group.name, target_host, protocol);
+    let sticky = state.smart_sites.get(&site_key).and_then(|record| {
+        (record.success && now.duration_since(record.recorded_at) < Duration::from_secs(30 * 60))
+            .then(|| record.member.clone())
+    });
+
+    let mut order = Vec::with_capacity(candidates.len());
+    let mut absolute_priority = candidates
+        .iter()
+        .filter(|candidate| !candidate.cooling && candidate.priority == 0.0)
+        .cloned()
+        .collect::<Vec<_>>();
+    absolute_priority.sort_by(|left, right| {
+        left.use_score
+            .total_cmp(&right.use_score)
+            .then_with(|| left.member.cmp(&right.member))
+    });
+    for candidate in absolute_priority {
+        push_unique_member(&mut order, candidate.member);
+    }
+
+    if let Some(sticky) = sticky
+        && candidates.iter().any(|candidate| {
+            candidate.member.eq_ignore_ascii_case(&sticky)
+                && (!candidate.cooling && (candidate.score.is_none() || near_member(candidate)))
+        })
+    {
+        order.push(sticky);
+    }
+
+    let mut untested = candidates
+        .iter()
+        .filter(|candidate| !candidate.cooling && candidate.score.is_none())
+        .cloned()
+        .collect::<Vec<_>>();
+    untested.sort_by(|left, right| {
+        left.probe_rtt
+            .unwrap_or(u64::MAX)
+            .cmp(&right.probe_rtt.unwrap_or(u64::MAX))
+            .then_with(|| left.use_score.total_cmp(&right.use_score))
+            .then_with(|| left.member.cmp(&right.member))
+    });
+
+    let mut near = candidates
+        .iter()
+        .filter(|candidate| near_member(candidate))
+        .cloned()
+        .collect::<Vec<_>>();
+    near.sort_by(|left, right| {
+        left.use_score
+            .total_cmp(&right.use_score)
+            .then_with(|| {
+                left.score
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&right.score.unwrap_or(f64::INFINITY))
+            })
+            .then_with(|| left.member.cmp(&right.member))
+    });
+
+    let primary_pool = if !untested.is_empty() {
+        &mut untested
+    } else {
+        &mut near
+    };
+    let advance_cursor = !primary_pool.is_empty();
+    if advance_cursor {
+        let length = primary_pool.len();
+        primary_pool.rotate_left(cursor as usize % length);
+    }
+    for candidate in untested.into_iter().chain(near) {
+        push_unique_member(&mut order, candidate.member);
+    }
+
+    candidates.sort_by(|left, right| {
+        left.cooling
+            .cmp(&right.cooling)
+            .then_with(|| {
+                left.score
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&right.score.unwrap_or(f64::INFINITY))
+            })
+            .then_with(|| left.member.cmp(&right.member))
+    });
+    for candidate in candidates {
+        push_unique_member(&mut order, candidate.member);
+    }
+    (order, advance_cursor)
+}
+
 #[derive(Debug, Clone)]
 struct SmartSiteRecord {
     member: String,
@@ -179,12 +401,86 @@ struct PolicyExplainContext<'a> {
     state: &'a GroupRuntimeState,
 }
 
+fn canonical_policy_name<'a>(table: &'a PolicyTable, policy: &str) -> Option<&'a str> {
+    if let Some((name, _)) = table.leaves.get_key_value(policy).or_else(|| {
+        table
+            .leaves
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(policy))
+    }) {
+        return Some(name);
+    }
+    table.find_group(policy).map(|group| group.name.as_str())
+}
+
+pub(crate) fn policy_identity_key(policy: &str) -> String {
+    policy.to_ascii_lowercase()
+}
+
+struct PolicyGenerationIndex {
+    generations: HashMap<String, AtomicU64>,
+    group_dependents: HashMap<String, Vec<String>>,
+    underlying_dependents: HashMap<String, Vec<String>>,
+}
+
+fn policy_generation_index(table: &PolicyTable) -> PolicyGenerationIndex {
+    let mut generations = HashMap::new();
+    let mut group_dependents: HashMap<String, Vec<String>> = HashMap::new();
+    let mut underlying_dependents: HashMap<String, Vec<String>> = HashMap::new();
+    for name in table.leaves.keys().chain(table.groups.keys()) {
+        let key = policy_identity_key(name);
+        generations.insert(key.clone(), AtomicU64::new(1));
+        group_dependents.entry(key.clone()).or_default();
+        underlying_dependents.entry(key).or_default();
+    }
+
+    for group in table.groups.values() {
+        for member in group.members.iter().chain(group.default_member.iter()) {
+            if let Some(member) = canonical_policy_name(table, member) {
+                group_dependents
+                    .entry(policy_identity_key(member))
+                    .or_default()
+                    .push(policy_identity_key(&group.name));
+            }
+        }
+    }
+    for (leaf_name, leaf) in &table.leaves {
+        if let Some(underlying) = leaf.underlying.as_deref()
+            && let Some(underlying) = canonical_policy_name(table, underlying)
+        {
+            underlying_dependents
+                .entry(policy_identity_key(underlying))
+                .or_default()
+                .push(policy_identity_key(leaf_name));
+        }
+    }
+    for graph in [&mut group_dependents, &mut underlying_dependents] {
+        for policies in graph.values_mut() {
+            policies.sort();
+            policies.dedup();
+        }
+    }
+    PolicyGenerationIndex {
+        generations,
+        group_dependents,
+        underlying_dependents,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PolicyGenerationEvent {
+    Health,
+    Selection,
+}
+
 /// Engine that resolves policies (including groups) at dial time.
 #[derive(Debug)]
 pub struct PolicyEngine {
     table: PolicyTable,
     state: RwLock<GroupRuntimeState>,
-    selection_generation: AtomicU64,
+    policy_generations: HashMap<String, AtomicU64>,
+    group_dependents: HashMap<String, Vec<String>>,
+    underlying_dependents: HashMap<String, Vec<String>>,
     dial_opts: outbound::DialOptions,
     metrics: Arc<RuntimeMetrics>,
 }
@@ -203,10 +499,17 @@ impl PolicyEngine {
         dial_opts: outbound::DialOptions,
         metrics: Arc<RuntimeMetrics>,
     ) -> Arc<Self> {
+        let PolicyGenerationIndex {
+            generations: policy_generations,
+            group_dependents,
+            underlying_dependents,
+        } = policy_generation_index(&table);
         Arc::new(Self {
             table,
             state: RwLock::new(GroupRuntimeState::default()),
-            selection_generation: AtomicU64::new(1),
+            policy_generations,
+            group_dependents,
+            underlying_dependents,
             dial_opts,
             metrics,
         })
@@ -220,18 +523,46 @@ impl PolicyEngine {
         self.dial_opts
     }
 
-    /// Monotonic token for cached concrete-policy selections.
-    ///
-    /// Cursor/sticky mutations and continuous RTT/Smart telemetry deliberately
-    /// do not advance this token: existing UDP flows stay sticky while new
-    /// flows see the latest scores. Explicit selection, winner changes, and
-    /// alive/dead transitions do advance it.
-    pub(crate) fn selection_generation(&self) -> u64 {
-        self.selection_generation.load(Ordering::Acquire)
+    fn bump_policy_generation(&self, group: &str, event: PolicyGenerationEvent) {
+        let root = policy_identity_key(group);
+        if !self.policy_generations.contains_key(&root) {
+            return;
+        }
+        let mut pending = VecDeque::from([root]);
+        let mut visited = HashSet::new();
+        while let Some(policy) = pending.pop_front() {
+            if !visited.insert(policy.clone()) {
+                continue;
+            }
+            if let Some(generation) = self.policy_generations.get(&policy) {
+                generation.fetch_add(1, Ordering::Release);
+            }
+            if let Some(dependents) = self.group_dependents.get(&policy) {
+                pending.extend(dependents.iter().cloned());
+            }
+            if matches!(event, PolicyGenerationEvent::Selection)
+                && let Some(dependents) = self.underlying_dependents.get(&policy)
+            {
+                pending.extend(dependents.iter().cloned());
+            }
+        }
     }
 
-    fn bump_selection_generation(&self) {
-        self.selection_generation.fetch_add(1, Ordering::Release);
+    /// Generation of one policy and all policies it transitively depends on.
+    ///
+    /// This token is unaffected by changes in unrelated groups and is safe for
+    /// per-route UDP caches.
+    pub(crate) fn policy_generation(&self, policy: &str) -> Option<u64> {
+        let key = policy_identity_key(policy);
+        self.policy_generation_by_key(&key)
+    }
+
+    /// Lookup for callers that already retain an ASCII-folded policy key.
+    /// UDP fast paths use this to avoid allocating once per packet.
+    pub(crate) fn policy_generation_by_key(&self, policy_key: &str) -> Option<u64> {
+        self.policy_generations
+            .get(policy_key)
+            .map(|generation| generation.load(Ordering::Acquire))
     }
 
     pub(crate) fn canonical_selection(
@@ -270,7 +601,7 @@ impl PolicyEngine {
         }
         drop(st);
         if changed {
-            self.bump_selection_generation();
+            self.bump_policy_generation(&group, PolicyGenerationEvent::Selection);
         }
         crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok((group, member))
@@ -292,7 +623,7 @@ impl PolicyEngine {
         let group = group.name.clone();
         let changed = self.state.write().await.selected.remove(&group).is_some();
         if changed {
-            self.bump_selection_generation();
+            self.bump_policy_generation(&group, PolicyGenerationEvent::Selection);
         }
         crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok(group)
@@ -507,29 +838,12 @@ impl PolicyEngine {
                 Ok((selected, "current_health_order"))
             }
             GroupKind::UrlTest => {
-                let mut measured = group
-                    .members
-                    .iter()
-                    .filter_map(|member| {
-                        let health = state.health.get(&health_key(&group.name, member))?;
-                        (health.alive && !health.in_cooldown())
-                            .then_some((member.clone(), health.rtt_ms?))
-                    })
-                    .collect::<Vec<_>>();
-                measured.sort_by_key(|(_, rtt)| *rtt);
-                if let Some((_, best_rtt)) = measured.first()
-                    && let Some(winner) = state.url_test_winner.get(&group.name)
-                    && let Some((_, winner_rtt)) = measured
-                        .iter()
-                        .find(|(member, _)| member.eq_ignore_ascii_case(winner))
-                    && *winner_rtt <= best_rtt.saturating_add(group.tolerance_ms)
-                {
-                    return Ok((winner.clone(), "winner_within_tolerance"));
-                }
-                if let Some((member, _)) = measured.first() {
-                    return Ok((member.clone(), "lowest_measured_latency"));
-                }
-                Ok((first_or_default()?, "first_unmeasured_member"))
+                let member = url_test_order(group, state)
+                    .into_iter()
+                    .next()
+                    .or_else(|| group.default_member.clone())
+                    .with_context(|| format!("policy group `{}` has no members", group.name))?;
+                Ok((member, "current_url_test_order"))
             }
             GroupKind::LoadBalance => {
                 let alive = group
@@ -571,60 +885,14 @@ impl PolicyEngine {
                 ))
             }
             GroupKind::Smart => {
-                if let Some(selected) = state.selected.get(&group.name) {
-                    return Ok((selected.clone(), "manual_selection"));
-                }
-                let site_key = smart_site_key(&group.name, target_host, protocol);
-                if let Some(site) = state.smart_sites.get(&site_key)
-                    && site.success
-                    && site.recorded_at.elapsed() < Duration::from_secs(30 * 60)
-                    && group
-                        .members
-                        .iter()
-                        .any(|member| member.eq_ignore_ascii_case(&site.member))
-                {
-                    return Ok((site.member.clone(), "site_affinity"));
-                }
-
-                let now = Instant::now();
-                let mut candidates = group
-                    .members
-                    .iter()
-                    .map(|member| {
-                        let health = state.health.get(&health_key(&group.name, member));
-                        let priority = group.smart_priority_adjustment(member);
-                        let score = health.and_then(|health| health.smart_score(priority));
-                        let use_score = health.map_or(0.0, |health| health.decayed_use_score(now));
-                        let cooling = health.is_some_and(MemberHealth::in_cooldown);
-                        (member.clone(), priority, score, use_score, cooling)
-                    })
-                    .collect::<Vec<_>>();
-                candidates.sort_by(|left, right| {
-                    (left.1 != 0.0)
-                        .cmp(&(right.1 != 0.0))
-                        .then_with(|| left.4.cmp(&right.4))
-                        .then_with(|| {
-                            left.2
-                                .unwrap_or(f64::INFINITY)
-                                .total_cmp(&right.2.unwrap_or(f64::INFINITY))
-                        })
-                        .then_with(|| left.3.total_cmp(&right.3))
-                        .then_with(|| left.0.cmp(&right.0))
-                });
-                let usable = candidates
-                    .iter()
-                    .filter(|candidate| !candidate.4)
-                    .collect::<Vec<_>>();
-                let pool = if usable.is_empty() {
-                    candidates.iter().collect::<Vec<_>>()
-                } else {
-                    usable
-                };
                 let cursor = state.smart_cursor.get(&group.name).copied().unwrap_or(0);
-                let candidate = pool
-                    .get(cursor as usize % pool.len().max(1))
-                    .with_context(|| format!("smart group `{}` has no members", group.name))?;
-                Ok((candidate.0.clone(), "smart_score_preview"))
+                let member =
+                    smart_order(group, target_host, protocol, state, Instant::now(), cursor)
+                        .0
+                        .into_iter()
+                        .next()
+                        .with_context(|| format!("smart group `{}` has no members", group.name))?;
+                Ok((member, "current_smart_order"))
             }
         }
     }
@@ -815,7 +1083,7 @@ impl PolicyEngine {
         }
         drop(state);
         if changed {
-            self.bump_selection_generation();
+            self.bump_policy_generation(group, PolicyGenerationEvent::Selection);
         }
         changed
     }
@@ -1164,6 +1432,130 @@ impl PolicyEngine {
             .await
     }
 
+    /// Re-resolve an existing UDP route without mutating load-balance or Smart
+    /// selection state. Existing choices stay sticky while they remain usable.
+    pub(crate) async fn revalidate_udp_leaf(
+        &self,
+        policy: &str,
+        target_host: &str,
+        previous: &[UdpGroupChoice],
+    ) -> Result<ResolvedUdpLeaf> {
+        let state = self.state.read().await;
+        let mut current = policy.to_string();
+        let mut visited = Vec::new();
+        let mut group_choices = Vec::new();
+        let mut smart_group = None;
+
+        loop {
+            if visited.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
+                bail!("policy group nesting too deep at `{current}`");
+            }
+            if let Some(cycle_start) = visited
+                .iter()
+                .position(|candidate: &String| candidate.eq_ignore_ascii_case(&current))
+            {
+                let mut cycle = visited[cycle_start..].to_vec();
+                cycle.push(current);
+                bail!("policy chain cycle: {}", cycle.join(" -> "));
+            }
+
+            if let Some(leaf) = self.table.find_leaf(&current) {
+                let leaf_name = canonical_policy_name(&self.table, &current)
+                    .unwrap_or(&current)
+                    .to_string();
+                return Ok(ResolvedUdpLeaf {
+                    leaf_name,
+                    leaf: leaf.clone(),
+                    smart_group,
+                    group_choices,
+                });
+            }
+
+            let group = self
+                .table
+                .find_group(&current)
+                .with_context(|| format!("udp: unknown policy `{current}`"))?;
+            visited.push(group.name.clone());
+            let manual =
+                group.kind.supports_manual_selection() && state.selected.contains_key(&group.name);
+            let preferred = previous
+                .iter()
+                .find(|choice| choice.group.eq_ignore_ascii_case(&group.name))
+                .filter(|choice| !choice.manual)
+                .map(|choice| choice.member.as_str());
+            let member = self.preview_udp_group_member(group, target_host, &state, preferred)?;
+            if group.kind == GroupKind::Smart {
+                smart_group = Some(group.name.clone());
+            }
+            group_choices.push(UdpGroupChoice {
+                group: group.name.clone(),
+                member: member.clone(),
+                manual,
+            });
+            current = member;
+        }
+    }
+
+    fn preview_udp_group_member(
+        &self,
+        group: &GroupDef,
+        target_host: &str,
+        state: &GroupRuntimeState,
+        preferred: Option<&str>,
+    ) -> Result<String> {
+        if group.kind.supports_manual_override()
+            && let Some(selected) = state.selected.get(&group.name)
+        {
+            return Ok(selected.clone());
+        }
+
+        if let Some(preferred) = preferred {
+            match group.kind {
+                GroupKind::LoadBalance => {
+                    let alive = group
+                        .members
+                        .iter()
+                        .filter(|member| {
+                            state
+                                .health
+                                .get(&health_key(&group.name, member))
+                                .is_none_or(|health| health.alive)
+                        })
+                        .collect::<Vec<_>>();
+                    let pool = if alive.is_empty() {
+                        group.members.iter().collect::<Vec<_>>()
+                    } else {
+                        alive
+                    };
+                    if pool
+                        .iter()
+                        .any(|member| member.eq_ignore_ascii_case(preferred))
+                    {
+                        return Ok(preferred.to_string());
+                    }
+                }
+                GroupKind::Smart => {
+                    let configured = group
+                        .members
+                        .iter()
+                        .find(|member| member.eq_ignore_ascii_case(preferred));
+                    if let Some(member) = configured
+                        && state
+                            .health
+                            .get(&health_key(&group.name, member))
+                            .is_none_or(|health| !health.in_cooldown())
+                    {
+                        return Ok((*member).clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.preview_group_member(group, target_host, "UDP", state)
+            .map(|(member, _)| member)
+    }
+
     fn resolve_udp_leaf_inner<'a>(
         self: &'a Arc<Self>,
         policy: &'a str,
@@ -1176,10 +1568,14 @@ impl PolicyEngine {
                 bail!("policy group nesting too deep at `{policy}`");
             }
             if let Some(leaf) = self.table.find_leaf(policy) {
+                let leaf_name = canonical_policy_name(&self.table, policy)
+                    .unwrap_or(policy)
+                    .to_string();
                 return Ok(ResolvedUdpLeaf {
-                    leaf_name: policy.to_string(),
+                    leaf_name,
                     leaf: leaf.clone(),
                     smart_group: None,
+                    group_choices: Vec::new(),
                 });
             }
             let group = self
@@ -1188,7 +1584,13 @@ impl PolicyEngine {
                 .cloned()
                 .with_context(|| format!("udp: unknown policy `{policy}`"))?;
 
-            let member = if let Some(member) = self.manual_override(&group).await {
+            let manual_member = if group.kind.supports_manual_selection() {
+                self.state.read().await.selected.get(&group.name).cloned()
+            } else {
+                None
+            };
+            let manual = manual_member.is_some();
+            let member = if let Some(member) = manual_member {
                 member
             } else {
                 match group.kind {
@@ -1251,6 +1653,14 @@ impl PolicyEngine {
                 .resolve_udp_leaf_inner(&member, target_host, depth + 1, resolver)
                 .await
                 .with_context(|| format!("udp group `{}` member `{member}`", group.name))?;
+            resolved.group_choices.insert(
+                0,
+                UdpGroupChoice {
+                    group: group.name.clone(),
+                    member,
+                    manual,
+                },
+            );
             if group.kind == GroupKind::Smart {
                 resolved.smart_group = Some(group.name);
             }
@@ -1649,159 +2059,11 @@ impl PolicyEngine {
         if state.smart_sites.len() > 10_000 {
             state.smart_sites.clear();
         }
-
-        if let Some(selected) = state.selected.get(&group.name).cloned()
-            && group
-                .members
-                .iter()
-                .any(|member| member.eq_ignore_ascii_case(&selected))
-        {
-            let mut order = vec![selected.clone()];
-            order.extend(
-                group
-                    .members
-                    .iter()
-                    .filter(|member| !member.eq_ignore_ascii_case(&selected))
-                    .cloned(),
-            );
-            return order;
-        }
-
-        #[derive(Clone)]
-        struct Candidate {
-            member: String,
-            score: Option<f64>,
-            priority: f64,
-            use_score: f64,
-            probe_rtt: Option<u64>,
-            cooling: bool,
-        }
-
-        let mut candidates = group
-            .members
-            .iter()
-            .map(|member| {
-                let health = state
-                    .health
-                    .entry(health_key(&group.name, member))
-                    .or_default();
-                let priority = group.smart_priority_adjustment(member);
-                Candidate {
-                    member: member.clone(),
-                    score: health.smart_score(priority),
-                    priority,
-                    use_score: health.decayed_use_score(now),
-                    probe_rtt: health.rtt_ms,
-                    cooling: health.in_cooldown(),
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let best = candidates
-            .iter()
-            .filter(|candidate| !candidate.cooling)
-            .filter_map(|candidate| candidate.score.map(|score| (score, candidate.priority)))
-            .min_by(|left, right| left.0.total_cmp(&right.0));
-        let window = best.map_or(group.tolerance_ms as f64, |(_, priority)| {
-            (group.tolerance_ms as f64).max(priority * 50.0)
-        });
-        let near_member = |candidate: &Candidate| {
-            best.is_some_and(|(best_score, _)| {
-                !candidate.cooling
-                    && candidate
-                        .score
-                        .is_some_and(|score| score - best_score <= window)
-            })
-        };
-
-        let site_key = smart_site_key(&group.name, target_host, protocol);
-        let sticky = state.smart_sites.get(&site_key).and_then(|record| {
-            (record.success
-                && now.duration_since(record.recorded_at) < Duration::from_secs(30 * 60))
-            .then(|| record.member.clone())
-        });
-
-        let mut order = Vec::with_capacity(candidates.len());
-        let mut absolute_priority = candidates
-            .iter()
-            .filter(|candidate| !candidate.cooling && candidate.priority == 0.0)
-            .cloned()
-            .collect::<Vec<_>>();
-        absolute_priority.sort_by(|left, right| {
-            left.use_score
-                .total_cmp(&right.use_score)
-                .then_with(|| left.member.cmp(&right.member))
-        });
-        for candidate in absolute_priority {
-            push_unique_member(&mut order, candidate.member);
-        }
-
-        if let Some(sticky) = sticky
-            && candidates.iter().any(|candidate| {
-                candidate.member.eq_ignore_ascii_case(&sticky)
-                    && (!candidate.cooling && (candidate.score.is_none() || near_member(candidate)))
-            })
-        {
-            order.push(sticky);
-        }
-
-        let mut untested = candidates
-            .iter()
-            .filter(|candidate| !candidate.cooling && candidate.score.is_none())
-            .cloned()
-            .collect::<Vec<_>>();
-        untested.sort_by(|left, right| {
-            left.probe_rtt
-                .unwrap_or(u64::MAX)
-                .cmp(&right.probe_rtt.unwrap_or(u64::MAX))
-                .then_with(|| left.use_score.total_cmp(&right.use_score))
-                .then_with(|| left.member.cmp(&right.member))
-        });
-
-        let mut near = candidates
-            .iter()
-            .filter(|candidate| near_member(candidate))
-            .cloned()
-            .collect::<Vec<_>>();
-        near.sort_by(|left, right| {
-            left.use_score
-                .total_cmp(&right.use_score)
-                .then_with(|| {
-                    left.score
-                        .unwrap_or(f64::INFINITY)
-                        .total_cmp(&right.score.unwrap_or(f64::INFINITY))
-                })
-                .then_with(|| left.member.cmp(&right.member))
-        });
-
-        let cursor = state.smart_cursor.entry(group.name.clone()).or_default();
-        let primary_pool = if !untested.is_empty() {
-            &mut untested
-        } else {
-            &mut near
-        };
-        if !primary_pool.is_empty() {
-            let index = (*cursor as usize) % primary_pool.len();
-            primary_pool.rotate_left(index);
-            *cursor = cursor.wrapping_add(1);
-        }
-
-        for candidate in untested.into_iter().chain(near) {
-            push_unique_member(&mut order, candidate.member);
-        }
-
-        candidates.sort_by(|left, right| {
-            left.cooling
-                .cmp(&right.cooling)
-                .then_with(|| {
-                    left.score
-                        .unwrap_or(f64::INFINITY)
-                        .total_cmp(&right.score.unwrap_or(f64::INFINITY))
-                })
-                .then_with(|| left.member.cmp(&right.member))
-        });
-        for candidate in candidates {
-            push_unique_member(&mut order, candidate.member);
+        let cursor = state.smart_cursor.get(&group.name).copied().unwrap_or(0);
+        let (order, advance_cursor) =
+            smart_order(group, target_host, protocol, &state, now, cursor);
+        if advance_cursor {
+            *state.smart_cursor.entry(group.name.clone()).or_default() = cursor.wrapping_add(1);
         }
         order
     }
@@ -2076,7 +2338,7 @@ impl PolicyEngine {
             .insert(group.to_string(), member.to_string());
         drop(state);
         if route_changed {
-            self.bump_selection_generation();
+            self.bump_policy_generation(group, PolicyGenerationEvent::Health);
         }
     }
 
@@ -2116,7 +2378,7 @@ impl PolicyEngine {
         );
         drop(state);
         if route_changed {
-            self.bump_selection_generation();
+            self.bump_policy_generation(group, PolicyGenerationEvent::Health);
         }
     }
 
@@ -2151,7 +2413,7 @@ impl PolicyEngine {
         );
         drop(state);
         if route_changed {
-            self.bump_selection_generation();
+            self.bump_policy_generation(group, PolicyGenerationEvent::Health);
         }
     }
 
@@ -2223,47 +2485,8 @@ impl PolicyEngine {
     /// Order for url-test **dialing**: known-good by RTT, then unprobed, then
     /// cooled-down failures last. Never empty if the group has members.
     async fn url_test_dial_order(&self, group: &GroupDef) -> Vec<String> {
-        let st = self.state.read().await;
-        let mut good: Vec<(String, u64)> = Vec::new();
-        let mut unknown: Vec<String> = Vec::new();
-        let mut cooling: Vec<String> = Vec::new();
-        for m in &group.members {
-            let key = health_key(&group.name, m);
-            match st.health.get(&key) {
-                Some(h) if h.alive && h.rtt_ms.is_some() => {
-                    good.push((m.clone(), h.rtt_ms.unwrap()));
-                }
-                Some(h) if h.in_cooldown() => cooling.push(m.clone()),
-                Some(h) if !h.alive => cooling.push(m.clone()),
-                _ => unknown.push(m.clone()),
-            }
-        }
-        // sticky winner within tolerance
-        if let Some((_, best)) = good.iter().min_by_key(|(_, r)| *r).cloned()
-            && let Some(cur) = st.url_test_winner.get(&group.name)
-            && let Some((_, cur_rtt)) = good.iter().find(|(m, _)| m == cur)
-            && *cur_rtt <= best.saturating_add(group.tolerance_ms)
-        {
-            let mut out = vec![cur.clone()];
-            good.sort_by_key(|(_, r)| *r);
-            for (m, _) in &good {
-                if m != cur {
-                    out.push(m.clone());
-                }
-            }
-            out.extend(unknown);
-            out.extend(cooling);
-            return out;
-        }
-        drop(st);
-        good.sort_by_key(|(_, r)| *r);
-        let mut out: Vec<String> = good.into_iter().map(|(m, _)| m).collect();
-        out.extend(unknown);
-        out.extend(cooling);
-        if out.is_empty() {
-            out = group.members.clone();
-        }
-        out
+        let state = self.state.read().await;
+        url_test_order(group, &state)
     }
 
     async fn pick_load_balance(&self, group: &GroupDef, host: &str) -> Result<String> {
@@ -2515,7 +2738,7 @@ impl PolicyEngine {
         }
         drop(st);
         if route_changed {
-            self.bump_selection_generation();
+            self.bump_policy_generation(group, PolicyGenerationEvent::Health);
         }
     }
 
@@ -2528,8 +2751,13 @@ impl PolicyEngine {
         h.checked_at = Some(Instant::now());
         drop(st);
         if route_changed {
-            self.bump_selection_generation();
+            self.bump_policy_generation(group, PolicyGenerationEvent::Health);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn mark_member_dead_for_test(&self, group: &str, member: &str) {
+        self.mark_dead(group, member).await;
     }
 }
 
@@ -3948,27 +4176,30 @@ U = url-test, DIRECT, REJECT
     }
 
     #[tokio::test]
-    async fn selection_generation_tracks_external_route_state_changes() {
+    async fn policy_generation_tracks_only_related_route_state_changes() {
         let engine = engine_from_profile(
             r#"
 [Proxy Group]
 G = select, DIRECT, REJECT
+U = url-test, DIRECT, REJECT
 "#,
         );
 
-        let initial = engine.selection_generation();
+        let initial = engine.policy_generation("G").unwrap();
+        let initial_u = engine.policy_generation("U").unwrap();
         engine.select_member("G", "DIRECT").await.unwrap();
-        let selected = engine.selection_generation();
+        let selected = engine.policy_generation("G").unwrap();
         assert_ne!(selected, initial);
+        assert_eq!(engine.policy_generation("U").unwrap(), initial_u);
 
         engine.select_member("G", "DIRECT").await.unwrap();
-        assert_eq!(engine.selection_generation(), selected);
+        assert_eq!(engine.policy_generation("G").unwrap(), selected);
 
         engine.mark_dead("G", "DIRECT").await;
-        let unhealthy = engine.selection_generation();
+        let unhealthy = engine.policy_generation("G").unwrap();
         assert_ne!(unhealthy, selected);
         engine.mark_dead("G", "DIRECT").await;
-        assert_eq!(engine.selection_generation(), unhealthy);
+        assert_eq!(engine.policy_generation("G").unwrap(), unhealthy);
 
         engine
             .record_smart_first_rx(
@@ -3979,7 +4210,7 @@ G = select, DIRECT, REJECT
                 Duration::from_millis(1),
             )
             .await;
-        let smart_feedback = engine.selection_generation();
+        let smart_feedback = engine.policy_generation("G").unwrap();
         assert_ne!(smart_feedback, unhealthy);
         engine
             .record_smart_first_rx(
@@ -3990,26 +4221,309 @@ G = select, DIRECT, REJECT
                 Duration::from_millis(2),
             )
             .await;
-        assert_eq!(engine.selection_generation(), smart_feedback);
+        assert_eq!(engine.policy_generation("G").unwrap(), smart_feedback);
 
         engine.mark_alive("G", "DIRECT", None).await;
-        assert_eq!(engine.selection_generation(), smart_feedback);
+        assert_eq!(engine.policy_generation("G").unwrap(), smart_feedback);
         engine.mark_alive("G", "DIRECT", Some(10)).await;
-        assert_eq!(engine.selection_generation(), smart_feedback);
+        assert_eq!(engine.policy_generation("G").unwrap(), smart_feedback);
         engine.mark_alive("G", "DIRECT", Some(10)).await;
-        assert_eq!(engine.selection_generation(), smart_feedback);
+        assert_eq!(engine.policy_generation("G").unwrap(), smart_feedback);
 
         assert!(engine.set_url_test_winner("U", "DIRECT").await);
-        let winner = engine.selection_generation();
-        assert_ne!(winner, smart_feedback);
+        let winner = engine.policy_generation("U").unwrap();
+        assert_ne!(winner, initial_u);
+        assert_eq!(engine.policy_generation("G").unwrap(), smart_feedback);
         assert!(!engine.set_url_test_winner("U", "DIRECT").await);
-        assert_eq!(engine.selection_generation(), winner);
+        assert_eq!(engine.policy_generation("U").unwrap(), winner);
         assert!(engine.set_url_test_winner("U", "REJECT").await);
-        assert_ne!(engine.selection_generation(), winner);
+        assert_ne!(engine.policy_generation("U").unwrap(), winner);
 
-        let before_clear = engine.selection_generation();
+        let before_clear = engine.policy_generation("G").unwrap();
         engine.clear_member_selection("G").await.unwrap();
-        assert_ne!(engine.selection_generation(), before_clear);
+        assert_ne!(engine.policy_generation("G").unwrap(), before_clear);
+    }
+
+    #[tokio::test]
+    async fn normalized_generation_index_is_constant_time_for_mixed_case_large_tables() {
+        let mut source = String::from("[Proxy]\n");
+        for index in 0..512 {
+            source.push_str(&format!(
+                "Node{index} = http, 127.0.0.1, {}\n",
+                10_000 + index
+            ));
+        }
+        source.push_str(
+            "[Proxy Group]\nMixedCaseGroup = select, Node0, Node511\nOuterGroup = select, mixedcasegroup\n",
+        );
+        let engine = engine_from_profile(&source);
+        let key = policy_identity_key("MixedCaseGroup");
+
+        assert!(engine.policy_generations.contains_key(&key));
+        assert!(
+            engine
+                .policy_generations
+                .keys()
+                .all(|name| *name == policy_identity_key(name))
+        );
+        let initial = engine.policy_generation_by_key(&key).unwrap();
+        assert_eq!(engine.policy_generation("MIXEDCASEGROUP"), Some(initial));
+        engine
+            .select_member("mixedcasegroup", "node511")
+            .await
+            .unwrap();
+        assert_ne!(engine.policy_generation_by_key(&key), Some(initial));
+        assert_eq!(
+            engine.policy_generation("OUTERGROUP"),
+            engine.policy_generation_by_key("outergroup")
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_generation_propagates_only_through_policy_dependencies() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Outer = ss, 127.0.0.1, 10001, encrypt-method=aes-128-gcm, password=x, udp-relay=true, underlying-proxy=Under
+[Proxy Group]
+Under = select, DIRECT, REJECT
+A = select, Outer
+B = select, DIRECT, REJECT
+"#,
+        );
+        let a = engine.policy_generation("A").unwrap();
+        let b = engine.policy_generation("B").unwrap();
+        let outer = engine.policy_generation("Outer").unwrap();
+        let under = engine.policy_generation("Under").unwrap();
+
+        engine.select_member("B", "REJECT").await.unwrap();
+        assert_eq!(engine.policy_generation("A").unwrap(), a);
+        assert_ne!(engine.policy_generation("B").unwrap(), b);
+        assert_eq!(engine.policy_generation("Outer").unwrap(), outer);
+        assert_eq!(engine.policy_generation("Under").unwrap(), under);
+
+        let b = engine.policy_generation("B").unwrap();
+        engine.select_member("Under", "REJECT").await.unwrap();
+        assert_ne!(engine.policy_generation("Under").unwrap(), under);
+        assert_ne!(engine.policy_generation("Outer").unwrap(), outer);
+        assert_ne!(engine.policy_generation("A").unwrap(), a);
+        assert_eq!(engine.policy_generation("B").unwrap(), b);
+    }
+
+    #[tokio::test]
+    async fn health_events_do_not_cross_underlying_edges_but_selection_does() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Outer = ss, 127.0.0.1, 10001, encrypt-method=aes-128-gcm, password=x, udp-relay=true, underlying-proxy=Under
+WinnerOuter = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true, underlying-proxy=Winner
+[Proxy Group]
+Under = fallback, DIRECT, REJECT
+Winner = url-test, DIRECT, REJECT
+Top = select, Outer
+WinnerTop = select, WinnerOuter
+"#,
+        );
+        let under = engine.policy_generation("Under").unwrap();
+        let outer = engine.policy_generation("Outer").unwrap();
+        let top = engine.policy_generation("Top").unwrap();
+
+        engine.mark_dead("Under", "REJECT").await;
+        assert_ne!(engine.policy_generation("Under").unwrap(), under);
+        assert_eq!(engine.policy_generation("Outer").unwrap(), outer);
+        assert_eq!(engine.policy_generation("Top").unwrap(), top);
+
+        engine.select_member("Under", "REJECT").await.unwrap();
+        assert_ne!(engine.policy_generation("Outer").unwrap(), outer);
+        assert_ne!(engine.policy_generation("Top").unwrap(), top);
+
+        let winner_outer = engine.policy_generation("WinnerOuter").unwrap();
+        let winner_top = engine.policy_generation("WinnerTop").unwrap();
+        assert!(engine.set_url_test_winner("Winner", "REJECT").await);
+        assert_ne!(
+            engine.policy_generation("WinnerOuter").unwrap(),
+            winner_outer
+        );
+        assert_ne!(engine.policy_generation("WinnerTop").unwrap(), winner_top);
+    }
+
+    #[tokio::test]
+    async fn udp_revalidation_uses_live_url_test_and_smart_ordering() {
+        let url_test = engine_from_profile(
+            "[Proxy Group]\nAuto = url-test, DIRECT, REJECT, evaluate-before-use=true\n",
+        );
+        url_test.mark_dead("Auto", "DIRECT").await;
+        let group = url_test.table().find_group("Auto").unwrap();
+        assert_eq!(
+            url_test.url_test_dial_order(group).await,
+            ["REJECT", "DIRECT"]
+        );
+        let resolved = url_test
+            .revalidate_udp_leaf(
+                "Auto",
+                "example.com",
+                &[UdpGroupChoice {
+                    group: "Auto".into(),
+                    member: "DIRECT".into(),
+                    manual: false,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.leaf_name, "REJECT");
+
+        let smart = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+        );
+        smart
+            .record_smart_first_rx(
+                "Adaptive",
+                "A",
+                "example.com",
+                "UDP",
+                Duration::from_millis(2),
+            )
+            .await;
+        smart.mark_dead("Adaptive", "A").await;
+        let resolved = smart
+            .revalidate_udp_leaf("Adaptive", "example.com", &[])
+            .await
+            .unwrap();
+        assert_eq!(resolved.leaf_name, "B");
+        assert_eq!(
+            smart
+                .smart_dial_order(
+                    smart.table().find_group("Adaptive").unwrap(),
+                    "example.com",
+                    "UDP"
+                )
+                .await
+                .first()
+                .map(String::as_str),
+            Some("B")
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_manual_choice_does_not_pin_existing_udp_flow() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Select = select, DIRECT, REJECT
+Adaptive = smart, A, B
+"#,
+        );
+
+        engine.select_member("Select", "REJECT").await.unwrap();
+        let selected = engine
+            .resolve_udp_leaf("Select", "example.com")
+            .await
+            .unwrap();
+        assert!(selected.group_choices[0].manual);
+        engine.clear_member_selection("Select").await.unwrap();
+        let automatic = engine
+            .revalidate_udp_leaf("Select", "example.com", &selected.group_choices)
+            .await
+            .unwrap();
+        assert_eq!(automatic.leaf_name, "DIRECT");
+        assert!(!automatic.group_choices[0].manual);
+
+        engine.select_member("Adaptive", "B").await.unwrap();
+        let selected = engine
+            .resolve_udp_leaf("Adaptive", "example.com")
+            .await
+            .unwrap();
+        assert_eq!(selected.leaf_name, "B");
+        assert!(selected.group_choices[0].manual);
+        engine.clear_member_selection("Adaptive").await.unwrap();
+        let automatic = engine
+            .revalidate_udp_leaf("Adaptive", "example.com", &selected.group_choices)
+            .await
+            .unwrap();
+        assert_eq!(automatic.leaf_name, "A");
+        assert!(!automatic.group_choices[0].manual);
+    }
+
+    #[tokio::test]
+    async fn udp_revalidation_does_not_advance_load_balance_or_smart_cursors() {
+        let balance = engine_from_profile(
+            "[Proxy Group]\nBalance = load-balance, DIRECT, REJECT, evaluate-before-use=true\n",
+        );
+        let initial = balance
+            .resolve_udp_leaf("Balance", "example.com")
+            .await
+            .unwrap();
+        let balance_cursor = balance
+            .state
+            .read()
+            .await
+            .round_robin
+            .get("Balance")
+            .copied();
+        balance.mark_alive("Balance", "REJECT", Some(10)).await;
+        let revalidated = balance
+            .revalidate_udp_leaf("Balance", "example.com", &initial.group_choices)
+            .await
+            .unwrap();
+        assert_eq!(revalidated.leaf_name, initial.leaf_name);
+        assert_eq!(
+            balance
+                .state
+                .read()
+                .await
+                .round_robin
+                .get("Balance")
+                .copied(),
+            balance_cursor
+        );
+
+        let smart = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+        );
+        let initial = smart
+            .resolve_udp_leaf("Adaptive", "example.com")
+            .await
+            .unwrap();
+        let smart_cursor = smart
+            .state
+            .read()
+            .await
+            .smart_cursor
+            .get("Adaptive")
+            .copied();
+        smart
+            .record_smart_handshake_success("Adaptive", "B", Duration::from_millis(5))
+            .await;
+        let revalidated = smart
+            .revalidate_udp_leaf("Adaptive", "example.com", &initial.group_choices)
+            .await
+            .unwrap();
+        assert_eq!(revalidated.leaf_name, initial.leaf_name);
+        assert_eq!(
+            smart
+                .state
+                .read()
+                .await
+                .smart_cursor
+                .get("Adaptive")
+                .copied(),
+            smart_cursor
+        );
     }
 
     #[tokio::test]
