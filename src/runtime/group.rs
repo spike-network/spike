@@ -1129,13 +1129,14 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         chain: Vec<String>,
+        probe_resolver: Option<Arc<DnsResolver>>,
     ) -> Result<AnyStream> {
         self.dial_inner(
             policy,
             target_host,
             target_port,
             chain,
-            DialContext::unresolved(None),
+            DialContext::unresolved(probe_resolver),
         )
         .await
     }
@@ -1285,6 +1286,7 @@ impl PolicyEngine {
                     chain.clone(),
                     crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
                     self.dial_opts,
+                    dial_context.probe_resolver.clone(),
                 )
                 .await
                 .with_context(|| format!("datagram underlying-proxy `{underlying}` to {server}"))?;
@@ -3652,6 +3654,44 @@ G = url-test, Leaf, timeout=1
         assert_eq!(results.len(), 1);
         assert!(results[0].ok, "{:?}", results[0].error);
         proxy_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quic_datagram_underlying_keeps_probe_resolver() {
+        let trap = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let trap_port = trap.local_addr().unwrap().port();
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Outer = hysteria2, 127.0.0.1, 1, password=x, skip-cert-verify=true, underlying-proxy=Transport
+[Proxy Group]
+Transport = url-test, DIRECT, url=http://localhost:{trap_port}/probe, timeout=0.05, evaluate-before-use=true
+"#
+        ));
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            engine.dial_with_resolution(
+                "Outer",
+                "origin.test",
+                443,
+                ResolvedAddresses::Unresolved,
+                Some(resolver),
+            ),
+        )
+        .await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), trap.accept())
+                .await
+                .is_err(),
+            "QUIC underlying group probe fell back to the system localhost mapping"
+        );
     }
 
     #[tokio::test]

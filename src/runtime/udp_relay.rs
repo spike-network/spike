@@ -189,9 +189,15 @@ struct SmartDatagramContext {
     target_host: String,
 }
 
+#[derive(Clone, Default)]
+struct DatagramResolvers {
+    target: Option<Arc<DnsResolver>>,
+    probe: Option<Arc<DnsResolver>>,
+}
+
 struct OpenDatagramContext {
     smart: Option<SmartDatagramContext>,
-    resolver: Option<Arc<DnsResolver>>,
+    resolvers: DatagramResolvers,
 }
 
 enum PreparedUnderlying {
@@ -211,12 +217,19 @@ struct StreamUnderlying {
     server: String,
     port: u16,
     chain: Vec<String>,
+    probe_resolver: Option<Arc<DnsResolver>>,
 }
 
 impl StreamUnderlying {
     async fn dial(&self) -> Result<AnyStream> {
         self.engine
-            .dial_chained(&self.policy, &self.server, self.port, self.chain.clone())
+            .dial_chained(
+                &self.policy,
+                &self.server,
+                self.port,
+                self.chain.clone(),
+                self.probe_resolver.clone(),
+            )
             .await
             .with_context(|| {
                 format!(
@@ -668,7 +681,10 @@ pub(crate) async fn open_udp_session(
                 group,
                 target_host: smart_target_host,
             }),
-            resolver: Some(resolver),
+            resolvers: DatagramResolvers {
+                target: Some(Arc::clone(&resolver)),
+                probe: Some(resolver),
+            },
         },
     )
     .await?;
@@ -738,6 +754,7 @@ pub(crate) fn open_policy_datagram<'a>(
     chain: Vec<String>,
     idle_timeout: Duration,
     dial_options: DialOptions,
+    probe_resolver: Option<Arc<DnsResolver>>,
 ) -> PolicyDatagramFuture<'a> {
     open_policy_datagram_inner(
         engine,
@@ -746,7 +763,10 @@ pub(crate) fn open_policy_datagram<'a>(
         chain,
         idle_timeout,
         dial_options,
-        None,
+        DatagramResolvers {
+            target: None,
+            probe: probe_resolver,
+        },
     )
 }
 
@@ -757,7 +777,7 @@ fn open_policy_datagram_inner<'a>(
     mut chain: Vec<String>,
     idle_timeout: Duration,
     dial_options: DialOptions,
-    resolver: Option<Arc<DnsResolver>>,
+    resolvers: DatagramResolvers,
 ) -> PolicyDatagramFuture<'a> {
     Box::pin(async move {
         if chain
@@ -772,7 +792,7 @@ fn open_policy_datagram_inner<'a>(
         }
         chain.push(policy.to_string());
         let resolved = engine
-            .resolve_udp_leaf_with_resolver(policy, target_host, resolver.clone())
+            .resolve_udp_leaf_with_resolver(policy, target_host, resolvers.probe.clone())
             .await?;
         open_leaf_datagram(
             engine,
@@ -786,7 +806,7 @@ fn open_policy_datagram_inner<'a>(
                     group,
                     target_host: target_host.to_string(),
                 }),
-                resolver,
+                resolvers,
             },
         )
         .await
@@ -802,7 +822,7 @@ async fn open_leaf_datagram(
     dial_options: DialOptions,
     context: OpenDatagramContext,
 ) -> Result<PolicyDatagram> {
-    let OpenDatagramContext { smart, resolver } = context;
+    let OpenDatagramContext { smart, resolvers } = context;
     if !chain
         .last()
         .is_some_and(|policy| policy.eq_ignore_ascii_case(leaf_name))
@@ -838,10 +858,10 @@ async fn open_leaf_datagram(
             cycle.push(underlying.to_string());
             bail!("policy chain cycle: {}", cycle.join(" -> "));
         }
-        // The configured resolver belongs to the original user destination.
-        // An underlying policy dials a proxy endpoint instead, so preserve the
-        // existing system/bootstrap resolution semantics and avoid recursively
-        // sending an encrypted-DNS endpoint lookup through its own outbound.
+        // The target resolver belongs to the original user destination. An
+        // underlying policy dials a proxy endpoint instead, so clear only that
+        // resolver to preserve bootstrap semantics. The probe resolver remains
+        // available for health checks of groups expanded below this boundary.
         match &leaf.outbound {
             Outbound::Shadowsocks { server, .. } => PreparedUnderlying::Datagram(
                 open_policy_datagram_inner(
@@ -851,7 +871,10 @@ async fn open_leaf_datagram(
                     chain,
                     idle_timeout,
                     dial_options,
-                    None,
+                    DatagramResolvers {
+                        target: None,
+                        probe: resolvers.probe.clone(),
+                    },
                 )
                 .await
                 .with_context(|| {
@@ -866,7 +889,10 @@ async fn open_leaf_datagram(
                     chain,
                     idle_timeout,
                     dial_options,
-                    None,
+                    DatagramResolvers {
+                        target: None,
+                        probe: resolvers.probe.clone(),
+                    },
                 )
                 .await
                 .with_context(|| {
@@ -881,7 +907,10 @@ async fn open_leaf_datagram(
                     chain,
                     idle_timeout,
                     dial_options,
-                    None,
+                    DatagramResolvers {
+                        target: None,
+                        probe: resolvers.probe.clone(),
+                    },
                 )
                 .await
                 .with_context(|| {
@@ -890,7 +919,13 @@ async fn open_leaf_datagram(
             ),
             Outbound::Socks5 { server, port, .. } => {
                 let control = engine
-                    .dial_chained(underlying, server, *port, chain.clone())
+                    .dial_chained(
+                        underlying,
+                        server,
+                        *port,
+                        chain.clone(),
+                        resolvers.probe.clone(),
+                    )
                     .await
                     .with_context(|| {
                         format!("SOCKS5 control underlying-proxy `{underlying}` for `{leaf_name}`")
@@ -902,7 +937,10 @@ async fn open_leaf_datagram(
                     chain,
                     idle_timeout,
                     dial_options,
-                    None,
+                    DatagramResolvers {
+                        target: None,
+                        probe: resolvers.probe.clone(),
+                    },
                 )
                 .await
                 .with_context(|| {
@@ -916,6 +954,7 @@ async fn open_leaf_datagram(
                 server: server.clone(),
                 port: *port,
                 chain,
+                probe_resolver: resolvers.probe.clone(),
             }),
             Outbound::Vmess { server, port, .. } => PreparedUnderlying::Stream(StreamUnderlying {
                 engine: Arc::clone(engine),
@@ -923,6 +962,7 @@ async fn open_leaf_datagram(
                 server: server.clone(),
                 port: *port,
                 chain,
+                probe_resolver: resolvers.probe.clone(),
             }),
             _ => bail!(
                 "UDP policy `{leaf_name}` cannot use underlying-proxy `{underlying}` with its current transport"
@@ -943,7 +983,7 @@ async fn open_leaf_datagram(
             rx,
             idle_timeout,
             dial_options,
-            resolver,
+            resolvers.target,
         )
         .await;
         let _ = done_tx.send(result);
@@ -2245,6 +2285,7 @@ Outer = ss, 127.0.0.1, 1, encrypt-method=aes-128-gcm, password=test-password, ud
             Vec::new(),
             Duration::from_secs(2),
             engine.dial_options(),
+            None,
         )
         .await
         .unwrap();
@@ -2286,7 +2327,10 @@ Outer = ss, localhost, 1, encrypt-method=aes-128-gcm, password=test-password, ud
             Vec::new(),
             Duration::from_secs(2),
             engine.dial_options(),
-            Some(destination_resolver),
+            DatagramResolvers {
+                target: Some(destination_resolver),
+                probe: None,
+            },
         )
         .await
         .unwrap();
@@ -2309,6 +2353,56 @@ Outer = ss, localhost, 1, encrypt-method=aes-128-gcm, password=test-password, ud
         );
     }
 
+    async fn assert_underlying_group_probe_uses_configured_dns(evaluate_before_use: bool) {
+        let trap = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let trap_port = trap.local_addr().unwrap().port();
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Outer = ss, 127.0.0.1, 1, encrypt-method=aes-128-gcm, password=test-password, udp-relay=true, underlying-proxy=Transport
+[Proxy Group]
+Transport = url-test, DIRECT, url=http://localhost:{trap_port}/probe, timeout=0.05, evaluate-before-use={evaluate_before_use}
+"#
+        ));
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+
+        let datagram = open_policy_datagram(
+            &engine,
+            "Outer",
+            "origin.test",
+            Vec::new(),
+            Duration::from_secs(1),
+            engine.dial_options(),
+            Some(resolver),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), trap.accept())
+                .await
+                .is_err(),
+            "underlying group probe fell back to the system localhost mapping"
+        );
+        drop(datagram);
+    }
+
+    #[tokio::test]
+    async fn evaluated_underlying_group_probe_keeps_runtime_resolver() {
+        assert_underlying_group_probe_uses_configured_dns(true).await;
+    }
+
+    #[tokio::test]
+    async fn background_underlying_group_probe_keeps_runtime_resolver() {
+        assert_underlying_group_probe_uses_configured_dns(false).await;
+    }
+
     #[tokio::test]
     async fn socks5_and_shadowsocks_require_udp_relay_opt_in() {
         for (policy, expected) in [
@@ -2329,6 +2423,7 @@ Outer = ss, localhost, 1, encrypt-method=aes-128-gcm, password=test-password, ud
                 Vec::new(),
                 Duration::from_secs(1),
                 engine.dial_options(),
+                None,
             )
             .await
             .err()
@@ -2385,6 +2480,7 @@ Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRE
             Vec::new(),
             Duration::from_secs(2),
             engine.dial_options(),
+            None,
         )
         .await
         .unwrap();
@@ -2426,6 +2522,7 @@ Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRE
             Vec::new(),
             Duration::from_secs(2),
             engine.dial_options(),
+            None,
         )
         .await
         .unwrap();
@@ -2496,6 +2593,7 @@ Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRE
             Vec::new(),
             Duration::from_secs(5),
             engine.dial_options(),
+            None,
         )
         .await
         .unwrap();
@@ -2533,6 +2631,7 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
             Vec::new(),
             Duration::from_secs(1),
             engine.dial_options(),
+            None,
         )
         .await
         .err()
