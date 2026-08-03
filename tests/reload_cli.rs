@@ -40,6 +40,8 @@ impl RunningSpike {
             &profile,
             format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+                 encrypted-dns-server = http://127.0.0.1:9/dns-query\n\
+                 encrypted-dns-follow-outbound-mode = false\n\
                  [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-secret\n\
                  [Rule]\nDOMAIN,keep.test,REJECT\nFINAL,DIRECT\n"
             ),
@@ -209,6 +211,8 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
         &runtime.profile,
         format!(
             "[General]\nloglevel = error\nhttp-api = next-secret@0.0.0.0:1\n\
+             encrypted-dns-server = http://127.0.0.1:9/dns-query\n\
+             encrypted-dns-follow-outbound-mode = false\n\
              allow-wifi-access = true\nwifi-access-http-port = {}\n\
              [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-secret\n\
              [Rule]\nDOMAIN,keep.test,REJECT\nFINAL,DIRECT\n",
@@ -231,6 +235,8 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
         &runtime.profile,
         format!(
             "[General]\nloglevel = error\nhttp-api = next-secret@0.0.0.0:1\n\
+             encrypted-dns-server = http://127.0.0.1:9/dns-query\n\
+             encrypted-dns-follow-outbound-mode = true\n\
              allow-wifi-access = true\nwifi-access-http-port = {}\n\
              [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-next-secret\n\
              [Rule]\nDOMAIN,keep.test,REJECT\nDOMAIN,new.test,REJECT\nFINAL,DIRECT\n",
@@ -259,6 +265,13 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
             .unwrap()
             .iter()
             .any(|change| change["field"] == "snapshot.outbounds")
+    );
+    assert!(
+        mixed_preview["hot_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "snapshot.dns")
     );
     assert!(
         mixed_preview["restart_required"]

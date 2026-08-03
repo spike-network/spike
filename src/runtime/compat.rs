@@ -130,7 +130,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     ),
     registered(
         "encrypted-dns-follow-outbound-mode",
-        CapabilityStatus::ParseOnly,
+        CapabilityStatus::Active,
     ),
     registered("hijack-dns", CapabilityStatus::Active),
     registered("always-real-ip", CapabilityStatus::Active),
@@ -756,6 +756,10 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "controls certificate verification for encrypted DNS",
         ),
+        "encrypted-dns-follow-outbound-mode" => classified(
+            CapabilityStatus::Active,
+            "routes DoH and DoT endpoint connections through ordered rules and policies",
+        ),
         "always-real-ip" => classified(
             CapabilityStatus::Active,
             "excludes matching domains from fake-IP allocation",
@@ -817,8 +821,7 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Partial,
             "applies to opt-in IPv4 policy routes under --tun-auto-route and to manual/managed TPROXY nftables plans, both with effective-UID loop exclusion",
         ),
-        "encrypted-dns-follow-outbound-mode"
-        | "block-quic"
+        "block-quic"
         | "udp-policy-not-supported-behaviour"
         | "proxy-test-udp"
         | "replica"

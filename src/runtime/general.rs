@@ -651,9 +651,6 @@ impl GeneralSettings {
         if self.replica {
             deferred.push("replica");
         }
-        if self.encrypted_dns_follow_outbound_mode {
-            deferred.push("encrypted-dns-follow-outbound-mode(full proxy dial)");
-        }
         if !deferred.is_empty() {
             tracing::info!(
                 keys = ?deferred,

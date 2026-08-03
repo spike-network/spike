@@ -1324,18 +1324,10 @@ async fn load_snapshot_at_revision(
         Router::from_profile_async(&profile, base_dir, remote_opts, RULESET_REFRESH_INTERVAL)
             .await
             .context("load rulesets")?;
+    let router = Arc::new(router);
     info!(rulesets_loaded, "remote ruleset load finished");
     let provider_refresh =
         ProviderRefreshPlan::from_profile(&profile, engine.table(), &directories.cache_dir);
-
-    let dns_cfg = DnsConfig::from_general(&profile, &general);
-    let dns = DnsResolver::new(dns_cfg);
-    // hijack-dns UDP/TCP listeners (may require CAP_NET_BIND_SERVICE for :53)
-    let hijack = if options.activate_runtime_state {
-        crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns))
-    } else {
-        HijackServers::empty()
-    };
 
     let geoip = match options.reuse_geoip {
         Some(geoip) => Arc::clone(geoip),
@@ -1347,6 +1339,20 @@ async fn load_snapshot_at_revision(
             )
             .await
         }
+    };
+
+    let dns_cfg = DnsConfig::from_general(&profile, &general);
+    let dns = DnsResolver::new_with_outbound(
+        dns_cfg,
+        Arc::clone(&router),
+        Arc::clone(&engine),
+        Arc::clone(&geoip),
+    );
+    // hijack-dns UDP/TCP listeners (may require CAP_NET_BIND_SERVICE for :53)
+    let hijack = if options.activate_runtime_state {
+        crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns))
+    } else {
+        HijackServers::empty()
     };
 
     // Apply and persist selections only after every fallible snapshot dependency
@@ -1366,7 +1372,7 @@ async fn load_snapshot_at_revision(
         revision,
         profile: Arc::new(profile),
         general: Arc::new(general),
-        router: Arc::new(router),
+        router,
         engine,
         dns,
         geoip,

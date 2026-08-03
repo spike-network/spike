@@ -6,8 +6,8 @@
 //! 3. `/etc/hosts` when enabled
 //! 4. Per-domain `server:` from `[Host]`
 //! 5. Encrypted DNS (DoH / DoT) when configured
-//! 6. Plain `dns-server=` UDP
-//! 7. System resolver
+//! 6. Plain `dns-server=` UDP (only when encrypted DNS is not configured)
+//! 7. System resolver (only when encrypted DNS is not configured)
 //!
 //! `always-real-ip`: hosts that must never use fake-IP answers (hijack path).
 //! `hijack-dns`: serve UDP/TCP DNS and intercept matching captured flows.
@@ -15,7 +15,15 @@
 use crate::profile::{Entry, Profile};
 use crate::runtime::control_client::ControlDnsStep;
 use crate::runtime::general::{GeneralSettings, HostList};
+use crate::runtime::geoip::GeoDb;
+use crate::runtime::group::PolicyEngine;
+use crate::runtime::router::{RequestMeta, Router};
+use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -70,8 +78,11 @@ pub enum EncryptedUpstream {
 pub struct DnsConfig {
     pub servers: Vec<SocketAddr>,
     pub encrypted: Vec<EncryptedUpstream>,
+    /// The profile explicitly enabled encrypted DNS, even if every endpoint
+    /// uses a transport this build cannot execute (for example DoQ/DoH3).
+    pub encrypted_configured: bool,
     pub skip_cert_verify: bool,
-    /// When true, DoH/DoT may be dialed via outbound later; currently logged.
+    /// When true, DoH/DoT endpoint connections follow rules and policy selection.
     pub follow_outbound: bool,
     pub read_etc_hosts: bool,
     pub ipv6: bool,
@@ -93,6 +104,7 @@ impl Default for DnsConfig {
         Self {
             servers: Vec::new(),
             encrypted: Vec::new(),
+            encrypted_configured: false,
             skip_cert_verify: false,
             follow_outbound: false,
             read_etc_hosts: true,
@@ -112,6 +124,10 @@ impl DnsConfig {
     pub fn from_general(profile: &Profile, general: &GeneralSettings) -> Self {
         let (static_hosts, domain_servers) = parse_host_section(profile);
         let hijack = parse_hijack_config(general.hijack_dns.as_deref());
+        let encrypted_configured = general
+            .encrypted_dns_server
+            .as_deref()
+            .is_some_and(encrypted_dns_is_explicitly_enabled);
         // Fake-IP only meaningful when hijacking DNS for clients
         let fake_ip_enabled = !hijack.rules.is_empty();
         Self {
@@ -122,6 +138,7 @@ impl DnsConfig {
             always_real_ip: general.always_real_ip.clone(),
             servers: parse_plain_dns_list(general.dns_server.as_deref()),
             encrypted: parse_encrypted_list(general.encrypted_dns_server.as_deref()),
+            encrypted_configured,
             static_hosts,
             domain_servers,
             hijack_binds: hijack.binds,
@@ -146,6 +163,11 @@ impl DnsConfig {
         };
         Self::from_general(profile, &g)
     }
+}
+
+fn encrypted_dns_is_explicitly_enabled(raw: &str) -> bool {
+    let raw = raw.trim();
+    !raw.is_empty() && !raw.eq_ignore_ascii_case("off")
 }
 
 fn parse_plain_dns_list(raw: Option<&str>) -> Vec<SocketAddr> {
@@ -210,9 +232,9 @@ pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
                     sni: host.to_string(),
                 });
             }
-        } else if lower.starts_with("quic://") {
-            // DoQ not implemented — log skip
-            warn!(endpoint = %t, "dns: DoQ (quic://) not implemented, skipping");
+        } else if lower.starts_with("quic://") || lower.starts_with("h3://") {
+            // DoQ / DoH3 are intentionally outside the current transport set.
+            warn!(endpoint = %t, "dns: encrypted DNS transport not implemented, retaining fail-closed intent");
         } else {
             // bare host: try as DoT IP
             if let Ok(ip) = t.parse::<IpAddr>() {
@@ -519,10 +541,39 @@ pub struct DnsResolver {
     cache: RwLock<HashMap<String, CacheEntry>>,
     fake: RwLock<FakeIpPool>,
     http: reqwest::Client,
+    outbound: Option<EncryptedDnsOutbound>,
+}
+
+#[derive(Clone)]
+struct EncryptedDnsOutbound {
+    router: Arc<Router>,
+    engine: Arc<PolicyEngine>,
+    geoip: Arc<GeoDb>,
 }
 
 impl DnsResolver {
+    #[cfg(test)]
     pub fn new(cfg: DnsConfig) -> Arc<Self> {
+        Self::new_inner(cfg, None)
+    }
+
+    pub(crate) fn new_with_outbound(
+        cfg: DnsConfig,
+        router: Arc<Router>,
+        engine: Arc<PolicyEngine>,
+        geoip: Arc<GeoDb>,
+    ) -> Arc<Self> {
+        Self::new_inner(
+            cfg,
+            Some(EncryptedDnsOutbound {
+                router,
+                engine,
+                geoip,
+            }),
+        )
+    }
+
+    fn new_inner(cfg: DnsConfig, outbound: Option<EncryptedDnsOutbound>) -> Arc<Self> {
         let mut builder = reqwest::Client::builder()
             .timeout(QUERY_TIMEOUT)
             .pool_max_idle_per_host(4)
@@ -532,9 +583,7 @@ impl DnsResolver {
         }
         let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         if cfg.follow_outbound {
-            info!(
-                "dns: encrypted-dns-follow-outbound-mode=true (DoH/DoT still dial direct for bootstrap)"
-            );
+            info!("dns: encrypted DNS follows outbound rules and policy selection");
         }
         if !cfg.encrypted.is_empty() {
             info!(
@@ -542,17 +591,26 @@ impl DnsResolver {
                 skip_cert = cfg.skip_cert_verify,
                 "dns: encrypted upstreams configured"
             );
+        } else if cfg.encrypted_configured {
+            warn!(
+                "dns: encrypted DNS was explicitly configured but no supported upstream is usable; target queries will fail closed"
+            );
         }
         Arc::new(Self {
             cfg,
             cache: RwLock::new(HashMap::new()),
             fake: RwLock::new(FakeIpPool::new()),
             http,
+            outbound,
         })
     }
 
     pub fn config(&self) -> &DnsConfig {
         &self.cfg
+    }
+
+    fn encrypted_dns_enabled(&self) -> bool {
+        self.cfg.encrypted_configured || !self.cfg.encrypted.is_empty()
     }
 
     pub(crate) fn should_hijack(&self, destination: SocketAddr) -> bool {
@@ -851,8 +909,10 @@ impl DnsResolver {
         // Encrypted DNS first when configured
         let started = Instant::now();
         if ips.is_empty() {
-            if self.cfg.encrypted.is_empty() {
+            if !self.encrypted_dns_enabled() {
                 record_dns_step(&mut steps, trace, "encrypted", "skipped", started);
+            } else if self.cfg.encrypted.is_empty() {
+                record_dns_step(&mut steps, trace, "encrypted", "unavailable", started);
             } else {
                 let mut failed = false;
                 for upstream in &self.cfg.encrypted {
@@ -887,10 +947,13 @@ impl DnsResolver {
             record_dns_step(&mut steps, trace, "encrypted", "skipped", started);
         }
 
-        // Plain dns-server
+        // Global plain DNS is bootstrap-only once encrypted DNS is configured.
+        // A per-domain `[Host] server:` entry above remains an explicit override.
         let started = Instant::now();
         if ips.is_empty() {
-            if self.cfg.servers.is_empty() {
+            if self.encrypted_dns_enabled() {
+                record_dns_step(&mut steps, trace, "plain", "blocked-encrypted", started);
+            } else if self.cfg.servers.is_empty() {
                 record_dns_step(&mut steps, trace, "plain", "skipped", started);
             } else {
                 let mut failed = false;
@@ -926,30 +989,35 @@ impl DnsResolver {
             record_dns_step(&mut steps, trace, "plain", "skipped", started);
         }
 
-        // System
+        // The system resolver follows the same fail-closed rule. It may still
+        // bootstrap an encrypted endpoint inside `bootstrap_endpoint_ip`.
         let started = Instant::now();
         if ips.is_empty() {
-            match tokio::net::lookup_host((host.as_str(), 0)).await {
-                Ok(addresses) => {
-                    for address in addresses {
-                        let ip = address.ip();
-                        if !self.cfg.ipv6 && ip.is_ipv6() {
-                            continue;
+            if self.encrypted_dns_enabled() {
+                record_dns_step(&mut steps, trace, "system", "blocked-encrypted", started);
+            } else {
+                match tokio::net::lookup_host((host.as_str(), 0)).await {
+                    Ok(addresses) => {
+                        for address in addresses {
+                            let ip = address.ip();
+                            if !self.cfg.ipv6 && ip.is_ipv6() {
+                                continue;
+                            }
+                            ips.push(ip);
                         }
-                        ips.push(ip);
+                        if !ips.is_empty() {
+                            source = "system";
+                        }
+                        record_dns_step(
+                            &mut steps,
+                            trace,
+                            "system",
+                            if ips.is_empty() { "miss" } else { "success" },
+                            started,
+                        );
                     }
-                    if !ips.is_empty() {
-                        source = "system";
-                    }
-                    record_dns_step(
-                        &mut steps,
-                        trace,
-                        "system",
-                        if ips.is_empty() { "miss" } else { "success" },
-                        started,
-                    );
+                    Err(_) => record_dns_step(&mut steps, trace, "system", "failed", started),
                 }
-                Err(_) => record_dns_step(&mut steps, trace, "system", "failed", started),
             }
         } else {
             record_dns_step(&mut steps, trace, "system", "skipped", started);
@@ -996,6 +1064,9 @@ impl DnsResolver {
     }
 
     async fn exchange_encrypted(&self, up: &EncryptedUpstream, query: &[u8]) -> Result<Vec<u8>> {
+        if self.cfg.follow_outbound {
+            return self.exchange_encrypted_via_outbound(up, query).await;
+        }
         match up {
             EncryptedUpstream::Doh { url } => {
                 let resp = self
@@ -1031,6 +1102,275 @@ impl DnsResolver {
             }
         }
     }
+
+    async fn exchange_encrypted_via_outbound(
+        &self,
+        upstream: &EncryptedUpstream,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        let exchange = async {
+            match upstream {
+                EncryptedUpstream::Doh { url } => {
+                    let url = reqwest::Url::parse(url).context("parse DoH URL")?;
+                    let scheme = url.scheme();
+                    if !matches!(scheme, "http" | "https") {
+                        bail!("unsupported DoH URL scheme `{scheme}`");
+                    }
+                    let host = url.host_str().context("DoH URL has no host")?;
+                    let port = url.port_or_known_default().context("DoH URL has no port")?;
+                    let stream = self
+                        .dial_encrypted_endpoint(host, port, "DOH", Some(url.as_str()))
+                        .await?;
+                    doh_exchange_over_stream(stream, &url, query, self.cfg.skip_cert_verify).await
+                }
+                EncryptedUpstream::Dot { addr, sni } => {
+                    let host = if addr.ip().is_unspecified() {
+                        sni.clone()
+                    } else {
+                        addr.ip().to_string()
+                    };
+                    let port = addr.port();
+                    let stream = self
+                        .dial_encrypted_endpoint(&host, port, "TCP", None)
+                        .await?;
+                    let tls = crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+                        stream,
+                        sni,
+                        None,
+                        self.cfg.skip_cert_verify,
+                        None,
+                        &[],
+                    )
+                    .await
+                    .context("DoT handshake over outbound policy")?;
+                    dot_exchange_owned(tls, query).await
+                }
+            }
+        };
+        tokio::time::timeout(QUERY_TIMEOUT, exchange)
+            .await
+            .context("encrypted DNS outbound exchange timed out")?
+    }
+
+    async fn dial_encrypted_endpoint(
+        &self,
+        host: &str,
+        port: u16,
+        protocol: &str,
+        url: Option<&str>,
+    ) -> Result<AnyStream> {
+        let outbound = self
+            .outbound
+            .as_ref()
+            .context("encrypted DNS outbound routing is unavailable")?;
+        let resolved_ip = self.bootstrap_endpoint_ip(host, port).await;
+        let meta = RequestMeta {
+            host: host.to_string(),
+            port,
+            ip: resolved_ip,
+            protocol: Some(protocol.to_string()),
+            url: url.map(str::to_string),
+            dns_failed: resolved_ip.is_none() && host.parse::<IpAddr>().is_err(),
+            ..Default::default()
+        };
+        // Never feed this lookup back into `self`: endpoint bootstrap is the
+        // only place where traditional DNS is allowed while encrypted DNS is
+        // active, and passing the resolver here would recurse on IP rules.
+        let route = outbound
+            .router
+            .match_meta_without_resolve(&meta, Some(&outbound.geoip));
+        debug!(
+            endpoint = %host,
+            port,
+            protocol,
+            policy = %route.policy,
+            rule = %route.rule_type,
+            "encrypted DNS outbound route selected"
+        );
+        outbound
+            .engine
+            .dial_with_ip(&route.policy, host, port, resolved_ip)
+            .await
+            .with_context(|| {
+                format!(
+                    "encrypted DNS endpoint {host}:{port} via policy `{}`",
+                    route.policy
+                )
+            })
+    }
+
+    async fn bootstrap_endpoint_ip(&self, host: &str, port: u16) -> Option<IpAddr> {
+        let host = normalize_name(host);
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return (self.cfg.ipv6 || ip.is_ipv4()).then_some(ip);
+        }
+        if let Some(ips) = self.cfg.static_hosts.get(&host)
+            && let Some(ip) = first_usable_ip(ips.iter().copied(), self.cfg.ipv6)
+        {
+            return Some(ip);
+        }
+        if self.cfg.read_etc_hosts
+            && let Some(ip) = first_usable_ip(lookup_etc_hosts(&host), self.cfg.ipv6)
+        {
+            return Some(ip);
+        }
+        if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host) {
+            for server in servers {
+                if let Ok(ips) = query_udp(*server, &host, self.cfg.ipv6).await
+                    && let Some(ip) = first_usable_ip(ips, self.cfg.ipv6)
+                {
+                    return Some(ip);
+                }
+            }
+        }
+        for server in &self.cfg.servers {
+            if let Ok(ips) = query_udp(*server, &host, self.cfg.ipv6).await
+                && let Some(ip) = first_usable_ip(ips, self.cfg.ipv6)
+            {
+                return Some(ip);
+            }
+        }
+        tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .ok()
+            .and_then(|addresses| {
+                first_usable_ip(addresses.map(|address| address.ip()), self.cfg.ipv6)
+            })
+    }
+}
+
+fn first_usable_ip(ips: impl IntoIterator<Item = IpAddr>, ipv6_enabled: bool) -> Option<IpAddr> {
+    ips.into_iter()
+        .find(|address| ipv6_enabled || address.is_ipv4())
+}
+
+async fn doh_exchange_over_stream(
+    stream: AnyStream,
+    url: &reqwest::Url,
+    query: &[u8],
+    skip_cert_verify: bool,
+) -> Result<Vec<u8>> {
+    let host = url.host_str().context("DoH URL has no host")?;
+    let port = url.port_or_known_default().context("DoH URL has no port")?;
+    let (stream, protocol) = if url.scheme() == "https" {
+        wrap_doh_tls(stream, host, skip_cert_verify).await?
+    } else {
+        (stream, DohHttpProtocol::Http1)
+    };
+
+    let path = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+    let host_header = format_http_host(host, port, url.scheme());
+    let uri = match protocol {
+        DohHttpProtocol::Http1 => path,
+        DohHttpProtocol::Http2 => url.as_str().to_string(),
+    };
+    let request = Request::post(uri)
+        .header(hyper::header::HOST, host_header)
+        .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+        .header(hyper::header::ACCEPT, "application/dns-message")
+        .body(Full::new(Bytes::copy_from_slice(query)))
+        .context("build DoH request")?;
+    let response = match protocol {
+        DohHttpProtocol::Http1 => {
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .context("start DoH HTTP/1.1 connection")?;
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    debug!(%error, "DoH HTTP/1.1 connection ended with an error");
+                }
+            });
+            sender
+                .send_request(request)
+                .await
+                .context("send DoH HTTP/1.1 request")?
+        }
+        DohHttpProtocol::Http2 => {
+            let (mut sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                    .await
+                    .context("start DoH HTTP/2 connection")?;
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    debug!(%error, "DoH HTTP/2 connection ended with an error");
+                }
+            });
+            sender
+                .send_request(request)
+                .await
+                .context("send DoH HTTP/2 request")?
+        }
+    };
+    if !response.status().is_success() {
+        bail!("DoH status {}", response.status());
+    }
+    let mut body = response.into_body();
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.context("read DoH response body")?;
+        if let Some(data) = frame.data_ref() {
+            if bytes.len().saturating_add(data.len()) > MAX_DNS_MESSAGE_SIZE {
+                bail!("DoH response exceeds {MAX_DNS_MESSAGE_SIZE} bytes");
+            }
+            bytes.extend_from_slice(data);
+        }
+    }
+    Ok(bytes)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DohHttpProtocol {
+    Http1,
+    Http2,
+}
+
+async fn wrap_doh_tls(
+    stream: AnyStream,
+    host: &str,
+    skip_cert_verify: bool,
+) -> Result<(AnyStream, DohHttpProtocol)> {
+    use rustls_pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+
+    let mut config = (*build_tls_client(skip_cert_verify)?).clone();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let connector = TlsConnector::from(Arc::new(config));
+    let server_name =
+        ServerName::try_from(host.to_string()).map_err(|error| anyhow::anyhow!(error))?;
+    let tls = connector
+        .connect(server_name, stream)
+        .await
+        .with_context(|| format!("DoH TLS handshake to {host} over outbound policy"))?;
+    let protocol = match tls.get_ref().1.alpn_protocol() {
+        Some(b"h2") => DohHttpProtocol::Http2,
+        Some(b"http/1.1") | None => DohHttpProtocol::Http1,
+        Some(protocol) => bail!(
+            "DoH server negotiated unsupported ALPN `{}`",
+            String::from_utf8_lossy(protocol)
+        ),
+    };
+    Ok((AnyStream::new(tls), protocol))
+}
+
+fn format_http_host(host: &str, port: u16, scheme: &str) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if matches!((scheme, port), ("http", 80) | ("https", 443)) {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+async fn dot_exchange_owned(mut stream: AnyStream, query: &[u8]) -> Result<Vec<u8>> {
+    dot_exchange(&mut stream, query).await
 }
 
 type DotStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
@@ -1091,7 +1431,10 @@ async fn dot_connect(addr: SocketAddr, sni: &str, skip_cert: bool) -> Result<Dot
     connector.connect(name, tcp).await.context("DoT handshake")
 }
 
-async fn dot_exchange(tls: &mut DotStream, query: &[u8]) -> Result<Vec<u8>> {
+async fn dot_exchange<S>(tls: &mut S, query: &[u8]) -> Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // DNS over TLS: 2-byte length prefix
     let len = query.len() as u16;
     tls.write_all(&len.to_be_bytes()).await?;
@@ -1868,12 +2211,96 @@ fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::geoip::GeoDb;
+    use crate::runtime::group::PolicyEngine;
+    use crate::runtime::policy::PolicyTable;
+    use crate::runtime::router::Router;
+    use std::path::PathBuf;
 
     fn empty_response(query: &[u8]) -> Vec<u8> {
         let mut response = query.to_vec();
         response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
         response[6..12].fill(0);
         response
+    }
+
+    fn a_response(query: &[u8], address: Ipv4Addr) -> Vec<u8> {
+        let mut response = empty_response(query);
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[
+            0xc0, 0x0c, // question-name pointer
+            0x00, 0x01, // A
+            0x00, 0x01, // IN
+            0x00, 0x00, 0x00, 0x3c, // 60s TTL
+            0x00, 0x04,
+        ]);
+        response.extend_from_slice(&address.octets());
+        response
+    }
+
+    async fn outbound_resolver(
+        config: DnsConfig,
+        rules: &str,
+        selection: Option<(&str, &str)>,
+    ) -> Arc<DnsResolver> {
+        let profile = parse_str(
+            rules,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let router = Arc::new(Router::from_profile(&profile, PathBuf::from(".")));
+        let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+        if let Some((group, member)) = selection {
+            engine.select_member(group, member).await.unwrap();
+        }
+        DnsResolver::new_with_outbound(config, router, engine, GeoDb::empty())
+    }
+
+    async fn serve_bootstrap_query(socket: UdpSocket, expected: &str) -> String {
+        let mut request = [0u8; 512];
+        let (length, peer) = socket.recv_from(&mut request).await.unwrap();
+        let question = parse_dns_question(&request[..length]).unwrap();
+        assert_eq!(question.name, expected);
+        let response = a_response(&request[..length], Ipv4Addr::LOCALHOST);
+        socket.send_to(&response, peer).await.unwrap();
+        question.name
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let (header_end, content_length) = loop {
+            let mut chunk = [0u8; 1024];
+            let length = stream.read(&mut chunk).await.unwrap();
+            assert!(length > 0, "HTTP request closed before headers");
+            request.extend_from_slice(&chunk[..length]);
+            assert!(
+                request.len() <= 16 * 1024,
+                "HTTP request headers are too large"
+            );
+            if let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                let header_end = header_end + 4;
+                let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                break (header_end, content_length);
+            }
+        };
+        while request.len() < header_end + content_length {
+            let mut chunk = [0u8; 1024];
+            let length = stream.read(&mut chunk).await.unwrap();
+            assert!(length > 0, "HTTP request closed before body");
+            request.extend_from_slice(&chunk[..length]);
+        }
+        request[header_end..header_end + content_length].to_vec()
     }
 
     #[test]
@@ -1920,6 +2347,290 @@ mod tests {
         assert!(matches!(list[0], EncryptedUpstream::Doh { .. }));
         assert!(matches!(list[1], EncryptedUpstream::Dot { .. }));
         assert!(matches!(list[2], EncryptedUpstream::Dot { .. }));
+    }
+
+    #[test]
+    fn encrypted_off_does_not_enable_fail_closed_mode() {
+        assert!(!encrypted_dns_is_explicitly_enabled("off"));
+        assert!(!encrypted_dns_is_explicitly_enabled("  "));
+        assert!(encrypted_dns_is_explicitly_enabled("quic://dns.example"));
+    }
+
+    #[tokio::test]
+    async fn encrypted_failure_never_falls_back_to_plain_or_system_dns() {
+        let plain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let plain_address = plain.local_addr().unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_address = closed.local_addr().unwrap();
+        drop(closed);
+
+        let resolver = DnsResolver::new(DnsConfig {
+            read_etc_hosts: false,
+            servers: vec![plain_address],
+            encrypted: vec![EncryptedUpstream::Doh {
+                url: format!("http://{closed_address}/dns-query"),
+            }],
+            ..Default::default()
+        });
+        let result = resolver
+            .query_diagnostic("no-plaintext-leak.invalid", 1, false)
+            .await
+            .unwrap();
+
+        assert!(result.addresses.is_empty());
+        assert!(
+            result
+                .steps
+                .iter()
+                .any(|step| step.stage == "encrypted" && step.status == "failed")
+        );
+        for stage in ["plain", "system"] {
+            assert!(
+                result
+                    .steps
+                    .iter()
+                    .any(|step| { step.stage == stage && step.status == "blocked-encrypted" })
+            );
+        }
+        let mut packet = [0u8; 512];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), plain.recv_from(&mut packet))
+                .await
+                .is_err(),
+            "target query leaked to the configured plain DNS server"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_only_encrypted_config_never_leaks_to_plain_dns() {
+        let plain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let plain_address = plain.local_addr().unwrap();
+        let profile = parse_str(
+            &format!(
+                "[General]\ndns-server = {plain_address}\n\
+                 encrypted-dns-server = quic://dns.example/dns-query, h3://dns.example/dns-query\n"
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let general = GeneralSettings::from_profile(&profile);
+        let config = DnsConfig::from_general(&profile, &general);
+        assert!(config.encrypted_configured);
+        assert!(config.encrypted.is_empty());
+        let resolver = DnsResolver::new(config);
+
+        let result = resolver
+            .query_diagnostic("unsupported-only.invalid", 1, false)
+            .await
+            .unwrap();
+        assert!(result.addresses.is_empty());
+        assert!(
+            result
+                .steps
+                .iter()
+                .any(|step| step.stage == "encrypted" && step.status == "unavailable")
+        );
+        for stage in ["plain", "system"] {
+            assert!(
+                result
+                    .steps
+                    .iter()
+                    .any(|step| { step.stage == stage && step.status == "blocked-encrypted" })
+            );
+        }
+        let mut packet = [0u8; 512];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), plain.recv_from(&mut packet))
+                .await
+                .is_err(),
+            "unsupported encrypted transport leaked the target query to plain DNS"
+        );
+    }
+
+    #[tokio::test]
+    async fn doh_endpoint_bootstrap_is_plain_but_target_query_follows_rules() {
+        let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_address = bootstrap.local_addr().unwrap();
+        let bootstrap_task = tokio::spawn(serve_bootstrap_query(bootstrap, "doh.test"));
+
+        let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let doh_port = doh.local_addr().unwrap().port();
+        let doh_task = tokio::spawn(async move {
+            let (mut stream, _) = doh.accept().await.unwrap();
+            let query = read_http_request(&mut stream).await;
+            assert_eq!(parse_dns_question(&query).unwrap().name, "answer.test");
+            let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 19));
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(&response).await.unwrap();
+        });
+
+        let resolver = outbound_resolver(
+            DnsConfig {
+                read_etc_hosts: false,
+                servers: vec![bootstrap_address],
+                encrypted: vec![EncryptedUpstream::Doh {
+                    url: format!("http://doh.test:{doh_port}/dns-query"),
+                }],
+                follow_outbound: true,
+                ..Default::default()
+            },
+            "[Proxy Group]\nDnsRoute = select, REJECT, DIRECT\n\
+             [Rule]\nPROTOCOL,DOH,DnsRoute\nFINAL,REJECT\n",
+            Some(("DnsRoute", "DIRECT")),
+        )
+        .await;
+        let result = resolver
+            .query_diagnostic("answer.test", 1, false)
+            .await
+            .unwrap();
+
+        assert_eq!(result.source, "encrypted");
+        assert_eq!(
+            result.addresses,
+            vec!["203.0.113.19".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(bootstrap_task.await.unwrap(), "doh.test");
+        doh_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn doh_over_policy_negotiates_h2_with_an_h2_only_server() {
+        let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_address = bootstrap.local_addr().unwrap();
+        let bootstrap_task = tokio::spawn(serve_bootstrap_query(bootstrap, "doh.test"));
+
+        let certified = rcgen::generate_simple_self_signed(vec!["doh.test".into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        tls_config.alpn_protocols = vec![b"h2".to_vec()];
+
+        let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let doh_port = doh.local_addr().unwrap().port();
+        let doh_task = tokio::spawn(async move {
+            let (stream, _) = doh.accept().await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config))
+                .accept(stream)
+                .await
+                .unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            let service = hyper::service::service_fn(
+                |request: hyper::Request<hyper::body::Incoming>| async move {
+                    let query = request.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(parse_dns_question(&query).unwrap().name, "h2-answer.test");
+                    let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 20));
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(hyper::StatusCode::OK)
+                            .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                            .body(Full::new(Bytes::from(response)))
+                            .unwrap(),
+                    )
+                },
+            );
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), service)
+                .await
+                .unwrap();
+        });
+
+        let resolver = outbound_resolver(
+            DnsConfig {
+                read_etc_hosts: false,
+                servers: vec![bootstrap_address],
+                encrypted: vec![EncryptedUpstream::Doh {
+                    url: format!("https://doh.test:{doh_port}/dns-query"),
+                }],
+                follow_outbound: true,
+                skip_cert_verify: true,
+                ..Default::default()
+            },
+            "[Rule]\nPROTOCOL,DOH,DIRECT\nFINAL,REJECT\n",
+            None,
+        )
+        .await;
+        let result = resolver
+            .query_diagnostic("h2-answer.test", 1, false)
+            .await
+            .unwrap();
+
+        assert_eq!(result.source, "encrypted");
+        assert_eq!(
+            result.addresses,
+            vec!["203.0.113.20".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(bootstrap_task.await.unwrap(), "doh.test");
+        doh_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dot_endpoint_uses_tcp_rule_without_recursive_dns_fallback() {
+        let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_address = bootstrap.local_addr().unwrap();
+        let bootstrap_task = tokio::spawn(serve_bootstrap_query(bootstrap, "dot.test"));
+
+        let dot = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dot_port = dot.local_addr().unwrap().port();
+        let dot_task = tokio::spawn(async move {
+            let (mut stream, _) = dot.accept().await.unwrap();
+            let mut first = [0u8; 1];
+            stream.read_exact(&mut first).await.unwrap();
+            stream.write_all(b"not tls").await.unwrap();
+            first[0]
+        });
+
+        let resolver = outbound_resolver(
+            DnsConfig {
+                read_etc_hosts: false,
+                servers: vec![bootstrap_address],
+                encrypted: vec![EncryptedUpstream::Dot {
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), dot_port),
+                    sni: "dot.test".into(),
+                }],
+                follow_outbound: true,
+                skip_cert_verify: true,
+                ..Default::default()
+            },
+            "[Rule]\nPROTOCOL,TCP,DIRECT\nFINAL,REJECT\n",
+            None,
+        )
+        .await;
+        let result = resolver
+            .query_diagnostic("dot-answer.test", 1, false)
+            .await
+            .unwrap();
+
+        assert!(result.addresses.is_empty());
+        assert_eq!(bootstrap_task.await.unwrap(), "dot.test");
+        assert_eq!(dot_task.await.unwrap(), 22, "expected a TLS ClientHello");
+        for stage in ["plain", "system"] {
+            assert!(
+                result
+                    .steps
+                    .iter()
+                    .any(|step| { step.stage == stage && step.status == "blocked-encrypted" })
+            );
+        }
     }
 
     #[test]
@@ -2356,6 +3067,7 @@ mod tests {
         assert!(g.encrypted_dns_skip_cert_verify);
         let cfg = DnsConfig::from_general(&p, &g);
         assert_eq!(cfg.encrypted.len(), 2);
+        assert!(cfg.encrypted_configured);
         assert!(cfg.skip_cert_verify);
         assert_eq!(cfg.hijack_binds.len(), 1);
         assert_eq!(cfg.hijack_binds[0].port(), 5353);

@@ -1234,6 +1234,18 @@ impl Router {
         self.match_detail_async(&mut meta, dns, geoip).await
     }
 
+    /// Match using only metadata that the caller already resolved.
+    ///
+    /// Encrypted-DNS endpoint routing uses this entry point after its isolated
+    /// bootstrap lookup so an IP rule cannot recurse into encrypted DNS again.
+    pub(crate) fn match_meta_without_resolve(
+        &self,
+        meta: &RequestMeta,
+        geoip: Option<&GeoDb>,
+    ) -> MatchDetail {
+        self.match_detail(meta, geoip)
+    }
+
     fn match_detail(&self, meta: &RequestMeta, geoip: Option<&GeoDb>) -> MatchDetail {
         let host_cmp = normalize_host(&meta.host);
         let ip = meta.ip.or_else(|| host_cmp.parse().ok());
