@@ -25,6 +25,8 @@ use tracing::{debug, info};
 #[derive(Debug, Clone)]
 pub struct Router {
     rules: Vec<CompiledMatchRule>,
+    /// Sorted indices of rules whose result can vary by destination address.
+    address_dependent_rules: Vec<usize>,
     /// Named scripts from `[Script]` (name → body) for SCRIPT rules.
     scripts: HashMap<String, String>,
 }
@@ -842,6 +844,16 @@ struct MatchCtx<'a> {
 }
 
 impl MatchCtx<'_> {
+    fn with_ip(&self, ip: IpAddr) -> MatchCtx<'_> {
+        MatchCtx {
+            meta: self.meta,
+            geoip: self.geoip,
+            scripts: self.scripts,
+            ip: Some(ip),
+            host: self.host,
+        }
+    }
+
     fn cond(&self, c: &MatchCond) -> bool {
         let host = self.host;
         match c {
@@ -879,12 +891,11 @@ impl MatchCtx<'_> {
                 .map(|ua| glob_match(pattern, ua))
                 .unwrap_or(false),
             MatchCond::UrlRegex { re, .. } => {
-                let url = self
-                    .meta
-                    .url
-                    .clone()
-                    .unwrap_or_else(|| format!("{}:{}", self.meta.host, self.meta.port));
-                re.is_match(&url)
+                if let Some(url) = self.meta.url.as_deref() {
+                    re.is_match(url)
+                } else {
+                    re.is_match(&format!("{}:{}", self.meta.host, self.meta.port))
+                }
             }
             MatchCond::ProcessName { pattern } => self
                 .meta
@@ -952,12 +963,11 @@ impl MatchCtx<'_> {
                 .map(|ua| glob_match(pattern, ua))
                 .unwrap_or(false),
             MatchRule::UrlRegex { re, .. } => {
-                let url = self
-                    .meta
-                    .url
-                    .clone()
-                    .unwrap_or_else(|| format!("{}:{}", self.meta.host, self.meta.port));
-                re.is_match(&url)
+                if let Some(url) = self.meta.url.as_deref() {
+                    re.is_match(url)
+                } else {
+                    re.is_match(&format!("{}:{}", self.meta.host, self.meta.port))
+                }
             }
             MatchRule::ProcessName { pattern, .. } => self
                 .meta
@@ -1029,6 +1039,54 @@ fn cond_need_resolve(c: &MatchCond) -> bool {
         MatchCond::And { children } | MatchCond::Or { children } => conds_need_resolve(children),
         MatchCond::Not { child } => cond_need_resolve(child),
         _ => false,
+    }
+}
+
+fn rule_depends_on_destination_ip(rule: &MatchRule) -> bool {
+    match rule {
+        MatchRule::IpCidr { .. } | MatchRule::GeoIp { .. } | MatchRule::IpAsn { .. } => true,
+        MatchRule::And { children, .. } | MatchRule::Or { children, .. } => {
+            children.iter().any(cond_depends_on_destination_ip)
+        }
+        MatchRule::Not { child, .. } => cond_depends_on_destination_ip(child),
+        _ => false,
+    }
+}
+
+fn cond_depends_on_destination_ip(cond: &MatchCond) -> bool {
+    match cond {
+        MatchCond::IpCidr { .. } | MatchCond::GeoIp { .. } | MatchCond::IpAsn { .. } => true,
+        MatchCond::And { children } | MatchCond::Or { children } => {
+            children.iter().any(cond_depends_on_destination_ip)
+        }
+        MatchCond::Not { child } => cond_depends_on_destination_ip(child),
+        _ => false,
+    }
+}
+
+fn rule_policy(rule: &MatchRule) -> Option<&str> {
+    match rule {
+        MatchRule::Domain { policy, .. }
+        | MatchRule::DomainSuffix { policy, .. }
+        | MatchRule::DomainKeyword { policy, .. }
+        | MatchRule::IpCidr { policy, .. }
+        | MatchRule::GeoIp { policy, .. }
+        | MatchRule::IpAsn { policy, .. }
+        | MatchRule::UserAgent { policy, .. }
+        | MatchRule::UrlRegex { policy, .. }
+        | MatchRule::ProcessName { policy, .. }
+        | MatchRule::ProcessPath { policy, .. }
+        | MatchRule::SrcIp { policy, .. }
+        | MatchRule::InPort { policy, .. }
+        | MatchRule::DestPort { policy, .. }
+        | MatchRule::Protocol { policy, .. }
+        | MatchRule::Subnet { policy, .. }
+        | MatchRule::Script { policy, .. }
+        | MatchRule::And { policy, .. }
+        | MatchRule::Or { policy, .. }
+        | MatchRule::Not { policy, .. }
+        | MatchRule::Final { policy, .. } => Some(policy),
+        MatchRule::Skip => None,
     }
 }
 
@@ -1171,7 +1229,7 @@ impl Router {
 
     fn from_expand_report(report: crate::profile::ExpandReport, profile: &Profile) -> Self {
         let scripts = collect_scripts(profile);
-        let rules = report
+        let rules: Vec<_> = report
             .rules
             .into_iter()
             .map(|ExpandedRule { rule, .. }| CompiledMatchRule {
@@ -1179,7 +1237,18 @@ impl Router {
                 matcher: compile_rule(&rule),
             })
             .collect();
-        Self { rules, scripts }
+        let address_dependent_rules = rules
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, compiled)| {
+                rule_depends_on_destination_ip(&compiled.matcher).then_some(idx)
+            })
+            .collect();
+        Self {
+            rules,
+            address_dependent_rules,
+            scripts,
+        }
     }
 
     pub fn rule_count(&self) -> usize {
@@ -1209,9 +1278,11 @@ impl Router {
         // Resolve lazily: only when a rule that needs a resolved IP is reached
         // and no earlier rule matched, so domain-rule hits skip DNS entirely.
         let mut resolve_attempted = meta.ip.is_some();
+        let mut resolution_start_idx = 0;
         for (idx, compiled) in self.rules.iter().enumerate() {
             if !resolve_attempted && rule_needs_resolve(&compiled.matcher) {
                 resolve_attempted = true;
+                resolution_start_idx = idx;
                 if let Some(dns) = dns {
                     let addresses = dns.resolve(&host_cmp).await;
                     meta.ip = addresses.first().copied();
@@ -1229,11 +1300,25 @@ impl Router {
                 host: &host_cmp,
             };
             if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
-                return self.retain_compatible_addresses(meta, geoip, detail, resolved_addresses);
+                return self.retain_compatible_addresses(
+                    meta,
+                    geoip,
+                    &host_cmp,
+                    resolution_start_idx,
+                    detail,
+                    resolved_addresses,
+                );
             }
         }
         let detail = Self::default_detail(meta.ip, resolved_addresses.clone());
-        self.retain_compatible_addresses(meta, geoip, detail, resolved_addresses)
+        self.retain_compatible_addresses(
+            meta,
+            geoip,
+            &host_cmp,
+            resolution_start_idx,
+            detail,
+            resolved_addresses,
+        )
     }
 
     /// Full match with pre-built meta (preferred by inbound).
@@ -1291,29 +1376,7 @@ impl Router {
         if !ctx.rule(rule) {
             return None;
         }
-        let policy = match rule {
-            MatchRule::Domain { policy, .. }
-            | MatchRule::DomainSuffix { policy, .. }
-            | MatchRule::DomainKeyword { policy, .. }
-            | MatchRule::IpCidr { policy, .. }
-            | MatchRule::GeoIp { policy, .. }
-            | MatchRule::IpAsn { policy, .. }
-            | MatchRule::UserAgent { policy, .. }
-            | MatchRule::UrlRegex { policy, .. }
-            | MatchRule::ProcessName { policy, .. }
-            | MatchRule::ProcessPath { policy, .. }
-            | MatchRule::SrcIp { policy, .. }
-            | MatchRule::InPort { policy, .. }
-            | MatchRule::DestPort { policy, .. }
-            | MatchRule::Protocol { policy, .. }
-            | MatchRule::Subnet { policy, .. }
-            | MatchRule::Script { policy, .. }
-            | MatchRule::And { policy, .. }
-            | MatchRule::Or { policy, .. }
-            | MatchRule::Not { policy, .. }
-            | MatchRule::Final { policy, .. } => policy.clone(),
-            MatchRule::Skip => return None,
-        };
+        let policy = rule_policy(rule)?.to_owned();
         Some(MatchDetail {
             policy,
             rule_index: Some(idx),
@@ -1339,6 +1402,8 @@ impl Router {
         &self,
         meta: &RequestMeta,
         geoip: Option<&GeoDb>,
+        host: &str,
+        resolution_start_idx: usize,
         mut detail: MatchDetail,
         resolved_addresses: ResolvedAddresses,
     ) -> MatchDetail {
@@ -1351,17 +1416,83 @@ impl Router {
             return detail;
         }
 
-        // An IP rule can choose a different policy for another address in the
-        // same DNS response. Only candidates whose complete route resolves to
-        // the selected policy may race at the DIRECT leaf.
-        let compatible = addresses.iter().copied().filter(|address| {
-            let mut candidate = meta.clone();
-            candidate.ip = Some(*address);
-            self.match_detail(&candidate, geoip).policy == detail.policy
-        });
+        let ctx = MatchCtx {
+            meta,
+            geoip,
+            scripts: &self.scripts,
+            ip: meta.ip,
+            host,
+        };
+        let plan = self.address_compatibility_plan(&ctx, resolution_start_idx);
+
+        // The first address produced the selected detail and is therefore
+        // compatible by construction. For the rest, only destination-IP rules
+        // before the first matching address-invariant rule can change policy.
+        let compatible =
+            std::iter::once(addresses[0]).chain(addresses[1..].iter().copied().filter(|address| {
+                let candidate_ctx = ctx.with_ip(*address);
+                self.match_policy_borrowed(
+                    &candidate_ctx,
+                    plan.dependent_rule_indices.iter().copied(),
+                    plan.fallback_policy,
+                ) == detail.policy
+            }));
         detail.resolved_addresses = ResolvedAddresses::resolved(compatible);
         detail
     }
+
+    fn address_compatibility_plan<'a>(
+        &'a self,
+        ctx: &MatchCtx<'_>,
+        start_idx: usize,
+    ) -> AddressCompatibilityPlan<'a> {
+        let invariant_match = self.rules[start_idx..]
+            .iter()
+            .enumerate()
+            .find(|(_, compiled)| {
+                !rule_depends_on_destination_ip(&compiled.matcher) && ctx.rule(&compiled.matcher)
+            });
+        let (cutoff_idx, fallback_policy) =
+            invariant_match.map_or((self.rules.len(), "DIRECT"), |(relative_idx, compiled)| {
+                (
+                    start_idx + relative_idx,
+                    rule_policy(&compiled.matcher).expect("a matching rule has a policy"),
+                )
+            });
+
+        let dependent_start = self
+            .address_dependent_rules
+            .partition_point(|idx| *idx < start_idx);
+        let dependent_end = self
+            .address_dependent_rules
+            .partition_point(|idx| *idx < cutoff_idx);
+        AddressCompatibilityPlan {
+            dependent_rule_indices: &self.address_dependent_rules[dependent_start..dependent_end],
+            fallback_policy,
+        }
+    }
+
+    /// Match only the supplied rules and return a policy borrowed from the
+    /// compiled router, avoiding request metadata and match-detail allocation.
+    fn match_policy_borrowed<'a>(
+        &'a self,
+        ctx: &MatchCtx<'_>,
+        rule_indices: impl IntoIterator<Item = usize>,
+        fallback_policy: &'a str,
+    ) -> &'a str {
+        for idx in rule_indices {
+            let rule = &self.rules[idx].matcher;
+            if ctx.rule(rule) {
+                return rule_policy(rule).expect("a matching rule has a policy");
+            }
+        }
+        fallback_policy
+    }
+}
+
+struct AddressCompatibilityPlan<'a> {
+    dependent_rule_indices: &'a [usize],
+    fallback_policy: &'a str,
 }
 
 #[cfg(test)]
@@ -1542,6 +1673,125 @@ FINAL,DIRECT
             detail.resolved_addresses.addresses(),
             Some(["10.0.0.1".parse().unwrap()].as_slice())
         );
+    }
+
+    #[tokio::test]
+    async fn compatibility_scan_does_not_revisit_no_resolve_rules() {
+        let mut config = crate::runtime::dns::DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "mixed.example".into(),
+            vec!["10.0.0.1".parse().unwrap(), "192.0.2.1".parse().unwrap()],
+        );
+        let dns = DnsResolver::new(config);
+        let detail = router(
+            "[Rule]\nIP-CIDR,192.0.2.0/24,DIRECT,no-resolve\n\
+             IP-CIDR,10.0.0.0/8,DIRECT\nFINAL,PROXY\n",
+        )
+        .match_meta_async(
+            RequestMeta {
+                host: "mixed.example".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+
+        assert_eq!(detail.policy, "DIRECT");
+        assert_eq!(detail.rule_index, Some(1));
+        assert_eq!(
+            detail.resolved_addresses.addresses(),
+            Some(["10.0.0.1".parse().unwrap()].as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn compatibility_scan_always_retains_the_selected_first_address() {
+        let mut config = crate::runtime::dns::DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "first.example".into(),
+            vec!["10.0.0.1".parse().unwrap(), "192.0.2.1".parse().unwrap()],
+        );
+        let dns = DnsResolver::new(config);
+        let detail = router(
+            "[Rule]\nIP-CIDR,10.0.0.0/8,PROXY,no-resolve\n\
+             IP-CIDR,10.0.0.0/8,DIRECT\nFINAL,PROXY\n",
+        )
+        .match_meta_async(
+            RequestMeta {
+                host: "first.example".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+
+        assert_eq!(detail.policy, "DIRECT");
+        assert_eq!(detail.rule_index, Some(1));
+        assert_eq!(
+            detail.resolved_addresses.addresses(),
+            Some(["10.0.0.1".parse().unwrap()].as_slice())
+        );
+    }
+
+    #[test]
+    fn compatibility_plan_bounds_borrowed_policy_rule_evaluations() {
+        let r = router(
+            r#"[Rule]
+URL-REGEX,^http://,URL_MISS
+IP-CIDR,10.0.0.0/8,PRE_RESOLVE,no-resolve
+IP-CIDR,192.0.2.0/24,RESOLVED
+DEST-PORT,80,PORT_MISS
+AND,((DOMAIN,scan.example),(IP-CIDR,10.0.0.0/8)),AND_MISS
+OR,((DOMAIN,nope.example),(IP-CIDR,10.0.0.0/8)),OR_MISS
+NOT,((IP-CIDR,0.0.0.0/0)),NOT_MISS
+DOMAIN,scan.example,FALLBACK
+IP-CIDR,203.0.113.0/24,AFTER_CUTOFF
+FINAL,DIRECT
+"#,
+        );
+        let meta = RequestMeta {
+            host: "scan.example".into(),
+            port: 443,
+            ip: Some("203.0.113.1".parse().unwrap()),
+            url: Some("https://scan.example/path".into()),
+            ..Default::default()
+        };
+        let host = normalize_host(&meta.host);
+        let ctx = MatchCtx {
+            meta: &meta,
+            geoip: None,
+            scripts: &r.scripts,
+            ip: meta.ip,
+            host: &host,
+        };
+        let plan = r.address_compatibility_plan(&ctx, 2);
+
+        // Index 1 is before resolution, index 8 is after the invariant cutoff,
+        // and AND/OR/NOT remain dependent when any child uses destination IP.
+        assert_eq!(plan.dependent_rule_indices, &[2, 4, 5, 6]);
+        assert_eq!(plan.fallback_policy, "FALLBACK");
+
+        let mut evaluations = 0;
+        let policy = r.match_policy_borrowed(
+            &ctx,
+            plan.dependent_rule_indices
+                .iter()
+                .copied()
+                .inspect(|_| evaluations += 1),
+            plan.fallback_policy,
+        );
+        assert_eq!(policy, "FALLBACK");
+        assert_eq!(evaluations, 4);
     }
 
     #[tokio::test]
