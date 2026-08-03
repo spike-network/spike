@@ -77,6 +77,7 @@ where
                     "socks5",
                 )
                 .await;
+            ctx.activity.bind(connection.activity_marker());
             let cid = connection.id();
             record_data_plane_route(cid, &engine, &route);
             info!(%peer, %host, port, %policy_name, id = cid, "SOCKS5 CONNECT");

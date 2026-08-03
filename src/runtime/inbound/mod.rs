@@ -11,6 +11,7 @@ use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::{RequestMeta, Router};
+use crate::runtime::stats::ConnectionActivityMarker;
 use anyhow::{Result, bail};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -107,16 +108,31 @@ pub(crate) struct InboundCtx {
 #[derive(Clone)]
 pub(crate) struct ConnectionActivity {
     sender: watch::Sender<Instant>,
+    connection_marker: Arc<std::sync::OnceLock<ConnectionActivityMarker>>,
 }
 
 impl ConnectionActivity {
     pub(crate) fn channel() -> (Self, watch::Receiver<Instant>) {
         let (sender, receiver) = watch::channel(Instant::now());
-        (Self { sender }, receiver)
+        (
+            Self {
+                sender,
+                connection_marker: Arc::new(std::sync::OnceLock::new()),
+            },
+            receiver,
+        )
+    }
+
+    pub(crate) fn bind(&self, marker: ConnectionActivityMarker) {
+        marker.mark();
+        let _ = self.connection_marker.set(marker);
     }
 
     pub(crate) fn mark(&self) {
         self.sender.send_replace(Instant::now());
+        if let Some(marker) = self.connection_marker.get() {
+            marker.mark();
+        }
     }
 }
 

@@ -256,4 +256,59 @@ fn unix_signals_reload_or_shutdown_as_documented() {
     );
     drop(tunnel);
     drop(upstream);
+
+    let forced_port = reserve_port();
+    let mut forced_runtime = start_runtime(forced_port, &["--shutdown-deadline", "30"]);
+    wait_for_listener(&mut forced_runtime, forced_port);
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let tunnel = open_connect_tunnel(forced_port, upstream_port);
+    let (upstream, _) = upstream_listener.accept().unwrap();
+
+    send_signal(&forced_runtime.child, "INT");
+    wait_for_listener_to_close(forced_port);
+    assert!(
+        forced_runtime.child.try_wait().unwrap().is_none(),
+        "first SIGINT did not allow the recently active tunnel to drain"
+    );
+    let forced_at = Instant::now();
+    send_signal(&forced_runtime.child, "INT");
+    let status = wait_for_exit(&mut forced_runtime.child);
+    assert!(status.success(), "forced SIGINT exit failed: {status}");
+    assert!(
+        forced_at.elapsed() < Duration::from_secs(1),
+        "second SIGINT did not force an immediate exit"
+    );
+    let logs = forced_runtime.read_logs();
+    assert!(
+        logs.contains("forced=true"),
+        "missing forced shutdown log:\n{logs}"
+    );
+    drop(tunnel);
+    drop(upstream);
+
+    let idle_port = reserve_port();
+    let mut idle_runtime = start_runtime(idle_port, &[]);
+    wait_for_listener(&mut idle_runtime, idle_port);
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let tunnel = open_connect_tunnel(idle_port, upstream_port);
+    let (upstream, _) = upstream_listener.accept().unwrap();
+    thread::sleep(Duration::from_millis(1_100));
+
+    let idle_shutdown_at = Instant::now();
+    send_signal(&idle_runtime.child, "TERM");
+    let status = wait_for_exit(&mut idle_runtime.child);
+    assert!(status.success(), "idle shutdown exit failed: {status}");
+    assert!(
+        idle_shutdown_at.elapsed() < Duration::from_secs(1),
+        "idle connection was not cancelled before the SIGTERM deadline"
+    );
+    let logs = idle_runtime.read_logs();
+    assert!(
+        logs.contains("cancelled_idle=1"),
+        "missing idle cancellation log:\n{logs}"
+    );
+    drop(tunnel);
+    drop(upstream);
 }

@@ -19,6 +19,7 @@ use crate::runtime::{
 };
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -81,6 +82,32 @@ struct TproxyAcceptedConnection {
 struct DrainStats {
     drained: usize,
     aborted: usize,
+    forced_by: Option<ShutdownSignal>,
+}
+
+const INTERACTIVE_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
+const SHUTDOWN_IDLE_THRESHOLD: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownSignal {
+    Sigint,
+    Sigterm,
+}
+
+impl ShutdownSignal {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sigint => "SIGINT",
+            Self::Sigterm => "SIGTERM",
+        }
+    }
+
+    fn grace_period(self, configured: Duration) -> Duration {
+        match self {
+            Self::Sigint => configured.min(INTERACTIVE_SHUTDOWN_DEADLINE),
+            Self::Sigterm => configured,
+        }
+    }
 }
 
 struct LinuxRouteCleanup {
@@ -575,11 +602,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     drop(tproxy_accepted_tx);
 
     let mut connection_tasks = JoinSet::new();
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
+    let mut shutdown_signals = ShutdownSignals::new()?;
     let signal = loop {
         tokio::select! {
-            result = &mut shutdown => break result?,
+            result = shutdown_signals.recv() => break result?,
             accepted = receive_explicit_connection(&mut accepted_rx, explicit_listeners_enabled) => {
                 let Some(accepted) = accepted else {
                     anyhow::bail!("all data listeners stopped unexpectedly");
@@ -626,7 +652,13 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         }
     };
 
-    info!(signal, "shutdown signal received; stopping listeners");
+    let signal_name = signal.as_str();
+    let shutdown_grace = signal.grace_period(opts.limits.shutdown_deadline);
+    info!(
+        signal = signal_name,
+        grace_seconds = shutdown_grace.as_secs_f64(),
+        "shutdown signal received; stopping listeners"
+    );
     let route_rollback = linux_route_cleanup.rollback();
     // Remove capture hooks before closing transparent listeners so new flows
     // are never diverted to a port that Spike no longer accepts.
@@ -676,13 +708,33 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
 
     let active = connection_tasks.len();
-    let stats = drain_connection_tasks(&mut connection_tasks, opts.limits.shutdown_deadline).await;
+    let connections = conn_log
+        .cancel_idle_for_shutdown(SHUTDOWN_IDLE_THRESHOLD)
+        .await;
     info!(
-        signal,
+        signal = signal_name,
+        live = connections.live,
+        idle = connections.idle,
+        recently_active = connections.recently_active,
+        untracked = active.saturating_sub(connections.live),
+        cancelled_idle = connections.cancelled_idle,
+        idle_threshold_ms = SHUTDOWN_IDLE_THRESHOLD.as_millis(),
+        "shutdown connection classes"
+    );
+    let stats = drain_connection_tasks(
+        &mut connection_tasks,
+        shutdown_grace,
+        shutdown_signals.recv(),
+    )
+    .await?;
+    info!(
+        signal = signal_name,
         active,
         drained = stats.drained,
         aborted = stats.aborted,
-        deadline_seconds = opts.limits.shutdown_deadline.as_secs(),
+        forced = stats.forced_by.is_some(),
+        forced_by = stats.forced_by.map(ShutdownSignal::as_str),
+        deadline_seconds = shutdown_grace.as_secs_f64(),
         "shutdown connection drain complete"
     );
     if let Some(runtime) = tun_udp_runtime {
@@ -984,6 +1036,7 @@ where
     };
     let route = inbound::resolve_policy_meta(&general, &router, &dns, &geoip, meta).await;
     let policy_name = route.policy.clone();
+    let (activity, activity_receiver) = inbound::ConnectionActivity::channel();
     let mut connection = conn_log
         .start(
             source.to_string(),
@@ -993,6 +1046,7 @@ where
             kind,
         )
         .await;
+    activity.bind(connection.activity_marker());
     let connection_id = connection.id();
     inbound::record_data_plane_route(connection_id, &engine, &route);
     info!(
@@ -1014,7 +1068,6 @@ where
     let result = connection
         .run(async {
             let remote = engine.dial(&policy_name, &host, destination.port()).await?;
-            let (activity, activity_receiver) = inbound::ConnectionActivity::channel();
             let client = inbound::ActivityStream::new(client, activity.clone());
             let remote = inbound::ActivityStream::new(remote, activity);
             inbound::enforce_idle_timeout(
@@ -1095,14 +1148,34 @@ fn log_connection_result(result: std::result::Result<(), tokio::task::JoinError>
     }
 }
 
-async fn drain_connection_tasks(tasks: &mut JoinSet<()>, deadline: Duration) -> DrainStats {
+async fn drain_connection_tasks<F>(
+    tasks: &mut JoinSet<()>,
+    deadline: Duration,
+    force_shutdown: F,
+) -> Result<DrainStats>
+where
+    F: Future<Output = Result<ShutdownSignal>>,
+{
     let tracked = tasks.len();
     let deadline = tokio::time::Instant::now() + deadline;
+    let deadline_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(deadline_sleep);
+    tokio::pin!(force_shutdown);
+    let mut forced_by = None;
     while !tasks.is_empty() {
-        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
-            Ok(Some(result)) => log_connection_result(result),
-            Ok(None) => break,
-            Err(_) => break,
+        tokio::select! {
+            biased;
+            signal = &mut force_shutdown => {
+                forced_by = Some(signal?);
+                break;
+            }
+            result = tasks.join_next() => {
+                match result {
+                    Some(result) => log_connection_result(result),
+                    None => break,
+                }
+            }
+            _ = &mut deadline_sleep => break,
         }
     }
 
@@ -1112,32 +1185,59 @@ async fn drain_connection_tasks(tasks: &mut JoinSet<()>, deadline: Duration) -> 
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
-    DrainStats { drained, aborted }
+    Ok(DrainStats {
+        drained,
+        aborted,
+        forced_by,
+    })
 }
 
 #[cfg(unix)]
-async fn shutdown_signal() -> Result<&'static str> {
-    use tokio::signal::unix::{SignalKind, signal};
+struct ShutdownSignals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
 
-    let mut terminate = signal(SignalKind::terminate()).context("register SIGTERM handler")?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => {
-            result.context("listen for SIGINT")?;
-            Ok("SIGINT")
-        }
-        received = terminate.recv() => {
-            received.context("SIGTERM signal stream closed")?;
-            Ok("SIGTERM")
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn new() -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt()).context("register SIGINT handler")?,
+            terminate: signal(SignalKind::terminate()).context("register SIGTERM handler")?,
+        })
+    }
+
+    async fn recv(&mut self) -> Result<ShutdownSignal> {
+        tokio::select! {
+            received = self.interrupt.recv() => {
+                received.context("SIGINT signal stream closed")?;
+                Ok(ShutdownSignal::Sigint)
+            }
+            received = self.terminate.recv() => {
+                received.context("SIGTERM signal stream closed")?;
+                Ok(ShutdownSignal::Sigterm)
+            }
         }
     }
 }
 
 #[cfg(not(unix))]
-async fn shutdown_signal() -> Result<&'static str> {
-    tokio::signal::ctrl_c()
-        .await
-        .context("listen for shutdown signal")?;
-    Ok("SIGINT")
+struct ShutdownSignals;
+
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    fn new() -> Result<Self> {
+        Ok(Self)
+    }
+
+    async fn recv(&mut self) -> Result<ShutdownSignal> {
+        tokio::signal::ctrl_c()
+            .await
+            .context("listen for shutdown signal")?;
+        Ok(ShutdownSignal::Sigint)
+    }
 }
 
 fn warn_signal(e: std::io::Error) {
@@ -1212,13 +1312,17 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         });
 
-        let stats = drain_connection_tasks(&mut tasks, Duration::from_secs(1)).await;
+        let stats =
+            drain_connection_tasks(&mut tasks, Duration::from_secs(1), std::future::pending())
+                .await
+                .unwrap();
 
         assert_eq!(
             stats,
             DrainStats {
                 drained: 2,
-                aborted: 0
+                aborted: 0,
+                forced_by: None,
             }
         );
         assert!(tasks.is_empty());
@@ -1237,16 +1341,48 @@ mod tests {
         });
         started_rx.await.unwrap();
 
-        let stats = drain_connection_tasks(&mut tasks, Duration::from_millis(10)).await;
+        let stats = drain_connection_tasks(
+            &mut tasks,
+            Duration::from_millis(10),
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             stats,
             DrainStats {
                 drained: 0,
-                aborted: 1
+                aborted: 1,
+                forced_by: None,
             }
         );
         assert!(tasks.is_empty());
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn second_signal_aborts_connections_before_deadline() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(std::future::pending::<()>());
+        let (force_tx, force_rx) = tokio::sync::oneshot::channel();
+        force_tx.send(()).unwrap();
+
+        let stats = drain_connection_tasks(&mut tasks, Duration::from_secs(30), async move {
+            force_rx.await.unwrap();
+            Ok(ShutdownSignal::Sigint)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            stats,
+            DrainStats {
+                drained: 0,
+                aborted: 1,
+                forced_by: Some(ShutdownSignal::Sigint),
+            }
+        );
+        assert!(tasks.is_empty());
     }
 }

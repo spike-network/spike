@@ -99,6 +99,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 "connect",
             )
             .await;
+        ctx.activity.bind(connection.activity_marker());
         let cid = connection.id();
         record_data_plane_route(cid, &engine, &route);
         info!(%peer, %host, port, %policy_name, id = cid, "HTTP CONNECT");
@@ -197,6 +198,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             "http",
         )
         .await;
+    ctx.activity.bind(connection.activity_marker());
     let cid = connection.id();
     record_data_plane_route(cid, &engine, &route);
     info!(%peer, %method, %host, port, %policy_name, id = cid, "HTTP request");

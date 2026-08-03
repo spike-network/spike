@@ -468,6 +468,7 @@ pub(crate) async fn open_udp_session(
         .start(log.peer, log.host, log.port, policy.clone(), log.kind)
         .await;
     let cid = connection.id();
+    let activity = connection.activity_marker();
     let span = tracing::error_span!(
         "data_plane",
         connection = cid,
@@ -488,10 +489,12 @@ pub(crate) async fn open_udp_session(
                             let Some((host, port, payload)) = message else {
                                 break;
                             };
+                            activity.mark();
                             datagram.send(host, port, payload).await?;
                         }
                         reply = datagram.recv() => {
                             let (host, port, payload) = reply?;
+                            activity.mark();
                             reply_sink.send(&host, port, &payload).await?;
                         }
                         _ = tokio::time::sleep(idle_timeout) => {

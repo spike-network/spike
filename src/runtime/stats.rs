@@ -5,16 +5,59 @@ use crate::runtime::events::RuntimeEventLog;
 use anyhow::{Result, bail};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, watch};
 
 pub(crate) const CONNECTION_KILLED_ERROR: &str = "connection killed by control API";
+pub(crate) const CONNECTION_SHUTDOWN_ERROR: &str = "connection closed during shutdown";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ConnectionCancellation {
+    #[default]
+    None,
+    Control,
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectionActivityMarker {
+    last_activity_millis: Arc<AtomicU64>,
+}
+
+impl ConnectionActivityMarker {
+    fn new() -> Self {
+        Self {
+            last_activity_millis: Arc::new(AtomicU64::new(monotonic_millis())),
+        }
+    }
+
+    pub(crate) fn mark(&self) {
+        self.last_activity_millis
+            .store(monotonic_millis(), Ordering::Relaxed);
+    }
+
+    fn idle_for(&self) -> Duration {
+        Duration::from_millis(
+            monotonic_millis().saturating_sub(self.last_activity_millis.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+fn monotonic_millis() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
 
 pub(crate) struct TrackedConnection {
     id: u64,
-    cancellation: watch::Receiver<bool>,
+    cancellation: watch::Receiver<ConnectionCancellation>,
+    activity: ConnectionActivityMarker,
 }
 
 impl TrackedConnection {
@@ -23,7 +66,11 @@ impl TrackedConnection {
     }
 
     pub(crate) fn kill_requested(&self) -> bool {
-        *self.cancellation.borrow()
+        *self.cancellation.borrow() != ConnectionCancellation::None
+    }
+
+    pub(crate) fn activity_marker(&self) -> ConnectionActivityMarker {
+        self.activity.clone()
     }
 
     pub(crate) async fn run<F, T>(&mut self, operation: F) -> Result<T>
@@ -32,17 +79,24 @@ impl TrackedConnection {
     {
         tokio::select! {
             result = operation => result,
-            _ = wait_for_cancellation(&mut self.cancellation) => {
-                bail!(CONNECTION_KILLED_ERROR)
+            reason = wait_for_cancellation(&mut self.cancellation) => {
+                match reason {
+                    ConnectionCancellation::Control => bail!(CONNECTION_KILLED_ERROR),
+                    ConnectionCancellation::Shutdown => bail!(CONNECTION_SHUTDOWN_ERROR),
+                    ConnectionCancellation::None => unreachable!("cancellation wait returned none"),
+                }
             }
         }
     }
 }
 
-async fn wait_for_cancellation(cancellation: &mut watch::Receiver<bool>) {
+async fn wait_for_cancellation(
+    cancellation: &mut watch::Receiver<ConnectionCancellation>,
+) -> ConnectionCancellation {
     loop {
-        if *cancellation.borrow_and_update() {
-            return;
+        let reason = *cancellation.borrow_and_update();
+        if reason != ConnectionCancellation::None {
+            return reason;
         }
         if cancellation.changed().await.is_err() {
             std::future::pending::<()>().await;
@@ -60,8 +114,9 @@ struct LiveConn {
     kind: String,
     started: Instant,
     started_unix_ms: u128,
-    cancellation: watch::Sender<bool>,
-    kill_requested: bool,
+    cancellation: watch::Sender<ConnectionCancellation>,
+    cancellation_reason: ConnectionCancellation,
+    activity: ConnectionActivityMarker,
 }
 
 #[derive(Debug, Default)]
@@ -91,6 +146,14 @@ pub(crate) enum KillConnectionStatus {
     Requested,
     AlreadyRequested,
     NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShutdownConnectionSnapshot {
+    pub(crate) live: usize,
+    pub(crate) idle: usize,
+    pub(crate) recently_active: usize,
+    pub(crate) cancelled_idle: usize,
 }
 
 #[derive(Debug)]
@@ -138,7 +201,8 @@ impl ConnectionLog {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let (cancellation, receiver) = watch::channel(false);
+        let (cancellation, receiver) = watch::channel(ConnectionCancellation::None);
+        let activity = ConnectionActivityMarker::new();
         let mut state = self.state.write().await;
         state.live.push(LiveConn {
             id,
@@ -150,7 +214,8 @@ impl ConnectionLog {
             started: Instant::now(),
             started_unix_ms,
             cancellation,
-            kill_requested: false,
+            cancellation_reason: ConnectionCancellation::None,
+            activity: activity.clone(),
         });
         state.started_total = state.started_total.saturating_add(1);
         state.sequence = state.sequence.saturating_add(1);
@@ -172,6 +237,7 @@ impl ConnectionLog {
         TrackedConnection {
             id,
             cancellation: receiver,
+            activity,
         }
     }
 
@@ -179,10 +245,14 @@ impl ConnectionLog {
         let mut state = self.state.write().await;
         if let Some(position) = state.live.iter().position(|connection| connection.id == id) {
             let connection = state.live.remove(position);
-            let (ok, error) = if connection.kill_requested {
-                (false, Some(CONNECTION_KILLED_ERROR.to_string()))
-            } else {
-                (ok, error)
+            let (ok, error) = match connection.cancellation_reason {
+                ConnectionCancellation::None => (ok, error),
+                ConnectionCancellation::Control => {
+                    (false, Some(CONNECTION_KILLED_ERROR.to_string()))
+                }
+                ConnectionCancellation::Shutdown => {
+                    (false, Some(CONNECTION_SHUTDOWN_ERROR.to_string()))
+                }
             };
             let record = ControlConnection {
                 id: connection.id,
@@ -195,7 +265,7 @@ impl ConnectionLog {
                 error,
                 started_unix_ms: connection.started_unix_ms,
                 duration_ms: Some(connection.started.elapsed().as_millis()),
-                kill_requested: connection.kill_requested,
+                kill_requested: connection.cancellation_reason == ConnectionCancellation::Control,
             };
             state.recent.push_front(record.clone());
             while state.recent.len() > self.max_recent {
@@ -218,11 +288,13 @@ impl ConnectionLog {
     pub async fn kill(&self, id: u64) -> KillConnectionStatus {
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.iter_mut().find(|connection| connection.id == id) {
-            if connection.kill_requested {
+            if connection.cancellation_reason != ConnectionCancellation::None {
                 return KillConnectionStatus::AlreadyRequested;
             }
-            connection.kill_requested = true;
-            connection.cancellation.send_replace(true);
+            connection.cancellation_reason = ConnectionCancellation::Control;
+            connection
+                .cancellation
+                .send_replace(ConnectionCancellation::Control);
             state.kill_requests_total = state.kill_requests_total.saturating_add(1);
             state.sequence = state.sequence.saturating_add(1);
             if let Some(events) = &self.events {
@@ -238,6 +310,39 @@ impl ConnectionLog {
             KillConnectionStatus::AlreadyRequested
         } else {
             KillConnectionStatus::NotFound
+        }
+    }
+
+    pub(crate) async fn cancel_idle_for_shutdown(
+        &self,
+        idle_threshold: Duration,
+    ) -> ShutdownConnectionSnapshot {
+        let mut state = self.state.write().await;
+        let mut idle = 0;
+        let mut recently_active = 0;
+        let mut cancelled_idle = 0;
+        for connection in &mut state.live {
+            if connection.activity.idle_for() >= idle_threshold {
+                idle += 1;
+                if connection.cancellation_reason == ConnectionCancellation::None {
+                    connection.cancellation_reason = ConnectionCancellation::Shutdown;
+                    connection
+                        .cancellation
+                        .send_replace(ConnectionCancellation::Shutdown);
+                    cancelled_idle += 1;
+                }
+            } else {
+                recently_active += 1;
+            }
+        }
+        if cancelled_idle > 0 {
+            state.sequence = state.sequence.saturating_add(1);
+        }
+        ShutdownConnectionSnapshot {
+            live: state.live.len(),
+            idle,
+            recently_active,
+            cancelled_idle,
         }
     }
 
@@ -257,7 +362,7 @@ impl ConnectionLog {
                 error: None,
                 started_unix_ms: connection.started_unix_ms,
                 duration_ms: Some(connection.started.elapsed().as_millis()),
-                kill_requested: connection.kill_requested,
+                kill_requested: connection.cancellation_reason == ConnectionCancellation::Control,
             })
             .collect();
         let recent = state.recent.iter().cloned().collect();
@@ -487,5 +592,50 @@ mod auth_tests {
         );
         assert_eq!(log.kill(id).await, KillConnectionStatus::AlreadyRequested);
         assert_eq!(log.kill(id + 1).await, KillConnectionStatus::NotFound);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_idle_connections_but_preserves_recent_activity() {
+        let log = ConnectionLog::new(16);
+        let mut idle = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "idle.example".into(),
+                443,
+                "Proxy".into(),
+                "connect",
+            )
+            .await;
+        std::thread::sleep(Duration::from_millis(5));
+        let mut active = log
+            .start(
+                "127.0.0.1:1001".into(),
+                "active.example".into(),
+                443,
+                "Proxy".into(),
+                "connect",
+            )
+            .await;
+
+        assert_eq!(
+            log.cancel_idle_for_shutdown(Duration::from_millis(2)).await,
+            ShutdownConnectionSnapshot {
+                live: 2,
+                idle: 1,
+                recently_active: 1,
+                cancelled_idle: 1,
+            }
+        );
+        let idle_error = idle
+            .run(std::future::pending::<Result<()>>())
+            .await
+            .unwrap_err();
+        assert_eq!(idle_error.to_string(), CONNECTION_SHUTDOWN_ERROR);
+        assert_eq!(log.kill(active.id()).await, KillConnectionStatus::Requested);
+        let active_error = active
+            .run(std::future::pending::<Result<()>>())
+            .await
+            .unwrap_err();
+        assert_eq!(active_error.to_string(), CONNECTION_KILLED_ERROR);
     }
 }
