@@ -54,6 +54,7 @@ mod tun;
 mod tun_tcp;
 mod tun_udp;
 pub(crate) mod udp_relay;
+mod udp_session_table;
 mod vmess;
 mod ws;
 

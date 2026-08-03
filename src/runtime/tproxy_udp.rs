@@ -14,6 +14,9 @@ use crate::runtime::udp_relay::{
     UDP_ROUTE_CACHE_TTL, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionRoute,
     open_udp_session,
 };
+use crate::runtime::udp_session_table::{
+    CLOSED_SESSION_PRUNE_INTERVAL, prune_closed_sessions, retire_closed_flow,
+};
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
@@ -168,6 +171,8 @@ async fn run_manager(
     let mut sessions = HashMap::new();
     let mut reapers = JoinSet::new();
     let dns_permits = Arc::new(Semaphore::new(crate::runtime::dns::MAX_HIJACK_INFLIGHT));
+    let mut maintenance = tokio::time::interval(CLOSED_SESSION_PRUNE_INTERVAL);
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
     tracing::info!("Linux TPROXY IPv4 UDP session manager started");
 
@@ -182,6 +187,13 @@ async fn run_manager(
                     }
                     Some(ManagerCommand::Shutdown) | None => break Ok(()),
                 }
+            }
+            _ = maintenance.tick(), if !sessions.is_empty() => {
+                prune_closed_sessions(
+                    &mut sessions,
+                    ManagedSession::is_closed,
+                    |session| retire_session(&mut reapers, session),
+                );
             }
             datagram = recv_tproxy_udp(&socket), if accepting => {
                 let datagram = match datagram {
@@ -291,20 +303,13 @@ async fn handle_datagram(
     sessions: &mut HashMap<TransparentUdpFlow, ManagedSession>,
     reapers: &mut JoinSet<()>,
 ) -> Result<()> {
-    let closed_flows = sessions
-        .iter()
-        .filter_map(|(flow, session)| session.is_closed().then_some(*flow))
-        .collect::<Vec<_>>();
-    for flow in closed_flows {
-        if let Some(session) = sessions.remove(&flow) {
-            retire_session(reapers, session);
-        }
-    }
-
     let flow = TransparentUdpFlow {
         source: datagram.source,
         destination: datagram.destination,
     };
+    retire_closed_flow(sessions, &flow, ManagedSession::is_closed, |session| {
+        retire_session(reapers, session);
+    });
     let destination = SocketAddr::V4(datagram.destination);
     if let Some(host) = sessions
         .get(&flow)
@@ -433,6 +438,9 @@ async fn handle_datagram(
     if let Some(session) = sessions.get_mut(&flow) {
         session.route = session_route;
     } else {
+        prune_closed_sessions(sessions, ManagedSession::is_closed, |session| {
+            retire_session(reapers, session);
+        });
         let permit = Arc::clone(semaphore)
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("connection limit reached for TPROXY UDP flow"))?;
