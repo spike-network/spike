@@ -212,6 +212,8 @@ pub struct ControlGroup {
     pub name: String,
     pub kind: String,
     pub members: Vec<String>,
+    #[serde(default)]
+    pub hidden: bool,
     pub selected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart: Option<ControlSmartGroup>,

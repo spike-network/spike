@@ -111,7 +111,9 @@ impl RunningSpike {
             format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
                  proxy-test-url = {probe_url}\n\
-                 [Proxy Group]\nOps = select, DIRECT, REJECT\n\
+                 [Proxy Group]\nZulu = select, DIRECT\n\
+                 Ops = select, DIRECT, REJECT\n\
+                 Alpha = select, DIRECT, hidden=true\n\
                  [Rule]\nFINAL,DIRECT\n"
             ),
         )
@@ -195,9 +197,16 @@ fn runtime_group_commands_list_select_and_probe_members() {
     let list: Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(list["schema_version"], 1);
     assert_eq!(list["revision"], 1);
-    assert_eq!(list["groups"][0]["name"], "Ops");
-    assert_eq!(list["groups"][0]["kind"], "select");
-    assert_eq!(list["groups"][0]["selected"], "DIRECT");
+    let groups = list["groups"].as_array().unwrap();
+    let names: Vec<_> = groups
+        .iter()
+        .map(|group| group["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Zulu", "Ops", "Alpha"]);
+    assert_eq!(groups[0]["hidden"], false);
+    assert_eq!(groups[1]["kind"], "select");
+    assert_eq!(groups[1]["selected"], "DIRECT");
+    assert_eq!(groups[2]["hidden"], true);
 
     let selection = runtime.group(&["select", "ops", "reject", "--json"]);
     assert!(selection.status.success(), "{}", stderr(&selection));

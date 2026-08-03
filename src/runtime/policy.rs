@@ -45,6 +45,8 @@ pub struct GroupDef {
     pub name: String,
     pub kind: GroupKind,
     pub members: Vec<String>,
+    /// Hide this group from controller UIs unless the operator asks to see all groups.
+    pub hidden: bool,
     /// Members owned by this group before `include-other-group` expansion.
     direct_members: Vec<String>,
     /// Groups whose members are imported into this group.
@@ -109,6 +111,8 @@ impl From<Outbound> for LeafPolicy {
 pub struct PolicyTable {
     pub leaves: HashMap<String, LeafPolicy>,
     pub groups: HashMap<String, GroupDef>,
+    /// Canonical group names in `[Proxy Group]` declaration order.
+    pub group_order: Vec<String>,
     /// From `[General] proxy-test-url` / `internet-test-url`.
     pub proxy_test_url: String,
     pub test_timeout: Duration,
@@ -150,11 +154,15 @@ impl PolicyTable {
             .collect();
 
         let mut groups: HashMap<String, GroupDef> = HashMap::new();
+        let mut group_order = Vec::new();
         for section in profile.sections_named("Proxy Group") {
             for entry in &section.entries {
                 if let Entry::Named { name, body, .. } = entry {
                     let g = parse_group_body(body).map_err(|e| anyhow::anyhow!(e))?;
                     let def = group_def_from_parsed(name, &g, &leaf_names)?;
+                    if !groups.contains_key(name) {
+                        group_order.push(name.clone());
+                    }
                     groups.insert(name.clone(), def);
                 }
             }
@@ -167,6 +175,7 @@ impl PolicyTable {
         let mut table = Self {
             leaves,
             groups,
+            group_order,
             proxy_test_url,
             test_timeout,
         };
@@ -512,6 +521,7 @@ pub(super) fn group_def_from_parsed(
         .unwrap_or(100);
     let evaluate_before_use = param_true(&g.params, "evaluate-before-use");
     let persistent = param_true(&g.params, "persistent");
+    let hidden = param_true(&g.params, "hidden");
     let default_member = param(&g.params, "default").map(|s| s.to_string());
     let test_url = param(&g.params, "url").map(|s| s.to_string());
     let policy_path = param(&g.params, "policy-path").map(|s| s.to_string());
@@ -545,6 +555,7 @@ pub(super) fn group_def_from_parsed(
         kind,
         direct_members: members.clone(),
         members,
+        hidden,
         include_other_groups,
         interval,
         timeout,

@@ -403,15 +403,17 @@ impl ControlPlane {
     pub async fn list_groups(&self) -> crate::runtime::ControlGroups {
         let snap = self.state.load_full();
         let mut out = Vec::new();
-        let mut groups: Vec<_> = snap.engine.table().groups.iter().collect();
-        groups.sort_by_key(|(name, _)| *name);
-        for (name, g) in groups {
+        for name in &snap.engine.table().group_order {
+            let Some(g) = snap.engine.table().groups.get(name) else {
+                continue;
+            };
             let selected = snap.engine.current_selection(name).await;
             let smart = snap.engine.smart_group_report(g).await;
             out.push(crate::runtime::ControlGroup {
                 name: name.clone(),
                 kind: g.kind.as_str().into(),
                 members: g.members.clone(),
+                hidden: g.hidden,
                 selected,
                 smart,
             });
