@@ -640,6 +640,7 @@ struct ProbeBatchTestHook {
     released: std::sync::atomic::AtomicBool,
     release: tokio::sync::Notify,
     panic_on_start: std::sync::atomic::AtomicBool,
+    group_instances: StdMutex<HashSet<usize>>,
 }
 
 #[cfg(test)]
@@ -668,6 +669,13 @@ impl ProbeBatchTestHook {
     fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
         self.release.notify_waiters();
+    }
+
+    fn record_group_instance(&self, group: &Arc<GroupDef>) {
+        self.group_instances
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(Arc::as_ptr(group) as usize);
     }
 }
 
@@ -1211,11 +1219,12 @@ impl PolicyEngine {
     ) -> Result<Vec<GroupProbeResult>> {
         use tokio::task::JoinSet;
 
-        let group = self
-            .table
-            .find_group(group)
-            .cloned()
-            .with_context(|| format!("unknown group `{group}`"))?;
+        let group = Arc::new(
+            self.table
+                .find_group(group)
+                .cloned()
+                .with_context(|| format!("unknown group `{group}`"))?,
+        );
         let testing_all = member.is_none();
         let members = if let Some(member) = member {
             vec![
@@ -1264,7 +1273,7 @@ impl PolicyEngine {
         results.sort_by_key(|(index, _)| *index);
 
         if testing_all {
-            self.finalize_group_test(&group).await;
+            self.finalize_group_test(group.as_ref()).await;
         }
 
         Ok(results.into_iter().map(|(_, result)| result).collect())
@@ -1451,9 +1460,8 @@ impl PolicyEngine {
         let group = self
             .table
             .find_group(policy)
-            .cloned()
             .with_context(|| format!("http: unknown policy `{policy}`"))?;
-        if let Some(member) = self.manual_override(&group).await {
+        if let Some(member) = self.manual_override(group).await {
             debug!(group = %group.name, %member, "automatic group manual override");
             return self
                 .dial_http_inner(&member, target_host, target_port, chain, dial_context)
@@ -1464,7 +1472,7 @@ impl PolicyEngine {
         }
         match group.kind {
             GroupKind::Select | GroupKind::Other => {
-                let member = self.pick_select_or_heuristic(&group).await?;
+                let member = self.pick_select_or_heuristic(group).await?;
                 self.dial_http_inner(&member, target_host, target_port, chain, dial_context)
                     .await
                     .with_context(|| {
@@ -1476,12 +1484,12 @@ impl PolicyEngine {
             }
             GroupKind::Smart => {
                 if group.evaluate_before_use {
-                    self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
+                    self.run_probes_parallel(group, dial_context.probe_resolver.clone())
                         .await;
                 } else {
-                    self.kick_background_probes(&group, dial_context.probe_resolver.clone());
+                    self.kick_background_probes(group, dial_context.probe_resolver.clone());
                 }
-                self.dial_http_smart(&group, target_host, target_port, chain, dial_context)
+                self.dial_http_smart(group, target_host, target_port, chain, dial_context)
                     .await
             }
             GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance => {
@@ -1782,7 +1790,6 @@ impl PolicyEngine {
             let group = self
                 .table
                 .find_group(policy)
-                .cloned()
                 .with_context(|| format!("udp: unknown policy `{policy}`"))?;
 
             let manual_member = if group.kind.supports_manual_selection() {
@@ -1796,11 +1803,11 @@ impl PolicyEngine {
             } else {
                 match group.kind {
                     GroupKind::Select | GroupKind::Other => {
-                        self.pick_select_or_heuristic(&group).await?
+                        self.pick_select_or_heuristic(group).await?
                     }
                     GroupKind::Fallback => {
-                        self.kick_background_probes(&group, resolver.clone());
-                        self.fallback_order(&group)
+                        self.kick_background_probes(group, resolver.clone());
+                        self.fallback_order(group)
                             .await
                             .into_iter()
                             .next()
@@ -1810,11 +1817,11 @@ impl PolicyEngine {
                     }
                     GroupKind::UrlTest => {
                         if group.evaluate_before_use {
-                            self.run_probes_parallel(&group, resolver.clone()).await;
+                            self.run_probes_parallel(group, resolver.clone()).await;
                         } else {
-                            self.kick_background_probes(&group, resolver.clone());
+                            self.kick_background_probes(group, resolver.clone());
                         }
-                        self.url_test_dial_order(&group)
+                        self.url_test_dial_order(group)
                             .await
                             .into_iter()
                             .next()
@@ -1823,12 +1830,12 @@ impl PolicyEngine {
                             })?
                     }
                     GroupKind::LoadBalance => {
-                        self.kick_background_probes(&group, resolver.clone());
-                        self.pick_load_balance(&group, target_host).await?
+                        self.kick_background_probes(group, resolver.clone());
+                        self.pick_load_balance(group, target_host).await?
                     }
                     GroupKind::Smart => {
-                        self.kick_background_probes(&group, resolver.clone());
-                        self.smart_dial_order(&group, target_host, "UDP")
+                        self.kick_background_probes(group, resolver.clone());
+                        self.smart_dial_order(group, target_host, "UDP")
                             .await
                             .into_iter()
                             .next()
@@ -1852,7 +1859,7 @@ impl PolicyEngine {
                 },
             );
             if group.kind == GroupKind::Smart {
-                resolved.smart_group = Some(group.name);
+                resolved.smart_group = Some(group.name.clone());
             }
             Ok(resolved)
         })
@@ -2051,11 +2058,11 @@ impl PolicyEngine {
                 .with_context(|| format!("dial leaf `{policy}` -> {target_host}:{target_port}"));
         }
 
-        let Some(group) = self.table.find_group(policy).cloned() else {
+        let Some(group) = self.table.find_group(policy) else {
             bail!("unknown policy `{policy}`");
         };
 
-        if let Some(member) = self.manual_override(&group).await {
+        if let Some(member) = self.manual_override(group).await {
             debug!(group = %group.name, %member, "automatic group manual override");
             return self
                 .dial_inner(&member, target_host, target_port, chain, dial_context)
@@ -2070,7 +2077,7 @@ impl PolicyEngine {
                 // Selection groups are strict: a failed selected member must not
                 // silently change the configured policy (especially to DIRECT).
                 let member = self
-                    .pick_select_or_heuristic(&group)
+                    .pick_select_or_heuristic(group)
                     .await
                     .with_context(|| format!("selection group `{}`", group.name))?;
                 debug!(group = %group.name, %member, "selection group member");
@@ -2085,8 +2092,8 @@ impl PolicyEngine {
             }
             GroupKind::Fallback => {
                 // Do not block on health probes — try members immediately.
-                self.kick_background_probes(&group, dial_context.probe_resolver.clone());
-                let order = self.fallback_order(&group).await;
+                self.kick_background_probes(group, dial_context.probe_resolver.clone());
+                let order = self.fallback_order(group).await;
                 let mut last_err = None;
                 for member in order {
                     match self
@@ -2116,13 +2123,13 @@ impl PolicyEngine {
             GroupKind::UrlTest => {
                 if group.evaluate_before_use {
                     // Strict: wait for one parallel probe wave first.
-                    self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
+                    self.run_probes_parallel(group, dial_context.probe_resolver.clone())
                         .await;
                 } else {
                     // Default Surge-like: dial immediately, probe in background.
-                    self.kick_background_probes(&group, dial_context.probe_resolver.clone());
+                    self.kick_background_probes(group, dial_context.probe_resolver.clone());
                 }
-                let order = self.url_test_dial_order(&group).await;
+                let order = self.url_test_dial_order(group).await;
                 debug!(group = %group.name, ?order, "url-test dial order");
                 let mut last_err = None;
                 for member in order {
@@ -2152,9 +2159,9 @@ impl PolicyEngine {
                     .with_context(|| format!("url-test group `{}`", group.name))
             }
             GroupKind::LoadBalance => {
-                self.kick_background_probes(&group, dial_context.probe_resolver.clone());
+                self.kick_background_probes(group, dial_context.probe_resolver.clone());
                 let member = self
-                    .pick_load_balance(&group, target_host)
+                    .pick_load_balance(group, target_host)
                     .await
                     .with_context(|| format!("load-balance group `{}`", group.name))?;
                 debug!(group = %group.name, %member, host = %target_host, "load-balance");
@@ -2172,7 +2179,7 @@ impl PolicyEngine {
                     Err(e) => {
                         self.mark_dead(&group.name, &member).await;
                         // Try remaining members (alive first, then others)
-                        let mut rest = self.url_test_dial_order(&group).await;
+                        let mut rest = self.url_test_dial_order(group).await;
                         rest.retain(|m| !m.eq_ignore_ascii_case(&member));
                         for alt in rest {
                             if let Ok(s) = self
@@ -2194,12 +2201,12 @@ impl PolicyEngine {
             }
             GroupKind::Smart => {
                 if group.evaluate_before_use {
-                    self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
+                    self.run_probes_parallel(group, dial_context.probe_resolver.clone())
                         .await;
                 } else {
-                    self.kick_background_probes(&group, dial_context.probe_resolver.clone());
+                    self.kick_background_probes(group, dial_context.probe_resolver.clone());
                 }
-                self.dial_smart(&group, target_host, target_port, chain, dial_context)
+                self.dial_smart(group, target_host, target_port, chain, dial_context)
                     .await
             }
         }
@@ -2762,10 +2769,10 @@ impl PolicyEngine {
             return;
         };
         let engine = Arc::clone(self);
-        let group = group.clone();
+        let group = Arc::new(group.clone());
         tokio::spawn(async move {
-            if engine.group_probe_due(&group).await {
-                engine.run_probe_batch(&group, resolver).await;
+            if engine.group_probe_due(group.as_ref()).await {
+                engine.run_probe_batch(group, resolver).await;
             }
             flight_guard.complete();
         });
@@ -2817,7 +2824,8 @@ impl PolicyEngine {
             match self.begin_probe_flight(&group.name) {
                 ProbeFlightRole::Leader(mut flight_guard) => {
                     if self.group_probe_due(group).await {
-                        self.run_probe_batch(group, resolver).await;
+                        self.run_probe_batch(Arc::new(group.clone()), resolver)
+                            .await;
                     }
                     flight_guard.complete();
                     return;
@@ -2833,7 +2841,7 @@ impl PolicyEngine {
 
     async fn run_probe_batch(
         self: &Arc<Self>,
-        group: &GroupDef,
+        group: Arc<GroupDef>,
         resolver: Option<Arc<DnsResolver>>,
     ) {
         #[cfg(test)]
@@ -2852,7 +2860,7 @@ impl PolicyEngine {
         let mut set = JoinSet::new();
         const MAX_INFLIGHT: usize = 4;
         let members = if group.kind == GroupKind::Smart {
-            self.smart_probe_members(group).await
+            self.smart_probe_members(group.as_ref()).await
         } else {
             group.members.clone()
         };
@@ -2861,25 +2869,33 @@ impl PolicyEngine {
         for _ in 0..MAX_INFLIGHT {
             if let Some(m) = iter.next() {
                 let eng = Arc::clone(self);
-                let g = group.clone();
+                let group = Arc::clone(&group);
                 let resolver = resolver.clone();
                 set.spawn(async move {
-                    let _ = eng.probe_member(&g, &m, resolver).await;
+                    #[cfg(test)]
+                    eng.record_probe_group_instance(&group);
+                    let _ = eng.probe_member(group.as_ref(), &m, resolver).await;
                 });
             }
         }
         while set.join_next().await.is_some() {
             if let Some(m) = iter.next() {
                 let eng = Arc::clone(self);
-                let g = group.clone();
+                let group = Arc::clone(&group);
                 let resolver = resolver.clone();
                 set.spawn(async move {
-                    let _ = eng.probe_member(&g, &m, resolver).await;
+                    #[cfg(test)]
+                    eng.record_probe_group_instance(&group);
+                    let _ = eng.probe_member(group.as_ref(), &m, resolver).await;
                 });
             }
         }
         if group.kind == GroupKind::UrlTest
-            && let Some(w) = self.url_test_dial_order(group).await.first().cloned()
+            && let Some(w) = self
+                .url_test_dial_order(group.as_ref())
+                .await
+                .first()
+                .cloned()
         {
             self.set_url_test_winner(&group.name, &w).await;
         }
@@ -2888,6 +2904,18 @@ impl PolicyEngine {
             .await
             .last_eval
             .insert(group.name.clone(), Instant::now());
+    }
+
+    #[cfg(test)]
+    fn record_probe_group_instance(&self, group: &Arc<GroupDef>) {
+        let hook = self
+            .probe_batch_test_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook.record_group_instance(group);
+        }
     }
 
     async fn probe_member(
@@ -3232,16 +3260,16 @@ impl AsyncWrite for SmartObservedStream {
 fn spawn_group_probe(
     probes: &mut tokio::task::JoinSet<(usize, GroupProbeResult)>,
     engine: &Arc<PolicyEngine>,
-    group: &GroupDef,
+    group: &Arc<GroupDef>,
     index: usize,
     member: String,
     resolver: Option<Arc<DnsResolver>>,
 ) {
     let engine = Arc::clone(engine);
-    let group = group.clone();
+    let group = Arc::clone(group);
     probes.spawn(async move {
         let started = Instant::now();
-        let outcome = engine.probe_member(&group, &member, resolver).await;
+        let outcome = engine.probe_member(group.as_ref(), &member, resolver).await;
         let result = match outcome {
             Ok(latency_ms) => GroupProbeResult {
                 member,
@@ -3712,6 +3740,45 @@ Second = url-test, REJECT, interval=60, evaluate-before-use=true
         hook.release();
         first_task.await.unwrap();
         second_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_probe_batch_shares_one_group_snapshot() {
+        const MEMBERS: usize = 64;
+        let mut source = String::from("[Proxy]\n");
+        let mut names = Vec::with_capacity(MEMBERS);
+        for index in 0..MEMBERS {
+            let name = format!("Node{index:02}");
+            source.push_str(&format!("{name} = http, 127.0.0.1, 1\n"));
+            names.push(name);
+        }
+        source.push_str("[Proxy Group]\nAuto = url-test");
+        for name in &names {
+            source.push_str(", ");
+            source.push_str(name);
+        }
+        source.push_str(", timeout=0.01\n");
+
+        let engine = engine_from_profile(&source);
+        let group = engine.table().find_group("Auto").unwrap();
+        let hook = install_probe_batch_hook(&engine);
+        hook.release();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.run_probe_batch(Arc::new(group.clone()), None),
+        )
+        .await
+        .expect("large probe batch timed out");
+
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hook.group_instances
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1
+        );
+        assert_eq!(engine.state.read().await.health.len(), MEMBERS);
     }
 
     #[tokio::test]
