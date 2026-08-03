@@ -11,13 +11,13 @@ use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 // AsyncReadExt used by read_http_status_line
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
@@ -473,11 +473,103 @@ enum PolicyGenerationEvent {
     Selection,
 }
 
+#[derive(Debug)]
+struct ProbeFlight {
+    completed: watch::Sender<bool>,
+}
+
+impl ProbeFlight {
+    fn new() -> Arc<Self> {
+        let (completed, _) = watch::channel(false);
+        Arc::new(Self { completed })
+    }
+
+    async fn wait(&self) {
+        let mut completed = self.completed.subscribe();
+        while !*completed.borrow_and_update() {
+            if completed.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+struct ProbeFlightGuard {
+    engine: Arc<PolicyEngine>,
+    group_key: String,
+    flight: Arc<ProbeFlight>,
+}
+
+impl Drop for ProbeFlightGuard {
+    fn drop(&mut self) {
+        let mut flights = self
+            .engine
+            .probe_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if flights
+            .get(&self.group_key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+        {
+            flights.remove(&self.group_key);
+        }
+        drop(flights);
+        self.flight.completed.send_replace(true);
+    }
+}
+
+enum ProbeFlightRole {
+    Leader(ProbeFlightGuard),
+    Follower(Arc<ProbeFlight>),
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct ProbeBatchTestHook {
+    starts: AtomicU64,
+    started: tokio::sync::Notify,
+    released: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+    panic_on_start: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl ProbeBatchTestHook {
+    async fn before_batch(&self) {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_waiters();
+        if self.panic_on_start.load(Ordering::SeqCst) {
+            panic!("probe batch test hook panic");
+        }
+        while !self.released.load(Ordering::SeqCst) {
+            self.release.notified().await;
+        }
+    }
+
+    async fn wait_for_starts(&self, expected: u64) {
+        while self.starts.load(Ordering::SeqCst) < expected {
+            let started = self.started.notified();
+            if self.starts.load(Ordering::SeqCst) >= expected {
+                break;
+            }
+            started.await;
+        }
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+}
+
 /// Engine that resolves policies (including groups) at dial time.
 #[derive(Debug)]
 pub struct PolicyEngine {
     table: PolicyTable,
     state: RwLock<GroupRuntimeState>,
+    probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
+    #[cfg(test)]
+    probe_batch_test_hook: StdMutex<Option<Arc<ProbeBatchTestHook>>>,
     policy_generations: HashMap<String, AtomicU64>,
     group_dependents: HashMap<String, Vec<String>>,
     underlying_dependents: HashMap<String, Vec<String>>,
@@ -507,6 +599,9 @@ impl PolicyEngine {
         Arc::new(Self {
             table,
             state: RwLock::new(GroupRuntimeState::default()),
+            probe_flights: StdMutex::new(HashMap::new()),
+            #[cfg(test)]
+            probe_batch_test_hook: StdMutex::new(None),
             policy_generations,
             group_dependents,
             underlying_dependents,
@@ -1265,18 +1360,8 @@ impl PolicyEngine {
             GroupKind::Smart => {
                 self.prepare_smart_group(&group).await;
                 if group.evaluate_before_use {
-                    let needs_probe = {
-                        let state = self.state.read().await;
-                        state
-                            .last_eval
-                            .get(&group.name)
-                            .map(|checked| checked.elapsed() >= group.interval)
-                            .unwrap_or(true)
-                    };
-                    if needs_probe {
-                        self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
-                            .await;
-                    }
+                    self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
+                        .await;
                 } else {
                     self.kick_background_probes(&group, dial_context.probe_resolver.clone());
                 }
@@ -1609,17 +1694,7 @@ impl PolicyEngine {
                     }
                     GroupKind::UrlTest => {
                         if group.evaluate_before_use {
-                            let needs_probe = {
-                                let state = self.state.read().await;
-                                state
-                                    .last_eval
-                                    .get(&group.name)
-                                    .map(|checked| checked.elapsed() >= group.interval)
-                                    .unwrap_or(true)
-                            };
-                            if needs_probe {
-                                self.run_probes_parallel(&group, resolver.clone()).await;
-                            }
+                            self.run_probes_parallel(&group, resolver.clone()).await;
                         } else {
                             self.kick_background_probes(&group, resolver.clone());
                         }
@@ -1926,17 +2001,8 @@ impl PolicyEngine {
             GroupKind::UrlTest => {
                 if group.evaluate_before_use {
                     // Strict: wait for one parallel probe wave first.
-                    let need = {
-                        let st = self.state.read().await;
-                        st.last_eval
-                            .get(&group.name)
-                            .map(|t| t.elapsed() >= group.interval)
-                            .unwrap_or(true)
-                    };
-                    if need {
-                        self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
-                            .await;
-                    }
+                    self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
+                        .await;
                 } else {
                     // Default Surge-like: dial immediately, probe in background.
                     self.kick_background_probes(&group, dial_context.probe_resolver.clone());
@@ -2014,18 +2080,8 @@ impl PolicyEngine {
             GroupKind::Smart => {
                 self.prepare_smart_group(&group).await;
                 if group.evaluate_before_use {
-                    let needs_probe = {
-                        let state = self.state.read().await;
-                        state
-                            .last_eval
-                            .get(&group.name)
-                            .map(|checked| checked.elapsed() >= group.interval)
-                            .unwrap_or(true)
-                    };
-                    if needs_probe {
-                        self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
-                            .await;
-                    }
+                    self.run_probes_parallel(&group, dial_context.probe_resolver.clone())
+                        .await;
                 } else {
                     self.kick_background_probes(&group, dial_context.probe_resolver.clone());
                 }
@@ -2586,6 +2642,7 @@ impl PolicyEngine {
         group: &GroupDef,
         resolver: Option<Arc<DnsResolver>>,
     ) {
+        let group = self.table.find_group(&group.name).unwrap_or(group);
         if group.evaluate_before_use {
             return; // handled synchronously on dial path
         }
@@ -2602,11 +2659,47 @@ impl PolicyEngine {
         if !should {
             return;
         }
+        let ProbeFlightRole::Leader(flight_guard) = self.begin_probe_flight(&group.name) else {
+            return;
+        };
         let engine = Arc::clone(self);
         let group = group.clone();
         tokio::spawn(async move {
-            engine.run_probes_parallel(&group, resolver).await;
+            let _flight_guard = flight_guard;
+            if engine.group_probe_due(&group).await {
+                engine.run_probe_batch(&group, resolver).await;
+            }
         });
+    }
+
+    fn begin_probe_flight(self: &Arc<Self>, group: &str) -> ProbeFlightRole {
+        let group_key = policy_identity_key(group);
+        let mut flights = self
+            .probe_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(flight) = flights.get(&group_key) {
+            return ProbeFlightRole::Follower(Arc::clone(flight));
+        }
+
+        let flight = ProbeFlight::new();
+        flights.insert(group_key.clone(), Arc::clone(&flight));
+        ProbeFlightRole::Leader(ProbeFlightGuard {
+            engine: Arc::clone(self),
+            group_key,
+            flight,
+        })
+    }
+
+    async fn group_probe_due(&self, group: &GroupDef) -> bool {
+        let group = self.table.find_group(&group.name).unwrap_or(group);
+        self.state
+            .read()
+            .await
+            .last_eval
+            .get(&group.name)
+            .map(|checked| checked.elapsed() >= group.interval)
+            .unwrap_or(true)
     }
 
     async fn run_probes_parallel(
@@ -2614,6 +2707,41 @@ impl PolicyEngine {
         group: &GroupDef,
         resolver: Option<Arc<DnsResolver>>,
     ) {
+        let group = self.table.find_group(&group.name).unwrap_or(group);
+        loop {
+            if !self.group_probe_due(group).await {
+                return;
+            }
+            match self.begin_probe_flight(&group.name) {
+                ProbeFlightRole::Leader(flight_guard) => {
+                    let _flight_guard = flight_guard;
+                    if self.group_probe_due(group).await {
+                        self.run_probe_batch(group, resolver).await;
+                    }
+                    return;
+                }
+                ProbeFlightRole::Follower(flight) => flight.wait().await,
+            }
+        }
+    }
+
+    async fn run_probe_batch(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        resolver: Option<Arc<DnsResolver>>,
+    ) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .probe_batch_test_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook.before_batch().await;
+            }
+        }
+
         use tokio::task::JoinSet;
         let mut set = JoinSet::new();
         const MAX_INFLIGHT: usize = 4;
@@ -2644,14 +2772,16 @@ impl PolicyEngine {
                 });
             }
         }
-        let mut st = self.state.write().await;
-        st.last_eval.insert(group.name.clone(), Instant::now());
-        drop(st);
         if group.kind == GroupKind::UrlTest
             && let Some(w) = self.url_test_dial_order(group).await.first().cloned()
         {
             self.set_url_test_winner(&group.name, &w).await;
         }
+        self.state
+            .write()
+            .await
+            .last_eval
+            .insert(group.name.clone(), Instant::now());
     }
 
     async fn probe_member(
@@ -3248,6 +3378,284 @@ mod tests {
         )
         .unwrap();
         PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    }
+
+    fn install_probe_batch_hook(engine: &PolicyEngine) -> Arc<ProbeBatchTestHook> {
+        let hook = Arc::new(ProbeBatchTestHook::default());
+        *engine
+            .probe_batch_test_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&hook));
+        hook
+    }
+
+    async fn wait_for_probe_starts(hook: &ProbeBatchTestHook, expected: u64) {
+        tokio::time::timeout(Duration::from_secs(1), hook.wait_for_starts(expected))
+            .await
+            .expect("probe batch did not start");
+    }
+
+    async fn wait_for_probe_flight(engine: &PolicyEngine, group: &str) {
+        let flight = engine
+            .probe_flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&policy_identity_key(group))
+            .cloned();
+        if let Some(flight) = flight {
+            tokio::time::timeout(Duration::from_secs(1), flight.wait())
+                .await
+                .expect("probe flight did not complete");
+        }
+    }
+
+    #[tokio::test]
+    async fn background_probe_kicks_are_single_flight_and_respect_interval() {
+        let engine = engine_from_profile("[Proxy Group]\nAuto = url-test, REJECT, interval=60\n");
+        let group = engine.table().find_group("auto").unwrap().clone();
+        let hook = install_probe_batch_hook(&engine);
+
+        for _ in 0..32 {
+            engine.kick_background_probes(&group, None);
+        }
+        wait_for_probe_starts(&hook, 1).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+
+        hook.release();
+        wait_for_probe_flight(&engine, "AUTO").await;
+        assert!(engine.state.read().await.last_eval.contains_key("Auto"));
+
+        for _ in 0..8 {
+            engine.kick_background_probes(&group, None);
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+
+        let expired = Instant::now()
+            .checked_sub(group.interval + Duration::from_secs(1))
+            .unwrap();
+        engine
+            .state
+            .write()
+            .await
+            .last_eval
+            .insert(group.name.clone(), expired);
+        engine.kick_background_probes(&group, None);
+        wait_for_probe_starts(&hook, 2).await;
+        wait_for_probe_flight(&engine, "Auto").await;
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_evaluate_before_use_callers_wait_for_one_probe_batch() {
+        const CALLERS: usize = 24;
+        let engine = engine_from_profile(
+            "[Proxy Group]\nAuto = url-test, REJECT, interval=60, evaluate-before-use=true\n",
+        );
+        let hook = install_probe_batch_hook(&engine);
+        let barrier = Arc::new(tokio::sync::Barrier::new(CALLERS + 1));
+        let mut callers = Vec::new();
+        for _ in 0..CALLERS {
+            let engine = Arc::clone(&engine);
+            let barrier = Arc::clone(&barrier);
+            callers.push(tokio::spawn(async move {
+                barrier.wait().await;
+                engine.resolve_udp_leaf("auto", "example.test").await
+            }));
+        }
+
+        barrier.wait().await;
+        wait_for_probe_starts(&hook, 1).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+        assert!(callers.iter().all(|caller| !caller.is_finished()));
+
+        hook.release();
+        for caller in callers {
+            let resolved = caller.await.unwrap().unwrap();
+            assert_eq!(resolved.leaf_name, "REJECT");
+        }
+        assert!(engine.state.read().await.last_eval.contains_key("Auto"));
+    }
+
+    #[tokio::test]
+    async fn synchronous_probe_caller_waits_for_background_leader() {
+        let engine = engine_from_profile("[Proxy Group]\nAuto = url-test, REJECT, interval=60\n");
+        let group = engine.table().find_group("Auto").unwrap().clone();
+        let hook = install_probe_batch_hook(&engine);
+        engine.kick_background_probes(&group, None);
+        wait_for_probe_starts(&hook, 1).await;
+
+        let follower = {
+            let engine = Arc::clone(&engine);
+            let group = group.clone();
+            tokio::spawn(async move { engine.run_probes_parallel(&group, None).await })
+        };
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!follower.is_finished());
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+
+        hook.release();
+        follower.await.unwrap();
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+        assert!(engine.state.read().await.last_eval.contains_key("Auto"));
+    }
+
+    #[tokio::test]
+    async fn scheduled_probe_batches_for_different_groups_run_in_parallel() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy Group]
+First = url-test, REJECT, interval=60, evaluate-before-use=true
+Second = url-test, REJECT, interval=60, evaluate-before-use=true
+"#,
+        );
+        let first = engine.table().find_group("First").unwrap().clone();
+        let second = engine.table().find_group("Second").unwrap().clone();
+        let hook = install_probe_batch_hook(&engine);
+        let first_task = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.run_probes_parallel(&first, None).await })
+        };
+        let second_task = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.run_probes_parallel(&second, None).await })
+        };
+
+        wait_for_probe_starts(&hook, 2).await;
+        assert!(!first_task.is_finished());
+        assert!(!second_task.is_finished());
+        assert_eq!(
+            engine
+                .probe_flights
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            2
+        );
+
+        hook.release();
+        first_task.await.unwrap();
+        second_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn differently_cased_group_names_share_one_probe_flight() {
+        let engine = engine_from_profile(
+            "[Proxy Group]\nAuto = url-test, REJECT, interval=60, evaluate-before-use=true\n",
+        );
+        let canonical = engine.table().find_group("Auto").unwrap().clone();
+        let mut differently_cased = canonical.clone();
+        differently_cased.name = "aUtO".into();
+        let hook = install_probe_batch_hook(&engine);
+        let first = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                engine.run_probes_parallel(&canonical, None).await;
+            })
+        };
+        let second = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                engine.run_probes_parallel(&differently_cased, None).await;
+            })
+        };
+
+        wait_for_probe_starts(&hook, 1).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+        assert!(!first.is_finished());
+        assert!(!second.is_finished());
+
+        hook.release();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+        assert!(engine.state.read().await.last_eval.contains_key("Auto"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_probe_leader_wakes_follower_to_retry_before_last_eval() {
+        let engine = engine_from_profile(
+            "[Proxy Group]\nAuto = url-test, REJECT, interval=60, evaluate-before-use=true\n",
+        );
+        let group = engine.table().find_group("Auto").unwrap().clone();
+        let hook = install_probe_batch_hook(&engine);
+        let leader = {
+            let engine = Arc::clone(&engine);
+            let group = group.clone();
+            tokio::spawn(async move { engine.run_probes_parallel(&group, None).await })
+        };
+
+        wait_for_probe_starts(&hook, 1).await;
+        let follower = {
+            let engine = Arc::clone(&engine);
+            let group = group.clone();
+            tokio::spawn(async move { engine.run_probes_parallel(&group, None).await })
+        };
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!follower.is_finished());
+
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        wait_for_probe_starts(&hook, 2).await;
+        assert!(!engine.state.read().await.last_eval.contains_key("Auto"));
+
+        hook.release();
+        follower.await.unwrap();
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 2);
+        assert!(
+            engine
+                .probe_flights
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+        assert!(engine.state.read().await.last_eval.contains_key("Auto"));
+    }
+
+    #[tokio::test]
+    async fn panicking_probe_leader_clears_flight_without_updating_last_eval() {
+        let engine = engine_from_profile(
+            "[Proxy Group]\nAuto = url-test, REJECT, interval=60, evaluate-before-use=true\n",
+        );
+        let group = engine.table().find_group("Auto").unwrap().clone();
+        let hook = install_probe_batch_hook(&engine);
+        hook.panic_on_start.store(true, Ordering::SeqCst);
+        let leader = {
+            let engine = Arc::clone(&engine);
+            let group = group.clone();
+            tokio::spawn(async move { engine.run_probes_parallel(&group, None).await })
+        };
+
+        assert!(leader.await.unwrap_err().is_panic());
+        assert!(
+            engine
+                .probe_flights
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+        assert!(!engine.state.read().await.last_eval.contains_key("Auto"));
+
+        hook.panic_on_start.store(false, Ordering::SeqCst);
+        hook.release();
+        engine.run_probes_parallel(&group, None).await;
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 2);
+        assert!(engine.state.read().await.last_eval.contains_key("Auto"));
     }
 
     #[tokio::test]
