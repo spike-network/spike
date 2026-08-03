@@ -919,9 +919,34 @@ where
         remote_to_client,
     };
     let (c2r, r2c) = tokio::join!(&mut tasks.client_to_remote, &mut tasks.remote_to_client);
-    c2r.context("relay client->remote failed")??;
-    r2c.context("relay remote->client failed")??;
+    finish_relay_task("client->remote", c2r)?;
+    finish_relay_task("remote->client", r2c)?;
     Ok(())
+}
+
+fn finish_relay_task(
+    direction: &'static str,
+    result: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    let result = result.with_context(|| format!("relay {direction} task failed"))?;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if is_expected_relay_close(&error) => {
+            tracing::debug!(direction, error = %error, "relay peer closed");
+            Ok(())
+        }
+        Err(error) => Err(error).with_context(|| format!("relay {direction} I/O failed")),
+    }
+}
+
+fn is_expected_relay_close(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::NotConnected
+    )
 }
 
 struct RelayTasks {
@@ -1015,6 +1040,8 @@ mod tests {
 
     struct FailingStream;
 
+    struct ResettingStream;
+
     #[test]
     fn basic_proxy_auth_is_case_insensitive_and_rejects_duplicates() {
         let auth = ProxyAuth::new("alice", "s3cret");
@@ -1037,6 +1064,42 @@ mod tests {
     }
 
     impl AsyncWrite for FailingStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buffer: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncRead for ResettingStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            _buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            )))
+        }
+    }
+
+    impl AsyncWrite for ResettingStream {
         fn poll_write(
             self: std::pin::Pin<&mut Self>,
             _context: &mut std::task::Context<'_>,
@@ -1220,7 +1283,13 @@ mod tests {
     #[tokio::test]
     async fn relay_propagates_io_errors() {
         let error = relay(FailingStream, FailingStream).await.unwrap_err();
+        assert!(format!("{error:#}").contains("relay client->remote I/O failed"));
         assert!(format!("{error:#}").contains("synthetic read failure"));
+    }
+
+    #[tokio::test]
+    async fn relay_accepts_common_peer_disconnects() {
+        relay(ResettingStream, ResettingStream).await.unwrap();
     }
 
     #[tokio::test]
