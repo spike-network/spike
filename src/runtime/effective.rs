@@ -442,6 +442,13 @@ fn validate_selections(
             .values()
             .find(|group| group.name.eq_ignore_ascii_case(group_name))
             .with_context(|| format!("unknown group `{group_name}`"))?;
+        if !group.kind.supports_manual_selection() {
+            bail!(
+                "policy group `{}` ({}) does not support manual selection",
+                group.name,
+                group.kind.as_str()
+            );
+        }
         if !group
             .members
             .iter()
@@ -470,12 +477,14 @@ fn effective_groups(
                 .find(|(name, _)| name.eq_ignore_ascii_case(&group.name))
                 .map(|(_, member)| member.clone());
             let selected_member = match group.kind {
-                GroupKind::Select | GroupKind::Other | GroupKind::UrlTest | GroupKind::Smart => {
-                    override_member
-                        .or_else(|| group.default_member.clone())
-                        .or_else(|| group.members.first().cloned())
-                }
-                GroupKind::Fallback | GroupKind::LoadBalance => group.members.first().cloned(),
+                GroupKind::Select
+                | GroupKind::Other
+                | GroupKind::UrlTest
+                | GroupKind::Fallback
+                | GroupKind::Smart => override_member
+                    .or_else(|| group.default_member.clone())
+                    .or_else(|| group.members.first().cloned()),
+                GroupKind::LoadBalance => group.members.first().cloned(),
             };
             EffectiveGroup {
                 name: group.name.clone(),

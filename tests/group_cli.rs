@@ -111,8 +111,12 @@ impl RunningSpike {
             format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
                  proxy-test-url = {probe_url}\n\
+                 [Proxy]\nA = http, 127.0.0.1, 8001\nB = http, 127.0.0.1, 8002\n\
                  [Proxy Group]\nZulu = select, DIRECT\n\
                  Ops = select, DIRECT, REJECT\n\
+                 Fast = url-test, A, B\n\
+                 Home = fallback, A, B\n\
+                 Adaptive = smart, A, B\n\
                  Alpha = select, DIRECT, hidden=true\n\
                  [Rule]\nFINAL,DIRECT\n"
             ),
@@ -202,11 +206,11 @@ fn runtime_group_commands_list_select_and_probe_members() {
         .iter()
         .map(|group| group["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["Zulu", "Ops", "Alpha"]);
+    assert_eq!(names, ["Zulu", "Ops", "Fast", "Home", "Adaptive", "Alpha"]);
     assert_eq!(groups[0]["hidden"], false);
     assert_eq!(groups[1]["kind"], "select");
     assert_eq!(groups[1]["selected"], "DIRECT");
-    assert_eq!(groups[2]["hidden"], true);
+    assert_eq!(groups[5]["hidden"], true);
 
     let selection = runtime.group(&["select", "ops", "reject", "--json"]);
     assert!(selection.status.success(), "{}", stderr(&selection));
@@ -214,6 +218,34 @@ fn runtime_group_commands_list_select_and_probe_members() {
     assert_eq!(selection["revision"], 1);
     assert_eq!(selection["group"], "Ops");
     assert_eq!(selection["member"], "REJECT");
+    assert_eq!(selection["override_active"], false);
+
+    for group in ["Fast", "Home", "Adaptive"] {
+        let selection = runtime.group(&["select", group, "B", "--json"]);
+        assert!(selection.status.success(), "{}", stderr(&selection));
+        let selection: Value = serde_json::from_slice(&selection.stdout).unwrap();
+        assert_eq!(selection["group"], group);
+        assert_eq!(selection["member"], "B");
+        assert_eq!(selection["override_active"], true);
+
+        let list = runtime.group(&["list", "--json"]);
+        let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+        let listed = list["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["name"] == group)
+            .unwrap();
+        assert_eq!(listed["selected"], "B");
+        assert_eq!(listed["override_member"], "B");
+
+        let cleared = runtime.group(&["auto", group, "--json"]);
+        assert!(cleared.status.success(), "{}", stderr(&cleared));
+        let cleared: Value = serde_json::from_slice(&cleared.stdout).unwrap();
+        assert_eq!(cleared["group"], group);
+        assert_eq!(cleared["member"], "A");
+        assert_eq!(cleared["override_active"], false);
+    }
 
     let list = runtime.group(&["list"]);
     assert!(list.status.success(), "{}", stderr(&list));

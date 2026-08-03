@@ -252,3 +252,28 @@ fn manual_selection_survives_reload_restart_and_stale_member_falls_back() {
         "temporary files remain: {leftovers:?}"
     );
 }
+
+#[test]
+fn clearing_selection_removes_persisted_state_and_restores_default() {
+    let fixture = Fixture::new();
+    let runtime = RunningSpike::start(&fixture.profile, &fixture.state_root);
+    let selected = runtime.group(&["select", "Ops", "REJECT"]);
+    assert!(selected.status.success(), "{}", stderr(&selected));
+    assert_eq!(runtime.selected(), "REJECT");
+
+    let cleared = runtime.group(&["auto", "Ops", "--json"]);
+    assert!(cleared.status.success(), "{}", stderr(&cleared));
+    let cleared: Value = serde_json::from_slice(&cleared.stdout).unwrap();
+    assert_eq!(cleared["member"], "DIRECT");
+    assert_eq!(cleared["override_active"], false);
+    assert_eq!(runtime.selected(), "DIRECT");
+    runtime.stop();
+
+    let persisted: Value =
+        serde_json::from_slice(&std::fs::read(fixture.state_file()).unwrap()).unwrap();
+    assert!(persisted["selections"].as_object().unwrap().is_empty());
+
+    let restarted = RunningSpike::start(&fixture.profile, &fixture.state_root);
+    assert_eq!(restarted.selected(), "DIRECT");
+    restarted.stop();
+}

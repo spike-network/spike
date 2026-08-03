@@ -210,6 +210,13 @@ impl PolicyEngine {
             .table
             .find_group(group)
             .with_context(|| format!("unknown group `{group}`"))?;
+        if !group.kind.supports_manual_selection() {
+            bail!(
+                "policy group `{}` ({}) does not support manual selection",
+                group.name,
+                group.kind.as_str()
+            );
+        }
         let member = group
             .members
             .iter()
@@ -225,35 +232,58 @@ impl PolicyEngine {
         let (group, member) = self.canonical_selection(group, member)?;
         let mut st = self.state.write().await;
         st.selected.insert(group.clone(), member.clone());
-        // Also pin url-test winner if user forces
-        if let Some(definition) = self.table.find_group(&group) {
-            match definition.kind {
-                GroupKind::UrlTest => {
-                    st.url_test_winner.insert(group.clone(), member.clone());
-                }
-                GroupKind::Smart => {
-                    st.smart_last_selected.insert(group.clone(), member.clone());
-                }
-                _ => {}
-            }
-        }
         drop(st);
         crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok((group, member))
     }
 
+    /// Clear a manual selection or automatic-group override.
+    pub async fn clear_member_selection(&self, group: &str) -> Result<String> {
+        let group = self
+            .table
+            .find_group(group)
+            .with_context(|| format!("unknown group `{group}`"))?;
+        if !group.kind.supports_manual_selection() {
+            bail!(
+                "policy group `{}` ({}) does not support manual selection",
+                group.name,
+                group.kind.as_str()
+            );
+        }
+        let group = group.name.clone();
+        self.state.write().await.selected.remove(&group);
+        crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
+        Ok(group)
+    }
+
+    pub async fn current_override(&self, group: &str) -> Option<String> {
+        let group = self.table.find_group(group)?;
+        if !group.kind.supports_manual_override() {
+            return None;
+        }
+        self.state.read().await.selected.get(&group.name).cloned()
+    }
+
+    async fn manual_override(&self, group: &GroupDef) -> Option<String> {
+        if !group.kind.supports_manual_override() {
+            return None;
+        }
+        self.state.read().await.selected.get(&group.name).cloned()
+    }
+
     pub async fn current_selection(&self, group: &str) -> Option<String> {
         let g = self.table.find_group(group)?;
+        if let Some(selected) = self.state.read().await.selected.get(&g.name).cloned() {
+            return Some(selected);
+        }
         if g.kind == GroupKind::Fallback {
             return self.fallback_order(g).await.into_iter().next();
         }
         let st = self.state.read().await;
         match g.kind {
-            GroupKind::Select | GroupKind::Other => st
-                .selected
-                .get(&g.name)
-                .cloned()
-                .or_else(|| g.default_member.clone())
+            GroupKind::Select | GroupKind::Other => g
+                .default_member
+                .clone()
                 .or_else(|| g.members.first().cloned()),
             GroupKind::UrlTest => st
                 .url_test_winner
@@ -261,10 +291,9 @@ impl PolicyEngine {
                 .cloned()
                 .or_else(|| g.members.first().cloned()),
             GroupKind::Smart => st
-                .selected
+                .smart_last_selected
                 .get(&g.name)
                 .cloned()
-                .or_else(|| st.smart_last_selected.get(&g.name).cloned())
                 .or_else(|| g.members.first().cloned()),
             _ => g.members.first().cloned(),
         }
@@ -404,6 +433,11 @@ impl PolicyEngine {
                 .or_else(|| group.default_member.clone())
                 .with_context(|| format!("policy group `{}` has no members", group.name))
         };
+        if group.kind.supports_manual_override()
+            && let Some(selected) = state.selected.get(&group.name)
+        {
+            return Ok((selected.clone(), "manual_override"));
+        }
         match group.kind {
             GroupKind::Select | GroupKind::Other => {
                 if let Some(selected) = state.selected.get(&group.name) {
@@ -808,6 +842,15 @@ impl PolicyEngine {
             .find_group(policy)
             .cloned()
             .with_context(|| format!("http: unknown policy `{policy}`"))?;
+        if let Some(member) = self.manual_override(&group).await {
+            debug!(group = %group.name, %member, "automatic group manual override");
+            return self
+                .dial_http_inner(&member, target_host, target_port, chain)
+                .await
+                .with_context(|| {
+                    format!("policy group `{}` manual override `{member}`", group.name)
+                });
+        }
         match group.kind {
             GroupKind::Select | GroupKind::Other => {
                 let member = self.pick_select_or_heuristic(&group).await?;
@@ -972,56 +1015,62 @@ impl PolicyEngine {
                 .cloned()
                 .with_context(|| format!("udp: unknown policy `{policy}`"))?;
 
-            let member = match group.kind {
-                GroupKind::Select | GroupKind::Other => {
-                    self.pick_select_or_heuristic(&group).await?
-                }
-                GroupKind::Fallback => {
-                    self.kick_background_probes(&group);
-                    self.fallback_order(&group)
-                        .await
-                        .into_iter()
-                        .next()
-                        .with_context(|| {
-                            format!("fallback group `{}` has no members", group.name)
-                        })?
-                }
-                GroupKind::UrlTest => {
-                    if group.evaluate_before_use {
-                        let needs_probe = {
-                            let state = self.state.read().await;
-                            state
-                                .last_eval
-                                .get(&group.name)
-                                .map(|checked| checked.elapsed() >= group.interval)
-                                .unwrap_or(true)
-                        };
-                        if needs_probe {
-                            self.run_probes_parallel(&group).await;
-                        }
-                    } else {
-                        self.kick_background_probes(&group);
+            let member = if let Some(member) = self.manual_override(&group).await {
+                member
+            } else {
+                match group.kind {
+                    GroupKind::Select | GroupKind::Other => {
+                        self.pick_select_or_heuristic(&group).await?
                     }
-                    self.url_test_dial_order(&group)
-                        .await
-                        .into_iter()
-                        .next()
-                        .with_context(|| {
-                            format!("url-test group `{}` has no members", group.name)
-                        })?
-                }
-                GroupKind::LoadBalance => {
-                    self.kick_background_probes(&group);
-                    self.pick_load_balance(&group, target_host).await?
-                }
-                GroupKind::Smart => {
-                    self.prepare_smart_group(&group).await;
-                    self.kick_background_probes(&group);
-                    self.smart_dial_order(&group, target_host, "UDP")
-                        .await
-                        .into_iter()
-                        .next()
-                        .with_context(|| format!("smart group `{}` has no members", group.name))?
+                    GroupKind::Fallback => {
+                        self.kick_background_probes(&group);
+                        self.fallback_order(&group)
+                            .await
+                            .into_iter()
+                            .next()
+                            .with_context(|| {
+                                format!("fallback group `{}` has no members", group.name)
+                            })?
+                    }
+                    GroupKind::UrlTest => {
+                        if group.evaluate_before_use {
+                            let needs_probe = {
+                                let state = self.state.read().await;
+                                state
+                                    .last_eval
+                                    .get(&group.name)
+                                    .map(|checked| checked.elapsed() >= group.interval)
+                                    .unwrap_or(true)
+                            };
+                            if needs_probe {
+                                self.run_probes_parallel(&group).await;
+                            }
+                        } else {
+                            self.kick_background_probes(&group);
+                        }
+                        self.url_test_dial_order(&group)
+                            .await
+                            .into_iter()
+                            .next()
+                            .with_context(|| {
+                                format!("url-test group `{}` has no members", group.name)
+                            })?
+                    }
+                    GroupKind::LoadBalance => {
+                        self.kick_background_probes(&group);
+                        self.pick_load_balance(&group, target_host).await?
+                    }
+                    GroupKind::Smart => {
+                        self.prepare_smart_group(&group).await;
+                        self.kick_background_probes(&group);
+                        self.smart_dial_order(&group, target_host, "UDP")
+                            .await
+                            .into_iter()
+                            .next()
+                            .with_context(|| {
+                                format!("smart group `{}` has no members", group.name)
+                            })?
+                    }
                 }
             };
 
@@ -1215,6 +1264,16 @@ impl PolicyEngine {
         let Some(group) = self.table.find_group(policy).cloned() else {
             bail!("unknown policy `{policy}`");
         };
+
+        if let Some(member) = self.manual_override(&group).await {
+            debug!(group = %group.name, %member, "automatic group manual override");
+            return self
+                .dial_inner(&member, target_host, target_port, chain)
+                .await
+                .with_context(|| {
+                    format!("policy group `{}` manual override `{member}`", group.name)
+                });
+        }
 
         match group.kind {
             GroupKind::Select | GroupKind::Other => {
@@ -2845,6 +2904,125 @@ Home = fallback, A, B
         engine.mark_dead("Home", "A").await;
         engine.mark_alive("Home", "B", Some(12)).await;
         assert_eq!(engine.current_selection("Home").await.as_deref(), Some("B"));
+    }
+
+    #[tokio::test]
+    async fn url_test_and_fallback_overrides_are_strict_until_cleared() {
+        for kind in ["url-test", "fallback"] {
+            let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let target_port = target.local_addr().unwrap().port();
+            let engine = engine_from_profile(&format!(
+                r#"
+[Proxy Group]
+Automatic = {kind}, REJECT, DIRECT
+"#,
+            ));
+
+            engine.select_member("Automatic", "REJECT").await.unwrap();
+            assert_eq!(
+                engine.current_override("Automatic").await.as_deref(),
+                Some("REJECT")
+            );
+            assert_eq!(
+                engine.current_selection("Automatic").await.as_deref(),
+                Some("REJECT")
+            );
+            let explanation = engine.explain_policy("Automatic", "127.0.0.1", "TCP").await;
+            assert_eq!(explanation.groups[0].basis, "manual_override");
+            let error = engine
+                .dial("Automatic", "127.0.0.1", target_port)
+                .await
+                .err()
+                .expect("strict override must fail instead of trying another member");
+            assert!(error.to_string().contains("manual override"));
+            assert!(
+                timeout(Duration::from_millis(50), target.accept())
+                    .await
+                    .is_err(),
+                "{kind} ignored its strict override"
+            );
+
+            engine.clear_member_selection("Automatic").await.unwrap();
+            assert_eq!(engine.current_override("Automatic").await, None);
+            let stream = engine
+                .dial("Automatic", "127.0.0.1", target_port)
+                .await
+                .unwrap();
+            let route = stream.outbound_route().unwrap();
+            assert_eq!(route.node, "DIRECT");
+            let _ = timeout(Duration::from_secs(1), target.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_override_does_not_start_backup_connectors() {
+        let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let (proxy_port, proxy_task) = start_http_connect_proxy().await;
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+Bad = http, 127.0.0.1, 1
+Good = http, 127.0.0.1, {proxy_port}
+[Proxy Group]
+Adaptive = smart, Bad, Good, timeout=1
+"#,
+        ));
+        engine.select_member("Adaptive", "Bad").await.unwrap();
+
+        let error = engine
+            .dial("Adaptive", "127.0.0.1", target_port)
+            .await
+            .err()
+            .expect("smart override must fail instead of starting a backup connector");
+        assert!(error.to_string().contains("manual override"), "{error:#}");
+        assert!(
+            timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            engine
+                .resolve_udp_leaf("Adaptive", "example.com")
+                .await
+                .unwrap()
+                .leaf_name,
+            "Bad"
+        );
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn automatic_group_override_applies_to_udp_resolution() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Fast = url-test, A, B
+Home = fallback, A, B
+Adaptive = smart, A, B
+Balance = load-balance, A, B
+"#,
+        );
+
+        for group in ["Fast", "Home", "Adaptive"] {
+            engine.select_member(group, "B").await.unwrap();
+            let resolved = engine.resolve_udp_leaf(group, "example.com").await.unwrap();
+            assert_eq!(resolved.leaf_name, "B", "group={group}");
+        }
+        assert!(
+            engine
+                .select_member("Balance", "B")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("does not support manual selection")
+        );
     }
 
     #[test]

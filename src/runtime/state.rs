@@ -63,6 +63,22 @@ impl SelectionStore {
         Ok(())
     }
 
+    pub(crate) async fn remove(&self, group: &str) -> Result<()> {
+        let mut state = self.selections.lock().await;
+        let Some(canonical) = state
+            .keys()
+            .find(|candidate| candidate.eq_ignore_ascii_case(group))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let mut next = state.clone();
+        next.remove(&canonical);
+        write_selection_state(&self.path, &next).await?;
+        *state = next;
+        Ok(())
+    }
+
     pub(crate) async fn replace(&self, next: BTreeMap<String, String>) -> Result<()> {
         let mut state = self.selections.lock().await;
         if *state == next {

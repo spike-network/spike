@@ -635,6 +635,16 @@ enum GroupCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Clear a manual choice and resume the group's configured/automatic behavior
+    Auto {
+        #[arg(value_name = "GROUP")]
+        group: String,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print a stable JSON object
+        #[arg(long)]
+        json: bool,
+    },
     /// Probe every member in a running group, or one optional member
     Test {
         #[arg(value_name = "GROUP")]
@@ -1258,6 +1268,24 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
             }
             Err(error) => Ok(report_control_error(error)),
         },
+        GroupCmd::Auto {
+            group,
+            client,
+            json,
+        } => match client
+            .into_client(&directories.runtime_dir)
+            .and_then(|client| client.clear_group_selection(&group))
+        {
+            Ok(selection) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&selection)?);
+                } else {
+                    print_control_group_selection(&selection);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(error) => Ok(report_control_error(error)),
+        },
         GroupCmd::Test {
             group,
             member,
@@ -1809,10 +1837,11 @@ fn print_control_groups(groups: &ControlGroups) {
     println!("groups: {}", groups.groups.len());
     for group in &groups.groups {
         println!(
-            "{}  type={}  selected={}  members={} [{}]",
+            "{}  type={}  selected={}  override={}  members={} [{}]",
             group.name,
             group.kind,
             group.selected.as_deref().unwrap_or("-"),
+            group.override_member.as_deref().unwrap_or("-"),
             group.members.len(),
             display_members(&group.members)
         );
@@ -1823,6 +1852,7 @@ fn print_control_group_selection(selection: &ControlGroupSelection) {
     println!("revision: {}", selection.revision);
     println!("group: {}", selection.group);
     println!("selected: {}", selection.member);
+    println!("override: {}", selection.override_active);
 }
 
 fn print_control_group_test(test: &ControlGroupTest) {

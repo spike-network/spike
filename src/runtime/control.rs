@@ -548,6 +548,11 @@ impl ControlPlane {
         let _reload_guard = self.reload_lock.lock().await;
         let snap = self.state.load_full();
         let (group, member) = snap.engine.canonical_selection(group, member)?;
+        let override_active = snap
+            .engine
+            .table()
+            .find_group(&group)
+            .is_some_and(|group| group.kind.supports_manual_override());
         self.selection_store
             .set(group.clone(), member.clone())
             .await
@@ -559,8 +564,50 @@ impl ControlPlane {
             revision: snap.revision,
             group,
             member,
+            override_active,
         };
         self.events.publish("group.selected", &selection);
+        Ok(selection)
+    }
+
+    pub async fn clear_group_selection(
+        &self,
+        group: &str,
+    ) -> Result<crate::runtime::ControlGroupSelection> {
+        let _reload_guard = self.reload_lock.lock().await;
+        let snap = self.state.load_full();
+        let definition = snap
+            .engine
+            .table()
+            .find_group(group)
+            .with_context(|| format!("unknown group `{group}`"))?;
+        if !definition.kind.supports_manual_selection() {
+            anyhow::bail!(
+                "policy group `{}` ({}) does not support manual selection",
+                definition.name,
+                definition.kind.as_str()
+            );
+        }
+        let group = definition.name.clone();
+        self.selection_store
+            .remove(&group)
+            .await
+            .context("persist cleared group selection")?;
+        snap.engine.clear_member_selection(&group).await?;
+        let member = snap
+            .engine
+            .current_selection(&group)
+            .await
+            .with_context(|| format!("policy group `{group}` has no members"))?;
+        let selection = crate::runtime::ControlGroupSelection {
+            schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            group,
+            member,
+            override_active: false,
+        };
+        self.events.publish("group.selection_cleared", &selection);
         Ok(selection)
     }
 
@@ -572,6 +619,7 @@ impl ControlPlane {
                 continue;
             };
             let selected = snap.engine.current_selection(name).await;
+            let override_member = snap.engine.current_override(name).await;
             let smart = snap.engine.smart_group_report(g).await;
             out.push(crate::runtime::ControlGroup {
                 name: name.clone(),
@@ -579,6 +627,7 @@ impl ControlPlane {
                 members: g.members.clone(),
                 hidden: g.hidden,
                 selected,
+                override_member,
                 smart,
             });
         }
@@ -1540,7 +1589,10 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/events/stream", get(control_event_stream))
         .route("/groups", get(control_groups))
         .route("/groups/test", post(control_group_test))
-        .route("/groups/{name}/select", put(control_group_select))
+        .route(
+            "/groups/{name}/select",
+            put(control_group_select).delete(control_group_clear_selection),
+        )
         .route(
             "/group-tests",
             get(control_group_test_tasks).post(control_group_test_start),
@@ -1553,7 +1605,7 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/dns/flush", post(control_dns_flush))
         .route("/reload", post(control_reload).put(control_reload))
         .route("/reload/preview", post(control_reload_preview))
-        .route("/select", post(control_select))
+        .route("/select", post(control_select).delete(control_clear_select))
         .route("/logs", get(control_logs))
         .route("/logs/stream", get(control_log_stream))
         .route("/metrics", get(control_metrics_prometheus))
@@ -2192,6 +2244,16 @@ async fn control_group_select(
     }
 }
 
+async fn control_group_clear_selection(
+    State(state): State<ControlApiState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    match state.plane.clear_group_selection(&name).await {
+        Ok(selection) => control_json(StatusCode::OK, selection),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
 async fn control_group_test(State(state): State<ControlApiState>, body: Bytes) -> Response {
     let value = match parse_json_value(&body) {
         Ok(value) => value,
@@ -2292,6 +2354,24 @@ async fn control_select(State(state): State<ControlApiState>, body: Bytes) -> Re
         return control_error(StatusCode::BAD_REQUEST, "need group and member");
     }
     match state.plane.select_group(group, member).await {
+        Ok(selection) => control_json(StatusCode::OK, selection),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_clear_select(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let value = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let group = value
+        .get("group")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    if group.is_empty() {
+        return control_error(StatusCode::BAD_REQUEST, "need group");
+    }
+    match state.plane.clear_group_selection(group).await {
         Ok(selection) => control_json(StatusCode::OK, selection),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }

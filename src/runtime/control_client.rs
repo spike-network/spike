@@ -336,6 +336,8 @@ pub struct ControlGroup {
     pub hidden: bool,
     pub selected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart: Option<ControlSmartGroup>,
 }
 
@@ -385,6 +387,8 @@ pub struct ControlGroupSelection {
     pub revision: u64,
     pub group: String,
     pub member: String,
+    #[serde(default)]
+    pub override_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -966,6 +970,25 @@ impl ControlApiClient {
         Ok(selection)
     }
 
+    pub fn clear_group_selection(
+        &self,
+        group: &str,
+    ) -> Result<ControlGroupSelection, ControlClientError> {
+        let selection: ControlGroupSelection =
+            self.delete_json_body("select", &serde_json::json!({ "group": group }))?;
+        validate_group_payload(
+            selection.schema_version,
+            selection.ok,
+            "group selection clear",
+        )?;
+        if selection.override_active {
+            return Err(ControlClientError::InvalidGroup(
+                "cleared group selection still reports an active override".into(),
+            ));
+        }
+        Ok(selection)
+    }
+
     pub fn test_group(
         &self,
         group: &str,
@@ -1155,6 +1178,23 @@ impl ControlApiClient {
         let request = self
             .client
             .post(endpoint.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        self.execute_json(endpoint, request)
+    }
+
+    pub fn delete_json_body<T: DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ControlClientError> {
+        let endpoint = self.endpoint(path)?;
+        let body = serde_json::to_vec(body).map_err(|error| {
+            ControlClientError::Configuration(format!("cannot encode request JSON: {error}"))
+        })?;
+        let request = self
+            .client
+            .delete(endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         self.execute_json(endpoint, request)

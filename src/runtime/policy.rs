@@ -32,6 +32,14 @@ impl GroupKind {
             Self::Other => "other",
         }
     }
+
+    pub(crate) fn supports_manual_selection(self) -> bool {
+        !matches!(self, Self::LoadBalance)
+    }
+
+    pub(crate) fn supports_manual_override(self) -> bool {
+        matches!(self, Self::UrlTest | Self::Fallback | Self::Smart)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
