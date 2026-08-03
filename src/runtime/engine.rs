@@ -1144,7 +1144,9 @@ where
 
     let result = connection
         .run(async {
-            let remote = engine.dial(&policy_name, &host, destination.port()).await?;
+            let remote = engine
+                .dial_with_ip(&policy_name, &host, destination.port(), route.ip)
+                .await?;
             inbound::log_outbound_connected(&remote);
             let client = inbound::ActivityStream::new(client, activity.clone());
             let remote = inbound::ActivityStream::remote(remote, activity);

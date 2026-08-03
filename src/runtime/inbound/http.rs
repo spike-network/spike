@@ -116,7 +116,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 .await;
             return Ok(());
         }
-        match connection.run(engine.dial(&policy_name, &host, port)).await {
+        match connection
+            .run(engine.dial_with_ip(&policy_name, &host, port, route.ip))
+            .await
+        {
             Ok(remote) => {
                 log_outbound_connected(&remote);
                 let mut remote = ActivityStream::remote(remote, ctx.activity.clone());

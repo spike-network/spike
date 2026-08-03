@@ -29,6 +29,8 @@ use tokio::time::Instant;
 pub(crate) struct ResolvedPolicy {
     pub policy: String,
     pub rule: String,
+    /// Destination IP resolved during rule matching, if any.
+    pub ip: Option<std::net::IpAddr>,
 }
 
 pub(crate) async fn resolve_policy_meta(
@@ -42,6 +44,7 @@ pub(crate) async fn resolve_policy_meta(
         return ResolvedPolicy {
             policy: p.to_string(),
             rule: "PRE-RULE".into(),
+            ip: None,
         };
     }
     let detail = router.match_meta_async(meta, Some(dns), Some(geoip)).await;
@@ -50,6 +53,7 @@ pub(crate) async fn resolve_policy_meta(
             Some(index) => format!("{}#{index}", detail.rule_type),
             None => detail.rule_type,
         },
+        ip: detail.resolved_ip.as_deref().and_then(|s| s.parse().ok()),
         policy: detail.policy,
     }
 }

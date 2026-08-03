@@ -83,7 +83,10 @@ where
             record_data_plane_route(cid, &engine, &route);
             info!(%peer, %host, port, %policy_name, id = cid, "SOCKS5 CONNECT");
 
-            match connection.run(engine.dial(&policy_name, &host, port)).await {
+            match connection
+                .run(engine.dial_with_ip(&policy_name, &host, port, route.ip))
+                .await
+            {
                 Ok(remote) => {
                     log_outbound_connected(&remote);
                     let remote = ActivityStream::remote(remote, ctx.activity.clone());

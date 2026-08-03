@@ -40,14 +40,45 @@ impl Default for DialOptions {
 
 /// Connect to `host:port`, optionally filtering out IPv6 results.
 pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<TcpStream> {
-    let result = tokio::time::timeout(opts.timeout, tcp_connect_inner(host, port, opts)).await;
+    tcp_connect_with_ip(host, port, opts, None).await
+}
+
+/// Like [`tcp_connect`], but tries `resolved_ip` (from rule matching) first to
+/// avoid resolving the host a second time.
+pub(crate) async fn tcp_connect_with_ip(
+    host: &str,
+    port: u16,
+    opts: DialOptions,
+    resolved_ip: Option<std::net::IpAddr>,
+) -> Result<TcpStream> {
+    let result = tokio::time::timeout(
+        opts.timeout,
+        tcp_connect_inner(host, port, opts, resolved_ip),
+    )
+    .await;
     match result {
         Ok(inner) => inner,
         Err(_) => bail!("connect {host}:{port} timed out after {:?}", opts.timeout),
     }
 }
 
-async fn tcp_connect_inner(host: &str, port: u16, opts: DialOptions) -> Result<TcpStream> {
+async fn tcp_connect_inner(
+    host: &str,
+    port: u16,
+    opts: DialOptions,
+    resolved_ip: Option<std::net::IpAddr>,
+) -> Result<TcpStream> {
+    if let Some(ip) = resolved_ip
+        && (opts.ipv6 || ip.is_ipv4())
+        && host.parse::<std::net::IpAddr>().is_err()
+    {
+        match TcpStream::connect(SocketAddr::new(ip, port)).await {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                tracing::debug!(%host, %ip, error = %e, "pre-resolved dial failed; re-resolving")
+            }
+        }
+    }
     let candidates = resolve_addresses(host, port, opts).await?;
     let mut last_err = None;
     for addr in candidates {
@@ -406,6 +437,7 @@ pub async fn dial_with_transport(
     target_host: &str,
     target_port: u16,
     opts: DialOptions,
+    resolved_ip: Option<std::net::IpAddr>,
 ) -> Result<AnyStream> {
     match outbound {
         Outbound::Reject => bail!("rejected by policy"),
@@ -414,7 +446,7 @@ pub async fn dial_with_transport(
                 // underlying on DIRECT is unusual; treat transport as already the target.
                 return Ok(t);
             }
-            let s = tcp_connect(target_host, target_port, opts)
+            let s = tcp_connect_with_ip(target_host, target_port, opts, resolved_ip)
                 .await
                 .with_context(|| format!("DIRECT connect {target_host}:{target_port}"))?;
             Ok(AnyStream::new(s))
@@ -1060,6 +1092,7 @@ mod parse_tests {
             "target.example",
             443,
             DialOptions::default(),
+            None,
         );
         let inspect = async move {
             let mut record = [0u8; 3];

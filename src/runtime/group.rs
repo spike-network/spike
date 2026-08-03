@@ -773,9 +773,22 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
     ) -> Result<AnyStream> {
+        self.dial_with_ip(policy, target_host, target_port, None)
+            .await
+    }
+
+    /// Like [`Self::dial`], with an optional destination IP already resolved
+    /// during rule matching (used by DIRECT to skip a second lookup).
+    pub async fn dial_with_ip(
+        self: &Arc<Self>,
+        policy: &str,
+        target_host: &str,
+        target_port: u16,
+        resolved_ip: Option<std::net::IpAddr>,
+    ) -> Result<AnyStream> {
         let started = Instant::now();
         let result = self
-            .dial_inner(policy, target_host, target_port, Vec::new())
+            .dial_inner(policy, target_host, target_port, Vec::new(), resolved_ip)
             .await;
         self.metrics.observe_outbound_connect(started.elapsed());
         result
@@ -931,7 +944,7 @@ impl PolicyEngine {
             let headers = proxy_headers::parse_and_expand(headers.as_deref())?;
             let (transport, route_chain) = if let Some(underlying) = &leaf.underlying {
                 let transport = self
-                    .dial_inner(underlying, server, *port, chain.clone())
+                    .dial_inner(underlying, server, *port, chain.clone(), None)
                     .await
                     .with_context(|| {
                         format!("underlying-proxy `{underlying}` to {server}:{port}")
@@ -960,7 +973,7 @@ impl PolicyEngine {
         }
 
         let stream = self
-            .dial_leaf(leaf_name, leaf, target_host, target_port, chain)
+            .dial_leaf(leaf_name, leaf, target_host, target_port, chain, None)
             .await?;
         Ok(HttpDial {
             stream,
@@ -977,7 +990,7 @@ impl PolicyEngine {
         target_port: u16,
         chain: Vec<String>,
     ) -> Result<AnyStream> {
-        self.dial_inner(policy, target_host, target_port, chain)
+        self.dial_inner(policy, target_host, target_port, chain, None)
             .await
     }
 
@@ -1092,6 +1105,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         chain: Vec<String>,
+        resolved_ip: Option<std::net::IpAddr>,
     ) -> Result<AnyStream> {
         if let Some(underlying) = &leaf.underlying {
             let server = match &leaf.outbound {
@@ -1159,7 +1173,7 @@ impl PolicyEngine {
                     target_port,
                     || async {
                         let transport = self
-                            .dial_inner(underlying, server, *port, chain.clone())
+                            .dial_inner(underlying, server, *port, chain.clone(), None)
                             .await
                             .with_context(|| {
                                 format!("underlying-proxy `{underlying}` to {server}:{port}")
@@ -1193,7 +1207,7 @@ impl PolicyEngine {
                 "dial via underlying-proxy"
             );
             let transport = self
-                .dial_inner(und, srv, port, chain.clone())
+                .dial_inner(und, srv, port, chain.clone(), None)
                 .await
                 .with_context(|| format!("underlying-proxy `{und}` to {srv}:{port}"))?;
             let route_chain = transport
@@ -1211,6 +1225,7 @@ impl PolicyEngine {
                 target_host,
                 target_port,
                 self.dial_opts,
+                resolved_ip,
             )
             .await,
             policy,
@@ -1224,11 +1239,12 @@ impl PolicyEngine {
         target_host: &'a str,
         target_port: u16,
         chain: Vec<String>,
+        resolved_ip: Option<std::net::IpAddr>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AnyStream>> + Send + 'a>> {
         let engine = Arc::clone(self);
         Box::pin(async move {
             engine
-                .dial_inner_impl(policy, target_host, target_port, chain)
+                .dial_inner_impl(policy, target_host, target_port, chain, resolved_ip)
                 .await
         })
     }
@@ -1239,6 +1255,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         mut chain: Vec<String>,
+        resolved_ip: Option<std::net::IpAddr>,
     ) -> Result<AnyStream> {
         if chain.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
             bail!("policy group nesting too deep at `{policy}`");
@@ -1256,7 +1273,7 @@ impl PolicyEngine {
         if let Some(leaf) = self.table.find_leaf(policy) {
             let leaf = leaf.clone();
             return self
-                .dial_leaf(policy, &leaf, target_host, target_port, chain)
+                .dial_leaf(policy, &leaf, target_host, target_port, chain, resolved_ip)
                 .await
                 .with_context(|| format!("dial leaf `{policy}` -> {target_host}:{target_port}"));
         }
@@ -1268,7 +1285,7 @@ impl PolicyEngine {
         if let Some(member) = self.manual_override(&group).await {
             debug!(group = %group.name, %member, "automatic group manual override");
             return self
-                .dial_inner(&member, target_host, target_port, chain)
+                .dial_inner(&member, target_host, target_port, chain, resolved_ip)
                 .await
                 .with_context(|| {
                     format!("policy group `{}` manual override `{member}`", group.name)
@@ -1284,7 +1301,7 @@ impl PolicyEngine {
                     .await
                     .with_context(|| format!("selection group `{}`", group.name))?;
                 debug!(group = %group.name, %member, "selection group member");
-                self.dial_inner(&member, target_host, target_port, chain)
+                self.dial_inner(&member, target_host, target_port, chain, resolved_ip)
                     .await
                     .with_context(|| {
                         format!(
@@ -1300,7 +1317,7 @@ impl PolicyEngine {
                 let mut last_err = None;
                 for member in order {
                     match self
-                        .dial_inner(&member, target_host, target_port, chain.clone())
+                        .dial_inner(&member, target_host, target_port, chain.clone(), resolved_ip)
                         .await
                     {
                         Ok(s) => {
@@ -1339,7 +1356,7 @@ impl PolicyEngine {
                 let mut last_err = None;
                 for member in order {
                     match self
-                        .dial_inner(&member, target_host, target_port, chain.clone())
+                        .dial_inner(&member, target_host, target_port, chain.clone(), resolved_ip)
                         .await
                     {
                         Ok(s) => {
@@ -1369,7 +1386,7 @@ impl PolicyEngine {
                     .with_context(|| format!("load-balance group `{}`", group.name))?;
                 debug!(group = %group.name, %member, host = %target_host, "load-balance");
                 match self
-                    .dial_inner(&member, target_host, target_port, chain.clone())
+                    .dial_inner(&member, target_host, target_port, chain.clone(), resolved_ip)
                     .await
                 {
                     Ok(s) => Ok(s),
@@ -1380,7 +1397,7 @@ impl PolicyEngine {
                         rest.retain(|m| !m.eq_ignore_ascii_case(&member));
                         for alt in rest {
                             if let Ok(s) = self
-                                .dial_inner(&alt, target_host, target_port, chain.clone())
+                                .dial_inner(&alt, target_host, target_port, chain.clone(), resolved_ip)
                                 .await
                             {
                                 return Ok(s);
@@ -1407,7 +1424,7 @@ impl PolicyEngine {
                 } else {
                     self.kick_background_probes(&group);
                 }
-                self.dial_smart(&group, target_host, target_port, chain)
+                self.dial_smart(&group, target_host, target_port, chain, resolved_ip)
                     .await
             }
         }
@@ -1611,6 +1628,7 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         chain: Vec<String>,
+        resolved_ip: Option<std::net::IpAddr>,
     ) -> Result<AnyStream> {
         use tokio::task::JoinSet;
 
@@ -1629,6 +1647,7 @@ impl PolicyEngine {
             target_port,
             chain.clone(),
             group.timeout,
+            resolved_ip,
         );
         let delay = tokio::time::sleep(backup_delay);
         tokio::pin!(delay);
@@ -1681,6 +1700,7 @@ impl PolicyEngine {
                                     target_port,
                                     chain.clone(),
                                     group.timeout,
+                                    resolved_ip,
                                 );
                             }
                         }
@@ -1698,6 +1718,7 @@ impl PolicyEngine {
                             target_port,
                             chain.clone(),
                             group.timeout,
+                            resolved_ip,
                         );
                     }
                 }
@@ -1713,6 +1734,7 @@ impl PolicyEngine {
                         target_port,
                         chain.clone(),
                         group.timeout,
+                        resolved_ip,
                     );
                 } else {
                     return Err(last_error
@@ -2306,6 +2328,7 @@ fn spawn_smart_dial(
     target_port: u16,
     chain: Vec<String>,
     attempt_timeout: Duration,
+    resolved_ip: Option<std::net::IpAddr>,
 ) {
     let engine = Arc::clone(engine);
     let target_host = target_host.to_string();
@@ -2313,7 +2336,7 @@ fn spawn_smart_dial(
         let started = Instant::now();
         let result = timeout(
             attempt_timeout,
-            engine.dial_inner(&member, &target_host, target_port, chain),
+            engine.dial_inner(&member, &target_host, target_port, chain, resolved_ip),
         )
         .await
         .map_err(|_| anyhow::anyhow!("smart connector timed out after {attempt_timeout:?}"))
