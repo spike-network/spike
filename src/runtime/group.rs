@@ -2320,6 +2320,7 @@ fn finish_outbound_route(
 type SmartDialOutcome = (String, Duration, Result<AnyStream>);
 type SmartHttpDialOutcome = (String, Duration, Result<HttpDial>);
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_smart_dial(
     attempts: &mut tokio::task::JoinSet<SmartDialOutcome>,
     engine: &Arc<PolicyEngine>,

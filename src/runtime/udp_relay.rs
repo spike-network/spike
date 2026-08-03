@@ -379,6 +379,7 @@ fn bind_udp_source(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client_udp(
     sock: &Arc<UdpSocket>,
     packet: &[u8],
