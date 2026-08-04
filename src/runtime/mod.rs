@@ -28,6 +28,7 @@ mod limits;
 mod linux_route;
 mod linux_tproxy;
 mod listen;
+mod mtproto;
 mod outbound;
 mod policy;
 mod policy_path;

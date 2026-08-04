@@ -490,9 +490,11 @@ fn validate_parsed_rule(
                 }
             }
             "PROTOCOL" => {
-                let ok = ["tcp", "udp", "http", "https", "quic", "doh", "dot", "doq"]
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(val));
+                let ok = [
+                    "tcp", "udp", "http", "https", "quic", "doh", "dot", "doq", "mtproto",
+                ]
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(val));
                 if !ok {
                     diags.push(Diagnostic {
                         severity: Severity::Info,

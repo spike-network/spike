@@ -718,6 +718,10 @@ fn protocol_match(req_proto: Option<&str>, rule: &str) -> bool {
     if rule == "UDP" && matches!(rp.as_str(), "UDP" | "QUIC") {
         return true;
     }
+    // Surge: PROTOCOL,MTProto for MTProxy inbound DC dials
+    if rule == "MTPROTO" && matches!(rp.as_str(), "MTPROTO" | "MTPROTO-PROXY") {
+        return true;
+    }
     if rule == "HTTP" && rp == "HTTP" {
         return true;
     }

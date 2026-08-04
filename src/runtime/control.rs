@@ -59,6 +59,8 @@ pub struct RuntimeSnapshot {
     pub loaded_at_unix: u64,
     /// hijack-dns listeners; aborted on reload when this snapshot is replaced.
     pub hijack: HijackServers,
+    /// Optional Telegram MTProxy inbound (`[MTProto]`).
+    pub mtproto: Option<Arc<crate::runtime::mtproto::MtprotoRuntime>>,
     pub(crate) selection_warnings: Vec<SelectionWarning>,
     pub(crate) provider_refresh: ProviderRefreshPlan,
 }
@@ -1404,6 +1406,32 @@ async fn load_snapshot_at_revision(
         Vec::new()
     };
 
+    let mtproto = match crate::runtime::mtproto::MtprotoConfig::from_profile(&profile) {
+        Ok(Some(cfg)) => {
+            info!(
+                interface = %cfg.interface,
+                port = cfg.port,
+                ipv6 = cfg.ipv6,
+                secret_chars = cfg.secret_hex.len(),
+                "[MTProto] configured"
+            );
+            let dc_map = if options.activate_runtime_state {
+                crate::runtime::mtproto::load_dc_map(&cfg.dc_config_url).await
+            } else {
+                crate::runtime::mtproto::DcMap::default()
+            };
+            Some(Arc::new(crate::runtime::mtproto::MtprotoRuntime {
+                config: cfg,
+                dc_map: Arc::new(dc_map),
+            }))
+        }
+        Ok(None) => None,
+        Err(error) => {
+            // Invalid MTProto section should fail load when present.
+            return Err(error).context("parse [MTProto]");
+        }
+    };
+
     let loaded_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1421,6 +1449,7 @@ async fn load_snapshot_at_revision(
         profile_path: profile_path.to_path_buf(),
         loaded_at_unix,
         hijack,
+        mtproto,
         selection_warnings,
         provider_refresh,
     }))

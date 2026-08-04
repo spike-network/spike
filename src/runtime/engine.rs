@@ -330,8 +330,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         },
     )?;
     let addrs = plan.data_addrs();
+    let mtproto_listener_count = snap.mtproto.is_some() as usize;
     let expected_capture_tasks = if transparent_capture { 2 } else { 0 };
-    let readiness = RuntimeReadiness::new(addrs.len(), expected_capture_tasks);
+    let readiness =
+        RuntimeReadiness::new(addrs.len() + mtproto_listener_count, expected_capture_tasks);
     let conn_log = ConnectionLog::new_with_events(200, Arc::clone(&events), runtime_metrics);
     let state = Arc::new(ArcSwap::from(snap));
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
@@ -540,7 +542,19 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         });
     }
 
-    if addrs.is_empty() && tun_runtime.is_none() && tproxy_tcp_listener.is_none() {
+    // MTProto (Telegram MTProxy) listen addr from current snapshot.
+    let mtproto_listen = state
+        .load()
+        .mtproto
+        .as_ref()
+        .map(|m| m.config.listen_addr())
+        .transpose()?;
+
+    if addrs.is_empty()
+        && tun_runtime.is_none()
+        && tproxy_tcp_listener.is_none()
+        && mtproto_listen.is_none()
+    {
         anyhow::bail!("no listen ports configured");
     }
 
@@ -556,6 +570,18 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             "spike proxy listening"
         );
         listeners.push((listener, kind));
+    }
+    if let Some(addr) = mtproto_listen {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind MTProto {addr}"))?;
+        info!(
+            %addr,
+            kind = "mtproto",
+            profile = %opts.profile.display(),
+            "spike MTProto (MTProxy) listening"
+        );
+        listeners.push((listener, "mtproto"));
     }
 
     let explicit_listeners_enabled = !listeners.is_empty();
@@ -921,6 +947,29 @@ fn track_connection(
             };
             if !allowed {
                 tracing::warn!(%peer, listener = %kind, "reject non-LAN client");
+                return;
+            }
+            if kind == "mtproto" {
+                let Some(mtproto) = snap.mtproto.clone() else {
+                    tracing::warn!(%peer, "MTProto connection but no [MTProto] config in snapshot");
+                    return;
+                };
+                if let Err(e) = crate::runtime::mtproto::handle_connection(
+                    socket,
+                    peer,
+                    mtproto,
+                    Arc::clone(&snap.router),
+                    Arc::clone(&snap.engine),
+                    conn_log,
+                    Arc::clone(&snap.general),
+                    Arc::clone(&snap.dns),
+                    Arc::clone(&snap.geoip),
+                    tcp_idle_timeout,
+                )
+                .await
+                {
+                    error!(%peer, error = %format_args!("{e:#}"), "MTProto connection error");
+                }
                 return;
             }
             if let Err(e) = inbound::handle_connection(

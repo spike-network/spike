@@ -893,8 +893,12 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             CapabilityStatus::Partial,
             "only the minimal SCRIPT rule evaluator runs; JavaScript does not",
         ),
+        "mtproto" => classified(
+            CapabilityStatus::Active,
+            "Telegram MTProxy inbound: secret auth, DC map, PROTOCOL,MTProto, AES-CTR relay",
+        ),
         "url rewrite" | "header rewrite" | "body rewrite" | "map local" | "mitm" | "panel"
-        | "keystore" | "wireguard" | "ssid setting" | "replica" | "mtproto" => classified(
+        | "keystore" | "wireguard" | "ssid setting" | "replica" => classified(
             CapabilityStatus::ParseOnly,
             "section is preserved but has no runtime executor",
         ),
