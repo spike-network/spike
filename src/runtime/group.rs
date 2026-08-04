@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-// AsyncReadExt used by read_http_status_line
+// AsyncReadExt used by probe HTTP header reads
 use tokio::sync::{RwLock, watch};
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -3439,18 +3439,6 @@ fn build_probe_request(target: &str, host: &str, forward: Option<&HttpForwardMet
     req
 }
 
-async fn read_http_status_line<S>(stream: &mut S) -> Result<()>
-where
-    S: AsyncRead + Unpin,
-{
-    let headers = read_http_response_headers(stream).await?;
-    let status_line = headers
-        .lines()
-        .next()
-        .context("probe response missing status line")?;
-    validate_http_status_line(status_line)
-}
-
 /// Read a full HTTP/1.x response header block (through CRLFCRLF) and validate
 /// the status line. Required so keep-alive reuse can issue a second HEAD.
 async fn read_http_response_headers<S>(stream: &mut S) -> Result<String>
@@ -4621,7 +4609,7 @@ Adaptive = smart, Bad, Good, timeout=1
             .write_all(b"GET http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\n\r\n")
             .await
             .unwrap();
-        read_http_status_line(&mut dial.stream).await.unwrap();
+        read_http_response_headers(&mut dial.stream).await.unwrap();
         tokio::task::yield_now().await;
 
         let group = engine.table().find_group("Adaptive").unwrap();
@@ -4718,10 +4706,7 @@ Adaptive = smart, Bad, Good, timeout=1
                 let n = stream.read(&mut buf).await.unwrap();
                 assert!(n > 0, "client closed before second HEAD");
                 pending.extend_from_slice(&buf[..n]);
-                while let Some(end) = pending
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                {
+                while let Some(end) = pending.windows(4).position(|window| window == b"\r\n\r\n") {
                     let _request: Vec<u8> = pending.drain(..=end + 3).collect();
                     heads += 1;
                     stream
@@ -4884,10 +4869,7 @@ G = url-test, DIRECT
                 let length = stream.read(&mut buf).await.unwrap();
                 assert!(length > 0, "probe closed before request headers");
                 pending.extend_from_slice(&buf[..length]);
-                while let Some(end) = pending
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                {
+                while let Some(end) = pending.windows(4).position(|window| window == b"\r\n\r\n") {
                     let request: Vec<u8> = pending.drain(..=end + 3).collect();
                     heads += 1;
                     if heads == 1 {
