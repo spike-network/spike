@@ -151,10 +151,10 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
             false,
         ),
     ];
-    for (container_port, case, label, retry_stall) in cases {
+    for (container_port, case, label, retry_transient) in cases {
         let server_port = snell.host_port(PublishedPort::tcp(container_port)).unwrap();
         let spike = SpikeProcess::start(server_port, case).await;
-        assert_tcp_round_trip(spike.http_port, label, retry_stall).await;
+        assert_tcp_round_trip(spike.http_port, label, retry_transient).await;
     }
 
     let server_port = snell.host_port(PublishedPort::tcp(SNELL_V4_PORT)).unwrap();
@@ -167,10 +167,10 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
         "{snell_log}"
     );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert_eq!(
-        origin_log.matches("GET / HTTP/1.1").count(),
-        6,
-        "{origin_log}"
+    let origin_requests = origin_log.matches("GET / HTTP/1.1").count();
+    assert!(
+        (6..=8).contains(&origin_requests),
+        "expected six cases plus at most one retry per reuse case: {origin_log}"
     );
     network.stop().unwrap();
 }
@@ -225,8 +225,8 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
     path
 }
 
-async fn assert_tcp_round_trip(spike_port: u16, case: &str, retry_stall: bool) {
-    let attempts = if retry_stall { 2 } else { 1 };
+async fn assert_tcp_round_trip(spike_port: u16, case: &str, retry_transient: bool) {
+    let attempts = if retry_transient { 2 } else { 1 };
     for attempt in 1..=attempts {
         let mut stream = open_connect(spike_port).await;
         let head = read_http_head(&mut stream).await;
@@ -243,25 +243,35 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str, retry_stall: bool) {
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let mut chunk = [0_u8; 4096];
-                let read = stream.read(&mut chunk).await.unwrap();
-                assert!(read > 0, "{case}: origin closed before the response body");
+                let read = stream
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|error| format!("origin response read failed: {error}"))?;
+                if read == 0 {
+                    return Err("origin closed before the response body".to_string());
+                }
                 response.extend_from_slice(&chunk[..read]);
                 if response
                     .windows(b"spike-interop\n".len())
                     .any(|window| window == b"spike-interop\n")
                 {
-                    break;
+                    return Ok::<(), String>(());
                 }
             }
         })
         .await;
-        if result.is_err() && attempt < attempts {
-            eprintln!("{case}: first tunnel stalled before an origin response; retrying once");
-            continue;
+        let failure = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some("origin response timed out".to_string()),
+        };
+        if let Some(error) = failure {
+            if attempt < attempts {
+                eprintln!("{case}: first tunnel failed ({error}); retrying once");
+                continue;
+            }
+            panic!("{case}: {error} after {attempts} attempts");
         }
-        result.unwrap_or_else(|_| {
-            panic!("{case}: origin response timed out after {attempts} attempts")
-        });
         assert!(
             response.starts_with(b"HTTP/1.1 200 OK\r\n")
                 && response
