@@ -277,20 +277,18 @@ impl SelectedEndpoint {
 #[derive(Debug, Clone)]
 pub struct DcMap {
     pub endpoints: Vec<DcEndpoint>,
-    pub source_url: String,
 }
 
 impl Default for DcMap {
     fn default() -> Self {
         Self {
             endpoints: builtin_dc_endpoints(),
-            source_url: "builtin".into(),
         }
     }
 }
 
 impl DcMap {
-    pub fn from_json(text: &str, source_url: &str) -> Result<Self> {
+    pub fn from_json(text: &str) -> Result<Self> {
         if text.len() > DC_CONFIG_MAX_BYTES {
             bail!("DC config larger than 256 KiB");
         }
@@ -336,10 +334,7 @@ impl DcMap {
         if endpoints.is_empty() {
             bail!("DC config has no usable endpoints");
         }
-        Ok(Self {
-            endpoints,
-            source_url: source_url.to_string(),
-        })
+        Ok(Self { endpoints })
     }
 
     /// Build ordered candidate list for a signed DC id (Surge §5 steps 1–6).
@@ -609,7 +604,7 @@ impl MtprotoRuntime {
         let text = fetch_dc_config_via_policy(&url, &policy)
             .await
             .with_context(|| format!("download MTProto DC configuration from {url}"))?;
-        let new_map = DcMap::from_json(&text, &url)?;
+        let new_map = DcMap::from_json(&text)?;
         // Persist with source marker (Surge uses `_surge_source_url`).
         if let Some(parent) = self.cache_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
@@ -642,10 +637,10 @@ impl MtprotoRuntime {
     }
 }
 
-fn load_initial_map(url: &str, cache_path: &Path) -> DcMap {
-    // 1. Persistent file if valid and source matches (or no marker).
+fn load_initial_map(_url: &str, cache_path: &Path) -> DcMap {
+    // 1. Persistent file if valid.
     if let Ok(text) = std::fs::read_to_string(cache_path)
-        && let Ok(map) = DcMap::from_json(&text, url)
+        && let Ok(map) = DcMap::from_json(&text)
     {
         // If URL changed, still load for immediate use; refresh will replace.
         info!(
@@ -974,7 +969,7 @@ fn is_valid_nonce(nonce: &[u8; HANDSHAKE_LEN]) -> bool {
     {
         return false;
     }
-    if &nonce[4..8] == [0, 0, 0, 0] {
+    if nonce[4..8] == [0, 0, 0, 0] {
         return false;
     }
     true
@@ -1389,7 +1384,6 @@ mod tests {
                 ep(2, "10.0.0.8", 443, FLAG_TCPO_ONLY | FLAG_STATIC),
                 ep(2, "10.0.0.7", 443, FLAG_SECRET | FLAG_STATIC),
             ],
-            source_url: "test".into(),
         };
         // general + IPv4: static first, exclude media/tcpo/secret
         let v4 = map.candidates(2, false);
@@ -1412,9 +1406,9 @@ mod tests {
     #[test]
     fn dc_json_requires_version_1() {
         let bad = r#"{"version":2,"options":[{"id":1,"ip":"1.1.1.1","port":443}]}"#;
-        assert!(DcMap::from_json(bad, "u").is_err());
+        assert!(DcMap::from_json(bad).is_err());
         let good = r#"{"version":1,"options":[{"id":1,"ip":"1.1.1.1","port":443,"flags":16}]}"#;
-        let map = DcMap::from_json(good, "u").unwrap();
+        let map = DcMap::from_json(good).unwrap();
         assert_eq!(map.endpoints.len(), 1);
     }
 
@@ -1477,10 +1471,7 @@ mod tests {
                 ipv6: false,
                 dc_config_url: DEFAULT_DC_CONFIG_URL.into(),
             },
-            map: Mutex::new(DcMap {
-                endpoints,
-                source_url: "t".into(),
-            }),
+            map: Mutex::new(DcMap { endpoints }),
             failures: Mutex::new(FailureMarks::new()),
             cache_path: PathBuf::from("/tmp/spike-mtproto-test-cache.json"),
             // Prevent background refresh during unit tests.
