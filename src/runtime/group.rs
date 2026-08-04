@@ -2942,11 +2942,11 @@ impl PolicyEngine {
 
         let test_url = probe_test_url(&leaf, group, &self.table.proxy_test_url);
         let to = probe_timeout(&leaf, group, self.table.test_timeout);
-        let start = Instant::now();
+        // Wall-clock budget covers dial + HEAD (Surge test-timeout).
+        // Reported RTT is only HEAD→first-byte (Surge connector-ready timing).
         let result = timeout(to, probe_policy(self, member, test_url, resolver)).await;
         match result {
-            Ok(Ok(())) => {
-                let rtt = start.elapsed().as_millis() as u64;
+            Ok(Ok(rtt)) => {
                 self.mark_alive(&group.name, member, Some(rtt)).await;
                 debug!(group = %group.name, %member, %rtt, "probe ok");
                 Ok(rtt)
@@ -3322,17 +3322,25 @@ fn fnv_hash(s: &str) -> u64 {
 /// Probe through the same policy resolution path as real traffic, including
 /// nested groups and `underlying-proxy`. A direct HTTP proxy keeps its native
 /// absolute-form request behavior for plain HTTP test URLs.
+///
+/// Timing matches Surge `SGProxyTest` standard URL test:
+/// - Dial/TLS/protocol handshake are **not** included in the reported RTT
+///   (equivalent to Surge starting the clock once the connector is available).
+/// - RTT is measured from writing the HTTP `HEAD` until the first response byte
+///   (`connector:didReadData:` completes the test).
+/// - Any HTTP status line is success (Surge: "even if the response is an HTTP error").
 async fn probe_policy(
     engine: &Arc<PolicyEngine>,
     policy: &str,
     test_url: &str,
     resolver: Option<Arc<DnsResolver>>,
-) -> Result<()> {
+) -> Result<u64> {
     let (host, port, path, is_https_url) = parse_http_url_ex(test_url)?;
     let resolved_addresses = resolver.clone().map_or_else(
         || ResolvedAddresses::Unresolved,
         ResolvedAddresses::deferred,
     );
+    // Connector setup (TCP/TLS/proxy handshake) — outside measured RTT.
     let (mut stream, forward) = if is_https_url {
         (
             engine
@@ -3350,8 +3358,13 @@ async fn probe_policy(
     };
     let target = if forward.is_some() { test_url } else { &path };
     let req = build_probe_request(target, &host, forward.as_ref());
+
+    // Surge standard URL test clock starts with the HEAD request path.
+    let start = Instant::now();
     stream.write_all(req.as_bytes()).await?;
-    read_http_status_line(&mut stream).await
+    let _ = stream.flush().await;
+    read_http_status_line(&mut stream).await?;
+    Ok(start.elapsed().as_millis() as u64)
 }
 
 fn build_probe_request(target: &str, host: &str, forward: Option<&HttpForwardMetadata>) -> String {
@@ -3361,12 +3374,17 @@ fn build_probe_request(target: &str, host: &str, forward: Option<&HttpForwardMet
             .iter()
             .any(|header| header.name.eq_ignore_ascii_case(name))
     };
+    // Surge: `HEAD %@ HTTP/1.1` + Host / Connection: close / Accept
     let mut req = format!("HEAD {target} HTTP/1.1\r\n");
     if !replaces("host") {
         req.push_str(&format!("Host: {host}\r\n"));
     }
     if !replaces("user-agent") {
-        req.push_str("User-Agent: spike-probe\r\n");
+        // Keep a short UA; Surge uses CFNetwork on Apple platforms.
+        req.push_str("User-Agent: Surge iOS/3020\r\n");
+    }
+    if !replaces("accept") {
+        req.push_str("Accept: */*\r\n");
     }
     if !replaces("connection") {
         req.push_str("Connection: close\r\n");
@@ -3427,10 +3445,10 @@ fn validate_http_status_line(line: &str) -> Result<()> {
     if raw_status.len() != 3 || !raw_status.bytes().all(|byte| byte.is_ascii_digit()) {
         bail!("invalid probe HTTP status `{raw_status}`");
     }
-    let status: u16 = raw_status.parse()?;
-    if !(200..400).contains(&status) {
-        bail!("probe HTTP status {status}");
-    }
+    // Parse for shape only. Surge accepts any HTTP response, including errors:
+    // "The test only cares about whether receiving a response data, even if
+    // the response is an HTTP error."
+    let _status: u16 = raw_status.parse()?;
     Ok(())
 }
 
@@ -4533,10 +4551,12 @@ Adaptive = smart, Bad, Good, timeout=1
     }
 
     #[test]
-    fn probe_requires_a_successful_http_status() {
+    fn probe_accepts_any_http_status_like_surge() {
         assert!(validate_http_status_line("HTTP/1.1 204 No Content\r\n").is_ok());
         assert!(validate_http_status_line("HTTP/1.0 302 Found\r\n").is_ok());
-        assert!(validate_http_status_line("HTTP/1.1 503 Unavailable\r\n").is_err());
+        // Surge counts HTTP errors as a successful probe (response data received).
+        assert!(validate_http_status_line("HTTP/1.1 503 Unavailable\r\n").is_ok());
+        assert!(validate_http_status_line("HTTP/1.1 404 Not Found\r\n").is_ok());
         assert!(validate_http_status_line("not http\r\n").is_err());
         assert!(validate_http_status_line("HTTP/1.1 nope\r\n").is_err());
     }
