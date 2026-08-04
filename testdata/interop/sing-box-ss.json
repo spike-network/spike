@@ -1,0 +1,16 @@
+{
+  "log": { "level": "info" },
+  "inbounds": [
+    {
+      "type": "shadowsocks",
+      "tag": "ss-xchacha",
+      "listen": "::",
+      "listen_port": 8394,
+      "method": "xchacha20-ietf-poly1305",
+      "password": "interop-password"
+    }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" }
+  ]
+}

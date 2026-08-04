@@ -193,6 +193,24 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
             .unwrap();
     }
 
+    // xchacha20-ietf-poly1305: shadowsocks-rust removed the method years
+    // ago, so use sing-box as the reference server for this one case.
+    let singbox = DockerService::start(
+        DockerServiceSpec::new("singbox-ss", interop::reference_image("sing-box").unwrap())
+            .network(&network)
+            .network_alias("singbox.test")
+            .extra_host(HOST_ECHO_NAME, "host-gateway")
+            .publish(PublishedPort::tcp(8394))
+            .publish(PublishedPort::udp(8394))
+            .mount_read_only(
+                root.join("testdata/interop/sing-box-ss.json"),
+                "/etc/sing-box/config.json",
+            )
+            .command(["run", "-c", "/etc/sing-box/config.json"]),
+    )
+    .unwrap();
+    singbox.wait_for_tcp(8394, Duration::from_secs(20)).unwrap();
+
     let obfs_http = start_simple_obfs(&network, "http", 9000);
     let obfs_tls = start_simple_obfs(&network, "tls", 9001);
     obfs_http
@@ -203,6 +221,18 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         .unwrap();
 
     let udp_echo = UdpEcho::start().await;
+    let xchacha = CipherCase {
+        method: "xchacha20-ietf-poly1305",
+        password: "interop-password",
+        port: 8394,
+    };
+    let x_server_port = singbox.host_port(PublishedPort::tcp(8394)).unwrap();
+    let x_spike = SpikeProcess::start(xchacha, x_server_port, None).await;
+    assert_tcp_round_trip(x_spike.http_port, xchacha.method).await;
+    let x_udp_server_port = singbox.host_port(PublishedPort::udp(8394)).unwrap();
+    let x_udp_spike = SpikeProcess::start(xchacha, x_udp_server_port, None).await;
+    assert_udp_round_trip(x_udp_spike.socks_port, udp_echo.port, xchacha.method).await;
+
     for case in CIPHERS {
         let server_port = shadowsocks
             .host_port(PublishedPort::tcp(case.port))
@@ -229,6 +259,11 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     assert!(http_log.contains("liaohuqiu/simple-obfs:0.0.2@sha256:"));
     let tls_log = std::fs::read_to_string(obfs_tls.stop().unwrap()).unwrap();
     assert!(tls_log.contains("liaohuqiu/simple-obfs:0.0.2@sha256:"));
+    let singbox_log = std::fs::read_to_string(singbox.stop().unwrap()).unwrap();
+    assert!(
+        singbox_log.contains("sagernet/sing-box:v1.13.12@sha256:"),
+        "{singbox_log}"
+    );
     let shadowsocks_log = std::fs::read_to_string(shadowsocks.stop().unwrap()).unwrap();
     assert!(shadowsocks_log.contains("ssserver-rust:v1.24.0@sha256:"));
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();

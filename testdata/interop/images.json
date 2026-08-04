@@ -50,6 +50,11 @@
             "version": "0.0.13",
             "platform": "linux/amd64",
             "reference": "docker.io/domizhang/anytls:0.0.13@sha256:ebca9c9734ebcd3c9c454c700c7a84aef679368bee92d32bf1249ba356b11b25"
+        },
+        "sing-box": {
+            "version": "v1.13.12",
+            "platform": "linux/amd64",
+            "reference": "ghcr.io/sagernet/sing-box:v1.13.12@sha256:da0e2331395c9025a85fa58892772b4cdbe5f2e530e93defeec3968175d06c6d"
         }
     }
 }

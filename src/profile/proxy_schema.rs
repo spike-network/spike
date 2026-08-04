@@ -75,6 +75,7 @@ fn param_enum_values(key: &str) -> Option<&'static [&'static str]> {
         "obfs" => Some(&["http", "tls"]),
         "encrypt-method" => Some(&[
             "chacha20-ietf-poly1305",
+            "xchacha20-ietf-poly1305",
             "aes-128-gcm",
             "aes-256-gcm",
             "2022-blake3-aes-128-gcm",

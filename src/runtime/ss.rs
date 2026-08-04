@@ -21,6 +21,7 @@ pub enum SsMethod {
     Aes128Gcm,
     Aes256Gcm,
     Chacha20IetfPoly1305,
+    XChacha20IetfPoly1305,
     Blake3Aes128Gcm,
     Blake3Aes256Gcm,
     Blake3Chacha20Poly1305,
@@ -32,6 +33,7 @@ impl SsMethod {
             "aes-128-gcm" => Ok(Self::Aes128Gcm),
             "aes-256-gcm" => Ok(Self::Aes256Gcm),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20IetfPoly1305),
+            "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Ok(Self::XChacha20IetfPoly1305),
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
             "2022-blake3-aes-256-gcm" => Ok(Self::Blake3Aes256Gcm),
             "2022-blake3-chacha20-poly1305" => Ok(Self::Blake3Chacha20Poly1305),
@@ -51,6 +53,7 @@ impl SsMethod {
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
             Self::Aes256Gcm
             | Self::Chacha20IetfPoly1305
+            | Self::XChacha20IetfPoly1305
             | Self::Blake3Aes256Gcm
             | Self::Blake3Chacha20Poly1305 => 32,
         }
@@ -617,6 +620,7 @@ enum AeadCipher {
     Aes128(aes_gcm::Aes128Gcm, u64),
     Aes256(aes_gcm::Aes256Gcm, u64),
     ChaCha(chacha20poly1305::ChaCha20Poly1305, u64),
+    XChaCha(chacha20poly1305::XChaCha20Poly1305, u64),
 }
 
 impl AeadCipher {
@@ -638,12 +642,17 @@ impl AeadCipher {
                     .map_err(|e| anyhow::anyhow!("chacha key: {e}"))?,
                 0,
             )),
+            SsMethod::XChacha20IetfPoly1305 => Ok(Self::XChaCha(
+                chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|e| anyhow::anyhow!("xchacha key: {e}"))?,
+                0,
+            )),
         }
     }
 
     fn next_nonce(&mut self) -> u64 {
         match self {
-            Self::Aes128(_, n) | Self::Aes256(_, n) | Self::ChaCha(_, n) => {
+            Self::Aes128(_, n) | Self::Aes256(_, n) | Self::ChaCha(_, n) | Self::XChaCha(_, n) => {
                 let cur = *n;
                 *n += 1;
                 cur
@@ -664,6 +673,12 @@ impl AeadCipher {
             Self::ChaCha(c, _) => c
                 .encrypt(chacha20poly1305::Nonce::from_slice(&nonce), plaintext)
                 .map_err(|_| anyhow::anyhow!("encrypt failed")),
+            Self::XChaCha(c, _) => c
+                .encrypt(
+                    chacha20poly1305::XNonce::from_slice(&xnonce_bytes(counter)),
+                    plaintext,
+                )
+                .map_err(|_| anyhow::anyhow!("encrypt failed")),
         }
     }
 
@@ -680,8 +695,23 @@ impl AeadCipher {
             Self::ChaCha(c, _) => c
                 .decrypt(chacha20poly1305::Nonce::from_slice(&nonce), ciphertext)
                 .map_err(|_| anyhow::anyhow!("decrypt failed")),
+            Self::XChaCha(c, _) => c
+                .decrypt(
+                    chacha20poly1305::XNonce::from_slice(&xnonce_bytes(counter)),
+                    ciphertext,
+                )
+                .map_err(|_| anyhow::anyhow!("decrypt failed")),
         }
     }
+}
+
+/// 24-byte XChaCha20-Poly1305 nonce: `[8-byte LE counter][16 zero bytes]`,
+/// matching the AEAD 2017 nonce scheme extended for XChaCha
+/// (same first 12 bytes as chacha20-ietf-poly1305).
+fn xnonce_bytes(counter: u64) -> [u8; 24] {
+    let mut n = [0u8; 24];
+    n[..8].copy_from_slice(&counter.to_le_bytes());
+    n
 }
 
 fn nonce_bytes(counter: u64) -> [u8; 12] {
@@ -1067,6 +1097,15 @@ pub fn seal_aead2017_udp(
             )
             .map_err(|_| anyhow::anyhow!("ss udp seal"))?
         }
+        SsMethod::XChacha20IetfPoly1305 => {
+            let c = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&subkey)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            c.encrypt(
+                chacha20poly1305::XNonce::from_slice(&[0u8; 24]),
+                plain.as_slice(),
+            )
+            .map_err(|_| anyhow::anyhow!("ss udp seal"))?
+        }
         _ => bail!("ss aead2017 method"),
     };
     let mut packet = salt;
@@ -1107,6 +1146,12 @@ pub fn open_aead2017_udp(
             let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&subkey)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             c.decrypt(chacha20poly1305::Nonce::from_slice(&nonce), ct)
+                .map_err(|_| anyhow::anyhow!("ss udp open"))?
+        }
+        SsMethod::XChacha20IetfPoly1305 => {
+            let c = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&subkey)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            c.decrypt(chacha20poly1305::XNonce::from_slice(&[0u8; 24]), ct)
                 .map_err(|_| anyhow::anyhow!("ss udp open"))?
         }
         _ => bail!("ss aead2017 method"),
@@ -1254,6 +1299,43 @@ mod tests {
         .expect("ciphertext flush stalled")
         .unwrap();
         writer.await.unwrap();
+    }
+
+    #[test]
+    fn xchacha20_roundtrip() {
+        // TCP chunk path
+        let method = SsMethod::XChacha20IetfPoly1305;
+        let key = vec![7u8; 32];
+        let mut enc = AeadCipher::new(method, &key).unwrap();
+        let mut dec = AeadCipher::new(method, &key).unwrap();
+        let plain = b"hello xchacha20";
+        let ct = encrypt_chunk(&mut enc, plain, MAX_PAYLOAD).unwrap();
+
+        let len_frame = LEN_SIZE + TAG_LEN;
+        let n0 = dec.next_nonce();
+        let len_pt = dec.open(n0, &ct[..len_frame]).unwrap();
+        let plen = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+        let body = &ct[len_frame..len_frame + plen + TAG_LEN];
+        let n1 = dec.next_nonce();
+        let out = dec.open(n1, body).unwrap();
+        assert_eq!(out, plain);
+
+        // 2017 UDP path
+        let wire = seal_aead2017_udp(method, "secret", "8.8.8.8", 53, b"dns").unwrap();
+        let (h, p, data) = open_aead2017_udp(method, "secret", &wire).unwrap();
+        assert_eq!(h, "8.8.8.8");
+        assert_eq!(p, 53);
+        assert_eq!(data, b"dns");
+    }
+
+    #[test]
+    fn xchacha20_parse_and_key_len() {
+        assert_eq!(
+            SsMethod::parse("xchacha20-ietf-poly1305").unwrap(),
+            SsMethod::XChacha20IetfPoly1305
+        );
+        assert_eq!(SsMethod::XChacha20IetfPoly1305.key_len(), 32);
+        assert!(!SsMethod::XChacha20IetfPoly1305.is_2022());
     }
 
     #[test]
