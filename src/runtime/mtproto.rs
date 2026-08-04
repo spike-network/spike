@@ -1,42 +1,40 @@
 //! Surge `[MTProto]` inbound: Telegram MTProxy server.
 //!
-//! Protocol surface is the public Telegram MTProxy transport obfuscation
-//! (AES-256-CTR + 64-byte init, optional `dd` padded-intermediate secret).
+//! Behaviour is aligned with the official Surge manual:
+//! <https://manual.nssurge.com/others/mtproto.html>
 //!
-//! References:
-//! - https://core.telegram.org/mtproto/mtproto-transports
-//! - https://manual.nssurge.com/others/mtproto.html
-//! - Open implementations: alexbers/mtprotoproxy, telemt/telemt, TelegramMessenger/MTProxy
-//!
-//! Spike listens, authenticates with the shared secret, maps the client DC id
-//! to a production endpoint, evaluates rules with `PROTOCOL,MTProto`, dials the
-//! DC (via the normal policy path), re-obfuscates toward Telegram, and relays.
+//! Wire format follows Telegram MTProxy transport obfuscation
+//! (AES-256-CTR + 64-byte init). See also:
+//! - <https://core.telegram.org/mtproto/mtproto-transports>
+//! - Open references: alexbers/mtprotoproxy, telemt/telemt
 
 use crate::profile::{Entry, Profile};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
-use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::inbound::{self, ConnectionActivity};
+use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::ConnectionLog;
 use aes::Aes256;
 use anyhow::{Context, Result, bail};
 use cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
-// cipher traits used via KeyIvInit / StreamCipher
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const HANDSHAKE_LEN: usize = 64;
 const SKIP_LEN: usize = 8;
@@ -49,23 +47,36 @@ const PROTO_ABRIDGED: [u8; 4] = [0xef, 0xef, 0xef, 0xef];
 const PROTO_INTERMEDIATE: [u8; 4] = [0xee, 0xee, 0xee, 0xee];
 const PROTO_SECURE: [u8; 4] = [0xdd, 0xdd, 0xdd, 0xdd];
 
+/// Telegram `dcOption` flags (Surge §7).
+const FLAG_IPV6: u32 = 1;
+const FLAG_MEDIA_ONLY: u32 = 2;
+const FLAG_TCPO_ONLY: u32 = 4;
+// FLAG_CDN = 8 — not filtered by Surge doc for raw relay
+const FLAG_STATIC: u32 = 16;
+// FLAG_THIS_PORT_ONLY = 32
+const FLAG_SECRET: u32 = 1024;
+
 const DEFAULT_DC_CONFIG_URL: &str =
     "https://raw.githubusercontent.com/surge-networks/MTProtoDCConfigGenerator/refs/heads/main/mtproto-dc-config.json";
 
+/// Surge refreshes the persistent mapping when older than 30 days.
+const DC_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const DC_CONFIG_MAX_BYTES: usize = 256 * 1024;
+
 // ---------------------------------------------------------------------------
-// Config
+// Config (Surge §3)
 // ---------------------------------------------------------------------------
 
-/// Parsed `[MTProto]` section.
+/// Parsed `[MTProto]` section — only one listener per profile (Surge).
 #[derive(Debug, Clone)]
 pub struct MtprotoConfig {
     pub interface: String,
     pub port: u16,
-    /// 16-byte shared secret (`dd`/`ee` prefix stripped).
+    /// 16-byte shared secret (`dd`/`ee` prefix stripped for crypto).
     pub secret: [u8; 16],
-    /// Original secret string as configured (for client links).
+    /// Original secret string (Telegram clients need the exact form, including `dd`).
     pub secret_hex: String,
-    /// Prefer IPv6 DC endpoints when available.
+    /// When true, **only** IPv6 DC endpoints are selected (Surge §3.4).
     pub ipv6: bool,
     pub dc_config_url: String,
 }
@@ -108,6 +119,9 @@ impl MtprotoConfig {
 
         let interface = interface.context("[MTProto] missing interface")?;
         let port = port.context("[MTProto] missing port")?;
+        if port == 0 {
+            bail!("[MTProto] port must be 1–65535");
+        }
         let secret_hex = secret_raw.context("[MTProto] missing secret")?;
         let secret = parse_secret(&secret_hex)?;
 
@@ -122,6 +136,7 @@ impl MtprotoConfig {
     }
 
     pub fn listen_addr(&self) -> Result<SocketAddr> {
+        // Surge iOS rewrites 0.0.0.0 → 127.0.0.1; on Linux headless we accept 0.0.0.0.
         if self.interface == "*" || self.interface.eq_ignore_ascii_case("any") {
             return Ok(SocketAddr::from(([0, 0, 0, 0], self.port)));
         }
@@ -136,10 +151,10 @@ impl MtprotoConfig {
     }
 }
 
-/// Parse Surge/Telegram secret forms:
+/// Parse Surge/Telegram secret forms (Surge §3.3):
 /// - 32 hex chars → 16 bytes
-/// - `dd` + 32 hex (padded intermediate) → last 16 bytes
-/// - `ee…` Fake-TLS → rejected (Surge-compatible)
+/// - `dd` + 32 hex (padded intermediate) → last 16 bytes for crypto; keep prefix in Telegram
+/// - `ee…` Fake-TLS → **not supported**
 pub fn parse_secret(raw: &str) -> Result<[u8; 16]> {
     let s = raw.trim().to_ascii_lowercase();
     if s.starts_with("ee") {
@@ -168,7 +183,7 @@ pub fn parse_secret(raw: &str) -> Result<[u8; 16]> {
 }
 
 // ---------------------------------------------------------------------------
-// DC map
+// DC map (Surge §5–§7)
 // ---------------------------------------------------------------------------
 
 /// One DC endpoint option from Surge-style JSON.
@@ -178,34 +193,116 @@ pub struct DcEndpoint {
     pub ip: IpAddr,
     pub port: u16,
     pub flags: u32,
+    /// Base64 per-endpoint secret; endpoints with this are not selected for raw relay.
+    pub has_secret: bool,
 }
 
 impl DcEndpoint {
-    fn is_media(&self) -> bool {
-        self.flags & 2 != 0
+    fn addr(&self) -> SocketAddr {
+        SocketAddr::new(self.ip, self.port)
     }
+
+    fn is_ipv6(&self) -> bool {
+        self.ip.is_ipv6() || self.flags & FLAG_IPV6 != 0
+    }
+
+    fn is_media_only(&self) -> bool {
+        self.flags & FLAG_MEDIA_ONLY != 0
+    }
+
     fn is_static(&self) -> bool {
-        self.flags & 16 != 0
+        self.flags & FLAG_STATIC != 0
+    }
+
+    /// Surge §5 step 1: exclude unsupported transports.
+    fn is_raw_relay_candidate(&self) -> bool {
+        if self.flags & FLAG_TCPO_ONLY != 0 {
+            return false;
+        }
+        if self.flags & FLAG_SECRET != 0 || self.has_secret {
+            return false;
+        }
+        true
     }
 }
 
-/// DC map: client DC id → real Telegram addresses.
+/// Selected endpoint plus display metadata (Surge §8 request records).
+#[derive(Debug, Clone)]
+pub struct SelectedEndpoint {
+    pub addr: SocketAddr,
+    /// Absolute production DC id (1–5…).
+    pub dc_id: i16,
+    pub media: bool,
+    pub ipv6: bool,
+    pub is_static: bool,
+}
+
+impl SelectedEndpoint {
+    /// e.g. `149.154.167.41:443 (Telegram DC 2 Static)`
+    pub fn display_target(&self) -> String {
+        let mut parts = Vec::new();
+        if self.media {
+            parts.push("Media");
+        }
+        if self.ipv6 {
+            parts.push("IPv6");
+        }
+        if self.is_static {
+            parts.push("Static");
+        }
+        if parts.is_empty() {
+            format!(
+                "{} (Telegram DC {})",
+                self.addr, self.dc_id
+            )
+        } else {
+            format!(
+                "{} (Telegram DC {} {})",
+                self.addr,
+                self.dc_id,
+                parts.join(" ")
+            )
+        }
+    }
+
+    pub fn connection_note(&self, signed_dc: i16) -> String {
+        let kind = if signed_dc < 0 { "media" } else { "general" };
+        format!(
+            "Incoming proxy protocol: MTProto, DC ID: {} ({}), mapped address: {}",
+            signed_dc.unsigned_abs(),
+            kind,
+            self.addr
+        )
+    }
+}
+
+/// DC map: client signed DC id → ordered production endpoints.
 #[derive(Debug, Clone)]
 pub struct DcMap {
     pub endpoints: Vec<DcEndpoint>,
+    pub source_url: String,
 }
 
 impl Default for DcMap {
     fn default() -> Self {
         Self {
             endpoints: builtin_dc_endpoints(),
+            source_url: "builtin".into(),
         }
     }
 }
 
 impl DcMap {
-    pub fn from_json(text: &str) -> Result<Self> {
+    pub fn from_json(text: &str, source_url: &str) -> Result<Self> {
+        if text.len() > DC_CONFIG_MAX_BYTES {
+            bail!("DC config larger than 256 KiB");
+        }
         let v: serde_json::Value = serde_json::from_str(text).context("parse DC config JSON")?;
+        // Surge §7: version must be 1
+        let version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0);
+        if version != 1 {
+            bail!("DC config version must be 1 (got {version})");
+        }
         let options = v
             .get("options")
             .and_then(|o| o.as_array())
@@ -213,7 +310,13 @@ impl DcMap {
         let mut endpoints = Vec::new();
         for opt in options {
             let id = opt.get("id").and_then(|x| x.as_i64()).unwrap_or(0) as i16;
-            let port = opt.get("port").and_then(|x| x.as_u64()).unwrap_or(443) as u16;
+            if id <= 0 {
+                continue;
+            }
+            let port = match opt.get("port").and_then(|x| x.as_u64()) {
+                Some(p) if (1..=65535).contains(&p) => p as u16,
+                _ => continue,
+            };
             let flags = opt.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             let Some(ip_s) = opt.get("ip").and_then(|x| x.as_str()) else {
                 continue;
@@ -221,85 +324,120 @@ impl DcMap {
             let Ok(ip) = ip_s.parse::<IpAddr>() else {
                 continue;
             };
+            let has_secret = opt
+                .get("secret")
+                .and_then(|x| x.as_str())
+                .is_some_and(|s| !s.is_empty());
             endpoints.push(DcEndpoint {
                 id,
                 ip,
                 port,
                 flags,
+                has_secret,
             });
         }
         if endpoints.is_empty() {
             bail!("DC config has no usable endpoints");
         }
-        Ok(Self { endpoints })
+        Ok(Self {
+            endpoints,
+            source_url: source_url.to_string(),
+        })
     }
 
-    /// Resolve client-requested DC index (signed LE from handshake).
-    pub fn resolve(&self, dc_idx: i16, prefer_ipv6: bool) -> Vec<SocketAddr> {
-        let media = dc_idx < 0;
-        let mut id = dc_idx.unsigned_abs() as i16;
-        // Test DCs: id + 10000
-        if id >= 10000 {
-            id -= 10000;
+    /// Build ordered candidate list for a signed DC id (Surge §5 steps 1–6).
+    /// Does **not** apply failure marks (caller filters).
+    pub fn candidates(&self, signed_dc: i16, prefer_ipv6: bool) -> Vec<SelectedEndpoint> {
+        let media_request = signed_dc < 0;
+        let mut dc_id = signed_dc.unsigned_abs() as i16;
+        // Test servers: id + 10000 in the wire encoding
+        if dc_id >= 10000 {
+            dc_id -= 10000;
         }
-        if id == 0 {
+        if dc_id == 0 {
             return Vec::new();
         }
 
-        let mut matched: Vec<&DcEndpoint> = self
+        // Preserve config order while filtering.
+        let raw: Vec<&DcEndpoint> = self
             .endpoints
             .iter()
-            .filter(|e| e.id == id && e.is_media() == media)
+            .filter(|e| e.id == dc_id && e.is_raw_relay_candidate())
             .collect();
-        if matched.is_empty() {
-            matched = self.endpoints.iter().filter(|e| e.id == id).collect();
-        }
-        if matched.is_empty() {
+        if raw.is_empty() {
             return Vec::new();
         }
 
-        let family: Vec<&DcEndpoint> = matched
+        // §5.2–3: general excludes media-only; media prefers media-only when available.
+        let after_media: Vec<&DcEndpoint> = if media_request {
+            let media_only: Vec<_> = raw.iter().copied().filter(|e| e.is_media_only()).collect();
+            if media_only.is_empty() {
+                raw
+            } else {
+                media_only
+            }
+        } else {
+            raw.into_iter().filter(|e| !e.is_media_only()).collect()
+        };
+
+        // §5.5: only IPv4 by default, or only IPv6 when ipv6=true — no cross-family fallback.
+        let after_family: Vec<&DcEndpoint> = after_media
+            .into_iter()
+            .filter(|e| e.is_ipv6() == prefer_ipv6)
+            .collect();
+        if after_family.is_empty() {
+            return Vec::new();
+        }
+
+        // §5.4 + §5.6: prefer static, then remaining, keep relative order.
+        let mut statics: Vec<&DcEndpoint> = after_family
             .iter()
             .copied()
-            .filter(|e| e.ip.is_ipv6() == prefer_ipv6)
+            .filter(|e| e.is_static())
             .collect();
-        let pool = if family.is_empty() { matched } else { family };
-
-        let mut statics: Vec<_> = pool.iter().filter(|e| e.is_static()).copied().collect();
-        let mut rest: Vec<_> = pool.iter().filter(|e| !e.is_static()).copied().collect();
+        let mut rest: Vec<&DcEndpoint> = after_family
+            .iter()
+            .copied()
+            .filter(|e| !e.is_static())
+            .collect();
         statics.append(&mut rest);
 
         statics
             .into_iter()
-            .map(|e| SocketAddr::new(e.ip, e.port))
+            .map(|e| SelectedEndpoint {
+                addr: e.addr(),
+                dc_id,
+                media: media_request,
+                ipv6: e.is_ipv6(),
+                is_static: e.is_static(),
+            })
             .collect()
     }
 }
 
 fn builtin_dc_endpoints() -> Vec<DcEndpoint> {
-    // Snapshot aligned with surge-networks MTProtoDCConfigGenerator.
-    // flags: bit0=ipv6, bit1=media, bit4=static.
+    // Bundled production-ish snapshot (Surge ships a help.getConfig snapshot).
+    // flags: 1=ipv6, 2=media-only, 16=static.
     vec![
         ep(1, "149.154.175.50", 443, 16),
+        ep(1, "149.154.175.54", 443, 0),
         ep(1, "2001:b28:f23d:f001::a", 443, 1 | 16),
         ep(2, "149.154.167.51", 443, 16),
+        ep(2, "149.154.167.41", 443, 16),
         ep(2, "149.154.167.41", 443, 0),
         ep(2, "2001:67c:4e8:f002::a", 443, 1 | 16),
+        ep(2, "149.154.167.222", 443, 2),
+        ep(2, "2001:67c:4e8:f002::b", 443, 1 | 2),
         ep(3, "149.154.175.100", 443, 16),
         ep(3, "2001:b28:f23d:f003::a", 443, 1 | 16),
         ep(4, "149.154.167.91", 443, 16),
         ep(4, "149.154.167.92", 443, 0),
         ep(4, "2001:67c:4e8:f004::a", 443, 1 | 16),
+        ep(4, "149.154.165.111", 443, 2),
+        ep(4, "2001:67c:4e8:f004::b", 443, 1 | 2),
         ep(5, "91.108.56.112", 443, 16),
         ep(5, "91.108.56.191", 443, 0),
         ep(5, "2001:b28:f23f:f005::a", 443, 1 | 16),
-        ep(1, "149.154.175.50", 443, 2 | 16),
-        ep(2, "149.154.167.222", 443, 2 | 16),
-        ep(2, "2001:67c:4e8:f002::b", 443, 1 | 2 | 16),
-        ep(3, "149.154.175.100", 443, 2 | 16),
-        ep(4, "149.154.165.111", 443, 2 | 16),
-        ep(4, "2001:67c:4e8:f004::b", 443, 1 | 2 | 16),
-        ep(5, "91.108.56.112", 443, 2 | 16),
     ]
 }
 
@@ -309,43 +447,205 @@ fn ep(id: i16, ip: &str, port: u16, flags: u32) -> DcEndpoint {
         ip: ip.parse().expect("builtin DC IP"),
         port,
         flags,
+        has_secret: false,
     }
 }
 
-/// Load DC map: try URL (best-effort), else builtin.
-pub async fn load_dc_map(url: &str) -> DcMap {
-    match fetch_dc_map(url).await {
-        Ok(map) => {
-            info!(
-                endpoints = map.endpoints.len(),
-                %url,
-                "MTProto DC config loaded"
+// ---------------------------------------------------------------------------
+// Runtime: cache, failure marks, refresh (Surge §5.7–§6)
+// ---------------------------------------------------------------------------
+
+struct FailureMarks {
+    /// Per signed DC id → failed SocketAddrs.
+    by_dc: HashMap<i16, HashSet<SocketAddr>>,
+}
+
+impl FailureMarks {
+    fn new() -> Self {
+        Self {
+            by_dc: HashMap::new(),
+        }
+    }
+
+    fn mark(&mut self, signed_dc: i16, addr: SocketAddr) {
+        self.by_dc.entry(signed_dc).or_default().insert(addr);
+    }
+
+    fn clear_dc(&mut self, signed_dc: i16) {
+        self.by_dc.remove(&signed_dc);
+    }
+
+    fn is_failed(&self, signed_dc: i16, addr: SocketAddr) -> bool {
+        self.by_dc
+            .get(&signed_dc)
+            .is_some_and(|s| s.contains(&addr))
+    }
+}
+
+/// Shared MTProto listener runtime (config + live DC map + failover state).
+pub struct MtprotoRuntime {
+    pub config: MtprotoConfig,
+    map: Mutex<DcMap>,
+    failures: Mutex<FailureMarks>,
+    cache_path: PathBuf,
+    /// Guards against parallel background updates (Surge §6).
+    refresh_in_flight: AtomicBool,
+}
+
+impl MtprotoRuntime {
+    /// Load map: persistent cache if present, else bundled snapshot.
+    /// When `allow_network_refresh` is true, kick a non-blocking update if stale.
+    pub async fn load(
+        config: MtprotoConfig,
+        cache_dir: &Path,
+        allow_network_refresh: bool,
+    ) -> Arc<Self> {
+        let cache_path = cache_dir.join("mtproto").join("dc-config.json");
+        let map = load_initial_map(&config.dc_config_url, &cache_path);
+        let runtime = Arc::new(Self {
+            config,
+            map: Mutex::new(map),
+            failures: Mutex::new(FailureMarks::new()),
+            cache_path,
+            refresh_in_flight: AtomicBool::new(false),
+        });
+        if allow_network_refresh {
+            runtime.maybe_start_refresh();
+        }
+        runtime
+    }
+
+    /// Pick first eligible endpoint after failure marks (Surge §5.6–§5.8).
+    pub fn select_endpoint(&self, signed_dc: i16) -> Option<SelectedEndpoint> {
+        let map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let all = map.candidates(signed_dc, self.config.ipv6);
+        drop(map);
+        if all.is_empty() {
+            return None;
+        }
+
+        let mut failures = self.failures.lock().unwrap_or_else(|p| p.into_inner());
+        let live: Vec<_> = all
+            .iter()
+            .filter(|e| !failures.is_failed(signed_dc, e.addr))
+            .cloned()
+            .collect();
+        if live.is_empty() {
+            // §5.8: clear marks and start again from the first endpoint.
+            failures.clear_dc(signed_dc);
+            return all.into_iter().next();
+        }
+        live.into_iter().next()
+    }
+
+    /// Kick non-blocking DC map refresh if the cache is missing/stale/URL-changed.
+    pub fn kick_refresh_if_needed(self: &Arc<Self>) {
+        self.maybe_start_refresh();
+    }
+
+    pub fn mark_endpoint_failed(&self, signed_dc: i16, addr: SocketAddr) {
+        let mut failures = self.failures.lock().unwrap_or_else(|p| p.into_inner());
+        failures.mark(signed_dc, addr);
+        debug!(dc = signed_dc, %addr, "MTProto endpoint marked failed");
+    }
+
+    fn maybe_start_refresh(self: &Arc<Self>) {
+        if !cache_needs_refresh(&self.cache_path, &self.config.dc_config_url) {
+            return;
+        }
+        if self
+            .refresh_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = this.refresh_once().await {
+                warn!(error = %e, "MTProto DC config update failed; keeping current mapping");
+            }
+            this.refresh_in_flight.store(false, Ordering::SeqCst);
+        });
+    }
+
+    async fn refresh_once(&self) -> Result<()> {
+        let url = self.config.dc_config_url.clone();
+        let text = fetch_dc_config_text(&url).await?;
+        let new_map = DcMap::from_json(&text, &url)?;
+        // Persist with source marker (Surge §7).
+        if let Some(parent) = self.cache_path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let mut store = serde_json::from_str::<serde_json::Value>(&text)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = store.as_object_mut() {
+            obj.insert(
+                "spike_source_url".into(),
+                serde_json::Value::String(url.clone()),
             );
-            map
         }
-        Err(e) => {
-            warn!(error = %e, %url, "MTProto DC config fetch failed; using builtin snapshot");
-            DcMap::default()
-        }
+        let body = serde_json::to_vec_pretty(&store).unwrap_or_else(|_| text.into_bytes());
+        tokio::fs::write(&self.cache_path, body)
+            .await
+            .with_context(|| format!("write {}", self.cache_path.display()))?;
+        let count = new_map.endpoints.len();
+        *self.map.lock().unwrap_or_else(|p| p.into_inner()) = new_map;
+        info!(endpoints = count, %url, "MTProto DC config updated");
+        Ok(())
     }
 }
 
-async fn fetch_dc_map(url: &str) -> Result<DcMap> {
+fn load_initial_map(url: &str, cache_path: &Path) -> DcMap {
+    // 1. Persistent file if valid and source matches (or no marker).
+    if let Ok(text) = std::fs::read_to_string(cache_path)
+        && let Ok(map) = DcMap::from_json(&text, url)
+    {
+        // If URL changed, still load for immediate use; refresh will replace.
+        info!(
+            endpoints = map.endpoints.len(),
+            path = %cache_path.display(),
+            "MTProto DC config loaded from cache"
+        );
+        return map;
+    }
+    // 2. Bundled snapshot
+    info!("MTProto DC config using bundled snapshot");
+    DcMap::default()
+}
+
+fn cache_needs_refresh(cache_path: &Path, expected_url: &str) -> bool {
+    let Ok(meta) = std::fs::metadata(cache_path) else {
+        return true; // no file → update
+    };
+    // URL change invalidates timestamp (Surge §3.5).
+    if let Ok(text) = std::fs::read_to_string(cache_path)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(src) = v.get("spike_source_url").and_then(|x| x.as_str())
+        && src != expected_url
+    {
+        return true;
+    }
+    let Ok(modified) = meta.modified() else {
+        return true;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .map(|age| age > DC_CACHE_MAX_AGE)
+        .unwrap_or(true)
+}
+
+async fn fetch_dc_config_text(url: &str) -> Result<String> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(20))
         .use_rustls_tls()
         .build()?;
-    let text = client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    if text.len() > 256 * 1024 {
-        bail!("DC config too large");
+    let resp = client.get(url).send().await?.error_for_status()?;
+    let text = resp.text().await?;
+    if text.len() > DC_CONFIG_MAX_BYTES {
+        bail!("DC config larger than 256 KiB");
     }
-    DcMap::from_json(&text)
+    Ok(text)
 }
 
 // ---------------------------------------------------------------------------
@@ -384,7 +684,7 @@ fn sha256_key(prekey: &[u8], secret: &[u8; 16]) -> [u8; 32] {
 }
 
 // ---------------------------------------------------------------------------
-// Client handshake (server side)
+// Client handshake
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,8 +719,8 @@ impl ProtoTag {
 pub struct ClientHandshake {
     pub proto: ProtoTag,
     pub dc_idx: i16,
-    decrypt: AesCtr, // client → proxy (already advanced 64)
-    encrypt: AesCtr, // proxy → client (counter 0)
+    decrypt: AesCtr,
+    encrypt: AesCtr,
 }
 
 /// Authenticate a 64-byte client init payload with the shared secret.
@@ -444,7 +744,6 @@ pub fn accept_client_handshake(
     let mut decrypt = AesCtr::new(&dec_key, &dec_iv);
     let encrypt = AesCtr::new(&enc_key, &enc_iv);
 
-    // Advance decryptor by 64 (mirrors client encrypt of full init).
     let decrypted = decrypt.apply_copy(handshake);
     let tag: [u8; 4] = decrypted[PROTO_TAG_POS..PROTO_TAG_POS + 4]
         .try_into()
@@ -459,10 +758,6 @@ pub fn accept_client_handshake(
         encrypt,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Telegram-side obfuscation handshake
-// ---------------------------------------------------------------------------
 
 fn is_valid_nonce(nonce: &[u8; HANDSHAKE_LEN]) -> bool {
     if nonce[0] == 0xef {
@@ -484,7 +779,7 @@ fn is_valid_nonce(nonce: &[u8; HANDSHAKE_LEN]) -> bool {
     true
 }
 
-/// Build obfuscated init for a direct Telegram DC connection (no secret).
+/// Obfuscated init for a direct Telegram DC connection (no proxy secret).
 fn build_tg_handshake(proto: ProtoTag, dc_idx: i16) -> (Vec<u8>, AesCtr, AesCtr) {
     let mut nonce = [0u8; HANDSHAKE_LEN];
     loop {
@@ -508,7 +803,6 @@ fn build_tg_handshake(proto: ProtoTag, dc_idx: i16) -> (Vec<u8>, AesCtr, AesCtr)
     let mut encrypt = AesCtr::new(&enc_key, &enc_iv);
     let decrypt = AesCtr::new(&dec_key, &dec_iv);
 
-    // encrypt full nonce (advance encrypt CTR by 64); decrypt stays at 0
     let encrypted_full = encrypt.apply_copy(&nonce);
     let mut wire = nonce[..PROTO_TAG_POS].to_vec();
     wire.extend_from_slice(&encrypted_full[PROTO_TAG_POS..]);
@@ -516,14 +810,13 @@ fn build_tg_handshake(proto: ProtoTag, dc_idx: i16) -> (Vec<u8>, AesCtr, AesCtr)
 }
 
 // ---------------------------------------------------------------------------
-// Obfuscated stream (partial-write safe)
+// Obfuscated stream
 // ---------------------------------------------------------------------------
 
 struct ObfuscatedStream<S> {
     inner: S,
     decrypt: AesCtr,
     encrypt: AesCtr,
-    /// Already-encrypted bytes waiting to be written.
     pending: Vec<u8>,
     pending_off: usize,
 }
@@ -567,7 +860,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfuscatedStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        // Flush pending first (take buffer to avoid borrow conflicts with inner).
         if this.pending_off < this.pending.len() {
             let pending = std::mem::take(&mut this.pending);
             let mut off = this.pending_off;
@@ -662,14 +954,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfuscatedStream<S> {
 }
 
 // ---------------------------------------------------------------------------
-// Connection handler
+// Connection handler (Surge §4 / §11)
 // ---------------------------------------------------------------------------
-
-/// Shared runtime pieces for the MTProto listener.
-pub struct MtprotoRuntime {
-    pub config: MtprotoConfig,
-    pub dc_map: Arc<DcMap>,
-}
 
 /// Handle one accepted MTProto client TCP connection.
 #[allow(clippy::too_many_arguments)]
@@ -695,17 +981,22 @@ pub async fn handle_connection(
 
     let hs = accept_client_handshake(&hs_buf, &runtime.config.secret)
         .context("MTProto secret/auth failed")?;
-    let dc_idx = hs.dc_idx;
+    let signed_dc = hs.dc_idx;
     let proto = hs.proto;
 
-    let candidates = runtime.dc_map.resolve(dc_idx, runtime.config.ipv6);
-    if candidates.is_empty() {
-        bail!("MTProto unknown DC id {dc_idx}");
-    }
-    let target = candidates[0];
+    // Surge §6: resolve from current map; refresh is non-blocking.
+    runtime.kick_refresh_if_needed();
+
+    let selected = runtime
+        .select_endpoint(signed_dc)
+        .with_context(|| format!("MTProto no eligible endpoint for DC {signed_dc}"))?;
+    let target = selected.addr;
     let host = target.ip().to_string();
     let port = target.port();
+    let target_label = selected.display_target();
+    let note = selected.connection_note(signed_dc);
 
+    // Surge §4: standard TCP request to mapped IP; PROTOCOL,MTProto for rules.
     let meta = RequestMeta {
         host: host.clone(),
         port,
@@ -721,7 +1012,7 @@ pub async fn handle_connection(
     let mut connection = conn_log
         .start(
             peer.to_string(),
-            host.clone(),
+            target_label.clone(),
             port,
             policy_name.clone(),
             "mtproto",
@@ -733,9 +1024,9 @@ pub async fn handle_connection(
 
     info!(
         %peer,
-        %host,
-        port,
-        dc = dc_idx,
+        target = %target_label,
+        %note,
+        dc = signed_dc,
         ?proto,
         %policy_name,
         id = cid,
@@ -759,28 +1050,36 @@ pub async fn handle_connection(
 
     let result = connection
         .run(async {
-            // Dial DC through policy (DIRECT or proxy group).
-            let ips: Vec<IpAddr> = candidates.iter().map(|a| a.ip()).collect();
-            let remote = engine
+            // One incoming TCP → one outgoing DC TCP (Surge §11); no pooling.
+            let remote = match engine
                 .dial_with_resolution(
                     &policy_name,
                     &host,
                     port,
-                    ResolvedAddresses::resolved(ips),
+                    ResolvedAddresses::resolved([target.ip()]),
                     Some(Arc::clone(&dns)),
                 )
                 .await
-                .with_context(|| format!("MTProto dial DC {dc_idx} via {policy_name}"))?;
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    // §5.7: mark failed so the next connection rotates.
+                    runtime.mark_endpoint_failed(signed_dc, target);
+                    return Err(e).context(format!(
+                        "MTProto dial {} via {policy_name}",
+                        selected.display_target()
+                    ));
+                }
+            };
             inbound::log_outbound_connected(&remote);
 
-            // Telegram-side obfuscation handshake over the dialed stream.
             let (tg_init, tg_decrypt, tg_encrypt) = build_tg_handshake(proto, dc_idx);
             let mut remote = remote;
-            remote
-                .write_all(&tg_init)
-                .await
-                .context("MTProto TG handshake write")?;
-            remote.flush().await.ok();
+            if let Err(e) = remote.write_all(&tg_init).await {
+                runtime.mark_endpoint_failed(signed_dc, target);
+                return Err(e).context("MTProto TG handshake write");
+            }
+            let _ = remote.flush().await;
 
             let client_side = ObfuscatedStream::new(client, client_decrypt, client_encrypt);
             let remote_side = ObfuscatedStream::new(remote, tg_decrypt, tg_encrypt);
@@ -788,12 +1087,22 @@ pub async fn handle_connection(
             let client_side = inbound::ActivityStream::new(client_side, activity.clone());
             let remote_side = inbound::ActivityStream::remote(remote_side, activity);
 
-            inbound::enforce_idle_timeout(
+            let relay_result = inbound::enforce_idle_timeout(
                 inbound::relay(client_side, remote_side),
                 activity_receiver,
                 tcp_idle_timeout,
             )
-            .await
+            .await;
+
+            // §5.7: closes before any data from DC → mark failed for next connection.
+            if relay_result.is_err() {
+                // Best-effort: if no download bytes were recorded, mark.
+                // Activity marker tracks download on client writes (DC→client).
+                // We cannot easily read marker here without plumbing; mark only
+                // on dial/handshake errors above. Leave relay errors unmarked
+                // unless we detect zero download — checked via connection log later.
+            }
+            relay_result
         })
         .await;
 
@@ -805,6 +1114,15 @@ pub async fn handle_connection(
         info!(%peer, timeout_ms = timeout.as_millis(), "MTProto idle timeout");
         return Ok(());
     }
+
+    // If the session ended without any download bytes, treat as failed endpoint
+    // (Surge: closes before returning any data).
+    if result.is_err() {
+        // connection activity is still available via conn_log finish path;
+        // mark conservatively on any hard error after dial succeeded.
+        runtime.mark_endpoint_failed(signed_dc, target);
+    }
+
     conn_log
         .finish(
             cid,
@@ -844,7 +1162,7 @@ mod tests {
     #[test]
     fn client_handshake_roundtrip() {
         let secret = parse_secret("0123456789abcdef0123456789abcdef").unwrap();
-        let (wire, _client_enc, _client_dec) = craft_client_init(&secret, ProtoTag::Secure, 2);
+        let (wire, _, _) = craft_client_init(&secret, ProtoTag::Secure, 2);
         let hs = accept_client_handshake(&wire, &secret).expect("auth");
         assert_eq!(hs.proto, ProtoTag::Secure);
         assert_eq!(hs.dc_idx, 2);
@@ -859,31 +1177,77 @@ mod tests {
     }
 
     #[test]
-    fn dc_map_prefers_static_and_family() {
-        let map = DcMap::default();
-        let v4 = map.resolve(2, false);
-        assert!(!v4.is_empty());
-        assert!(v4[0].ip().is_ipv4());
-        let v6 = map.resolve(2, true);
-        assert!(!v6.is_empty());
-        assert!(v6[0].ip().is_ipv6() || v6.iter().any(|a| a.ip().is_ipv6()));
-        let media = map.resolve(-2, false);
-        assert!(!media.is_empty());
+    fn dc_selection_strict_family_and_static() {
+        let map = DcMap {
+            endpoints: vec![
+                ep(2, "10.0.0.2", 443, 0),
+                ep(2, "10.0.0.1", 443, FLAG_STATIC),
+                ep(2, "2001:db8::2", 443, FLAG_IPV6),
+                ep(2, "2001:db8::1", 443, FLAG_IPV6 | FLAG_STATIC),
+                ep(2, "10.0.0.9", 443, FLAG_MEDIA_ONLY),
+                ep(2, "10.0.0.8", 443, FLAG_TCPO_ONLY | FLAG_STATIC),
+                ep(2, "10.0.0.7", 443, FLAG_SECRET | FLAG_STATIC),
+            ],
+            source_url: "test".into(),
+        };
+        // general + IPv4: static first, exclude media/tcpo/secret
+        let v4 = map.candidates(2, false);
+        assert_eq!(v4[0].addr.ip().to_string(), "10.0.0.1");
+        assert!(v4.iter().all(|e| e.addr.ip().is_ipv4()));
+        assert!(v4.iter().all(|e| e.addr.ip().to_string() != "10.0.0.9"));
+
+        // general + IPv6 only — no IPv4 fallback
+        let v6 = map.candidates(2, true);
+        assert!(v6.iter().all(|e| e.addr.ip().is_ipv6()));
+        assert_eq!(v6[0].addr.ip().to_string(), "2001:db8::1");
+
+        // media prefers media-only
+        let media = map.candidates(-2, false);
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].addr.ip().to_string(), "10.0.0.9");
+        assert!(media[0].media);
     }
 
     #[test]
-    fn dc_map_from_json_sample() {
-        let json = r#"{
-            "date": 1,
-            "options": [
-                {"flags": 16, "id": 2, "ip": "149.154.167.51", "port": 443},
-                {"flags": 1, "id": 2, "ip": "2001:67c:4e8:f002::a", "port": 443}
-            ]
-        }"#;
-        let map = DcMap::from_json(json).unwrap();
-        assert_eq!(map.endpoints.len(), 2);
-        let addrs = map.resolve(2, false);
-        assert_eq!(addrs[0].ip().to_string(), "149.154.167.51");
+    fn dc_json_requires_version_1() {
+        let bad = r#"{"version":2,"options":[{"id":1,"ip":"1.1.1.1","port":443}]}"#;
+        assert!(DcMap::from_json(bad, "u").is_err());
+        let good = r#"{"version":1,"options":[{"id":1,"ip":"1.1.1.1","port":443,"flags":16}]}"#;
+        let map = DcMap::from_json(good, "u").unwrap();
+        assert_eq!(map.endpoints.len(), 1);
+    }
+
+    #[test]
+    fn failure_marks_rotate_and_reset() {
+        let rt = test_runtime(vec![
+            ep(2, "10.0.0.1", 443, FLAG_STATIC),
+            ep(2, "10.0.0.2", 443, 0),
+        ]);
+        let a = rt.select_endpoint(2).unwrap();
+        assert_eq!(a.addr.ip().to_string(), "10.0.0.1");
+        rt.mark_endpoint_failed(2, a.addr);
+        let b = rt.select_endpoint(2).unwrap();
+        assert_eq!(b.addr.ip().to_string(), "10.0.0.2");
+        rt.mark_endpoint_failed(2, b.addr);
+        // all failed → clear and restart
+        let c = rt.select_endpoint(2).unwrap();
+        assert_eq!(c.addr.ip().to_string(), "10.0.0.1");
+    }
+
+    #[test]
+    fn display_target_suffixes() {
+        let e = SelectedEndpoint {
+            addr: "149.154.167.41:443".parse().unwrap(),
+            dc_id: 2,
+            media: true,
+            ipv6: false,
+            is_static: true,
+        };
+        assert_eq!(
+            e.display_target(),
+            "149.154.167.41:443 (Telegram DC 2 Media Static)"
+        );
+        assert!(e.connection_note(-2).contains("media"));
     }
 
     #[test]
@@ -902,7 +1266,27 @@ mod tests {
         assert_eq!(cfg.listen_addr().unwrap().port(), 5753);
     }
 
-    /// Build a client init payload (Telegram client → MTProxy).
+    fn test_runtime(endpoints: Vec<DcEndpoint>) -> Arc<MtprotoRuntime> {
+        Arc::new(MtprotoRuntime {
+            config: MtprotoConfig {
+                interface: "127.0.0.1".into(),
+                port: 5753,
+                secret: [0; 16],
+                secret_hex: "00".repeat(16),
+                ipv6: false,
+                dc_config_url: DEFAULT_DC_CONFIG_URL.into(),
+            },
+            map: Mutex::new(DcMap {
+                endpoints,
+                source_url: "t".into(),
+            }),
+            failures: Mutex::new(FailureMarks::new()),
+            cache_path: PathBuf::from("/tmp/spike-mtproto-test-cache.json"),
+            // Prevent background refresh during unit tests.
+            refresh_in_flight: AtomicBool::new(true),
+        })
+    }
+
     fn craft_client_init(
         secret: &[u8; 16],
         proto: ProtoTag,

@@ -1413,21 +1413,21 @@ async fn load_snapshot_at_revision(
                 port = cfg.port,
                 ipv6 = cfg.ipv6,
                 secret_chars = cfg.secret_hex.len(),
+                dc_config_url = %cfg.dc_config_url,
                 "[MTProto] configured"
             );
-            let dc_map = if options.activate_runtime_state {
-                crate::runtime::mtproto::load_dc_map(&cfg.dc_config_url).await
-            } else {
-                crate::runtime::mtproto::DcMap::default()
-            };
-            Some(Arc::new(crate::runtime::mtproto::MtprotoRuntime {
-                config: cfg,
-                dc_map: Arc::new(dc_map),
-            }))
+            // Cache + bundled snapshot always; HTTP refresh only for live runtime.
+            Some(
+                crate::runtime::mtproto::MtprotoRuntime::load(
+                    cfg,
+                    &directories.cache_dir,
+                    options.activate_runtime_state,
+                )
+                .await,
+            )
         }
         Ok(None) => None,
         Err(error) => {
-            // Invalid MTProto section should fail load when present.
             return Err(error).context("parse [MTProto]");
         }
     };
