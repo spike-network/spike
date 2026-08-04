@@ -2942,8 +2942,8 @@ impl PolicyEngine {
 
         let test_url = probe_test_url(&leaf, group, &self.table.proxy_test_url);
         let to = probe_timeout(&leaf, group, self.table.test_timeout);
-        // Wall-clock budget covers dial + HEAD (Surge test-timeout).
-        // Reported RTT is HEAD→first-byte after connector ready (standard URL test).
+        // Wall-clock budget covers dial + two HEAD rounds (Surge test-timeout).
+        // Reported RTT is the second keep-alive HEAD when reuse works.
         let result = timeout(to, probe_policy(self, member, test_url, resolver)).await;
         match result {
             Ok(Ok(rtt)) => {
@@ -3323,18 +3323,18 @@ fn fnv_hash(s: &str) -> u64 {
 /// nested groups and `underlying-proxy`. A direct HTTP proxy keeps its native
 /// absolute-form request behavior for plain HTTP test URLs.
 ///
-/// Timing matches Surge `SGProxyTest` **standard URL test** (policy list /
-/// “重新测速”), not bare TCP connect:
+/// Timing matches Surge `SGProxyTest` standard URL test (policy list /
+/// “重新测速”), recovered from 6.8.0:
 ///
-/// - Dial/TLS/protocol handshake are **not** included (clock starts once the
-///   connector is available — equivalent to after `connectorDidBecomeAvailable:`).
-/// - RTT = write `HEAD` → first response byte (`connector:didReadData:`).
-/// - Any HTTP status line is success; floor 1 ms (`increase time to 1`).
+/// 1. Dial/TLS/protocol handshake (connector setup) — **not** scored.
+/// 2. **First** `HEAD` on the ready connector (warm-up / `round-one-total`).
+/// 3. If the response allows keep-alive reuse → **“Start second test”**:
+///    second `HEAD` on the same stream; score = that exchange only.
+/// 4. If reuse is impossible → fall back to the first HEAD timing (Surge also
+///    warns the result is inaccurate without reuse).
+/// 5. Any HTTP status counts; floor 1 ms.
 ///
-/// Bare TCP connect to `server:port` was tried as a native-probe approximation
-/// but systematically under-reports vs Surge tiles and regional ICMP (entry
-/// handshake only, no proxy data path). See
-/// `docs/notes/024-proxy-test-rtt-alignment.md`.
+/// See `docs/notes/024-proxy-test-rtt-alignment.md`.
 async fn probe_policy(
     engine: &Arc<PolicyEngine>,
     policy: &str,
@@ -3365,14 +3365,34 @@ async fn probe_policy(
     let target = if forward.is_some() { test_url } else { &path };
     let req = build_probe_request(target, &host, forward.as_ref());
 
-    // Surge standard URL test clock: HEAD path after connector is available.
-    let start = Instant::now();
+    // Round 1: warm-up HEAD (may pay remote DNS / origin connect / cold path).
+    let round1_start = Instant::now();
     stream.write_all(req.as_bytes()).await?;
     let _ = stream.flush().await;
-    // Complete on first response byte (`connector:didReadData:`), then validate
-    // that the buffered data begins with a status line (any HTTP status).
-    read_http_status_line(&mut stream).await?;
-    Ok((start.elapsed().as_millis() as u64).max(1))
+    let round1_headers = read_http_response_headers(&mut stream).await?;
+    let round1_ms = (round1_start.elapsed().as_millis() as u64).max(1);
+    if !response_allows_connection_reuse(&round1_headers) {
+        debug!(%policy, "probe: no keep-alive after first HEAD; using round-1 RTT");
+        return Ok(round1_ms);
+    }
+
+    // Round 2: Surge "Start second test" on the reused connector — reported score.
+    let round2_start = Instant::now();
+    if let Err(error) = stream.write_all(req.as_bytes()).await {
+        debug!(%policy, %error, "probe: second HEAD write failed; using round-1 RTT");
+        return Ok(round1_ms);
+    }
+    if let Err(error) = stream.flush().await {
+        debug!(%policy, %error, "probe: second HEAD flush failed; using round-1 RTT");
+        return Ok(round1_ms);
+    }
+    match read_http_response_headers(&mut stream).await {
+        Ok(_headers) => Ok((round2_start.elapsed().as_millis() as u64).max(1)),
+        Err(error) => {
+            debug!(%policy, %error, "probe: second HEAD read failed; using round-1 RTT");
+            Ok(round1_ms)
+        }
+    }
 }
 
 fn build_probe_request(target: &str, host: &str, forward: Option<&HttpForwardMetadata>) -> String {
@@ -3423,25 +3443,78 @@ async fn read_http_status_line<S>(stream: &mut S) -> Result<()>
 where
     S: AsyncRead + Unpin,
 {
-    const MAX_STATUS_LINE: usize = 1024;
-    let mut line = Vec::with_capacity(64);
+    let headers = read_http_response_headers(stream).await?;
+    let status_line = headers
+        .lines()
+        .next()
+        .context("probe response missing status line")?;
+    validate_http_status_line(status_line)
+}
+
+/// Read a full HTTP/1.x response header block (through CRLFCRLF) and validate
+/// the status line. Required so keep-alive reuse can issue a second HEAD.
+async fn read_http_response_headers<S>(stream: &mut S) -> Result<String>
+where
+    S: AsyncRead + Unpin,
+{
+    const MAX_HEADERS: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(256);
     loop {
         let mut byte = [0u8; 1];
         let read = stream.read(&mut byte).await?;
         if read == 0 {
-            bail!("probe response ended before status line");
+            bail!("probe response ended before complete headers");
         }
-        line.push(byte[0]);
-        if line.len() > MAX_STATUS_LINE {
-            bail!("probe HTTP status line too large");
+        buf.push(byte[0]);
+        if buf.len() > MAX_HEADERS {
+            bail!("probe HTTP headers too large");
         }
-        if byte[0] == b'\n' {
+        if buf.len() >= 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
+            break;
+        }
+        // Also accept bare LF-separated headers from lenient test servers.
+        if buf.len() >= 2 && &buf[buf.len() - 2..] == b"\n\n" {
             break;
         }
     }
+    let headers = String::from_utf8(buf).context("probe headers are not UTF-8")?;
+    let status_line = headers
+        .lines()
+        .next()
+        .context("probe response missing status line")?;
+    validate_http_status_line(status_line)?;
+    Ok(headers)
+}
 
-    let line = std::str::from_utf8(&line).context("probe status line is not UTF-8")?;
-    validate_http_status_line(line)
+/// Whether the origin/proxy response permits a second HEAD on the same stream.
+/// Surge only starts the scored second test when connection reuse is available.
+fn response_allows_connection_reuse(headers: &str) -> bool {
+    let mut connection_close = false;
+    let mut http10 = false;
+    for (idx, line) in headers.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if idx == 0 {
+            http10 = line.starts_with("HTTP/1.0");
+            continue;
+        }
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("connection")
+        {
+            let value = value.trim();
+            if value.eq_ignore_ascii_case("close") {
+                connection_close = true;
+            }
+            // explicit keep-alive always allows reuse when not close
+            if value.eq_ignore_ascii_case("keep-alive") {
+                return true;
+            }
+        }
+    }
+    // HTTP/1.1 defaults to persistent connections unless Connection: close.
+    !connection_close && !http10
 }
 
 fn validate_http_status_line(line: &str) -> Result<()> {
@@ -4613,6 +4686,75 @@ Adaptive = smart, Bad, Good, timeout=1
     }
 
     #[test]
+    fn probe_reuses_http11_unless_connection_close() {
+        assert!(response_allows_connection_reuse(
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(response_allows_connection_reuse(
+            "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n"
+        ));
+        assert!(!response_allows_connection_reuse(
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+        ));
+        // HTTP/1.0 defaults to close unless keep-alive is explicit.
+        assert!(!response_allows_connection_reuse(
+            "HTTP/1.0 204 No Content\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(response_allows_connection_reuse(
+            "HTTP/1.0 204 No Content\r\nConnection: keep-alive\r\n\r\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn probe_scores_second_head_on_keep_alive_reuse() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut heads = 0u8;
+            let mut pending = Vec::new();
+            let mut buf = vec![0u8; 4096];
+            while heads < 2 {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0, "client closed before second HEAD");
+                pending.extend_from_slice(&buf[..n]);
+                while let Some(end) = pending
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                {
+                    let _request: Vec<u8> = pending.drain(..=end + 3).collect();
+                    heads += 1;
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    if heads >= 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(heads, 2);
+        });
+
+        let engine = engine_from_profile(&format!(
+            r#"
+[General]
+proxy-test-url = http://127.0.0.1:{port}/probe
+test-timeout = 2
+[Proxy Group]
+G = url-test, DIRECT
+"#
+        ));
+        let results = engine.test_group("G", Some("DIRECT"), None).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].ok, "{:?}", results[0].error);
+        assert!(results[0].latency_ms.is_some());
+        server.await.unwrap();
+    }
+
+    #[test]
     fn per_policy_probe_settings_override_group_and_general_defaults() {
         let engine = engine_from_profile(
             r#"
@@ -4732,27 +4874,40 @@ G = url-test, DIRECT
     async fn proxy_group_probe_keeps_target_hostname_for_remote_resolution() {
         let proxy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let proxy_port = proxy.local_addr().unwrap().port();
+        // Surge-style probe issues two HEADs on keep-alive; answer both.
         let proxy_task = tokio::spawn(async move {
             let (mut stream, _) = proxy.accept().await.unwrap();
-            let mut request = Vec::new();
-            loop {
-                let mut chunk = [0u8; 256];
-                let length = stream.read(&mut chunk).await.unwrap();
+            let mut pending = Vec::new();
+            let mut heads = 0u8;
+            let mut buf = [0u8; 256];
+            while heads < 2 {
+                let length = stream.read(&mut buf).await.unwrap();
                 assert!(length > 0, "probe closed before request headers");
-                request.extend_from_slice(&chunk[..length]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
+                pending.extend_from_slice(&buf[..length]);
+                while let Some(end) = pending
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                {
+                    let request: Vec<u8> = pending.drain(..=end + 3).collect();
+                    heads += 1;
+                    if heads == 1 {
+                        assert!(
+                            request.starts_with(b"HEAD http://localhost:9/probe HTTP/1.1\r\n"),
+                            "{}",
+                            String::from_utf8_lossy(&request)
+                        );
+                    }
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    if heads >= 2 {
+                        break;
+                    }
                 }
             }
-            assert!(
-                request.starts_with(b"HEAD http://localhost:9/probe HTTP/1.1\r\n"),
-                "{}",
-                String::from_utf8_lossy(&request)
-            );
-            stream
-                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
         });
         let engine = engine_from_profile(&format!(
             r#"
