@@ -1307,7 +1307,7 @@ pub async fn handle_connection(
         && let Some(timeout) = inbound::idle_timeout_duration(error)
     {
         conn_log.finish_idle_timeout(cid).await;
-        info!(%peer, timeout_ms = timeout.as_millis(), "MTProto idle timeout");
+        debug!(%peer, timeout_ms = timeout.as_millis(), "MTProto idle timeout");
         return Ok(());
     }
 

@@ -3377,19 +3377,30 @@ async fn probe_policy(
     }
 
     // Round 2: Surge "Start second test" on the reused connector — reported score.
-    let round2_start = Instant::now();
-    if let Err(error) = stream.write_all(req.as_bytes()).await {
-        debug!(%policy, %error, "probe: second HEAD write failed; using round-1 RTT");
-        return Ok(round1_ms);
-    }
-    if let Err(error) = stream.flush().await {
-        debug!(%policy, %error, "probe: second HEAD flush failed; using round-1 RTT");
-        return Ok(round1_ms);
-    }
-    match read_http_response_headers(&mut stream).await {
-        Ok(_headers) => Ok((round2_start.elapsed().as_millis() as u64).max(1)),
-        Err(error) => {
-            debug!(%policy, %error, "probe: second HEAD read failed; using round-1 RTT");
+    // Bound reuse tightly: some tunnels advertise keep-alive but hang on a second
+    // request; burning the whole test-timeout would mark a healthy node dead.
+    let round2_budget = Duration::from_millis(round1_ms.saturating_mul(5).clamp(800, 5_000));
+    let round2 = timeout(round2_budget, async {
+        let started = Instant::now();
+        stream.write_all(req.as_bytes()).await?;
+        let _ = stream.flush().await;
+        read_http_response_headers(&mut stream).await?;
+        Ok::<u64, anyhow::Error>((started.elapsed().as_millis() as u64).max(1))
+    })
+    .await;
+    match round2 {
+        Ok(Ok(ms)) => Ok(ms),
+        Ok(Err(error)) => {
+            debug!(%policy, %error, "probe: second HEAD failed; using round-1 RTT");
+            Ok(round1_ms)
+        }
+        Err(_) => {
+            debug!(
+                %policy,
+                round1_ms,
+                budget_ms = round2_budget.as_millis(),
+                "probe: second HEAD timed out; using round-1 RTT"
+            );
             Ok(round1_ms)
         }
     }
