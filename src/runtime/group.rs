@@ -2942,8 +2942,8 @@ impl PolicyEngine {
 
         let test_url = probe_test_url(&leaf, group, &self.table.proxy_test_url);
         let to = probe_timeout(&leaf, group, self.table.test_timeout);
-        // Wall-clock budget covers native TCP + dial + HEAD (Surge test-timeout).
-        // Reported RTT prefers native TCP to the proxy node when available.
+        // Wall-clock budget covers dial + HEAD (Surge test-timeout).
+        // Reported RTT is HEAD→first-byte after connector ready (standard URL test).
         let result = timeout(to, probe_policy(self, member, test_url, resolver)).await;
         match result {
             Ok(Ok(rtt)) => {
@@ -3323,59 +3323,19 @@ fn fnv_hash(s: &str) -> u64 {
 /// nested groups and `underlying-proxy`. A direct HTTP proxy keeps its native
 /// absolute-form request behavior for plain HTTP test URLs.
 ///
-/// Timing model recovered from Surge 6.8.0 `SGProxyTest` (see
-/// `docs/notes/024-proxy-test-rtt-alignment.md`):
+/// Timing matches Surge `SGProxyTest` **standard URL test** (policy list /
+/// “重新测速”), not bare TCP connect:
 ///
-/// - **Availability**: standard URL test — `HEAD` after connector is ready;
-///   any HTTP status counts as success (`connector:didReadData:`).
-/// - **Reported RTT**: prefer **native TCP connect RTT** to the leaf proxy
-///   endpoint when the policy has a direct `server:port` and no
-///   `underlying-proxy` (Surge `continueTesting` prefers
-///   `startNativeProbeForPolicy:` when available; UI strings distinguish
-///   "RTT" from "Total time cost for a single HTTP request").
-/// - Fallback when native is not applicable: HEAD → first response byte
-///   (connector-ready timing, dial/TLS outside the clock).
-/// - Floor of 1 ms (Surge: `increase time to 1` when computed time ≤ 0).
+/// - Dial/TLS/protocol handshake are **not** included (clock starts once the
+///   connector is available — equivalent to after `connectorDidBecomeAvailable:`).
+/// - RTT = write `HEAD` → first response byte (`connector:didReadData:`).
+/// - Any HTTP status line is success; floor 1 ms (`increase time to 1`).
+///
+/// Bare TCP connect to `server:port` was tried as a native-probe approximation
+/// but systematically under-reports vs Surge tiles and regional ICMP (entry
+/// handshake only, no proxy data path). See
+/// `docs/notes/024-proxy-test-rtt-alignment.md`.
 async fn probe_policy(
-    engine: &Arc<PolicyEngine>,
-    policy: &str,
-    test_url: &str,
-    resolver: Option<Arc<DnsResolver>>,
-) -> Result<u64> {
-    // Optional native RTT (TCP connect to proxy node). Independent of the
-    // URL HEAD used for availability so a warm/reuse HEAD path cannot mask
-    // a dead node, and a blocked direct TCP path can still fall back.
-    let native_rtt = measure_native_proxy_rtt(engine, policy).await;
-
-    let url_rtt = probe_url_head_rtt(engine, policy, test_url, resolver).await?;
-    // Surge never reports 0 ms for a completed test.
-    Ok(native_rtt.unwrap_or(url_rtt).max(1))
-}
-
-/// Surge `startNativeProbeForPolicy:` analogue: TCP connect RTT to the leaf
-/// proxy's `server:port`. Skipped for DIRECT/REJECT, QUIC-only outbounds,
-/// and leaves that only reach the node via `underlying-proxy`.
-async fn measure_native_proxy_rtt(engine: &Arc<PolicyEngine>, policy: &str) -> Option<u64> {
-    let leaf = engine.resolve_to_leaf(policy, 0).ok()?;
-    if leaf.underlying.is_some() {
-        return None;
-    }
-    let (server, port) = leaf.outbound.proxy_endpoint()?;
-    let start = Instant::now();
-    match outbound::tcp_connect(server, port, engine.dial_options()).await {
-        Ok(_stream) => {
-            let ms = start.elapsed().as_millis() as u64;
-            Some(ms.max(1))
-        }
-        Err(error) => {
-            debug!(%policy, %server, port, %error, "native proxy TCP probe skipped");
-            None
-        }
-    }
-}
-
-/// Standard URL test: dial outside the clock, HEAD → first response byte.
-async fn probe_url_head_rtt(
     engine: &Arc<PolicyEngine>,
     policy: &str,
     test_url: &str,
@@ -4772,39 +4732,27 @@ G = url-test, DIRECT
     async fn proxy_group_probe_keeps_target_hostname_for_remote_resolution() {
         let proxy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let proxy_port = proxy.local_addr().unwrap().port();
-        // Probe may open a native TCP RTT connect (no bytes) before the HEAD
-        // dial; accept until we see the absolute-form request.
         let proxy_task = tokio::spawn(async move {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut request = Vec::new();
             loop {
-                let (mut stream, _) = proxy.accept().await.unwrap();
-                let mut request = Vec::new();
-                loop {
-                    let mut chunk = [0u8; 256];
-                    let length = match stream.read(&mut chunk).await {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    request.extend_from_slice(&chunk[..length]);
-                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
+                let mut chunk = [0u8; 256];
+                let length = stream.read(&mut chunk).await.unwrap();
+                assert!(length > 0, "probe closed before request headers");
+                request.extend_from_slice(&chunk[..length]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
                 }
-                if request.is_empty() {
-                    // Native TCP connect RTT probe: connect + close, no payload.
-                    continue;
-                }
-                assert!(
-                    request.starts_with(b"HEAD http://localhost:9/probe HTTP/1.1\r\n"),
-                    "{}",
-                    String::from_utf8_lossy(&request)
-                );
-                stream
-                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                    .await
-                    .unwrap();
-                break;
             }
+            assert!(
+                request.starts_with(b"HEAD http://localhost:9/probe HTTP/1.1\r\n"),
+                "{}",
+                String::from_utf8_lossy(&request)
+            );
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
         });
         let engine = engine_from_profile(&format!(
             r#"
