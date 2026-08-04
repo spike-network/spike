@@ -414,6 +414,26 @@ fn wait_for_revision(runtime: &RuntimeChild, minimum: u64) -> u64 {
     }
 }
 
+fn wait_for_stable_revision(runtime: &RuntimeChild, minimum: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut revision = wait_for_revision(runtime, minimum);
+    let mut stable_since = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(20));
+        let current = runtime.revision();
+        if current != revision {
+            revision = current;
+            stable_since = Instant::now();
+        } else if stable_since.elapsed() >= Duration::from_secs(1) {
+            return revision;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "runtime revision did not stabilize"
+        );
+    }
+}
+
 fn journal_files(state: &Path) -> Vec<PathBuf> {
     let directory = state.join("linux-routes");
     match std::fs::read_dir(directory) {
@@ -511,7 +531,10 @@ fn privileged_tun_routes_reload_rollback_and_crash_recovery() {
         ],
     );
     wait_for_plan(&mut runtime, table_id, priority, &reloaded);
-    let stable_revision = wait_for_revision(&runtime, 2);
+    // The profile write also wakes the file watcher, so it can enqueue a
+    // second successful reload behind SIGHUP. Establish the baseline only
+    // after both reload paths have gone quiet.
+    let stable_revision = wait_for_stable_revision(&runtime, 2);
 
     let conflicting_priority = priority + 4;
     ip_ok(&[
