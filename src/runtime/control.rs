@@ -1418,20 +1418,12 @@ async fn load_snapshot_at_revision(
             );
             // Cache + bundled snapshot always. Live runtime attaches policy so
             // DC updates follow profile rules (Surge SGHTTPClient path).
-            let policy = options.activate_runtime_state.then(|| {
-                (
-                    Arc::clone(&router),
-                    Arc::clone(&engine),
-                    Arc::clone(&geoip),
-                )
-            });
+            let policy = options
+                .activate_runtime_state
+                .then(|| (Arc::clone(&router), Arc::clone(&engine), Arc::clone(&geoip)));
             Some(
-                crate::runtime::mtproto::MtprotoRuntime::load(
-                    cfg,
-                    &directories.cache_dir,
-                    policy,
-                )
-                .await,
+                crate::runtime::mtproto::MtprotoRuntime::load(cfg, &directories.cache_dir, policy)
+                    .await,
             )
         }
         Ok(None) => None,

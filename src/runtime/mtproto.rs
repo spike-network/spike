@@ -60,8 +60,7 @@ const FLAG_STATIC: u32 = 16;
 // FLAG_THIS_PORT_ONLY = 32
 const FLAG_SECRET: u32 = 1024;
 
-const DEFAULT_DC_CONFIG_URL: &str =
-    "https://raw.githubusercontent.com/surge-networks/MTProtoDCConfigGenerator/refs/heads/main/mtproto-dc-config.json";
+const DEFAULT_DC_CONFIG_URL: &str = "https://raw.githubusercontent.com/surge-networks/MTProtoDCConfigGenerator/refs/heads/main/mtproto-dc-config.json";
 
 /// Surge refreshes the persistent mapping when older than 30 days.
 const DC_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -111,10 +110,7 @@ impl MtprotoConfig {
                 }
                 "secret" => secret_raw = Some(v.to_string()),
                 "ipv6" => {
-                    ipv6 = matches!(
-                        v.to_ascii_lowercase().as_str(),
-                        "true" | "1" | "yes" | "on"
-                    );
+                    ipv6 = matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on");
                 }
                 "dc-config-url" if !v.is_empty() => dc_config_url = v.to_string(),
                 _ => {}
@@ -255,10 +251,7 @@ impl SelectedEndpoint {
             parts.push("Static");
         }
         if parts.is_empty() {
-            format!(
-                "{} (Telegram DC {})",
-                self.addr, self.dc_id
-            )
+            format!("{} (Telegram DC {})", self.addr, self.dc_id)
         } else {
             format!(
                 "{} (Telegram DC {} {})",
@@ -529,7 +522,12 @@ impl MtprotoRuntime {
             refresh_in_flight: AtomicBool::new(false),
             policy: Mutex::new(policy),
         });
-        if runtime.policy.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+        if runtime
+            .policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
             runtime.maybe_start_refresh();
         }
         runtime
@@ -1501,14 +1499,8 @@ mod tests {
             r#"{"version":1,"options":[{"id":1,"ip":"1.1.1.1","port":443}],"_surge_source_url":"https://example.com/a.json"}"#,
         )
         .unwrap();
-        assert!(!cache_needs_refresh(
-            &path,
-            "https://example.com/a.json"
-        ));
-        assert!(cache_needs_refresh(
-            &path,
-            "https://example.com/b.json"
-        ));
+        assert!(!cache_needs_refresh(&path, "https://example.com/a.json"));
+        assert!(cache_needs_refresh(&path, "https://example.com/b.json"));
     }
 
     fn tempfile_path(name: &str) -> PathBuf {
