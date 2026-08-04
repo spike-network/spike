@@ -2153,6 +2153,7 @@ dependencies = [
  "crc32fast",
  "ctr",
  "directories",
+ "flate2",
  "futures-util",
  "h2",
  "h3",

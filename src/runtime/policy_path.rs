@@ -187,11 +187,11 @@ fn simple_match(pattern: &str, text: &str) -> bool {
     text.to_ascii_lowercase().contains(&p.to_ascii_lowercase())
 }
 
-/// Load text from local path or remote URL, with disk cache for URLs.
-pub async fn load_policy_path_text(
+pub(crate) async fn load_policy_path_text_with_policy(
     path_or_url: &str,
     update_interval: Duration,
     opts: &PolicyPathLoadOptions,
+    fetch_policy: &remote_cache::RemoteFetchPolicy,
 ) -> Result<(String, PathBuf)> {
     let remote_opts = RemoteCacheOptions {
         cache_dir: opts.cache_dir.clone(),
@@ -202,12 +202,14 @@ pub async fn load_policy_path_text(
         max_bytes: opts.max_bytes,
         ..Default::default()
     };
-    remote_cache::load_text(
+    remote_cache::load_text_with_policy(
         path_or_url,
         &opts.base_dir,
         "",
+        "policy-path",
         update_interval,
         &remote_opts,
+        fetch_policy,
     )
     .await
 }

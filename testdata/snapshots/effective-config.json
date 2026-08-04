@@ -46,7 +46,7 @@
     "encrypted_servers": [
       {
         "kind": "doh",
-        "endpoint": "https://dns.example/%3Credacted%3E?%3Credacted%3E"
+        "endpoint": "https://dns.example/REDACTED?REDACTED"
       }
     ],
     "skip_certificate_verification": true,
@@ -194,11 +194,11 @@
     {
       "index": 3,
       "type": "RULE-SET",
-      "value": "https://rules.example/%3Credacted%3E",
+      "value": "https://rules.example/REDACTED",
       "policy": "Main",
       "flags": [],
       "parameters": {},
-      "origin": "remote:https://rules.example/%3Credacted%3E",
+      "origin": "remote:https://rules.example/REDACTED",
       "source": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
       "line": 41
     },
@@ -218,7 +218,7 @@
       {
         "group": "Main",
         "source_kind": "remote",
-        "source": "https://provider.example/%3Credacted%3E?%3Credacted%3E",
+        "source": "https://provider.example/REDACTED?REDACTED",
         "update_interval_ms": 3600000,
         "name_prefix": "Remote-",
         "modifier_configured": true,
@@ -243,7 +243,7 @@
       {
         "type": "RULE-SET",
         "source_kind": "remote",
-        "source": "https://rules.example/%3Credacted%3E",
+        "source": "https://rules.example/REDACTED",
         "policy": "Main",
         "load": "startup-or-reload"
       }
@@ -272,9 +272,9 @@
     "always_raw_tcp_hosts": [],
     "always_raw_tcp_keywords": [],
     "force_http_engine_hosts": [],
-    "proxy_test_url": "http://www.gstatic.com/%3Credacted%3E",
+    "proxy_test_url": "http://www.gstatic.com/REDACTED",
     "test_timeout_ms": 5000,
-    "geoip_database": "https://geo.example/%3Credacted%3E?%3Credacted%3E",
+    "geoip_database": "https://geo.example/REDACTED?REDACTED",
     "geoip_auto_update": true
   }
 }

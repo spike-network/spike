@@ -1,15 +1,72 @@
 //! Shared HTTP(S) fetch + disk cache for policy-path / RULE-SET / DOMAIN-SET.
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use flate2::read::GzDecoder;
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tracing::{debug, info, warn};
 
 const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+/// Network path used by Spike-owned remote resource requests.
+///
+/// A live runtime routes each request through the active Router + PolicyEngine.
+/// Cold startup has no complete policy graph yet, so it uses Spike's DIRECT
+/// outbound as an explicit bootstrap policy instead of a separate HTTP stack.
+#[derive(Clone, Default)]
+pub(crate) struct RemoteFetchPolicy {
+    routing: Option<RemotePolicyRouting>,
+}
+
+#[derive(Clone)]
+struct RemotePolicyRouting {
+    router: Arc<crate::runtime::router::Router>,
+    engine: Arc<crate::runtime::group::PolicyEngine>,
+    geoip: Arc<crate::runtime::geoip::GeoDb>,
+}
+
+impl std::fmt::Debug for RemoteFetchPolicy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RemoteFetchPolicy")
+            .field("mode", &self.mode())
+            .finish()
+    }
+}
+
+impl RemoteFetchPolicy {
+    pub(crate) fn active(
+        router: Arc<crate::runtime::router::Router>,
+        engine: Arc<crate::runtime::group::PolicyEngine>,
+        geoip: Arc<crate::runtime::geoip::GeoDb>,
+    ) -> Self {
+        Self {
+            routing: Some(RemotePolicyRouting {
+                router,
+                engine,
+                geoip,
+            }),
+        }
+    }
+
+    fn mode(&self) -> &'static str {
+        if self.routing.is_some() {
+            "runtime-policy"
+        } else {
+            "bootstrap-direct"
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RemoteCacheOptions {
@@ -66,10 +123,10 @@ pub fn redact_remote_url(raw: &str) -> String {
     let _ = url.set_username("");
     let _ = url.set_password(None);
     if !matches!(url.path(), "" | "/") {
-        url.set_path("/<redacted>");
+        url.set_path("/REDACTED");
     }
     if url.query().is_some() {
-        url.set_query(Some("<redacted>"));
+        url.set_query(Some("REDACTED"));
     }
     url.set_fragment(None);
     url.to_string()
@@ -98,6 +155,7 @@ pub(crate) fn discard_cache_file(path: &Path) {
 }
 
 /// Load local path or remote URL text with caching for URLs.
+#[cfg(test)]
 pub async fn load_text(
     path_or_url: &str,
     base_dir: &Path,
@@ -105,8 +163,37 @@ pub async fn load_text(
     update_interval: Duration,
     opts: &RemoteCacheOptions,
 ) -> Result<(String, PathBuf)> {
+    load_text_with_policy(
+        path_or_url,
+        base_dir,
+        namespace,
+        namespace,
+        update_interval,
+        opts,
+        &RemoteFetchPolicy::default(),
+    )
+    .await
+}
+
+pub(crate) async fn load_text_with_policy(
+    path_or_url: &str,
+    base_dir: &Path,
+    namespace: &str,
+    resource_kind: &str,
+    update_interval: Duration,
+    opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
+) -> Result<(String, PathBuf)> {
     if looks_like_url(path_or_url) {
-        return fetch_url_cached(path_or_url, namespace, update_interval, opts).await;
+        return fetch_url_cached(
+            path_or_url,
+            namespace,
+            resource_kind,
+            update_interval,
+            opts,
+            fetch_policy,
+        )
+        .await;
     }
     let path = resolve_local(base_dir, path_or_url);
     let text = read_bounded_text(&path, opts.max_bytes, false)
@@ -117,8 +204,10 @@ pub async fn load_text(
 async fn fetch_url_cached(
     url: &str,
     namespace: &str,
+    resource_kind: &str,
     update_interval: Duration,
     opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
 ) -> Result<(String, PathBuf)> {
     let parsed_url = validate_remote_url(url)?;
     let safe_url = redact_remote_url(url);
@@ -130,7 +219,7 @@ async fn fetch_url_cached(
                 cache_path.display()
             )
         })?;
-        debug!(url = %safe_url, %namespace, "remote cache-only hit");
+        debug!(url = %safe_url, resource = resource_kind, "remote cache-only hit");
         return Ok((text, cache_path));
     }
     let mut cache_writable = opts.cache_writes;
@@ -148,7 +237,7 @@ async fn fetch_url_cached(
     {
         match read_bounded_text(&cache_path, opts.max_bytes, true) {
             Ok(text) => {
-                debug!(url = %safe_url, age_secs = age.as_secs(), %namespace, "remote cache hit");
+                debug!(url = %safe_url, age_secs = age.as_secs(), resource = resource_kind, "remote cache hit");
                 return Ok((text, cache_path));
             }
             Err(error) => {
@@ -157,8 +246,8 @@ async fn fetch_url_cached(
         }
     }
 
-    info!(url = %safe_url, %namespace, "fetching remote resource");
-    match fetch_remote_text(parsed_url, &safe_url, opts).await {
+    info!(url = %safe_url, resource = resource_kind, route_mode = fetch_policy.mode(), "fetching remote resource");
+    match fetch_remote_text(parsed_url, resource_kind, opts, fetch_policy).await {
         Ok(text) => {
             if cache_writable && let Err(error) = write_cache_atomic(&cache_path, text.as_bytes()) {
                 warn!(error = %error, path = %cache_path.display(), "failed to replace remote cache");
@@ -265,69 +354,432 @@ fn is_dangerous_v6(ip: Ipv6Addr) -> bool {
 
 async fn fetch_remote_text(
     url: reqwest::Url,
-    safe_url: &str,
+    resource_kind: &str,
     opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
 ) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(opts.timeout)
-        .user_agent(&opts.user_agent)
-        // The allowlist and redirect checks apply to the actual destination.
-        // An ambient HTTP_PROXY/ALL_PROXY could otherwise reroute localhost or
-        // private HTTP resources through an unrelated proxy.
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                attempt.error("too many remote redirects")
-            } else if attempt.url().scheme() == "http"
-                && attempt
-                    .previous()
-                    .iter()
-                    .any(|previous| previous.scheme() == "https")
-            {
-                attempt.error("remote redirect cannot downgrade from HTTPS")
-            } else if remote_url_allowed(attempt.url()) {
-                attempt.follow()
-            } else {
-                attempt.error("remote redirect target is not allowed")
-            }
-        }))
-        .build()?;
-    let mut response = client
-        .get(url)
-        .send()
+    let safe_url = redact_remote_url(url.as_str());
+    let body = fetch_remote_bytes(url, resource_kind, opts, fetch_policy)
         .await
-        .map_err(|error| anyhow::anyhow!("GET {safe_url}: {}", error.without_url()))?;
-    if !response.status().is_success() {
-        bail!("{safe_url} HTTP {}", response.status());
+        .with_context(|| format!("GET {safe_url}"))?;
+    String::from_utf8(body).with_context(|| format!("{safe_url} response is not UTF-8"))
+}
+
+pub(crate) async fn fetch_bytes_with_policy(
+    raw_url: &str,
+    resource_kind: &str,
+    opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
+) -> Result<Vec<u8>> {
+    let url = validate_remote_url(raw_url)?;
+    fetch_remote_bytes(url, resource_kind, opts, fetch_policy).await
+}
+
+async fn fetch_remote_bytes(
+    url: reqwest::Url,
+    resource_kind: &str,
+    opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(
+        opts.timeout,
+        fetch_remote_bytes_inner(url, resource_kind, opts, fetch_policy),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "{} download timed out after {:?}",
+            resource_kind, opts.timeout
+        )
+    })?
+}
+
+async fn fetch_remote_bytes_inner(
+    mut url: reqwest::Url,
+    resource_kind: &str,
+    opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
+) -> Result<Vec<u8>> {
+    for redirect_count in 0..=MAX_REDIRECTS {
+        let safe_url = redact_remote_url(url.as_str());
+        let response = fetch_once(&url, &safe_url, resource_kind, opts, fetch_policy).await?;
+        if is_follow_redirect(response.status) {
+            if redirect_count == MAX_REDIRECTS {
+                bail!("too many remote redirects for {safe_url}");
+            }
+            let location = response
+                .headers
+                .get(hyper::header::LOCATION)
+                .context("remote redirect is missing Location")?
+                .to_str()
+                .context("remote redirect Location is not valid text")?;
+            let next = url
+                .join(location)
+                .context("remote redirect Location is not a valid URL")?;
+            if url.scheme() == "https" && next.scheme() == "http" {
+                bail!("remote redirect cannot downgrade from HTTPS");
+            }
+            url = validate_remote_url(next.as_str())?;
+            continue;
+        }
+        if !response.status.is_success() {
+            bail!("{safe_url} HTTP {}", response.status);
+        }
+        return decode_response_body(
+            response.body,
+            response
+                .headers
+                .get(hyper::header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            opts.max_bytes,
+            &safe_url,
+        )
+        .await;
     }
-    if response
-        .content_length()
+    unreachable!("redirect loop is bounded")
+}
+
+struct PolicyHttpResponse {
+    status: StatusCode,
+    headers: hyper::HeaderMap,
+    body: Vec<u8>,
+}
+
+async fn fetch_once(
+    url: &reqwest::Url,
+    safe_url: &str,
+    resource_kind: &str,
+    opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
+) -> Result<PolicyHttpResponse> {
+    let scheme = url.scheme();
+    let host = url.host_str().context("remote URL has no host")?;
+    let port = url
+        .port_or_known_default()
+        .context("remote URL has no port")?;
+    let mut resolved_addresses = bootstrap_host_addresses(host).await;
+    if fetch_policy
+        .routing
+        .as_ref()
+        .is_some_and(|routing| !routing.engine.dial_options().ipv6)
+    {
+        resolved_addresses.retain(IpAddr::is_ipv4);
+    }
+    let resolved_ip = resolved_addresses.first().copied();
+    let resolved_addresses =
+        crate::runtime::outbound::ResolvedAddresses::resolved(resolved_addresses);
+    let protocol = if scheme == "https" { "HTTPS" } else { "HTTP" };
+
+    let (stream, selected_policy, matched_rule) = if let Some(routing) = &fetch_policy.routing {
+        let meta = crate::runtime::router::RequestMeta {
+            host: host.to_string(),
+            port,
+            ip: resolved_ip,
+            protocol: Some(protocol.to_string()),
+            url: Some(url.as_str().to_string()),
+            dns_failed: resolved_ip.is_none() && host.parse::<IpAddr>().is_err(),
+            ..Default::default()
+        };
+        let route = routing.router.match_meta_with_resolved_addresses(
+            &meta,
+            Some(&routing.geoip),
+            resolved_addresses.clone(),
+        );
+        if crate::runtime::general::GeneralSettings::is_reject_policy(&route.policy) {
+            bail!(
+                "{resource_kind} request to {safe_url} blocked by policy `{}` (rule {})",
+                route.policy,
+                route.rule_type
+            );
+        }
+        let explanation = routing
+            .engine
+            .explain_policy(&route.policy, host, protocol)
+            .await;
+        let bootstrap_error = explanation
+            .error
+            .as_deref()
+            .filter(|error| error.contains("has no members"));
+        if let Some(error) = bootstrap_error {
+            warn!(
+                url = safe_url,
+                resource = resource_kind,
+                policy = %route.policy,
+                error,
+                "remote resource policy is not bootstrapped; falling back to Spike DIRECT"
+            );
+            let stream = dial_bootstrap_direct(
+                host,
+                port,
+                routing.engine.dial_options(),
+                route.resolved_addresses,
+                resource_kind,
+            )
+            .await?;
+            (stream, "DIRECT".to_string(), route.rule_type)
+        } else {
+            let stream = routing
+                .engine
+                .dial_with_resolution(&route.policy, host, port, route.resolved_addresses, None)
+                .await
+                .with_context(|| {
+                    format!(
+                        "dial {resource_kind} host {host}:{port} via policy `{}`",
+                        route.policy
+                    )
+                })?;
+            (stream, route.policy, route.rule_type)
+        }
+    } else {
+        let stream = dial_bootstrap_direct(
+            host,
+            port,
+            crate::runtime::outbound::DialOptions {
+                ipv6: true,
+                read_etc_hosts: true,
+                timeout: opts.timeout,
+            },
+            resolved_addresses,
+            resource_kind,
+        )
+        .await?;
+        (stream, "DIRECT".to_string(), "BOOTSTRAP".to_string())
+    };
+
+    let final_node = stream
+        .outbound_route()
+        .map(|route| route.node.as_str())
+        .unwrap_or(selected_policy.as_str());
+    let policy_chain = stream
+        .outbound_route()
+        .map(|route| route.policy_chain.join(" -> "))
+        .unwrap_or_else(|| selected_policy.clone());
+    info!(
+        url = safe_url,
+        resource = resource_kind,
+        route_mode = fetch_policy.mode(),
+        policy = %selected_policy,
+        final_node,
+        policy_chain,
+        rule = %matched_rule,
+        "remote resource request routed"
+    );
+
+    let (stream, http_protocol) = if scheme == "https" {
+        wrap_remote_tls(stream, host)
+            .await
+            .with_context(|| format!("TLS for {resource_kind} host {host}"))?
+    } else {
+        (stream, PolicyHttpProtocol::Http1)
+    };
+
+    let path_and_query = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+    let authority = url.host().context("remote URL has no host")?.to_string();
+    let host_header = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+        authority
+    } else {
+        format!("{authority}:{port}")
+    };
+    let request_uri = match http_protocol {
+        PolicyHttpProtocol::Http1 if path_and_query.is_empty() => "/",
+        PolicyHttpProtocol::Http1 => path_and_query.as_str(),
+        PolicyHttpProtocol::Http2 => url.as_str(),
+    };
+    let mut request = Request::get(request_uri);
+    request = request
+        .header(hyper::header::HOST, host_header)
+        .header(hyper::header::USER_AGENT, &opts.user_agent)
+        .header(
+            hyper::header::ACCEPT,
+            "text/plain, application/octet-stream, */*",
+        )
+        .header(hyper::header::ACCEPT_ENCODING, "gzip");
+    if matches!(http_protocol, PolicyHttpProtocol::Http1) {
+        request = request.header(hyper::header::CONNECTION, "close");
+    }
+    let request = request
+        .body(Full::new(Bytes::new()))
+        .context("build remote resource request")?;
+
+    let response = match http_protocol {
+        PolicyHttpProtocol::Http1 => {
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .context("remote resource HTTP/1.1 handshake")?;
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    debug!(%error, "remote resource HTTP/1.1 connection ended");
+                }
+            });
+            sender
+                .send_request(request)
+                .await
+                .with_context(|| format!("send request to {safe_url}"))?
+        }
+        PolicyHttpProtocol::Http2 => {
+            let (mut sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                    .await
+                    .context("remote resource HTTP/2 handshake")?;
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    debug!(%error, "remote resource HTTP/2 connection ended");
+                }
+            });
+            sender
+                .send_request(request)
+                .await
+                .with_context(|| format!("send request to {safe_url}"))?
+        }
+    };
+    let status = response.status();
+    let headers = response.headers().clone();
+    if is_follow_redirect(status) {
+        return Ok(PolicyHttpResponse {
+            status,
+            headers,
+            body: Vec::new(),
+        });
+    }
+    if headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
         .is_some_and(|length| length > opts.max_bytes as u64)
     {
         bail!("{safe_url} response exceeds {} bytes", opts.max_bytes);
     }
-
-    let mut body = Vec::with_capacity(
-        response
-            .content_length()
-            .unwrap_or(0)
-            .min(opts.max_bytes as u64) as usize,
-    );
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| anyhow::anyhow!("read {safe_url}: {}", error.without_url()))?
-    {
-        let new_len = body
-            .len()
-            .checked_add(chunk.len())
-            .context("remote response length overflow")?;
-        if new_len > opts.max_bytes {
-            bail!("{safe_url} response exceeds {} bytes", opts.max_bytes);
+    let mut body = Vec::new();
+    let mut incoming = response.into_body();
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.with_context(|| format!("read {safe_url}"))?;
+        if let Some(data) = frame.data_ref() {
+            let new_len = body
+                .len()
+                .checked_add(data.len())
+                .context("remote response length overflow")?;
+            if new_len > opts.max_bytes {
+                bail!("{safe_url} response exceeds {} bytes", opts.max_bytes);
+            }
+            body.extend_from_slice(data);
         }
-        body.extend_from_slice(&chunk);
     }
-    String::from_utf8(body).with_context(|| format!("{safe_url} response is not UTF-8"))
+    Ok(PolicyHttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+async fn dial_bootstrap_direct(
+    host: &str,
+    port: u16,
+    dial_options: crate::runtime::outbound::DialOptions,
+    resolved_addresses: crate::runtime::outbound::ResolvedAddresses,
+    resource_kind: &str,
+) -> Result<crate::runtime::stream::AnyStream> {
+    let stream = crate::runtime::outbound::tcp_connect_with_addresses(
+        host,
+        port,
+        dial_options,
+        resolved_addresses,
+    )
+    .await
+    .with_context(|| format!("DIRECT bootstrap for {resource_kind} host {host}:{port}"))?;
+    Ok(crate::runtime::stream::AnyStream::new(stream))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PolicyHttpProtocol {
+    Http1,
+    Http2,
+}
+
+async fn wrap_remote_tls(
+    stream: crate::runtime::stream::AnyStream,
+    host: &str,
+) -> Result<(crate::runtime::stream::AnyStream, PolicyHttpProtocol)> {
+    let alpn = [b"h2".to_vec(), b"http/1.1".to_vec()];
+    let config = crate::runtime::trojan::build_tls_config_alpn(false, None, &alpn)?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let server_name = rustls_pki_types::ServerName::try_from(host.to_string())
+        .map_err(|error| anyhow::anyhow!("invalid TLS server name `{host}`: {error}"))?;
+    let tls = connector
+        .connect(server_name, stream)
+        .await
+        .with_context(|| format!("TLS handshake to {host} over Spike policy"))?;
+    let protocol = match tls.get_ref().1.alpn_protocol() {
+        Some(b"h2") => PolicyHttpProtocol::Http2,
+        Some(b"http/1.1") | None => PolicyHttpProtocol::Http1,
+        Some(protocol) => bail!(
+            "remote server negotiated unsupported ALPN `{}`",
+            String::from_utf8_lossy(protocol)
+        ),
+    };
+    Ok((crate::runtime::stream::AnyStream::new(tls), protocol))
+}
+
+fn is_follow_redirect(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+async fn bootstrap_host_addresses(host: &str) -> Vec<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![ip];
+    }
+    let Ok(addresses) = tokio::net::lookup_host((host, 0)).await else {
+        return Vec::new();
+    };
+    let mut unique = Vec::new();
+    for address in addresses {
+        let ip = address.ip();
+        if !unique.contains(&ip) {
+            unique.push(ip);
+        }
+    }
+    unique
+}
+
+async fn decode_response_body(
+    body: Vec<u8>,
+    content_encoding: Option<&str>,
+    max_bytes: usize,
+    safe_url: &str,
+) -> Result<Vec<u8>> {
+    let encoding = content_encoding.unwrap_or("identity").trim();
+    if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+        return Ok(body);
+    }
+    if !encoding.eq_ignore_ascii_case("gzip") {
+        bail!("{safe_url} uses unsupported content encoding `{encoding}`");
+    }
+    let safe_url = safe_url.to_string();
+    let decompression_url = safe_url.clone();
+    let decoded = tokio::task::spawn_blocking(move || {
+        let mut decoded = Vec::with_capacity(max_bytes.min(64 * 1024));
+        GzDecoder::new(body.as_slice())
+            .take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut decoded)
+            .with_context(|| format!("decompress {decompression_url}"))?;
+        Ok::<_, anyhow::Error>(decoded)
+    })
+    .await
+    .context("gzip decompression task failed")??;
+    if decoded.len() > max_bytes {
+        bail!("{safe_url} response exceeds {max_bytes} bytes after decompression");
+    }
+    Ok(decoded)
 }
 
 fn regular_file_age(path: &Path) -> Option<Duration> {
@@ -430,6 +882,295 @@ mod tests {
         assert!(!display.contains("pass"));
         assert!(!display.contains("secret"));
         assert!(display.contains("example.com"));
+        assert_eq!(display, "https://example.com/REDACTED?REDACTED");
+        assert!(!display.contains('%'));
+    }
+
+    #[tokio::test]
+    async fn redirects_are_matched_against_the_active_policy() {
+        let first = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let first_port = first.local_addr().unwrap().port();
+        let blocked = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let blocked_port = blocked.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = first.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{blocked_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let profile = crate::profile::parse_str(
+            "[Rule]\nDOMAIN,localhost,REJECT\nFINAL,DIRECT\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let fetch_policy = RemoteFetchPolicy::active(
+            Arc::new(crate::runtime::router::Router::from_profile(
+                &profile,
+                PathBuf::from("."),
+            )),
+            crate::runtime::group::PolicyEngine::new(
+                crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap(),
+            ),
+            crate::runtime::geoip::GeoDb::empty(),
+        );
+        let opts = RemoteCacheOptions {
+            cache_dir: temp_dir("redirect-policy"),
+            cache_writes: false,
+            allow_stale_on_error: false,
+            ..Default::default()
+        };
+        let url = format!("http://127.0.0.1:{first_port}/start");
+
+        let error = load_text_with_policy(
+            &url,
+            Path::new("."),
+            "test",
+            "test",
+            Duration::ZERO,
+            &opts,
+            &fetch_policy,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("blocked by policy `REJECT`"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), blocked.accept())
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_policy_can_fetch_through_a_proxy_leaf() {
+        let proxy = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let target_port = 54321;
+        let proxy_server = tokio::spawn(async move {
+            let (mut socket, _) = proxy.accept().await.unwrap();
+            let mut handshake = Vec::new();
+            loop {
+                let mut chunk = [0_u8; 1024];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                handshake.extend_from_slice(&chunk[..read]);
+                if handshake.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let handshake = String::from_utf8(handshake).unwrap();
+            assert!(handshake.starts_with(&format!("CONNECT 127.0.0.1:{target_port} ")));
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0_u8; 1024];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(
+                String::from_utf8(request)
+                    .unwrap()
+                    .starts_with("GET /provider ")
+            );
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nvia-proxy",
+                )
+                .await
+                .unwrap();
+        });
+        let profile = crate::profile::parse_str(
+            &format!(
+                "[Proxy]\nFetch Proxy = http, 127.0.0.1, {proxy_port}\n[Rule]\nFINAL,Fetch Proxy\n"
+            ),
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let fetch_policy = RemoteFetchPolicy::active(
+            Arc::new(crate::runtime::router::Router::from_profile(
+                &profile,
+                PathBuf::from("."),
+            )),
+            crate::runtime::group::PolicyEngine::new(
+                crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap(),
+            ),
+            crate::runtime::geoip::GeoDb::empty(),
+        );
+        let opts = RemoteCacheOptions {
+            cache_dir: temp_dir("proxy-policy"),
+            cache_writes: false,
+            allow_stale_on_error: false,
+            ..Default::default()
+        };
+        let url = format!("http://127.0.0.1:{target_port}/provider");
+
+        let (text, _) = load_text_with_policy(
+            &url,
+            Path::new("."),
+            "test",
+            "test",
+            Duration::ZERO,
+            &opts,
+            &fetch_policy,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "via-proxy");
+        proxy_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unreachable_proxy_policy_does_not_fall_back_to_direct() {
+        let dead_proxy = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let proxy_port = dead_proxy.local_addr().unwrap().port();
+        let target = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        drop(dead_proxy);
+        let profile = crate::profile::parse_str(
+            &format!(
+                "[Proxy]\nDead Proxy = http, 127.0.0.1, {proxy_port}\n[Rule]\nFINAL,Dead Proxy\n"
+            ),
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let fetch_policy = RemoteFetchPolicy::active(
+            Arc::new(crate::runtime::router::Router::from_profile(
+                &profile,
+                PathBuf::from("."),
+            )),
+            crate::runtime::group::PolicyEngine::new(
+                crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap(),
+            ),
+            crate::runtime::geoip::GeoDb::empty(),
+        );
+        let opts = RemoteCacheOptions {
+            cache_dir: temp_dir("no-direct-fallback"),
+            cache_writes: false,
+            allow_stale_on_error: false,
+            timeout: Duration::from_secs(1),
+            ..Default::default()
+        };
+
+        load_text_with_policy(
+            &format!("http://127.0.0.1:{target_port}/provider"),
+            Path::new("."),
+            "test",
+            "test",
+            Duration::ZERO,
+            &opts,
+            &fetch_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_provider_group_uses_direct_bootstrap() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbootstrap",
+                )
+                .await
+                .unwrap();
+        });
+        let profile = crate::profile::parse_str(
+            "[Proxy Group]\nRemote = select, policy-path=http://127.0.0.1:9/policies\n[Rule]\nFINAL,Remote\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let fetch_policy = RemoteFetchPolicy::active(
+            Arc::new(crate::runtime::router::Router::from_profile(
+                &profile,
+                PathBuf::from("."),
+            )),
+            crate::runtime::group::PolicyEngine::new(
+                crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap(),
+            ),
+            crate::runtime::geoip::GeoDb::empty(),
+        );
+        let opts = RemoteCacheOptions {
+            cache_dir: temp_dir("empty-group-bootstrap"),
+            cache_writes: false,
+            allow_stale_on_error: false,
+            ..Default::default()
+        };
+
+        let (text, _) = load_text_with_policy(
+            &format!("http://127.0.0.1:{port}/provider"),
+            Path::new("."),
+            "test",
+            "test",
+            Duration::ZERO,
+            &opts,
+            &fetch_policy,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "bootstrap");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gzip_body_is_decoded_and_bounded() {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"provider-data").unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        assert_eq!(
+            decode_response_body(compressed.clone(), Some("gzip"), 13, "test")
+                .await
+                .unwrap(),
+            b"provider-data"
+        );
+        assert!(
+            decode_response_body(compressed, Some("gzip"), 12, "test")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("after decompression")
+        );
     }
 
     #[tokio::test]

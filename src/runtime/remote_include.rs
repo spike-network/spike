@@ -51,7 +51,8 @@ pub async fn load_profile_with_cache(
     options: &ParseOptions,
     cache_root: &Path,
 ) -> Result<Profile> {
-    load_profile_with_cache_mode(path, options, cache_root, false, true).await
+    let fetch_policy = remote_cache::RemoteFetchPolicy::default();
+    load_profile_with_cache_mode(path, options, cache_root, false, true, &fetch_policy).await
 }
 
 /// Parse a Profile with explicit remote read and cache-mutation policy.
@@ -61,6 +62,7 @@ pub(crate) async fn load_profile_with_cache_mode(
     cache_root: &Path,
     cache_only: bool,
     cache_writes: bool,
+    fetch_policy: &remote_cache::RemoteFetchPolicy,
 ) -> Result<Profile> {
     let discovered =
         parse_file(path, options).with_context(|| format!("parse {}", path.display()))?;
@@ -118,12 +120,14 @@ pub(crate) async fn load_profile_with_cache_mode(
                 bail!("remote include document limit exceeded ({MAX_REMOTE_INCLUDE_DOCUMENTS})");
             }
 
-            let (text, cache_path) = remote_cache::load_text(
+            let (text, cache_path) = remote_cache::load_text_with_policy(
                 &next.url,
                 base_dir,
                 "include",
+                "include",
                 REMOTE_INCLUDE_UPDATE_INTERVAL,
                 &remote_options,
+                fetch_policy,
             )
             .await
             .with_context(|| format!("load remote include {}", display_url(&next.url)))?;
@@ -301,6 +305,7 @@ mod tests {
             &cache,
             true,
             false,
+            &remote_cache::RemoteFetchPolicy::default(),
         )
         .await
         .unwrap_err();

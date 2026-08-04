@@ -1137,11 +1137,29 @@ impl Router {
         )
     }
 
+    #[cfg(test)]
     pub async fn from_profile_async(
         profile: &Profile,
         base_dir: PathBuf,
         remote_opts: RemoteCacheOptions,
         update_interval: Duration,
+    ) -> Result<(Self, usize)> {
+        Self::from_profile_async_with_policy(
+            profile,
+            base_dir,
+            remote_opts,
+            update_interval,
+            &remote_cache::RemoteFetchPolicy::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn from_profile_async_with_policy(
+        profile: &Profile,
+        base_dir: PathBuf,
+        remote_opts: RemoteCacheOptions,
+        update_interval: Duration,
+        fetch_policy: &remote_cache::RemoteFetchPolicy,
     ) -> Result<(Self, usize)> {
         let urls = collect_remote_ruleset_urls(profile);
         let mut remote_texts = HashMap::new();
@@ -1149,8 +1167,16 @@ impl Router {
         let mut loaded = 0usize;
         for url in urls {
             let safe_url = remote_cache::redact_remote_url(&url);
-            match remote_cache::load_text(&url, &base_dir, "ruleset", update_interval, &remote_opts)
-                .await
+            match remote_cache::load_text_with_policy(
+                &url,
+                &base_dir,
+                "ruleset",
+                "ruleset",
+                update_interval,
+                &remote_opts,
+                fetch_policy,
+            )
+            .await
             {
                 Ok((text, path)) => {
                     info!(url = %safe_url, path = %path.display(), "ruleset loaded");
@@ -1345,6 +1371,43 @@ impl Router {
         geoip: Option<&GeoDb>,
     ) -> MatchDetail {
         self.match_detail(meta, geoip)
+    }
+
+    /// Match metadata against an isolated, caller-provided DNS result.
+    ///
+    /// Internal HTTP fetches use system DNS for bootstrap but retain all
+    /// same-policy addresses for Happy Eyeballs without recursing into the
+    /// profile DNS resolver.
+    pub(crate) fn match_meta_with_resolved_addresses(
+        &self,
+        meta: &RequestMeta,
+        geoip: Option<&GeoDb>,
+        resolved_addresses: ResolvedAddresses,
+    ) -> MatchDetail {
+        let host_cmp = normalize_host(&meta.host);
+        let ip = meta.ip.or_else(|| host_cmp.parse().ok());
+        let ctx = MatchCtx {
+            meta,
+            geoip,
+            scripts: &self.scripts,
+            ip,
+            host: &host_cmp,
+        };
+
+        for (idx, compiled) in self.rules.iter().enumerate() {
+            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
+                return self.retain_compatible_addresses(
+                    meta,
+                    geoip,
+                    &host_cmp,
+                    0,
+                    detail,
+                    resolved_addresses,
+                );
+            }
+        }
+        let detail = Self::default_detail(ip, resolved_addresses.clone());
+        self.retain_compatible_addresses(meta, geoip, &host_cmp, 0, detail, resolved_addresses)
     }
 
     fn match_detail(&self, meta: &RequestMeta, geoip: Option<&GeoDb>) -> MatchDetail {

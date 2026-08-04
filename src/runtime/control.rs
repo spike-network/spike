@@ -373,6 +373,7 @@ impl ControlPlane {
                 require_complete_policy_paths: false,
                 activate_runtime_state: false,
                 activate_selection_state: false,
+                remote_policy: Some(&current),
                 reuse_geoip: Some(&current.geoip),
                 runtime_metrics: &runtime_metrics,
             },
@@ -462,8 +463,8 @@ impl ControlPlane {
         force_provider_refresh: bool,
     ) -> Result<crate::runtime::ControlReload> {
         let _reload_guard = self.reload_lock.lock().await;
-        let revision = self
-            .current()
+        let current = self.state.load_full();
+        let revision = current
             .revision
             .checked_add(1)
             .context("runtime revision exhausted")?;
@@ -488,12 +489,12 @@ impl ControlPlane {
                 require_complete_policy_paths: scheduled_provider_refresh,
                 activate_runtime_state: true,
                 activate_selection_state: false,
+                remote_policy: Some(&current),
                 reuse_geoip: None,
                 runtime_metrics: &runtime_metrics,
             },
         )
         .await?;
-        let current = self.state.load_full();
         let changes = reload_changes(&current, &snap, &self.transparent.reload_config)?;
         let reload = crate::runtime::ControlReload {
             schema_version: crate::runtime::CONTROL_RELOAD_SCHEMA_VERSION,
@@ -1249,6 +1250,7 @@ pub async fn load_snapshot(
             require_complete_policy_paths: false,
             activate_runtime_state: true,
             activate_selection_state: true,
+            remote_policy: None,
             reuse_geoip: None,
             runtime_metrics,
         },
@@ -1269,6 +1271,7 @@ struct SnapshotLoadOptions<'a> {
     require_complete_policy_paths: bool,
     activate_runtime_state: bool,
     activate_selection_state: bool,
+    remote_policy: Option<&'a RuntimeSnapshot>,
     reuse_geoip: Option<&'a Arc<GeoDb>>,
     runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
 }
@@ -1281,6 +1284,16 @@ async fn load_snapshot_at_revision(
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
+    let fetch_policy = options.remote_policy.map_or_else(
+        crate::runtime::remote_cache::RemoteFetchPolicy::default,
+        |snapshot| {
+            crate::runtime::remote_cache::RemoteFetchPolicy::active(
+                Arc::clone(&snapshot.router),
+                Arc::clone(&snapshot.engine),
+                Arc::clone(&snapshot.geoip),
+            )
+        },
+    );
     let profile = crate::runtime::remote_include::load_profile_with_cache_mode(
         profile_path,
         &ParseOptions {
@@ -1290,6 +1303,7 @@ async fn load_snapshot_at_revision(
         &directories.cache_dir,
         options.remote_cache_only,
         options.remote_cache_writes,
+        &fetch_policy,
     )
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;
@@ -1329,7 +1343,7 @@ async fn load_snapshot_at_revision(
         ..Default::default()
     };
     let report = table
-        .load_policy_paths(&profile, load_opts)
+        .load_policy_paths_with_policy(&profile, load_opts, &fetch_policy)
         .await
         .context("load policy-path")?;
     for e in &report.errors {
@@ -1363,10 +1377,15 @@ async fn load_snapshot_at_revision(
         cache_writes: options.remote_cache_writes,
         ..Default::default()
     };
-    let (router, rulesets_loaded) =
-        Router::from_profile_async(&profile, base_dir, remote_opts, RULESET_REFRESH_INTERVAL)
-            .await
-            .context("load rulesets")?;
+    let (router, rulesets_loaded) = Router::from_profile_async_with_policy(
+        &profile,
+        base_dir,
+        remote_opts,
+        RULESET_REFRESH_INTERVAL,
+        &fetch_policy,
+    )
+    .await
+    .context("load rulesets")?;
     let router = Arc::new(router);
     info!(rulesets_loaded, "remote ruleset load finished");
     let provider_refresh =
@@ -1379,6 +1398,7 @@ async fn load_snapshot_at_revision(
                 general.geoip_maxmind_url.as_deref(),
                 general.disable_geoip_db_auto_update,
                 &directories.cache_dir,
+                &fetch_policy,
             )
             .await
         }

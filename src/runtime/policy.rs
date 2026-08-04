@@ -288,11 +288,25 @@ impl PolicyTable {
     /// aggregator groups pick up newly imported members.
     pub async fn load_policy_paths(
         &mut self,
-        _profile: &Profile,
+        profile: &Profile,
         opts: crate::runtime::policy_path::PolicyPathLoadOptions,
     ) -> Result<PolicyPathReport> {
+        self.load_policy_paths_with_policy(
+            profile,
+            opts,
+            &crate::runtime::remote_cache::RemoteFetchPolicy::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn load_policy_paths_with_policy(
+        &mut self,
+        _profile: &Profile,
+        opts: crate::runtime::policy_path::PolicyPathLoadOptions,
+        fetch_policy: &crate::runtime::remote_cache::RemoteFetchPolicy,
+    ) -> Result<PolicyPathReport> {
         use crate::runtime::policy_path::{
-            apply_external_modifiers, load_policy_path_text, name_matches_filter,
+            apply_external_modifiers, load_policy_path_text_with_policy, name_matches_filter,
             parse_policy_list, uniquify_name,
         };
 
@@ -315,7 +329,14 @@ impl PolicyTable {
             } else {
                 path.clone()
             };
-            match load_policy_path_text(&path, gdef.policy_path_update_interval, &opts).await {
+            match load_policy_path_text_with_policy(
+                &path,
+                gdef.policy_path_update_interval,
+                &opts,
+                fetch_policy,
+            )
+            .await
+            {
                 Ok((text, source)) => {
                     let list = parse_policy_list(&text);
                     let mut added = 0usize;

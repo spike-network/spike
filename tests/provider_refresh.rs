@@ -176,7 +176,7 @@ impl RunningSpike {
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
                  [Proxy Group]\nRemote = select, policy-path={}, update-interval={update_interval}\n\
                  Ops = select, DIRECT, REJECT\n\
-                 [Rule]\nRULE-SET,{},REJECT\nFINAL,Remote\n",
+                 [Rule]\nDOMAIN,127.0.0.1,DIRECT\nRULE-SET,{},REJECT\nFINAL,Remote\n",
                 server.url("/policies"),
                 server.url("/rules")
             ),

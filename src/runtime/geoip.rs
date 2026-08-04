@@ -9,7 +9,6 @@ use maxminddb::geoip2;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 use tracing::{info, warn};
 
 /// GeoIP database handle.
@@ -102,6 +101,7 @@ pub async fn load_geoip(
     maxmind_url: Option<&str>,
     disable_auto_update: bool,
     cache_root: &Path,
+    fetch_policy: &crate::runtime::remote_cache::RemoteFetchPolicy,
 ) -> Arc<GeoDb> {
     let path = db_path(cache_root);
     if path.is_file() {
@@ -115,13 +115,15 @@ pub async fn load_geoip(
         && let Some(url) = maxmind_url
         && !url.is_empty()
     {
-        match download_db(url, &path).await {
+        match download_db(url, &path, fetch_policy).await {
             Ok(()) => {
                 if let Ok(db) = GeoDb::open(&path) {
                     return db;
                 }
             }
-            Err(e) => warn!(error = %e, %url, "geoip download failed"),
+            Err(e) => {
+                warn!(error = %e, url = %crate::runtime::remote_cache::redact_remote_url(url), "geoip download failed")
+            }
         }
     }
 
@@ -131,25 +133,29 @@ pub async fn load_geoip(
     GeoDb::empty()
 }
 
-async fn download_db(url: &str, dest: &Path) -> Result<()> {
+async fn download_db(
+    url: &str,
+    dest: &Path,
+    fetch_policy: &crate::runtime::remote_cache::RemoteFetchPolicy,
+) -> Result<()> {
     if let Some(parent) = dest.parent() {
         crate::runtime::directories::ensure_private_directory(parent)?;
     }
-    info!(%url, path = %dest.display(), "downloading geoip database");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()?;
-    let resp = client.get(url).send().await?.error_for_status()?;
-    const MAX_GEOIP_SIZE: u64 = 100 * 1024 * 1024; // 100 MiB
-    if let Some(len) = resp.content_length()
-        && len > MAX_GEOIP_SIZE
-    {
-        anyhow::bail!("geoip download too large: {len} bytes (max {MAX_GEOIP_SIZE})");
-    }
-    let bytes = resp.bytes().await?;
-    if bytes.len() as u64 > MAX_GEOIP_SIZE {
-        anyhow::bail!("geoip download exceeded size limit");
-    }
+    let safe_url = crate::runtime::remote_cache::redact_remote_url(url);
+    info!(url = %safe_url, path = %dest.display(), "downloading geoip database");
+    const MAX_GEOIP_SIZE: usize = 100 * 1024 * 1024; // 100 MiB
+    let fetch_options = crate::runtime::remote_cache::RemoteCacheOptions {
+        timeout: std::time::Duration::from_secs(120),
+        max_bytes: MAX_GEOIP_SIZE,
+        ..Default::default()
+    };
+    let bytes = crate::runtime::remote_cache::fetch_bytes_with_policy(
+        url,
+        "geoip",
+        &fetch_options,
+        fetch_policy,
+    )
+    .await?;
     // Accept raw mmdb or gzip — MaxMind often serves .mmdb or .tar.gz
     if url.ends_with(".gz") || bytes.starts_with(&[0x1f, 0x8b]) {
         bail_gzip_hint(dest, &bytes)?;
@@ -160,8 +166,8 @@ async fn download_db(url: &str, dest: &Path) -> Result<()> {
 }
 
 fn bail_gzip_hint(dest: &Path, bytes: &[u8]) -> Result<()> {
-    // Try gunzip if flate2 available — we don't have flate2. Write raw if looks like mmdb.
-    // MaxMind DB magic: first bytes aren't gzip for .mmdb
+    // Only raw MMDB payloads are accepted here; an HTTP Content-Encoding gzip
+    // layer has already been decoded by the shared fetcher.
     if bytes.len() > 16 && !bytes.starts_with(&[0x1f, 0x8b]) {
         std::fs::write(dest, bytes)?;
         return Ok(());
