@@ -19,8 +19,12 @@ use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::ConnectionLog;
 use aes::Aes256;
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -482,6 +486,14 @@ impl FailureMarks {
     }
 }
 
+/// Routing context so DC updates follow profile rules (Surge `SGHTTPClient` + policy).
+#[derive(Clone)]
+struct PolicyRouting {
+    router: Arc<Router>,
+    engine: Arc<PolicyEngine>,
+    geoip: Arc<GeoDb>,
+}
+
 /// Shared MTProto listener runtime (config + live DC map + failover state).
 pub struct MtprotoRuntime {
     pub config: MtprotoConfig,
@@ -490,26 +502,34 @@ pub struct MtprotoRuntime {
     cache_path: PathBuf,
     /// Guards against parallel background updates (Surge §6).
     refresh_in_flight: AtomicBool,
+    /// Present once the data-plane snapshot is live (required for policy-aware fetch).
+    policy: Mutex<Option<PolicyRouting>>,
 }
 
 impl MtprotoRuntime {
     /// Load map: persistent cache if present, else bundled snapshot.
-    /// When `allow_network_refresh` is true, kick a non-blocking update if stale.
+    /// Network refresh is kicked only when `policy` is provided and the cache is stale.
     pub async fn load(
         config: MtprotoConfig,
         cache_dir: &Path,
-        allow_network_refresh: bool,
+        policy: Option<(Arc<Router>, Arc<PolicyEngine>, Arc<GeoDb>)>,
     ) -> Arc<Self> {
         let cache_path = cache_dir.join("mtproto").join("dc-config.json");
         let map = load_initial_map(&config.dc_config_url, &cache_path);
+        let policy = policy.map(|(router, engine, geoip)| PolicyRouting {
+            router,
+            engine,
+            geoip,
+        });
         let runtime = Arc::new(Self {
             config,
             map: Mutex::new(map),
             failures: Mutex::new(FailureMarks::new()),
             cache_path,
             refresh_in_flight: AtomicBool::new(false),
+            policy: Mutex::new(policy),
         });
-        if allow_network_refresh {
+        if runtime.policy.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
             runtime.maybe_start_refresh();
         }
         runtime
@@ -550,6 +570,14 @@ impl MtprotoRuntime {
     }
 
     fn maybe_start_refresh(self: &Arc<Self>) {
+        if self
+            .policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none()
+        {
+            return;
+        }
         if !cache_needs_refresh(&self.cache_path, &self.config.dc_config_url) {
             return;
         }
@@ -563,7 +591,10 @@ impl MtprotoRuntime {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(e) = this.refresh_once().await {
-                warn!(error = %e, "MTProto DC config update failed; keeping current mapping");
+                warn!(
+                    error = %e,
+                    "MTProto DC config update failed; keeping current configuration"
+                );
             }
             this.refresh_in_flight.store(false, Ordering::SeqCst);
         });
@@ -571,9 +602,17 @@ impl MtprotoRuntime {
 
     async fn refresh_once(&self) -> Result<()> {
         let url = self.config.dc_config_url.clone();
-        let text = fetch_dc_config_text(&url).await?;
+        let policy = self
+            .policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .context("MTProto DC update requires policy routing context")?;
+        let text = fetch_dc_config_via_policy(&url, &policy)
+            .await
+            .with_context(|| format!("download MTProto DC configuration from {url}"))?;
         let new_map = DcMap::from_json(&text, &url)?;
-        // Persist with source marker (Surge §7).
+        // Persist with source marker (Surge uses `_surge_source_url`).
         if let Some(parent) = self.cache_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
@@ -584,6 +623,11 @@ impl MtprotoRuntime {
                 "spike_source_url".into(),
                 serde_json::Value::String(url.clone()),
             );
+            // Accept Surge cache files if copied; write both markers for clarity.
+            obj.insert(
+                "_surge_source_url".into(),
+                serde_json::Value::String(url.clone()),
+            );
         }
         let body = serde_json::to_vec_pretty(&store).unwrap_or_else(|_| text.into_bytes());
         tokio::fs::write(&self.cache_path, body)
@@ -591,7 +635,11 @@ impl MtprotoRuntime {
             .with_context(|| format!("write {}", self.cache_path.display()))?;
         let count = new_map.endpoints.len();
         *self.map.lock().unwrap_or_else(|p| p.into_inner()) = new_map;
-        info!(endpoints = count, %url, "MTProto DC config updated");
+        info!(
+            endpoints = count,
+            %url,
+            "MTProto DC config updated (via profile policy)"
+        );
         Ok(())
     }
 }
@@ -621,10 +669,16 @@ fn cache_needs_refresh(cache_path: &Path, expected_url: &str) -> bool {
     // URL change invalidates timestamp (Surge §3.5).
     if let Ok(text) = std::fs::read_to_string(cache_path)
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-        && let Some(src) = v.get("spike_source_url").and_then(|x| x.as_str())
-        && src != expected_url
     {
-        return true;
+        let src = v
+            .get("spike_source_url")
+            .or_else(|| v.get("_surge_source_url"))
+            .and_then(|x| x.as_str());
+        if let Some(src) = src
+            && src != expected_url
+        {
+            return true;
+        }
     }
     let Ok(modified) = meta.modified() else {
         return true;
@@ -635,17 +689,166 @@ fn cache_needs_refresh(cache_path: &Path, expected_url: &str) -> bool {
         .unwrap_or(true)
 }
 
-async fn fetch_dc_config_text(url: &str) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .use_rustls_tls()
-        .build()?;
-    let resp = client.get(url).send().await?.error_for_status()?;
-    let text = resp.text().await?;
-    if text.len() > DC_CONFIG_MAX_BYTES {
-        bail!("DC config larger than 256 KiB");
+/// Fetch DC JSON through the profile rule/policy path (Surge §6).
+///
+/// Mirrors Surge's `SGHTTPClient` + `PolicyName`/`PolicyDescriptor`: match rules
+/// for the URL host, dial via `PolicyEngine`, then run HTTP(S) on that stream.
+async fn fetch_dc_config_via_policy(url: &str, policy: &PolicyRouting) -> Result<String> {
+    let parsed = reqwest::Url::parse(url).context("parse dc-config-url")?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        bail!("dc-config-url scheme must be http or https (got `{scheme}`)");
     }
-    Ok(text)
+    if scheme == "http" {
+        warn!(
+            %url,
+            "The MTProto dc-config-url uses plain HTTP. The DC list can be tampered with in transit; use an HTTPS URL instead."
+        );
+    }
+    let host = parsed
+        .host_str()
+        .context("dc-config-url has no host")?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .context("dc-config-url has no port")?;
+    let protocol = if scheme == "https" { "HTTPS" } else { "HTTP" };
+
+    // Bootstrap IP via system DNS only — do not recurse into encrypted DNS /
+    // fake-IP (same isolation idea as DoH endpoint bootstrap).
+    let resolved_ip = bootstrap_host_ip(&host).await;
+    let meta = RequestMeta {
+        host: host.clone(),
+        port,
+        ip: resolved_ip,
+        protocol: Some(protocol.into()),
+        url: Some(url.to_string()),
+        dns_failed: resolved_ip.is_none() && host.parse::<IpAddr>().is_err(),
+        ..Default::default()
+    };
+    let route = policy
+        .router
+        .match_meta_without_resolve(&meta, Some(&policy.geoip));
+    info!(
+        host = %host,
+        port,
+        protocol,
+        policy = %route.policy,
+        rule = %route.rule_type,
+        "Surge internal request to host (MTProto DC config)"
+    );
+    if GeneralSettings::is_reject_policy(&route.policy) {
+        bail!(
+            "MTProto DC config blocked by policy `{}` (rule {})",
+            route.policy,
+            route.rule_type
+        );
+    }
+
+    let stream = policy
+        .engine
+        .dial_with_ip(&route.policy, &host, port, resolved_ip)
+        .await
+        .with_context(|| {
+            format!(
+                "dial MTProto DC config host {host}:{port} via policy `{}`",
+                route.policy
+            )
+        })?;
+
+    let stream = if scheme == "https" {
+        crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+            stream,
+            &host,
+            None,
+            false,
+            None,
+            &[],
+        )
+        .await
+        .context("TLS for MTProto DC config HTTPS")?
+    } else {
+        stream
+    };
+
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => {
+            if parsed.path().is_empty() {
+                "/".into()
+            } else {
+                parsed.path().to_string()
+            }
+        }
+    };
+    let host_header = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let request = Request::get(&path_and_query)
+        .header(hyper::header::HOST, &host_header)
+        .header(hyper::header::USER_AGENT, "spike-mtproto-dc/1")
+        .header(hyper::header::ACCEPT, "application/json, */*")
+        .body(Full::new(Bytes::new()))
+        .context("build MTProto DC config request")?;
+
+    let exchange = async {
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .context("MTProto DC config HTTP handshake")?;
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                debug!(%error, "MTProto DC config HTTP connection ended");
+            }
+        });
+        let response = sender
+            .send_request(request)
+            .await
+            .context("send MTProto DC config request")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("MTProto DC configuration server returned HTTP {status}");
+        }
+        let mut body = response.into_body();
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.context("read MTProto DC config body")?;
+            if let Some(data) = frame.data_ref() {
+                if bytes.len().saturating_add(data.len()) > DC_CONFIG_MAX_BYTES {
+                    bail!("DC config larger than 256 KiB");
+                }
+                bytes.extend_from_slice(data);
+            }
+        }
+        String::from_utf8(bytes).context("MTProto DC config is not UTF-8")
+    };
+
+    tokio::time::timeout(Duration::from_secs(20), exchange)
+        .await
+        .context("MTProto DC config download timed out")?
+}
+
+/// Prefer IPv4 for bootstrap; if none, take first address (system DNS only).
+async fn bootstrap_host_ip(host: &str) -> Option<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let Ok(iter) = tokio::net::lookup_host((host, 0)).await else {
+        return None;
+    };
+    let mut v6 = None;
+    for sa in iter {
+        let ip = sa.ip();
+        if ip.is_ipv4() {
+            return Some(ip);
+        }
+        if v6.is_none() {
+            v6 = Some(ip);
+        }
+    }
+    v6
 }
 
 // ---------------------------------------------------------------------------
@@ -1284,7 +1487,32 @@ mod tests {
             cache_path: PathBuf::from("/tmp/spike-mtproto-test-cache.json"),
             // Prevent background refresh during unit tests.
             refresh_in_flight: AtomicBool::new(true),
+            policy: Mutex::new(None),
         })
+    }
+
+    #[test]
+    fn cache_url_marker_accepts_surge_key() {
+        let dir = tempfile_path("mtproto-cache-url");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("dc-config.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"options":[{"id":1,"ip":"1.1.1.1","port":443}],"_surge_source_url":"https://example.com/a.json"}"#,
+        )
+        .unwrap();
+        assert!(!cache_needs_refresh(
+            &path,
+            "https://example.com/a.json"
+        ));
+        assert!(cache_needs_refresh(
+            &path,
+            "https://example.com/b.json"
+        ));
+    }
+
+    fn tempfile_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("spike-test-{name}-{}", std::process::id()))
     }
 
     fn craft_client_init(

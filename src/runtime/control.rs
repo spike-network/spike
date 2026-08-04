@@ -1416,12 +1416,20 @@ async fn load_snapshot_at_revision(
                 dc_config_url = %cfg.dc_config_url,
                 "[MTProto] configured"
             );
-            // Cache + bundled snapshot always; HTTP refresh only for live runtime.
+            // Cache + bundled snapshot always. Live runtime attaches policy so
+            // DC updates follow profile rules (Surge SGHTTPClient path).
+            let policy = options.activate_runtime_state.then(|| {
+                (
+                    Arc::clone(&router),
+                    Arc::clone(&engine),
+                    Arc::clone(&geoip),
+                )
+            });
             Some(
                 crate::runtime::mtproto::MtprotoRuntime::load(
                     cfg,
                     &directories.cache_dir,
-                    options.activate_runtime_state,
+                    policy,
                 )
                 .await,
             )
