@@ -500,6 +500,10 @@ async fn fetch_once(
             .error
             .as_deref()
             .filter(|error| error.contains("has no members"));
+        // policy-path refresh must not dial through the group that owns that
+        // path (or it will CONNECT via its own imported members in a loop).
+        let self_referential_policy_path = resource_kind == "policy-path"
+            && policy_path_fetch_is_self_referential(routing, &route.policy, url.as_str());
         if let Some(error) = bootstrap_error {
             warn!(
                 url = safe_url,
@@ -507,6 +511,22 @@ async fn fetch_once(
                 policy = %route.policy,
                 error,
                 "remote resource policy is not bootstrapped; falling back to Spike DIRECT"
+            );
+            let stream = dial_bootstrap_direct(
+                host,
+                port,
+                routing.engine.dial_options(),
+                route.resolved_addresses,
+                resource_kind,
+            )
+            .await?;
+            (stream, "DIRECT".to_string(), route.rule_type)
+        } else if self_referential_policy_path {
+            warn!(
+                url = safe_url,
+                resource = resource_kind,
+                policy = %route.policy,
+                "policy-path fetch matched its own group; falling back to Spike DIRECT"
             );
             let stream = dial_bootstrap_direct(
                 host,
@@ -673,6 +693,41 @@ async fn fetch_once(
         headers,
         body,
     })
+}
+
+/// True when routing a policy-path fetch through `policy_name` would depend on
+/// that same policy-path (chicken-and-egg / self-CONNECT loop).
+fn policy_path_fetch_is_self_referential(
+    routing: &RemotePolicyRouting,
+    policy_name: &str,
+    fetch_url: &str,
+) -> bool {
+    let Some(group) = routing.engine.table().find_group(policy_name) else {
+        return false;
+    };
+    let Some(path) = group.policy_path.as_deref() else {
+        return false;
+    };
+    if !looks_like_url(path) {
+        return false;
+    }
+    policy_path_urls_match(path, fetch_url)
+}
+
+fn policy_path_urls_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let Ok(left) = reqwest::Url::parse(left) else {
+        return left.eq_ignore_ascii_case(right);
+    };
+    let Ok(right) = reqwest::Url::parse(right) else {
+        return false;
+    };
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+        && left.path() == right.path()
 }
 
 async fn dial_bootstrap_direct(
