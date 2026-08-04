@@ -399,10 +399,18 @@ impl Session {
         }
         self.active.fetch_add(1, Ordering::Relaxed);
 
-        // SYN
+        // v2 servers only send SYNACK after reading the SocksAddr and dialing
+        // the target (HandshakeSuccess). Waiting for SYNACK before the address
+        // deadlocks for ~8s and makes probes always hit the test timeout.
+        // Order must match anytls-go: SYN → PSH(SocksAddr) → wait SYNACK.
         self.send_frame(CMD_SYN, sid, &[])?;
 
-        // Wait for SYNACK (v2) with timeout; v1 servers may never send one
+        let mut addr = Vec::new();
+        append_socks_addr(&mut addr, host, port)?;
+        self.send_frame(CMD_PSH, sid, &addr)?;
+
+        // Wait for SYNACK (v2) with timeout; v1 servers may never send one.
+        // Early PSH from the remote also completes this wait (see dispatch).
         match tokio::time::timeout(std::time::Duration::from_secs(8), ack_rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(e))) => {
@@ -418,11 +426,6 @@ impl Session {
                 let _ = self.pending.lock().unwrap().remove(&sid);
             }
         }
-
-        // Target address as first PSH
-        let mut addr = Vec::new();
-        append_socks_addr(&mut addr, host, port)?;
-        self.send_frame(CMD_PSH, sid, &addr)?;
 
         Ok(MuxStream {
             session: Arc::clone(self),
@@ -640,6 +643,10 @@ impl AsyncWrite for MuxStream {
 // Wire helpers
 // ---------------------------------------------------------------------------
 
+/// Default padding scheme from anytls-go (`proxy/padding/padding.go`).
+/// MD5 of the exact bytes (including newlines) is `75cff2ad89aadf5e257059ee571ebe11`.
+const DEFAULT_PADDING_MD5: &str = "75cff2ad89aadf5e257059ee571ebe11";
+
 async fn auth_and_settings(stream: &mut AnyStream, password: &str) -> Result<()> {
     let hash = Sha256::digest(password.as_bytes());
     let mut pad = [0u8; 30];
@@ -650,7 +657,11 @@ async fn auth_and_settings(stream: &mut AnyStream, password: &str) -> Result<()>
     auth.extend_from_slice(&pad);
     stream.write_all(&auth).await?;
 
-    let settings = b"v=2\nclient=spike/0.1.0\npadding-md5=00000000000000000000000000000000\n";
+    // padding-md5 must match the client's current scheme so the server can
+    // skip (or send) cmdUpdatePaddingScheme. Zeroes forced a scheme push on
+    // every session and mis-advertised client behaviour.
+    let settings = format!("v=2\nclient=spike/0.1.0\npadding-md5={DEFAULT_PADDING_MD5}\n");
+    let settings = settings.as_bytes();
     let mut hdr = [0u8; 7];
     hdr[0] = CMD_SETTINGS;
     hdr[5..7].copy_from_slice(&(settings.len() as u16).to_be_bytes());
@@ -697,20 +708,54 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    /// v2-like server: SYNACK only after SocksAddr (first PSH), matching anytls-go.
     async fn run_fake_anytls_server(mut stream: tokio::io::DuplexStream) {
         let mut authentication = [0u8; 64];
         stream.read_exact(&mut authentication).await.unwrap();
         let (command, _, _) = read_frame(&mut stream).await.unwrap();
         assert_eq!(command, CMD_SETTINGS);
-        while let Ok((command, sid, _)) = read_frame(&mut stream).await {
-            if command == CMD_SYN {
-                let mut ack = Vec::with_capacity(7);
-                ack.push(CMD_SYNACK);
-                ack.extend_from_slice(&sid.to_be_bytes());
-                ack.extend_from_slice(&0u16.to_be_bytes());
-                stream.write_all(&ack).await.unwrap();
+        let mut waiting_for_addr: HashMap<u32, ()> = HashMap::new();
+        while let Ok((command, sid, data)) = read_frame(&mut stream).await {
+            match command {
+                CMD_SYN => {
+                    waiting_for_addr.insert(sid, ());
+                }
+                CMD_PSH if waiting_for_addr.remove(&sid).is_some() => {
+                    // First PSH is SocksAddr; only then report stream open.
+                    assert!(
+                        !data.is_empty(),
+                        "v2 server expects SocksAddr before SYNACK"
+                    );
+                    let mut ack = Vec::with_capacity(7);
+                    ack.push(CMD_SYNACK);
+                    ack.extend_from_slice(&sid.to_be_bytes());
+                    ack.extend_from_slice(&0u16.to_be_bytes());
+                    stream.write_all(&ack).await.unwrap();
+                }
+                _ => {}
             }
         }
+    }
+
+    #[tokio::test]
+    async fn open_stream_sends_socks_addr_before_synack_wait() {
+        // If the client waited for SYNACK before sending the address, this
+        // would hang until the 8s timeout. Completing quickly proves order.
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(run_fake_anytls_server(server));
+        let session = Session::from_raw(AnyStream::new(client), "secret")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let stream = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            session.open_stream("example.com", 443),
+        )
+        .await
+        .expect("open_stream must not deadlock waiting for SYNACK before SocksAddr")
+        .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        drop(stream);
     }
 
     #[test]
