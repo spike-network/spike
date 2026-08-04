@@ -327,11 +327,26 @@ pub struct ControlReloadIssue {
     pub message: String,
 }
 
+/// Per-member protocol metadata for group cards (UI labels like `Trojan / UDP`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupMemberInfo {
+    pub name: String,
+    /// Stable protocol / nested-group kind (`trojan`, `shadowsocks`, `select`, …).
+    #[serde(rename = "type")]
+    pub r#type: String,
+    /// Whether this member can carry UDP when used as a leaf (or nested group).
+    #[serde(default)]
+    pub udp: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlGroup {
     pub name: String,
     pub kind: String,
     pub members: Vec<String>,
+    /// Parallel metadata for [`members`], same order. Additive; older clients ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_info: Vec<ControlGroupMemberInfo>,
     #[serde(default)]
     pub hidden: bool,
     pub selected: Option<String>,

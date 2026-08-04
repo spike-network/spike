@@ -649,18 +649,25 @@ impl ControlPlane {
 
     pub async fn list_groups(&self) -> crate::runtime::ControlGroups {
         let snap = self.state.load_full();
+        let table = snap.engine.table();
         let mut out = Vec::new();
-        for name in &snap.engine.table().group_order {
-            let Some(g) = snap.engine.table().groups.get(name) else {
+        for name in &table.group_order {
+            let Some(g) = table.groups.get(name) else {
                 continue;
             };
             let selected = snap.engine.current_selection(name).await;
             let override_member = snap.engine.current_override(name).await;
             let smart = snap.engine.smart_group_report(g).await;
+            let member_info = g
+                .members
+                .iter()
+                .map(|member| control_group_member_info(table, member))
+                .collect();
             out.push(crate::runtime::ControlGroup {
                 name: name.clone(),
                 kind: g.kind.as_str().into(),
                 members: g.members.clone(),
+                member_info,
                 hidden: g.hidden,
                 selected,
                 override_member,
@@ -750,6 +757,51 @@ impl ControlPlane {
         };
         self.events.publish("dns.flushed", &flushed);
         flushed
+    }
+}
+
+/// Resolve a group member name to protocol metadata for UI labels.
+fn control_group_member_info(
+    table: &PolicyTable,
+    member: &str,
+) -> crate::runtime::ControlGroupMemberInfo {
+    if member.eq_ignore_ascii_case("DIRECT") {
+        return crate::runtime::ControlGroupMemberInfo {
+            name: member.to_string(),
+            r#type: "direct".into(),
+            udp: true,
+        };
+    }
+    if member.eq_ignore_ascii_case("REJECT")
+        || member.eq_ignore_ascii_case("REJECT-TINYGIF")
+        || member.eq_ignore_ascii_case("REJECT-DROP")
+    {
+        return crate::runtime::ControlGroupMemberInfo {
+            name: member.to_string(),
+            r#type: "reject".into(),
+            udp: false,
+        };
+    }
+    if let Some(leaf) = table.find_leaf(member) {
+        return crate::runtime::ControlGroupMemberInfo {
+            name: member.to_string(),
+            r#type: leaf.outbound.kind().into(),
+            udp: leaf.outbound.udp_capable(),
+        };
+    }
+    if let Some(group) = table.find_group(member) {
+        return crate::runtime::ControlGroupMemberInfo {
+            name: member.to_string(),
+            r#type: group.kind.as_str().into(),
+            // Nested groups may resolve to UDP-capable leaves; keep the label
+            // conservative and omit UDP unless every expanded leaf is known.
+            udp: false,
+        };
+    }
+    crate::runtime::ControlGroupMemberInfo {
+        name: member.to_string(),
+        r#type: "unknown".into(),
+        udp: false,
     }
 }
 

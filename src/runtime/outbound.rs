@@ -516,6 +516,23 @@ impl Outbound {
     pub fn is_reject(&self) -> bool {
         matches!(self, Outbound::Reject)
     }
+
+    /// Whether this outbound can carry UDP when selected as a leaf.
+    /// Used by control-plane UI labels (`Trojan / UDP`).
+    pub fn udp_capable(&self) -> bool {
+        match self {
+            Self::Direct => true,
+            Self::Reject | Self::Http { .. } | Self::H2Connect { .. } | Self::AnyTls { .. } => {
+                false
+            }
+            Self::Socks5 { udp_relay, .. } | Self::Shadowsocks { udp_relay, .. } => *udp_relay,
+            Self::Trojan { .. }
+            | Self::Snell { .. }
+            | Self::Vmess { .. }
+            | Self::Hysteria2 { .. }
+            | Self::Tuic { .. } => true,
+        }
+    }
 }
 
 fn hysteria2_config(outbound: &Outbound) -> Hy2Config {
