@@ -76,7 +76,7 @@ impl SpikeProcess {
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("spike-interop-logs"));
         std::fs::create_dir_all(&log_dir).unwrap();
-        let stderr_path = log_dir.join(format!(
+        let log_path = log_dir.join(format!(
             "spike-{}-{}.stderr.log",
             std::process::id(),
             SystemTime::now()
@@ -97,8 +97,8 @@ impl SpikeProcess {
                 &socks_port.to_string(),
             ])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .stdout(std::fs::File::create(&log_path).unwrap())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         let mut process = Self {
