@@ -5,6 +5,7 @@
 
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
+use bytes::{Buf, BufMut, BytesMut};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
@@ -136,11 +137,12 @@ async fn dial_ss_aead2017_over(
             salt_len: method.salt_len(),
         },
         max_payload: MAX_PAYLOAD,
-        rx_raw: Vec::new(),
+        rx_raw: BytesMut::new(),
         pending_payload_len: None,
         plain: Vec::new(),
         plain_pos: 0,
         tx_cipher: Vec::new(),
+        tx_pos: 0,
         tx_accepted: 0,
     }))
 }
@@ -204,11 +206,12 @@ async fn dial_ss2022_over(
             request_salt: salt,
         },
         max_payload: MAX_PAYLOAD_2022,
-        rx_raw: Vec::new(),
+        rx_raw: BytesMut::new(),
         pending_payload_len: None,
         plain: Vec::new(),
         plain_pos: 0,
         tx_cipher: Vec::new(),
+        tx_pos: 0,
         tx_accepted: 0,
     }))
 }
@@ -301,14 +304,17 @@ struct SsStream {
     enc: AeadCipher,
     dec: SsDecryptor,
     max_payload: usize,
-    /// Undecrypted bytes from TCP.
-    rx_raw: Vec<u8>,
+    /// Undecrypted bytes from TCP. BytesMut so consumed prefixes are
+    /// reclaimed without shifting the remainder.
+    rx_raw: BytesMut,
     /// After length frame decrypted, expected payload ciphertext size (plen + tag).
     pending_payload_len: Option<usize>,
     plain: Vec<u8>,
     plain_pos: usize,
     /// Ciphertext waiting to be written to TCP.
     tx_cipher: Vec<u8>,
+    /// Flushed prefix of `tx_cipher`.
+    tx_pos: usize,
     /// Plaintext length accepted by a write that is still flushing ciphertext.
     tx_accepted: usize,
 }
@@ -330,7 +336,7 @@ enum SsDecryptor {
 impl SsDecryptor {
     fn initialize(
         &mut self,
-        rx_raw: &mut Vec<u8>,
+        rx_raw: &mut BytesMut,
         pending_payload_len: &mut Option<usize>,
         max_payload: usize,
     ) -> io::Result<bool> {
@@ -343,7 +349,7 @@ impl SsDecryptor {
                 if rx_raw.len() < *salt_len {
                     return Ok(false);
                 }
-                let salt: Vec<u8> = rx_raw.drain(..*salt_len).collect();
+                let salt = rx_raw.split_to(*salt_len);
                 let subkey = hkdf_sha1_ss(master, &salt, method.key_len()).map_err(invalid_data)?;
                 let cipher = AeadCipher::new(*method, &subkey).map_err(invalid_data)?;
                 *self = Self::Ready(Box::new(cipher));
@@ -361,8 +367,8 @@ impl SsDecryptor {
                     return Ok(false);
                 }
 
-                let response_salt: Vec<u8> = rx_raw.drain(..salt_len).collect();
-                let encrypted_header: Vec<u8> = rx_raw.drain(..fixed_plain_len + TAG_LEN).collect();
+                let response_salt = rx_raw.split_to(salt_len);
+                let encrypted_header = rx_raw.split_to(fixed_plain_len + TAG_LEN).freeze();
                 let subkey = blake3_session_subkey(psk, &response_salt);
                 let mut cipher =
                     AeadCipher::new(*method, &subkey[..method.key_len()]).map_err(invalid_data)?;
@@ -445,34 +451,34 @@ impl SsStream {
                 if self.rx_raw.len() < need {
                     return Ok(());
                 }
-                let body: Vec<u8> = self.rx_raw.drain(..need).collect();
-                self.pending_payload_len = None;
+                let mut body = self.rx_raw[..need].to_vec();
+                self.rx_raw.advance(need);
                 let dec = self.dec.ready_mut()?;
                 let n = dec.next_nonce();
-                let pt = dec
-                    .open(n, &body)
+                dec.open_in_place(n, &mut body)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                self.plain.extend_from_slice(&pt);
+                self.plain.extend_from_slice(&body);
+                self.pending_payload_len = None;
                 continue;
             }
 
-            let len_frame = LEN_SIZE + TAG_LEN;
-            if self.rx_raw.len() < len_frame {
+            let len_frame_size = LEN_SIZE + TAG_LEN;
+            if self.rx_raw.len() < len_frame_size {
                 return Ok(());
             }
-            let len_ct: Vec<u8> = self.rx_raw.drain(..len_frame).collect();
+            let mut len_ct = self.rx_raw[..len_frame_size].to_vec();
+            self.rx_raw.advance(len_frame_size);
             let dec = self.dec.ready_mut()?;
             let n = dec.next_nonce();
-            let len_pt = dec
-                .open(n, &len_ct)
+            dec.open_in_place(n, &mut len_ct)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if len_pt.len() != 2 {
+            if len_ct.len() != LEN_SIZE {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "ss bad length plaintext",
                 ));
             }
-            let plen = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+            let plen = u16::from_be_bytes([len_ct[0], len_ct[1]]) as usize;
             if plen > self.max_payload {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -502,15 +508,26 @@ impl AsyncRead for SsStream {
                 return Poll::Ready(Ok(()));
             }
 
-            let mut tmp = [0u8; 16 * 1024];
-            let mut rb = ReadBuf::new(&mut tmp);
+            self.rx_raw.reserve(16 * 1024);
+            let chunk = self.rx_raw.chunk_mut();
+            // SAFETY: reinterpreting the unfilled region as MaybeUninit for
+            // ReadBuf; the bytes are uninitialised either way.
+            let spare = unsafe {
+                std::slice::from_raw_parts_mut(
+                    chunk.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                    chunk.len(),
+                )
+            };
+            let mut rb = ReadBuf::uninit(spare);
             match Pin::new(&mut self.stream).poll_read(cx, &mut rb) {
                 Poll::Ready(Ok(())) => {
                     let n = rb.filled().len();
                     if n == 0 {
                         return Poll::Ready(Ok(()));
                     }
-                    self.rx_raw.extend_from_slice(rb.filled());
+                    // SAFETY: poll_read initialised the first `n` bytes of the
+                    // unfilled region described by `rb`.
+                    unsafe { self.rx_raw.advance_mut(n) };
                     if let Err(e) = self.pump_decrypt() {
                         return Poll::Ready(Err(e));
                     }
@@ -525,31 +542,21 @@ impl AsyncRead for SsStream {
 
 impl SsStream {
     fn poll_flush_tx(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        while !self.tx_cipher.is_empty() {
-            let pending = std::mem::take(&mut self.tx_cipher);
-            match Pin::new(&mut self.stream).poll_write(cx, &pending) {
+        while self.tx_pos < self.tx_cipher.len() {
+            match Pin::new(&mut self.stream).poll_write(cx, &self.tx_cipher[self.tx_pos..]) {
                 Poll::Ready(Ok(0)) => {
-                    self.tx_cipher = pending;
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "ss write zero",
                     )));
                 }
-                Poll::Ready(Ok(n)) => {
-                    if n < pending.len() {
-                        self.tx_cipher = pending[n..].to_vec();
-                    }
-                }
-                Poll::Ready(Err(e)) => {
-                    self.tx_cipher = pending;
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => {
-                    self.tx_cipher = pending;
-                    return Poll::Pending;
-                }
+                Poll::Ready(Ok(n)) => self.tx_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
             }
         }
+        self.tx_cipher.clear();
+        self.tx_pos = 0;
         Poll::Ready(Ok(()))
     }
 }
@@ -578,13 +585,13 @@ impl AsyncWrite for SsStream {
 
         let mut offset = 0;
         let maxp = self.max_payload;
+        let this = self.as_mut().get_mut();
         while offset < buf.len() {
             let end = std::cmp::min(offset + maxp, buf.len());
-            match encrypt_chunk(&mut self.enc, &buf[offset..end], maxp) {
-                Ok(ct) => self.tx_cipher.extend_from_slice(&ct),
-                Err(e) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
-                }
+            if let Err(e) =
+                encrypt_chunk_into(&mut this.enc, &buf[offset..end], &mut this.tx_cipher)
+            {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
             }
             offset = end;
         }
@@ -708,6 +715,54 @@ impl AeadCipher {
                 .map_err(|_| anyhow::anyhow!("decrypt failed")),
         }
     }
+
+    /// Decrypts `frame` (ciphertext || tag) in place and returns the
+    /// plaintext prefix.
+    fn open_in_place(&mut self, counter: u64, frame: &mut Vec<u8>) -> Result<()> {
+        use aes_gcm::aead::AeadInPlace;
+        let nonce = nonce_bytes(counter);
+        let result = match self {
+            Self::Aes128(c, _) => {
+                c.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", frame)
+            }
+            Self::Aes256(c, _) => {
+                c.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", frame)
+            }
+            Self::ChaCha(c, _) => {
+                c.decrypt_in_place(chacha20poly1305::Nonce::from_slice(&nonce), b"", frame)
+            }
+            Self::XChaCha(c, _) => c.decrypt_in_place(
+                chacha20poly1305::XNonce::from_slice(&xnonce_bytes(counter)),
+                b"",
+                frame,
+            ),
+        };
+        result.map_err(|_| anyhow::anyhow!("decrypt failed"))
+    }
+
+    /// Encrypts `buffer` in place, appending the authentication tag, so a
+    /// frame can be built in one growable buffer without extra copies.
+    fn seal_in_place_buf(&mut self, counter: u64, buffer: &mut Vec<u8>) -> Result<()> {
+        use aes_gcm::aead::AeadInPlace;
+        let nonce = nonce_bytes(counter);
+        let result = match self {
+            Self::Aes128(c, _) => {
+                c.encrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", buffer)
+            }
+            Self::Aes256(c, _) => {
+                c.encrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", buffer)
+            }
+            Self::ChaCha(c, _) => {
+                c.encrypt_in_place(chacha20poly1305::Nonce::from_slice(&nonce), b"", buffer)
+            }
+            Self::XChaCha(c, _) => c.encrypt_in_place(
+                chacha20poly1305::XNonce::from_slice(&xnonce_bytes(counter)),
+                b"",
+                buffer,
+            ),
+        };
+        result.map_err(|_| anyhow::anyhow!("encrypt failed"))
+    }
 }
 
 /// 24-byte XChaCha20-Poly1305 nonce: `[8-byte LE counter][16 zero bytes]`,
@@ -738,6 +793,24 @@ fn encrypt_chunk(enc: &mut AeadCipher, payload: &[u8], max_payload: usize) -> Re
     out.extend_from_slice(&enc_len);
     out.extend_from_slice(&enc_payload);
     Ok(out)
+}
+
+/// Appends one encrypted chunk (length frame + payload frame) to `out`.
+/// Each frame is sealed in place in its own buffer, avoiding the extra
+/// concatenation buffer the two-`seal` path needed.
+fn encrypt_chunk_into(enc: &mut AeadCipher, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let mut len_frame = Vec::with_capacity(LEN_SIZE + TAG_LEN);
+    len_frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    let n0 = enc.next_nonce();
+    enc.seal_in_place_buf(n0, &mut len_frame)?;
+    out.extend_from_slice(&len_frame);
+
+    let mut payload_frame = Vec::with_capacity(payload.len() + TAG_LEN);
+    payload_frame.extend_from_slice(payload);
+    let n1 = enc.next_nonce();
+    enc.seal_in_place_buf(n1, &mut payload_frame)?;
+    out.extend_from_slice(&payload_frame);
+    Ok(())
 }
 
 fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
@@ -1236,11 +1309,12 @@ mod tests {
                 salt_len: method.salt_len(),
             },
             max_payload: MAX_PAYLOAD,
-            rx_raw: [response_salt, response].concat(),
+            rx_raw: [response_salt, response].concat().as_slice().into(),
             pending_payload_len: None,
             plain: Vec::new(),
             plain_pos: 0,
             tx_cipher: Vec::new(),
+            tx_pos: 0,
             tx_accepted: 0,
         };
 
@@ -1281,11 +1355,15 @@ mod tests {
                 request_salt,
             },
             max_payload: MAX_PAYLOAD_2022,
-            rx_raw: [response_salt, encrypted_header, encrypted_payload].concat(),
+            rx_raw: [response_salt, encrypted_header, encrypted_payload]
+                .concat()
+                .as_slice()
+                .into(),
             pending_payload_len: None,
             plain: Vec::new(),
             plain_pos: 0,
             tx_cipher: Vec::new(),
+            tx_pos: 0,
             tx_accepted: 0,
         };
 
@@ -1302,11 +1380,12 @@ mod tests {
             enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
             dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
             max_payload: MAX_PAYLOAD,
-            rx_raw: Vec::new(),
+            rx_raw: BytesMut::new(),
             pending_payload_len: None,
             plain: Vec::new(),
             plain_pos: 0,
             tx_cipher: Vec::new(),
+            tx_pos: 0,
             tx_accepted: 0,
         };
         let writer = tokio::spawn(async move {
@@ -1458,11 +1537,12 @@ pub mod bench {
             enc: bench_cipher(),
             dec: SsDecryptor::Ready(Box::new(bench_cipher())),
             max_payload: MAX_PAYLOAD,
-            rx_raw: Vec::new(),
+            rx_raw: BytesMut::new(),
             pending_payload_len: None,
             plain: Vec::new(),
             plain_pos: 0,
             tx_cipher: Vec::new(),
+            tx_pos: 0,
             tx_accepted: 0,
         };
         let mut total = 0;
