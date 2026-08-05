@@ -63,6 +63,14 @@ fn docker_context_only_contains_locked_build_inputs() {
         .collect();
     assert_eq!(
         rules,
-        ["**", "!Cargo.toml", "!Cargo.lock", "!src/", "!src/**"]
+        [
+            "**",
+            "!Cargo.toml",
+            "!Cargo.lock",
+            "!src/",
+            "!src/**",
+            "!benches/",
+            "!benches/**"
+        ]
     );
 }
