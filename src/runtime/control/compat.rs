@@ -544,7 +544,7 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
                         }
                         .into(),
                         subject: Some(if remote {
-                            crate::runtime::remote_cache::redact_remote_url(path)
+                            crate::runtime::provider::remote_cache::redact_remote_url(path)
                         } else {
                             path.clone()
                         }),

@@ -12,7 +12,7 @@ use crate::profile::{ParsedRule, parse_rule_line, split_rule_csv};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::outbound::ResolvedAddresses;
-use crate::runtime::remote_cache::{self, RemoteCacheOptions};
+use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Result, bail};
 use regex::Regex;
 use std::collections::HashMap;

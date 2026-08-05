@@ -23,7 +23,7 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::group_test_tasks::GroupTestTaskManager;
 use crate::runtime::listen::{ListenPlan, ListenerSecurityConfig};
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
-use crate::runtime::provider_refresh::{
+use crate::runtime::provider::refresh::{
     ExternalProvider, ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL,
     find_external_provider, list_external_providers, retry_backoff, scheduled_delay,
 };
@@ -567,7 +567,7 @@ impl ControlPlane {
         } else {
             (self.directories.cache_dir.clone(), "ruleset")
         };
-        let _ = crate::runtime::remote_cache::touch_cache_mtime(
+        let _ = crate::runtime::provider::remote_cache::touch_cache_mtime(
             &cache_dir,
             namespace,
             &provider.source,
@@ -585,7 +585,7 @@ impl ControlPlane {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let fetch_policy = crate::runtime::remote_cache::RemoteFetchPolicy::active(
+        let fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
             Arc::clone(&snap.router),
             Arc::clone(&snap.engine),
             Arc::clone(&snap.geoip),
@@ -600,7 +600,7 @@ impl ControlPlane {
         } else {
             (self.directories.cache_dir.clone(), "ruleset", "ruleset")
         };
-        let opts = crate::runtime::remote_cache::RemoteCacheOptions {
+        let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
             cache_dir: cache_dir.clone(),
             force_refresh: true,
             cache_only: false,
@@ -608,7 +608,7 @@ impl ControlPlane {
             cache_writes: true,
             ..Default::default()
         };
-        crate::runtime::remote_cache::load_text_with_policy(
+        crate::runtime::provider::remote_cache::load_text_with_policy(
             &provider.source,
             &base_dir,
             namespace,
@@ -622,7 +622,7 @@ impl ControlPlane {
             format!(
                 "force-fetch {} provider {}",
                 provider.type_name,
-                crate::runtime::remote_cache::redact_remote_url(&provider.source)
+                crate::runtime::provider::remote_cache::redact_remote_url(&provider.source)
             )
         })?;
         Ok(())
@@ -1540,16 +1540,16 @@ async fn load_snapshot_at_revision(
     options: SnapshotLoadOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
     let fetch_policy = options.remote_policy.map_or_else(
-        crate::runtime::remote_cache::RemoteFetchPolicy::default,
+        crate::runtime::provider::remote_cache::RemoteFetchPolicy::default,
         |snapshot| {
-            crate::runtime::remote_cache::RemoteFetchPolicy::active(
+            crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
                 Arc::clone(&snapshot.router),
                 Arc::clone(&snapshot.engine),
                 Arc::clone(&snapshot.geoip),
             )
         },
     );
-    let profile = crate::runtime::remote_include::load_profile_with_cache_mode(
+    let profile = crate::runtime::provider::remote_include::load_profile_with_cache_mode(
         profile_path,
         &ParseOptions {
             expand_includes: true,
@@ -1589,7 +1589,7 @@ async fn load_snapshot_at_revision(
         .to_path_buf();
 
     let mut table = PolicyTable::from_profile(&profile)?;
-    let load_opts = crate::runtime::policy_path::PolicyPathLoadOptions {
+    let load_opts = crate::runtime::provider::policy_path::PolicyPathLoadOptions {
         base_dir: base_dir.clone(),
         cache_dir: directories.cache_dir.join("policy-path"),
         allow_stale_on_error: options.allow_stale_on_error,
@@ -1624,7 +1624,7 @@ async fn load_snapshot_at_revision(
         Arc::clone(options.runtime_metrics),
     );
 
-    let remote_opts = crate::runtime::remote_cache::RemoteCacheOptions {
+    let remote_opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
         cache_dir: directories.cache_dir.clone(),
         allow_stale_on_error: options.allow_stale_on_error,
         force_refresh: options.force_provider_refresh,

@@ -8,7 +8,7 @@
 //! A full profile with a `[Proxy]` section is also accepted.
 
 use crate::profile::{ParseOptions, is_full_line_comment, parse_str, strip_inline_comment};
-use crate::runtime::remote_cache::{self, RemoteCacheOptions};
+use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::Result;
 use std::path::PathBuf;
 use std::time::Duration;

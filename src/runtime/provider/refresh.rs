@@ -3,7 +3,7 @@
 use crate::profile::{Profile, collect_remote_ruleset_urls};
 use crate::runtime::ControlProviderRefresh;
 use crate::runtime::policy::PolicyTable;
-use crate::runtime::remote_cache;
+use crate::runtime::provider::remote_cache;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Mutex;

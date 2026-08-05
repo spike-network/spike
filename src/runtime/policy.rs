@@ -5,7 +5,7 @@ use crate::profile::{
 };
 use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::ss::SsMethod;
-use crate::runtime::remote_cache;
+use crate::runtime::provider::remote_cache;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -296,12 +296,12 @@ impl PolicyTable {
     pub async fn load_policy_paths(
         &mut self,
         profile: &Profile,
-        opts: crate::runtime::policy_path::PolicyPathLoadOptions,
+        opts: crate::runtime::provider::policy_path::PolicyPathLoadOptions,
     ) -> Result<PolicyPathReport> {
         self.load_policy_paths_with_policy(
             profile,
             opts,
-            &crate::runtime::remote_cache::RemoteFetchPolicy::default(),
+            &crate::runtime::provider::remote_cache::RemoteFetchPolicy::default(),
         )
         .await
     }
@@ -309,10 +309,10 @@ impl PolicyTable {
     pub(crate) async fn load_policy_paths_with_policy(
         &mut self,
         _profile: &Profile,
-        opts: crate::runtime::policy_path::PolicyPathLoadOptions,
-        fetch_policy: &crate::runtime::remote_cache::RemoteFetchPolicy,
+        opts: crate::runtime::provider::policy_path::PolicyPathLoadOptions,
+        fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
     ) -> Result<PolicyPathReport> {
-        use crate::runtime::policy_path::{
+        use crate::runtime::provider::policy_path::{
             apply_external_modifiers, load_policy_path_text_with_policy, name_matches_filter,
             parse_policy_list, uniquify_name,
         };
@@ -546,7 +546,10 @@ fn expand_group_members(
                 format!("proxy group `{canonical_name}` include-other-group `{included_name}`")
             })?;
         for member in included_members {
-            if !crate::runtime::policy_path::name_matches_filter(&member, filter.as_deref()) {
+            if !crate::runtime::provider::policy_path::name_matches_filter(
+                &member,
+                filter.as_deref(),
+            ) {
                 continue;
             }
             if !members
@@ -1724,7 +1727,7 @@ Provider = select, policy-path=policy-path/nodes.list
         let report = table
             .load_policy_paths(
                 &profile,
-                crate::runtime::policy_path::PolicyPathLoadOptions {
+                crate::runtime::provider::policy_path::PolicyPathLoadOptions {
                     base_dir: fixture_dir,
                     ..Default::default()
                 },
@@ -1758,7 +1761,7 @@ Provider = select, policy-path=policy-path/nodes.list
         let report = table
             .load_policy_paths(
                 &profile,
-                crate::runtime::policy_path::PolicyPathLoadOptions {
+                crate::runtime::provider::policy_path::PolicyPathLoadOptions {
                     base_dir: fixture_dir,
                     ..Default::default()
                 },

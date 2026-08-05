@@ -4,7 +4,7 @@ use crate::profile::{
     Entry, ParseOptions, Profile, RemoteIncludeDocument, parse_file,
     parse_file_with_remote_includes, parse_str, resolve_remote_include_url,
 };
-use crate::runtime::remote_cache::{self, RemoteCacheOptions};
+use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

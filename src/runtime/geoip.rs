@@ -101,7 +101,7 @@ pub async fn load_geoip(
     maxmind_url: Option<&str>,
     disable_auto_update: bool,
     cache_root: &Path,
-    fetch_policy: &crate::runtime::remote_cache::RemoteFetchPolicy,
+    fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
 ) -> Arc<GeoDb> {
     let path = db_path(cache_root);
     if path.is_file() {
@@ -122,7 +122,7 @@ pub async fn load_geoip(
                 }
             }
             Err(e) => {
-                warn!(error = %e, url = %crate::runtime::remote_cache::redact_remote_url(url), "geoip download failed")
+                warn!(error = %e, url = %crate::runtime::provider::remote_cache::redact_remote_url(url), "geoip download failed")
             }
         }
     }
@@ -136,20 +136,20 @@ pub async fn load_geoip(
 async fn download_db(
     url: &str,
     dest: &Path,
-    fetch_policy: &crate::runtime::remote_cache::RemoteFetchPolicy,
+    fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
 ) -> Result<()> {
     if let Some(parent) = dest.parent() {
         crate::runtime::directories::ensure_private_directory(parent)?;
     }
-    let safe_url = crate::runtime::remote_cache::redact_remote_url(url);
+    let safe_url = crate::runtime::provider::remote_cache::redact_remote_url(url);
     info!(url = %safe_url, path = %dest.display(), "downloading geoip database");
     const MAX_GEOIP_SIZE: usize = 100 * 1024 * 1024; // 100 MiB
-    let fetch_options = crate::runtime::remote_cache::RemoteCacheOptions {
+    let fetch_options = crate::runtime::provider::remote_cache::RemoteCacheOptions {
         timeout: std::time::Duration::from_secs(120),
         max_bytes: MAX_GEOIP_SIZE,
         ..Default::default()
     };
-    let bytes = crate::runtime::remote_cache::fetch_bytes_with_policy(
+    let bytes = crate::runtime::provider::remote_cache::fetch_bytes_with_policy(
         url,
         "geoip",
         &fetch_options,

@@ -8,7 +8,7 @@ use crate::runtime::directories::{RuntimeDirectories, probe_writable_directory};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::listen::ListenPlan;
-use crate::runtime::remote_include::load_profile_with_cache;
+use crate::runtime::provider::remote_include::load_profile_with_cache;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
