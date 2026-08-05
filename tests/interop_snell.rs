@@ -39,6 +39,18 @@ impl SpikeProcess {
     async fn start(server_port: u16, case: SnellCase) -> Self {
         let http_port = reserve_tcp_port();
         let profile = write_profile(server_port, case);
+        let log_dir = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("spike-interop-logs"));
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let stderr_path = log_dir.join(format!(
+            "spike-snell-{}-{}.stderr.log",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -51,7 +63,7 @@ impl SpikeProcess {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
             .spawn()
             .unwrap();
         let mut process = Self {
@@ -221,7 +233,7 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
     };
     std::fs::write(
         &path,
-        format!("[Proxy]\n{proxy}\n[Rule]\nFINAL,Reference\n"),
+        format!("[General]\nloglevel = verbose\n[Proxy]\n{proxy}\n[Rule]\nFINAL,Reference\n"),
     )
     .unwrap();
     path
