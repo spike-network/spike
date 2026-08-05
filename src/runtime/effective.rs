@@ -496,7 +496,7 @@ fn effective_groups(
                 members: group.members.clone(),
                 selected_member,
                 interval_ms: duration_ms(group.interval),
-                timeout_ms: duration_ms(group.timeout),
+                timeout_ms: duration_ms(group.dial_timeout()),
                 tolerance_ms: group.tolerance_ms,
                 evaluate_before_use: group.evaluate_before_use,
                 persistent: group.persistent,

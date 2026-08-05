@@ -21,11 +21,8 @@ use tokio::sync::{RwLock, watch};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-/// Concurrent nested-member batches inside one group test (group-level).
-/// Each direct member that is itself a group becomes one batch.
-pub(crate) const GROUP_PROBE_BATCH_CONCURRENCY: usize = 8;
-/// Concurrent leaf probes inside one batch (node-level).
-pub(crate) const GROUP_PROBE_NODE_CONCURRENCY: usize = 8;
+/// Global concurrent leaf probes for one group test (flat pool after expand).
+pub(crate) const GROUP_PROBE_CONCURRENCY: usize = 64;
 /// How many group-test API tasks may run at once (e.g. Proxy + Netflix).
 pub(crate) const GROUP_TEST_MAX_ACTIVE_TASKS: usize = 8;
 
@@ -1251,13 +1248,12 @@ impl PolicyEngine {
             }
             members
         };
-        let batches = self.build_probe_batches(configured);
-        if batches.is_empty() {
+        let leaves = self.expand_probe_targets(configured);
+        if leaves.is_empty() {
             bail!("group `{}` has no members", group.name);
         }
 
-        let results =
-            probe_batches_dual_level(self, &group, batches, resolver, None).await?;
+        let results = probe_leaves_pooled(self, &group, leaves, resolver, None).await?;
 
         if testing_all {
             self.finalize_group_test(group.as_ref()).await;
@@ -1276,30 +1272,157 @@ impl PolicyEngine {
         out
     }
 
-    /// One batch per configured member: nested groups expand to their leaves.
-    /// Global de-dupe keeps a leaf in the first batch that claims it.
-    pub(crate) fn build_probe_batches(&self, configured: Vec<String>) -> Vec<Vec<String>> {
-        let mut batches = Vec::new();
-        let mut claimed = HashSet::new();
-        for name in configured {
-            let mut leaves = self.expand_probe_targets(vec![name]);
-            leaves.retain(|leaf| claimed.insert(leaf.clone()));
-            if !leaves.is_empty() {
-                batches.push(leaves);
-            }
-        }
-        batches
-    }
-
+    /// After a full group test, reselect automatic groups from probe health.
+    ///
+    /// Nested `url-test` / `fallback` / `smart` members expanded during the
+    /// parent test also reselect: leaf health is fanned out during probing, and
+    /// intermediate group-typed members get an aggregated health sample here.
     pub(crate) async fn finalize_group_test(&self, group: &GroupDef) {
         let mut state = self.state.write().await;
         state.last_eval.insert(group.name.clone(), Instant::now());
         drop(state);
-        if group.kind == GroupKind::UrlTest
-            && let Some(winner) = self.url_test_dial_order(group).await.first().cloned()
-            && self.set_url_test_winner(&group.name, &winner).await
-        {
+
+        let mut route_changed = self.finalize_auto_group_selection(group).await;
+
+        // Children first so intermediate groups can aggregate nested winners.
+        let nested = collect_nested_auto_groups(self.table(), group);
+        for nested_group in nested {
+            self.sync_nested_member_health_from_parent(group, &nested_group)
+                .await;
+            if self.finalize_auto_group_selection(&nested_group).await {
+                route_changed = true;
+            }
+            self.state
+                .write()
+                .await
+                .last_eval
+                .insert(nested_group.name.clone(), Instant::now());
+        }
+
+        if route_changed {
             crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
+        }
+    }
+
+    /// Apply probe-driven selection for url-test / fallback / smart.
+    /// Returns true when the active route for the group changed.
+    async fn finalize_auto_group_selection(&self, group: &GroupDef) -> bool {
+        match group.kind {
+            GroupKind::UrlTest => {
+                let cleared = self.clear_override_if_unhealthy(group).await;
+                let has_samples = {
+                    let state = self.state.read().await;
+                    group_has_probe_samples(group, &state)
+                };
+                let winner_changed = if has_samples
+                    && let Some(winner) =
+                        self.url_test_dial_order(group).await.first().cloned()
+                {
+                    self.set_url_test_winner(&group.name, &winner).await
+                } else {
+                    false
+                };
+                cleared || winner_changed
+            }
+            GroupKind::Fallback => self.clear_override_if_unhealthy(group).await,
+            GroupKind::Smart => {
+                let cleared = self.clear_override_if_unhealthy(group).await;
+                let winner_changed = if let Some(winner) = {
+                    let state = self.state.read().await;
+                    probe_based_winner(group, &state)
+                } {
+                    self.set_smart_last_selected(&group.name, &winner).await
+                } else {
+                    false
+                };
+                cleared || winner_changed
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop a manual override when the overridden member is known-dead after
+    /// this test so automatic selection can take over.
+    async fn clear_override_if_unhealthy(&self, group: &GroupDef) -> bool {
+        if !group.kind.supports_manual_override() {
+            return false;
+        }
+        let state = self.state.read().await;
+        let Some(selected) = state.selected.get(&group.name).cloned() else {
+            return false;
+        };
+        let unhealthy = state
+            .health
+            .get(&health_key(&group.name, &selected))
+            .is_some_and(|health| !health.alive && health.checked_at.is_some());
+        drop(state);
+        if !unhealthy {
+            return false;
+        }
+        let mut state = self.state.write().await;
+        let removed = state.selected.remove(&group.name).is_some();
+        drop(state);
+        if removed {
+            self.bump_policy_generation(&group.name);
+        }
+        removed
+    }
+
+    /// For nested auto groups whose members are themselves groups, synthesize
+    /// member health from the parent test's leaf probe results.
+    async fn sync_nested_member_health_from_parent(
+        &self,
+        parent: &GroupDef,
+        nested: &GroupDef,
+    ) {
+        let table = self.table();
+        let state = self.state.read().await;
+        let mut updates: Vec<(String, bool, Option<u64>)> = Vec::new();
+        for member in nested.members.iter().chain(nested.default_member.iter()) {
+            if let Some(health) = state.health.get(&health_key(&parent.name, member))
+                && health.checked_at.is_some()
+            {
+                // Direct leaf (or previously recorded member) under parent.
+                updates.push((member.clone(), health.alive, health.rtt_ms));
+                continue;
+            }
+            if table.find_group(member).is_none() {
+                continue;
+            }
+            // Aggregate expanded leaves probed under the parent group key.
+            let mut leaves = Vec::new();
+            let mut seen = HashSet::new();
+            expand_probe_target(table, member, &mut leaves, &mut seen, 0);
+            let mut any_checked = false;
+            let mut any_alive = false;
+            let mut best_rtt: Option<u64> = None;
+            for leaf in leaves {
+                let Some(health) = state.health.get(&health_key(&parent.name, &leaf)) else {
+                    continue;
+                };
+                if health.checked_at.is_none() {
+                    continue;
+                }
+                any_checked = true;
+                if health.alive {
+                    any_alive = true;
+                    if let Some(rtt) = health.rtt_ms {
+                        best_rtt = Some(best_rtt.map_or(rtt, |best| best.min(rtt)));
+                    }
+                }
+            }
+            if any_checked {
+                updates.push((member.clone(), any_alive, best_rtt));
+            }
+        }
+        drop(state);
+
+        for (member, alive, rtt) in updates {
+            if alive {
+                self.mark_alive(&nested.name, &member, rtt).await;
+            } else {
+                self.mark_dead(&nested.name, &member).await;
+            }
         }
     }
 
@@ -1313,6 +1436,24 @@ impl PolicyEngine {
             state
                 .url_test_winner
                 .insert(group.to_string(), winner.to_string());
+        }
+        drop(state);
+        if changed {
+            self.bump_policy_generation(group);
+        }
+        changed
+    }
+
+    async fn set_smart_last_selected(&self, group: &str, member: &str) -> bool {
+        let mut state = self.state.write().await;
+        let changed = state
+            .smart_last_selected
+            .get(group)
+            .is_none_or(|current| current != member);
+        if changed {
+            state
+                .smart_last_selected
+                .insert(group.to_string(), member.to_string());
         }
         drop(state);
         if changed {
@@ -2248,8 +2389,8 @@ impl PolicyEngine {
             .health
             .get(&health_key(&group.name, primary))
             .and_then(|health| health.handshake_ms);
-        observed.map_or(group.timeout, |milliseconds| {
-            Duration::from_secs_f64((milliseconds * 1.5 / 1_000.0).max(0.05)).min(group.timeout)
+        observed.map_or(group.dial_timeout(), |milliseconds| {
+            Duration::from_secs_f64((milliseconds * 1.5 / 1_000.0).max(0.05)).min(group.dial_timeout())
         })
     }
 
@@ -2277,7 +2418,7 @@ impl PolicyEngine {
             target_host,
             target_port,
             chain.clone(),
-            group.timeout,
+            group.dial_timeout(),
             dial_context.clone(),
         );
         let delay = tokio::time::sleep(backup_delay);
@@ -2330,7 +2471,7 @@ impl PolicyEngine {
                                     target_host,
                                     target_port,
                                     chain.clone(),
-                                    group.timeout,
+                                    group.dial_timeout(),
                                     dial_context.clone(),
                                 );
                             }
@@ -2348,7 +2489,7 @@ impl PolicyEngine {
                             target_host,
                             target_port,
                             chain.clone(),
-                            group.timeout,
+                            group.dial_timeout(),
                             dial_context.clone(),
                         );
                     }
@@ -2364,7 +2505,7 @@ impl PolicyEngine {
                         target_host,
                         target_port,
                         chain.clone(),
-                        group.timeout,
+                        group.dial_timeout(),
                         dial_context.clone(),
                     );
                 } else {
@@ -2400,7 +2541,7 @@ impl PolicyEngine {
             target_host,
             target_port,
             chain.clone(),
-            group.timeout,
+            group.dial_timeout(),
             dial_context.clone(),
         );
         let delay = tokio::time::sleep(backup_delay);
@@ -2448,7 +2589,7 @@ impl PolicyEngine {
                                     target_host,
                                     target_port,
                                     chain.clone(),
-                                    group.timeout,
+                                    group.dial_timeout(),
                                     dial_context.clone(),
                                 );
                             }
@@ -2465,7 +2606,7 @@ impl PolicyEngine {
                             target_host,
                             target_port,
                             chain.clone(),
-                            group.timeout,
+                            group.dial_timeout(),
                             dial_context.clone(),
                         );
                     }
@@ -2481,7 +2622,7 @@ impl PolicyEngine {
                         target_host,
                         target_port,
                         chain.clone(),
-                        group.timeout,
+                        group.dial_timeout(),
                         dial_context.clone(),
                     );
                 } else {
@@ -2876,8 +3017,8 @@ impl PolicyEngine {
             group.members.clone()
         };
         let mut iter = members.into_iter();
-        // Background health probes: node-level concurrency only.
-        for _ in 0..GROUP_PROBE_NODE_CONCURRENCY {
+        // Background health probes share the global leaf concurrency pool.
+        for _ in 0..GROUP_PROBE_CONCURRENCY {
             if let Some(m) = iter.next() {
                 let eng = Arc::clone(self);
                 let group = Arc::clone(&group);
@@ -2901,20 +3042,15 @@ impl PolicyEngine {
                 });
             }
         }
-        if group.kind == GroupKind::UrlTest
-            && let Some(w) = self
-                .url_test_dial_order(group.as_ref())
-                .await
-                .first()
-                .cloned()
-        {
-            self.set_url_test_winner(&group.name, &w).await;
+        // Background interval probes only reselect *this* group. Nested
+        // expansion + reselection is reserved for explicit Test all, which
+        // fans out leaf health under the parent key.
+        let mut state = self.state.write().await;
+        state.last_eval.insert(group.name.clone(), Instant::now());
+        drop(state);
+        if self.finalize_auto_group_selection(group.as_ref()).await {
+            crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         }
-        self.state
-            .write()
-            .await
-            .last_eval
-            .insert(group.name.clone(), Instant::now());
     }
 
     #[cfg(test)]
@@ -2953,11 +3089,15 @@ impl PolicyEngine {
             Ok(o) => o,
             Err(e) => {
                 self.mark_dead(&group.name, member).await;
+                self.fanout_probe_health(&group.name, member, false, None)
+                    .await;
                 return Err(e);
             }
         };
         if leaf.outbound.is_reject() {
             self.mark_dead(&group.name, member).await;
+            self.fanout_probe_health(&group.name, member, false, None)
+                .await;
             bail!("reject");
         }
 
@@ -2969,18 +3109,57 @@ impl PolicyEngine {
         match result {
             Ok(Ok(rtt)) => {
                 self.mark_alive(&group.name, member, Some(rtt)).await;
+                self.fanout_probe_health(&group.name, member, true, Some(rtt))
+                    .await;
                 debug!(group = %group.name, %member, %rtt, "probe ok");
                 Ok(rtt)
             }
             Ok(Err(e)) => {
                 warn!(group = %group.name, %member, error = %e, "probe failed");
                 self.mark_dead(&group.name, member).await;
+                self.fanout_probe_health(&group.name, member, false, None)
+                    .await;
                 Err(e)
             }
             Err(_) => {
                 warn!(group = %group.name, %member, "probe timeout");
                 self.mark_dead(&group.name, member).await;
+                self.fanout_probe_health(&group.name, member, false, None)
+                    .await;
                 bail!("probe timeout");
+            }
+        }
+    }
+
+    /// Mirror leaf probe health into every group that lists `member` directly.
+    /// Parent "Test all" stores health under the parent key; nested auto groups
+    /// need the same sample under their own keys to reselect.
+    async fn fanout_probe_health(
+        &self,
+        probe_group: &str,
+        member: &str,
+        alive: bool,
+        rtt: Option<u64>,
+    ) {
+        let owners: Vec<String> = self
+            .table
+            .groups
+            .values()
+            .filter(|group| {
+                !group.name.eq_ignore_ascii_case(probe_group)
+                    && group
+                        .members
+                        .iter()
+                        .chain(group.default_member.iter())
+                        .any(|configured| configured.eq_ignore_ascii_case(member))
+            })
+            .map(|group| group.name.clone())
+            .collect();
+        for owner in owners {
+            if alive {
+                self.mark_alive(&owner, member, rtt).await;
+            } else {
+                self.mark_dead(&owner, member).await;
             }
         }
     }
@@ -3293,135 +3472,163 @@ fn expand_probe_target(
     }
 }
 
-/// Dual-level probe scheduler: up to [`GROUP_PROBE_BATCH_CONCURRENCY`] member
-/// batches in parallel, each running up to [`GROUP_PROBE_NODE_CONCURRENCY`]
-/// leaf probes.
+fn is_auto_group_kind(kind: GroupKind) -> bool {
+    matches!(
+        kind,
+        GroupKind::UrlTest | GroupKind::Fallback | GroupKind::Smart
+    )
+}
+
+/// Nested automatic groups under `root`, children before parents (post-order).
+fn collect_nested_auto_groups(table: &PolicyTable, root: &GroupDef) -> Vec<GroupDef> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for member in root.members.iter().chain(root.default_member.iter()) {
+        collect_nested_auto_groups_into(table, member, &mut out, &mut seen, 0);
+    }
+    out
+}
+
+fn collect_nested_auto_groups_into(
+    table: &PolicyTable,
+    name: &str,
+    out: &mut Vec<GroupDef>,
+    seen: &mut HashSet<String>,
+    depth: u8,
+) {
+    if depth > MAX_POLICY_CHAIN_HOPS {
+        return;
+    }
+    let Some(group) = table.find_group(name) else {
+        return;
+    };
+    let key = group.name.to_ascii_lowercase();
+    if !seen.insert(key) {
+        return;
+    }
+    for member in group.members.iter().chain(group.default_member.iter()) {
+        collect_nested_auto_groups_into(table, member, out, seen, depth.saturating_add(1));
+    }
+    if is_auto_group_kind(group.kind) {
+        out.push(group.clone());
+    }
+}
+
+fn group_has_probe_samples(group: &GroupDef, state: &GroupRuntimeState) -> bool {
+    group.members.iter().any(|member| {
+        state
+            .health
+            .get(&health_key(&group.name, member))
+            .is_some_and(|health| health.checked_at.is_some())
+    })
+}
+
+/// Pick the best member for smart reselection from probe health.
+/// Returns `None` when no member has a real probe sample yet.
+fn probe_based_winner(group: &GroupDef, state: &GroupRuntimeState) -> Option<String> {
+    let mut scored: Vec<(f64, u64, &str)> = Vec::new();
+    let mut alive_without_rtt: Vec<&str> = Vec::new();
+    let mut any_checked = false;
+    for member in &group.members {
+        let health = state.health.get(&health_key(&group.name, member));
+        match health {
+            Some(h) if h.checked_at.is_some() && !h.alive => {
+                any_checked = true;
+            }
+            Some(h) if h.checked_at.is_some() && h.rtt_ms.is_some() => {
+                any_checked = true;
+                let priority = group.smart_priority_adjustment(member);
+                let rank = if priority == 0.0 { 0.0 } else { 1.0 };
+                let rtt = h.rtt_ms.unwrap_or(u64::MAX);
+                let adjusted = if priority == 0.0 {
+                    rtt
+                } else {
+                    ((rtt as f64) * priority.max(0.01)).round() as u64
+                };
+                scored.push((rank, adjusted, member.as_str()));
+            }
+            Some(h) if h.checked_at.is_some() => {
+                any_checked = true;
+                if h.alive {
+                    alive_without_rtt.push(member.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !any_checked {
+        return None;
+    }
+    scored.sort_by(|left, right| {
+        left.0
+            .total_cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(right.2))
+    });
+    scored
+        .first()
+        .map(|(_, _, member)| (*member).to_string())
+        .or_else(|| alive_without_rtt.first().map(|member| (*member).to_string()))
+        .or_else(|| group.members.first().cloned())
+}
+
+/// Flat global leaf pool: up to [`GROUP_PROBE_CONCURRENCY`] probes in flight.
 ///
 /// When `on_result` is set it is invoked as each leaf finishes (unordered).
-pub(crate) async fn probe_batches_dual_level(
+pub(crate) async fn probe_leaves_pooled(
     engine: &Arc<PolicyEngine>,
     group: &Arc<GroupDef>,
-    batches: Vec<Vec<String>>,
+    leaves: Vec<String>,
     resolver: Option<Arc<DnsResolver>>,
     mut on_result: Option<&mut (dyn FnMut(GroupProbeResult) + Send)>,
 ) -> Result<Vec<GroupProbeResult>> {
-    use tokio::sync::mpsc;
-
-    let mut indexed_batches: Vec<Vec<(usize, String)>> = Vec::with_capacity(batches.len());
-    let mut next_index = 0usize;
-    for batch in batches {
-        let mut indexed = Vec::with_capacity(batch.len());
-        for member in batch {
-            indexed.push((next_index, member));
-            next_index = next_index.saturating_add(1);
-        }
-        if !indexed.is_empty() {
-            indexed_batches.push(indexed);
-        }
-    }
-    if indexed_batches.is_empty() {
+    if leaves.is_empty() {
         return Ok(Vec::new());
     }
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<(usize, GroupProbeResult)>();
-    let mut batch_jobs = tokio::task::JoinSet::new();
-    let mut pending = indexed_batches.into_iter();
+    let mut pending = leaves.into_iter().enumerate();
+    let mut probes = tokio::task::JoinSet::new();
+    let mut indexed_results = Vec::new();
 
-    for _ in 0..GROUP_PROBE_BATCH_CONCURRENCY {
-        let Some(batch) = pending.next() else {
+    for _ in 0..GROUP_PROBE_CONCURRENCY {
+        let Some((index, member)) = pending.next() else {
             break;
         };
-        batch_jobs.spawn(run_probe_node_batch(
-            Arc::clone(engine),
-            Arc::clone(group),
-            batch,
+        spawn_indexed_probe(
+            &mut probes,
+            engine,
+            group,
+            index,
+            member,
             resolver.clone(),
-            tx.clone(),
-        ));
+        );
     }
 
-    let mut indexed_results = Vec::with_capacity(next_index);
-    let mut batches_in_flight = batch_jobs.len();
-
-    while batches_in_flight > 0 || !rx.is_empty() {
-        tokio::select! {
-            biased;
-            Some((index, result)) = rx.recv() => {
-                if let Some(cb) = on_result.as_mut() {
-                    cb(result.clone());
-                }
-                indexed_results.push((index, result));
-            }
-            job = batch_jobs.join_next(), if batches_in_flight > 0 => {
-                match job {
-                    Some(Ok(())) => {
-                        batches_in_flight = batches_in_flight.saturating_sub(1);
-                        if let Some(batch) = pending.next() {
-                            batch_jobs.spawn(run_probe_node_batch(
-                                Arc::clone(engine),
-                                Arc::clone(group),
-                                batch,
-                                resolver.clone(),
-                                tx.clone(),
-                            ));
-                            batches_in_flight = batches_in_flight.saturating_add(1);
-                        }
-                    }
-                    Some(Err(error)) => {
-                        return Err(anyhow::anyhow!("group probe batch failed: {error}"));
-                    }
-                    None => {
-                        batches_in_flight = 0;
-                    }
-                }
-            }
+    while let Some(joined) = probes.join_next().await {
+        let (index, result) = joined.map_err(|error| {
+            anyhow::anyhow!("group probe task failed: {error}")
+        })?;
+        if let Some(cb) = on_result.as_mut() {
+            cb(result.clone());
+        }
+        indexed_results.push((index, result));
+        if let Some((index, member)) = pending.next() {
+            spawn_indexed_probe(
+                &mut probes,
+                engine,
+                group,
+                index,
+                member,
+                resolver.clone(),
+            );
         }
     }
-    drop(tx);
 
     indexed_results.sort_by_key(|(index, _)| *index);
     Ok(indexed_results
         .into_iter()
         .map(|(_, result)| result)
         .collect())
-}
-
-async fn run_probe_node_batch(
-    engine: Arc<PolicyEngine>,
-    group: Arc<GroupDef>,
-    leaves: Vec<(usize, String)>,
-    resolver: Option<Arc<DnsResolver>>,
-    tx: tokio::sync::mpsc::UnboundedSender<(usize, GroupProbeResult)>,
-) {
-    let mut pending = leaves.into_iter();
-    let mut probes = tokio::task::JoinSet::new();
-    for _ in 0..GROUP_PROBE_NODE_CONCURRENCY {
-        if let Some((index, member)) = pending.next() {
-            spawn_indexed_probe(
-                &mut probes,
-                &engine,
-                &group,
-                index,
-                member,
-                resolver.clone(),
-            );
-        }
-    }
-    while let Some(joined) = probes.join_next().await {
-        if let Ok((index, result)) = joined {
-            let _ = tx.send((index, result));
-        }
-        if let Some((index, member)) = pending.next() {
-            spawn_indexed_probe(
-                &mut probes,
-                &engine,
-                &group,
-                index,
-                member,
-                resolver.clone(),
-            );
-        }
-    }
 }
 
 fn spawn_indexed_probe(
@@ -3481,8 +3688,8 @@ fn probe_test_url<'a>(leaf: &'a LeafPolicy, group: &'a GroupDef, global: &'a str
 }
 
 fn probe_timeout(leaf: &LeafPolicy, group: &GroupDef, global: Duration) -> Duration {
-    leaf.test_timeout
-        .unwrap_or_else(|| group.timeout.max(global))
+    // Priority: leaf `test-timeout` > group `timeout=` > global `test-timeout`.
+    leaf.test_timeout.or(group.timeout).unwrap_or(global)
 }
 
 fn fnv_hash(s: &str) -> u64 {
@@ -3798,6 +4005,66 @@ mod tests {
         assert_eq!(one, vec!["LeafA", "LeafB"]);
         let leaf = engine.expand_probe_targets(vec!["LeafA".into()]);
         assert_eq!(leaf, vec!["LeafA"]);
+    }
+
+    #[tokio::test]
+    async fn nested_auto_groups_reselect_after_parent_finalize() {
+        let engine = engine_from_profile(
+            "[Proxy]\n\
+             Dead = direct\n\
+             Fast = direct\n\
+             Slow = direct\n\
+             [Proxy Group]\n\
+             NestedSmart = smart, Dead, Fast, Slow\n\
+             NestedUrl = url-test, Dead, Fast, Slow\n\
+             NestedFallback = fallback, Dead, Fast, Slow\n\
+             Parent = select, NestedSmart, NestedUrl, NestedFallback\n",
+        );
+
+        // Simulate a prior sticky/failed selection on nested auto groups.
+        engine
+            .set_smart_last_selected("NestedSmart", "Dead")
+            .await;
+        engine.set_url_test_winner("NestedUrl", "Dead").await;
+        engine.select_member("NestedSmart", "Dead").await.unwrap();
+        engine.select_member("NestedUrl", "Dead").await.unwrap();
+        engine
+            .select_member("NestedFallback", "Dead")
+            .await
+            .unwrap();
+
+        // Parent-scoped probe results (as Test all stores them) plus fan-out.
+        engine.mark_dead("Parent", "Dead").await;
+        engine
+            .fanout_probe_health("Parent", "Dead", false, None)
+            .await;
+        engine.mark_alive("Parent", "Fast", Some(40)).await;
+        engine
+            .fanout_probe_health("Parent", "Fast", true, Some(40))
+            .await;
+        engine.mark_alive("Parent", "Slow", Some(200)).await;
+        engine
+            .fanout_probe_health("Parent", "Slow", true, Some(200))
+            .await;
+
+        let parent = engine.table().find_group("Parent").unwrap().clone();
+        engine.finalize_group_test(&parent).await;
+
+        assert_eq!(
+            engine.current_selection("NestedSmart").await.as_deref(),
+            Some("Fast"),
+            "smart should drop the failed override and pick the best probe RTT"
+        );
+        assert_eq!(
+            engine.current_selection("NestedUrl").await.as_deref(),
+            Some("Fast"),
+            "url-test should reselect the lowest RTT after nested parent test"
+        );
+        assert_eq!(
+            engine.current_selection("NestedFallback").await.as_deref(),
+            Some("Fast"),
+            "fallback should clear a dead override so the first alive member wins"
+        );
     }
 
     fn smart_site_record(
@@ -4991,6 +5258,49 @@ G = url-test, Leaf, url=http://group.example.test/204, timeout=5
         assert_eq!(
             probe_timeout(leaf, group, engine.table().test_timeout),
             Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn probe_timeout_priority_is_leaf_then_group_then_global() {
+        let engine = engine_from_profile(
+            r#"
+[General]
+test-timeout = 2
+[Proxy]
+Leaf = http, 127.0.0.1, 8080
+LeafExplicit = http, 127.0.0.1, 8080, test-timeout=9
+[Proxy Group]
+NoTimeout = url-test, Leaf
+WithTimeout = url-test, Leaf, LeafExplicit, timeout=7
+"#,
+        );
+        let global = engine.table().test_timeout;
+        assert_eq!(global, Duration::from_secs(2));
+
+        let no_timeout = engine.table().find_group("NoTimeout").unwrap();
+        let with_timeout = engine.table().find_group("WithTimeout").unwrap();
+        let leaf = engine.table().find_leaf("Leaf").unwrap();
+        let leaf_explicit = engine.table().find_leaf("LeafExplicit").unwrap();
+
+        // No group timeout= → global test-timeout.
+        assert_eq!(
+            probe_timeout(leaf, no_timeout, global),
+            Duration::from_secs(2)
+        );
+        // Explicit group timeout= beats global.
+        assert_eq!(
+            probe_timeout(leaf, with_timeout, global),
+            Duration::from_secs(7)
+        );
+        // Leaf test-timeout beats group and global.
+        assert_eq!(
+            probe_timeout(leaf_explicit, with_timeout, global),
+            Duration::from_secs(9)
+        );
+        assert_eq!(
+            probe_timeout(leaf_explicit, no_timeout, global),
+            Duration::from_secs(9)
         );
     }
 

@@ -2,9 +2,7 @@
 
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::events::RuntimeEventLog;
-use crate::runtime::group::{
-    GROUP_PROBE_BATCH_CONCURRENCY, GROUP_PROBE_NODE_CONCURRENCY, PolicyEngine,
-};
+use crate::runtime::group::{GROUP_PROBE_CONCURRENCY, PolicyEngine};
 use crate::runtime::policy::GroupDef;
 use crate::runtime::{
     CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION, ControlGroupTestResult, ControlGroupTestTask,
@@ -15,7 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 struct TaskEntry {
@@ -27,8 +25,8 @@ struct GroupTestRun {
     engine: Arc<PolicyEngine>,
     resolver: Arc<DnsResolver>,
     definition: GroupDef,
-    /// Leaf batches: one batch per top-level configured member (nested groups expanded).
-    batches: Vec<Vec<String>>,
+    /// Expanded, de-duplicated leaf policy names to probe.
+    leaves: Vec<String>,
     testing_all: bool,
     cancellation: watch::Receiver<bool>,
 }
@@ -85,22 +83,21 @@ impl GroupTestTaskManager {
             .cloned()
             .with_context(|| format!("unknown group `{group}`"))?;
         let (requested, configured, testing_all) = group_members(&definition, member)?;
-        // One batch per top-level member; nested groups expand to leaves inside the batch.
-        let batches = engine.build_probe_batches(configured);
-        let total: usize = batches.iter().map(Vec::len).sum();
+        // Nested groups expand to a flat leaf list; de-duped for a global pool.
+        let leaves = engine.expand_probe_targets(configured);
+        let total = leaves.len();
         if total == 0 {
             bail!("group `{}` has no probe targets", definition.name);
         }
-        let flat: Vec<String> = batches.iter().flatten().cloned().collect();
         // Multi-leaf runs report as full-group results (no single member filter on UI merge).
-        let member = if flat.len() == 1
+        let member = if leaves.len() == 1
             && requested
                 .as_ref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&flat[0]))
+                .is_some_and(|name| name.eq_ignore_ascii_case(&leaves[0]))
         {
             requested
-        } else if flat.len() == 1 {
-            Some(flat[0].clone())
+        } else if leaves.len() == 1 {
+            Some(leaves[0].clone())
         } else {
             None
         };
@@ -145,7 +142,7 @@ impl GroupTestTaskManager {
                         engine,
                         resolver,
                         definition,
-                        batches,
+                        leaves,
                         testing_all,
                         cancellation: receiver,
                     },
@@ -238,7 +235,7 @@ impl GroupTestTaskManager {
             engine,
             resolver,
             definition,
-            batches,
+            leaves,
             testing_all,
             mut cancellation,
         } = run;
@@ -263,93 +260,69 @@ impl GroupTestTaskManager {
             self.events.publish("group-test.started", &running);
         }
 
-        // Index leaves for stable ordering; dual-level: batch concurrency × node concurrency.
-        let mut indexed_batches: Vec<Vec<(usize, String)>> = Vec::with_capacity(batches.len());
-        let mut next_index = 0usize;
-        for batch in batches {
-            let mut indexed = Vec::with_capacity(batch.len());
-            for member in batch {
-                indexed.push((next_index, member));
-                next_index = next_index.saturating_add(1);
-            }
-            if !indexed.is_empty() {
-                indexed_batches.push(indexed);
-            }
-        }
-
-        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, ControlGroupTestResult)>();
-        let mut batch_jobs = JoinSet::new();
-        let mut pending_batches = indexed_batches.into_iter();
+        // Flat global leaf pool: up to GROUP_PROBE_CONCURRENCY probes in flight.
+        let mut pending = leaves.into_iter().enumerate();
         let group = Arc::new(definition.clone());
+        let mut probes = JoinSet::new();
+        let mut indexed_results = Vec::new();
+        let mut cancelled = false;
 
-        for _ in 0..GROUP_PROBE_BATCH_CONCURRENCY {
-            let Some(batch) = pending_batches.next() else {
+        for _ in 0..GROUP_PROBE_CONCURRENCY {
+            let Some((index, member)) = pending.next() else {
                 break;
             };
-            batch_jobs.spawn(run_node_batch(
+            spawn_leaf_probe(
+                &mut probes,
                 Arc::clone(&engine),
                 Arc::clone(&group),
                 Arc::clone(&resolver),
-                batch,
-                tx.clone(),
-            ));
+                index,
+                member,
+            );
         }
 
-        let mut indexed_results = Vec::with_capacity(next_index);
-        let mut batches_in_flight = batch_jobs.len();
-        let mut cancelled = false;
-
-        while batches_in_flight > 0 || !rx.is_empty() {
+        while !probes.is_empty() {
             tokio::select! {
                 biased;
                 _ = wait_for_cancellation(&mut cancellation) => {
                     cancelled = true;
-                    batch_jobs.abort_all();
-                    while batch_jobs.join_next().await.is_some() {}
+                    probes.abort_all();
+                    while probes.join_next().await.is_some() {}
                     break;
                 }
-                Some((index, result)) = rx.recv() => {
-                    indexed_results.push((index, result.clone()));
-                    let progress = self.update(id, |task| {
-                        task.completed = task.completed.saturating_add(1);
-                        task.results.push(result);
-                    });
-                    if let Some(progress) = progress {
-                        self.events.publish("group-test.progress", &progress);
-                    }
-                }
-                job = batch_jobs.join_next(), if batches_in_flight > 0 => {
-                    match job {
-                        Some(Ok(())) => {
-                            batches_in_flight = batches_in_flight.saturating_sub(1);
-                            if let Some(batch) = pending_batches.next() {
-                                batch_jobs.spawn(run_node_batch(
+                joined = probes.join_next() => {
+                    match joined {
+                        Some(Ok((index, result))) => {
+                            indexed_results.push((index, result.clone()));
+                            let progress = self.update(id, |task| {
+                                task.completed = task.completed.saturating_add(1);
+                                task.results.push(result);
+                            });
+                            if let Some(progress) = progress {
+                                self.events.publish("group-test.progress", &progress);
+                            }
+                            if let Some((index, member)) = pending.next() {
+                                spawn_leaf_probe(
+                                    &mut probes,
                                     Arc::clone(&engine),
                                     Arc::clone(&group),
                                     Arc::clone(&resolver),
-                                    batch,
-                                    tx.clone(),
-                                ));
-                                batches_in_flight = batches_in_flight.saturating_add(1);
+                                    index,
+                                    member,
+                                );
                             }
                         }
-                        Some(Err(error)) if error.is_cancelled() => {
-                            batches_in_flight = batches_in_flight.saturating_sub(1);
-                        }
+                        Some(Err(error)) if error.is_cancelled() => {}
                         Some(Err(error)) => {
-                            drop(tx);
                             drop(permit);
-                            self.fail(id, &format!("group probe batch failed: {error}"));
+                            self.fail(id, &format!("group probe task failed: {error}"));
                             return;
                         }
-                        None => {
-                            batches_in_flight = 0;
-                        }
+                        None => break,
                     }
                 }
             }
         }
-        drop(tx);
         drop(permit);
 
         if cancelled || *cancellation.borrow() {
@@ -442,45 +415,6 @@ fn group_members(
         bail!("group `{}` has no members", definition.name);
     }
     Ok((None, members, true))
-}
-
-/// Node-level concurrency inside one group batch.
-async fn run_node_batch(
-    engine: Arc<PolicyEngine>,
-    group: Arc<GroupDef>,
-    resolver: Arc<DnsResolver>,
-    leaves: Vec<(usize, String)>,
-    tx: mpsc::UnboundedSender<(usize, ControlGroupTestResult)>,
-) {
-    let mut pending = leaves.into_iter();
-    let mut probes = JoinSet::new();
-    for _ in 0..GROUP_PROBE_NODE_CONCURRENCY {
-        if let Some((index, member)) = pending.next() {
-            spawn_leaf_probe(
-                &mut probes,
-                Arc::clone(&engine),
-                Arc::clone(&group),
-                Arc::clone(&resolver),
-                index,
-                member,
-            );
-        }
-    }
-    while let Some(joined) = probes.join_next().await {
-        if let Ok((index, result)) = joined {
-            let _ = tx.send((index, result));
-        }
-        if let Some((index, member)) = pending.next() {
-            spawn_leaf_probe(
-                &mut probes,
-                Arc::clone(&engine),
-                Arc::clone(&group),
-                Arc::clone(&resolver),
-                index,
-                member,
-            );
-        }
-    }
 }
 
 fn spawn_leaf_probe(
