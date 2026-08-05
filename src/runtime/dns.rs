@@ -13,7 +13,7 @@
 //! `hijack-dns`: serve UDP/TCP DNS and intercept matching captured flows.
 
 use crate::profile::{Entry, Profile};
-use crate::runtime::control_client::ControlDnsStep;
+use crate::runtime::control::client::ControlDnsStep;
 use crate::runtime::general::{GeneralSettings, HostList};
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;

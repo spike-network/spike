@@ -8,6 +8,7 @@
 //! (+ optional WS), Hysteria2, TUIC, and VMess.
 
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
+use crate::runtime::control::stats::ConnectionLog;
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
@@ -16,7 +17,6 @@ use crate::runtime::outbound::ss::{self, Ss2022UdpSession, SsMethod};
 use crate::runtime::outbound::tuic::{TuicConfig, TuicUdpConn};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::policy::LeafPolicy;
-use crate::runtime::stats::ConnectionLog;
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use std::borrow::Cow;

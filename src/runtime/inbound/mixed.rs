@@ -1,12 +1,12 @@
 //! Mixed inbound: sniff first byte to choose HTTP vs SOCKS5.
 
 use crate::runtime::ProxyAuth;
+use crate::runtime::control::stats::ConnectionLog;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::Router;
-use crate::runtime::stats::ConnectionLog;
 use anyhow::{Result, bail};
 use std::net::SocketAddr;
 use std::sync::Arc;

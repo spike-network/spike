@@ -544,7 +544,7 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
                         }
                         .into(),
                         subject: Some(if remote {
-                            super::remote_cache::redact_remote_url(path)
+                            crate::runtime::remote_cache::redact_remote_url(path)
                         } else {
                             path.clone()
                         }),
@@ -1852,7 +1852,7 @@ enabled = true
 
         let report = compat_report(&profile, Path::new("compat-fixture.conf"));
         let actual = serde_json::to_string_pretty(&report).unwrap();
-        let expected = include_str!("../../testdata/snapshots/compat-report.json").trim();
+        let expected = include_str!("../../../testdata/snapshots/compat-report.json").trim();
         assert_eq!(actual, expected);
     }
 

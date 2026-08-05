@@ -1,7 +1,7 @@
 //! IPv4 TCP/UDP flow adaptation around one Linux TUN queue.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use crate::runtime::readiness::RuntimeComponentGuard;
+use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::{TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result, bail};
 use smoltcp::iface::{

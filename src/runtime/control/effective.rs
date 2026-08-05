@@ -4,7 +4,7 @@ use crate::profile::{
     BUILTIN_RULESETS, Entry, ExpandOptions, Profile, Severity, expand_profile_rules,
     parse_group_body, parse_proxy_body, parse_rule_line,
 };
-use crate::runtime::compat::{CapabilityCategory, CapabilityStatus, capability_registry};
+use crate::runtime::control::compat::{CapabilityCategory, CapabilityStatus, capability_registry};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
 use crate::runtime::general::{GeneralSettings, HostList, LogLevel, SkipPattern};
 use crate::runtime::listen::ListenPlan;
@@ -433,7 +433,7 @@ fn compile_groups(profile: &Profile) -> Result<HashMap<String, GroupDef>> {
             groups.insert(name.clone(), group);
         }
     }
-    super::policy::expand_group_definitions(&mut groups)?;
+    crate::runtime::policy::expand_group_definitions(&mut groups)?;
     Ok(groups)
 }
 
@@ -921,7 +921,7 @@ mod tests {
         assert!(actual.contains(REDACTED));
 
         let normalized = actual.replace(env!("CARGO_MANIFEST_DIR"), "<workspace>");
-        let expected = include_str!("../../testdata/snapshots/effective-config.json").trim();
+        let expected = include_str!("../../../testdata/snapshots/effective-config.json").trim();
         assert_eq!(normalized, expected);
     }
 }

@@ -1,7 +1,7 @@
 //! In-process connection log for observability.
 
 use crate::runtime::ControlConnection;
-use crate::runtime::events::RuntimeEventLog;
+use crate::runtime::control::events::RuntimeEventLog;
 use anyhow::{Result, bail};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;

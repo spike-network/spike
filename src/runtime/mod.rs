@@ -2,17 +2,11 @@
 
 mod auth;
 mod capture;
-mod compat;
 mod control;
-mod control_client;
-mod control_socket;
 mod directories;
 mod dns;
-mod doctor;
-mod effective;
 mod engine;
 mod etc_hosts;
-mod events;
 mod gecko;
 mod general;
 mod geoip;
@@ -26,12 +20,10 @@ mod outbound;
 mod policy;
 mod policy_path;
 mod provider_refresh;
-mod readiness;
 mod remote_cache;
 mod remote_include;
 mod router;
 mod state;
-mod stats;
 mod stream;
 pub(crate) mod udp_relay;
 
@@ -53,12 +45,7 @@ pub use capture::{
     CAPTURE_PLAN_SCHEMA_VERSION, CaptureGatewayPlan, CaptureIpv4Plan, CaptureIpv6Mode,
     CaptureIpv6Plan, CaptureNetworkScope, CapturePlan, CapturePlanIssue, CapturePlanReport,
 };
-pub use compat::{
-    COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,
-    CapabilityStatus, CapabilitySummary, CompatReport, capability_inventory, capability_registry,
-    compat_report,
-};
-pub use control_client::{
+pub use control::client::{
     CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION, CONTROL_EVENT_SCHEMA_VERSION,
     CONTROL_GROUP_SCHEMA_VERSION, CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
     CONTROL_METRICS_SCHEMA_VERSION, CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
@@ -80,20 +67,25 @@ pub use control_client::{
     ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup, ControlSmartMember,
     ControlStatus, ControlTrafficMetrics,
 };
-pub use control_socket::{
-    ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
+pub use control::compat::{
+    COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,
+    CapabilityStatus, CapabilitySummary, CompatReport, capability_inventory, capability_registry,
+    compat_report,
 };
-pub use directories::{DirectoryOverrides, RuntimeDirectories};
-pub use doctor::{
+pub use control::doctor::{
     DOCTOR_SCHEMA_VERSION, DoctorCheck, DoctorOptions, DoctorReport, DoctorStatus, DoctorSummary,
     doctor,
 };
-pub use effective::{
+pub use control::effective::{
     EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDirectories,
     EffectiveDns, EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,
     EffectivePolicyProvider, EffectiveProviders, EffectiveRule, EffectiveRuleProvider,
     EffectiveRuntime, EffectiveSmartPriority, effective_config,
 };
+pub use control::socket::{
+    ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
+};
+pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use engine::{LogFormat, RunOptions, run};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};
 pub use group::PolicyEngine;

@@ -6,14 +6,14 @@ pub(crate) use http::relay;
 pub use mixed::handle_connection;
 
 use crate::runtime::ProxyAuth;
+use crate::runtime::control::stats::ConnectionActivityMarker;
+use crate::runtime::control::stats::ConnectionLog;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::router::{RequestMeta, Router};
-use crate::runtime::stats::ConnectionActivityMarker;
-use crate::runtime::stats::ConnectionLog;
 use crate::runtime::stream::{AnyStream, format_route_chain, format_route_chain_from_parts};
 use anyhow::Result;
 use std::fmt;
@@ -406,7 +406,7 @@ async fn wait_for_idle(mut signal: IdleSignal, timeout: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::stats::ConnectionLog;
+    use crate::runtime::control::stats::ConnectionLog;
     use std::io::Cursor;
     use std::sync::Mutex as StdMutex;
     use std::task::Poll;

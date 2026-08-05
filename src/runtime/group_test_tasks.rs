@@ -1,7 +1,7 @@
 //! Bounded asynchronous proxy-group probe tasks for web/API controllers.
 
+use crate::runtime::control::events::RuntimeEventLog;
 use crate::runtime::dns::DnsResolver;
-use crate::runtime::events::RuntimeEventLog;
 use crate::runtime::group::{GROUP_PROBE_CONCURRENCY, PolicyEngine};
 use crate::runtime::policy::GroupDef;
 use crate::runtime::{

@@ -1,11 +1,22 @@
 //! Shared runtime state + control API (reload, select, rule match).
 
+pub(crate) mod client;
+pub(crate) mod compat;
+pub(crate) mod doctor;
+pub(crate) mod effective;
+pub(crate) mod events;
+pub(crate) mod readiness;
+pub(crate) mod socket;
+pub(crate) mod stats;
+
 use crate::profile::ParseOptions;
 use crate::runtime::capture::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
 use crate::runtime::capture::linux_route::LinuxRouteManager;
 use crate::runtime::capture::linux_tproxy::LinuxTproxyManager;
+use crate::runtime::control::events::RuntimeEventLog;
+use crate::runtime::control::readiness::{ComponentCounts, RuntimePhase, RuntimeReadiness};
+use crate::runtime::control::stats::ConnectionLog;
 use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
-use crate::runtime::events::RuntimeEventLog;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
@@ -16,10 +27,8 @@ use crate::runtime::provider_refresh::{
     ExternalProvider, ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL,
     find_external_provider, list_external_providers, retry_backoff, scheduled_delay,
 };
-use crate::runtime::readiness::{ComponentCounts, RuntimePhase, RuntimeReadiness};
 use crate::runtime::router::Router;
 use crate::runtime::state::SelectionStore;
-use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use axum::body::{Body, Bytes};
@@ -977,10 +986,10 @@ fn control_group_member_info(
 }
 
 fn control_latency_histogram(
-    snapshot: crate::runtime::stats::LatencyHistogramSnapshot,
+    snapshot: crate::runtime::control::stats::LatencyHistogramSnapshot,
 ) -> crate::runtime::ControlLatencyHistogram {
     crate::runtime::ControlLatencyHistogram {
-        buckets: crate::runtime::stats::LATENCY_BUCKETS_MS
+        buckets: crate::runtime::control::stats::LATENCY_BUCKETS_MS
             .into_iter()
             .zip(snapshot.buckets)
             .map(
@@ -1306,7 +1315,7 @@ fn control_provider_from_external(
 
 fn readiness_report(
     revision: u64,
-    runtime: crate::runtime::readiness::RuntimeReadinessSnapshot,
+    runtime: crate::runtime::control::readiness::RuntimeReadinessSnapshot,
     provider: &crate::runtime::ControlProviderRefresh,
 ) -> crate::runtime::ControlReadiness {
     use crate::runtime::ControlReadinessStatus::{Degraded, NotReady, Ready};
@@ -1476,7 +1485,7 @@ pub async fn load_snapshot(
     directories: &crate::runtime::RuntimeDirectories,
     gateway_config: Option<&GatewayRuntimeConfig>,
     listener_security: &ListenerSecurityConfig,
-    runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
+    runtime_metrics: &Arc<crate::runtime::control::stats::RuntimeMetrics>,
 ) -> Result<Arc<RuntimeSnapshot>> {
     load_snapshot_at_revision(
         profile_path,
@@ -1519,7 +1528,7 @@ struct SnapshotLoadOptions<'a> {
     activate_selection_state: bool,
     remote_policy: Option<&'a RuntimeSnapshot>,
     reuse_geoip: Option<&'a Arc<GeoDb>>,
-    runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
+    runtime_metrics: &'a Arc<crate::runtime::control::stats::RuntimeMetrics>,
 }
 
 async fn load_snapshot_at_revision(
@@ -1872,7 +1881,7 @@ pub async fn serve_control_api(
 #[cfg(unix)]
 pub async fn serve_control_api_unix(
     plane: Arc<ControlPlane>,
-    listener: crate::runtime::control_socket::ControlUnixListener,
+    listener: crate::runtime::control::socket::ControlUnixListener,
     path: std::path::PathBuf,
     mode: u32,
     password: Option<String>,
@@ -2001,7 +2010,9 @@ async fn control_guard(
             .headers()
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| crate::runtime::stats::api_authorized_value_pub(value, password));
+            .is_some_and(|value| {
+                crate::runtime::control::stats::api_authorized_value_pub(value, password)
+            });
         if !authorized {
             let mut response = StatusCode::UNAUTHORIZED.into_response();
             response.headers_mut().insert(
@@ -2066,7 +2077,7 @@ fn parse_member_body(body: &[u8]) -> Option<String> {
 
 async fn control_root(State(state): State<ControlApiState>) -> Response {
     if state.web_dashboard {
-        Html(crate::runtime::stats::DASHBOARD_HTML_EXT).into_response()
+        Html(crate::runtime::control::stats::DASHBOARD_HTML_EXT).into_response()
     } else {
         control_status(State(state)).await
     }
@@ -2495,11 +2506,11 @@ async fn control_connection_kill(
     };
     let status = state.plane.conn_log.kill(id).await;
     match status {
-        crate::runtime::stats::KillConnectionStatus::Requested
-        | crate::runtime::stats::KillConnectionStatus::AlreadyRequested => {
+        crate::runtime::control::stats::KillConnectionStatus::Requested
+        | crate::runtime::control::stats::KillConnectionStatus::AlreadyRequested => {
             let already_requested = matches!(
                 status,
-                crate::runtime::stats::KillConnectionStatus::AlreadyRequested
+                crate::runtime::control::stats::KillConnectionStatus::AlreadyRequested
             );
             control_json(
                 StatusCode::OK,
@@ -2511,7 +2522,7 @@ async fn control_connection_kill(
                 },
             )
         }
-        crate::runtime::stats::KillConnectionStatus::NotFound => control_error(
+        crate::runtime::control::stats::KillConnectionStatus::NotFound => control_error(
             StatusCode::NOT_FOUND,
             format!("connection {id} is not live"),
         ),

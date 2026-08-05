@@ -1,12 +1,12 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
 use crate::runtime::ProxyAuth;
+use crate::runtime::control::stats::ConnectionLog;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_route, resolve_policy_meta,
 };
-use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::io::Cursor;
