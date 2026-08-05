@@ -1,5 +1,6 @@
 mod http;
 mod mixed;
+pub(crate) mod mtproto;
 mod socks5;
 
 pub(crate) use http::relay;

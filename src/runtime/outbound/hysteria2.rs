@@ -13,7 +13,7 @@
 //! initial QUIC dial. Salamander (`salamander-password`) and Gecko
 //! (`gecko-password`) obfuscation are supported.
 
-use crate::runtime::gecko::{self, GeckoReassembler};
+use crate::runtime::outbound::gecko::{self, GeckoReassembler};
 use crate::runtime::outbound::port_hopping::{
     PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp,
 };

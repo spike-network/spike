@@ -2,6 +2,7 @@
 
 pub(crate) mod anytls;
 pub(crate) mod brutal;
+mod gecko;
 pub(crate) mod h2_connect;
 pub(crate) mod hysteria2;
 pub(crate) mod port_hopping;

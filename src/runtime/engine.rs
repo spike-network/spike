@@ -954,7 +954,7 @@ fn track_connection(
                     tracing::warn!(%peer, "MTProto connection but no [MTProto] config in snapshot");
                     return;
                 };
-                if let Err(e) = crate::runtime::mtproto::handle_connection(
+                if let Err(e) = crate::runtime::inbound::mtproto::handle_connection(
                     socket,
                     peer,
                     mtproto,

@@ -69,7 +69,7 @@ pub struct RuntimeSnapshot {
     /// hijack-dns listeners; aborted on reload when this snapshot is replaced.
     pub hijack: HijackServers,
     /// Optional Telegram MTProxy inbound (`[MTProto]`).
-    pub mtproto: Option<Arc<crate::runtime::mtproto::MtprotoRuntime>>,
+    pub mtproto: Option<Arc<crate::runtime::inbound::mtproto::MtprotoRuntime>>,
     pub(crate) selection_warnings: Vec<SelectionWarning>,
     pub(crate) provider_refresh: ProviderRefreshPlan,
 }
@@ -1681,7 +1681,7 @@ async fn load_snapshot_at_revision(
         Vec::new()
     };
 
-    let mtproto = match crate::runtime::mtproto::MtprotoConfig::from_profile(&profile) {
+    let mtproto = match crate::runtime::inbound::mtproto::MtprotoConfig::from_profile(&profile) {
         Ok(Some(cfg)) => {
             info!(
                 interface = %cfg.interface,
@@ -1697,8 +1697,12 @@ async fn load_snapshot_at_revision(
                 .activate_runtime_state
                 .then(|| (Arc::clone(&router), Arc::clone(&engine), Arc::clone(&geoip)));
             Some(
-                crate::runtime::mtproto::MtprotoRuntime::load(cfg, &directories.cache_dir, policy)
-                    .await,
+                crate::runtime::inbound::mtproto::MtprotoRuntime::load(
+                    cfg,
+                    &directories.cache_dir,
+                    policy,
+                )
+                .await,
             )
         }
         Ok(None) => None,
