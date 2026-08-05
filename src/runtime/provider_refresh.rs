@@ -4,6 +4,8 @@ use crate::profile::{Profile, collect_remote_ruleset_urls};
 use crate::runtime::ControlProviderRefresh;
 use crate::runtime::policy::PolicyTable;
 use crate::runtime::remote_cache;
+use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -230,10 +232,146 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// External provider inventory (control API / UI)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalProvider {
+    pub(crate) id: String,
+    /// `policy-group` or `ruleset`
+    pub(crate) type_name: String,
+    pub(crate) source: String,
+    /// `remote` or `local`
+    pub(crate) source_kind: String,
+    pub(crate) group: Option<String>,
+    /// `ready` when a cache/file is present; `missing` otherwise.
+    pub(crate) status: String,
+    pub(crate) last_updated_unix: Option<u64>,
+    pub(crate) update_interval_seconds: u64,
+}
+
+pub(crate) fn list_external_providers(
+    profile: &Profile,
+    table: &PolicyTable,
+    cache_root: &Path,
+    base_dir: &Path,
+) -> Vec<ExternalProvider> {
+    let policy_cache = cache_root.join("policy-path");
+    let mut providers = Vec::new();
+
+    let mut groups: Vec<_> = table.groups.values().collect();
+    groups.sort_by(|left, right| left.name.cmp(&right.name));
+    for group in groups {
+        let Some(source) = group.policy_path.as_deref() else {
+            continue;
+        };
+        let remote = remote_cache::looks_like_url(source);
+        let interval = normalize_interval(group.policy_path_update_interval);
+        let last_updated_unix = if remote {
+            remote_cache::cache_mtime_unix(&policy_cache, "", source)
+        } else {
+            remote_cache::file_mtime_unix(&remote_cache::resolve_local(base_dir, source))
+        };
+        providers.push(ExternalProvider {
+            id: provider_id("policy-group", group.name.as_str(), source),
+            type_name: "policy-group".into(),
+            source: source.to_string(),
+            source_kind: if remote { "remote" } else { "local" }.into(),
+            group: Some(group.name.clone()),
+            status: if last_updated_unix.is_some() {
+                "ready".into()
+            } else {
+                "missing".into()
+            },
+            last_updated_unix,
+            update_interval_seconds: interval.as_secs(),
+        });
+    }
+
+    for source in collect_remote_ruleset_urls(profile) {
+        let last_updated_unix = remote_cache::cache_mtime_unix(cache_root, "ruleset", &source);
+        providers.push(ExternalProvider {
+            id: provider_id("ruleset", "", &source),
+            type_name: "ruleset".into(),
+            source: source.clone(),
+            source_kind: "remote".into(),
+            group: None,
+            status: if last_updated_unix.is_some() {
+                "ready".into()
+            } else {
+                "missing".into()
+            },
+            last_updated_unix,
+            update_interval_seconds: RULESET_REFRESH_INTERVAL.as_secs(),
+        });
+    }
+
+    providers
+}
+
+pub(crate) fn find_external_provider<'a>(
+    providers: &'a [ExternalProvider],
+    id: &str,
+) -> Option<&'a ExternalProvider> {
+    providers.iter().find(|provider| provider.id == id)
+}
+
+fn provider_id(kind: &str, key: &str, source: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(kind.as_bytes());
+    hasher.update([0]);
+    hasher.update(key.as_bytes());
+    hasher.update([0]);
+    hasher.update(source.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("{kind}-{}", &digest[..16])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn list_includes_remote_and_local_policy_paths() {
+        let profile = parse_str(
+            "[Proxy Group]\n\
+             Remote = select, policy-path=https://provider.invalid/list, update-interval=5\n\
+             Local = select, policy-path=local.list, update-interval=2\n\
+             [Rule]\n\
+             RULE-SET,https://rules.invalid/list,DIRECT\n\
+             FINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        let cache_root = std::env::temp_dir().join("spike-provider-list-test");
+        let base = std::env::temp_dir();
+        let list = list_external_providers(&profile, &table, &cache_root, &base);
+        assert_eq!(list.len(), 3);
+        assert!(
+            list.iter()
+                .any(|p| p.type_name == "policy-group" && p.source_kind == "remote")
+        );
+        assert!(
+            list.iter()
+                .any(|p| p.type_name == "policy-group" && p.source_kind == "local")
+        );
+        assert!(list.iter().any(|p| p.type_name == "ruleset"));
+        assert!(list.iter().all(|p| p.status == "missing"));
+        let remote = list
+            .iter()
+            .find(|p| p.source.contains("provider.invalid"))
+            .unwrap();
+        assert_eq!(
+            find_external_provider(&list, &remote.id).map(|p| p.id.as_str()),
+            Some(remote.id.as_str())
+        );
+    }
 
     #[test]
     fn plan_includes_remote_policy_and_ruleset_sources() {

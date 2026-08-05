@@ -13,8 +13,8 @@ use crate::runtime::linux_tproxy::LinuxTproxyManager;
 use crate::runtime::listen::{ListenPlan, ListenerSecurityConfig};
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
 use crate::runtime::provider_refresh::{
-    ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL, retry_backoff,
-    scheduled_delay,
+    ExternalProvider, ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL,
+    find_external_provider, list_external_providers, retry_backoff, scheduled_delay,
 };
 use crate::runtime::readiness::{ComponentCounts, RuntimePhase, RuntimeReadiness};
 use crate::runtime::router::Router;
@@ -399,8 +399,30 @@ impl ControlPlane {
         }
     }
 
-    pub(crate) async fn force_refresh_providers(
+    pub(crate) fn list_providers(&self) -> crate::runtime::ControlProviders {
+        let snap = self.current();
+        let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
+        let refreshing = self.provider_refresh_status().refreshing;
+        let providers = list_external_providers(
+            &snap.profile,
+            snap.engine.table(),
+            &self.directories.cache_dir,
+            base_dir,
+        )
+        .into_iter()
+        .map(|provider| control_provider_from_external(provider, refreshing))
+        .collect();
+        crate::runtime::ControlProviders {
+            schema_version: crate::runtime::CONTROL_PROVIDERS_SCHEMA_VERSION,
+            ok: true,
+            refreshing,
+            providers,
+        }
+    }
+
+    pub(crate) async fn force_refresh_providers_request(
         &self,
+        id: Option<&str>,
     ) -> std::result::Result<
         crate::runtime::ControlProviderRefreshResult,
         ProviderRefreshRequestError,
@@ -409,10 +431,27 @@ impl ControlPlane {
             .provider_refresh_lock
             .try_lock()
             .map_err(|_| ProviderRefreshRequestError::Busy)?;
-        let plan = self.current().provider_refresh;
-        if !plan.enabled() {
+        let snap = self.current();
+        let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
+        let inventory = list_external_providers(
+            &snap.profile,
+            snap.engine.table(),
+            &self.directories.cache_dir,
+            base_dir,
+        );
+        if inventory.is_empty() {
             return Err(ProviderRefreshRequestError::Disabled);
         }
+
+        let selected = if let Some(id) = id {
+            let Some(provider) = find_external_provider(&inventory, id).cloned() else {
+                return Err(ProviderRefreshRequestError::NotFound);
+            };
+            Some(provider)
+        } else {
+            None
+        };
+        let plan = snap.provider_refresh;
 
         self.provider_refresh_state.begin_attempt();
         self.events.publish(
@@ -420,9 +459,29 @@ impl ControlPlane {
             serde_json::json!({
                 "policy_providers": plan.policy_providers,
                 "ruleset_providers": plan.ruleset_providers,
+                "id": selected.as_ref().map(|provider| provider.id.clone()),
             }),
         );
-        let result = match self.refresh_providers(true).await {
+
+        let result = async {
+            if let Some(provider) = selected.as_ref() {
+                self.prefetch_external_provider(provider)
+                    .await
+                    .map_err(ProviderRefreshRequestError::Failed)?;
+                // Prefetch already force-fetched the target; reload without
+                // force so other still-fresh caches are not re-pulled.
+                self.refresh_providers(false)
+                    .await
+                    .map_err(ProviderRefreshRequestError::Failed)
+            } else {
+                self.refresh_providers(true)
+                    .await
+                    .map_err(ProviderRefreshRequestError::Failed)
+            }
+        }
+        .await;
+
+        let result = match result {
             Ok(reload) => {
                 self.provider_refresh_state.record_success();
                 self.events.publish("provider.refresh-succeeded", &reload);
@@ -431,23 +490,83 @@ impl ControlPlane {
                     ok: true,
                     reload,
                     provider_refresh: self.provider_refresh_status(),
+                    refreshed_id: selected.map(|provider| provider.id),
                 })
             }
             Err(error) => {
+                let detail = match &error {
+                    ProviderRefreshRequestError::Failed(err) => format!("{err:#}"),
+                    other => other.to_string(),
+                };
                 let consecutive_failures = self.provider_refresh_state.record_failure();
                 self.events.publish(
                     "provider.refresh-failed",
                     serde_json::json!({
-                        "error": format!("{error:#}"),
+                        "error": detail,
                         "consecutive_failures": consecutive_failures,
                         "operator_requested": true,
+                        "id": id,
                     }),
                 );
-                Err(ProviderRefreshRequestError::Failed(error))
+                Err(error)
             }
         };
         self.provider_refresh_notify.notify_one();
         result
+    }
+
+    async fn prefetch_external_provider(&self, provider: &ExternalProvider) -> Result<()> {
+        if provider.source_kind != "remote" {
+            // Local files are re-read during the subsequent reload.
+            return Ok(());
+        }
+        let snap = self.current();
+        let base_dir = self
+            .profile_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let fetch_policy = crate::runtime::remote_cache::RemoteFetchPolicy::active(
+            Arc::clone(&snap.router),
+            Arc::clone(&snap.engine),
+            Arc::clone(&snap.geoip),
+        );
+        let interval = Duration::from_secs(provider.update_interval_seconds.max(1));
+        let (cache_dir, namespace, resource_kind) = if provider.type_name == "policy-group" {
+            (
+                self.directories.cache_dir.join("policy-path"),
+                "",
+                "policy-path",
+            )
+        } else {
+            (self.directories.cache_dir.clone(), "ruleset", "ruleset")
+        };
+        let opts = crate::runtime::remote_cache::RemoteCacheOptions {
+            cache_dir,
+            force_refresh: true,
+            cache_only: false,
+            allow_stale_on_error: false,
+            cache_writes: true,
+            ..Default::default()
+        };
+        crate::runtime::remote_cache::load_text_with_policy(
+            &provider.source,
+            &base_dir,
+            namespace,
+            resource_kind,
+            interval,
+            &opts,
+            &fetch_policy,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "force-fetch {} provider {}",
+                provider.type_name,
+                crate::runtime::remote_cache::redact_remote_url(&provider.source)
+            )
+        })?;
+        Ok(())
     }
 
     async fn refresh_providers(
@@ -1106,8 +1225,31 @@ pub(crate) enum ProviderRefreshRequestError {
     Disabled,
     #[error("a provider refresh is already in progress")]
     Busy,
+    #[error("provider not found")]
+    NotFound,
     #[error(transparent)]
     Failed(anyhow::Error),
+}
+
+fn control_provider_from_external(
+    provider: ExternalProvider,
+    refreshing: bool,
+) -> crate::runtime::ControlProvider {
+    let status = if refreshing {
+        "refreshing".into()
+    } else {
+        provider.status
+    };
+    crate::runtime::ControlProvider {
+        id: provider.id,
+        type_name: provider.type_name,
+        source: provider.source,
+        source_kind: provider.source_kind,
+        group: provider.group,
+        status,
+        last_updated_unix: provider.last_updated_unix,
+        update_interval_seconds: provider.update_interval_seconds,
+    }
 }
 
 fn readiness_report(
@@ -1777,6 +1919,7 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/logs/stream", get(control_log_stream))
         .route("/metrics", get(control_metrics_prometheus))
         .route("/metrics.json", get(control_metrics_json))
+        .route("/providers", get(control_providers))
         .route("/providers/refresh", post(control_provider_refresh))
         .route("/rules/match", get(control_rule_match))
         .route("/rules/explain", post(control_route_explain))
@@ -2377,12 +2520,34 @@ async fn control_reload_preview(State(state): State<ControlApiState>) -> Respons
     control_json(StatusCode::OK, state.plane.preview_reload().await)
 }
 
-async fn control_provider_refresh(State(state): State<ControlApiState>) -> Response {
-    match state.plane.force_refresh_providers().await {
+async fn control_providers(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.list_providers())
+}
+
+async fn control_provider_refresh(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let id = if body.is_empty() {
+        None
+    } else {
+        match parse_json_value(&body) {
+            Ok(value) => value
+                .get("id")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
+            Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        }
+    };
+    match state
+        .plane
+        .force_refresh_providers_request(id.as_deref())
+        .await
+    {
         Ok(refreshed) => control_json(StatusCode::OK, refreshed),
         Err(error @ ProviderRefreshRequestError::Disabled)
         | Err(error @ ProviderRefreshRequestError::Busy) => {
             control_error(StatusCode::CONFLICT, error.to_string())
+        }
+        Err(error @ ProviderRefreshRequestError::NotFound) => {
+            control_error(StatusCode::NOT_FOUND, error.to_string())
         }
         Err(ProviderRefreshRequestError::Failed(error)) => {
             control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))

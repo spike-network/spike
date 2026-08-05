@@ -25,6 +25,7 @@ pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -184,6 +185,41 @@ pub struct ControlProviderRefreshResult {
     pub ok: bool,
     pub reload: ControlReload,
     pub provider_refresh: ControlProviderRefresh,
+    /// Present when a single provider was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed_id: Option<String>,
+}
+
+/// One external policy-path or remote ruleset source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProvider {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub source: String,
+    pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// `ready` | `missing` | `refreshing`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_unix: Option<u64>,
+    pub update_interval_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviders {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub refreshing: bool,
+    pub providers: Vec<ControlProvider>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ControlProviderRefreshRequest {
+    /// When set, only this provider is force-fetched before reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -949,8 +985,38 @@ impl ControlApiClient {
         Ok(explanation)
     }
 
+    pub fn providers(&self) -> Result<ControlProviders, ControlClientError> {
+        let providers: ControlProviders = self.get_json("providers")?;
+        if providers.schema_version != CONTROL_PROVIDERS_SCHEMA_VERSION || !providers.ok {
+            return Err(ControlClientError::InvalidReload(
+                "provider list response invariants are invalid".into(),
+            ));
+        }
+        Ok(providers)
+    }
+
     pub fn refresh_providers(&self) -> Result<ControlProviderRefreshResult, ControlClientError> {
-        let refreshed: ControlProviderRefreshResult = self.post_json("providers/refresh")?;
+        self.refresh_providers_request(&ControlProviderRefreshRequest::default())
+    }
+
+    pub fn refresh_provider(
+        &self,
+        id: &str,
+    ) -> Result<ControlProviderRefreshResult, ControlClientError> {
+        self.refresh_providers_request(&ControlProviderRefreshRequest {
+            id: Some(id.to_string()),
+        })
+    }
+
+    pub fn refresh_providers_request(
+        &self,
+        request: &ControlProviderRefreshRequest,
+    ) -> Result<ControlProviderRefreshResult, ControlClientError> {
+        let refreshed: ControlProviderRefreshResult = if request.id.is_some() {
+            self.post_json_body("providers/refresh", request)?
+        } else {
+            self.post_json("providers/refresh")?
+        };
         if refreshed.schema_version != CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION
             || !refreshed.ok
             || !refreshed.reload.ok

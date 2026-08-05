@@ -285,6 +285,25 @@ pub(crate) fn next_refresh_after(
         .unwrap_or(Duration::ZERO)
 }
 
+/// Unix mtime of a remote cache entry, if a regular file exists.
+pub(crate) fn cache_mtime_unix(cache_dir: &Path, namespace: &str, url: &str) -> Option<u64> {
+    file_mtime_unix(&cache_file(cache_dir, namespace, url))
+}
+
+/// Unix mtime of a local path, if a regular file exists.
+pub(crate) fn file_mtime_unix(path: &Path) -> Option<u64> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs())
+}
+
 fn validate_remote_url(raw: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(raw).context("invalid remote URL")?;
     if !url.username().is_empty() || url.password().is_some() {
