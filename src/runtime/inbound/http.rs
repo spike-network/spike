@@ -1083,23 +1083,38 @@ fn finish_relay_task(
 fn is_expected_relay_close(error: &std::io::Error) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(source) = current {
-        if source
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::NotConnected
-                )
-            })
-        {
+        if let Some(io_error) = source.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_error.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::NotConnected
+            ) {
+                return true;
+            }
+            // Many peers (and middleboxes) drop TLS without a close_notify
+            // alert. rustls surfaces that as UnexpectedEof with this text;
+            // treat it as a normal peer hang-up, not a connection failure.
+            if is_tls_abrupt_close(io_error) {
+                return true;
+            }
+        }
+        if is_tls_abrupt_close_message(&source.to_string()) {
             return true;
         }
         current = source.source();
     }
     false
+}
+
+fn is_tls_abrupt_close(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::UnexpectedEof
+        && is_tls_abrupt_close_message(&error.to_string())
+}
+
+fn is_tls_abrupt_close_message(message: &str) -> bool {
+    message.contains("close_notify") || message.contains("close notify")
 }
 
 struct RelayTasks {
@@ -1850,6 +1865,28 @@ mod tests {
         )));
 
         finish_relay_tasks(client_to_remote, remote_to_client).unwrap();
+    }
+
+    #[test]
+    fn relay_accepts_tls_close_without_close_notify() {
+        let client_to_remote = Ok(Ok(()));
+        let remote_to_client = Ok(Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "peer closed connection without sending TLS close_notify: \
+             https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
+        )));
+
+        finish_relay_tasks(client_to_remote, remote_to_client).unwrap();
+        assert!(is_expected_relay_close(
+            &std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "peer closed connection without sending TLS close_notify"
+            )
+        ));
+        // Plain UnexpectedEof (e.g. truncated frame) stays a hard error.
+        assert!(!is_expected_relay_close(&std::io::Error::from(
+            std::io::ErrorKind::UnexpectedEof
+        )));
     }
 
     #[test]
