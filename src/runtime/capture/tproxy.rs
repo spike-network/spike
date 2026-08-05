@@ -314,7 +314,7 @@ pub(crate) struct TproxyUdpDatagram {
 
 pub(crate) async fn recv_tproxy_udp(
     socket: &UdpSocket,
-    scratch: &mut Vec<u8>,
+    scratch: &mut [u8],
 ) -> Result<TproxyUdpDatagram> {
     #[cfg(not(target_os = "linux"))]
     {
