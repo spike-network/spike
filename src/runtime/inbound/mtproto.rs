@@ -9,7 +9,6 @@
 //! - Open references: alexbers/mtprotoproxy, telemt/telemt
 
 use crate::profile::{Entry, Profile};
-use crate::runtime::control::stats::ConnectionLog;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
@@ -17,6 +16,7 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::{self, ConnectionActivity};
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::router::{RequestMeta, Router};
+use crate::runtime::stats::ConnectionLog;
 use aes::Aes256;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;

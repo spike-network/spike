@@ -19,6 +19,7 @@ mod policy;
 mod provider;
 mod router;
 mod state;
+mod stats;
 mod stream;
 pub(crate) mod udp_relay;
 

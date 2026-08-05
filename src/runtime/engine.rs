@@ -9,13 +9,13 @@ use crate::runtime::capture::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
 use crate::runtime::capture::tun_udp::TunUdpRuntime;
 use crate::runtime::control::events::{RuntimeEventLayer, RuntimeEventLog};
 use crate::runtime::control::readiness::RuntimeReadiness;
-use crate::runtime::control::stats::ConnectionLog;
 use crate::runtime::control::{
     self, ControlPlane, ReloadRuntimeConfig, RuntimeSnapshot, TransparentControl,
 };
 use crate::runtime::inbound;
 use crate::runtime::listen::ListenerSecurityConfig;
 use crate::runtime::state::SelectionStore;
+use crate::runtime::stats::ConnectionLog;
 use crate::runtime::{
     ControlSocketConfig, GatewayConfig, LinuxRouteConfig, ProxyAuth, RuntimeDirectories,
     RuntimeLimits, TproxyConfig, TproxyMode, TunDevice, TunDeviceConfig,
@@ -223,7 +223,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             opts.tun.iter().map(|tun| tun.ipv4_address.address()),
         )
     });
-    let runtime_metrics = crate::runtime::control::stats::RuntimeMetrics::new();
+    let runtime_metrics = crate::runtime::stats::RuntimeMetrics::new();
     let snap = control::load_snapshot(
         &opts.profile,
         opts.selects.clone(),

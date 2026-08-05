@@ -1,10 +1,10 @@
 //! Proxy group runtime: select / url-test / fallback / load-balance.
 
-use crate::runtime::control::stats::{ConnectionLog, RuntimeMetrics};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
 use crate::runtime::outbound::{self, Outbound, ResolvedAddresses};
 use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
+use crate::runtime::stats::{ConnectionLog, RuntimeMetrics};
 use crate::runtime::stream::{AnyStream, format_route_chain_from_parts};
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail};
@@ -901,7 +901,7 @@ impl PolicyEngine {
             }
             if matches!(
                 conn_log.kill(snap.id).await,
-                crate::runtime::control::stats::KillConnectionStatus::Requested
+                crate::runtime::stats::KillConnectionStatus::Requested
             ) {
                 killed = killed.saturating_add(1);
                 info!(
@@ -4552,7 +4552,7 @@ Inner = select, Exit
 
     #[tokio::test]
     async fn select_change_kills_only_mismatched_entry_routes() {
-        use crate::runtime::control::stats::ConnectionLog;
+        use crate::runtime::stats::ConnectionLog;
 
         let engine = engine_from_profile(
             r#"

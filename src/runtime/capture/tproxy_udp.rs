@@ -9,10 +9,10 @@ use crate::runtime::capture::udp_session_table::{
 };
 use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
-use crate::runtime::control::stats::ConnectionLog;
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{group_for_policy, resolve_policy_meta};
 use crate::runtime::router::RequestMeta;
+use crate::runtime::stats::ConnectionLog;
 use crate::runtime::udp_relay::{
     UDP_ROUTE_CACHE_TTL, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionRoute,
     open_udp_session,
