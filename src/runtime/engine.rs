@@ -51,6 +51,8 @@ pub struct RunOptions {
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
     pub api_socket: Option<ControlSocketConfig>,
+    /// Watch the profile file for changes and hot-reload automatically.
+    pub profile_watch: bool,
     pub log_format: LogFormat,
     pub directories: RuntimeDirectories,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
@@ -534,7 +536,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
 
     // Optional file watcher
-    {
+    if opts.profile_watch {
         let plane_w = Arc::clone(&plane);
         let path = opts.profile.clone();
         tokio::spawn(async move {

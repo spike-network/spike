@@ -259,6 +259,9 @@ enum Commands {
             value_parser = parse_socket_mode
         )]
         api_socket_mode: Option<u32>,
+        /// Disable automatic hot-reload of the profile on file changes
+        #[arg(long)]
+        no_profile_watch: bool,
         /// Runtime log encoding
         #[arg(long, value_enum, default_value_t = LogFormatArg::Text)]
         log_format: LogFormatArg,
@@ -1060,6 +1063,7 @@ fn run() -> Result<ExitCode> {
             api_port,
             api_socket,
             api_socket_mode,
+            no_profile_watch,
             log_format,
             proxy_auth,
             tun,
@@ -1138,6 +1142,7 @@ fn run() -> Result<ExitCode> {
                 socks_port,
                 api_port,
                 api_socket,
+                profile_watch: !no_profile_watch,
                 log_format: log_format.into(),
                 directories,
                 proxy_auth,
