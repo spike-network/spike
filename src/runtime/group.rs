@@ -1203,6 +1203,10 @@ impl PolicyEngine {
     }
 
     /// Probe every configured member in a group, or one named member.
+    ///
+    /// Nested group members are expanded to leaf policies so a parent group
+    /// "Test all" (e.g. Netflix → SG → FCLD/OIXC/…) measures the same leaves
+    /// that appear on child group panels.
     pub(crate) async fn test_group(
         self: &Arc<Self>,
         group: &str,
@@ -1218,7 +1222,7 @@ impl PolicyEngine {
                 .with_context(|| format!("unknown group `{group}`"))?,
         );
         let testing_all = member.is_none();
-        let members = if let Some(member) = member {
+        let configured = if let Some(member) = member {
             vec![
                 group
                     .members
@@ -1241,6 +1245,7 @@ impl PolicyEngine {
             }
             members
         };
+        let members = self.expand_probe_targets(configured);
         if members.is_empty() {
             bail!("group `{}` has no members", group.name);
         }
@@ -1269,6 +1274,16 @@ impl PolicyEngine {
         }
 
         Ok(results.into_iter().map(|(_, result)| result).collect())
+    }
+
+    /// Expand group-typed members to leaf policy names (recursive, de-duplicated).
+    pub(crate) fn expand_probe_targets(&self, names: Vec<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for name in names {
+            expand_probe_target(self.table(), &name, &mut out, &mut seen, 0);
+        }
+        out
     }
 
     pub(crate) async fn finalize_group_test(&self, group: &GroupDef) {
@@ -2910,7 +2925,9 @@ impl PolicyEngine {
         }
     }
 
-    async fn probe_member(
+    /// Probe one policy name under a group's test-url/timeout settings.
+    /// The name need not be a direct member (expanded nested leaves are allowed).
+    pub(crate) async fn probe_member(
         self: &Arc<Self>,
         group: &GroupDef,
         member: &str,
@@ -3246,6 +3263,33 @@ impl AsyncWrite for SmartObservedStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Recursively collect leaf policies for probing. Group names expand to their
+/// configured members (which may themselves be groups).
+fn expand_probe_target(
+    table: &PolicyTable,
+    name: &str,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    depth: u8,
+) {
+    if depth > MAX_POLICY_CHAIN_HOPS {
+        return;
+    }
+    if let Some(nested) = table.find_group(name) {
+        for member in nested
+            .members
+            .iter()
+            .chain(nested.default_member.iter())
+        {
+            expand_probe_target(table, member, out, seen, depth.saturating_add(1));
+        }
+        return;
+    }
+    if seen.insert(name.to_string()) {
+        out.push(name.to_string());
     }
 }
 
@@ -3604,6 +3648,25 @@ mod tests {
         )
         .unwrap();
         PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    }
+
+    #[test]
+    fn expand_probe_targets_walks_nested_groups_to_leaves() {
+        let engine = engine_from_profile(
+            "[Proxy]\n\
+             LeafA = direct\n\
+             LeafB = direct\n\
+             LeafC = direct\n\
+             [Proxy Group]\n\
+             Child = select, LeafA, LeafB\n\
+             Parent = select, Child, LeafC\n",
+        );
+        let expanded = engine.expand_probe_targets(vec!["Parent".into()]);
+        assert_eq!(expanded, vec!["LeafA", "LeafB", "LeafC"]);
+        let one = engine.expand_probe_targets(vec!["Child".into()]);
+        assert_eq!(one, vec!["LeafA", "LeafB"]);
+        let leaf = engine.expand_probe_targets(vec!["LeafA".into()]);
+        assert_eq!(leaf, vec!["LeafA"]);
     }
 
     fn smart_site_record(

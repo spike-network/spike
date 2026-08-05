@@ -83,7 +83,24 @@ impl GroupTestTaskManager {
             .find_group(group)
             .cloned()
             .with_context(|| format!("unknown group `{group}`"))?;
-        let (member, members, testing_all) = group_members(&definition, member)?;
+        let (requested, configured, testing_all) = group_members(&definition, member)?;
+        // Expand nested groups to leaves so parent "Test all" fills child panels.
+        let members = engine.expand_probe_targets(configured);
+        if members.is_empty() {
+            bail!("group `{}` has no probe targets", definition.name);
+        }
+        // After expansion, multi-leaf runs report as full-group results (no single member).
+        let member = if members.len() == 1
+            && requested
+                .as_ref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&members[0]))
+        {
+            requested
+        } else if members.len() == 1 {
+            Some(members[0].clone())
+        } else {
+            None
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (cancel, receiver) = watch::channel(false);
         let task = ControlGroupTestTask {
@@ -411,21 +428,34 @@ fn spawn_probe(
     member: String,
 ) {
     probes.spawn(async move {
-        let mut results = engine
-            .test_group(&group, Some(&member), Some(resolver))
-            .await?;
-        let result = results
-            .pop()
-            .context("single-member group test returned no result")?;
-        Ok((
-            index,
-            ControlGroupTestResult {
-                member: result.member,
-                ok: result.ok,
-                latency_ms: result.latency_ms,
-                error: result.error,
+        // Probe the leaf directly — do not re-enter test_group(Some(member)),
+        // which requires the name to be a *direct* member of `group`. Nested
+        // expansion produces leaves that only belong to child groups.
+        let definition = engine
+            .table()
+            .find_group(&group)
+            .cloned()
+            .with_context(|| format!("unknown group `{group}`"))?;
+        let started = std::time::Instant::now();
+        let outcome = engine
+            .probe_member(&definition, &member, Some(resolver))
+            .await;
+        let result = match outcome {
+            Ok(latency_ms) => ControlGroupTestResult {
+                member,
+                ok: true,
+                latency_ms: Some(latency_ms),
+                error: None,
             },
-        ))
+            // Keep the batch running: one dead leaf must not fail the whole task.
+            Err(error) => ControlGroupTestResult {
+                member,
+                ok: false,
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                error: Some(format!("{error:#}")),
+            },
+        };
+        Ok((index, result))
     });
 }
 
