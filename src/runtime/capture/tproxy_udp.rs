@@ -174,6 +174,7 @@ async fn run_manager(
     let mut maintenance = tokio::time::interval(CLOSED_SESSION_PRUNE_INTERVAL);
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
+    let mut recv_buf = vec![0_u8; u16::MAX as usize];
     tracing::info!("Linux TPROXY IPv4 UDP session manager started");
 
     let outcome = loop {
@@ -195,7 +196,7 @@ async fn run_manager(
                     |session| retire_session(&mut reapers, session),
                 );
             }
-            datagram = recv_tproxy_udp(&socket), if accepting => {
+            datagram = recv_tproxy_udp(&socket, &mut recv_buf), if accepting => {
                 let datagram = match datagram {
                     Ok(datagram) => datagram,
                     Err(error) => {

@@ -312,18 +312,20 @@ pub(crate) struct TproxyUdpDatagram {
     pub(crate) payload: Vec<u8>,
 }
 
-pub(crate) async fn recv_tproxy_udp(socket: &UdpSocket) -> Result<TproxyUdpDatagram> {
+pub(crate) async fn recv_tproxy_udp(
+    socket: &UdpSocket,
+    scratch: &mut Vec<u8>,
+) -> Result<TproxyUdpDatagram> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = socket;
+        let _ = (socket, scratch);
         bail!("TPROXY UDP is supported only on Linux");
     }
     #[cfg(target_os = "linux")]
     {
-        let mut payload = vec![0_u8; u16::MAX as usize];
         let datagram = socket
             .async_io(Interest::READABLE, || {
-                recv_tproxy_udp_now(socket.as_raw_fd(), &mut payload)
+                recv_tproxy_udp_now(socket.as_raw_fd(), scratch)
             })
             .await
             .context("receive transparent UDP datagram")?;
