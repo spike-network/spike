@@ -23,6 +23,7 @@ struct ProviderServer {
     response: Arc<Mutex<ProviderResponse>>,
     policy_requests: Arc<AtomicU64>,
     block_policy_fetches: Arc<AtomicBool>,
+    request_log: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -38,15 +39,21 @@ impl ProviderServer {
         }));
         let policy_requests = Arc::new(AtomicU64::new(0));
         let block_policy_fetches = Arc::new(AtomicBool::new(false));
+        let request_log = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_response = Arc::clone(&response);
         let thread_requests = Arc::clone(&policy_requests);
         let thread_block_policy_fetches = Arc::clone(&block_policy_fetches);
+        let thread_request_log = Arc::clone(&request_log);
         let thread_stop = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // macOS accepts inherit the listener's non-blocking
+                        // mode; reads would fail with EAGAIN before request
+                        // data arrives.
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))
                             .unwrap();
@@ -60,11 +67,12 @@ impl ProviderServer {
                             }
                         }
                         let request = String::from_utf8_lossy(&bytes);
-                        let path = request
-                            .lines()
-                            .next()
-                            .and_then(|line| line.split_whitespace().nth(1))
-                            .unwrap_or("/");
+                        let first_line = request.lines().next().unwrap_or("<empty>");
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                        thread_request_log
+                            .lock()
+                            .unwrap()
+                            .push(format!("bytes={} first_line={first_line:?}", bytes.len()));
                         let (status, body) = if path == "/policies" {
                             thread_requests.fetch_add(1, Ordering::Relaxed);
                             while thread_block_policy_fetches.load(Ordering::Relaxed)
@@ -98,9 +106,14 @@ impl ProviderServer {
             response,
             policy_requests,
             block_policy_fetches,
+            request_log,
             stop,
             thread: Some(thread),
         }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.request_log.lock().unwrap().clone()
     }
 
     fn url(&self, path: &str) -> String {
@@ -224,7 +237,13 @@ impl RunningSpike {
                 return runtime;
             }
             if let Some(status) = runtime.child.as_mut().unwrap().try_wait().unwrap() {
-                panic!("Spike exited before control API startup: {status}");
+                let output = runtime.child.take().unwrap().wait_with_output().unwrap();
+                panic!(
+                    "Spike exited before control API startup: {status}\n\
+                     stdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -303,13 +322,17 @@ impl RunningSpike {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
-    fn stop(mut self) -> String {
+    fn take_logs(&mut self) -> String {
         let mut child = self.child.take().unwrap();
-        child.kill().unwrap();
+        let _ = child.kill();
         let output = child.wait_with_output().unwrap();
         let mut logs = String::from_utf8_lossy(&output.stdout).into_owned();
         logs.push_str(&String::from_utf8_lossy(&output.stderr));
         logs
+    }
+
+    fn stop(mut self) -> String {
+        self.take_logs()
     }
 }
 
@@ -364,7 +387,7 @@ fn wait_for_status(
     panic!("timed out waiting for {description}: {last}");
 }
 
-fn wait_for_member(runtime: &RunningSpike, member: &str) -> Value {
+fn wait_for_member(runtime: &mut RunningSpike, server: &ProviderServer, member: &str) -> Value {
     let mut last = Value::Null;
     for _ in 0..240 {
         last = runtime.groups();
@@ -373,14 +396,19 @@ fn wait_for_member(runtime: &RunningSpike, member: &str) -> Value {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("timed out waiting for provider member {member}: {last}");
+    let logs = runtime.take_logs();
+    panic!(
+        "timed out waiting for provider member {member}: {last}\n\
+         provider requests: {:?}\nspike logs:\n{logs}",
+        server.requests(),
+    );
 }
 
 #[test]
 fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
     let server = ProviderServer::start("Node-A");
-    let runtime = RunningSpike::start_with_interval(&server, 60);
-    wait_for_member(&runtime, "Node-A");
+    let mut runtime = RunningSpike::start_with_interval(&server, 60);
+    wait_for_member(&mut runtime, &server, "Node-A");
     let initial_revision = runtime.status()["revision"].as_u64().unwrap();
     assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
 
@@ -389,7 +417,11 @@ fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
     let refreshed = runtime.force_refresh();
     let refreshed_status = refreshed.status();
     let refreshed_body = refreshed.text().unwrap();
-    assert!(refreshed_status.is_success(), "{refreshed_body}");
+    assert!(
+        refreshed_status.is_success(),
+        "{refreshed_body}\nprovider requests: {:?}",
+        server.requests()
+    );
     let refreshed: Value = serde_json::from_str(&refreshed_body).unwrap();
     assert_eq!(refreshed["schema_version"], 1);
     assert_eq!(refreshed["ok"], true);
@@ -401,7 +433,12 @@ fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
 
     server.serve_invalid_policy();
     let failed = runtime.force_refresh();
-    assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        failed.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "provider requests: {:?}",
+        server.requests()
+    );
     let failed: Value = serde_json::from_str(&failed.text().unwrap()).unwrap();
     assert_eq!(failed["ok"], false);
     assert!(!failed["error"].as_str().unwrap().is_empty());
@@ -414,8 +451,8 @@ fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
 #[test]
 fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
     let server = ProviderServer::start("Node-A");
-    let runtime = RunningSpike::start(&server);
-    wait_for_member(&runtime, "Node-A");
+    let mut runtime = RunningSpike::start(&server);
+    wait_for_member(&mut runtime, &server, "Node-A");
     assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
     let initial = runtime.status();
     assert_eq!(initial["provider_refresh"]["enabled"], true);
@@ -428,7 +465,7 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
     runtime.expire_ruleset_cache();
     server.serve_rules("refreshed.example");
     server.serve_policy("Node-B");
-    wait_for_member(&runtime, "Node-B");
+    wait_for_member(&mut runtime, &server, "Node-B");
     let refreshed = wait_for_status(
         &runtime,
         |status| status["provider_refresh"]["successes_total"].as_u64() >= Some(1),
@@ -461,7 +498,7 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
     std::thread::sleep(Duration::from_millis(250));
     assert_eq!(runtime.status()["revision"], failed_revision);
 
-    wait_for_member(&runtime, "Node-C");
+    wait_for_member(&mut runtime, &server, "Node-C");
     let recovered = wait_for_status(
         &runtime,
         |status| {
@@ -488,7 +525,7 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
 fn provider_refresh_does_not_block_or_overwrite_group_selection() {
     let server = ProviderServer::start("Node-A");
     server.set_policy_fetch_blocked(true);
-    let runtime = RunningSpike::start_with_interval(&server, 60);
+    let mut runtime = RunningSpike::start_with_interval(&server, 60);
     server.wait_for_policy_request();
     let refreshing = wait_for_status(
         &runtime,
@@ -507,7 +544,7 @@ fn provider_refresh_does_not_block_or_overwrite_group_selection() {
     );
 
     server.set_policy_fetch_blocked(false);
-    wait_for_member(&runtime, "Node-A");
+    wait_for_member(&mut runtime, &server, "Node-A");
     let groups = runtime.groups();
     assert_eq!(selected_group_member(&groups, "Ops"), Some("REJECT"));
 }
