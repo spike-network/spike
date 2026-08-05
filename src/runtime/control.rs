@@ -211,7 +211,11 @@ impl ControlPlane {
         let provider_refresh = current.provider_refresh;
         let profile_path = current.profile_path.clone();
         drop(current);
-        let group_tests = GroupTestTaskManager::new(Arc::clone(&events), 100, 4);
+        let group_tests = GroupTestTaskManager::new(
+            Arc::clone(&events),
+            100,
+            crate::runtime::group::GROUP_TEST_MAX_ACTIVE_TASKS,
+        );
         let started_at = Instant::now();
         let started_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -21,6 +21,14 @@ use tokio::sync::{RwLock, watch};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+/// Concurrent nested-member batches inside one group test (group-level).
+/// Each direct member that is itself a group becomes one batch.
+pub(crate) const GROUP_PROBE_BATCH_CONCURRENCY: usize = 8;
+/// Concurrent leaf probes inside one batch (node-level).
+pub(crate) const GROUP_PROBE_NODE_CONCURRENCY: usize = 8;
+/// How many group-test API tasks may run at once (e.g. Proxy + Netflix).
+pub(crate) const GROUP_TEST_MAX_ACTIVE_TASKS: usize = 8;
+
 /// How long a failed member stays deprioritized before optimistic retry.
 const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
 /// How long a successful smart route stays sticky for the same destination.
@@ -1213,8 +1221,6 @@ impl PolicyEngine {
         member: Option<&str>,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<Vec<GroupProbeResult>> {
-        use tokio::task::JoinSet;
-
         let group = Arc::new(
             self.table
                 .find_group(group)
@@ -1245,35 +1251,19 @@ impl PolicyEngine {
             }
             members
         };
-        let members = self.expand_probe_targets(configured);
-        if members.is_empty() {
+        let batches = self.build_probe_batches(configured);
+        if batches.is_empty() {
             bail!("group `{}` has no members", group.name);
         }
 
-        const MAX_INFLIGHT: usize = 4;
-        let mut pending = members.into_iter().enumerate();
-        let mut probes = JoinSet::new();
-        for _ in 0..MAX_INFLIGHT {
-            if let Some((index, member)) = pending.next() {
-                spawn_group_probe(&mut probes, self, &group, index, member, resolver.clone());
-            }
-        }
-
-        let mut results = Vec::new();
-        while let Some(probe) = probes.join_next().await {
-            let result = probe.context("group probe task failed")?;
-            results.push(result);
-            if let Some((index, member)) = pending.next() {
-                spawn_group_probe(&mut probes, self, &group, index, member, resolver.clone());
-            }
-        }
-        results.sort_by_key(|(index, _)| *index);
+        let results =
+            probe_batches_dual_level(self, &group, batches, resolver, None).await?;
 
         if testing_all {
             self.finalize_group_test(group.as_ref()).await;
         }
 
-        Ok(results.into_iter().map(|(_, result)| result).collect())
+        Ok(results)
     }
 
     /// Expand group-typed members to leaf policy names (recursive, de-duplicated).
@@ -1284,6 +1274,21 @@ impl PolicyEngine {
             expand_probe_target(self.table(), &name, &mut out, &mut seen, 0);
         }
         out
+    }
+
+    /// One batch per configured member: nested groups expand to their leaves.
+    /// Global de-dupe keeps a leaf in the first batch that claims it.
+    pub(crate) fn build_probe_batches(&self, configured: Vec<String>) -> Vec<Vec<String>> {
+        let mut batches = Vec::new();
+        let mut claimed = HashSet::new();
+        for name in configured {
+            let mut leaves = self.expand_probe_targets(vec![name]);
+            leaves.retain(|leaf| claimed.insert(leaf.clone()));
+            if !leaves.is_empty() {
+                batches.push(leaves);
+            }
+        }
+        batches
     }
 
     pub(crate) async fn finalize_group_test(&self, group: &GroupDef) {
@@ -2865,15 +2870,14 @@ impl PolicyEngine {
 
         use tokio::task::JoinSet;
         let mut set = JoinSet::new();
-        const MAX_INFLIGHT: usize = 4;
         let members = if group.kind == GroupKind::Smart {
             self.smart_probe_members(group.as_ref()).await
         } else {
             group.members.clone()
         };
         let mut iter = members.into_iter();
-        // seed
-        for _ in 0..MAX_INFLIGHT {
+        // Background health probes: node-level concurrency only.
+        for _ in 0..GROUP_PROBE_NODE_CONCURRENCY {
             if let Some(m) = iter.next() {
                 let eng = Arc::clone(self);
                 let group = Arc::clone(&group);
@@ -3279,11 +3283,7 @@ fn expand_probe_target(
         return;
     }
     if let Some(nested) = table.find_group(name) {
-        for member in nested
-            .members
-            .iter()
-            .chain(nested.default_member.iter())
-        {
+        for member in nested.members.iter().chain(nested.default_member.iter()) {
             expand_probe_target(table, member, out, seen, depth.saturating_add(1));
         }
         return;
@@ -3293,7 +3293,138 @@ fn expand_probe_target(
     }
 }
 
-fn spawn_group_probe(
+/// Dual-level probe scheduler: up to [`GROUP_PROBE_BATCH_CONCURRENCY`] member
+/// batches in parallel, each running up to [`GROUP_PROBE_NODE_CONCURRENCY`]
+/// leaf probes.
+///
+/// When `on_result` is set it is invoked as each leaf finishes (unordered).
+pub(crate) async fn probe_batches_dual_level(
+    engine: &Arc<PolicyEngine>,
+    group: &Arc<GroupDef>,
+    batches: Vec<Vec<String>>,
+    resolver: Option<Arc<DnsResolver>>,
+    mut on_result: Option<&mut (dyn FnMut(GroupProbeResult) + Send)>,
+) -> Result<Vec<GroupProbeResult>> {
+    use tokio::sync::mpsc;
+
+    let mut indexed_batches: Vec<Vec<(usize, String)>> = Vec::with_capacity(batches.len());
+    let mut next_index = 0usize;
+    for batch in batches {
+        let mut indexed = Vec::with_capacity(batch.len());
+        for member in batch {
+            indexed.push((next_index, member));
+            next_index = next_index.saturating_add(1);
+        }
+        if !indexed.is_empty() {
+            indexed_batches.push(indexed);
+        }
+    }
+    if indexed_batches.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<(usize, GroupProbeResult)>();
+    let mut batch_jobs = tokio::task::JoinSet::new();
+    let mut pending = indexed_batches.into_iter();
+
+    for _ in 0..GROUP_PROBE_BATCH_CONCURRENCY {
+        let Some(batch) = pending.next() else {
+            break;
+        };
+        batch_jobs.spawn(run_probe_node_batch(
+            Arc::clone(engine),
+            Arc::clone(group),
+            batch,
+            resolver.clone(),
+            tx.clone(),
+        ));
+    }
+
+    let mut indexed_results = Vec::with_capacity(next_index);
+    let mut batches_in_flight = batch_jobs.len();
+
+    while batches_in_flight > 0 || !rx.is_empty() {
+        tokio::select! {
+            biased;
+            Some((index, result)) = rx.recv() => {
+                if let Some(cb) = on_result.as_mut() {
+                    cb(result.clone());
+                }
+                indexed_results.push((index, result));
+            }
+            job = batch_jobs.join_next(), if batches_in_flight > 0 => {
+                match job {
+                    Some(Ok(())) => {
+                        batches_in_flight = batches_in_flight.saturating_sub(1);
+                        if let Some(batch) = pending.next() {
+                            batch_jobs.spawn(run_probe_node_batch(
+                                Arc::clone(engine),
+                                Arc::clone(group),
+                                batch,
+                                resolver.clone(),
+                                tx.clone(),
+                            ));
+                            batches_in_flight = batches_in_flight.saturating_add(1);
+                        }
+                    }
+                    Some(Err(error)) => {
+                        return Err(anyhow::anyhow!("group probe batch failed: {error}"));
+                    }
+                    None => {
+                        batches_in_flight = 0;
+                    }
+                }
+            }
+        }
+    }
+    drop(tx);
+
+    indexed_results.sort_by_key(|(index, _)| *index);
+    Ok(indexed_results
+        .into_iter()
+        .map(|(_, result)| result)
+        .collect())
+}
+
+async fn run_probe_node_batch(
+    engine: Arc<PolicyEngine>,
+    group: Arc<GroupDef>,
+    leaves: Vec<(usize, String)>,
+    resolver: Option<Arc<DnsResolver>>,
+    tx: tokio::sync::mpsc::UnboundedSender<(usize, GroupProbeResult)>,
+) {
+    let mut pending = leaves.into_iter();
+    let mut probes = tokio::task::JoinSet::new();
+    for _ in 0..GROUP_PROBE_NODE_CONCURRENCY {
+        if let Some((index, member)) = pending.next() {
+            spawn_indexed_probe(
+                &mut probes,
+                &engine,
+                &group,
+                index,
+                member,
+                resolver.clone(),
+            );
+        }
+    }
+    while let Some(joined) = probes.join_next().await {
+        if let Ok((index, result)) = joined {
+            let _ = tx.send((index, result));
+        }
+        if let Some((index, member)) = pending.next() {
+            spawn_indexed_probe(
+                &mut probes,
+                &engine,
+                &group,
+                index,
+                member,
+                resolver.clone(),
+            );
+        }
+    }
+}
+
+fn spawn_indexed_probe(
     probes: &mut tokio::task::JoinSet<(usize, GroupProbeResult)>,
     engine: &Arc<PolicyEngine>,
     group: &Arc<GroupDef>,

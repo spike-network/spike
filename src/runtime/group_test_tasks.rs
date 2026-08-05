@@ -2,7 +2,9 @@
 
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::events::RuntimeEventLog;
-use crate::runtime::group::PolicyEngine;
+use crate::runtime::group::{
+    GROUP_PROBE_BATCH_CONCURRENCY, GROUP_PROBE_NODE_CONCURRENCY, PolicyEngine,
+};
 use crate::runtime::policy::GroupDef;
 use crate::runtime::{
     CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION, ControlGroupTestResult, ControlGroupTestTask,
@@ -12,11 +14,9 @@ use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{Semaphore, watch};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
-
-const MAX_INFLIGHT_PROBES: usize = 4;
 
 struct TaskEntry {
     task: ControlGroupTestTask,
@@ -27,7 +27,8 @@ struct GroupTestRun {
     engine: Arc<PolicyEngine>,
     resolver: Arc<DnsResolver>,
     definition: GroupDef,
-    members: Vec<String>,
+    /// Leaf batches: one batch per top-level configured member (nested groups expanded).
+    batches: Vec<Vec<String>>,
     testing_all: bool,
     cancellation: watch::Receiver<bool>,
 }
@@ -64,7 +65,7 @@ impl GroupTestTaskManager {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             state: Mutex::new(TaskState::default()),
-            active: Arc::new(Semaphore::new(max_active)),
+            active: Arc::new(Semaphore::new(max_active.max(1))),
             events,
             max_recent: max_recent.max(16),
         })
@@ -84,20 +85,22 @@ impl GroupTestTaskManager {
             .cloned()
             .with_context(|| format!("unknown group `{group}`"))?;
         let (requested, configured, testing_all) = group_members(&definition, member)?;
-        // Expand nested groups to leaves so parent "Test all" fills child panels.
-        let members = engine.expand_probe_targets(configured);
-        if members.is_empty() {
+        // One batch per top-level member; nested groups expand to leaves inside the batch.
+        let batches = engine.build_probe_batches(configured);
+        let total: usize = batches.iter().map(Vec::len).sum();
+        if total == 0 {
             bail!("group `{}` has no probe targets", definition.name);
         }
-        // After expansion, multi-leaf runs report as full-group results (no single member).
-        let member = if members.len() == 1
+        let flat: Vec<String> = batches.iter().flatten().cloned().collect();
+        // Multi-leaf runs report as full-group results (no single member filter on UI merge).
+        let member = if flat.len() == 1
             && requested
                 .as_ref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&members[0]))
+                .is_some_and(|name| name.eq_ignore_ascii_case(&flat[0]))
         {
             requested
-        } else if members.len() == 1 {
-            Some(members[0].clone())
+        } else if flat.len() == 1 {
+            Some(flat[0].clone())
         } else {
             None
         };
@@ -114,10 +117,10 @@ impl GroupTestTaskManager {
             created_at_unix_ms: unix_time_ms(),
             started_at_unix_ms: None,
             completed_at_unix_ms: None,
-            total: members.len(),
+            total,
             completed: 0,
             result_ok: None,
-            results: Vec::with_capacity(members.len()),
+            results: Vec::with_capacity(total),
             error: None,
         };
         {
@@ -142,7 +145,7 @@ impl GroupTestTaskManager {
                         engine,
                         resolver,
                         definition,
-                        members,
+                        batches,
                         testing_all,
                         cancellation: receiver,
                     },
@@ -235,7 +238,7 @@ impl GroupTestTaskManager {
             engine,
             resolver,
             definition,
-            members,
+            batches,
             testing_all,
             mut cancellation,
         } = run;
@@ -260,50 +263,52 @@ impl GroupTestTaskManager {
             self.events.publish("group-test.started", &running);
         }
 
-        let mut pending = members.iter().cloned().enumerate();
-        let mut probes = JoinSet::new();
-        for _ in 0..MAX_INFLIGHT_PROBES {
-            if let Some((index, member)) = pending.next() {
-                spawn_probe(
-                    &mut probes,
-                    Arc::clone(&engine),
-                    Arc::clone(&resolver),
-                    definition.name.clone(),
-                    index,
-                    member,
-                );
+        // Index leaves for stable ordering; dual-level: batch concurrency × node concurrency.
+        let mut indexed_batches: Vec<Vec<(usize, String)>> = Vec::with_capacity(batches.len());
+        let mut next_index = 0usize;
+        for batch in batches {
+            let mut indexed = Vec::with_capacity(batch.len());
+            for member in batch {
+                indexed.push((next_index, member));
+                next_index = next_index.saturating_add(1);
+            }
+            if !indexed.is_empty() {
+                indexed_batches.push(indexed);
             }
         }
 
-        let mut indexed_results = Vec::with_capacity(members.len());
-        while !probes.is_empty() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, ControlGroupTestResult)>();
+        let mut batch_jobs = JoinSet::new();
+        let mut pending_batches = indexed_batches.into_iter();
+        let group = Arc::new(definition.clone());
+
+        for _ in 0..GROUP_PROBE_BATCH_CONCURRENCY {
+            let Some(batch) = pending_batches.next() else {
+                break;
+            };
+            batch_jobs.spawn(run_node_batch(
+                Arc::clone(&engine),
+                Arc::clone(&group),
+                Arc::clone(&resolver),
+                batch,
+                tx.clone(),
+            ));
+        }
+
+        let mut indexed_results = Vec::with_capacity(next_index);
+        let mut batches_in_flight = batch_jobs.len();
+        let mut cancelled = false;
+
+        while batches_in_flight > 0 || !rx.is_empty() {
             tokio::select! {
+                biased;
                 _ = wait_for_cancellation(&mut cancellation) => {
-                    probes.abort_all();
-                    while probes.join_next().await.is_some() {}
-                    drop(permit);
-                    self.cancelled(id);
-                    return;
+                    cancelled = true;
+                    batch_jobs.abort_all();
+                    while batch_jobs.join_next().await.is_some() {}
+                    break;
                 }
-                completed = probes.join_next() => {
-                    let Some(completed) = completed else {
-                        break;
-                    };
-                    let (index, result) = match completed {
-                        Ok(Ok(result)) => result,
-                        Ok(Err(error)) => {
-                            probes.abort_all();
-                            drop(permit);
-                            self.fail(id, &format!("{error:#}"));
-                            return;
-                        }
-                        Err(error) => {
-                            probes.abort_all();
-                            drop(permit);
-                            self.fail(id, &format!("group probe task failed: {error}"));
-                            return;
-                        }
-                    };
+                Some((index, result)) = rx.recv() => {
                     indexed_results.push((index, result.clone()));
                     let progress = self.update(id, |task| {
                         task.completed = task.completed.saturating_add(1);
@@ -312,22 +317,42 @@ impl GroupTestTaskManager {
                     if let Some(progress) = progress {
                         self.events.publish("group-test.progress", &progress);
                     }
-                    if let Some((index, member)) = pending.next() {
-                        spawn_probe(
-                            &mut probes,
-                            Arc::clone(&engine),
-                            Arc::clone(&resolver),
-                            definition.name.clone(),
-                            index,
-                            member,
-                        );
+                }
+                job = batch_jobs.join_next(), if batches_in_flight > 0 => {
+                    match job {
+                        Some(Ok(())) => {
+                            batches_in_flight = batches_in_flight.saturating_sub(1);
+                            if let Some(batch) = pending_batches.next() {
+                                batch_jobs.spawn(run_node_batch(
+                                    Arc::clone(&engine),
+                                    Arc::clone(&group),
+                                    Arc::clone(&resolver),
+                                    batch,
+                                    tx.clone(),
+                                ));
+                                batches_in_flight = batches_in_flight.saturating_add(1);
+                            }
+                        }
+                        Some(Err(error)) if error.is_cancelled() => {
+                            batches_in_flight = batches_in_flight.saturating_sub(1);
+                        }
+                        Some(Err(error)) => {
+                            drop(tx);
+                            drop(permit);
+                            self.fail(id, &format!("group probe batch failed: {error}"));
+                            return;
+                        }
+                        None => {
+                            batches_in_flight = 0;
+                        }
                     }
                 }
             }
         }
+        drop(tx);
         drop(permit);
 
-        if *cancellation.borrow() {
+        if cancelled || *cancellation.borrow() {
             self.cancelled(id);
             return;
         }
@@ -419,26 +444,57 @@ fn group_members(
     Ok((None, members, true))
 }
 
-fn spawn_probe(
-    probes: &mut JoinSet<Result<(usize, ControlGroupTestResult)>>,
+/// Node-level concurrency inside one group batch.
+async fn run_node_batch(
     engine: Arc<PolicyEngine>,
+    group: Arc<GroupDef>,
     resolver: Arc<DnsResolver>,
-    group: String,
+    leaves: Vec<(usize, String)>,
+    tx: mpsc::UnboundedSender<(usize, ControlGroupTestResult)>,
+) {
+    let mut pending = leaves.into_iter();
+    let mut probes = JoinSet::new();
+    for _ in 0..GROUP_PROBE_NODE_CONCURRENCY {
+        if let Some((index, member)) = pending.next() {
+            spawn_leaf_probe(
+                &mut probes,
+                Arc::clone(&engine),
+                Arc::clone(&group),
+                Arc::clone(&resolver),
+                index,
+                member,
+            );
+        }
+    }
+    while let Some(joined) = probes.join_next().await {
+        if let Ok((index, result)) = joined {
+            let _ = tx.send((index, result));
+        }
+        if let Some((index, member)) = pending.next() {
+            spawn_leaf_probe(
+                &mut probes,
+                Arc::clone(&engine),
+                Arc::clone(&group),
+                Arc::clone(&resolver),
+                index,
+                member,
+            );
+        }
+    }
+}
+
+fn spawn_leaf_probe(
+    probes: &mut JoinSet<(usize, ControlGroupTestResult)>,
+    engine: Arc<PolicyEngine>,
+    group: Arc<GroupDef>,
+    resolver: Arc<DnsResolver>,
     index: usize,
     member: String,
 ) {
     probes.spawn(async move {
-        // Probe the leaf directly — do not re-enter test_group(Some(member)),
-        // which requires the name to be a *direct* member of `group`. Nested
-        // expansion produces leaves that only belong to child groups.
-        let definition = engine
-            .table()
-            .find_group(&group)
-            .cloned()
-            .with_context(|| format!("unknown group `{group}`"))?;
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let outcome = engine
-            .probe_member(&definition, &member, Some(resolver))
+            .probe_member(group.as_ref(), &member, Some(resolver))
             .await;
         let result = match outcome {
             Ok(latency_ms) => ControlGroupTestResult {
@@ -447,7 +503,6 @@ fn spawn_probe(
                 latency_ms: Some(latency_ms),
                 error: None,
             },
-            // Keep the batch running: one dead leaf must not fail the whole task.
             Err(error) => ControlGroupTestResult {
                 member,
                 ok: false,
@@ -455,7 +510,7 @@ fn spawn_probe(
                 error: Some(format!("{error:#}")),
             },
         };
-        Ok((index, result))
+        (index, result)
     });
 }
 
