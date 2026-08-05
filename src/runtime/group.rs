@@ -1315,8 +1315,7 @@ impl PolicyEngine {
                     group_has_probe_samples(group, &state)
                 };
                 let winner_changed = if has_samples
-                    && let Some(winner) =
-                        self.url_test_dial_order(group).await.first().cloned()
+                    && let Some(winner) = self.url_test_dial_order(group).await.first().cloned()
                 {
                     self.set_url_test_winner(&group.name, &winner).await
                 } else {
@@ -1370,11 +1369,7 @@ impl PolicyEngine {
 
     /// For nested auto groups whose members are themselves groups, synthesize
     /// member health from the parent test's leaf probe results.
-    async fn sync_nested_member_health_from_parent(
-        &self,
-        parent: &GroupDef,
-        nested: &GroupDef,
-    ) {
+    async fn sync_nested_member_health_from_parent(&self, parent: &GroupDef, nested: &GroupDef) {
         let table = self.table();
         let state = self.state.read().await;
         let mut updates: Vec<(String, bool, Option<u64>)> = Vec::new();
@@ -2390,7 +2385,8 @@ impl PolicyEngine {
             .get(&health_key(&group.name, primary))
             .and_then(|health| health.handshake_ms);
         observed.map_or(group.dial_timeout(), |milliseconds| {
-            Duration::from_secs_f64((milliseconds * 1.5 / 1_000.0).max(0.05)).min(group.dial_timeout())
+            Duration::from_secs_f64((milliseconds * 1.5 / 1_000.0).max(0.05))
+                .min(group.dial_timeout())
         })
     }
 
@@ -3568,7 +3564,11 @@ fn probe_based_winner(group: &GroupDef, state: &GroupRuntimeState) -> Option<Str
     scored
         .first()
         .map(|(_, _, member)| (*member).to_string())
-        .or_else(|| alive_without_rtt.first().map(|member| (*member).to_string()))
+        .or_else(|| {
+            alive_without_rtt
+                .first()
+                .map(|member| (*member).to_string())
+        })
         .or_else(|| group.members.first().cloned())
 }
 
@@ -3594,33 +3594,18 @@ pub(crate) async fn probe_leaves_pooled(
         let Some((index, member)) = pending.next() else {
             break;
         };
-        spawn_indexed_probe(
-            &mut probes,
-            engine,
-            group,
-            index,
-            member,
-            resolver.clone(),
-        );
+        spawn_indexed_probe(&mut probes, engine, group, index, member, resolver.clone());
     }
 
     while let Some(joined) = probes.join_next().await {
-        let (index, result) = joined.map_err(|error| {
-            anyhow::anyhow!("group probe task failed: {error}")
-        })?;
+        let (index, result) =
+            joined.map_err(|error| anyhow::anyhow!("group probe task failed: {error}"))?;
         if let Some(cb) = on_result.as_mut() {
             cb(result.clone());
         }
         indexed_results.push((index, result));
         if let Some((index, member)) = pending.next() {
-            spawn_indexed_probe(
-                &mut probes,
-                engine,
-                group,
-                index,
-                member,
-                resolver.clone(),
-            );
+            spawn_indexed_probe(&mut probes, engine, group, index, member, resolver.clone());
         }
     }
 
@@ -4022,9 +4007,7 @@ mod tests {
         );
 
         // Simulate a prior sticky/failed selection on nested auto groups.
-        engine
-            .set_smart_last_selected("NestedSmart", "Dead")
-            .await;
+        engine.set_smart_last_selected("NestedSmart", "Dead").await;
         engine.set_url_test_winner("NestedUrl", "Dead").await;
         engine.select_member("NestedSmart", "Dead").await.unwrap();
         engine.select_member("NestedUrl", "Dead").await.unwrap();
