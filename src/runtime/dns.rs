@@ -1364,9 +1364,7 @@ async fn wrap_doh_tls(
     use rustls_pki_types::ServerName;
     use tokio_rustls::TlsConnector;
 
-    let mut config = (*build_tls_client(skip_cert_verify)?).clone();
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let connector = TlsConnector::from(Arc::new(config));
+    let connector = TlsConnector::from(build_doh_tls_client(skip_cert_verify)?);
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|error| anyhow::anyhow!(error))?;
     let tls = connector
@@ -1524,23 +1522,56 @@ async fn query_dot(
 }
 
 fn build_tls_client(skip_cert: bool) -> Result<Arc<rustls::ClientConfig>> {
+    cached_tls_config(skip_cert, false)
+}
+
+/// DoH variant advertising h2/http1.1 over ALPN.
+fn build_doh_tls_client(skip_cert: bool) -> Result<Arc<rustls::ClientConfig>> {
+    cached_tls_config(skip_cert, true)
+}
+
+/// TLS client configs are expensive to build (root-store copy + provider
+/// setup) and their inputs never change at runtime, so cache every variant.
+fn cached_tls_config(skip_cert: bool, alpn: bool) -> Result<Arc<rustls::ClientConfig>> {
+    static PLAIN_VERIFY: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
+        std::sync::OnceLock::new();
+    static PLAIN_SKIP: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    static ALPN_VERIFY: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    static ALPN_SKIP: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    let slot = match (skip_cert, alpn) {
+        (false, false) => &PLAIN_VERIFY,
+        (true, false) => &PLAIN_SKIP,
+        (false, true) => &ALPN_VERIFY,
+        (true, true) => &ALPN_SKIP,
+    };
+    if let Some(config) = slot.get() {
+        return Ok(Arc::clone(config));
+    }
+    let config = build_tls_config(skip_cert, alpn)?;
+    Ok(Arc::clone(slot.get_or_init(|| config)))
+}
+
+fn build_tls_config(skip_cert: bool, alpn: bool) -> Result<Arc<rustls::ClientConfig>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    if skip_cert {
-        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+    let mut cfg = if skip_cert {
+        rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SkipVerify))
-            .with_no_client_auth();
-        return Ok(Arc::new(cfg));
+            .with_no_client_auth()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    if alpn {
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     }
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
