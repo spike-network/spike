@@ -567,6 +567,7 @@ pub struct DnsResolver {
     inflight: tokio::sync::Mutex<HashMap<String, InflightSlot>>,
     http: reqwest::Client,
     dot_pool: DotPool,
+    outbound_dns_pool: OutboundDnsConnPool,
     outbound: Option<EncryptedDnsOutbound>,
 }
 
@@ -631,6 +632,7 @@ impl DnsResolver {
             inflight: tokio::sync::Mutex::new(HashMap::new()),
             http,
             dot_pool: DotPool::default(),
+            outbound_dns_pool: OutboundDnsConnPool::default(),
             outbound,
         })
     }
@@ -1215,40 +1217,93 @@ impl DnsResolver {
                     if !matches!(scheme, "http" | "https") {
                         bail!("unsupported DoH URL scheme `{scheme}`");
                     }
-                    let host = url.host_str().context("DoH URL has no host")?;
-                    let port = url.port_or_known_default().context("DoH URL has no port")?;
-                    let stream = self
-                        .dial_encrypted_endpoint(host, port, "DOH", Some(url.as_str()))
-                        .await?;
-                    doh_exchange_over_stream(stream, &url, query, self.cfg.skip_cert_verify).await
+                    self.doh_exchange_pooled(&url, query).await
                 }
                 EncryptedUpstream::Dot { addr, sni } => {
-                    let host = if addr.ip().is_unspecified() {
-                        sni.clone()
-                    } else {
-                        addr.ip().to_string()
-                    };
-                    let port = addr.port();
-                    let stream = self
-                        .dial_encrypted_endpoint(&host, port, "TCP", None)
-                        .await?;
-                    let tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
-                        stream,
-                        sni,
-                        None,
-                        self.cfg.skip_cert_verify,
-                        None,
-                        &[],
-                    )
-                    .await
-                    .context("DoT handshake over outbound policy")?;
-                    dot_exchange_owned(tls, query).await
+                    self.dot_exchange_pooled_over_outbound(*addr, sni, query)
+                        .await
                 }
             }
         };
         tokio::time::timeout(QUERY_TIMEOUT, exchange)
             .await
             .context("encrypted DNS outbound exchange timed out")?
+    }
+
+    async fn doh_exchange_pooled(&self, url: &reqwest::Url, query: &[u8]) -> Result<Vec<u8>> {
+        let key = format!("doh:{url}");
+        if let Some(OutboundDnsConn::Doh(sender)) = self.outbound_dns_pool.take(&key)
+            && !sender.is_closed()
+        {
+            let request = build_doh_request(url, sender.protocol(), query)?;
+            match send_doh_request(sender, request).await {
+                Ok((sender, response)) => {
+                    self.outbound_dns_pool
+                        .put(key, OutboundDnsConn::Doh(sender));
+                    return parse_doh_body(response).await;
+                }
+                Err(error) => debug!(%error, "pooled DoH outbound request failed; redialing"),
+            }
+        }
+        let host = url.host_str().context("DoH URL has no host")?;
+        let port = url.port_or_known_default().context("DoH URL has no port")?;
+        let stream = self
+            .dial_encrypted_endpoint(host, port, "DOH", Some(url.as_str()))
+            .await?;
+        let (sender, protocol) =
+            doh_handshake_over_stream(stream, url, self.cfg.skip_cert_verify).await?;
+        let request = build_doh_request(url, protocol, query)?;
+        let (sender, response) = send_doh_request(sender, request).await?;
+        self.outbound_dns_pool
+            .put(key, OutboundDnsConn::Doh(sender));
+        parse_doh_body(response).await
+    }
+
+    async fn dot_exchange_pooled_over_outbound(
+        &self,
+        addr: SocketAddr,
+        sni: &str,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        let key = format!("dot:{addr}:{sni}");
+        if let Some(OutboundDnsConn::Dot(mut tls)) = self.outbound_dns_pool.take(&key) {
+            let result = {
+                let exchange = dot_exchange(&mut tls, query);
+                tokio::pin!(exchange);
+                tokio::time::timeout(DOT_REUSE_ATTEMPT_TIMEOUT, exchange).await
+            };
+            match result {
+                Ok(Ok(response)) => {
+                    self.outbound_dns_pool.put(key, OutboundDnsConn::Dot(tls));
+                    return Ok(response);
+                }
+                Ok(Err(error)) => {
+                    debug!(%error, "pooled DoT outbound exchange failed; redialing")
+                }
+                Err(_) => debug!("pooled DoT outbound exchange stalled; redialing"),
+            }
+        }
+        let host = if addr.ip().is_unspecified() {
+            sni.to_string()
+        } else {
+            addr.ip().to_string()
+        };
+        let stream = self
+            .dial_encrypted_endpoint(&host, addr.port(), "TCP", None)
+            .await?;
+        let mut tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+            stream,
+            sni,
+            None,
+            self.cfg.skip_cert_verify,
+            None,
+            &[],
+        )
+        .await
+        .context("DoT handshake over outbound policy")?;
+        let response = dot_exchange(&mut tls, query).await?;
+        self.outbound_dns_pool.put(key, OutboundDnsConn::Dot(tls));
+        Ok(response)
     }
 
     async fn dial_encrypted_endpoint(
@@ -1343,20 +1398,53 @@ fn first_usable_ip(ips: impl IntoIterator<Item = IpAddr>, ipv6_enabled: bool) ->
         .find(|address| ipv6_enabled || address.is_ipv4())
 }
 
-async fn doh_exchange_over_stream(
+/// Handshakes a DoH connection and returns the reusable request sender.
+async fn doh_handshake_over_stream(
     stream: AnyStream,
     url: &reqwest::Url,
-    query: &[u8],
     skip_cert_verify: bool,
-) -> Result<Vec<u8>> {
+) -> Result<(DohSender, DohHttpProtocol)> {
     let host = url.host_str().context("DoH URL has no host")?;
-    let port = url.port_or_known_default().context("DoH URL has no port")?;
     let (stream, protocol) = if url.scheme() == "https" {
         wrap_doh_tls(stream, host, skip_cert_verify).await?
     } else {
         (stream, DohHttpProtocol::Http1)
     };
+    let sender = match protocol {
+        DohHttpProtocol::Http1 => {
+            let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .context("start DoH HTTP/1.1 connection")?;
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    debug!(%error, "DoH HTTP/1.1 connection ended with an error");
+                }
+            });
+            DohSender::Http1(sender)
+        }
+        DohHttpProtocol::Http2 => {
+            let (sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                    .await
+                    .context("start DoH HTTP/2 connection")?;
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    debug!(%error, "DoH HTTP/2 connection ended with an error");
+                }
+            });
+            DohSender::Http2(sender)
+        }
+    };
+    Ok((sender, protocol))
+}
 
+fn build_doh_request(
+    url: &reqwest::Url,
+    protocol: DohHttpProtocol,
+    query: &[u8],
+) -> Result<Request<Full<Bytes>>> {
+    let host = url.host_str().context("DoH URL has no host")?;
+    let port = url.port_or_known_default().context("DoH URL has no port")?;
     let path = match url.query() {
         Some(query) => format!("{}?{query}", url.path()),
         None => url.path().to_string(),
@@ -1366,44 +1454,39 @@ async fn doh_exchange_over_stream(
         DohHttpProtocol::Http1 => path,
         DohHttpProtocol::Http2 => url.as_str().to_string(),
     };
-    let request = Request::post(uri)
+    Request::post(uri)
         .header(hyper::header::HOST, host_header)
         .header(hyper::header::CONTENT_TYPE, "application/dns-message")
         .header(hyper::header::ACCEPT, "application/dns-message")
         .body(Full::new(Bytes::copy_from_slice(query)))
-        .context("build DoH request")?;
-    let response = match protocol {
-        DohHttpProtocol::Http1 => {
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                    .await
-                    .context("start DoH HTTP/1.1 connection")?;
-            tokio::spawn(async move {
-                if let Err(error) = connection.await {
-                    debug!(%error, "DoH HTTP/1.1 connection ended with an error");
-                }
-            });
-            sender
+        .context("build DoH request")
+}
+
+/// Sends one request and hands the (still usable) sender back to the caller
+/// so pooled connections can be returned after a successful round trip.
+async fn send_doh_request(
+    sender: DohSender,
+    request: Request<Full<Bytes>>,
+) -> Result<(DohSender, hyper::Response<hyper::body::Incoming>)> {
+    match sender {
+        DohSender::Http1(mut sender) => {
+            let response = sender
                 .send_request(request)
                 .await
-                .context("send DoH HTTP/1.1 request")?
+                .context("send DoH HTTP/1.1 request")?;
+            Ok((DohSender::Http1(sender), response))
         }
-        DohHttpProtocol::Http2 => {
-            let (mut sender, connection) =
-                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-                    .await
-                    .context("start DoH HTTP/2 connection")?;
-            tokio::spawn(async move {
-                if let Err(error) = connection.await {
-                    debug!(%error, "DoH HTTP/2 connection ended with an error");
-                }
-            });
-            sender
+        DohSender::Http2(mut sender) => {
+            let response = sender
                 .send_request(request)
                 .await
-                .context("send DoH HTTP/2 request")?
+                .context("send DoH HTTP/2 request")?;
+            Ok((DohSender::Http2(sender), response))
         }
-    };
+    }
+}
+
+async fn parse_doh_body(response: hyper::Response<hyper::body::Incoming>) -> Result<Vec<u8>> {
     if !response.status().is_success() {
         bail!("DoH status {}", response.status());
     }
@@ -1421,10 +1504,33 @@ async fn doh_exchange_over_stream(
     Ok(bytes)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DohHttpProtocol {
     Http1,
     Http2,
+}
+
+/// Reusable DoH request sender for one pooled connection.
+enum DohSender {
+    Http1(hyper::client::conn::http1::SendRequest<Full<Bytes>>),
+    Http2(hyper::client::conn::http2::SendRequest<Full<Bytes>>),
+}
+
+impl DohSender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Http1(sender) => sender.is_closed(),
+            Self::Http2(sender) => sender.is_closed(),
+        }
+    }
+
+    /// h2 senders multiplex, so one pooled entry serves concurrent queries.
+    fn protocol(&self) -> DohHttpProtocol {
+        match self {
+            Self::Http1(_) => DohHttpProtocol::Http1,
+            Self::Http2(_) => DohHttpProtocol::Http2,
+        }
+    }
 }
 
 async fn wrap_doh_tls(
@@ -1464,10 +1570,6 @@ fn format_http_host(host: &str, port: u16, scheme: &str) -> String {
     } else {
         format!("{host}:{port}")
     }
-}
-
-async fn dot_exchange_owned(mut stream: AnyStream, query: &[u8]) -> Result<Vec<u8>> {
-    dot_exchange(&mut stream, query).await
 }
 
 type DotStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
@@ -1519,6 +1621,59 @@ impl DotPool {
         if list.len() < DOT_POOL_MAX_PER_KEY {
             list.push(DotConn {
                 tls,
+                last_used: Instant::now(),
+            });
+        }
+    }
+}
+
+/// Pooled encrypted-DNS connections dialed through the outbound policy.
+/// Without this every cache miss would pay proxy dial + TLS + HTTP
+/// handshake costs again.
+enum OutboundDnsConn {
+    Dot(AnyStream),
+    Doh(DohSender),
+}
+
+struct PooledOutboundDnsConn {
+    conn: OutboundDnsConn,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct OutboundDnsConnPool {
+    connections: std::sync::Mutex<HashMap<String, Vec<PooledOutboundDnsConn>>>,
+}
+
+impl OutboundDnsConnPool {
+    fn take(&self, key: &str) -> Option<OutboundDnsConn> {
+        let mut pool = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let list = pool.get_mut(key)?;
+        while let Some(entry) = list.pop() {
+            if entry.last_used.elapsed() < DOT_IDLE_MAX {
+                return Some(entry.conn);
+            }
+        }
+        pool.remove(key);
+        None
+    }
+
+    fn put(&self, key: String, conn: OutboundDnsConn) {
+        let mut pool = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.retain(|_, list| {
+            list.retain(|entry| entry.last_used.elapsed() < DOT_IDLE_MAX);
+            !list.is_empty()
+        });
+        let list = pool.entry(key).or_default();
+        if list.len() < DOT_POOL_MAX_PER_KEY {
+            list.push(PooledOutboundDnsConn {
+                conn,
                 last_used: Instant::now(),
             });
         }
@@ -2708,6 +2863,9 @@ mod tests {
             vec!["203.0.113.19".parse::<IpAddr>().unwrap()]
         );
         assert_eq!(bootstrap_task.await.unwrap(), "doh.test");
+        // Dropping the resolver closes the pooled DoH connection, which lets
+        // the server-side connection finish.
+        drop(resolver);
         doh_task.await.unwrap();
     }
 
@@ -2786,6 +2944,9 @@ mod tests {
             vec!["203.0.113.20".parse::<IpAddr>().unwrap()]
         );
         assert_eq!(bootstrap_task.await.unwrap(), "doh.test");
+        // Dropping the resolver closes the pooled DoH connection, which lets
+        // the server-side connection finish.
+        drop(resolver);
         doh_task.await.unwrap();
     }
 
