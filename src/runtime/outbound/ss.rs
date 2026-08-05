@@ -833,6 +833,11 @@ pub struct Ss2022UdpSession {
     psk: Vec<u8>,
     session_id: [u8; 8],
     packet_id: u64,
+    /// Session subkey for the client's own session_id, constant for the
+    /// lifetime of the session.
+    seal_subkey: [u8; 32],
+    /// Separator block cipher keyed with the PSK, reused for every packet.
+    sep_cipher: AesEcb,
 }
 
 impl Ss2022UdpSession {
@@ -843,11 +848,15 @@ impl Ss2022UdpSession {
         let psk = decode_ss2022_psk(password, method.key_len())?;
         let mut session_id = [0u8; 8];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut session_id);
+        let seal_subkey = blake3_session_subkey(&psk, &session_id);
+        let sep_cipher = AesEcb::new(&psk)?;
         Ok(Self {
             method,
             psk,
             session_id,
             packet_id: 0,
+            seal_subkey,
+            sep_cipher,
         })
     }
 
@@ -877,7 +886,7 @@ impl Ss2022UdpSession {
         let mut sep = [0u8; 16];
         sep[..8].copy_from_slice(&self.session_id);
         sep[8..].copy_from_slice(&self.packet_id.to_be_bytes());
-        let enc_sep = aes_ecb_encrypt(&self.psk, &sep)?;
+        let enc_sep = self.sep_cipher.encrypt_block(&sep);
 
         let mut body = Vec::with_capacity(32 + payload.len());
         body.push(0u8); // client
@@ -886,8 +895,7 @@ impl Ss2022UdpSession {
         body.extend_from_slice(&encode_addr(host, port)?);
         body.extend_from_slice(payload);
 
-        let subkey = blake3_session_subkey(&self.psk, &self.session_id);
-        let key = &subkey[..self.method.key_len()];
+        let key = &self.seal_subkey[..self.method.key_len()];
         let nonce = &sep[4..16];
         let ct = aead_seal_12(self.method, key, nonce, &body)?;
         self.packet_id = self.packet_id.wrapping_add(1);
@@ -904,7 +912,7 @@ impl Ss2022UdpSession {
         }
         let mut enc_sep = [0u8; 16];
         enc_sep.copy_from_slice(&packet[..16]);
-        let sep = aes_ecb_decrypt(&self.psk, &enc_sep)?;
+        let sep = self.sep_cipher.decrypt_block(&enc_sep);
         let server_sid = &sep[..8];
         let subkey = blake3_session_subkey(&self.psk, server_sid);
         let key = &subkey[..self.method.key_len()];
@@ -992,40 +1000,45 @@ impl Ss2022UdpSession {
     }
 }
 
-fn aes_ecb_encrypt(key: &[u8], block: &[u8; 16]) -> Result<[u8; 16]> {
-    use aes::cipher::{BlockEncrypt, KeyInit};
-    use aes::{Aes128, Aes256};
-    let mut out = *block;
-    match key.len() {
-        16 => {
-            let c = Aes128::new_from_slice(key).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt_block((&mut out).into());
-        }
-        32 => {
-            let c = Aes256::new_from_slice(key).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt_block((&mut out).into());
-        }
-        _ => bail!("aes key len"),
-    }
-    Ok(out)
+/// AES-ECB block cipher keyed once per session for the SS2022 separator.
+enum AesEcb {
+    Aes128(Box<aes::Aes128>),
+    Aes256(Box<aes::Aes256>),
 }
 
-fn aes_ecb_decrypt(key: &[u8], block: &[u8; 16]) -> Result<[u8; 16]> {
-    use aes::cipher::{BlockDecrypt, KeyInit};
-    use aes::{Aes128, Aes256};
-    let mut out = *block;
-    match key.len() {
-        16 => {
-            let c = Aes128::new_from_slice(key).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt_block((&mut out).into());
+impl AesEcb {
+    fn new(key: &[u8]) -> Result<Self> {
+        use aes::cipher::KeyInit;
+        match key.len() {
+            16 => Ok(Self::Aes128(Box::new(
+                aes::Aes128::new_from_slice(key).map_err(|e| anyhow::anyhow!("{e}"))?,
+            ))),
+            32 => Ok(Self::Aes256(Box::new(
+                aes::Aes256::new_from_slice(key).map_err(|e| anyhow::anyhow!("{e}"))?,
+            ))),
+            _ => bail!("aes key len"),
         }
-        32 => {
-            let c = Aes256::new_from_slice(key).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt_block((&mut out).into());
-        }
-        _ => bail!("aes key len"),
     }
-    Ok(out)
+
+    fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+        use aes::cipher::BlockEncrypt;
+        let mut out = *block;
+        match self {
+            Self::Aes128(c) => c.encrypt_block((&mut out).into()),
+            Self::Aes256(c) => c.encrypt_block((&mut out).into()),
+        }
+        out
+    }
+
+    fn decrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+        use aes::cipher::BlockDecrypt;
+        let mut out = *block;
+        match self {
+            Self::Aes128(c) => c.decrypt_block((&mut out).into()),
+            Self::Aes256(c) => c.decrypt_block((&mut out).into()),
+        }
+        out
+    }
 }
 
 fn aead_seal_12(method: SsMethod, key: &[u8], nonce12: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
@@ -1062,107 +1075,112 @@ fn aead_open_12(method: SsMethod, key: &[u8], nonce12: &[u8], ct: &[u8]) -> Resu
     }
 }
 
-/// AEAD-2017 UDP: salt || AEAD(addr||payload) with zero nonce.
-pub fn seal_aead2017_udp(
+/// AEAD-2017 UDP crypto session. The password-derived master key is
+/// computed once at session setup; each packet still gets a fresh salt
+/// and per-salt subkey, as the protocol requires.
+pub struct SsAead2017Udp {
     method: SsMethod,
-    password: &str,
-    host: &str,
-    port: u16,
-    payload: &[u8],
-) -> Result<Vec<u8>> {
-    use aes_gcm::aead::{Aead, KeyInit};
-    let key_len = method.key_len();
-    let salt_len = method.salt_len();
-    let master = evp_bytes_to_key(password.as_bytes(), key_len);
-    let mut salt = vec![0u8; salt_len];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
-    let subkey = hkdf_sha1_ss(&master, &salt, key_len)?;
-    let mut plain = encode_addr(host, port)?;
-    plain.extend_from_slice(payload);
-    let nonce = [0u8; 12];
-    let ct = match method {
-        SsMethod::Aes128Gcm => {
-            let c =
-                aes_gcm::Aes128Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice())
-                .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-        }
-        SsMethod::Aes256Gcm => {
-            let c =
-                aes_gcm::Aes256Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice())
-                .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-        }
-        SsMethod::Chacha20IetfPoly1305 => {
-            let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&subkey)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt(
-                chacha20poly1305::Nonce::from_slice(&nonce),
-                plain.as_slice(),
-            )
-            .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-        }
-        SsMethod::XChacha20IetfPoly1305 => {
-            let c = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&subkey)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt(
-                chacha20poly1305::XNonce::from_slice(&[0u8; 24]),
-                plain.as_slice(),
-            )
-            .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-        }
-        _ => bail!("ss aead2017 method"),
-    };
-    let mut packet = salt;
-    packet.extend_from_slice(&ct);
-    Ok(packet)
+    master: Vec<u8>,
 }
 
-pub fn open_aead2017_udp(
-    method: SsMethod,
-    password: &str,
-    packet: &[u8],
-) -> Result<(String, u16, Vec<u8>)> {
-    use aes_gcm::aead::{Aead, KeyInit};
-    let key_len = method.key_len();
-    let salt_len = method.salt_len();
-    if packet.len() < salt_len + TAG_LEN {
-        bail!("ss udp short");
+impl SsAead2017Udp {
+    pub fn new(method: SsMethod, password: &str) -> Self {
+        Self {
+            method,
+            master: evp_bytes_to_key(password.as_bytes(), method.key_len()),
+        }
     }
-    let master = evp_bytes_to_key(password.as_bytes(), key_len);
-    let salt = &packet[..salt_len];
-    let ct = &packet[salt_len..];
-    let subkey = hkdf_sha1_ss(&master, salt, key_len)?;
-    let nonce = [0u8; 12];
-    let plain = match method {
-        SsMethod::Aes128Gcm => {
-            let c =
-                aes_gcm::Aes128Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt(aes_gcm::Nonce::from_slice(&nonce), ct)
-                .map_err(|_| anyhow::anyhow!("ss udp open"))?
+
+    /// AEAD-2017 UDP: salt || AEAD(addr||payload) with zero nonce.
+    pub fn seal(&self, host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
+        use aes_gcm::aead::{Aead, KeyInit};
+        let key_len = self.method.key_len();
+        let salt_len = self.method.salt_len();
+        let mut salt = vec![0u8; salt_len];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+        let subkey = hkdf_sha1_ss(&self.master, &salt, key_len)?;
+        let mut plain = encode_addr(host, port)?;
+        plain.extend_from_slice(payload);
+        let nonce = [0u8; 12];
+        let ct = match self.method {
+            SsMethod::Aes128Gcm => {
+                let c = aes_gcm::Aes128Gcm::new_from_slice(&subkey)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice())
+                    .map_err(|_| anyhow::anyhow!("ss udp seal"))?
+            }
+            SsMethod::Aes256Gcm => {
+                let c = aes_gcm::Aes256Gcm::new_from_slice(&subkey)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice())
+                    .map_err(|_| anyhow::anyhow!("ss udp seal"))?
+            }
+            SsMethod::Chacha20IetfPoly1305 => {
+                let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&subkey)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.encrypt(
+                    chacha20poly1305::Nonce::from_slice(&nonce),
+                    plain.as_slice(),
+                )
+                .map_err(|_| anyhow::anyhow!("ss udp seal"))?
+            }
+            SsMethod::XChacha20IetfPoly1305 => {
+                let c = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&subkey)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.encrypt(
+                    chacha20poly1305::XNonce::from_slice(&[0u8; 24]),
+                    plain.as_slice(),
+                )
+                .map_err(|_| anyhow::anyhow!("ss udp seal"))?
+            }
+            _ => bail!("ss aead2017 method"),
+        };
+        let mut packet = salt;
+        packet.extend_from_slice(&ct);
+        Ok(packet)
+    }
+
+    pub fn open(&self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
+        use aes_gcm::aead::{Aead, KeyInit};
+        let key_len = self.method.key_len();
+        let salt_len = self.method.salt_len();
+        if packet.len() < salt_len + TAG_LEN {
+            bail!("ss udp short");
         }
-        SsMethod::Aes256Gcm => {
-            let c =
-                aes_gcm::Aes256Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt(aes_gcm::Nonce::from_slice(&nonce), ct)
-                .map_err(|_| anyhow::anyhow!("ss udp open"))?
-        }
-        SsMethod::Chacha20IetfPoly1305 => {
-            let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&subkey)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt(chacha20poly1305::Nonce::from_slice(&nonce), ct)
-                .map_err(|_| anyhow::anyhow!("ss udp open"))?
-        }
-        SsMethod::XChacha20IetfPoly1305 => {
-            let c = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&subkey)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt(chacha20poly1305::XNonce::from_slice(&[0u8; 24]), ct)
-                .map_err(|_| anyhow::anyhow!("ss udp open"))?
-        }
-        _ => bail!("ss aead2017 method"),
-    };
-    let (host, port, n) = parse_addr(&plain)?;
-    Ok((host, port, plain[n..].to_vec()))
+        let salt = &packet[..salt_len];
+        let ct = &packet[salt_len..];
+        let subkey = hkdf_sha1_ss(&self.master, salt, key_len)?;
+        let nonce = [0u8; 12];
+        let plain = match self.method {
+            SsMethod::Aes128Gcm => {
+                let c = aes_gcm::Aes128Gcm::new_from_slice(&subkey)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.decrypt(aes_gcm::Nonce::from_slice(&nonce), ct)
+                    .map_err(|_| anyhow::anyhow!("ss udp open"))?
+            }
+            SsMethod::Aes256Gcm => {
+                let c = aes_gcm::Aes256Gcm::new_from_slice(&subkey)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.decrypt(aes_gcm::Nonce::from_slice(&nonce), ct)
+                    .map_err(|_| anyhow::anyhow!("ss udp open"))?
+            }
+            SsMethod::Chacha20IetfPoly1305 => {
+                let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&subkey)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.decrypt(chacha20poly1305::Nonce::from_slice(&nonce), ct)
+                    .map_err(|_| anyhow::anyhow!("ss udp open"))?
+            }
+            SsMethod::XChacha20IetfPoly1305 => {
+                let c = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&subkey)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.decrypt(chacha20poly1305::XNonce::from_slice(&[0u8; 24]), ct)
+                    .map_err(|_| anyhow::anyhow!("ss udp open"))?
+            }
+            _ => bail!("ss aead2017 method"),
+        };
+        let (host, port, n) = parse_addr(&plain)?;
+        Ok((host, port, plain[n..].to_vec()))
+    }
 }
 
 #[cfg(test)]
@@ -1326,8 +1344,9 @@ mod tests {
         assert_eq!(out, plain);
 
         // 2017 UDP path
-        let wire = seal_aead2017_udp(method, "secret", "8.8.8.8", 53, b"dns").unwrap();
-        let (h, p, data) = open_aead2017_udp(method, "secret", &wire).unwrap();
+        let udp = SsAead2017Udp::new(method, "secret");
+        let wire = udp.seal("8.8.8.8", 53, b"dns").unwrap();
+        let (h, p, data) = udp.open(&wire).unwrap();
         assert_eq!(h, "8.8.8.8");
         assert_eq!(p, 53);
         assert_eq!(data, b"dns");
@@ -1360,8 +1379,9 @@ mod tests {
     fn aead2017_udp_roundtrip_local() {
         let method = SsMethod::Aes128Gcm;
         let pw = "secret";
-        let wire = seal_aead2017_udp(method, pw, "8.8.8.8", 53, b"hi").unwrap();
-        let (h, p, data) = open_aead2017_udp(method, pw, &wire).unwrap();
+        let udp = SsAead2017Udp::new(method, pw);
+        let wire = udp.seal("8.8.8.8", 53, b"hi").unwrap();
+        let (h, p, data) = udp.open(&wire).unwrap();
         assert_eq!(h, "8.8.8.8");
         assert_eq!(p, 53);
         assert_eq!(data, b"hi");
@@ -1456,22 +1476,19 @@ pub mod bench {
         total
     }
 
+    fn udp_crypto_2017() -> &'static SsAead2017Udp {
+        static CRYPTO: std::sync::OnceLock<SsAead2017Udp> = std::sync::OnceLock::new();
+        CRYPTO.get_or_init(|| SsAead2017Udp::new(SsMethod::Aes128Gcm, "mock-pass"))
+    }
+
     pub fn udp_seal_2017(payload: &[u8]) -> Vec<u8> {
-        seal_aead2017_udp(
-            SsMethod::Aes128Gcm,
-            "mock-pass",
-            "203.0.113.10",
-            8388,
-            payload,
-        )
-        .unwrap()
+        udp_crypto_2017()
+            .seal("203.0.113.10", 8388, payload)
+            .unwrap()
     }
 
     pub fn udp_open_2017(packet: &[u8]) -> usize {
-        open_aead2017_udp(SsMethod::Aes128Gcm, "mock-pass", packet)
-            .unwrap()
-            .2
-            .len()
+        udp_crypto_2017().open(packet).unwrap().2.len()
     }
 
     pub fn ss2022_udp_session() -> Ss2022UdpSession {

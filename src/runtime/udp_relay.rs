@@ -12,7 +12,7 @@ use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
 use crate::runtime::outbound::hysteria2::{Hy2Config, Hy2UdpConn};
-use crate::runtime::outbound::ss::{self, Ss2022UdpSession, SsMethod};
+use crate::runtime::outbound::ss::{Ss2022UdpSession, SsAead2017Udp, SsMethod};
 use crate::runtime::outbound::tuic::{TuicConfig, TuicUdpConn};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::policy::LeafPolicy;
@@ -2227,6 +2227,38 @@ async fn recv_optional_udp(
     }
 }
 
+/// Per-destination Shadowsocks UDP crypto, keyed once per session.
+enum SsUdpCrypto {
+    Ss2022(Box<Ss2022UdpSession>),
+    Aead2017(SsAead2017Udp),
+}
+
+impl SsUdpCrypto {
+    fn new(method: SsMethod, password: &str) -> Result<Self> {
+        if method.is_2022() {
+            Ok(Self::Ss2022(Box::new(Ss2022UdpSession::new(
+                method, password,
+            )?)))
+        } else {
+            Ok(Self::Aead2017(SsAead2017Udp::new(method, password)))
+        }
+    }
+
+    fn seal(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::Ss2022(session) => session.seal(host, port, payload),
+            Self::Aead2017(crypto) => crypto.seal(host, port, payload),
+        }
+    }
+
+    fn open(&self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
+        match self {
+            Self::Ss2022(session) => session.open(packet),
+            Self::Aead2017(crypto) => crypto.open(packet),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_ss(
     reply_sink: UdpReplySink,
@@ -2254,33 +2286,20 @@ async fn session_ss(
 
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     let dest = format!("{server}:{sport}");
-    let mut ss2022 = if method.is_2022() {
-        Some(Ss2022UdpSession::new(method, password)?)
-    } else {
-        None
-    };
+    let mut crypto = SsUdpCrypto::new(method, password)?;
     let mut buf = vec![0u8; 65535];
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
-                let packet = if let Some(s) = ss2022.as_mut() {
-                    s.seal(&host, port, &payload)?
-                } else {
-                    ss::seal_aead2017_udp(method, password, &host, port, &payload)?
-                };
+                let packet = crypto.seal(&host, port, &payload)?;
                 if let Err(e) = sock.send_to(&packet, &dest).await {
                     debug!(error = %e, "ss udp send");
                 }
             }
             r = sock.recv_from(&mut buf) => {
                 let (n, _) = r?;
-                let parsed = if let Some(s) = ss2022.as_ref() {
-                    s.open(&buf[..n])
-                } else {
-                    ss::open_aead2017_udp(method, password, &buf[..n])
-                };
-                match parsed {
+                match crypto.open(&buf[..n]) {
                     Ok((h, p, data)) => {
                         reply_sink.send(&h, p, &data).await?;
                     }
@@ -2306,32 +2325,19 @@ async fn session_ss_over_policy(
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let mut ss2022 = if method.is_2022() {
-        Some(Ss2022UdpSession::new(method, password)?)
-    } else {
-        None
-    };
+    let mut crypto = SsUdpCrypto::new(method, password)?;
     loop {
         tokio::select! {
             message = rx.recv() => {
                 let Some((host, port, payload)) = message else { break; };
-                let packet = if let Some(session) = ss2022.as_mut() {
-                    session.seal(&host, port, &payload)?
-                } else {
-                    ss::seal_aead2017_udp(method, password, &host, port, &payload)?
-                };
+                let packet = crypto.seal(&host, port, &payload)?;
                 underlying
                     .send(server.to_string(), sport, packet)
                     .await?;
             }
             reply = underlying.recv() => {
                 let (_host, _port, packet) = reply?;
-                let parsed = if let Some(session) = ss2022.as_ref() {
-                    session.open(&packet)
-                } else {
-                    ss::open_aead2017_udp(method, password, &packet)
-                };
-                match parsed {
+                match crypto.open(&packet) {
                     Ok((host, port, data)) => {
                         reply_sink.send(&host, port, &data).await?;
                     }
@@ -3034,25 +3040,23 @@ RootGroup = select, mixedcase
         let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
         let port = server.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
+            let crypto = SsAead2017Udp::new(SsMethod::Aes128Gcm, "test-password");
             let mut packet = [0u8; 65_535];
             let (length, client) = server.recv_from(&mut packet).await.unwrap();
-            let (host, port, payload) =
-                ss::open_aead2017_udp(SsMethod::Aes128Gcm, "test-password", &packet[..length])
-                    .unwrap();
+            let (host, port, payload) = crypto.open(&packet[..length]).unwrap();
             let upstream = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
             upstream
                 .send_to(&payload, (host.as_str(), port))
                 .await
                 .unwrap();
             let (reply_length, source) = upstream.recv_from(&mut packet).await.unwrap();
-            let response = ss::seal_aead2017_udp(
-                SsMethod::Aes128Gcm,
-                "test-password",
-                &source.ip().to_string(),
-                source.port(),
-                &packet[..reply_length],
-            )
-            .unwrap();
+            let response = crypto
+                .seal(
+                    &source.ip().to_string(),
+                    source.port(),
+                    &packet[..reply_length],
+                )
+                .unwrap();
             server.send_to(&response, client).await.unwrap();
         });
         (port, task)
@@ -4036,18 +4040,15 @@ Adaptive = smart, A, B
         let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
         let server_port = server.local_addr().unwrap().port();
         let server_task = tokio::spawn(async move {
+            let crypto = SsAead2017Udp::new(SsMethod::Aes128Gcm, "test-password");
             let mut buffer = [0u8; 2048];
             let (length, peer) = server.recv_from(&mut buffer).await.unwrap();
-            let (host, port, payload) =
-                ss::open_aead2017_udp(SsMethod::Aes128Gcm, "test-password", &buffer[..length])
-                    .unwrap();
+            let (host, port, payload) = crypto.open(&buffer[..length]).unwrap();
             assert_eq!(
                 (host.as_str(), port, payload.as_slice()),
                 ("origin.test", 53, b"ping".as_slice())
             );
-            let response =
-                ss::seal_aead2017_udp(SsMethod::Aes128Gcm, "test-password", &host, port, &payload)
-                    .unwrap();
+            let response = crypto.seal(&host, port, &payload).unwrap();
             server.send_to(&response, peer).await.unwrap();
         });
         let engine = engine_from_profile(&format!(
@@ -4124,8 +4125,8 @@ Outer = ss, localhost, 1, encrypt-method=aes-128-gcm, password=test-password, ud
                 .await
                 .expect("proxy endpoint was resolved with the destination resolver")
                 .unwrap();
-        let (host, port, payload) =
-            ss::open_aead2017_udp(SsMethod::Aes128Gcm, "test-password", &buffer[..length]).unwrap();
+        let crypto = SsAead2017Udp::new(SsMethod::Aes128Gcm, "test-password");
+        let (host, port, payload) = crypto.open(&buffer[..length]).unwrap();
         assert_eq!(
             (host.as_str(), port, payload.as_slice()),
             ("origin.test", 53, b"ping".as_slice())
