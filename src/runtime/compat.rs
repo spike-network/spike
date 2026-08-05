@@ -335,9 +335,9 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
 const GROUP_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("include-all-proxies", CapabilityStatus::Active),
     registered("include-other-group", CapabilityStatus::Active),
-    registered("policy-regex-filter", CapabilityStatus::Partial),
+    registered("policy-regex-filter", CapabilityStatus::Active),
     registered("policy-path", CapabilityStatus::Partial),
-    registered("policy-path-regex-filter", CapabilityStatus::Partial),
+    registered("policy-path-regex-filter", CapabilityStatus::Active),
     registered("external-policy-modifier", CapabilityStatus::Active),
     registered("external-policy-name-prefix", CapabilityStatus::Active),
     registered("update-interval", CapabilityStatus::Active),
@@ -1645,8 +1645,8 @@ fn group_parameter_classification(
         }
         "policy-path-regex-filter" => provider_parameter_classification(
             group,
-            CapabilityStatus::Partial,
-            "provider filter uses the documented simplified matching subset",
+            CapabilityStatus::Active,
+            "provider filter uses NSRegularExpression-compatible matching",
         ),
         "external-policy-modifier" | "external-policy-name-prefix" => {
             provider_parameter_classification(
@@ -1927,7 +1927,7 @@ enabled = true
             &findings,
             CapabilityCategory::GroupParameter,
             "policy-regex-filter",
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
         );
         assert_finding_status(
             &findings,
@@ -2186,7 +2186,7 @@ enabled = true
             CapabilityCategory::GroupParameter,
             "policy-path-regex-filter",
             "Remote",
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
         );
         for parameter in [
             "update-interval",
@@ -2220,14 +2220,14 @@ enabled = true
             CapabilityCategory::GroupParameter,
             "policy-regex-filter",
             "Included",
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
         );
         assert_subject_finding_status(
             &findings,
             CapabilityCategory::GroupParameter,
             "policy-regex-filter",
             "Imported",
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
         );
         assert_subject_finding_status(
             &findings,
@@ -2248,7 +2248,7 @@ enabled = true
             CapabilityCategory::GroupParameter,
             "policy-regex-filter",
             "Shadowed",
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
         );
         assert_subject_finding_status(
             &findings,

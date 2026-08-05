@@ -156,10 +156,14 @@ pub fn apply_external_modifiers(
 
 /// Match a policy name against Surge `policy-regex-filter`.
 ///
-/// Surge uses a PCRE/ICU-style filter. Spike compiles a normalized form with
-/// the `regex` crate (Unicode property support, no look-around). Patterns that
-/// fail to compile fall back to the historical simple subset (`*`, `^…$`,
-/// `A|B`, substring).
+/// Surge Mac applies filters with `NSRegularExpression` (ICU): partial match,
+/// default case-sensitive, look-around and `\x{…}` Unicode escapes supported.
+/// Spike uses `fancy-regex` for the same feature set so common profile filters
+/// (flag classes, negative lookahead, `(?i)`) agree with Surge.
+///
+/// An empty / missing filter matches everything. `*` and `.*` remain explicit
+/// match-all shortcuts. Patterns that fail to compile match nothing (same as a
+/// non-matching filter), rather than silently falling back to substring rules.
 pub fn name_matches_filter(name: &str, filter: Option<&str>) -> bool {
     let Some(pattern) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
@@ -167,45 +171,29 @@ pub fn name_matches_filter(name: &str, filter: Option<&str>) -> bool {
     if pattern == ".*" || pattern == "*" {
         return true;
     }
-    let normalized = normalize_surge_regex(pattern);
-    match regex::Regex::new(&normalized) {
-        Ok(re) => re.is_match(name),
-        Err(_) => simple_match(pattern, name),
-    }
+    let Some(re) = compiled_policy_filter(pattern) else {
+        return false;
+    };
+    re.is_match(name).unwrap_or(false)
 }
 
-/// Surge writes Unicode escapes as `\x{1F1E6}`; Rust's `regex` expects `\u{…}`.
-fn normalize_surge_regex(pattern: &str) -> String {
-    static HEX_ESCAPE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let hex = HEX_ESCAPE.get_or_init(|| {
-        regex::Regex::new(r"\\x\{([0-9A-Fa-f]+)\}").expect("hex escape pattern")
-    });
-    hex.replace_all(pattern, r"\u{$1}").into_owned()
-}
+fn compiled_policy_filter(pattern: &str) -> Option<fancy_regex::Regex> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
 
-fn simple_match(pattern: &str, text: &str) -> bool {
-    if pattern == ".*" || pattern == "*" {
-        return true;
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<fancy_regex::Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = map.get(pattern) {
+        return entry.clone();
     }
-    // alternation A|B|C
-    if pattern.contains('|') {
-        return pattern.split('|').any(|alt| simple_match(alt.trim(), text));
-    }
-    let p = pattern;
-    if let Some(inner) = p.strip_prefix('^').and_then(|s| s.strip_suffix('$')) {
-        return text.eq_ignore_ascii_case(inner);
-    }
-    if let Some(inner) = p.strip_prefix('^') {
-        return text
-            .to_ascii_lowercase()
-            .starts_with(&inner.to_ascii_lowercase());
-    }
-    if let Some(inner) = p.strip_suffix('$') {
-        return text
-            .to_ascii_lowercase()
-            .ends_with(&inner.to_ascii_lowercase());
-    }
-    text.to_ascii_lowercase().contains(&p.to_ascii_lowercase())
+    // ICU/NSRegularExpression accepts `\x{1F1E6}`; fancy-regex/onig-style
+    // engines do too. Keep the pattern byte-identical to the profile string.
+    let compiled = fancy_regex::Regex::new(pattern).ok();
+    map.insert(pattern.to_string(), compiled.clone());
+    compiled
 }
 
 pub(crate) async fn load_policy_path_text_with_policy(
@@ -310,7 +298,7 @@ FINAL,A
     }
 
     #[test]
-    fn policy_regex_filter_supports_surge_unicode_and_classes() {
+    fn policy_regex_filter_matches_nsregular_expression_semantics() {
         // Two regional-indicator codepoints, no parentheses in the name.
         let flag_pair = r"^[\x{1F1E6}-\x{1F1FF}]{2}[^\(\)]+$";
         assert!(name_matches_filter("🇭🇰 Hong Kong 01", Some(flag_pair)));
@@ -328,9 +316,20 @@ FINAL,A
         assert!(!name_matches_filter("🇺🇸 USA Seattle 01", Some(hk)));
         assert!(!name_matches_filter("🇭🇰 Foo (bar)", Some(hk)));
 
-        assert_eq!(
-            normalize_surge_regex(r"[\x{1F1E6}-\x{1F1FF}]"),
-            r"[\u{1F1E6}-\u{1F1FF}]"
-        );
+        // Negative lookahead (common "exclude region flags" filters).
+        let no_flags = r"^(?![^ \n]*(🇭🇰|🇺🇸|🇯🇵|🇸🇬|🇨🇳)).+$";
+        assert!(name_matches_filter("🇩🇪 Germany 01", Some(no_flags)));
+        assert!(!name_matches_filter("🇭🇰 Hong Kong 01", Some(no_flags)));
+
+        // Inline case-folding; default remains case-sensitive.
+        assert!(name_matches_filter("HK Node", Some("(?i)hk")));
+        assert!(!name_matches_filter("HK Node", Some("hk")));
+
+        // Alternation / substring (partial match, not full-string only).
+        assert!(name_matches_filter("香港节点", Some("香港|HK")));
+        assert!(!name_matches_filter("东京", Some("香港|HK")));
+
+        // Invalid pattern matches nothing (no silent substring fallback).
+        assert!(!name_matches_filter("anything", Some("(")));
     }
 }

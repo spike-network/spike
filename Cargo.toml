@@ -106,6 +106,7 @@ maxminddb = "0.24"
 arc-swap = "1"
 notify = "6"
 regex = "1"
+fancy-regex = "0.14"
 if-addrs = "0.13"
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
