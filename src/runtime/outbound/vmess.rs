@@ -387,8 +387,8 @@ async fn dial_vmess_over_cmd(
 
     Ok(AnyStream::new(VmessStream {
         inner: stream,
-        security,
-        req_key,
+        write_aead: VmessAead::new(security, &req_key),
+        read_aead: VmessAead::new(security, &resp_body_key),
         req_iv,
         resp_key: resp_body_key,
         resp_iv: resp_body_iv,
@@ -404,6 +404,7 @@ async fn dial_vmess_over_cmd(
         read_pos: 0,
         read_waker: None,
         write_waker: None,
+        combined_waker_cache: None,
         pending_frame: None,
         write_poison: None,
         read_poison: None,
@@ -463,6 +464,38 @@ struct CombinedIoWake {
     write: Option<std::task::Waker>,
 }
 
+/// Body AEAD built once per stream; the per-frame nonce is the only input
+/// that changes between frames.
+enum VmessAead {
+    Aes(Box<Aes128Gcm>),
+    Chacha(Box<ChaCha20Poly1305>),
+}
+
+impl VmessAead {
+    fn new(security: VmessSecurity, key: &[u8; 16]) -> Self {
+        match security {
+            VmessSecurity::Aes128Gcm => Self::Aes(Box::new(Aes128Gcm::new(key.into()))),
+            VmessSecurity::Chacha20Poly1305 => {
+                Self::Chacha(Box::new(ChaCha20Poly1305::new((&chacha_key(key)).into())))
+            }
+        }
+    }
+
+    fn encrypt(&self, nonce: &[u8; 12], data: &[u8]) -> Result<Vec<u8>, aes_gcm::Error> {
+        match self {
+            Self::Aes(aead) => aead.encrypt(Nonce::from_slice(nonce), data),
+            Self::Chacha(aead) => aead.encrypt(Nonce::from_slice(nonce), data),
+        }
+    }
+
+    fn decrypt(&self, nonce: &[u8; 12], data: &[u8]) -> Result<Vec<u8>, aes_gcm::Error> {
+        match self {
+            Self::Aes(aead) => aead.decrypt(Nonce::from_slice(nonce), data),
+            Self::Chacha(aead) => aead.decrypt(Nonce::from_slice(nonce), data),
+        }
+    }
+}
+
 impl std::task::Wake for CombinedIoWake {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
@@ -490,8 +523,8 @@ enum ShutdownState {
 
 struct VmessStream {
     inner: AnyStream,
-    security: VmessSecurity,
-    req_key: [u8; 16],
+    write_aead: VmessAead,
+    read_aead: VmessAead,
     req_iv: [u8; 16],
     resp_key: [u8; 16],
     resp_iv: [u8; 16],
@@ -505,6 +538,8 @@ struct VmessStream {
     read_pos: usize,
     read_waker: Option<std::task::Waker>,
     write_waker: Option<std::task::Waker>,
+    /// Combined read/write waker, rebuilt only when either side changes.
+    combined_waker_cache: Option<std::task::Waker>,
     pending_frame: Option<PendingFrame>,
     write_poison: Option<StoredIoError>,
     read_poison: Option<StoredIoError>,
@@ -521,19 +556,10 @@ impl VmessStream {
 
     fn encode_frame(&mut self, data: &[u8], kind: PendingFrameKind) -> io::Result<PendingFrame> {
         let nonce = Self::aead_nonce(self.write_count, &self.req_iv);
-        let ct = match self.security {
-            VmessSecurity::Aes128Gcm => {
-                let aead = Aes128Gcm::new_from_slice(&self.req_key).map_err(io::Error::other)?;
-                aead.encrypt(Nonce::from_slice(&nonce), data)
-                    .map_err(|e| io::Error::other(format!("vmess seal: {e}")))?
-            }
-            VmessSecurity::Chacha20Poly1305 => {
-                let key32 = chacha_key(&self.req_key);
-                let aead = ChaCha20Poly1305::new_from_slice(&key32).map_err(io::Error::other)?;
-                aead.encrypt(Nonce::from_slice(&nonce), data)
-                    .map_err(|e| io::Error::other(format!("vmess seal: {e}")))?
-            }
-        };
+        let ct = self
+            .write_aead
+            .encrypt(&nonce, data)
+            .map_err(|e| io::Error::other(format!("vmess seal: {e}")))?;
         self.write_count = self.write_count.wrapping_add(1);
         let mut wire = Vec::with_capacity(2 + ct.len());
         wire.extend_from_slice(&(ct.len() as u16).to_be_bytes());
@@ -552,6 +578,7 @@ impl VmessStream {
             .is_none_or(|current| !current.will_wake(waker))
         {
             self.read_waker = Some(waker.clone());
+            self.combined_waker_cache = None;
         }
     }
 
@@ -562,24 +589,32 @@ impl VmessStream {
             .is_none_or(|current| !current.will_wake(waker))
         {
             self.write_waker = Some(waker.clone());
+            self.combined_waker_cache = None;
         }
     }
 
-    fn combined_waker(&self) -> std::task::Waker {
-        std::task::Waker::from(Arc::new(CombinedIoWake {
+    fn combined_waker(&mut self) -> std::task::Waker {
+        if let Some(waker) = &self.combined_waker_cache {
+            return waker.clone();
+        }
+        let waker = std::task::Waker::from(Arc::new(CombinedIoWake {
             read: self.read_waker.clone(),
             write: self.write_waker.clone(),
-        }))
+        }));
+        self.combined_waker_cache = Some(waker.clone());
+        waker
     }
 
     fn wake_read(&mut self) {
         if let Some(waker) = self.read_waker.take() {
+            self.combined_waker_cache = None;
             waker.wake();
         }
     }
 
     fn wake_write(&mut self) {
         if let Some(waker) = self.write_waker.take() {
+            self.combined_waker_cache = None;
             waker.wake();
         }
     }
@@ -763,21 +798,10 @@ impl VmessStream {
                         Poll::Ready(Ok(())) if *filled < buf.len() => {}
                         Poll::Ready(Ok(())) => {
                             let nonce = Self::aead_nonce(self.read_count, &self.resp_iv);
-                            let pt = match self.security {
-                                VmessSecurity::Aes128Gcm => {
-                                    let aead = Aes128Gcm::new_from_slice(&self.resp_key)
-                                        .map_err(|e| io::Error::other(format!("{e}")))?;
-                                    aead.decrypt(Nonce::from_slice(&nonce), buf.as_ref())
-                                        .map_err(|e| io::Error::other(format!("vmess open: {e}")))?
-                                }
-                                VmessSecurity::Chacha20Poly1305 => {
-                                    let key32 = chacha_key(&self.resp_key);
-                                    let aead = ChaCha20Poly1305::new_from_slice(&key32)
-                                        .map_err(|e| io::Error::other(format!("{e}")))?;
-                                    aead.decrypt(Nonce::from_slice(&nonce), buf.as_ref())
-                                        .map_err(|e| io::Error::other(format!("vmess open: {e}")))?
-                                }
-                            };
+                            let pt = self
+                                .read_aead
+                                .decrypt(&nonce, buf.as_ref())
+                                .map_err(|e| io::Error::other(format!("vmess open: {e}")))?;
                             self.read_count = self.read_count.wrapping_add(1);
                             self.read_state = if pt.is_empty() {
                                 ReadState::Eof
@@ -1330,8 +1354,8 @@ mod tests {
         (
             VmessStream {
                 inner: AnyStream::new(inner),
-                security: VmessSecurity::Aes128Gcm,
-                req_key: [0x11; 16],
+                write_aead: VmessAead::new(VmessSecurity::Aes128Gcm, &[0x11; 16]),
+                read_aead: VmessAead::new(VmessSecurity::Aes128Gcm, &[0x33; 16]),
                 req_iv: [0x22; 16],
                 resp_key: [0x33; 16],
                 resp_iv: [0x44; 16],
@@ -1344,6 +1368,7 @@ mod tests {
                 read_pos: 0,
                 read_waker: None,
                 write_waker: None,
+                combined_waker_cache: None,
                 pending_frame: None,
                 write_poison: None,
                 read_poison: None,
@@ -2099,8 +2124,8 @@ pub mod bench {
                 data: inner_data,
                 pos: 0,
             }),
-            security: VmessSecurity::Aes128Gcm,
-            req_key: [0x11; 16],
+            write_aead: VmessAead::new(VmessSecurity::Aes128Gcm, &[0x11; 16]),
+            read_aead: VmessAead::new(VmessSecurity::Aes128Gcm, &RESP_KEY),
             req_iv: [0x22; 16],
             resp_key: RESP_KEY,
             resp_iv: RESP_IV,
@@ -2113,6 +2138,7 @@ pub mod bench {
             read_pos: 0,
             read_waker: None,
             write_waker: None,
+            combined_waker_cache: None,
             pending_frame: None,
             write_poison: None,
             read_poison: None,
