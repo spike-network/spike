@@ -619,6 +619,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     tracing::error_span!(
                         "data_plane",
                         connection = 0_u64,
+                        host = "",
                         chain = "",
                         rule = "unmatched"
                     )
@@ -923,6 +924,7 @@ fn track_connection(
     let span = tracing::error_span!(
         "data_plane",
         connection = tracing::field::Empty,
+        host = tracing::field::Empty,
         chain = tracing::field::Empty,
         rule = tracing::field::Empty
     );
@@ -1003,6 +1005,7 @@ fn track_tun_connection(
     let span = tracing::error_span!(
         "data_plane",
         connection = tracing::field::Empty,
+        host = tracing::field::Empty,
         chain = tracing::field::Empty,
         rule = tracing::field::Empty
     );
@@ -1057,6 +1060,7 @@ fn track_tproxy_connection(
     let span = tracing::error_span!(
         "data_plane",
         connection = tracing::field::Empty,
+        host = tracing::field::Empty,
         chain = tracing::field::Empty,
         rule = tracing::field::Empty
     );

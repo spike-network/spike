@@ -99,6 +99,7 @@ pub(crate) async fn record_data_plane_route(
     };
     let span = tracing::Span::current();
     span.record("connection", connection);
+    span.record("host", tracing::field::display(target_host));
     span.record("rule", tracing::field::display(route.rule.as_str()));
     span.record("chain", tracing::field::display(chain.as_str()));
 }
@@ -107,7 +108,7 @@ pub(crate) fn log_outbound_connected(stream: &AnyStream) {
     // Prefer the span `chain` recorded at rule-match time. Re-recording the
     // same field makes the text formatter emit duplicate keys.
     let _ = stream.outbound_route();
-    tracing::info!("outbound connected");
+    tracing::debug!("outbound connected");
 }
 
 /// Build meta from peer + destination.

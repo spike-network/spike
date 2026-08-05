@@ -262,13 +262,17 @@ fn json_logs_are_parseable_contextual_and_redacted() {
     assert!(span["connection"].as_u64().unwrap() > 0);
     assert_eq!(span["chain"], "ROUTE -> DIRECT");
     assert_eq!(span["rule"], "FINAL#0");
+    assert!(
+        span["host"].as_str().is_some_and(|host| !host.is_empty()),
+        "missing host in {request}"
+    );
 
     for event in &events {
         let Some(span) = event["span"].as_object() else {
             continue;
         };
         if span.get("name") == Some(&Value::String("data_plane".into())) {
-            for field in ["connection", "chain", "rule"] {
+            for field in ["connection", "host", "chain", "rule"] {
                 assert!(span.contains_key(field), "missing {field} in {event}");
             }
             for field in ["group", "policy", "policy_name", "policy_chain"] {
@@ -320,7 +324,8 @@ fn text_logs_keep_one_chain_field_on_relay_events() {
 #[test]
 fn text_logs_render_unicode_and_report_the_route_chain() {
     let origin = OriginServer::start();
-    let runtime = LoggedRuntime::start_with_group(None, "info", "▶️ YouTube");
+    // "outbound connected" is debug-level; use verbose to capture it.
+    let runtime = LoggedRuntime::start_with_group(None, "verbose", "▶️ YouTube");
     runtime.connect_request(origin.address);
     origin.finish();
     let logs = runtime.finish();
@@ -351,7 +356,7 @@ fn warning_only_json_logs_keep_pre_route_context_fields() {
         .expect("missing invalid request warning");
     let span = warning["span"].as_object().expect("missing current span");
     assert_eq!(span["name"], "data_plane");
-    for field in ["connection", "chain", "rule"] {
+    for field in ["connection", "host", "chain", "rule"] {
         assert!(!span.contains_key(field), "unexpected {field} in {warning}");
     }
 }
