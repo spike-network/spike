@@ -52,18 +52,6 @@ impl GeoDb {
         None
     }
 
-    /// Match Surge `GEOIP,CC,POLICY` — `cc` is country code or empty for unknown.
-    pub fn matches_rule(&self, ip: IpAddr, code: &str) -> bool {
-        let want = code.trim().to_ascii_uppercase();
-        if want.is_empty() {
-            return false;
-        }
-        match self.country_code(ip) {
-            Some(c) => c == want,
-            None => false,
-        }
-    }
-
     /// Autonomous System Number for `IP-ASN` rules (needs ASN-capable MMDB).
     pub fn asn(&self, ip: IpAddr) -> Option<u32> {
         let reader = self.reader.as_ref()?;
@@ -187,7 +175,6 @@ mod tests {
     fn empty_db_no_country() {
         let db = GeoDb::empty();
         assert!(db.country_code("8.8.8.8".parse().unwrap()).is_none());
-        assert!(!db.matches_rule("8.8.8.8".parse().unwrap(), "US"));
     }
 
     #[test]
