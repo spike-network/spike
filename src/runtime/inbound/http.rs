@@ -102,8 +102,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             .await;
         let cid = connection.id();
         ctx.activity.bind(cid, connection.activity_marker());
-        record_data_plane_route(cid, &engine, &route);
-        info!(%peer, %host, port, %policy_name, id = cid, "HTTP CONNECT");
+        record_data_plane_route(cid, &engine, &route, &host).await;
+        info!(%peer, %host, port, id = cid, "HTTP CONNECT");
         if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
             // CONNECT cannot deliver an HTML body after tunnel setup; close with 403.
             let _ = client
@@ -213,8 +213,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         .await;
     let cid = connection.id();
     ctx.activity.bind(cid, connection.activity_marker());
-    record_data_plane_route(cid, &engine, &route);
-    info!(%peer, %method, %host, port, %policy_name, id = cid, "HTTP request");
+    record_data_plane_route(cid, &engine, &route, &host).await;
+    info!(%peer, %method, %host, port, id = cid, "HTTP request");
     if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
         write_reject_response(
             &mut client,

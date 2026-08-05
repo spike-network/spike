@@ -1216,7 +1216,7 @@ pub async fn handle_connection(
         .await;
     let cid = connection.id();
     activity.bind(cid, connection.activity_marker());
-    inbound::record_data_plane_route(cid, &engine, &route);
+    inbound::record_data_plane_route(cid, &engine, &route, &target_label).await;
 
     info!(
         %peer,
@@ -1224,7 +1224,6 @@ pub async fn handle_connection(
         %note,
         dc = signed_dc,
         ?proto,
-        %policy_name,
         id = cid,
         "MTProto client"
     );

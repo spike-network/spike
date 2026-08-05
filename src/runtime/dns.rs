@@ -1685,8 +1685,7 @@ async fn run_hijack_udp(
                 let span = tracing::error_span!(
                     "data_plane",
                     connection = 0_u64,
-                    group = "",
-                    policy = "DNS",
+                    chain = "DNS",
                     rule = "DNS",
                     %peer
                 );
@@ -1732,8 +1731,7 @@ async fn run_hijack_tcp(
                 let span = tracing::error_span!(
                     "data_plane",
                     connection = 0_u64,
-                    group = "",
-                    policy = "DNS",
+                    chain = "DNS",
                     rule = "DNS",
                     %peer
                 );

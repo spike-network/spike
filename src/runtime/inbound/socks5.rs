@@ -80,8 +80,8 @@ where
                 .await;
             let cid = connection.id();
             ctx.activity.bind(cid, connection.activity_marker());
-            record_data_plane_route(cid, &engine, &route);
-            info!(%peer, %host, port, %policy_name, id = cid, "SOCKS5 CONNECT");
+            record_data_plane_route(cid, &engine, &route, &host).await;
+            info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT");
 
             match connection
                 .run(engine.dial_with_resolution(

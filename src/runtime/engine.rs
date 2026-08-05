@@ -619,9 +619,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     tracing::error_span!(
                         "data_plane",
                         connection = 0_u64,
-                        group = "",
-                        policy = "",
-                        policy_chain = tracing::field::Empty,
+                        chain = "",
                         rule = "unmatched"
                     )
                     .in_scope(|| {
@@ -925,9 +923,7 @@ fn track_connection(
     let span = tracing::error_span!(
         "data_plane",
         connection = tracing::field::Empty,
-        group = tracing::field::Empty,
-        policy = tracing::field::Empty,
-        policy_chain = tracing::field::Empty,
+        chain = tracing::field::Empty,
         rule = tracing::field::Empty
     );
     tasks.spawn(
@@ -1007,9 +1003,7 @@ fn track_tun_connection(
     let span = tracing::error_span!(
         "data_plane",
         connection = tracing::field::Empty,
-        group = tracing::field::Empty,
-        policy = tracing::field::Empty,
-        policy_chain = tracing::field::Empty,
+        chain = tracing::field::Empty,
         rule = tracing::field::Empty
     );
     tasks.spawn(
@@ -1063,9 +1057,7 @@ fn track_tproxy_connection(
     let span = tracing::error_span!(
         "data_plane",
         connection = tracing::field::Empty,
-        group = tracing::field::Empty,
-        policy = tracing::field::Empty,
-        policy_chain = tracing::field::Empty,
+        chain = tracing::field::Empty,
         rule = tracing::field::Empty
     );
     tasks.spawn(
@@ -1176,12 +1168,11 @@ where
         .await;
     let connection_id = connection.id();
     activity.bind(connection_id, connection.activity_marker());
-    inbound::record_data_plane_route(connection_id, &engine, &route);
+    inbound::record_data_plane_route(connection_id, &engine, &route, &host).await;
     info!(
         peer = %source,
         %host,
         port = destination.port(),
-        %policy_name,
         id = connection_id,
         %capture,
         "transparent TCP flow"

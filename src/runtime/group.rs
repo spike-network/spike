@@ -3213,11 +3213,6 @@ impl PolicyEngine {
     }
 }
 
-fn record_policy_chain(chain: &[String]) {
-    let chain = chain.join(" -> ");
-    tracing::Span::current().record("policy_chain", tracing::field::display(chain.as_str()));
-}
-
 fn attach_outbound_route(
     mut stream: AnyStream,
     node: &str,
@@ -3232,12 +3227,11 @@ fn finish_outbound_route(
     node: &str,
     policy_chain: Vec<String>,
 ) -> Result<AnyStream> {
+    // On failure the span already carries the preview `chain` from
+    // `record_data_plane_route`; do not re-record (text formatter duplicates).
     match result {
         Ok(stream) => Ok(attach_outbound_route(stream, node, policy_chain)),
-        Err(error) => {
-            record_policy_chain(&policy_chain);
-            Err(error)
-        }
+        Err(error) => Err(error),
     }
 }
 
@@ -4452,6 +4446,45 @@ Inner = select, Exit
         assert_eq!(explanation.error, None);
         assert_eq!(explanation.groups.len(), 2);
         assert!(explanation.groups.iter().all(|step| step.stage == "policy"));
+        assert_eq!(
+            crate::runtime::stream::format_route_chain_from_parts(
+                &explanation.policy_chain,
+                explanation.final_node.as_deref(),
+                &explanation.underlying_chain,
+            ),
+            "Outer -> Inner -> Exit (via Transport::Foundation)"
+        );
+    }
+
+    #[tokio::test]
+    async fn data_plane_chain_format_matches_nested_select_and_underlying() {
+        // Mirrors surge.conf: Google -> Proxy -> Neo (via Relay::HK::leaf).
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Leaf = http, 127.0.0.1, 8080
+Neo = http, 127.0.0.1, 8081, underlying-proxy=Relay
+[Proxy Group]
+HK = select, Leaf
+Relay = select, HK
+Proxy = select, Neo
+Google = select, Proxy
+"#,
+        );
+        engine.select_member("Google", "Proxy").await.unwrap();
+        engine.select_member("Proxy", "Neo").await.unwrap();
+        engine.select_member("Relay", "HK").await.unwrap();
+        engine.select_member("HK", "Leaf").await.unwrap();
+
+        let explanation = engine.explain_policy("Google", "google.com", "TCP").await;
+        assert_eq!(
+            crate::runtime::stream::format_route_chain_from_parts(
+                &explanation.policy_chain,
+                explanation.final_node.as_deref(),
+                &explanation.underlying_chain,
+            ),
+            "Google -> Proxy -> Neo (via Relay::HK::Leaf)"
+        );
     }
 
     #[tokio::test]

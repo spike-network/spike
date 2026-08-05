@@ -13,7 +13,7 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::ConnectionActivityMarker;
-use crate::runtime::stream::AnyStream;
+use crate::runtime::stream::{AnyStream, format_route_chain_from_parts};
 use anyhow::Result;
 use std::fmt;
 use std::future::Future;
@@ -73,30 +73,41 @@ pub(crate) fn group_for_policy(engine: &PolicyEngine, policy: &str) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn record_data_plane_route(
+/// Seed data-plane span fields after rule match.
+///
+/// `chain` is recorded once here (tracing's text layer appends duplicate keys
+/// if the same span field is recorded again). The value is a best-effort
+/// preview from current group selections / health winners; it matches the
+/// dial path for select groups and the common url-test/fallback case.
+pub(crate) async fn record_data_plane_route(
     connection: u64,
     engine: &PolicyEngine,
     route: &ResolvedPolicy,
+    target_host: &str,
 ) {
-    let group = group_for_policy(engine, &route.policy);
+    let explanation = engine
+        .explain_policy(&route.policy, target_host, "TCP")
+        .await;
+    let chain = if explanation.policy_chain.is_empty() {
+        route.policy.clone()
+    } else {
+        format_route_chain_from_parts(
+            &explanation.policy_chain,
+            explanation.final_node.as_deref(),
+            &explanation.underlying_chain,
+        )
+    };
     let span = tracing::Span::current();
     span.record("connection", connection);
-    span.record("group", tracing::field::display(group.as_str()));
-    span.record("policy", tracing::field::display(route.policy.as_str()));
     span.record("rule", tracing::field::display(route.rule.as_str()));
+    span.record("chain", tracing::field::display(chain.as_str()));
 }
 
 pub(crate) fn log_outbound_connected(stream: &AnyStream) {
-    let Some(route) = stream.outbound_route() else {
-        tracing::info!("outbound connected");
-        return;
-    };
-    let policy_chain = route.policy_chain.join(" -> ");
-    tracing::Span::current().record(
-        "policy_chain",
-        tracing::field::display(policy_chain.as_str()),
-    );
-    tracing::info!(node = %route.node, "outbound connected");
+    // Prefer the span `chain` recorded at rule-match time. Re-recording the
+    // same field makes the text formatter emit duplicate keys.
+    let _ = stream.outbound_route();
+    tracing::info!("outbound connected");
 }
 
 /// Build meta from peer + destination.

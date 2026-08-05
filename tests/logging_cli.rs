@@ -260,8 +260,7 @@ fn json_logs_are_parseable_contextual_and_redacted() {
     let span = request["span"].as_object().expect("missing current span");
     assert_eq!(span["name"], "data_plane");
     assert!(span["connection"].as_u64().unwrap() > 0);
-    assert_eq!(span["group"], "ROUTE");
-    assert_eq!(span["policy"], "ROUTE");
+    assert_eq!(span["chain"], "ROUTE -> DIRECT");
     assert_eq!(span["rule"], "FINAL#0");
 
     for event in &events {
@@ -269,8 +268,11 @@ fn json_logs_are_parseable_contextual_and_redacted() {
             continue;
         };
         if span.get("name") == Some(&Value::String("data_plane".into())) {
-            for field in ["connection", "group", "policy", "rule"] {
+            for field in ["connection", "chain", "rule"] {
                 assert!(span.contains_key(field), "missing {field} in {event}");
+            }
+            for field in ["group", "policy", "policy_name", "policy_chain"] {
+                assert!(!span.contains_key(field), "unexpected {field} in {event}");
             }
         }
     }
@@ -297,7 +299,7 @@ fn text_logging_remains_the_default_compatible_format() {
 }
 
 #[test]
-fn text_logs_keep_one_policy_field_and_a_stable_policy_chain() {
+fn text_logs_keep_one_chain_field_on_relay_events() {
     let origin = OriginServer::start();
     let runtime = LoggedRuntime::start(None, "verbose");
     runtime.connect_request(origin.address);
@@ -308,14 +310,15 @@ fn text_logs_keep_one_policy_field_and_a_stable_policy_chain() {
         .find(|line| line.contains("relay: spawning two copy tasks"))
         .expect("missing relay debug event");
 
-    assert_eq!(relay.matches(" policy=").count(), 1, "{relay}");
-    assert_eq!(relay.matches(" policy_chain=").count(), 1, "{relay}");
-    assert!(relay.contains("policy=ROUTE"), "{relay}");
-    assert!(relay.contains("policy_chain=ROUTE -> DIRECT"), "{relay}");
+    assert_eq!(relay.matches(" chain=").count(), 1, "{relay}");
+    assert!(!relay.contains(" policy="), "{relay}");
+    assert!(!relay.contains("policy_chain="), "{relay}");
+    assert!(!relay.contains(" group="), "{relay}");
+    assert!(relay.contains("chain=ROUTE -> DIRECT"), "{relay}");
 }
 
 #[test]
-fn text_logs_render_unicode_and_report_the_effective_node() {
+fn text_logs_render_unicode_and_report_the_route_chain() {
     let origin = OriginServer::start();
     let runtime = LoggedRuntime::start_with_group(None, "info", "▶️ YouTube");
     runtime.connect_request(origin.address);
@@ -327,12 +330,13 @@ fn text_logs_render_unicode_and_report_the_effective_node() {
         .expect("missing outbound connected event");
 
     assert!(!logs.contains(r"\u{fe0f}"), "{logs}");
-    assert!(connected.contains("group=▶️ YouTube"), "{connected}");
     assert!(
-        connected.contains("policy_chain=▶️ YouTube -> DIRECT"),
+        connected.contains("chain=▶️ YouTube -> DIRECT"),
         "{connected}"
     );
-    assert!(connected.contains("node=DIRECT"), "{connected}");
+    assert!(!connected.contains(" group="), "{connected}");
+    assert!(!connected.contains("policy_chain="), "{connected}");
+    assert!(!connected.contains(" node="), "{connected}");
 }
 
 #[test]
@@ -347,7 +351,7 @@ fn warning_only_json_logs_keep_pre_route_context_fields() {
         .expect("missing invalid request warning");
     let span = warning["span"].as_object().expect("missing current span");
     assert_eq!(span["name"], "data_plane");
-    for field in ["connection", "group", "policy", "policy_chain", "rule"] {
+    for field in ["connection", "chain", "rule"] {
         assert!(!span.contains_key(field), "unexpected {field} in {warning}");
     }
 }
