@@ -7,6 +7,7 @@
 //! Outbounds: DIRECT, SS AEAD-2017 / SS2022, SOCKS5 / SOCKS5-TLS, Trojan
 //! (+ optional WS), Hysteria2, TUIC, and VMess.
 
+use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
@@ -17,7 +18,6 @@ use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::policy::LeafPolicy;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::stream::AnyStream;
-use crate::runtime::tproxy::TproxyUdpReplySocket;
 use anyhow::{Context, Result, bail};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};

@@ -1,6 +1,6 @@
 //! Reusable blocking client for Spike's control API.
 
-use crate::runtime::gateway::GatewayPlan;
+use crate::runtime::capture::gateway::GatewayPlan;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode, Url};

@@ -2,8 +2,8 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_variables))]
 
 use crate::profile::Profile;
-use crate::runtime::gateway::GatewayPlan;
-use crate::runtime::tproxy::{
+use crate::runtime::capture::gateway::GatewayPlan;
+use crate::runtime::capture::tproxy::{
     TPROXY_MARK_MASK, TPROXY_ROUTE_PROTOCOL, TproxyConfig, TproxyPlanReport, tproxy_owner_id,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -1011,7 +1011,7 @@ fn table_value(value: Option<&serde_json::Value>) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
-    use crate::runtime::gateway::{GatewayConfig, GatewayPlan};
+    use crate::runtime::capture::gateway::{GatewayConfig, GatewayPlan};
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 

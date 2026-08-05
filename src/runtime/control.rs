@@ -1,15 +1,15 @@
 //! Shared runtime state + control API (reload, select, rule match).
 
 use crate::profile::ParseOptions;
+use crate::runtime::capture::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
+use crate::runtime::capture::linux_route::LinuxRouteManager;
+use crate::runtime::capture::linux_tproxy::LinuxTproxyManager;
 use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
 use crate::runtime::events::RuntimeEventLog;
-use crate::runtime::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::group_test_tasks::GroupTestTaskManager;
-use crate::runtime::linux_route::LinuxRouteManager;
-use crate::runtime::linux_tproxy::LinuxTproxyManager;
 use crate::runtime::listen::{ListenPlan, ListenerSecurityConfig};
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
 use crate::runtime::provider_refresh::{

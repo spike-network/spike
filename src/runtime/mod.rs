@@ -13,7 +13,6 @@ mod effective;
 mod engine;
 mod etc_hosts;
 mod events;
-mod gateway;
 mod gecko;
 mod general;
 mod geoip;
@@ -21,8 +20,6 @@ mod group;
 mod group_test_tasks;
 mod inbound;
 mod limits;
-mod linux_route;
-mod linux_tproxy;
 mod listen;
 mod mtproto;
 mod outbound;
@@ -36,15 +33,22 @@ mod router;
 mod state;
 mod stats;
 mod stream;
-mod tproxy;
-mod tproxy_udp;
-mod tun;
-mod tun_tcp;
-mod tun_udp;
 pub(crate) mod udp_relay;
-mod udp_session_table;
 
 pub use auth::ProxyAuth;
+pub use capture::gateway::{GatewayClientRestriction, GatewayConfig, GatewayPlan};
+pub use capture::linux_route::{
+    DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE, LinuxRouteConfig,
+};
+pub use capture::tproxy::{
+    DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
+    DEFAULT_TPROXY_RULE_PRIORITY, TPROXY_PLAN_SCHEMA_VERSION, TproxyConfig, TproxyMode, TproxyPlan,
+    TproxyPlanReport, current_effective_uid,
+};
+pub use capture::tun::{
+    DEFAULT_TUN_ADDRESS, DEFAULT_TUN_MTU, DEFAULT_TUN_NAME, TunDevice, TunDeviceConfig,
+    TunIpv4Address,
+};
 pub use capture::{
     CAPTURE_PLAN_SCHEMA_VERSION, CaptureGatewayPlan, CaptureIpv4Plan, CaptureIpv6Mode,
     CaptureIpv6Plan, CaptureNetworkScope, CapturePlan, CapturePlanIssue, CapturePlanReport,
@@ -91,7 +95,6 @@ pub use effective::{
     EffectiveRuntime, EffectiveSmartPriority, effective_config,
 };
 pub use engine::{LogFormat, RunOptions, run};
-pub use gateway::{GatewayClientRestriction, GatewayConfig, GatewayPlan};
 pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};
 pub use group::PolicyEngine;
 pub use limits::{
@@ -99,18 +102,8 @@ pub use limits::{
     DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, MAX_CONFIGURED_CONNECTIONS,
     MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
 };
-pub use linux_route::{DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE, LinuxRouteConfig};
 pub use listen::ListenPlan;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use policy_path::PolicyPathLoadOptions;
 pub use remote_cache::redact_remote_url;
 pub use remote_include::{load_profile, load_profile_with_cache};
-pub use tproxy::{
-    DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
-    DEFAULT_TPROXY_RULE_PRIORITY, TPROXY_PLAN_SCHEMA_VERSION, TproxyConfig, TproxyMode, TproxyPlan,
-    TproxyPlanReport, current_effective_uid,
-};
-pub use tun::{
-    DEFAULT_TUN_ADDRESS, DEFAULT_TUN_MTU, DEFAULT_TUN_NAME, TunDevice, TunDeviceConfig,
-    TunIpv4Address,
-};

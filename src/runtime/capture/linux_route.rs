@@ -2,9 +2,9 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_variables))]
 
 use crate::profile::Profile;
+use crate::runtime::capture::gateway::GatewayPlan;
+use crate::runtime::capture::tun::TunDeviceConfig;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
-use crate::runtime::gateway::GatewayPlan;
-use crate::runtime::tun::TunDeviceConfig;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -1259,7 +1259,7 @@ fn table_value(value: Option<&serde_json::Value>) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
-    use crate::runtime::gateway::GatewayConfig;
+    use crate::runtime::capture::gateway::GatewayConfig;
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};

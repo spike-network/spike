@@ -1,8 +1,8 @@
 //! Auditable IPv4 nftables TPROXY planning and runtime configuration.
 
 use crate::profile::Profile;
+use crate::runtime::capture::gateway::GatewayPlan;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanIssue, CapturePlanReport};
-use crate::runtime::gateway::GatewayPlan;
 #[cfg(not(target_os = "linux"))]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
@@ -758,7 +758,7 @@ impl fmt::Display for Ipv4Prefix {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
-    use crate::runtime::gateway::{GatewayConfig, GatewayPlan};
+    use crate::runtime::capture::gateway::{GatewayConfig, GatewayPlan};
 
     fn profile(general: &str) -> Profile {
         parse_str(

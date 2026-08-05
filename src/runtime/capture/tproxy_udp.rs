@@ -1,21 +1,21 @@
 //! Bounded IPv4 UDP sessions accepted through a Linux TPROXY socket.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::runtime::capture::tproxy::{
+    TproxyUdpDatagram, TproxyUdpReplySocket, recv_tproxy_udp, send_tproxy_udp_reply,
+};
+use crate::runtime::capture::udp_session_table::{
+    CLOSED_SESSION_PRUNE_INTERVAL, prune_closed_sessions, retire_closed_flow,
+};
 use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{group_for_policy, resolve_policy_meta};
 use crate::runtime::readiness::RuntimeComponentGuard;
 use crate::runtime::router::RequestMeta;
 use crate::runtime::stats::ConnectionLog;
-use crate::runtime::tproxy::{
-    TproxyUdpDatagram, TproxyUdpReplySocket, recv_tproxy_udp, send_tproxy_udp_reply,
-};
 use crate::runtime::udp_relay::{
     UDP_ROUTE_CACHE_TTL, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionRoute,
     open_udp_session,
-};
-use crate::runtime::udp_session_table::{
-    CLOSED_SESSION_PRUNE_INTERVAL, prune_closed_sessions, retire_closed_flow,
 };
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;

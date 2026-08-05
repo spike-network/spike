@@ -1,21 +1,21 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
+use crate::runtime::capture::gateway::GatewayRuntimeConfig;
+use crate::runtime::capture::linux_route::LinuxRouteManager;
+use crate::runtime::capture::linux_tproxy::LinuxTproxyManager;
+use crate::runtime::capture::tproxy::{TproxyListeners, TproxyPlanReport, current_effective_uid};
+use crate::runtime::capture::tproxy_udp::TproxyUdpRuntime;
+use crate::runtime::capture::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
+use crate::runtime::capture::tun_udp::TunUdpRuntime;
 use crate::runtime::control::{
     self, ControlPlane, ReloadRuntimeConfig, RuntimeSnapshot, TransparentControl,
 };
 use crate::runtime::events::{RuntimeEventLayer, RuntimeEventLog};
-use crate::runtime::gateway::GatewayRuntimeConfig;
 use crate::runtime::inbound;
-use crate::runtime::linux_route::LinuxRouteManager;
-use crate::runtime::linux_tproxy::LinuxTproxyManager;
 use crate::runtime::listen::ListenerSecurityConfig;
 use crate::runtime::readiness::RuntimeReadiness;
 use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
-use crate::runtime::tproxy::{TproxyListeners, TproxyPlanReport, current_effective_uid};
-use crate::runtime::tproxy_udp::TproxyUdpRuntime;
-use crate::runtime::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
-use crate::runtime::tun_udp::TunUdpRuntime;
 use crate::runtime::{
     ControlSocketConfig, GatewayConfig, LinuxRouteConfig, ProxyAuth, RuntimeDirectories,
     RuntimeLimits, TproxyConfig, TproxyMode, TunDevice, TunDeviceConfig,
@@ -1116,7 +1116,7 @@ async fn handle_transparent_tcp<S>(
     general: Arc<crate::runtime::general::GeneralSettings>,
     dns: Arc<crate::runtime::dns::DnsResolver>,
     geoip: Arc<crate::runtime::geoip::GeoDb>,
-    gateway: Arc<crate::runtime::gateway::GatewayRuntimePolicy>,
+    gateway: Arc<crate::runtime::capture::gateway::GatewayRuntimePolicy>,
     tcp_idle_timeout: Duration,
     kind: &'static str,
     dns_kind: &'static str,

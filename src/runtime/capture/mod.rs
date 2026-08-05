@@ -1,5 +1,15 @@
 //! Read-only compilation of Surge TUN settings into a Linux capture plan.
 
+pub(crate) mod gateway;
+pub(crate) mod linux_route;
+pub(crate) mod linux_tproxy;
+pub(crate) mod tproxy;
+pub(crate) mod tproxy_udp;
+pub(crate) mod tun;
+pub(crate) mod tun_tcp;
+pub(crate) mod tun_udp;
+mod udp_session_table;
+
 use crate::profile::{Entry, Profile};
 use serde::Serialize;
 use std::collections::BTreeMap;
