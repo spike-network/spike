@@ -485,13 +485,41 @@ impl ControlPlane {
             Ok(reload) => {
                 self.provider_refresh_state.record_success();
                 self.events.publish("provider.refresh-succeeded", &reload);
-                let providers = self.list_providers().providers;
+                // Stamp "last updated" for the operator-visible inventory.
+                // Single-target refresh may rewrite identical bytes; still bump
+                // mtime so UI does not keep a multi-hour-old relative time.
+                if let Some(provider) = selected.as_ref() {
+                    self.touch_provider_cache(provider);
+                }
+                let refreshed_id = selected.as_ref().map(|provider| provider.id.clone());
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                let mut providers = self.list_providers().providers;
+                for entry in &mut providers {
+                    let touched = match &refreshed_id {
+                        Some(id) => entry.id == *id,
+                        None => true,
+                    };
+                    if touched {
+                        entry.last_updated_unix = Some(
+                            entry
+                                .last_updated_unix
+                                .map(|previous| previous.max(now))
+                                .unwrap_or(now),
+                        );
+                        if entry.status == "missing" {
+                            entry.status = "ready".into();
+                        }
+                    }
+                }
                 Ok(crate::runtime::ControlProviderRefreshResult {
                     schema_version: crate::runtime::CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
                     ok: true,
                     reload,
                     provider_refresh: self.provider_refresh_status(),
-                    refreshed_id: selected.map(|provider| provider.id),
+                    refreshed_id,
                     providers,
                 })
             }
@@ -515,6 +543,22 @@ impl ControlPlane {
         };
         self.provider_refresh_notify.notify_one();
         result
+    }
+
+    fn touch_provider_cache(&self, provider: &ExternalProvider) {
+        if provider.source_kind != "remote" {
+            return;
+        }
+        let (cache_dir, namespace) = if provider.type_name == "policy-group" {
+            (self.directories.cache_dir.join("policy-path"), "")
+        } else {
+            (self.directories.cache_dir.clone(), "ruleset")
+        };
+        let _ = crate::runtime::remote_cache::touch_cache_mtime(
+            &cache_dir,
+            namespace,
+            &provider.source,
+        );
     }
 
     async fn prefetch_external_provider(&self, provider: &ExternalProvider) -> Result<()> {
@@ -544,7 +588,7 @@ impl ControlPlane {
             (self.directories.cache_dir.clone(), "ruleset", "ruleset")
         };
         let opts = crate::runtime::remote_cache::RemoteCacheOptions {
-            cache_dir,
+            cache_dir: cache_dir.clone(),
             force_refresh: true,
             cache_only: false,
             allow_stale_on_error: false,

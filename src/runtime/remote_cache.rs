@@ -304,6 +304,17 @@ pub(crate) fn file_mtime_unix(path: &Path) -> Option<u64> {
         .map(|duration| duration.as_secs())
 }
 
+/// Bump a remote cache entry's mtime to now so inventory "last updated"
+/// reflects an operator refresh even when the body is unchanged.
+pub(crate) fn touch_cache_mtime(cache_dir: &Path, namespace: &str, url: &str) -> bool {
+    let path = cache_file(cache_dir, namespace, url);
+    let file = match fs::OpenOptions::new().write(true).open(&path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    file.set_modified(SystemTime::now()).is_ok()
+}
+
 fn validate_remote_url(raw: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(raw).context("invalid remote URL")?;
     if !url.username().is_empty() || url.password().is_some() {
