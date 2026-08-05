@@ -132,6 +132,7 @@ struct RunningSpike {
 
 impl RunningSpike {
     fn start() -> Self {
+        spike_core::runtime::ensure_rustls_provider();
         let listeners: Vec<_> = (0..2)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
             .collect();

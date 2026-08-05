@@ -40,8 +40,9 @@ impl GeoDb {
     /// ISO country code uppercase, e.g. `CN`, `US`.
     pub fn country_code(&self, ip: IpAddr) -> Option<String> {
         if let Some(ref reader) = self.reader
-            && let Ok(country) = reader.lookup::<geoip2::Country>(ip)
-            && let Some(c) = country.country.and_then(|c| c.iso_code)
+            && let Ok(result) = reader.lookup(ip)
+            && let Ok(Some(country)) = result.decode::<geoip2::Country>()
+            && let Some(c) = country.country.iso_code
         {
             return Some(c.to_ascii_uppercase());
         }
@@ -56,7 +57,9 @@ impl GeoDb {
     pub fn asn(&self, ip: IpAddr) -> Option<u32> {
         let reader = self.reader.as_ref()?;
         // GeoLite2-ASN or Country DB may not have ASN; try Asn type.
-        if let Ok(asn) = reader.lookup::<geoip2::Asn>(ip) {
+        if let Ok(result) = reader.lookup(ip)
+            && let Ok(Some(asn)) = result.decode::<geoip2::Asn>()
+        {
             return asn.autonomous_system_number;
         }
         None

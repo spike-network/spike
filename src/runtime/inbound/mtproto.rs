@@ -979,7 +979,7 @@ fn is_valid_nonce(nonce: &[u8; HANDSHAKE_LEN]) -> bool {
 fn build_tg_handshake(proto: ProtoTag, dc_idx: i16) -> (Vec<u8>, AesCtr, AesCtr) {
     let mut nonce = [0u8; HANDSHAKE_LEN];
     loop {
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         if is_valid_nonce(&nonce) {
             break;
         }
@@ -1505,7 +1505,7 @@ mod tests {
     ) -> ([u8; HANDSHAKE_LEN], AesCtr, AesCtr) {
         let mut init = [0u8; HANDSHAKE_LEN];
         loop {
-            rand::thread_rng().fill_bytes(&mut init);
+            rand::rng().fill_bytes(&mut init);
             if is_valid_nonce(&init) {
                 break;
             }

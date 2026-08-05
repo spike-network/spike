@@ -82,9 +82,9 @@ fn expand_random_strings(value: &str) -> Result<String> {
             .find(")>")
             .context("unterminated random-string placeholder")?;
         let length = random_length(&expression[..end])?;
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         for _ in 0..length {
-            let index = rng.gen_range(0..URL_SAFE_ALPHABET.len());
+            let index = rng.random_range(0..URL_SAFE_ALPHABET.len());
             output.push(URL_SAFE_ALPHABET[index] as char);
         }
         remaining = &expression[end + 2..];
@@ -109,7 +109,7 @@ fn random_length(expression: &str) -> Result<usize> {
     if maximum > MAX_RANDOM_STRING_LENGTH {
         bail!("random-string length exceeds {MAX_RANDOM_STRING_LENGTH}");
     }
-    Ok(rand::thread_rng().gen_range(minimum..=maximum))
+    Ok(rand::rng().random_range(minimum..=maximum))
 }
 
 fn parse_length(value: &str) -> Result<usize> {

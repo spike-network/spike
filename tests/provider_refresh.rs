@@ -173,6 +173,7 @@ impl RunningSpike {
     }
 
     fn start_with_interval(server: &ProviderServer, update_interval: u64) -> Self {
+        spike_core::runtime::ensure_rustls_provider();
         let root = std::env::temp_dir().join(format!(
             "spike-provider-refresh-{}-{}",
             std::process::id(),

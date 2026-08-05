@@ -831,6 +831,7 @@ impl ControlApiClient {
             base_url.set_path(&path);
         }
 
+        crate::runtime::ensure_rustls_provider();
         let client = Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())

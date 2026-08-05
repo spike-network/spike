@@ -120,7 +120,7 @@ impl AsyncWrite for HttpObfs {
         }
 
         let mut key = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut key);
+        rand::rng().fill_bytes(&mut key);
         let key_b64 = b64_encode(&key);
         let host_hdr = if this.port == 80 {
             this.host.clone()
@@ -429,8 +429,8 @@ fn parse_tls_record_header(header: &[u8]) -> io::Result<usize> {
 fn make_client_hello(data: &[u8], server: &str) -> Vec<u8> {
     let mut random = [0u8; 28];
     let mut session_id = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut random);
-    rand::thread_rng().fill_bytes(&mut session_id);
+    rand::rng().fill_bytes(&mut random);
+    rand::rng().fill_bytes(&mut session_id);
 
     let mut buf = Vec::with_capacity(256 + data.len() + server.len());
     // TLS record: Handshake

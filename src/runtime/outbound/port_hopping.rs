@@ -70,7 +70,7 @@ impl PortHoppingConfig {
             ports: Arc::clone(&self.ports),
             interval: self.interval,
             started: Instant::now(),
-            initial_index: rand::thread_rng().gen_range(0..self.ports.len()),
+            initial_index: rand::rng().random_range(0..self.ports.len()),
         }
     }
 

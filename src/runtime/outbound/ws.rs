@@ -25,7 +25,7 @@ pub async fn upgrade_websocket(
 ) -> Result<AnyStream> {
     let path = if path.is_empty() { "/" } else { path };
     let mut key = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut key);
+    rand::rng().fill_bytes(&mut key);
     let key_b64 = b64_std(&key);
 
     let host_hdr = if port == 80 || port == 443 {
@@ -217,7 +217,7 @@ impl WsStream {
 
 fn encode_client_frame(opcode: u8, data: &[u8]) -> Vec<u8> {
     let mut mask = [0u8; 4];
-    rand::thread_rng().fill_bytes(&mut mask);
+    rand::rng().fill_bytes(&mut mask);
     let mut frame = Vec::with_capacity(14 + data.len());
     frame.push(0x80 | opcode);
     if data.len() < 126 {

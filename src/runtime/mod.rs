@@ -23,6 +23,14 @@ mod stats;
 mod stream;
 pub(crate) mod udp_relay;
 
+/// Install the process-level rustls crypto provider (ring) once.
+///
+/// reqwest is built with `rustls-no-provider` and panics at client
+/// construction unless a process-level provider exists.
+pub fn ensure_rustls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Benchmark-only surface; not a stable API.
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]

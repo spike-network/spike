@@ -289,8 +289,8 @@ async fn dial_vmess_over_cmd(
 
     let mut req_iv = [0u8; 16];
     let mut req_key = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut req_iv);
-    rand::thread_rng().fill_bytes(&mut req_key);
+    rand::rng().fill_bytes(&mut req_iv);
+    rand::rng().fill_bytes(&mut req_key);
     let resp_header = rand::random::<u8>();
 
     // Instruction section (plaintext header)
@@ -308,7 +308,7 @@ async fn dial_vmess_over_cmd(
     append_addr(&mut header, target_host)?;
     let mut pad = vec![0u8; padding_len];
     if padding_len > 0 {
-        rand::thread_rng().fill_bytes(&mut pad);
+        rand::rng().fill_bytes(&mut pad);
         header.extend_from_slice(&pad);
     }
     let checksum = fnv1a32(&header);
@@ -317,7 +317,7 @@ async fn dial_vmess_over_cmd(
     // Auth ID
     let auth_id = seal_auth_id(&cmd_key)?;
     let mut header_nonce = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut header_nonce);
+    rand::rng().fill_bytes(&mut header_nonce);
 
     // Length AEAD
     let len_be = (header.len() as u16).to_be_bytes();
@@ -1060,7 +1060,7 @@ fn seal_auth_id(cmd_key: &[u8; 16]) -> Result<[u8; 16]> {
         .unwrap_or(0);
     let mut plain = [0u8; 16];
     plain[0..8].copy_from_slice(&ts.to_be_bytes());
-    rand::thread_rng().fill_bytes(&mut plain[8..12]);
+    rand::rng().fill_bytes(&mut plain[8..12]);
     let crc = crc32fast::hash(&plain[0..12]);
     plain[12..16].copy_from_slice(&crc.to_be_bytes());
 

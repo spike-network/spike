@@ -17,7 +17,7 @@ pub fn obfuscate(psk: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
         bail!("salamander PSK must be at least 4 bytes");
     }
     let mut salt = [0u8; SALT_LEN];
-    rand::thread_rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut salt);
     let key = keystream(psk, &salt)?;
     let mut out = Vec::with_capacity(SALT_LEN + plaintext.len());
     out.extend_from_slice(&salt);

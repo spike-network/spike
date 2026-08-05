@@ -601,6 +601,7 @@ impl DnsResolver {
     }
 
     fn new_inner(cfg: DnsConfig, outbound: Option<EncryptedDnsOutbound>) -> Arc<Self> {
+        crate::runtime::ensure_rustls_provider();
         let mut builder = reqwest::Client::builder()
             .timeout(QUERY_TIMEOUT)
             .pool_max_idle_per_host(4)

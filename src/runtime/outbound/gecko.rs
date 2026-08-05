@@ -34,9 +34,9 @@ pub fn fragment(packet: &[u8], min_size: usize, max_size: usize) -> Result<Vec<V
     let min_size = min_size.clamp(32, 2048);
     let max_size = max_size.max(min_size).min(2048);
 
-    let mut rng = rand::thread_rng();
-    let n = rng.gen_range(MIN_CHUNKS..=MAX_CHUNKS) as usize;
-    let msg_id: u8 = rng.r#gen();
+    let mut rng = rand::rng();
+    let n = rng.random_range(MIN_CHUNKS..=MAX_CHUNKS) as usize;
+    let msg_id: u8 = rng.random();
 
     // Split into n roughly equal chunks
     let mut chunks = Vec::with_capacity(n);
@@ -55,7 +55,7 @@ pub fn fragment(packet: &[u8], min_size: usize, max_size: usize) -> Result<Vec<V
         // Header overhead: 1+1+1+2 = 5 + pad + chunk
         let overhead = 5 + chunk.len();
         let target = if max_size > overhead {
-            rng.gen_range(min_size.min(max_size)..=max_size)
+            rng.random_range(min_size.min(max_size)..=max_size)
                 .max(overhead)
         } else {
             overhead

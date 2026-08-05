@@ -249,7 +249,7 @@ impl TuicUdpConn {
         let assoc_id = *self
             .assocs
             .entry(key)
-            .or_insert_with(|| rand::thread_rng().r#gen());
+            .or_insert_with(|| rand::rng().random());
         let pkt_id = self.next_pkt;
         self.next_pkt = self.next_pkt.wrapping_add(1);
         let mut msg = Vec::with_capacity(32 + payload.len());

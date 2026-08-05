@@ -713,7 +713,7 @@ const DEFAULT_PADDING_MD5: &str = "75cff2ad89aadf5e257059ee571ebe11";
 async fn auth_and_settings(stream: &mut AnyStream, password: &str) -> Result<()> {
     let hash = Sha256::digest(password.as_bytes());
     let mut pad = [0u8; 30];
-    rand::thread_rng().fill_bytes(&mut pad);
+    rand::rng().fill_bytes(&mut pad);
     let mut auth = Vec::with_capacity(32 + 2 + pad.len());
     auth.extend_from_slice(&hash);
     auth.extend_from_slice(&(pad.len() as u16).to_be_bytes());

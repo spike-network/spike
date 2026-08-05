@@ -50,14 +50,14 @@ tokio = { version = "1", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["limit", "timeout"] }
+tower-http = { version = "0.7", features = ["limit", "timeout"] }
 # Shadowsocks AEAD crypto
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 sha1 = "0.10"
 md-5 = "0.10"
-rand = "0.8"
+rand = "0.9"
 # Trojan TLS
 tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = [
@@ -66,19 +66,21 @@ rustls = { version = "0.23", default-features = false, features = [
   "tls12",
 ] }
 rustls-pki-types = "1"
-webpki-roots = "0.26"
+webpki-roots = "1"
 sha2 = "0.10"
 hex = "0.4"
 # Remote policy-path / ruleset fetch
 flate2 = "1"
-reqwest = { version = "0.12", default-features = false, features = [
-  "rustls-tls",
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls-no-provider",
+  "webpki-roots",
   "gzip",
   "http2",
   "blocking",
   "stream",
+  "query",
 ] }
-directories = "5"
+directories = "6"
 argon2 = { version = "0.5", default-features = false, features = [
   "alloc",
   "password-hash",
@@ -104,12 +106,12 @@ hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 http-body-util = "0.1"
 quinn-proto = { version = "0.11", default-features = false }
-maxminddb = "0.24"
+maxminddb = "0.30"
 arc-swap = "1"
-notify = "6"
+notify = "8"
 regex = "1"
-fancy-regex = "0.14"
-if-addrs = "0.13"
+fancy-regex = "0.19"
+if-addrs = "0.15"
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 smoltcp = { version = "0.13.1", default-features = false, features = [
@@ -122,7 +124,7 @@ smoltcp = { version = "0.13.1", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = "0.8"
 pretty_assertions = "1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 

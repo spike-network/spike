@@ -249,7 +249,7 @@ impl Hy2UdpConn {
         let sid = *self
             .sessions
             .entry(key)
-            .or_insert_with(|| rand::thread_rng().r#gen());
+            .or_insert_with(|| rand::rng().random());
         let pkt_id = self.next_pkt;
         self.next_pkt = self.next_pkt.wrapping_add(1);
         let addr_str = format!("{host}:{port}");
@@ -715,7 +715,7 @@ async fn auth_h3(conn: &Connection, password: &str, download_bps: Option<u64>) -
     });
 
     let mut padding = [0u8; 16];
-    rand::thread_rng().fill(&mut padding);
+    rand::rng().fill(&mut padding);
     let pad_hex = hex::encode(padding);
 
     // Hysteria-CC-RX is max receive rate in **bytes/s** (0 = unknown / unlimited)
@@ -768,7 +768,7 @@ async fn auth_h3(conn: &Connection, password: &str, download_bps: Option<u64>) -
 
 fn encode_tcp_request(addr: &str) -> Vec<u8> {
     let mut pad = [0u8; 32];
-    rand::thread_rng().fill(&mut pad);
+    rand::rng().fill(&mut pad);
     let mut buf = Vec::with_capacity(64 + addr.len());
     put_varint(&mut buf, FRAME_TCP_REQUEST);
     put_varint(&mut buf, addr.len() as u64);

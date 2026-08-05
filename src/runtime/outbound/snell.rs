@@ -123,7 +123,7 @@ fn count_v4_payload_ones(payload_cipher: &[u8]) -> usize {
 
 fn make_v4_random_padding(length: usize) -> Vec<u8> {
     let mut padding = vec![0u8; length];
-    rand::thread_rng().fill_bytes(&mut padding);
+    rand::rng().fill_bytes(&mut padding);
     padding
 }
 
@@ -331,7 +331,7 @@ struct SnellWriter {
 impl SnellWriter {
     fn new(raw: tokio::io::WriteHalf<AnyStream>, psk: &[u8]) -> Result<Self> {
         let mut salt = [0u8; SALT_SIZE];
-        rand::thread_rng().fill_bytes(&mut salt);
+        rand::rng().fill_bytes(&mut salt);
         let key = snell_kdf(psk, &salt)?;
         Ok(Self {
             raw,
@@ -339,7 +339,7 @@ impl SnellWriter {
             nonce: [0u8; NONCE_SIZE],
             salt,
             salt_sent: false,
-            initial_padding: INITIAL_PAD_MIN + (rand::random::<usize>() % INITIAL_PAD_SPAN),
+            initial_padding: INITIAL_PAD_MIN + (rand::random::<u32>() as usize % INITIAL_PAD_SPAN),
         })
     }
 

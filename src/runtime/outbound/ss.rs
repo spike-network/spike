@@ -119,7 +119,7 @@ async fn dial_ss_aead2017_over(
     let master = evp_bytes_to_key(password.as_bytes(), method.key_len());
 
     let mut salt = vec![0u8; method.salt_len()];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
     stream.write_all(&salt).await?;
 
     let subkey = hkdf_sha1_ss(&master, &salt, method.key_len())?;
@@ -158,7 +158,7 @@ async fn dial_ss2022_over(
     let psk = decode_ss2022_psk(password, method.key_len())?;
     let salt_len = method.salt_len();
     let mut salt = vec![0u8; salt_len];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
 
     let subkey = blake3_session_subkey(&psk, &salt);
     let key = &subkey[..method.key_len()];
@@ -169,7 +169,7 @@ async fn dial_ss2022_over(
     let pad_len = 1 + (rand::random::<u16>() % 64) as usize; // non-zero padding required if no payload
     var_hdr.extend_from_slice(&(pad_len as u16).to_be_bytes());
     let mut pad = vec![0u8; pad_len];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut pad);
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut pad);
     var_hdr.extend_from_slice(&pad);
 
     // Fixed header: type=0 | timestamp u64be | length of var header u16be
@@ -920,7 +920,7 @@ impl Ss2022UdpSession {
         }
         let psk = decode_ss2022_psk(password, method.key_len())?;
         let mut session_id = [0u8; 8];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut session_id);
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut session_id);
         let seal_subkey = blake3_session_subkey(&psk, &session_id);
         let sep_cipher = AesEcb::new(&psk)?;
         Ok(Self {
@@ -1015,7 +1015,7 @@ impl Ss2022UdpSession {
         use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
         let mut nonce = [0u8; 24];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
 
         let mut body = Vec::with_capacity(48 + payload.len());
         body.extend_from_slice(&self.session_id);
@@ -1170,7 +1170,7 @@ impl SsAead2017Udp {
         let key_len = self.method.key_len();
         let salt_len = self.method.salt_len();
         let mut salt = vec![0u8; salt_len];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
         let subkey = hkdf_sha1_ss(&self.master, &salt, key_len)?;
         let mut plain = encode_addr(host, port)?;
         plain.extend_from_slice(payload);
