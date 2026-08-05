@@ -15,6 +15,8 @@ path = "src/main.rs"
 
 [features]
 default = []
+# Exposes private framing/crypto hot paths for criterion benches only.
+bench-internals = []
 interop-tests = []
 interop-standard-proxy = ["interop-tests"]
 interop-shadowsocks = ["interop-tests"]
@@ -120,8 +122,14 @@ smoltcp = { version = "0.13.1", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+criterion = "0.5"
 pretty_assertions = "1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+
+[[bench]]
+name = "hotpath"
+harness = false
+required-features = ["bench-internals"]
 
 [profile.release]
 lto = true

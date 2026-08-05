@@ -1367,3 +1367,119 @@ mod tests {
         assert_eq!(data, b"hi");
     }
 }
+
+/// Benchmark-only access to the private framing hot paths.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+    use crate::runtime::stream::AnyStream;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct NullIo;
+
+    impl AsyncRead for NullIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for NullIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn bench_cipher() -> AeadCipher {
+        let method = SsMethod::Aes128Gcm;
+        let master = evp_bytes_to_key(b"mock-pass", method.key_len());
+        let salt = vec![7u8; method.salt_len()];
+        let subkey = hkdf_sha1_ss(&master, &salt, method.key_len()).unwrap();
+        AeadCipher::new(method, &subkey).unwrap()
+    }
+
+    pub fn tcp_encrypt_frames(payload: &[u8], repeat: usize) -> usize {
+        let mut enc = bench_cipher();
+        let mut total = 0;
+        for _ in 0..repeat {
+            total += encrypt_chunk(&mut enc, payload, MAX_PAYLOAD).unwrap().len();
+        }
+        total
+    }
+
+    pub fn tcp_ciphertext(payload: &[u8], repeat: usize) -> Vec<u8> {
+        let mut enc = bench_cipher();
+        let mut out = Vec::new();
+        for _ in 0..repeat {
+            out.extend_from_slice(&encrypt_chunk(&mut enc, payload, MAX_PAYLOAD).unwrap());
+        }
+        out
+    }
+
+    pub fn tcp_decrypt_frames(ciphertext: &[u8]) -> usize {
+        let mut stream = SsStream {
+            stream: AnyStream::new(NullIo),
+            enc: bench_cipher(),
+            dec: SsDecryptor::Ready(Box::new(bench_cipher())),
+            max_payload: MAX_PAYLOAD,
+            rx_raw: Vec::new(),
+            pending_payload_len: None,
+            plain: Vec::new(),
+            plain_pos: 0,
+            tx_cipher: Vec::new(),
+            tx_accepted: 0,
+        };
+        let mut total = 0;
+        for chunk in ciphertext.chunks(16 * 1024) {
+            stream.rx_raw.extend_from_slice(chunk);
+            stream.pump_decrypt().unwrap();
+            total += stream.plain.len();
+            stream.plain.clear();
+            stream.plain_pos = 0;
+        }
+        total
+    }
+
+    pub fn udp_seal_2017(payload: &[u8]) -> Vec<u8> {
+        seal_aead2017_udp(
+            SsMethod::Aes128Gcm,
+            "mock-pass",
+            "203.0.113.10",
+            8388,
+            payload,
+        )
+        .unwrap()
+    }
+
+    pub fn udp_open_2017(packet: &[u8]) -> usize {
+        open_aead2017_udp(SsMethod::Aes128Gcm, "mock-pass", packet)
+            .unwrap()
+            .2
+            .len()
+    }
+
+    pub fn ss2022_udp_session() -> Ss2022UdpSession {
+        // 16 zero bytes, base64-encoded: benchmark-only mock PSK.
+        Ss2022UdpSession::new(SsMethod::Blake3Aes128Gcm, "AAAAAAAAAAAAAAAAAAAAAA==").unwrap()
+    }
+
+    pub fn ss2022_udp_seal(session: &mut Ss2022UdpSession, payload: &[u8]) -> usize {
+        session.seal("203.0.113.10", 8388, payload).unwrap().len()
+    }
+}

@@ -23,6 +23,14 @@ mod stats;
 mod stream;
 pub(crate) mod udp_relay;
 
+/// Benchmark-only surface; not a stable API.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    pub use crate::runtime::outbound::ss::bench as ss;
+    pub use crate::runtime::outbound::vmess::bench as vmess;
+}
+
 pub use auth::ProxyAuth;
 pub use capture::gateway::{GatewayClientRestriction, GatewayConfig, GatewayPlan};
 pub use capture::linux_route::{

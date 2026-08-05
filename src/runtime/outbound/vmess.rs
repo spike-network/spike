@@ -2044,3 +2044,123 @@ mod tests {
         assert!(length > 32);
     }
 }
+
+/// Benchmark-only access to the private framing hot paths.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+    use aes_gcm::aead::Aead;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct SliceIo {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl AsyncRead for SliceIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = std::cmp::min(buf.remaining(), self.data.len() - self.pos);
+            let pos = self.pos;
+            buf.put_slice(&self.data[pos..pos + n]);
+            self.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for SliceIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    const RESP_KEY: [u8; 16] = [0x33; 16];
+    const RESP_IV: [u8; 16] = [0x44; 16];
+
+    fn bench_stream(inner_data: Vec<u8>, read_state: ReadState) -> VmessStream {
+        VmessStream {
+            inner: AnyStream::new(SliceIo {
+                data: inner_data,
+                pos: 0,
+            }),
+            security: VmessSecurity::Aes128Gcm,
+            req_key: [0x11; 16],
+            req_iv: [0x22; 16],
+            resp_key: RESP_KEY,
+            resp_iv: RESP_IV,
+            resp_header: 0,
+            packet_mode: false,
+            read_state,
+            write_count: 0,
+            read_count: 0,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            read_waker: None,
+            write_waker: None,
+            pending_frame: None,
+            write_poison: None,
+            read_poison: None,
+            shutdown_state: ShutdownState::Open,
+        }
+    }
+
+    pub fn encode_frames(payload: &[u8], repeat: usize) -> usize {
+        let mut stream = bench_stream(Vec::new(), ReadState::Eof);
+        let mut total = 0;
+        for _ in 0..repeat {
+            total += stream
+                .encode_frame(payload, PendingFrameKind::Data)
+                .unwrap()
+                .wire
+                .len();
+        }
+        total
+    }
+
+    pub fn wire_frames(payload: &[u8], repeat: usize) -> Vec<u8> {
+        let aead = Aes128Gcm::new_from_slice(&RESP_KEY).unwrap();
+        let mut wire = Vec::new();
+        for count in 0..=repeat {
+            let body: &[u8] = if count < repeat { payload } else { &[] };
+            let nonce = VmessStream::aead_nonce(count as u16, &RESP_IV);
+            let ct = aead.encrypt(Nonce::from_slice(&nonce), body).unwrap();
+            wire.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&ct);
+        }
+        wire
+    }
+
+    pub fn decode_frames(wire: Vec<u8>) -> usize {
+        let mut stream = bench_stream(
+            wire,
+            ReadState::ChunkLen {
+                buf: [0u8; 2],
+                filled: 0,
+            },
+        );
+        let mut total = 0;
+        loop {
+            match stream.advance_read().unwrap() {
+                Some(pt) if pt.is_empty() => return total,
+                Some(pt) => total += pt.len(),
+                None => panic!("bench wire ended before EOF frame"),
+            }
+        }
+    }
+}
