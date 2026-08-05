@@ -899,19 +899,19 @@ impl PolicyEngine {
             if !chain_changed && !leaf_changed {
                 continue;
             }
-            match conn_log.kill(snap.id).await {
-                crate::runtime::stats::KillConnectionStatus::Requested => {
-                    killed = killed.saturating_add(1);
-                    info!(
-                        connection = snap.id,
-                        host = %snap.host,
-                        entry = %snap.entry_policy,
-                        old_policy = %snap.resolved_leaf,
-                        new_policy = %new_leaf,
-                        "kill connection due to policy changed"
-                    );
-                }
-                _ => {}
+            if matches!(
+                conn_log.kill(snap.id).await,
+                crate::runtime::stats::KillConnectionStatus::Requested
+            ) {
+                killed = killed.saturating_add(1);
+                info!(
+                    connection = snap.id,
+                    host = %snap.host,
+                    entry = %snap.entry_policy,
+                    old_policy = %snap.resolved_leaf,
+                    new_policy = %new_leaf,
+                    "kill connection due to policy changed"
+                );
             }
         }
         if killed > 0 {
