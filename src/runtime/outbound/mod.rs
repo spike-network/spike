@@ -1,17 +1,29 @@
 //! Outbound connectors: DIRECT, REJECT, HTTP, SOCKS5, Shadowsocks, Trojan.
 
-use crate::runtime::anytls;
+pub(crate) mod anytls;
+pub(crate) mod brutal;
+pub(crate) mod h2_connect;
+pub(crate) mod hysteria2;
+pub(crate) mod port_hopping;
+pub(crate) mod proxy_headers;
+pub(crate) mod quinn_datagram;
+mod salamander;
+mod simple_obfs;
+pub(crate) mod snell;
+pub(crate) mod ss;
+pub(crate) mod trojan;
+pub(crate) mod tuic;
+pub(crate) mod vmess;
+mod ws;
+
 use crate::runtime::dns::DnsResolver;
-use crate::runtime::hysteria2::{self, Hy2Config};
-use crate::runtime::port_hopping::PortHoppingConfig;
-use crate::runtime::proxy_headers;
-use crate::runtime::snell;
-use crate::runtime::ss::{self, SsMethod};
+use crate::runtime::outbound::hysteria2::Hy2Config;
+use crate::runtime::outbound::port_hopping::PortHoppingConfig;
+use crate::runtime::outbound::ss::SsMethod;
+use crate::runtime::outbound::tuic::TuicConfig;
+use crate::runtime::outbound::vmess::VmessSecurity;
 use crate::runtime::stream::AnyStream;
-use crate::runtime::trojan;
-use crate::runtime::tuic::{self, TuicConfig};
 use crate::runtime::udp_relay::PolicyDatagram;
-use crate::runtime::vmess::{self, VmessSecurity};
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashSet, VecDeque};
@@ -555,7 +567,7 @@ fn hysteria2_config(outbound: &Outbound) -> Hy2Config {
     };
     let download_bandwidth_bps = download_bandwidth
         .as_deref()
-        .and_then(crate::runtime::brutal::parse_bandwidth_bps);
+        .and_then(crate::runtime::outbound::brutal::parse_bandwidth_bps);
     Hy2Config {
         server: server.clone(),
         port: *port,
@@ -570,7 +582,7 @@ fn hysteria2_config(outbound: &Outbound) -> Hy2Config {
         download_bandwidth_bps,
         upload_bandwidth_bps: upload_bandwidth
             .as_deref()
-            .and_then(crate::runtime::brutal::parse_bandwidth_bps)
+            .and_then(crate::runtime::outbound::brutal::parse_bandwidth_bps)
             .or(download_bandwidth_bps),
     }
 }
@@ -693,7 +705,7 @@ pub async fn dial_with_transport(
         } => {
             if let Some(t) = transport {
                 let host = obfs_host.as_deref().unwrap_or(server);
-                let t = crate::runtime::simple_obfs::wrap_obfs(
+                let t = crate::runtime::outbound::simple_obfs::wrap_obfs(
                     t,
                     obfs.as_deref(),
                     host,
@@ -744,8 +756,9 @@ pub async fn dial_with_transport(
                 .context("trojan TLS over underlying-proxy")?;
                 if *ws {
                     let path = ws_path.as_deref().unwrap_or("/");
-                    let headers = crate::runtime::ws::parse_ws_headers(ws_headers.as_deref());
-                    stream = crate::runtime::ws::upgrade_websocket(
+                    let headers =
+                        crate::runtime::outbound::ws::parse_ws_headers(ws_headers.as_deref());
+                    stream = crate::runtime::outbound::ws::upgrade_websocket(
                         stream,
                         server_name,
                         *port,
@@ -786,7 +799,7 @@ pub async fn dial_with_transport(
         } => {
             if let Some(t) = transport {
                 let host = obfs_host.as_deref().unwrap_or(server);
-                let t = crate::runtime::simple_obfs::wrap_obfs(
+                let t = crate::runtime::outbound::simple_obfs::wrap_obfs(
                     t,
                     obfs.as_deref(),
                     host,
@@ -870,7 +883,7 @@ pub async fn dial_with_transport(
             max_streams,
             trust_tunnel,
         } => {
-            let cfg = crate::runtime::h2_connect::H2ConnectConfig {
+            let cfg = crate::runtime::outbound::h2_connect::H2ConnectConfig {
                 server: server.clone(),
                 port: *port,
                 username: username.clone(),
@@ -884,7 +897,7 @@ pub async fn dial_with_transport(
                 trust_tunnel: *trust_tunnel,
             };
             if let Some(stream) = transport {
-                crate::runtime::h2_connect::dial_h2_connect_over(
+                crate::runtime::outbound::h2_connect::dial_h2_connect_over(
                     &cfg,
                     stream,
                     target_host,
@@ -892,8 +905,13 @@ pub async fn dial_with_transport(
                 )
                 .await
             } else {
-                crate::runtime::h2_connect::dial_h2_connect(&cfg, target_host, target_port, opts)
-                    .await
+                crate::runtime::outbound::h2_connect::dial_h2_connect(
+                    &cfg,
+                    target_host,
+                    target_port,
+                    opts,
+                )
+                .await
             }
         }
         Outbound::Vmess {
@@ -925,9 +943,10 @@ pub async fn dial_with_transport(
                 }
                 if *ws {
                     let path = ws_path.as_deref().unwrap_or("/");
-                    let headers = crate::runtime::ws::parse_ws_headers(ws_headers.as_deref());
+                    let headers =
+                        crate::runtime::outbound::ws::parse_ws_headers(ws_headers.as_deref());
                     let (websocket_host, _) = trojan::resolve_sni(server, sni.as_deref());
-                    t = crate::runtime::ws::upgrade_websocket(
+                    t = crate::runtime::outbound::ws::upgrade_websocket(
                         t,
                         websocket_host,
                         *port,

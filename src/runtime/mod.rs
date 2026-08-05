@@ -1,8 +1,6 @@
 //! Minimal data-plane: mixed inbound + rule match + basic outbounds.
 
-mod anytls;
 mod auth;
-mod brutal;
 mod capture;
 mod compat;
 mod control;
@@ -21,8 +19,6 @@ mod general;
 mod geoip;
 mod group;
 mod group_test_tasks;
-mod h2_connect;
-pub(crate) mod hysteria2;
 mod inbound;
 mod limits;
 mod linux_route;
@@ -32,32 +28,21 @@ mod mtproto;
 mod outbound;
 mod policy;
 mod policy_path;
-mod port_hopping;
 mod provider_refresh;
-mod proxy_headers;
-mod quinn_datagram;
 mod readiness;
 mod remote_cache;
 mod remote_include;
 mod router;
-mod salamander;
-mod simple_obfs;
-mod snell;
-mod ss;
 mod state;
 mod stats;
 mod stream;
 mod tproxy;
 mod tproxy_udp;
-mod trojan;
-mod tuic;
 mod tun;
 mod tun_tcp;
 mod tun_udp;
 pub(crate) mod udp_relay;
 mod udp_session_table;
-mod vmess;
-mod ws;
 
 pub use auth::ProxyAuth;
 pub use capture::{

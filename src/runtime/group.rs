@@ -1,9 +1,9 @@
 //! Proxy group runtime: select / url-test / fallback / load-balance.
 
 use crate::runtime::dns::DnsResolver;
+use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
 use crate::runtime::outbound::{self, Outbound, ResolvedAddresses};
 use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
-use crate::runtime::proxy_headers::{self, ProxyHeader};
 use crate::runtime::stats::{ConnectionLog, RuntimeMetrics};
 use crate::runtime::stream::{AnyStream, format_route_chain_from_parts};
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
@@ -824,7 +824,7 @@ impl PolicyEngine {
             self.retest_active_connection_policy_and_kill_mismatch()
                 .await;
         }
-        crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok((group, member))
     }
 
@@ -848,7 +848,7 @@ impl PolicyEngine {
             self.retest_active_connection_policy_and_kill_mismatch()
                 .await;
         }
-        crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok(group)
     }
 
@@ -1384,7 +1384,10 @@ impl PolicyEngine {
         }
 
         if route_changed {
-            crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
+            crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!(
+                "{:p}:",
+                self
+            ));
         }
     }
 
@@ -2164,7 +2167,7 @@ impl PolicyEngine {
             let transport_scope = format!("{:p}:{policy}:{underlying}", Arc::as_ptr(self));
             let route_chain = chain.clone();
             return finish_outbound_route(
-                crate::runtime::anytls::dial_anytls_over_reused(
+                crate::runtime::outbound::anytls::dial_anytls_over_reused(
                     transport_scope,
                     server,
                     *port,
@@ -2188,7 +2191,7 @@ impl PolicyEngine {
                             .with_context(|| {
                                 format!("underlying-proxy `{underlying}` to {server}:{port}")
                             })?;
-                        crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+                        crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
                             transport,
                             server,
                             sni.as_deref(),
@@ -3133,7 +3136,10 @@ impl PolicyEngine {
         state.last_eval.insert(group.name.clone(), Instant::now());
         drop(state);
         if self.finalize_auto_group_selection(group.as_ref()).await {
-            crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
+            crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!(
+                "{:p}:",
+                self
+            ));
         }
     }
 

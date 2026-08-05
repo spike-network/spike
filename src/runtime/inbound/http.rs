@@ -1041,7 +1041,7 @@ async fn finish_snell_reply_race(
 fn relay_task_has_snell_reply_error(
     result: &std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
 ) -> bool {
-    matches!(result, Ok(Err(error)) if crate::runtime::snell::is_reply_error(error))
+    matches!(result, Ok(Err(error)) if crate::runtime::outbound::snell::is_reply_error(error))
 }
 
 #[cfg(test)]
@@ -1074,7 +1074,7 @@ fn finish_relay_task(
             tracing::debug!(direction, error = %error, "relay peer closed");
             Ok(RelayTaskCompletion::ExpectedDisconnect)
         }
-        Err(error) if peer_closed && crate::runtime::snell::is_reply_error(&error) => {
+        Err(error) if peer_closed && crate::runtime::outbound::snell::is_reply_error(&error) => {
             tracing::debug!(direction, error = %error, "relay peer cancelled during Snell reply");
             Ok(RelayTaskCompletion::ExpectedDisconnect)
         }
@@ -1398,7 +1398,7 @@ mod tests {
             )),
             RelayTestCompletion::SnellReply => std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                crate::runtime::snell::ReplyError::Closed,
+                crate::runtime::outbound::snell::ReplyError::Closed,
             ))),
         }
     }
@@ -1593,7 +1593,7 @@ mod tests {
         let forward = HttpForwardMetadata {
             username: Some("alice".into()),
             password: Some("secret".into()),
-            headers: crate::runtime::proxy_headers::parse_and_expand(Some(
+            headers: crate::runtime::outbound::proxy_headers::parse_and_expand(Some(
                 "Host: camouflage.example;X-Client: new;X-Padding: <random-string(16)>",
             ))
             .unwrap(),
@@ -1863,7 +1863,7 @@ mod tests {
         let client_to_remote = Ok(Ok(()));
         let remote_to_client = Ok(Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
-            crate::runtime::snell::ReplyError::Closed,
+            crate::runtime::outbound::snell::ReplyError::Closed,
         )));
 
         finish_relay_tasks(client_to_remote, remote_to_client).unwrap();
@@ -1893,7 +1893,7 @@ mod tests {
     fn relay_accepts_snell_rejection_after_client_closes() {
         let client_to_remote = Ok(Ok(()));
         let remote_to_client = Ok(Err(std::io::Error::other(
-            crate::runtime::snell::ReplyError::Rejected,
+            crate::runtime::outbound::snell::ReplyError::Rejected,
         )));
 
         finish_relay_tasks(client_to_remote, remote_to_client).unwrap();
@@ -1903,7 +1903,7 @@ mod tests {
     fn relay_rejects_snell_eof_while_client_is_open() {
         let remote_to_client = Ok(Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
-            crate::runtime::snell::ReplyError::Closed,
+            crate::runtime::outbound::snell::ReplyError::Closed,
         )));
 
         let error = finish_relay_task("remote->client", remote_to_client, false).unwrap_err();

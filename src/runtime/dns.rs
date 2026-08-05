@@ -1161,7 +1161,7 @@ impl DnsResolver {
                     let stream = self
                         .dial_encrypted_endpoint(&host, port, "TCP", None)
                         .await?;
-                    let tls = crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+                    let tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
                         stream,
                         sni,
                         None,

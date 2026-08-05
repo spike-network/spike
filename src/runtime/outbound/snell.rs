@@ -225,9 +225,14 @@ pub async fn dial_snell(
         .await
         .with_context(|| format!("snell connect {server}:{port}"))?;
     let host = obfs_host.unwrap_or(server);
-    let stream =
-        crate::runtime::simple_obfs::wrap_obfs(AnyStream::new(tcp), obfs, host, port, obfs_uri)
-            .await?;
+    let stream = crate::runtime::outbound::simple_obfs::wrap_obfs(
+        AnyStream::new(tcp),
+        obfs,
+        host,
+        port,
+        obfs_uri,
+    )
+    .await?;
     dial_snell_over_inner(stream, psk, reuse, target_host, target_port).await
 }
 

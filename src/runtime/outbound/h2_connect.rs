@@ -6,7 +6,7 @@
 //! Sessions are pooled per (server, port, sni, auth) up to `max_streams`
 //! concurrent tunnels per underlying HTTP/2 connection.
 
-use crate::runtime::proxy_headers::{self, ProxyHeader};
+use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use http::{Method, Request};
@@ -162,7 +162,7 @@ impl H2Session {
         } else {
             cfg.alpn.clone()
         };
-        let tls = crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+        let tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
             stream,
             &cfg.server,
             cfg.sni.as_deref(),

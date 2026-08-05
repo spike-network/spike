@@ -14,8 +14,10 @@
 //! (`gecko-password`) obfuscation are supported.
 
 use crate::runtime::gecko::{self, GeckoReassembler};
-use crate::runtime::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp};
-use crate::runtime::quinn_datagram::PolicyUdpSocket;
+use crate::runtime::outbound::port_hopping::{
+    PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp,
+};
+use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::PolicyDatagram;
 use anyhow::{Context, Result, bail};
@@ -90,7 +92,7 @@ async fn dial_hysteria2_inner(
         .map(PortHoppingSchedule::current_port)
         .unwrap_or(cfg.port);
     let (server_name, disable_sni) =
-        crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
+        crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
 
     // Resolve server (respect ipv6 / etc hosts via shared helper logic)
     let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
@@ -207,7 +209,7 @@ impl Hy2UdpConn {
             .map(PortHoppingSchedule::current_port)
             .unwrap_or(cfg.port);
         let (server_name, disable_sni) =
-            crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
+            crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
         let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
@@ -515,7 +517,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
 
         let mut first = true;
         for plain in plains {
-            let wire = crate::runtime::salamander::obfuscate(&self.psk, &plain)
+            let wire = crate::runtime::outbound::salamander::obfuscate(&self.psk, &plain)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             if first {
                 first = false;
@@ -590,7 +592,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                     let got = meta[i].len;
                     let packet = &tmp_bufs[i][..got];
                     let mut plain_buf = vec![0u8; got];
-                    let plain_len = match crate::runtime::salamander::deobfuscate(
+                    let plain_len = match crate::runtime::outbound::salamander::deobfuscate(
                         &self.psk,
                         packet,
                         &mut plain_buf,
@@ -678,7 +680,7 @@ fn make_client_config(
             .map(|value| value.as_bytes().to_vec())
             .collect()
     };
-    let mut tls = crate::runtime::trojan::build_tls_config_alpn(
+    let mut tls = crate::runtime::outbound::trojan::build_tls_config_alpn(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         &alpn,
@@ -690,8 +692,9 @@ fn make_client_config(
     let mut client = ClientConfig::new(Arc::new(quic_tls));
     if let Some(bps) = upload_bps {
         let mut transport = quinn::TransportConfig::default();
-        transport
-            .congestion_controller_factory(Arc::new(crate::runtime::brutal::BrutalFactory { bps }));
+        transport.congestion_controller_factory(Arc::new(
+            crate::runtime::outbound::brutal::BrutalFactory { bps },
+        ));
         client.transport_config(Arc::new(transport));
     }
     Ok(client)
@@ -717,7 +720,7 @@ async fn auth_h3(conn: &Connection, password: &str, download_bps: Option<u64>) -
 
     // Hysteria-CC-RX is max receive rate in **bytes/s** (0 = unknown / unlimited)
     let cc_rx = download_bps
-        .map(crate::runtime::brutal::bps_to_bytes_per_sec)
+        .map(crate::runtime::outbound::brutal::bps_to_bytes_per_sec)
         .unwrap_or(0);
 
     let req = Request::builder()

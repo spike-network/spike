@@ -82,9 +82,14 @@ pub async fn dial_ss(
         .await
         .with_context(|| format!("ss connect {server}:{port}"))?;
     let host = obfs_host.unwrap_or(server);
-    let stream =
-        crate::runtime::simple_obfs::wrap_obfs(AnyStream::new(stream), obfs, host, port, obfs_uri)
-            .await?;
+    let stream = crate::runtime::outbound::simple_obfs::wrap_obfs(
+        AnyStream::new(stream),
+        obfs,
+        host,
+        port,
+        obfs_uri,
+    )
+    .await?;
     dial_ss_over(stream, method, password, target_host, target_port).await
 }
 

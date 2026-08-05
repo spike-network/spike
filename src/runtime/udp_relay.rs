@@ -9,15 +9,15 @@
 
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
-use crate::runtime::hysteria2::{Hy2Config, Hy2UdpConn};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
+use crate::runtime::outbound::hysteria2::{Hy2Config, Hy2UdpConn};
+use crate::runtime::outbound::ss::{self, Ss2022UdpSession, SsMethod};
+use crate::runtime::outbound::tuic::{TuicConfig, TuicUdpConn};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::policy::LeafPolicy;
-use crate::runtime::ss::{self, Ss2022UdpSession, SsMethod};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::tproxy::TproxyUdpReplySocket;
-use crate::runtime::tuic::{TuicConfig, TuicUdpConn};
 use anyhow::{Context, Result, bail};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -1925,10 +1925,10 @@ async fn run_outbound_session(
             };
             let down = download_bandwidth
                 .as_deref()
-                .and_then(crate::runtime::brutal::parse_bandwidth_bps);
+                .and_then(crate::runtime::outbound::brutal::parse_bandwidth_bps);
             let up = upload_bandwidth
                 .as_deref()
-                .and_then(crate::runtime::brutal::parse_bandwidth_bps)
+                .and_then(crate::runtime::outbound::brutal::parse_bandwidth_bps)
                 .or(down);
             let cfg = Hy2Config {
                 server,
@@ -2045,7 +2045,7 @@ async fn session_vmess(
     server: &str,
     sport: u16,
     uuid: &str,
-    security: crate::runtime::vmess::VmessSecurity,
+    security: crate::runtime::outbound::vmess::VmessSecurity,
     use_tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
@@ -2074,7 +2074,7 @@ async fn session_vmess(
                 if !tunnels.contains_key(&key) {
                     let t = match transport.as_ref() {
                         Some(transport) => {
-                            crate::runtime::vmess::dial_vmess_udp_over(
+                            crate::runtime::outbound::vmess::dial_vmess_udp_over(
                                 transport.dial().await?,
                                 server,
                                 sport,
@@ -2094,7 +2094,7 @@ async fn session_vmess(
                             .await?
                         }
                         None => {
-                            crate::runtime::vmess::dial_vmess_udp(
+                            crate::runtime::outbound::vmess::dial_vmess_udp(
                                 server,
                                 sport,
                                 uuid,
@@ -2373,7 +2373,7 @@ async fn session_socks5(
         ),
     };
     if tls {
-        control = crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+        control = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
             control,
             server,
             sni,
@@ -2537,7 +2537,7 @@ async fn session_trojan(
 ) -> Result<()> {
     let stream = match transport {
         Some(transport) => {
-            crate::runtime::trojan::open_udp_tunnel_over(
+            crate::runtime::outbound::trojan::open_udp_tunnel_over(
                 transport,
                 server,
                 sport,
@@ -2553,7 +2553,7 @@ async fn session_trojan(
             .await?
         }
         None => {
-            crate::runtime::trojan::open_udp_tunnel(
+            crate::runtime::outbound::trojan::open_udp_tunnel(
                 server,
                 sport,
                 password,
@@ -2575,14 +2575,14 @@ async fn session_trojan(
         tokio::select! {
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
-                if let Err(e) = crate::runtime::trojan::write_udp_packet(
+                if let Err(e) = crate::runtime::outbound::trojan::write_udp_packet(
                     &mut wr, &host, port, &payload
                 ).await {
                     debug!(error = %e, "trojan udp write");
                     break;
                 }
             }
-            r = crate::runtime::trojan::read_udp_packet(&mut rd) => {
+            r = crate::runtime::outbound::trojan::read_udp_packet(&mut rd) => {
                 match r {
                     Ok((h, p, data)) => {
                         reply_sink.send(&h, p, &data).await?;
@@ -4281,7 +4281,7 @@ Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRE
 
     #[tokio::test]
     async fn quinn_socket_preserves_datagrams_over_a_policy() {
-        use crate::runtime::quinn_datagram::PolicyUdpSocket;
+        use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
         use quinn::AsyncUdpSocket;
         use std::future::poll_fn;
         use std::io::IoSliceMut;

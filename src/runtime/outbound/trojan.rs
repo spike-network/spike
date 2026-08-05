@@ -102,10 +102,16 @@ pub async fn dial_trojan(
     .await?;
     if ws {
         let path = ws_path.unwrap_or("/");
-        let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
-        stream = crate::runtime::ws::upgrade_websocket(stream, server_name, port, path, &headers)
-            .await
-            .context("trojan websocket upgrade")?;
+        let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers);
+        stream = crate::runtime::outbound::ws::upgrade_websocket(
+            stream,
+            server_name,
+            port,
+            path,
+            &headers,
+        )
+        .await
+        .context("trojan websocket upgrade")?;
     }
     dial_trojan_over(stream, password, target_host, target_port).await
 }
@@ -187,10 +193,16 @@ pub async fn open_udp_tunnel_over(
     .await?;
     if ws {
         let path = ws_path.unwrap_or("/");
-        let headers = crate::runtime::ws::parse_ws_headers(ws_headers);
-        stream = crate::runtime::ws::upgrade_websocket(stream, server_name, port, path, &headers)
-            .await
-            .context("trojan-udp websocket upgrade")?;
+        let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers);
+        stream = crate::runtime::outbound::ws::upgrade_websocket(
+            stream,
+            server_name,
+            port,
+            path,
+            &headers,
+        )
+        .await
+        .context("trojan-udp websocket upgrade")?;
     }
 
     let header = request_header(password, UDP_ASSOCIATE, "0.0.0.0", 0)?;

@@ -272,8 +272,8 @@ impl Session {
         let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
             .await
             .with_context(|| format!("anytls connect {server}:{port}"))?;
-        let (server_name, _) = crate::runtime::trojan::resolve_sni(server, sni);
-        let tls = crate::runtime::trojan::wrap_tls_stream_proxy_configured(
+        let (server_name, _) = crate::runtime::outbound::trojan::resolve_sni(server, sni);
+        let tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
             AnyStream::new(tcp),
             server,
             sni,

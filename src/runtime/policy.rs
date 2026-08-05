@@ -4,8 +4,8 @@ use crate::profile::{
     BUILTIN_POLICIES, Entry, Profile, is_builtin_reject_policy, parse_group_body, parse_proxy_body,
 };
 use crate::runtime::outbound::Outbound;
+use crate::runtime::outbound::ss::SsMethod;
 use crate::runtime::remote_cache;
-use crate::runtime::ss::SsMethod;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -1026,7 +1026,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             let hopping_interval = param_str(p, "port-hopping-interval");
             let port_hopping = param_str(p, "port-hopping")
                 .map(|value| {
-                    crate::runtime::port_hopping::PortHoppingConfig::parse(
+                    crate::runtime::outbound::port_hopping::PortHoppingConfig::parse(
                         &value,
                         hopping_interval.as_deref(),
                     )
@@ -1065,7 +1065,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
                 headers: param_str(p, "headers"),
-                max_streams: crate::runtime::h2_connect::parse_max_streams(
+                max_streams: crate::runtime::outbound::h2_connect::parse_max_streams(
                     param_str(p, "max-streams").as_deref(),
                 ),
                 trust_tunnel: trust,
@@ -1079,7 +1079,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             }
             let uuid = param_str(p, "username")
                 .ok_or_else(|| anyhow::anyhow!("vmess missing username (uuid)"))?;
-            let security = crate::runtime::vmess::VmessSecurity::parse(
+            let security = crate::runtime::outbound::vmess::VmessSecurity::parse(
                 param_str(p, "encrypt-method").as_deref().unwrap_or("auto"),
             );
             let sni = param_str(p, "sni");
@@ -1134,7 +1134,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             let hopping_interval = param_str(p, "port-hopping-interval");
             let port_hopping = param_str(p, "port-hopping")
                 .map(|value| {
-                    crate::runtime::port_hopping::PortHoppingConfig::parse(
+                    crate::runtime::outbound::port_hopping::PortHoppingConfig::parse(
                         &value,
                         hopping_interval.as_deref(),
                     )

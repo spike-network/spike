@@ -5,8 +5,10 @@
 //!
 //! Spec v5: https://github.com/tuic-protocol/tuic/blob/master/SPEC.md
 
-use crate::runtime::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp};
-use crate::runtime::quinn_datagram::PolicyUdpSocket;
+use crate::runtime::outbound::port_hopping::{
+    PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp,
+};
+use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::PolicyDatagram;
 use anyhow::{Context, Result, bail};
@@ -79,7 +81,7 @@ async fn dial_tuic_inner(
 
     let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
     let (server_name, disable_sni) =
-        crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
+        crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
     debug!(%addr, sni = %server_name, "tuic quic dial");
 
     let socket = datagram.map(|datagram| {
@@ -201,7 +203,7 @@ impl TuicUdpConn {
             .unwrap_or(cfg.port);
         let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
         let (server_name, disable_sni) =
-            crate::runtime::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
+            crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
                 PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
@@ -474,7 +476,7 @@ fn make_client_config(
     alpn: &[Vec<u8>],
     disable_sni: bool,
 ) -> Result<ClientConfig> {
-    let mut tls = crate::runtime::trojan::build_tls_config_alpn(
+    let mut tls = crate::runtime::outbound::trojan::build_tls_config_alpn(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
