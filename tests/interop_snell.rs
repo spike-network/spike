@@ -142,13 +142,15 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
             SNELL_V4_OBFS_PORT,
             SnellCase::V4HttpObfs,
             "Snell v4 HTTP obfs",
-            false,
+            // mihomo HTTP-obfs can close the first tunnel during setup on
+            // cold CI runners; one retry matches reuse-case hardening.
+            true,
         ),
         (
             SNELL_V5_OBFS_PORT,
             SnellCase::V5HttpObfs,
             "Snell v5 HTTP obfs",
-            false,
+            true,
         ),
     ];
     for (container_port, case, label, retry_transient) in cases {

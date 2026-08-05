@@ -85,9 +85,11 @@ fn strict_compat_rejects_parse_only_proxy_parameters_and_rule_modifiers() {
 fn partial_parameter_policy_controls_parameter_diagnostics() {
     let output = check("compat-parameters.conf", &["--compat-partial", "error"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    // policy-regex-filter is Active; remote policy-path remains Partial and is
+    // promoted to a hard error under --compat-partial=error.
     assert!(
         stderr(&output).contains(
-            "compat error: group parameter `policy-regex-filter` (Auto): parameter is consumed with documented matching or provider limitations"
+            "compat error: group parameter `policy-path` (Auto): remote provider loading is cache-first and refreshes asynchronously"
         ),
         "{}",
         stderr(&output)
