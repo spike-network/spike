@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::debug;
 
 const CMD_WASTE: u8 = 0;
@@ -34,6 +34,10 @@ const CMD_SERVER_SETTINGS: u8 = 10;
 
 const MAX_STREAMS_PER_SESSION: usize = 64;
 const MAX_SESSIONS_PER_KEY: usize = 4;
+/// Cap on queued wire frames per session. A slow upstream must not let a
+/// fast client buffer without bound; data writers wait for permits while
+/// control frames fall back to a non-blocking send.
+const WRITE_QUEUE_FRAMES: u32 = 1024;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -245,10 +249,65 @@ struct PendingOpen {
     tx: oneshot::Sender<Result<()>>,
 }
 
-struct Session {
-    /// Serialised write path: full wire frames.
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+/// Serialised session write path with permit-based backpressure.
+#[derive(Clone)]
+struct WritePipe {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    permits: Arc<Semaphore>,
     write_dead: Arc<AtomicBool>,
+}
+
+impl WritePipe {
+    /// Queues a data frame, waiting for queue capacity so a slow upstream
+    /// applies backpressure to the writers instead of growing memory.
+    async fn send_frame(&self, cmd: u8, sid: u32, data: &[u8]) -> Result<()> {
+        if self.write_dead.load(Ordering::Relaxed) {
+            bail!("anytls write closed");
+        }
+        if data.len() > u16::MAX as usize {
+            bail!("anytls frame too large");
+        }
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
+        self.tx
+            .send(build_frame(cmd, sid, data))
+            .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
+        drop(permit);
+        Ok(())
+    }
+
+    /// Best-effort queue for control frames from synchronous contexts
+    /// (heartbeats, FIN on drop).
+    fn try_control_frame(&self, cmd: u8, sid: u32, data: &[u8]) -> Result<()> {
+        if self.write_dead.load(Ordering::Relaxed) {
+            bail!("anytls write closed");
+        }
+        if self.permits.try_acquire().is_err() {
+            bail!("anytls write queue full");
+        }
+        self.tx
+            .send(build_frame(cmd, sid, data))
+            .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
+        Ok(())
+    }
+}
+
+fn build_frame(cmd: u8, sid: u32, data: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(7 + data.len());
+    frame.push(cmd);
+    frame.extend_from_slice(&sid.to_be_bytes());
+    frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    frame.extend_from_slice(data);
+    frame
+}
+
+struct Session {
+    /// Serialised write path with backpressure (full wire frames).
+    write: WritePipe,
     next_sid: AtomicU32,
     active: AtomicUsize,
     dead: Arc<AtomicBool>,
@@ -293,6 +352,11 @@ impl Session {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let write_dead = Arc::new(AtomicBool::new(false));
+        let write = WritePipe {
+            tx: write_tx,
+            permits: Arc::new(Semaphore::new(WRITE_QUEUE_FRAMES as usize)),
+            write_dead: write_dead.clone(),
+        };
         let write_dead_w = write_dead.clone();
 
         tokio::spawn(async move {
@@ -312,22 +376,13 @@ impl Session {
         let streams_r = streams.clone();
         let pending_r = pending.clone();
         let dead_r = dead.clone();
-        let write_tx_r = write_tx.clone();
-        let write_dead_r = write_dead.clone();
+        let write_r = write.clone();
 
         let reader = tokio::spawn(async move {
             loop {
                 match read_frame(&mut rd).await {
                     Ok((cmd, sid, data)) => {
-                        if let Err(e) = dispatch(
-                            cmd,
-                            sid,
-                            data,
-                            &streams_r,
-                            &pending_r,
-                            &write_tx_r,
-                            &write_dead_r,
-                        ) {
+                        if let Err(e) = dispatch(cmd, sid, data, &streams_r, &pending_r, &write_r) {
                             debug!(error = %e, "anytls dispatch");
                             if e.to_string().contains("alert") {
                                 break;
@@ -354,8 +409,7 @@ impl Session {
         });
 
         Ok(Arc::new(Self {
-            write_tx,
-            write_dead,
+            write,
             next_sid: AtomicU32::new(1),
             active: AtomicUsize::new(0),
             dead,
@@ -366,7 +420,7 @@ impl Session {
     }
 
     fn alive(&self) -> bool {
-        !self.dead.load(Ordering::Relaxed) && !self.write_dead.load(Ordering::Relaxed)
+        !self.dead.load(Ordering::Relaxed) && !self.write.write_dead.load(Ordering::Relaxed)
     }
 
     fn stream_count(&self) -> usize {
@@ -403,11 +457,11 @@ impl Session {
         // the target (HandshakeSuccess). Waiting for SYNACK before the address
         // deadlocks for ~8s and makes probes always hit the test timeout.
         // Order must match anytls-go: SYN → PSH(SocksAddr) → wait SYNACK.
-        self.send_frame(CMD_SYN, sid, &[])?;
+        self.write.send_frame(CMD_SYN, sid, &[]).await?;
 
         let mut addr = Vec::new();
         append_socks_addr(&mut addr, host, port)?;
-        self.send_frame(CMD_PSH, sid, &addr)?;
+        self.write.send_frame(CMD_PSH, sid, &addr).await?;
 
         // Wait for SYNACK (v2) with timeout; v1 servers may never send one.
         // Early PSH from the remote also completes this wait (see dispatch).
@@ -433,27 +487,10 @@ impl Session {
             rx: data_rx,
             pending: Vec::new(),
             pending_pos: 0,
+            write_off: 0,
             closed: false,
             fin_sent: false,
         })
-    }
-
-    fn send_frame(&self, cmd: u8, sid: u32, data: &[u8]) -> Result<()> {
-        if !self.alive() {
-            bail!("anytls session dead");
-        }
-        if data.len() > u16::MAX as usize {
-            bail!("anytls frame too large");
-        }
-        let mut frame = Vec::with_capacity(7 + data.len());
-        frame.push(cmd);
-        frame.extend_from_slice(&sid.to_be_bytes());
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        frame.extend_from_slice(data);
-        self.write_tx
-            .send(frame)
-            .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
-        Ok(())
     }
 
     fn unregister(&self, sid: u32) {
@@ -469,19 +506,12 @@ fn dispatch(
     data: Vec<u8>,
     streams: &Mutex<HashMap<u32, StreamEntry>>,
     pending: &Mutex<HashMap<u32, PendingOpen>>,
-    write_tx: &mpsc::UnboundedSender<Vec<u8>>,
-    write_dead: &AtomicBool,
+    write: &WritePipe,
 ) -> Result<()> {
     match cmd {
         CMD_WASTE => Ok(()),
         CMD_HEART_REQ => {
-            if write_dead.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let mut frame = vec![0u8; 7];
-            frame[0] = CMD_HEART_RESP;
-            frame[1..5].copy_from_slice(&sid.to_be_bytes());
-            let _ = write_tx.send(frame);
+            let _ = write.try_control_frame(CMD_HEART_RESP, sid, &[]);
             Ok(())
         }
         CMD_ALERT => {
@@ -545,6 +575,9 @@ struct MuxStream {
     rx: mpsc::UnboundedReceiver<StreamMsg>,
     pending: Vec<u8>,
     pending_pos: usize,
+    /// Resumption offset into the current write buffer when the session
+    /// write queue applied backpressure.
+    write_off: usize,
     closed: bool,
     fin_sent: bool,
 }
@@ -552,7 +585,7 @@ struct MuxStream {
 impl Drop for MuxStream {
     fn drop(&mut self) {
         if !self.fin_sent {
-            let _ = self.session.send_frame(CMD_FIN, self.sid, &[]);
+            let _ = self.session.write.try_control_frame(CMD_FIN, self.sid, &[]);
             self.fin_sent = true;
         }
         self.session.unregister(self.sid);
@@ -604,8 +637,8 @@ impl AsyncRead for MuxStream {
 
 impl AsyncWrite for MuxStream {
     fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.closed || self.fin_sent {
@@ -614,14 +647,44 @@ impl AsyncWrite for MuxStream {
                 "anytls stream closed",
             )));
         }
-        let mut off = 0;
+        if !self.session.alive() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls session dead",
+            )));
+        }
+        let mut off = self.write_off;
         while off < buf.len() {
             let end = (off + 0xFFFF).min(buf.len());
-            if let Err(e) = self.session.send_frame(CMD_PSH, self.sid, &buf[off..end]) {
-                return Poll::Ready(Err(io::Error::other(e)));
+            let frames = u32::try_from((end - off).div_ceil(0xFFFF)).unwrap_or(1);
+            let pipe = self.session.write.clone();
+            let mut acquire = Box::pin(pipe.permits.acquire_many_owned(frames));
+            match acquire.as_mut().poll(cx) {
+                Poll::Pending => {
+                    // Queue is full: a slow upstream applies backpressure
+                    // instead of letting queued frames grow without bound.
+                    self.write_off = off;
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "anytls write closed",
+                    )));
+                }
+                Poll::Ready(Ok(_permit)) => {
+                    let frame = build_frame(CMD_PSH, self.sid, &buf[off..end]);
+                    if self.session.write.tx.send(frame).is_err() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "anytls write closed",
+                        )));
+                    }
+                    off = end;
+                }
             }
-            off = end;
         }
+        self.write_off = 0;
         Poll::Ready(Ok(buf.len()))
     }
 
@@ -631,7 +694,7 @@ impl AsyncWrite for MuxStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if !self.fin_sent {
-            let _ = self.session.send_frame(CMD_FIN, self.sid, &[]);
+            let _ = self.session.write.try_control_frame(CMD_FIN, self.sid, &[]);
             self.fin_sent = true;
             self.closed = true;
         }
