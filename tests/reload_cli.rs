@@ -10,6 +10,7 @@ const CONTROL_PASSWORD: &str = "control-secret";
 
 struct RunningSpike {
     child: Child,
+    root: PathBuf,
     profile: PathBuf,
     base_url: String,
     candidate_wifi_port: u16,
@@ -29,14 +30,21 @@ impl RunningSpike {
             .collect();
         drop(listeners);
 
-        let profile = std::env::temp_dir().join(format!(
-            "spike-reload-cli-{}-{}.conf",
+        // Dedicated directory: spike watches the profile's parent for
+        // changes, and a shared temp dir picks up unrelated *.conf
+        // writes from other test binaries.
+        // Keep the name short: spike also binds a scratch socket next to
+        // the API socket and Unix paths are capped at SUN_LEN.
+        let root = std::env::temp_dir().join(format!(
+            "srl-{}-{:x}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
+        std::fs::create_dir_all(&root).unwrap();
+        let profile = root.join("profile.conf");
         std::fs::write(
             &profile,
             format!(
@@ -77,6 +85,7 @@ impl RunningSpike {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
         let mut runtime = Self {
             child,
+            root,
             profile,
             base_url: format!("http://{address}"),
             candidate_wifi_port,
@@ -168,9 +177,7 @@ impl Drop for RunningSpike {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
