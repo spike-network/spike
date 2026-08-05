@@ -479,6 +479,8 @@ jobs:
             fi
             if [[ "${health}" == "unhealthy" ]]; then
               docker inspect --format '{{json .State.Health}}' "${SPIKE_CONTAINER_NAME}"
+              docker inspect --format '{{json .State}}' "${SPIKE_CONTAINER_NAME}" || true
+              docker logs "${SPIKE_CONTAINER_NAME}" || true
               exit 1
             fi
             sleep 1
