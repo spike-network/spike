@@ -66,6 +66,7 @@ impl RunningSpike {
             "run".to_string(),
             "--file".to_string(),
             profile.display().to_string(),
+            "--no-profile-watch".to_string(),
             "--listen".to_string(),
             "127.0.0.1".to_string(),
             "--mixed-port".to_string(),
