@@ -72,6 +72,18 @@ impl SpikeProcess {
             skip_cert_verify,
             port_hopping,
         );
+        let log_dir = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("spike-interop-logs"));
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let stderr_path = log_dir.join(format!(
+            "spike-{}-{}.stderr.log",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -86,7 +98,7 @@ impl SpikeProcess {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
             .spawn()
             .unwrap();
         let mut process = Self {
@@ -318,7 +330,7 @@ fn write_profile(
     std::fs::write(
         &path,
         format!(
-            "[Proxy]\n\
+            "[General]\nloglevel = verbose\n[Proxy]\n\
              Reference = hysteria2, 127.0.0.1, {server_port}, password={password}, \
              download-bandwidth=100, sni={HYSTERIA_HOST}, skip-cert-verify={skip_cert_verify}{}{}\n\
              [Rule]\n\
