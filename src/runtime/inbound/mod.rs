@@ -13,7 +13,8 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::ConnectionActivityMarker;
-use crate::runtime::stream::{AnyStream, format_route_chain_from_parts};
+use crate::runtime::stats::ConnectionLog;
+use crate::runtime::stream::{AnyStream, format_route_chain, format_route_chain_from_parts};
 use anyhow::Result;
 use std::fmt;
 use std::future::Future;
@@ -104,10 +105,27 @@ pub(crate) async fn record_data_plane_route(
     span.record("chain", tracing::field::display(chain.as_str()));
 }
 
-pub(crate) fn log_outbound_connected(stream: &AnyStream) {
+/// Snapshot dial-time exit leaf/chain (AnyStream is !Sync; call before await).
+pub(crate) fn outbound_route_snapshot(stream: &AnyStream) -> Option<(String, String)> {
+    stream.outbound_route().map(|route| {
+        let chain = format_route_chain(&route.policy_chain, &route.node);
+        (route.node.clone(), chain)
+    })
+}
+
+/// Record dial-time exit leaf/chain for mismatch kills and emit debug log.
+pub(crate) async fn log_outbound_connected(
+    conn_log: &ConnectionLog,
+    connection_id: u64,
+    resolved: Option<(String, String)>,
+) {
     // Prefer the span `chain` recorded at rule-match time. Re-recording the
     // same field makes the text formatter emit duplicate keys.
-    let _ = stream.outbound_route();
+    if let Some((leaf, chain)) = resolved {
+        conn_log
+            .set_resolved_route(connection_id, leaf, chain)
+            .await;
+    }
     tracing::debug!("outbound connected");
 }
 

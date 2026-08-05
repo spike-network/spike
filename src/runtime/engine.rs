@@ -335,6 +335,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let readiness =
         RuntimeReadiness::new(addrs.len() + mtproto_listener_count, expected_capture_tasks);
     let conn_log = ConnectionLog::new_with_events(200, Arc::clone(&events), runtime_metrics);
+    // Enable Surge-style mismatch kills when group decisions change.
+    snap.engine.attach_connection_log(Arc::clone(&conn_log));
     let state = Arc::new(ArcSwap::from(snap));
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
     let mut tun_runtime = opts
@@ -1199,7 +1201,8 @@ where
                     Some(Arc::clone(&dns)),
                 )
                 .await?;
-            inbound::log_outbound_connected(&remote);
+            let resolved = inbound::outbound_route_snapshot(&remote);
+            inbound::log_outbound_connected(&conn_log, connection_id, resolved).await;
             let client = inbound::ActivityStream::new(client, activity.clone());
             let remote = inbound::ActivityStream::remote(remote, activity);
             inbound::enforce_idle_timeout(

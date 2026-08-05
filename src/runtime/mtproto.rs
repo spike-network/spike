@@ -1266,7 +1266,8 @@ pub async fn handle_connection(
                     ));
                 }
             };
-            inbound::log_outbound_connected(&remote);
+            let resolved = inbound::outbound_route_snapshot(&remote);
+            inbound::log_outbound_connected(&conn_log, cid, resolved).await;
 
             let (tg_init, tg_decrypt, tg_encrypt) = build_tg_handshake(proto, dc_idx);
             let mut remote = remote;

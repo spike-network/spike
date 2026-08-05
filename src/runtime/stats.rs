@@ -293,13 +293,31 @@ struct LiveConn {
     peer: String,
     host: String,
     port: u16,
+    /// Rule-matched entry policy (group or leaf) at connection start.
     policy: String,
+    /// Exit leaf (or builtin) used after group resolution at dial time.
+    resolved_leaf: String,
+    /// Formatted route chain captured at dial time for mismatch comparison.
+    resolved_chain: String,
     kind: String,
     started: Instant,
     started_unix_ms: u128,
     cancellation: watch::Sender<ConnectionCancellation>,
     cancellation_reason: ConnectionCancellation,
     activity: ConnectionActivityMarker,
+}
+
+/// Snapshot of a live connection for policy retest (Surge-style mismatch kill).
+#[derive(Debug, Clone)]
+pub(crate) struct LiveRouteSnapshot {
+    pub id: u64,
+    pub host: String,
+    #[allow(dead_code)] // reserved for future host:port retests
+    pub port: u16,
+    pub entry_policy: String,
+    pub resolved_leaf: String,
+    pub resolved_chain: String,
+    pub kind: String,
 }
 
 #[derive(Debug, Default)]
@@ -413,6 +431,8 @@ impl ConnectionLog {
                 host: host.clone(),
                 port,
                 policy: policy.clone(),
+                resolved_leaf: String::new(),
+                resolved_chain: String::new(),
                 kind: kind.to_string(),
                 started: Instant::now(),
                 started_unix_ms,
@@ -523,6 +543,39 @@ impl ConnectionLog {
                 events.publish("connection.finished", &record);
             }
         }
+    }
+
+    /// Record the dial-time exit leaf and route chain for later mismatch retests.
+    pub(crate) async fn set_resolved_route(
+        &self,
+        id: u64,
+        resolved_leaf: String,
+        resolved_chain: String,
+    ) {
+        let mut state = self.state.write().await;
+        if let Some(connection) = state.live.get_mut(&id) {
+            connection.resolved_leaf = resolved_leaf;
+            connection.resolved_chain = resolved_chain;
+        }
+    }
+
+    /// Live connections that have completed dial (have a resolved leaf).
+    pub(crate) async fn live_route_snapshots(&self) -> Vec<LiveRouteSnapshot> {
+        let state = self.state.read().await;
+        state
+            .live
+            .values()
+            .filter(|connection| !connection.resolved_leaf.is_empty())
+            .map(|connection| LiveRouteSnapshot {
+                id: connection.id,
+                host: connection.host.clone(),
+                port: connection.port,
+                entry_policy: connection.policy.clone(),
+                resolved_leaf: connection.resolved_leaf.clone(),
+                resolved_chain: connection.resolved_chain.clone(),
+                kind: connection.kind.clone(),
+            })
+            .collect()
     }
 
     pub async fn kill(&self, id: u64) -> KillConnectionStatus {

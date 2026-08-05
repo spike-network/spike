@@ -715,6 +715,8 @@ impl ControlPlane {
             let _selection_guard = self.selection_lock.lock().await;
             let selection_warnings =
                 apply_group_selections(&snap.engine, &self.selection_store, Vec::new()).await;
+            snap.engine
+                .attach_connection_log(Arc::clone(&self.conn_log));
             (self.state.swap(snap), selection_warnings)
         };
         // Abort previous hijack listeners so :53 can re-bind.

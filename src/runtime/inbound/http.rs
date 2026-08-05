@@ -3,8 +3,8 @@
 use crate::runtime::ProxyAuth;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
 use crate::runtime::inbound::{
-    ActivityStream, InboundCtx, base_meta, log_outbound_connected, record_data_plane_route,
-    resolve_policy_meta,
+    ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
+    record_data_plane_route, resolve_policy_meta,
 };
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
@@ -127,7 +127,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             .await
         {
             Ok(remote) => {
-                log_outbound_connected(&remote);
+                let resolved = outbound_route_snapshot(&remote);
+                log_outbound_connected(&conn_log, cid, resolved).await;
                 let mut remote = ActivityStream::remote(remote, ctx.activity.clone());
                 let result = connection
                     .run(async {
@@ -239,7 +240,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         .await
     {
         Ok(dial) => {
-            log_outbound_connected(&dial.stream);
+            let resolved = outbound_route_snapshot(&dial.stream);
+            log_outbound_connected(&conn_log, cid, resolved).await;
             let mut remote = ActivityStream::remote(dial.stream, ctx.activity.clone());
             let out = match dial.forward {
                 Some(forward) => build_proxy_request_head(
@@ -1877,12 +1879,10 @@ mod tests {
         )));
 
         finish_relay_tasks(client_to_remote, remote_to_client).unwrap();
-        assert!(is_expected_relay_close(
-            &std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "peer closed connection without sending TLS close_notify"
-            )
-        ));
+        assert!(is_expected_relay_close(&std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "peer closed connection without sending TLS close_notify"
+        )));
         // Plain UnexpectedEof (e.g. truncated frame) stays a hard error.
         assert!(!is_expected_relay_close(&std::io::Error::from(
             std::io::ErrorKind::UnexpectedEof

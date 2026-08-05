@@ -4,8 +4,8 @@ use crate::runtime::dns::DnsResolver;
 use crate::runtime::outbound::{self, Outbound, ResolvedAddresses};
 use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
 use crate::runtime::proxy_headers::{self, ProxyHeader};
-use crate::runtime::stats::RuntimeMetrics;
-use crate::runtime::stream::AnyStream;
+use crate::runtime::stats::{ConnectionLog, RuntimeMetrics};
+use crate::runtime::stream::{AnyStream, format_route_chain_from_parts};
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 // AsyncReadExt used by probe HTTP header reads
 use tokio::sync::{RwLock, watch};
 use tokio::time::timeout;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// Global concurrent leaf probes for one group test (flat pool after expand).
 pub(crate) const GROUP_PROBE_CONCURRENCY: usize = 64;
@@ -691,6 +691,8 @@ pub struct PolicyEngine {
     underlying_dependents: HashMap<String, Vec<String>>,
     dial_opts: outbound::DialOptions,
     metrics: Arc<RuntimeMetrics>,
+    /// Optional live connection table for Surge-style mismatch kills on select.
+    connection_log: StdMutex<Option<Arc<ConnectionLog>>>,
 }
 
 impl PolicyEngine {
@@ -723,7 +725,15 @@ impl PolicyEngine {
             underlying_dependents,
             dial_opts,
             metrics,
+            connection_log: StdMutex::new(None),
         })
+    }
+
+    /// Attach the runtime connection table (once after engine construction/reload).
+    pub(crate) fn attach_connection_log(&self, conn_log: Arc<ConnectionLog>) {
+        if let Ok(mut slot) = self.connection_log.lock() {
+            *slot = Some(conn_log);
+        }
     }
 
     pub fn table(&self) -> &PolicyTable {
@@ -811,6 +821,8 @@ impl PolicyEngine {
         drop(st);
         if changed {
             self.bump_policy_generation(&group);
+            self.retest_active_connection_policy_and_kill_mismatch()
+                .await;
         }
         crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok((group, member))
@@ -833,9 +845,81 @@ impl PolicyEngine {
         let changed = self.state.write().await.selected.remove(&group).is_some();
         if changed {
             self.bump_policy_generation(&group);
+            self.retest_active_connection_policy_and_kill_mismatch()
+                .await;
         }
         crate::runtime::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         Ok(group)
+    }
+
+    /// Surge `retestActiveConnectionPolicyAndKillMismatch`: for each live dialed
+    /// connection, re-resolve from its entry policy; kill when the exit path
+    /// no longer matches (e.g. foo A→B kills foo tunnels, keeps bar→A).
+    pub(crate) async fn retest_active_connection_policy_and_kill_mismatch(&self) {
+        let conn_log = self
+            .connection_log
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let Some(conn_log) = conn_log else {
+            return;
+        };
+        let snapshots = conn_log.live_route_snapshots().await;
+        if snapshots.is_empty() {
+            return;
+        }
+        let mut killed = 0u32;
+        for snap in snapshots {
+            let protocol = if snap.kind.to_ascii_lowercase().contains("udp") {
+                "UDP"
+            } else {
+                "TCP"
+            };
+            let explanation = self
+                .explain_policy(&snap.entry_policy, &snap.host, protocol)
+                .await;
+            let new_chain = if explanation.policy_chain.is_empty() {
+                continue;
+            } else {
+                format_route_chain_from_parts(
+                    &explanation.policy_chain,
+                    explanation.final_node.as_deref(),
+                    &explanation.underlying_chain,
+                )
+            };
+            let new_leaf = explanation
+                .final_node
+                .clone()
+                .or_else(|| explanation.policy_chain.last().cloned())
+                .unwrap_or_default();
+            let chain_changed = !snap.resolved_chain.is_empty()
+                && !snap.resolved_chain.eq_ignore_ascii_case(&new_chain);
+            let leaf_changed =
+                !new_leaf.is_empty() && !snap.resolved_leaf.eq_ignore_ascii_case(&new_leaf);
+            if !chain_changed && !leaf_changed {
+                continue;
+            }
+            match conn_log.kill(snap.id).await {
+                crate::runtime::stats::KillConnectionStatus::Requested => {
+                    killed = killed.saturating_add(1);
+                    info!(
+                        connection = snap.id,
+                        host = %snap.host,
+                        entry = %snap.entry_policy,
+                        old_policy = %snap.resolved_leaf,
+                        new_policy = %new_leaf,
+                        "kill connection due to policy changed"
+                    );
+                }
+                _ => {}
+            }
+        }
+        if killed > 0 {
+            debug!(
+                killed,
+                "retested active connections after policy group decision change"
+            );
+        }
     }
 
     pub async fn current_override(&self, group: &str) -> Option<String> {
@@ -1435,6 +1519,8 @@ impl PolicyEngine {
         drop(state);
         if changed {
             self.bump_policy_generation(group);
+            self.retest_active_connection_policy_and_kill_mismatch()
+                .await;
         }
         changed
     }
@@ -1453,6 +1539,8 @@ impl PolicyEngine {
         drop(state);
         if changed {
             self.bump_policy_generation(group);
+            self.retest_active_connection_policy_and_kill_mismatch()
+                .await;
         }
         changed
     }
@@ -4453,6 +4541,63 @@ Inner = select, Exit
                 &explanation.underlying_chain,
             ),
             "Outer -> Inner -> Exit (via Transport::Foundation)"
+        );
+    }
+
+    #[tokio::test]
+    async fn select_change_kills_only_mismatched_entry_routes() {
+        use crate::runtime::stats::ConnectionLog;
+
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8080
+B = http, 127.0.0.1, 8081
+[Proxy Group]
+Foo = select, A, B
+Bar = select, A, B
+"#,
+        );
+        let conn_log = ConnectionLog::new(16);
+        engine.attach_connection_log(Arc::clone(&conn_log));
+        engine.select_member("Foo", "A").await.unwrap();
+        engine.select_member("Bar", "A").await.unwrap();
+
+        // Simulate dialed tunnels: Foo→A→x and Bar→A→y.
+        let foo_conn = conn_log
+            .start(
+                "127.0.0.1:1".into(),
+                "x.example".into(),
+                443,
+                "Foo".into(),
+                "connect",
+            )
+            .await;
+        conn_log
+            .set_resolved_route(foo_conn.id(), "A".into(), "Foo -> A".into())
+            .await;
+        let bar_conn = conn_log
+            .start(
+                "127.0.0.1:2".into(),
+                "y.example".into(),
+                443,
+                "Bar".into(),
+                "connect",
+            )
+            .await;
+        conn_log
+            .set_resolved_route(bar_conn.id(), "A".into(), "Bar -> A".into())
+            .await;
+
+        // Switch only Foo A→B: Foo tunnel must die, Bar→A must stay.
+        engine.select_member("Foo", "B").await.unwrap();
+        assert!(
+            foo_conn.kill_requested(),
+            "Foo→A tunnel should be killed after Foo selects B"
+        );
+        assert!(
+            !bar_conn.kill_requested(),
+            "Bar→A tunnel must survive when only Foo changes"
         );
     }
 

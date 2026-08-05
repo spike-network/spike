@@ -3,8 +3,8 @@
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::http::relay;
 use crate::runtime::inbound::{
-    ActivityStream, InboundCtx, base_meta, log_outbound_connected, record_data_plane_route,
-    resolve_policy_meta,
+    ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
+    record_data_plane_route, resolve_policy_meta,
 };
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Result, bail};
@@ -94,7 +94,8 @@ where
                 .await
             {
                 Ok(remote) => {
-                    log_outbound_connected(&remote);
+                    let resolved = outbound_route_snapshot(&remote);
+                    log_outbound_connected(&conn_log, cid, resolved).await;
                     let remote = ActivityStream::remote(remote, ctx.activity.clone());
                     let result = connection
                         .run(async {
