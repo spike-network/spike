@@ -546,6 +546,16 @@ struct RealResolution {
     steps: Vec<ControlDnsStep>,
 }
 
+/// Result of one upstream-ladder run, shared with concurrent same-name
+/// queries through singleflight.
+struct UpstreamOutcome {
+    ips: Vec<IpAddr>,
+    source: &'static str,
+    steps: Vec<ControlDnsStep>,
+}
+
+type InflightSlot = tokio::sync::watch::Receiver<Option<Arc<UpstreamOutcome>>>;
+
 /// Shared DNS resolver.
 pub struct DnsResolver {
     cfg: DnsConfig,
@@ -553,6 +563,8 @@ pub struct DnsResolver {
     cache_resolver_id: u64,
     cache_epoch: AtomicU64,
     fake: RwLock<FakeIpPool>,
+    /// In-flight upstream resolutions keyed by name, for singleflight.
+    inflight: tokio::sync::Mutex<HashMap<String, InflightSlot>>,
     http: reqwest::Client,
     dot_pool: DotPool,
     outbound: Option<EncryptedDnsOutbound>,
@@ -616,6 +628,7 @@ impl DnsResolver {
             cache_resolver_id: NEXT_DNS_RESOLVER_ID.fetch_add(1, Ordering::Relaxed),
             cache_epoch: AtomicU64::new(1),
             fake: RwLock::new(FakeIpPool::new()),
+            inflight: tokio::sync::Mutex::new(HashMap::new()),
             http,
             dot_pool: DotPool::default(),
             outbound,
@@ -896,164 +909,26 @@ impl DnsResolver {
             record_dns_step(&mut steps, trace, "etc-hosts", "skipped", started);
         }
 
-        // Per-domain DNS from [Host] server: (exact, then longest suffix)
-        let started = Instant::now();
+        // The upstream ladder (domain servers, encrypted, plain, system) runs
+        // under singleflight so concurrent misses for the same name share one
+        // upstream round trip. The leader records the ladder steps; joined
+        // callers replay them for diagnostics.
+        let mut led_upstream = true;
         if ips.is_empty() {
-            if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host) {
-                let mut failed = false;
-                for server in servers {
-                    match query_udp(*server, &host, self.cfg.ipv6).await {
-                        Ok(found) if !found.is_empty() => {
-                            ips = found;
-                            source = "domain-server";
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(_) => failed = true,
-                    }
-                }
-                record_dns_step(
-                    &mut steps,
-                    trace,
-                    "domain-server",
-                    if !ips.is_empty() {
-                        "success"
-                    } else if failed {
-                        "failed"
-                    } else {
-                        "miss"
-                    },
-                    started,
-                );
-            } else {
-                record_dns_step(&mut steps, trace, "domain-server", "skipped", started);
+            let (outcome, joined) = self.resolve_upstream_singleflight(&host).await;
+            led_upstream = !joined;
+            if trace {
+                steps.extend(outcome.steps.iter().cloned());
             }
-        } else {
-            record_dns_step(&mut steps, trace, "domain-server", "skipped", started);
-        }
-
-        // Encrypted DNS first when configured
-        let started = Instant::now();
-        if ips.is_empty() {
-            if !self.encrypted_dns_enabled() {
-                record_dns_step(&mut steps, trace, "encrypted", "skipped", started);
-            } else if self.cfg.encrypted.is_empty() {
-                record_dns_step(&mut steps, trace, "encrypted", "unavailable", started);
-            } else {
-                let mut failed = false;
-                for upstream in &self.cfg.encrypted {
-                    match self.query_encrypted(upstream, &host).await {
-                        Ok(found) if !found.is_empty() => {
-                            ips = found;
-                            source = "encrypted";
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            failed = true;
-                            debug!(%error, "encrypted dns query failed");
-                        }
-                    }
-                }
-                record_dns_step(
-                    &mut steps,
-                    trace,
-                    "encrypted",
-                    if !ips.is_empty() {
-                        "success"
-                    } else if failed {
-                        "failed"
-                    } else {
-                        "miss"
-                    },
-                    started,
-                );
-            }
-        } else {
-            record_dns_step(&mut steps, trace, "encrypted", "skipped", started);
-        }
-
-        // Global plain DNS is bootstrap-only once encrypted DNS is configured.
-        // A per-domain `[Host] server:` entry above remains an explicit override.
-        let started = Instant::now();
-        if ips.is_empty() {
-            if self.encrypted_dns_enabled() {
-                record_dns_step(&mut steps, trace, "plain", "blocked-encrypted", started);
-            } else if self.cfg.servers.is_empty() {
-                record_dns_step(&mut steps, trace, "plain", "skipped", started);
-            } else {
-                let mut failed = false;
-                for server in &self.cfg.servers {
-                    match query_udp(*server, &host, self.cfg.ipv6).await {
-                        Ok(found) if !found.is_empty() => {
-                            ips = found;
-                            source = "plain";
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            failed = true;
-                            debug!(%server, %error, "dns query failed");
-                        }
-                    }
-                }
-                record_dns_step(
-                    &mut steps,
-                    trace,
-                    "plain",
-                    if !ips.is_empty() {
-                        "success"
-                    } else if failed {
-                        "failed"
-                    } else {
-                        "miss"
-                    },
-                    started,
-                );
-            }
-        } else {
-            record_dns_step(&mut steps, trace, "plain", "skipped", started);
-        }
-
-        // The system resolver follows the same fail-closed rule. It may still
-        // bootstrap an encrypted endpoint inside `bootstrap_endpoint_ip`.
-        let started = Instant::now();
-        if ips.is_empty() {
-            if self.encrypted_dns_enabled() {
-                record_dns_step(&mut steps, trace, "system", "blocked-encrypted", started);
-            } else {
-                match tokio::net::lookup_host((host.as_str(), 0)).await {
-                    Ok(addresses) => {
-                        for address in addresses {
-                            let ip = address.ip();
-                            if !self.cfg.ipv6 && ip.is_ipv6() {
-                                continue;
-                            }
-                            ips.push(ip);
-                        }
-                        if !ips.is_empty() {
-                            source = "system";
-                        }
-                        record_dns_step(
-                            &mut steps,
-                            trace,
-                            "system",
-                            if ips.is_empty() { "miss" } else { "success" },
-                            started,
-                        );
-                    }
-                    Err(_) => record_dns_step(&mut steps, trace, "system", "failed", started),
-                }
-            }
-        } else {
-            record_dns_step(&mut steps, trace, "system", "skipped", started);
+            ips = outcome.ips.clone();
+            source = outcome.source;
         }
 
         if !self.cfg.ipv6 {
             ips.retain(|ip| ip.is_ipv4());
         }
 
-        if !ips.is_empty() {
+        if !ips.is_empty() && led_upstream {
             let mut cache = self.cache.write().await;
             if self.cache_epoch.load(Ordering::Acquire) == resolution_epoch {
                 insert_cache_entry(
@@ -1075,20 +950,216 @@ impl DnsResolver {
         }
     }
 
-    async fn query_encrypted(&self, up: &EncryptedUpstream, name: &str) -> Result<Vec<IpAddr>> {
-        let mut ips = Vec::new();
-        // A
-        let q = build_query(name, 1)?;
-        let resp = self.exchange_encrypted(up, &q).await?;
-        validate_dns_response(&q, &resp)?;
-        ips.extend(parse_answers(&resp, 1)?);
-        if self.cfg.ipv6 {
-            let q6 = build_query(name, 28)?;
-            let resp6 = self.exchange_encrypted(up, &q6).await?;
-            validate_dns_response(&q6, &resp6)?;
-            ips.extend(parse_answers(&resp6, 28)?);
+    /// Join or lead an in-flight upstream resolution for `host`. Returns the
+    /// shared outcome and whether this caller joined an existing flight.
+    async fn resolve_upstream_singleflight(&self, host: &str) -> (Arc<UpstreamOutcome>, bool) {
+        enum Role {
+            Lead(tokio::sync::watch::Sender<Option<Arc<UpstreamOutcome>>>),
+            Join(InflightSlot),
         }
+        let role = {
+            let mut inflight = self.inflight.lock().await;
+            if let Some(slot) = inflight.get(host) {
+                Role::Join(slot.clone())
+            } else {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                inflight.insert(host.to_string(), receiver);
+                Role::Lead(sender)
+            }
+        };
+        match role {
+            Role::Lead(sender) => {
+                let outcome = self.run_upstream_chain(host).await;
+                self.inflight.lock().await.remove(host);
+                let _ = sender.send(Some(Arc::clone(&outcome)));
+                (outcome, false)
+            }
+            Role::Join(mut receiver) => loop {
+                if let Some(outcome) = receiver.borrow_and_update().clone() {
+                    return (outcome, true);
+                }
+                // A leader dropped without publishing (e.g. resolver shutdown
+                // or panic): resolve locally instead of waiting forever.
+                if receiver.changed().await.is_err() {
+                    return (self.run_upstream_chain(host).await, false);
+                }
+            },
+        }
+    }
+
+    /// Runs the upstream ladder once, racing the servers of each tier. Steps
+    /// are always recorded so the outcome can be shared via singleflight.
+    async fn run_upstream_chain(&self, host: &str) -> Arc<UpstreamOutcome> {
+        let mut steps = Vec::new();
+        let mut ips = Vec::new();
+        let mut source = "none";
+
+        // Per-domain DNS from [Host] server: (exact, then longest suffix)
+        let started = Instant::now();
+        if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, host) {
+            let (found, failed) = race_first_nonempty(
+                servers
+                    .iter()
+                    .map(|server| query_udp(*server, host, self.cfg.ipv6)),
+            )
+            .await;
+            if let Some(found) = found {
+                ips = found;
+                source = "domain-server";
+            }
+            record_dns_step(
+                &mut steps,
+                true,
+                "domain-server",
+                if !ips.is_empty() {
+                    "success"
+                } else if failed {
+                    "failed"
+                } else {
+                    "miss"
+                },
+                started,
+            );
+        } else {
+            record_dns_step(&mut steps, true, "domain-server", "skipped", started);
+        }
+
+        // Encrypted DNS first when configured
+        let started = Instant::now();
+        if ips.is_empty() {
+            if !self.encrypted_dns_enabled() {
+                record_dns_step(&mut steps, true, "encrypted", "skipped", started);
+            } else if self.cfg.encrypted.is_empty() {
+                record_dns_step(&mut steps, true, "encrypted", "unavailable", started);
+            } else {
+                let (found, failed) = race_first_nonempty(
+                    self.cfg
+                        .encrypted
+                        .iter()
+                        .map(|upstream| self.query_encrypted(upstream, host)),
+                )
+                .await;
+                if let Some(found) = found {
+                    ips = found;
+                    source = "encrypted";
+                }
+                record_dns_step(
+                    &mut steps,
+                    true,
+                    "encrypted",
+                    if !ips.is_empty() {
+                        "success"
+                    } else if failed {
+                        "failed"
+                    } else {
+                        "miss"
+                    },
+                    started,
+                );
+            }
+        } else {
+            record_dns_step(&mut steps, true, "encrypted", "skipped", started);
+        }
+
+        // Global plain DNS is bootstrap-only once encrypted DNS is configured.
+        // A per-domain `[Host] server:` entry above remains an explicit override.
+        let started = Instant::now();
+        if ips.is_empty() {
+            if self.encrypted_dns_enabled() {
+                record_dns_step(&mut steps, true, "plain", "blocked-encrypted", started);
+            } else if self.cfg.servers.is_empty() {
+                record_dns_step(&mut steps, true, "plain", "skipped", started);
+            } else {
+                let (found, failed) = race_first_nonempty(
+                    self.cfg
+                        .servers
+                        .iter()
+                        .map(|server| query_udp(*server, host, self.cfg.ipv6)),
+                )
+                .await;
+                if let Some(found) = found {
+                    ips = found;
+                    source = "plain";
+                }
+                record_dns_step(
+                    &mut steps,
+                    true,
+                    "plain",
+                    if !ips.is_empty() {
+                        "success"
+                    } else if failed {
+                        "failed"
+                    } else {
+                        "miss"
+                    },
+                    started,
+                );
+            }
+        } else {
+            record_dns_step(&mut steps, true, "plain", "skipped", started);
+        }
+
+        // The system resolver follows the same fail-closed rule. It may still
+        // bootstrap an encrypted endpoint inside `bootstrap_endpoint_ip`.
+        let started = Instant::now();
+        if ips.is_empty() {
+            if self.encrypted_dns_enabled() {
+                record_dns_step(&mut steps, true, "system", "blocked-encrypted", started);
+            } else {
+                match tokio::net::lookup_host((host, 0)).await {
+                    Ok(addresses) => {
+                        for address in addresses {
+                            let ip = address.ip();
+                            if !self.cfg.ipv6 && ip.is_ipv6() {
+                                continue;
+                            }
+                            ips.push(ip);
+                        }
+                        if !ips.is_empty() {
+                            source = "system";
+                        }
+                        record_dns_step(
+                            &mut steps,
+                            true,
+                            "system",
+                            if ips.is_empty() { "miss" } else { "success" },
+                            started,
+                        );
+                    }
+                    Err(_) => record_dns_step(&mut steps, true, "system", "failed", started),
+                }
+            }
+        } else {
+            record_dns_step(&mut steps, true, "system", "skipped", started);
+        }
+
+        Arc::new(UpstreamOutcome { ips, source, steps })
+    }
+
+    async fn query_encrypted(&self, up: &EncryptedUpstream, name: &str) -> Result<Vec<IpAddr>> {
+        let q = build_query(name, 1)?;
+        if !self.cfg.ipv6 {
+            return self.exchange_validated(up, &q, 1).await;
+        }
+        let q6 = build_query(name, 28)?;
+        let (v4, v6) = tokio::join!(
+            self.exchange_validated(up, &q, 1),
+            self.exchange_validated(up, &q6, 28)
+        );
+        let mut ips = v4?;
+        ips.extend(v6?);
         Ok(ips)
+    }
+
+    async fn exchange_validated(
+        &self,
+        up: &EncryptedUpstream,
+        query: &[u8],
+        qtype: u16,
+    ) -> Result<Vec<IpAddr>> {
+        let resp = self.exchange_encrypted(up, query).await?;
+        validate_dns_response(query, &resp)?;
+        parse_answers(&resp, qtype)
     }
 
     async fn exchange_encrypted(&self, up: &EncryptedUpstream, query: &[u8]) -> Result<Vec<u8>> {
@@ -2119,27 +2190,47 @@ async fn lookup_etc_hosts(host: &str) -> Vec<IpAddr> {
 }
 
 async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Vec<IpAddr>> {
+    let q = build_query(name, 1)?;
+    if !want_v6 {
+        return udp_exchange(server, &q, 1).await;
+    }
+    let q6 = build_query(name, 28)?;
+    // Two serial RTTs per lookup add up; query both families concurrently.
+    let (v4, v6) = tokio::join!(udp_exchange(server, &q, 1), udp_exchange(server, &q6, 28));
+    let mut ips = v4?;
+    ips.extend(v6?);
+    Ok(ips)
+}
+
+async fn udp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     sock.connect(server).await?;
-    let mut ips = Vec::new();
-    let q = build_query(name, 1)?;
-    sock.send(&q).await?;
+    sock.send(query).await?;
     let mut buf = [0u8; 1500];
     let n = tokio::time::timeout(QUERY_TIMEOUT, sock.recv(&mut buf))
         .await
         .context("dns timeout")??;
-    validate_dns_response(&q, &buf[..n])?;
-    ips.extend(parse_answers(&buf[..n], 1)?);
-    if want_v6 {
-        let q6 = build_query(name, 28)?;
-        sock.send(&q6).await?;
-        let n = tokio::time::timeout(QUERY_TIMEOUT, sock.recv(&mut buf))
-            .await
-            .context("dns aaaa timeout")??;
-        validate_dns_response(&q6, &buf[..n])?;
-        ips.extend(parse_answers(&buf[..n], 28)?);
+    validate_dns_response(query, &buf[..n])?;
+    parse_answers(&buf[..n], qtype)
+}
+
+/// Races futures and returns the first non-empty success, dropping the rest.
+/// The second value reports whether any candidate failed.
+async fn race_first_nonempty<F>(futures: impl IntoIterator<Item = F>) -> (Option<Vec<IpAddr>>, bool)
+where
+    F: std::future::Future<Output = Result<Vec<IpAddr>>>,
+{
+    use futures_util::StreamExt;
+    let mut running: futures_util::stream::FuturesUnordered<F> = futures.into_iter().collect();
+    let mut failed = false;
+    while let Some(result) = running.next().await {
+        match result {
+            Ok(found) if !found.is_empty() => return (Some(found), failed),
+            Ok(_) => {}
+            Err(_) => failed = true,
+        }
     }
-    Ok(ips)
+    (None, failed)
 }
 
 fn build_query(name: &str, qtype: u16) -> Result<Vec<u8>> {
@@ -3171,6 +3262,60 @@ mod tests {
         assert!(aaaa.addresses.is_empty());
         assert_eq!(aaaa.steps[0].stage, "fake-ip");
         assert_eq!(aaaa.steps[0].status, "aaaa-suppressed");
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_name_misses_share_one_upstream_flight() {
+        let dns = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let dns_address = dns.local_addr().unwrap();
+        let counter = Arc::new(AtomicU64::new(0));
+        let server_counter = Arc::clone(&counter);
+        let server = tokio::spawn(async move {
+            let mut query = [0u8; 512];
+            loop {
+                let Ok((length, peer)) = dns.recv_from(&mut query).await else {
+                    break;
+                };
+                server_counter.fetch_add(1, Ordering::Relaxed);
+                // Hold the flight open long enough for all concurrent resolvers
+                // to join the single in-flight resolution.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let mut response = query[..length].to_vec();
+                response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+                response[6..8].copy_from_slice(&1u16.to_be_bytes());
+                response.extend_from_slice(&[0xc0, 0x0c]);
+                response.extend_from_slice(&1u16.to_be_bytes());
+                response.extend_from_slice(&1u16.to_be_bytes());
+                response.extend_from_slice(&60u32.to_be_bytes());
+                response.extend_from_slice(&4u16.to_be_bytes());
+                response.extend_from_slice(&[203, 0, 113, 9]);
+                dns.send_to(&response, peer).await.unwrap();
+            }
+        });
+        let mut config = DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config
+            .domain_servers
+            .insert("shared.test".into(), vec![dns_address]);
+        let resolver = DnsResolver::new(config);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let resolver = Arc::clone(&resolver);
+            tasks.push(tokio::spawn(async move {
+                resolver.resolve("shared.test").await
+            }));
+        }
+        for task in tasks {
+            assert_eq!(
+                task.await.unwrap(),
+                vec!["203.0.113.9".parse::<IpAddr>().unwrap()]
+            );
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        drop(resolver);
+        server.abort();
     }
 
     #[tokio::test]
