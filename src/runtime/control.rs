@@ -485,12 +485,14 @@ impl ControlPlane {
             Ok(reload) => {
                 self.provider_refresh_state.record_success();
                 self.events.publish("provider.refresh-succeeded", &reload);
+                let providers = self.list_providers().providers;
                 Ok(crate::runtime::ControlProviderRefreshResult {
                     schema_version: crate::runtime::CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
                     ok: true,
                     reload,
                     provider_refresh: self.provider_refresh_status(),
                     refreshed_id: selected.map(|provider| provider.id),
+                    providers,
                 })
             }
             Err(error) => {

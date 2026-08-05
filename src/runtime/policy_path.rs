@@ -154,12 +154,33 @@ pub fn apply_external_modifiers(
     (name, body)
 }
 
-/// Filter by simple regex-ish pattern (same subset as policy-regex-filter).
+/// Match a policy name against Surge `policy-regex-filter`.
+///
+/// Surge uses a PCRE/ICU-style filter. Spike compiles a normalized form with
+/// the `regex` crate (Unicode property support, no look-around). Patterns that
+/// fail to compile fall back to the historical simple subset (`*`, `^…$`,
+/// `A|B`, substring).
 pub fn name_matches_filter(name: &str, filter: Option<&str>) -> bool {
-    let Some(p) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(pattern) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    simple_match(p, name)
+    if pattern == ".*" || pattern == "*" {
+        return true;
+    }
+    let normalized = normalize_surge_regex(pattern);
+    match regex::Regex::new(&normalized) {
+        Ok(re) => re.is_match(name),
+        Err(_) => simple_match(pattern, name),
+    }
+}
+
+/// Surge writes Unicode escapes as `\x{1F1E6}`; Rust's `regex` expects `\u{…}`.
+fn normalize_surge_regex(pattern: &str) -> String {
+    static HEX_ESCAPE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let hex = HEX_ESCAPE.get_or_init(|| {
+        regex::Regex::new(r"\\x\{([0-9A-Fa-f]+)\}").expect("hex escape pattern")
+    });
+    hex.replace_all(pattern, r"\u{$1}").into_owned()
 }
 
 fn simple_match(pattern: &str, text: &str) -> bool {
@@ -286,5 +307,30 @@ FINAL,A
         assert!(b.contains("tfo=true"));
         assert!(name_matches_filter("香港节点", Some("香港|HK")));
         assert!(!name_matches_filter("东京", Some("香港|HK")));
+    }
+
+    #[test]
+    fn policy_regex_filter_supports_surge_unicode_and_classes() {
+        // Two regional-indicator codepoints, no parentheses in the name.
+        let flag_pair = r"^[\x{1F1E6}-\x{1F1FF}]{2}[^\(\)]+$";
+        assert!(name_matches_filter("🇭🇰 Hong Kong 01", Some(flag_pair)));
+        assert!(name_matches_filter("🇺🇸 USA Seattle 01", Some(flag_pair)));
+        assert!(name_matches_filter(
+            "🇭🇰 Hong Kong 20 [Premium]",
+            Some(flag_pair)
+        ));
+        assert!(!name_matches_filter("HK Node (直连)", Some(flag_pair)));
+        assert!(!name_matches_filter("plain-node", Some(flag_pair)));
+
+        // Regional aggregator: flag prefix, no bare '(' after.
+        let hk = r"🇭🇰[^\(]+$";
+        assert!(name_matches_filter("🇭🇰 Hong Kong 01", Some(hk)));
+        assert!(!name_matches_filter("🇺🇸 USA Seattle 01", Some(hk)));
+        assert!(!name_matches_filter("🇭🇰 Foo (bar)", Some(hk)));
+
+        assert_eq!(
+            normalize_surge_regex(r"[\x{1F1E6}-\x{1F1FF}]"),
+            r"[\u{1F1E6}-\u{1F1FF}]"
+        );
     }
 }

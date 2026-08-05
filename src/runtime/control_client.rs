@@ -188,6 +188,9 @@ pub struct ControlProviderRefreshResult {
     /// Present when a single provider was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refreshed_id: Option<String>,
+    /// Fresh inventory after a successful refresh (mtime/status).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ControlProvider>,
 }
 
 /// One external policy-path or remote ruleset source.
@@ -1029,6 +1032,7 @@ impl ControlApiClient {
                 "provider refresh response invariants are invalid".into(),
             ));
         }
+        // providers inventory is optional for older cores; accept empty.
         Ok(refreshed)
     }
 
