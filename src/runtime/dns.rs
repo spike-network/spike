@@ -604,12 +604,15 @@ impl DnsResolver {
         crate::runtime::ensure_rustls_provider();
         let mut builder = reqwest::Client::builder()
             .timeout(QUERY_TIMEOUT)
-            .pool_max_idle_per_host(4)
-            .use_rustls_tls();
-        if cfg.skip_cert_verify {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+            .pool_max_idle_per_host(4);
+        // Preconfigure rustls with bundled webpki roots: reqwest's default
+        // rustls path loads the system CA store and fails where it does not
+        // exist (slim container images).
+        builder = match cached_tls_config(cfg.skip_cert_verify, true) {
+            Ok(tls) => builder.use_preconfigured_tls((*tls).clone()),
+            Err(_) => builder.use_rustls_tls(),
+        };
+        let http = builder.build().expect("DoH HTTP client must build");
         if cfg.follow_outbound {
             info!("dns: encrypted DNS follows outbound rules and policy selection");
         }
@@ -1759,7 +1762,7 @@ fn build_doh_tls_client(skip_cert: bool) -> Result<Arc<rustls::ClientConfig>> {
 
 /// TLS client configs are expensive to build (root-store copy + provider
 /// setup) and their inputs never change at runtime, so cache every variant.
-fn cached_tls_config(skip_cert: bool, alpn: bool) -> Result<Arc<rustls::ClientConfig>> {
+pub(crate) fn cached_tls_config(skip_cert: bool, alpn: bool) -> Result<Arc<rustls::ClientConfig>> {
     static PLAIN_VERIFY: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
         std::sync::OnceLock::new();
     static PLAIN_SKIP: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();

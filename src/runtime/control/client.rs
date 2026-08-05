@@ -832,17 +832,23 @@ impl ControlApiClient {
         }
 
         crate::runtime::ensure_rustls_provider();
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .user_agent(concat!("spike/", env!("CARGO_PKG_VERSION")));
+        // Preconfigure rustls with bundled webpki roots: reqwest's default
+        // rustls path loads the system CA store and fails where it does not
+        // exist (slim container images).
+        if let Ok(tls) = crate::runtime::dns::cached_tls_config(false, true) {
+            builder = builder.use_preconfigured_tls((*tls).clone());
+        }
         #[cfg(unix)]
-        let client = match unix_socket.as_ref() {
-            Some(path) => client.unix_socket(path.as_path()),
-            None => client,
+        let builder = match unix_socket.as_ref() {
+            Some(path) => builder.unix_socket(path.as_path()),
+            None => builder,
         };
-        let client = client
+        let client = builder
             .build()
             .map_err(|error| ControlClientError::Configuration(error.to_string()))?;
         Ok(Self {
