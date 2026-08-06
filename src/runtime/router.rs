@@ -2538,4 +2538,39 @@ FINAL,PROXY
             "BLOCKED"
         );
     }
+
+    #[tokio::test]
+    async fn async_match_resumes_past_a_failed_index_hit() {
+        let r = router(
+            r#"
+[Rule]
+DOMAIN-SUFFIX,.example.com,BLOCKED
+FINAL,PROXY
+"#,
+        );
+        let detail = r
+            .match_meta_async(
+                RequestMeta {
+                    host: "www.example.com".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(detail.policy, "PROXY");
+        let detail = r
+            .match_meta_async(
+                RequestMeta {
+                    host: "www..example.com".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(detail.policy, "BLOCKED");
+    }
 }
