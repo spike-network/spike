@@ -556,6 +556,25 @@ struct UpstreamOutcome {
 
 type InflightSlot = tokio::sync::watch::Receiver<Option<Arc<UpstreamOutcome>>>;
 
+/// Removes a singleflight entry on drop, covering leader cancellation: if
+/// the leading future is dropped mid-chain the sender dies, waiters fall
+/// back to local resolution, and this guard clears the stale entry so later
+/// queries can start a fresh flight.
+struct InflightCleanup {
+    inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightSlot>>>,
+    host: String,
+}
+
+impl Drop for InflightCleanup {
+    fn drop(&mut self) {
+        let inflight = Arc::clone(&self.inflight);
+        let host = std::mem::take(&mut self.host);
+        drop(tokio::spawn(async move {
+            inflight.lock().await.remove(&host);
+        }));
+    }
+}
+
 /// Shared DNS resolver.
 pub struct DnsResolver {
     cfg: DnsConfig,
@@ -564,7 +583,7 @@ pub struct DnsResolver {
     cache_epoch: AtomicU64,
     fake: RwLock<FakeIpPool>,
     /// In-flight upstream resolutions keyed by name, for singleflight.
-    inflight: tokio::sync::Mutex<HashMap<String, InflightSlot>>,
+    inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightSlot>>>,
     http: reqwest::Client,
     dot_pool: DotPool,
     outbound_dns_pool: OutboundDnsConnPool,
@@ -576,6 +595,12 @@ struct EncryptedDnsOutbound {
     router: Arc<Router>,
     engine: Arc<PolicyEngine>,
     geoip: Arc<GeoDb>,
+}
+
+/// Outbound route chosen for an encrypted DNS endpoint.
+struct EncryptedEndpointRoute {
+    policy: String,
+    resolved_ip: Option<IpAddr>,
 }
 
 impl DnsResolver {
@@ -633,7 +658,7 @@ impl DnsResolver {
             cache_resolver_id: NEXT_DNS_RESOLVER_ID.fetch_add(1, Ordering::Relaxed),
             cache_epoch: AtomicU64::new(1),
             fake: RwLock::new(FakeIpPool::new()),
-            inflight: tokio::sync::Mutex::new(HashMap::new()),
+            inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             http,
             dot_pool: DotPool::default(),
             outbound_dns_pool: OutboundDnsConnPool::default(),
@@ -975,6 +1000,10 @@ impl DnsResolver {
         };
         match role {
             Role::Lead(sender) => {
+                let _cleanup = InflightCleanup {
+                    inflight: Arc::clone(&self.inflight),
+                    host: host.to_string(),
+                };
                 let outcome = self.run_upstream_chain(host).await;
                 self.inflight.lock().await.remove(host);
                 let _ = sender.send(Some(Arc::clone(&outcome)));
@@ -1235,25 +1264,32 @@ impl DnsResolver {
     }
 
     async fn doh_exchange_pooled(&self, url: &reqwest::Url, query: &[u8]) -> Result<Vec<u8>> {
-        let key = format!("doh:{url}");
+        let host = url.host_str().context("DoH URL has no host")?;
+        let port = url.port_or_known_default().context("DoH URL has no port")?;
+        let route = self
+            .route_encrypted_endpoint(host, port, "DOH", Some(url.as_str()))
+            .await?;
+        // The pool key carries the selected policy: after a routing change a
+        // connection dialed through the old outbound must not be reused.
+        let key = format!("doh:{}:{url}", route.policy);
         if let Some(OutboundDnsConn::Doh(sender)) = self.outbound_dns_pool.take(&key)
             && !sender.is_closed()
         {
-            let request = build_doh_request(url, sender.protocol(), query)?;
-            match send_doh_request(sender, request).await {
-                Ok((sender, response)) => {
+            let attempt = async {
+                let request = build_doh_request(url, sender.protocol(), query)?;
+                send_doh_request(sender, request).await
+            };
+            match tokio::time::timeout(DOT_REUSE_ATTEMPT_TIMEOUT, attempt).await {
+                Ok(Ok((sender, response))) => {
                     self.outbound_dns_pool
                         .put(key, OutboundDnsConn::Doh(sender));
                     return parse_doh_body(response).await;
                 }
-                Err(error) => debug!(%error, "pooled DoH outbound request failed; redialing"),
+                Ok(Err(error)) => debug!(%error, "pooled DoH outbound request failed; redialing"),
+                Err(_) => debug!("pooled DoH outbound request stalled; redialing"),
             }
         }
-        let host = url.host_str().context("DoH URL has no host")?;
-        let port = url.port_or_known_default().context("DoH URL has no port")?;
-        let stream = self
-            .dial_encrypted_endpoint(host, port, "DOH", Some(url.as_str()))
-            .await?;
+        let stream = self.dial_encrypted_route(host, port, &route).await?;
         let (sender, protocol) =
             doh_handshake_over_stream(stream, url, self.cfg.skip_cert_verify).await?;
         let request = build_doh_request(url, protocol, query)?;
@@ -1269,7 +1305,17 @@ impl DnsResolver {
         sni: &str,
         query: &[u8],
     ) -> Result<Vec<u8>> {
-        let key = format!("dot:{addr}:{sni}");
+        let host = if addr.ip().is_unspecified() {
+            sni.to_string()
+        } else {
+            addr.ip().to_string()
+        };
+        let route = self
+            .route_encrypted_endpoint(&host, addr.port(), "TCP", None)
+            .await?;
+        // The pool key carries the selected policy: after a routing change a
+        // connection dialed through the old outbound must not be reused.
+        let key = format!("dot:{}:{addr}:{sni}", route.policy);
         if let Some(OutboundDnsConn::Dot(mut tls)) = self.outbound_dns_pool.take(&key) {
             let result = {
                 let exchange = dot_exchange(&mut tls, query);
@@ -1287,13 +1333,8 @@ impl DnsResolver {
                 Err(_) => debug!("pooled DoT outbound exchange stalled; redialing"),
             }
         }
-        let host = if addr.ip().is_unspecified() {
-            sni.to_string()
-        } else {
-            addr.ip().to_string()
-        };
         let stream = self
-            .dial_encrypted_endpoint(&host, addr.port(), "TCP", None)
+            .dial_encrypted_route(&host, addr.port(), &route)
             .await?;
         let mut tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
             stream,
@@ -1310,13 +1351,14 @@ impl DnsResolver {
         Ok(response)
     }
 
-    async fn dial_encrypted_endpoint(
+    /// Selects the outbound policy for an encrypted DNS endpoint.
+    async fn route_encrypted_endpoint(
         &self,
         host: &str,
         port: u16,
         protocol: &str,
         url: Option<&str>,
-    ) -> Result<AnyStream> {
+    ) -> Result<EncryptedEndpointRoute> {
         let outbound = self
             .outbound
             .as_ref()
@@ -1345,9 +1387,25 @@ impl DnsResolver {
             rule = %route.rule_type,
             "encrypted DNS outbound route selected"
         );
+        Ok(EncryptedEndpointRoute {
+            policy: route.policy,
+            resolved_ip,
+        })
+    }
+
+    async fn dial_encrypted_route(
+        &self,
+        host: &str,
+        port: u16,
+        route: &EncryptedEndpointRoute,
+    ) -> Result<AnyStream> {
+        let outbound = self
+            .outbound
+            .as_ref()
+            .context("encrypted DNS outbound routing is unavailable")?;
         outbound
             .engine
-            .dial_with_ip(&route.policy, host, port, resolved_ip)
+            .dial_with_ip(&route.policy, host, port, route.resolved_ip)
             .await
             .with_context(|| {
                 format!(
@@ -3481,6 +3539,36 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 1);
         drop(resolver);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_singleflight_leader_frees_its_inflight_entry() {
+        // Socket stays open but nothing answers: the flight hangs until the
+        // caller gives up.
+        let dns = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let dns_address = dns.local_addr().unwrap();
+        let mut config = DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config
+            .domain_servers
+            .insert("leak.test".into(), vec![dns_address]);
+        let resolver = DnsResolver::new(config);
+
+        let query = resolver.resolve("leak.test");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), query)
+                .await
+                .is_err(),
+            "the silent upstream must keep the flight in progress"
+        );
+        // The drop guard cleans up asynchronously; a later query must be
+        // able to start a fresh flight instead of joining a dead one.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(resolver.inflight.lock().await.is_empty());
+        drop(resolver);
+        drop(dns);
     }
 
     #[tokio::test]
