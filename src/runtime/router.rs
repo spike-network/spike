@@ -18,7 +18,8 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
 /// Compiled matcher over expanded rules.
@@ -776,13 +777,39 @@ fn protocol_match(req_proto: Option<&str>, rule: &str) -> bool {
     false
 }
 
+/// Interfaces and Wi-Fi state change rarely; SUBNET rules run per
+/// connection, so probe results are cached briefly instead of paying a
+/// syscall (and on macOS a spawned process) per rule evaluation.
+const SUBNET_PROBE_TTL: Duration = Duration::from_secs(5);
+
+type SubnetProbeCache<T> = OnceLock<StdMutex<Option<(Instant, T)>>>;
+
+fn cached_subnet_probe<T: Clone>(
+    slot: &'static SubnetProbeCache<T>,
+    probe: impl FnOnce() -> T,
+) -> T {
+    let slot = slot.get_or_init(|| StdMutex::new(None));
+    let mut cached = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((probed_at, value)) = cached.as_ref()
+        && probed_at.elapsed() < SUBNET_PROBE_TTL
+    {
+        return value.clone();
+    }
+    let value = probe();
+    *cached = Some((Instant::now(), value.clone()));
+    value
+}
+
 fn local_ips() -> Vec<IpAddr> {
-    if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| !i.is_loopback())
-        .map(|i| i.ip())
-        .collect()
+    static CACHE: SubnetProbeCache<Vec<IpAddr>> = OnceLock::new();
+    cached_subnet_probe(&CACHE, || {
+        if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| !i.is_loopback())
+            .map(|i| i.ip())
+            .collect()
+    })
 }
 
 fn current_ssid(meta: &RequestMeta) -> Option<String> {
@@ -797,19 +824,18 @@ fn current_ssid(meta: &RequestMeta) -> Option<String> {
     // Best-effort macOS
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("networksetup")
-            .args(["-getairportnetwork", "en0"])
-            .output()
-        {
+        static CACHE: SubnetProbeCache<Option<String>> = OnceLock::new();
+        cached_subnet_probe(&CACHE, || {
+            let out = std::process::Command::new("networksetup")
+                .args(["-getairportnetwork", "en0"])
+                .output()
+                .ok()?;
             let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(rest) = text.split(": ").nth(1) {
-                let ssid = rest.trim().to_string();
-                if !ssid.is_empty() && !ssid.contains("not associated") {
-                    return Some(ssid);
-                }
-            }
-        }
+            let ssid = text.split(": ").nth(1)?.trim().to_string();
+            (!ssid.is_empty() && !ssid.contains("not associated")).then_some(ssid)
+        })
     }
+    #[cfg(not(target_os = "macos"))]
     None
 }
 
