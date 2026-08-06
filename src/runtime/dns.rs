@@ -607,6 +607,9 @@ pub struct DnsResolver {
     http: reqwest::Client,
     dot_pool: DotPool,
     outbound_dns_pool: OutboundDnsConnPool,
+    /// Last bootstrap IP per encrypted endpoint, so the bootstrap-free pool
+    /// lookup routes IP rules the same way as the dial-time route.
+    bootstrap_ips: std::sync::Mutex<HashMap<(String, u16), IpAddr>>,
     outbound: Option<EncryptedDnsOutbound>,
 }
 
@@ -683,6 +686,7 @@ impl DnsResolver {
             http,
             dot_pool: DotPool::default(),
             outbound_dns_pool: OutboundDnsConnPool::default(),
+            bootstrap_ips: std::sync::Mutex::new(HashMap::new()),
             outbound,
         })
     }
@@ -1411,9 +1415,9 @@ impl DnsResolver {
     }
 
     /// Bootstrap-free route used only to validate pool entries on lookup.
-    /// Domain rules match without a resolved IP; an endpoint routed by IP
-    /// rules falls through to the default policy, which then mismatches the
-    /// full route stored at dial time and simply forces a redial.
+    /// Domain rules match without a resolved IP; endpoints routed by IP
+    /// rules reuse the IP recorded by the last dial-time bootstrap so the
+    /// lookup matches the policy the pooled connection was stored under.
     fn route_encrypted_endpoint_unresolved(
         &self,
         host: &str,
@@ -1421,7 +1425,14 @@ impl DnsResolver {
         protocol: &str,
         url: Option<&str>,
     ) -> Result<EncryptedEndpointRoute> {
-        self.match_encrypted_endpoint(host, port, protocol, url, host.parse::<IpAddr>().ok())
+        let resolved_ip = host.parse::<IpAddr>().ok().or_else(|| {
+            self.bootstrap_ips
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&(host.to_string(), port))
+                .copied()
+        });
+        self.match_encrypted_endpoint(host, port, protocol, url, resolved_ip)
     }
 
     /// Generation of a policy's group state, used to invalidate pooled
@@ -1443,6 +1454,12 @@ impl DnsResolver {
         url: Option<&str>,
     ) -> Result<EncryptedEndpointRoute> {
         let resolved_ip = self.bootstrap_endpoint_ip(host, port).await;
+        if let Some(ip) = resolved_ip {
+            self.bootstrap_ips
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert((host.to_string(), port), ip);
+        }
         self.match_encrypted_endpoint(host, port, protocol, url, resolved_ip)
     }
 
@@ -3173,6 +3190,90 @@ mod tests {
         // Matching policy and generation reuses the connection.
         pool.put("endpoint".into(), pooled_conn(), "PROXY-A".into(), 1);
         assert!(pool.take("endpoint", "PROXY-A", 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn ip_routed_doh_endpoint_reuses_the_pooled_connection() {
+        let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_address = bootstrap.local_addr().unwrap();
+        // Answers exactly one bootstrap: a redial would need a second one.
+        let bootstrap_task = tokio::spawn(serve_bootstrap_query(bootstrap, "doh.test"));
+
+        let certified = rcgen::generate_simple_self_signed(vec!["doh.test".into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        tls_config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+
+        let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let doh_port = doh.local_addr().unwrap().port();
+        // A single connection serves both queries; a redial would hang on
+        // the never-accepted second connection and trip the timeout below.
+        let doh_task = tokio::spawn(async move {
+            let (stream, _) = doh.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let service = hyper::service::service_fn(
+                |request: hyper::Request<hyper::body::Incoming>| async move {
+                    let query = request.into_body().collect().await.unwrap().to_bytes();
+                    let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 30));
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(hyper::StatusCode::OK)
+                            .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                            .body(Full::new(Bytes::from(response)))
+                            .unwrap(),
+                    )
+                },
+            );
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), service)
+                .await
+        });
+
+        // The endpoint is routed by an IP rule: the bootstrap-free pool
+        // lookup must reuse the recorded bootstrap IP to land on the same
+        // policy the connection was pooled under.
+        let resolver = outbound_resolver(
+            DnsConfig {
+                read_etc_hosts: false,
+                servers: vec![bootstrap_address],
+                encrypted: vec![EncryptedUpstream::Doh {
+                    url: format!("https://doh.test:{doh_port}/dns-query"),
+                }],
+                follow_outbound: true,
+                skip_cert_verify: true,
+                ..Default::default()
+            },
+            "[Rule]\nIP-CIDR,127.0.0.0/8,DIRECT,no-resolve\nFINAL,REJECT\n",
+            None,
+        )
+        .await;
+
+        for name in ["ip-routed-first.test", "ip-routed-second.test"] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                resolver.query_diagnostic(name, 1, false),
+            )
+            .await
+            .expect("IP-routed DoH query must reuse the pooled connection")
+            .unwrap();
+            assert_eq!(
+                result.addresses,
+                vec!["203.0.113.30".parse::<IpAddr>().unwrap()]
+            );
+        }
+        assert_eq!(bootstrap_task.await.unwrap(), "doh.test");
+        drop(resolver);
+        doh_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
