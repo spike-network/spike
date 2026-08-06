@@ -16,9 +16,9 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context as TaskContext, Poll};
+use std::task::{Context as TaskContext, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::debug;
 
 const CMD_WASTE: u8 = 0;
@@ -250,10 +250,17 @@ struct PendingOpen {
 }
 
 /// Serialised session write path with permit-based backpressure.
+///
+/// Every queued frame carries its semaphore permit; the permit is only
+/// released after the writer task has flushed the frame to the socket, so
+/// at most `WRITE_QUEUE_FRAMES` frames can be in flight or queued.
 #[derive(Clone)]
 struct WritePipe {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::UnboundedSender<(OwnedSemaphorePermit, Vec<u8>)>,
     permits: Arc<Semaphore>,
+    /// Wakers of streams parked on a full queue; the writer task wakes them
+    /// whenever it flushes a frame and frees a permit.
+    waiters: Arc<Mutex<Vec<Waker>>>,
     write_dead: Arc<AtomicBool>,
 }
 
@@ -274,9 +281,8 @@ impl WritePipe {
             .await
             .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
         self.tx
-            .send(build_frame(cmd, sid, data))
+            .send((permit, build_frame(cmd, sid, data)))
             .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
-        drop(permit);
         Ok(())
     }
 
@@ -286,13 +292,31 @@ impl WritePipe {
         if self.write_dead.load(Ordering::Relaxed) {
             bail!("anytls write closed");
         }
-        if self.permits.try_acquire().is_err() {
-            bail!("anytls write queue full");
-        }
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::anyhow!("anytls write queue full"))?;
         self.tx
-            .send(build_frame(cmd, sid, data))
+            .send((permit, build_frame(cmd, sid, data)))
             .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
         Ok(())
+    }
+
+    /// Register interest in freed permits, then re-check capacity. Registering
+    /// before re-checking keeps the writer's wake-up from racing past us.
+    fn park(&self, cx: &TaskContext<'_>) {
+        if let Ok(mut waiters) = self.waiters.lock() {
+            waiters.push(cx.waker().clone());
+        }
+    }
+
+    fn wake_waiters(&self) {
+        if let Ok(mut waiters) = self.waiters.lock() {
+            for waker in waiters.drain(..) {
+                waker.wake();
+            }
+        }
     }
 }
 
@@ -350,22 +374,30 @@ impl Session {
         auth_and_settings(&mut stream, password).await?;
 
         let (mut rd, mut wr) = tokio::io::split(stream);
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<(OwnedSemaphorePermit, Vec<u8>)>();
         let write_dead = Arc::new(AtomicBool::new(false));
         let write = WritePipe {
             tx: write_tx,
             permits: Arc::new(Semaphore::new(WRITE_QUEUE_FRAMES as usize)),
+            waiters: Arc::new(Mutex::new(Vec::new())),
             write_dead: write_dead.clone(),
         };
         let write_dead_w = write_dead.clone();
+        let write_wake = write.clone();
 
         tokio::spawn(async move {
-            while let Some(buf) = write_rx.recv().await {
-                if wr.write_all(&buf).await.is_err() {
+            while let Some((permit, buf)) = write_rx.recv().await {
+                let failed = wr.write_all(&buf).await.is_err();
+                // Release the queue slot only once the frame has reached the
+                // socket, then let parked writers compete for the freed slot.
+                drop(permit);
+                write_wake.wake_waiters();
+                if failed {
                     write_dead_w.store(true, Ordering::Relaxed);
                     break;
                 }
             }
+            write_wake.wake_waiters();
             let _ = wr.shutdown().await;
         });
 
@@ -658,29 +690,36 @@ impl AsyncWrite for MuxStream {
             let end = (off + 0xFFFF).min(buf.len());
             let frames = u32::try_from((end - off).div_ceil(0xFFFF)).unwrap_or(1);
             let pipe = self.session.write.clone();
-            let mut acquire = Box::pin(pipe.permits.acquire_many_owned(frames));
-            match acquire.as_mut().poll(cx) {
-                Poll::Pending => {
-                    // Queue is full: a slow upstream applies backpressure
-                    // instead of letting queued frames grow without bound.
-                    self.write_off = off;
-                    return Poll::Pending;
-                }
-                Poll::Ready(Err(_)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "anytls write closed",
-                    )));
-                }
-                Poll::Ready(Ok(_permit)) => {
+            match pipe.permits.clone().try_acquire_many_owned(frames) {
+                Ok(permit) => {
                     let frame = build_frame(CMD_PSH, self.sid, &buf[off..end]);
-                    if self.session.write.tx.send(frame).is_err() {
+                    if self.session.write.tx.send((permit, frame)).is_err() {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "anytls write closed",
                         )));
                     }
                     off = end;
+                }
+                Err(_) => {
+                    // Queue is full: register before re-checking capacity so a
+                    // concurrent permit release cannot lose the wake-up, then
+                    // let a slow upstream apply backpressure instead of letting
+                    // queued frames grow without bound.
+                    pipe.park(cx);
+                    if let Ok(permit) = pipe.permits.clone().try_acquire_many_owned(frames) {
+                        let frame = build_frame(CMD_PSH, self.sid, &buf[off..end]);
+                        if self.session.write.tx.send((permit, frame)).is_err() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "anytls write closed",
+                            )));
+                        }
+                        off = end;
+                        continue;
+                    }
+                    self.write_off = off;
+                    return Poll::Pending;
                 }
             }
         }
@@ -890,5 +929,36 @@ mod tests {
 
         assert_eq!(connects.load(Ordering::Relaxed), 1);
         drop((first, second));
+    }
+
+    #[tokio::test]
+    async fn write_queue_permits_are_held_until_the_writer_drains() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(OwnedSemaphorePermit, Vec<u8>)>();
+        let pipe = WritePipe {
+            tx,
+            permits: Arc::new(Semaphore::new(4)),
+            waiters: Arc::new(Mutex::new(Vec::new())),
+            write_dead: Arc::new(AtomicBool::new(false)),
+        };
+
+        for _ in 0..4 {
+            pipe.send_frame(CMD_PSH, 1, &[0xA5; 16]).await.unwrap();
+        }
+        // All permits are parked in the queue; the next frame must wait.
+        assert!(pipe.permits.try_acquire().is_err());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                pipe.send_frame(CMD_PSH, 1, &[0xA5; 16]),
+            )
+            .await
+            .is_err(),
+            "send_frame must block while the queue holds every permit"
+        );
+
+        // Simulate the writer flushing one frame: the permit comes back.
+        let (permit, _frame) = rx.recv().await.unwrap();
+        drop(permit);
+        pipe.send_frame(CMD_PSH, 1, &[0xA5; 16]).await.unwrap();
     }
 }
