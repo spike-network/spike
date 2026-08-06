@@ -20,7 +20,7 @@ use crate::runtime::udp_relay::{
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -93,7 +93,7 @@ struct SessionRouteIdentity {
     smart_target_host: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SessionRouteState {
     identity: SessionRouteIdentity,
     root_generation: u64,
@@ -139,6 +139,38 @@ fn retire_session(reapers: &mut JoinSet<()>, session: ManagedSession) {
     reapers.spawn(session.shutdown());
 }
 
+/// Datagrams buffered per flow while its session is established off the
+/// manager task. Bounded so a stalled dial cannot grow memory.
+const PENDING_QUEUE_MAX: usize = 16;
+/// Safety net for establish tasks that die without reporting (panic):
+/// pending flows older than this are dropped by the maintenance tick.
+const PENDING_FLOW_MAX_AGE: Duration = Duration::from_secs(30);
+
+struct PendingFlow {
+    queued: Vec<Vec<u8>>,
+    started: Instant,
+}
+
+impl PendingFlow {
+    fn queue(&mut self, payload: Vec<u8>) -> Result<()> {
+        if self.queued.len() >= PENDING_QUEUE_MAX {
+            bail!("TPROXY UDP pending-session queue is full");
+        }
+        self.queued.push(payload);
+        Ok(())
+    }
+}
+
+/// Result of the background route-resolution/dial for one flow.
+enum EstablishOutcome {
+    /// The leaf is still current: bump the route policy key, host, and TTL.
+    Refresh { policy_key: String, host: String },
+    /// Same transport identity: only the route metadata moved.
+    Route(SessionRouteState),
+    /// A transport was dialed, for a new flow or replacing the old one.
+    Session(SessionRouteState, UdpSessionHandle),
+}
+
 fn send_session_packet(
     flow: TransparentUdpFlow,
     host: String,
@@ -169,6 +201,8 @@ async fn run_manager(
     mut commands: mpsc::UnboundedReceiver<ManagerCommand>,
 ) -> Result<()> {
     let mut sessions = HashMap::new();
+    let mut pending: HashMap<TransparentUdpFlow, PendingFlow> = HashMap::new();
+    let mut establishing: JoinSet<(TransparentUdpFlow, Result<EstablishOutcome>)> = JoinSet::new();
     let mut reapers = JoinSet::new();
     let dns_permits = Arc::new(Semaphore::new(crate::runtime::dns::MAX_HIJACK_INFLIGHT));
     let mut maintenance = tokio::time::interval(CLOSED_SESSION_PRUNE_INTERVAL);
@@ -189,12 +223,28 @@ async fn run_manager(
                     Some(ManagerCommand::Shutdown) | None => break Ok(()),
                 }
             }
-            _ = maintenance.tick(), if !sessions.is_empty() => {
+            _ = maintenance.tick(), if !sessions.is_empty() || !pending.is_empty() => {
                 prune_closed_sessions(
                     &mut sessions,
                     ManagedSession::is_closed,
                     |session| retire_session(&mut reapers, session),
                 );
+                pending.retain(|_, flow| flow.started.elapsed() < PENDING_FLOW_MAX_AGE);
+            }
+            completed = establishing.join_next(), if !establishing.is_empty() => {
+                match completed {
+                    Some(Ok((flow, outcome))) => apply_establish_outcome(
+                        flow,
+                        outcome,
+                        &mut sessions,
+                        &mut pending,
+                        &mut reapers,
+                    ),
+                    Some(Err(error)) => {
+                        tracing::debug!(error = %error, "TPROXY UDP establish task failed");
+                    }
+                    None => {}
+                }
             }
             datagram = recv_tproxy_udp(&socket, &mut recv_buf), if accepting => {
                 let datagram = match datagram {
@@ -269,8 +319,10 @@ async fn run_manager(
                     &semaphore,
                     idle_timeout,
                     &mut sessions,
+                    &mut pending,
+                    &mut establishing,
                     &mut reapers,
-                ).await {
+                ) {
                     tracing::debug!(error = %error, "dropping TPROXY UDP datagram");
                 }
             }
@@ -282,6 +334,9 @@ async fn run_manager(
         }
     };
 
+    // Unclaimed establish outcomes carry live session handles; aborting the
+    // tasks drops them, and UdpSessionHandle::drop reaps the transport.
+    establishing.shutdown().await;
     for (_, session) in sessions.drain() {
         retire_session(&mut reapers, session);
     }
@@ -294,14 +349,19 @@ async fn run_manager(
     outcome
 }
 
+/// Dispatches one datagram without awaiting route resolution or dialing:
+/// those run in per-flow establish tasks so one slow dial cannot stall the
+/// whole capture plane.
 #[allow(clippy::too_many_arguments)]
-async fn handle_datagram(
+fn handle_datagram(
     datagram: TproxyUdpDatagram,
     snapshot: Arc<RuntimeSnapshot>,
     conn_log: &Arc<ConnectionLog>,
     semaphore: &Arc<Semaphore>,
     idle_timeout: Duration,
     sessions: &mut HashMap<TransparentUdpFlow, ManagedSession>,
+    pending: &mut HashMap<TransparentUdpFlow, PendingFlow>,
+    establishing: &mut JoinSet<(TransparentUdpFlow, Result<EstablishOutcome>)>,
     reapers: &mut JoinSet<()>,
 ) -> Result<()> {
     let flow = TransparentUdpFlow {
@@ -311,27 +371,104 @@ async fn handle_datagram(
     retire_closed_flow(sessions, &flow, ManagedSession::is_closed, |session| {
         retire_session(reapers, session);
     });
-    let destination = SocketAddr::V4(datagram.destination);
-    if let Some(host) = sessions
-        .get(&flow)
-        .filter(|session| {
-            snapshot
-                .engine
-                .policy_generation_by_key(&session.route.identity.policy)
-                .is_some_and(|generation| session.route.is_fresh(snapshot.revision, generation))
-        })
-        .map(|session| session.route.host.clone())
-    {
-        return send_session_packet(
-            flow,
-            host,
-            destination.port(),
-            datagram.payload,
-            sessions,
-            reapers,
-        );
+    let port = datagram.destination.port();
+    if let Some(session) = sessions.get(&flow) {
+        let fresh = snapshot
+            .engine
+            .policy_generation_by_key(&session.route.identity.policy)
+            .is_some_and(|generation| session.route.is_fresh(snapshot.revision, generation));
+        if !fresh && !pending.contains_key(&flow) {
+            // Refresh in the background; the packet below still travels the
+            // stale route, which UDP_ROUTE_CACHE_TTL already tolerates.
+            spawn_establish(
+                datagram.source,
+                datagram.destination,
+                flow,
+                snapshot,
+                conn_log,
+                semaphore,
+                idle_timeout,
+                Some(session.route.clone()),
+                pending,
+                establishing,
+            );
+        }
+        let host = session.route.host.clone();
+        return send_session_packet(flow, host, port, datagram.payload, sessions, reapers);
     }
+    if let Some(pending_flow) = pending.get_mut(&flow) {
+        return pending_flow.queue(datagram.payload);
+    }
+    prune_closed_sessions(sessions, ManagedSession::is_closed, |session| {
+        retire_session(reapers, session);
+    });
+    spawn_establish(
+        datagram.source,
+        datagram.destination,
+        flow,
+        snapshot,
+        conn_log,
+        semaphore,
+        idle_timeout,
+        None,
+        pending,
+        establishing,
+    );
+    pending
+        .get_mut(&flow)
+        .context("pending TPROXY UDP flow disappeared")?
+        .queue(datagram.payload)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_establish(
+    source: SocketAddrV4,
+    destination: SocketAddrV4,
+    flow: TransparentUdpFlow,
+    snapshot: Arc<RuntimeSnapshot>,
+    conn_log: &Arc<ConnectionLog>,
+    semaphore: &Arc<Semaphore>,
+    idle_timeout: Duration,
+    previous: Option<SessionRouteState>,
+    pending: &mut HashMap<TransparentUdpFlow, PendingFlow>,
+    establishing: &mut JoinSet<(TransparentUdpFlow, Result<EstablishOutcome>)>,
+) {
+    pending.insert(
+        flow,
+        PendingFlow {
+            queued: Vec::new(),
+            started: Instant::now(),
+        },
+    );
+    let conn_log = Arc::clone(conn_log);
+    let semaphore = Arc::clone(semaphore);
+    establishing.spawn(async move {
+        let outcome = establish_session(
+            source,
+            destination,
+            snapshot,
+            conn_log,
+            semaphore,
+            idle_timeout,
+            previous,
+        )
+        .await;
+        (flow, outcome)
+    });
+}
+
+/// Resolves the route and, when the transport changed, dials the outbound.
+/// Runs off the manager task; only this flow waits on it.
+async fn establish_session(
+    source: SocketAddrV4,
+    destination_v4: SocketAddrV4,
+    snapshot: Arc<RuntimeSnapshot>,
+    conn_log: Arc<ConnectionLog>,
+    semaphore: Arc<Semaphore>,
+    idle_timeout: Duration,
+    previous: Option<SessionRouteState>,
+) -> Result<EstablishOutcome> {
+    let destination = SocketAddr::V4(destination_v4);
     let fake_domain = snapshot.dns.fake_ip_domain(destination.ip()).await;
     let host = fake_domain
         .clone()
@@ -340,7 +477,7 @@ async fn handle_datagram(
         host: host.clone(),
         port: destination.port(),
         ip: fake_domain.is_none().then_some(destination.ip()),
-        src_ip: Some(IpAddr::V4(*datagram.source.ip())),
+        src_ip: Some(IpAddr::V4(*source.ip())),
         protocol: Some("UDP".into()),
         network_ssid: std::env::var("SPIKE_SSID")
             .ok()
@@ -362,42 +499,26 @@ async fn handle_datagram(
         .engine
         .policy_generation(&route.policy)
         .with_context(|| format!("unknown UDP policy `{}`", route.policy))?;
-    if sessions.get(&flow).is_some_and(|session| {
-        session
-            .route
-            .leaf_is_current(snapshot.revision, &route.policy, root_generation)
+    if previous.as_ref().is_some_and(|previous| {
+        previous.leaf_is_current(snapshot.revision, &route.policy, root_generation)
     }) {
-        let session = sessions
-            .get_mut(&flow)
-            .context("matched TPROXY UDP session disappeared")?;
-        session.route.identity.policy = policy_identity_key(&route.policy);
-        session.route.host = host.clone();
-        session.route.resolved_at = Instant::now();
-        return send_session_packet(
-            flow,
+        return Ok(EstablishOutcome::Refresh {
+            policy_key: policy_identity_key(&route.policy),
             host,
-            destination.port(),
-            datagram.payload,
-            sessions,
-            reapers,
-        );
+        });
     }
     let group = group_for_policy(&snapshot.engine, &route.policy);
-    let previous_choices = sessions
-        .get(&flow)
-        .filter(|session| {
-            session.route.identity.revision == snapshot.revision
-                && session
-                    .route
-                    .identity
-                    .policy
-                    .eq_ignore_ascii_case(&route.policy)
+    let previous_choices = previous
+        .as_ref()
+        .filter(|state| {
+            state.identity.revision == snapshot.revision
+                && state.identity.policy.eq_ignore_ascii_case(&route.policy)
         })
-        .map(|session| session.route.group_choices.clone());
-    let resolved = if let Some(previous) = previous_choices {
+        .map(|state| state.group_choices.clone());
+    let resolved = if let Some(choices) = previous_choices {
         snapshot
             .engine
-            .revalidate_udp_leaf(&route.policy, &host, &previous)
+            .revalidate_udp_leaf(&route.policy, &host, &choices)
             .await?
     } else {
         snapshot
@@ -427,70 +548,98 @@ async fn handle_datagram(
         host: host.clone(),
         resolved_at: Instant::now(),
     };
-
-    if sessions
-        .get(&flow)
-        .is_some_and(|session| !session.route.same_transport(&session_route))
-        && let Some(session) = sessions.remove(&flow)
+    if previous
+        .as_ref()
+        .is_some_and(|state| state.same_transport(&session_route))
     {
-        retire_session(reapers, session);
+        return Ok(EstablishOutcome::Route(session_route));
     }
-
-    if let Some(session) = sessions.get_mut(&flow) {
-        session.route = session_route;
-    } else {
-        prune_closed_sessions(sessions, ManagedSession::is_closed, |session| {
-            retire_session(reapers, session);
-        });
-        let permit = Arc::clone(semaphore)
-            .try_acquire_owned()
-            .map_err(|_| anyhow::anyhow!("connection limit reached for TPROXY UDP flow"))?;
-        let reply = Arc::new(TproxyUdpReplySocket::bind(
-            datagram.destination,
-            datagram.source,
-        )?);
-        let outbound = open_udp_session(
-            UdpReplySink::Transparent(reply),
-            UdpSessionLog {
-                peer: datagram.source.to_string(),
-                host: host.clone(),
-                port: destination.port(),
-                kind: "tproxy-udp-session",
-            },
-            UdpSessionRoute {
-                engine: Arc::clone(&snapshot.engine),
-                resolver: Arc::clone(&snapshot.dns),
-                policy: route.policy,
-                group,
-                rule: route.rule,
-                leaf_name: resolved.leaf_name,
-                leaf: resolved.leaf,
-                smart_group: resolved.smart_group,
-                smart_target_host: host.clone(),
-            },
-            Arc::clone(conn_log),
-            idle_timeout,
-            snapshot.engine.dial_options(),
-            Some(permit),
-        )
-        .await?;
-        sessions.insert(
-            flow,
-            ManagedSession {
-                route: session_route,
-                outbound,
-            },
-        );
-    }
-
-    send_session_packet(
-        flow,
-        host,
-        destination.port(),
-        datagram.payload,
-        sessions,
-        reapers,
+    let permit = semaphore
+        .try_acquire_owned()
+        .map_err(|_| anyhow::anyhow!("connection limit reached for TPROXY UDP flow"))?;
+    let reply = Arc::new(TproxyUdpReplySocket::bind(destination_v4, source)?);
+    let outbound = open_udp_session(
+        UdpReplySink::Transparent(reply),
+        UdpSessionLog {
+            peer: source.to_string(),
+            host: host.clone(),
+            port: destination.port(),
+            kind: "tproxy-udp-session",
+        },
+        UdpSessionRoute {
+            engine: Arc::clone(&snapshot.engine),
+            resolver: Arc::clone(&snapshot.dns),
+            policy: route.policy,
+            group,
+            rule: route.rule,
+            leaf_name: resolved.leaf_name,
+            leaf: resolved.leaf,
+            smart_group: resolved.smart_group,
+            smart_target_host: host,
+        },
+        conn_log,
+        idle_timeout,
+        snapshot.engine.dial_options(),
+        Some(permit),
     )
+    .await?;
+    Ok(EstablishOutcome::Session(session_route, outbound))
+}
+
+/// Installs an establish outcome and flushes the datagrams queued while the
+/// flow was pending. A vanished target session just drops the queue: the
+/// next datagram restarts establishment, matching UDP loss semantics.
+fn apply_establish_outcome(
+    flow: TransparentUdpFlow,
+    outcome: Result<EstablishOutcome>,
+    sessions: &mut HashMap<TransparentUdpFlow, ManagedSession>,
+    pending: &mut HashMap<TransparentUdpFlow, PendingFlow>,
+    reapers: &mut JoinSet<()>,
+) {
+    let Some(pending_flow) = pending.remove(&flow) else {
+        return;
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::debug!(error = %error, "dropping TPROXY UDP flow: establishment failed");
+            return;
+        }
+    };
+    match outcome {
+        EstablishOutcome::Refresh { policy_key, host } => {
+            let Some(session) = sessions.get_mut(&flow) else {
+                return;
+            };
+            session.route.identity.policy = policy_key;
+            session.route.host = host;
+            session.route.resolved_at = Instant::now();
+        }
+        EstablishOutcome::Route(route) => {
+            let Some(session) = sessions.get_mut(&flow) else {
+                return;
+            };
+            session.route = route;
+        }
+        EstablishOutcome::Session(route, outbound) => {
+            if let Some(replaced) = sessions.remove(&flow) {
+                retire_session(reapers, replaced);
+            }
+            sessions.insert(flow, ManagedSession { route, outbound });
+        }
+    }
+    let port = flow.destination.port();
+    for payload in pending_flow.queued {
+        let Some(host) = sessions
+            .get(&flow)
+            .map(|session| session.route.host.clone())
+        else {
+            return;
+        };
+        if send_session_packet(flow, host, port, payload, sessions, reapers).is_err() {
+            return;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -518,6 +667,22 @@ mod tests {
             host: "example.com".into(),
             resolved_at: Instant::now(),
         }
+    }
+
+    #[test]
+    fn pending_flow_queue_is_bounded() {
+        let mut flow = PendingFlow {
+            queued: Vec::new(),
+            started: Instant::now(),
+        };
+        for _ in 0..PENDING_QUEUE_MAX {
+            flow.queue(vec![0u8; 8]).unwrap();
+        }
+        assert!(
+            flow.queue(vec![0u8; 8]).is_err(),
+            "a stalled dial must not grow the queue without bound"
+        );
+        assert_eq!(flow.queued.len(), PENDING_QUEUE_MAX);
     }
 
     #[test]
