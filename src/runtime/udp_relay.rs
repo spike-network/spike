@@ -2624,7 +2624,7 @@ async fn session_hy2(
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
                 if let Err(e) = conn.send(&host, port, &payload).await {
-                    debug!(error = %e, "hy2 udp send");
+                    debug!(error = ?e, "hy2 udp send");
                 }
             }
             r = conn.recv() => {
@@ -2633,7 +2633,7 @@ async fn session_hy2(
                         reply_sink.send(&h, p, &data).await?;
                     }
                     Err(e) => {
-                        debug!(error = %e, "hy2 udp recv");
+                        debug!(error = ?e, "hy2 udp recv");
                         break;
                     }
                 }
