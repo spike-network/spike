@@ -451,13 +451,14 @@ impl SsStream {
                 if self.rx_raw.len() < need {
                     return Ok(());
                 }
-                let mut body = self.rx_raw[..need].to_vec();
-                self.rx_raw.advance(need);
+                let mut tag = [0u8; TAG_LEN];
+                tag.copy_from_slice(&self.rx_raw[need - TAG_LEN..need]);
                 let dec = self.dec.ready_mut()?;
                 let n = dec.next_nonce();
-                dec.open_in_place(n, &mut body)
+                dec.open_detached(n, &mut self.rx_raw[..need - TAG_LEN], &tag)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                self.plain.extend_from_slice(&body);
+                self.plain.extend_from_slice(&self.rx_raw[..need - TAG_LEN]);
+                self.rx_raw.advance(need);
                 self.pending_payload_len = None;
                 continue;
             }
@@ -740,6 +741,35 @@ impl AeadCipher {
         result.map_err(|_| anyhow::anyhow!("decrypt failed"))
     }
 
+    /// Decrypts `body` in place against a detached trailing `tag`, so a
+    /// frame can be decrypted directly inside the caller's receive buffer.
+    fn open_detached(&mut self, counter: u64, body: &mut [u8], tag: &[u8]) -> Result<()> {
+        use aes_gcm::aead::{AeadInPlace, generic_array::GenericArray};
+        let nonce = nonce_bytes(counter);
+        let tag = GenericArray::from_slice(tag);
+        let result = match self {
+            Self::Aes128(c, _) => {
+                c.decrypt_in_place_detached(aes_gcm::Nonce::from_slice(&nonce), b"", body, tag)
+            }
+            Self::Aes256(c, _) => {
+                c.decrypt_in_place_detached(aes_gcm::Nonce::from_slice(&nonce), b"", body, tag)
+            }
+            Self::ChaCha(c, _) => c.decrypt_in_place_detached(
+                chacha20poly1305::Nonce::from_slice(&nonce),
+                b"",
+                body,
+                tag,
+            ),
+            Self::XChaCha(c, _) => c.decrypt_in_place_detached(
+                chacha20poly1305::XNonce::from_slice(&xnonce_bytes(counter)),
+                b"",
+                body,
+                tag,
+            ),
+        };
+        result.map_err(|_| anyhow::anyhow!("decrypt failed"))
+    }
+
     /// Encrypts `buffer` in place, appending the authentication tag, so a
     /// frame can be built in one growable buffer without extra copies.
     fn seal_in_place_buf(&mut self, counter: u64, buffer: &mut Vec<u8>) -> Result<()> {
@@ -906,11 +936,15 @@ pub struct Ss2022UdpSession {
     psk: Vec<u8>,
     session_id: [u8; 8],
     packet_id: u64,
-    /// Session subkey for the client's own session_id, constant for the
-    /// lifetime of the session.
-    seal_subkey: [u8; 32],
     /// Separator block cipher keyed with the PSK, reused for every packet.
     sep_cipher: AesEcb,
+    /// Outbound AEAD keyed with this client's session subkey, reused for
+    /// every packet.
+    seal_cipher: Ss2022UdpCipher,
+    /// Inbound AEAD keyed with the server's session subkey, re-keyed only
+    /// when the server's session_id changes (e.g. server restart).
+    open_cipher: Option<Ss2022UdpCipher>,
+    open_server_sid: [u8; 8],
 }
 
 impl Ss2022UdpSession {
@@ -923,13 +957,21 @@ impl Ss2022UdpSession {
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut session_id);
         let seal_subkey = blake3_session_subkey(&psk, &session_id);
         let sep_cipher = AesEcb::new(&psk)?;
+        let seal_key = if method == SsMethod::Blake3Chacha20Poly1305 {
+            psk.as_slice()
+        } else {
+            &seal_subkey
+        };
+        let seal_cipher = Ss2022UdpCipher::new(method, seal_key)?;
         Ok(Self {
             method,
             psk,
             session_id,
             packet_id: 0,
-            seal_subkey,
             sep_cipher,
+            seal_cipher,
+            open_cipher: None,
+            open_server_sid: [0u8; 8],
         })
     }
 
@@ -947,7 +989,7 @@ impl Ss2022UdpSession {
         }
     }
 
-    pub fn open(&self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
+    pub fn open(&mut self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
         match self.method {
             SsMethod::Blake3Aes128Gcm | SsMethod::Blake3Aes256Gcm => self.open_aes(packet),
             SsMethod::Blake3Chacha20Poly1305 => self.open_chacha(packet),
@@ -968,9 +1010,9 @@ impl Ss2022UdpSession {
         body.extend_from_slice(&encode_addr(host, port)?);
         body.extend_from_slice(payload);
 
-        let key = &self.seal_subkey[..self.method.key_len()];
-        let nonce = &sep[4..16];
-        let ct = aead_seal_12(self.method, key, nonce, &body)?;
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&sep[4..16]);
+        let ct = self.seal_cipher.seal(&nonce, &body)?;
         self.packet_id = self.packet_id.wrapping_add(1);
 
         let mut out = Vec::with_capacity(16 + ct.len());
@@ -979,18 +1021,26 @@ impl Ss2022UdpSession {
         Ok(out)
     }
 
-    fn open_aes(&self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
+    fn open_aes(&mut self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
         if packet.len() < 16 + TAG_LEN {
             bail!("ss2022 udp short");
         }
         let mut enc_sep = [0u8; 16];
         enc_sep.copy_from_slice(&packet[..16]);
         let sep = self.sep_cipher.decrypt_block(&enc_sep);
-        let server_sid = &sep[..8];
-        let subkey = blake3_session_subkey(&self.psk, server_sid);
-        let key = &subkey[..self.method.key_len()];
-        let nonce = &sep[4..16];
-        let body = aead_open_12(self.method, key, nonce, &packet[16..])?;
+        let server_sid: [u8; 8] = sep[..8].try_into().unwrap();
+        if self.open_cipher.is_none() || server_sid != self.open_server_sid {
+            let subkey = blake3_session_subkey(&self.psk, &server_sid);
+            self.open_cipher = Some(Ss2022UdpCipher::new(self.method, &subkey)?);
+            self.open_server_sid = server_sid;
+        }
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&sep[4..16]);
+        let body = self
+            .open_cipher
+            .as_mut()
+            .unwrap()
+            .open(&nonce, &packet[16..])?;
         // type(1) ts(8) client_session_id(8) pad_len(2) pad addr payload
         if body.len() < 1 + 8 + 8 + 2 {
             bail!("ss2022 udp body short");
@@ -1011,9 +1061,6 @@ impl Ss2022UdpSession {
     }
 
     fn seal_chacha(&mut self, host: &str, port: u16, payload: &[u8], ts: u64) -> Result<Vec<u8>> {
-        use chacha20poly1305::aead::{Aead, KeyInit};
-        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-
         let mut nonce = [0u8; 24];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
 
@@ -1026,11 +1073,7 @@ impl Ss2022UdpSession {
         body.extend_from_slice(&encode_addr(host, port)?);
         body.extend_from_slice(payload);
 
-        let c = XChaCha20Poly1305::new_from_slice(&self.psk)
-            .map_err(|e| anyhow::anyhow!("xchacha key: {e}"))?;
-        let ct = c
-            .encrypt(XNonce::from_slice(&nonce), body.as_slice())
-            .map_err(|_| anyhow::anyhow!("ss2022 xchacha seal"))?;
+        let ct = self.seal_cipher.seal(&nonce, &body)?;
         self.packet_id = self.packet_id.wrapping_add(1);
 
         let mut out = Vec::with_capacity(24 + ct.len());
@@ -1039,19 +1082,18 @@ impl Ss2022UdpSession {
         Ok(out)
     }
 
-    fn open_chacha(&self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
-        use chacha20poly1305::aead::{Aead, KeyInit};
-        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-
+    fn open_chacha(&mut self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
         if packet.len() < 24 + TAG_LEN {
             bail!("ss2022 xchacha short");
         }
-        let nonce = &packet[..24];
-        let c = XChaCha20Poly1305::new_from_slice(&self.psk)
-            .map_err(|e| anyhow::anyhow!("xchacha key: {e}"))?;
-        let body = c
-            .decrypt(XNonce::from_slice(nonce), &packet[24..])
-            .map_err(|_| anyhow::anyhow!("ss2022 xchacha open"))?;
+        if self.open_cipher.is_none() {
+            self.open_cipher = Some(Ss2022UdpCipher::new(self.method, &self.psk)?);
+        }
+        let body = self
+            .open_cipher
+            .as_mut()
+            .unwrap()
+            .open(&packet[..24], &packet[24..])?;
         // server: sid(8) pid(8) type ts client_sid(8) pad_len pad addr payload
         if body.len() < 8 + 8 + 1 + 8 + 8 + 2 {
             bail!("ss2022 xchacha body short");
@@ -1114,37 +1156,61 @@ impl AesEcb {
     }
 }
 
-fn aead_seal_12(method: SsMethod, key: &[u8], nonce12: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-    use aes_gcm::aead::{Aead, KeyInit};
-    match method {
-        SsMethod::Blake3Aes128Gcm => {
-            let c = aes_gcm::Aes128Gcm::new_from_slice(key).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt(aes_gcm::Nonce::from_slice(nonce12), plain)
-                .map_err(|_| anyhow::anyhow!("ss2022 seal"))
-        }
-        SsMethod::Blake3Aes256Gcm => {
-            let c = aes_gcm::Aes256Gcm::new_from_slice(key).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.encrypt(aes_gcm::Nonce::from_slice(nonce12), plain)
-                .map_err(|_| anyhow::anyhow!("ss2022 seal"))
-        }
-        _ => bail!("aead_seal_12 method"),
-    }
+/// SS2022 UDP AEAD keyed once per session and reused for every packet.
+enum Ss2022UdpCipher {
+    Aes128(Box<aes_gcm::Aes128Gcm>),
+    Aes256(Box<aes_gcm::Aes256Gcm>),
+    XChaCha(Box<chacha20poly1305::XChaCha20Poly1305>),
 }
 
-fn aead_open_12(method: SsMethod, key: &[u8], nonce12: &[u8], ct: &[u8]) -> Result<Vec<u8>> {
-    use aes_gcm::aead::{Aead, KeyInit};
-    match method {
-        SsMethod::Blake3Aes128Gcm => {
-            let c = aes_gcm::Aes128Gcm::new_from_slice(key).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt(aes_gcm::Nonce::from_slice(nonce12), ct)
-                .map_err(|_| anyhow::anyhow!("ss2022 open"))
+impl Ss2022UdpCipher {
+    fn new(method: SsMethod, key: &[u8]) -> Result<Self> {
+        use aes_gcm::aead::KeyInit;
+        match method {
+            SsMethod::Blake3Aes128Gcm => Ok(Self::Aes128(Box::new(
+                aes_gcm::Aes128Gcm::new_from_slice(&key[..16])
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ))),
+            SsMethod::Blake3Aes256Gcm => Ok(Self::Aes256(Box::new(
+                aes_gcm::Aes256Gcm::new_from_slice(&key[..32])
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ))),
+            SsMethod::Blake3Chacha20Poly1305 => Ok(Self::XChaCha(Box::new(
+                chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ))),
+            _ => bail!("ss2022 udp cipher method"),
         }
-        SsMethod::Blake3Aes256Gcm => {
-            let c = aes_gcm::Aes256Gcm::new_from_slice(key).map_err(|e| anyhow::anyhow!("{e}"))?;
-            c.decrypt(aes_gcm::Nonce::from_slice(nonce12), ct)
-                .map_err(|_| anyhow::anyhow!("ss2022 open"))
+    }
+
+    fn seal(&self, nonce: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        use aes_gcm::aead::Aead;
+        match self {
+            Self::Aes128(c) => c
+                .encrypt(aes_gcm::Nonce::from_slice(nonce), plain)
+                .map_err(|_| anyhow::anyhow!("ss2022 seal")),
+            Self::Aes256(c) => c
+                .encrypt(aes_gcm::Nonce::from_slice(nonce), plain)
+                .map_err(|_| anyhow::anyhow!("ss2022 seal")),
+            Self::XChaCha(c) => c
+                .encrypt(chacha20poly1305::XNonce::from_slice(nonce), plain)
+                .map_err(|_| anyhow::anyhow!("ss2022 seal")),
         }
-        _ => bail!("aead_open_12 method"),
+    }
+
+    fn open(&self, nonce: &[u8], ct: &[u8]) -> Result<Vec<u8>> {
+        use aes_gcm::aead::Aead;
+        match self {
+            Self::Aes128(c) => c
+                .decrypt(aes_gcm::Nonce::from_slice(nonce), ct)
+                .map_err(|_| anyhow::anyhow!("ss2022 open")),
+            Self::Aes256(c) => c
+                .decrypt(aes_gcm::Nonce::from_slice(nonce), ct)
+                .map_err(|_| anyhow::anyhow!("ss2022 open")),
+            Self::XChaCha(c) => c
+                .decrypt(chacha20poly1305::XNonce::from_slice(nonce), ct)
+                .map_err(|_| anyhow::anyhow!("ss2022 open")),
+        }
     }
 }
 
@@ -1403,6 +1469,38 @@ mod tests {
         writer.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn read_decrypts_payload_frames_in_the_receive_buffer() {
+        let method = SsMethod::Aes128Gcm;
+        let (transport, mut peer) = tokio::io::duplex(1024);
+        let mut stream = SsStream {
+            stream: AnyStream::new(transport),
+            enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+            dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+            max_payload: MAX_PAYLOAD,
+            rx_raw: BytesMut::new(),
+            pending_payload_len: None,
+            plain: Vec::new(),
+            plain_pos: 0,
+            tx_cipher: Vec::new(),
+            tx_pos: 0,
+            tx_accepted: 0,
+        };
+        let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
+        let ct = encrypt_chunk(&mut enc, b"payload-bytes", MAX_PAYLOAD).unwrap();
+        peer.write_all(&ct).await.unwrap();
+
+        let mut got = vec![0u8; 13];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            stream.read_exact(&mut got),
+        )
+        .await
+        .expect("read stalled")
+        .unwrap();
+        assert_eq!(&got, b"payload-bytes");
+    }
+
     #[test]
     fn xchacha20_roundtrip() {
         // TCP chunk path
@@ -1452,6 +1550,50 @@ mod tests {
         // body = client(1) + ts(8) + padding-len(2) + addr(7) + payload(3)
         let addr_len = 1 + 4 + 2; // ATYP + IPv4 + port
         assert_eq!(pkt.len(), 16 + TAG_LEN + 1 + 8 + 2 + addr_len + 3);
+    }
+
+    #[test]
+    fn ss2022_udp_open_reuses_and_rekeys_the_server_cipher() {
+        let mut client =
+            Ss2022UdpSession::new(SsMethod::Blake3Aes128Gcm, "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
+        let psk = client.psk.clone();
+        let client_sid = client.session_id;
+        let ecb = AesEcb::new(&psk).unwrap();
+        let make_server_packet = |server_sid: [u8; 8], pid: u64| {
+            let subkey = blake3_session_subkey(&psk, &server_sid);
+            let cipher = Ss2022UdpCipher::new(SsMethod::Blake3Aes128Gcm, &subkey).unwrap();
+            let mut sep = [0u8; 16];
+            sep[..8].copy_from_slice(&server_sid);
+            sep[8..].copy_from_slice(&pid.to_be_bytes());
+            let mut body = Vec::new();
+            body.push(1u8); // server
+            body.extend_from_slice(&0u64.to_be_bytes()); // ts
+            body.extend_from_slice(&client_sid);
+            body.extend_from_slice(&0u16.to_be_bytes()); // no padding
+            body.extend_from_slice(&encode_addr("9.9.9.9", 53).unwrap());
+            body.extend_from_slice(b"pong");
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&sep[4..16]);
+            let ct = cipher.seal(&nonce, &body).unwrap();
+            let mut out = ecb.encrypt_block(&sep).to_vec();
+            out.extend_from_slice(&ct);
+            out
+        };
+
+        let sid_a = [7u8; 8];
+        let (h, p, data) = client.open(&make_server_packet(sid_a, 0)).unwrap();
+        assert_eq!(
+            (h.as_str(), p, data.as_slice()),
+            ("9.9.9.9", 53, b"pong".as_slice())
+        );
+        assert_eq!(client.open_server_sid, sid_a);
+        // Same server session: cached cipher is reused.
+        client.open(&make_server_packet(sid_a, 1)).unwrap();
+        // Server restart: new session_id re-keys the open cipher.
+        let sid_b = [9u8; 8];
+        let (h, _, _) = client.open(&make_server_packet(sid_b, 0)).unwrap();
+        assert_eq!(h, "9.9.9.9");
+        assert_eq!(client.open_server_sid, sid_b);
     }
 
     #[test]

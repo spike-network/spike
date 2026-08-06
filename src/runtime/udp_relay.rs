@@ -2251,7 +2251,7 @@ impl SsUdpCrypto {
         }
     }
 
-    fn open(&self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
+    fn open(&mut self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
         match self {
             Self::Ss2022(session) => session.open(packet),
             Self::Aead2017(crypto) => crypto.open(packet),
