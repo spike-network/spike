@@ -32,7 +32,8 @@ use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, RawQuery, Request, State};
-use axum::http::header::{CONNECTION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::Method;
+use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -49,6 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
+use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::RequestBodyTimeoutLayer;
 use tracing::{error, info, warn};
@@ -1991,7 +1993,26 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .layer(RequestBodyLimitLayer::new(MAX_CONTROL_BODY_BYTES))
         .layer(RequestBodyTimeoutLayer::new(CONTROL_READ_TIMEOUT))
         .layer(middleware::from_fn_with_state(state.clone(), control_guard))
+        .layer(control_cors()) // Outermost: CORS preflights short-circuit before `control_guard`.
         .with_state(state)
+}
+
+/// Permissive CORS for browser dashboards calling the control API directly
+/// (Zashboard-style). The control password is the credential; the wildcard
+/// origin follows the Clash/mihomo external-controller convention.
+///
+/// `AUTHORIZATION` must be listed explicitly: it is a CORS non-wildcard
+/// request header, so `Access-Control-Allow-Headers: *` would not match it.
+/// This layer sits outside `control_guard` so unauthenticated OPTIONS
+/// preflights are short-circuited by tower-http before the auth check, while
+/// 401s and every other response (including SSE) still carry the CORS
+/// headers on the way out.
+fn control_cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE])
+        .max_age(Duration::from_secs(3600))
 }
 
 async fn control_guard(

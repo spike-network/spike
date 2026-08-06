@@ -1,0 +1,255 @@
+//! CORS contract for the browser-direct (Zashboard-style) control API.
+//!
+//! spike-web connects to the control API straight from page scripts with an
+//! `Authorization` header, so every response (success, 401, 404, SSE) must
+//! carry `Access-Control-Allow-Origin: *` and OPTIONS preflights must pass
+//! without credentials. These tests pin the layer order: the CORS layer
+//! lives outside `control_guard`, so an unauthenticated preflight gets a 200
+//! instead of a 401.
+
+use axum::http::header::HeaderValue;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const CONTROL_PASSWORD: &str = "control-secret";
+const TEST_ORIGIN: &str = "http://127.0.0.1:5173";
+
+struct RunningSpike {
+    child: Child,
+    root: PathBuf,
+    base_url: String,
+}
+
+impl RunningSpike {
+    fn start() -> Self {
+        spike_core::runtime::ensure_rustls_provider();
+        let listeners: Vec<_> = (0..2)
+            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+            .collect();
+        let ports: Vec<_> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap().port())
+            .collect();
+        drop(listeners);
+
+        // Dedicated directory: spike watches the profile's parent for
+        // changes, and a shared temp dir picks up unrelated *.conf
+        // writes from other test binaries.
+        let root = std::env::temp_dir().join(format!(
+            "control-cors-{}-{:x}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let profile = root.join("profile.conf");
+        std::fs::write(
+            &profile,
+            format!(
+                "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+                 [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-secret\n\
+                 [Rule]\nFINAL,DIRECT\n"
+            ),
+        )
+        .unwrap();
+
+        let mixed_port = ports[0];
+        let api_port = ports[1];
+        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args([
+                "run",
+                "--file",
+                profile.to_str().unwrap(),
+                "--no-profile-watch",
+                "--listen",
+                "127.0.0.1",
+                "--mixed-port",
+                &mixed_port.to_string(),
+                "--api-port",
+                &api_port.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
+        let mut runtime = Self {
+            child,
+            root,
+            base_url: format!("http://{address}"),
+        };
+        for _ in 0..200 {
+            if TcpStream::connect(address).is_ok() {
+                return runtime;
+            }
+            if let Some(status) = runtime.child.try_wait().unwrap() {
+                panic!("Spike exited before control API startup: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("Spike control API on {address} did not become ready");
+    }
+
+    fn client(&self) -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .unwrap()
+    }
+}
+
+impl Drop for RunningSpike {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn allow_origin(response: &reqwest::blocking::Response) -> Option<&HeaderValue> {
+    response.headers().get("access-control-allow-origin")
+}
+
+/// Layer-order regression: an OPTIONS preflight with no credentials must be
+/// short-circuited by the CORS layer before `control_guard` gets to 401 it.
+#[test]
+fn preflight_bypasses_auth() {
+    let runtime = RunningSpike::start();
+    let response = runtime
+        .client()
+        .request(reqwest::Method::OPTIONS, format!("{}/select", runtime.base_url))
+        .header("Origin", TEST_ORIGIN)
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Headers", "authorization,content-type")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200, "preflight must not hit the auth guard");
+    assert_eq!(
+        allow_origin(&response).map(HeaderValue::as_bytes),
+        Some(b"*".as_slice())
+    );
+    let allow_methods = response
+        .headers()
+        .get("access-control-allow-methods")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        allow_methods.split(',').any(|method| method.trim() == "post"),
+        "allow-methods must include POST: {allow_methods}"
+    );
+    let allow_headers = response
+        .headers()
+        .get("access-control-allow-headers")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    for requested in ["authorization", "content-type"] {
+        assert!(
+            allow_headers
+                .split(',')
+                .any(|header| header.trim() == requested),
+            "allow-headers must include {requested} (case-insensitive): {allow_headers}"
+        );
+    }
+}
+
+#[test]
+fn cross_origin_authorized_read() {
+    let runtime = RunningSpike::start();
+    let response = runtime
+        .client()
+        .get(format!("{}/status", runtime.base_url))
+        .header("Origin", TEST_ORIGIN)
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        allow_origin(&response).map(HeaderValue::as_bytes),
+        Some(b"*".as_slice())
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().unwrap()).unwrap();
+    assert_eq!(body["revision"], 1);
+}
+
+/// The connection screen must be able to read "secret rejected" cross-origin,
+/// so the CORS header has to ride along on error responses. The 401 itself is
+/// status-only (empty body with `WWW-Authenticate`); the frontend maps the
+/// status, not a parsed body.
+#[test]
+fn cross_origin_unauthorized_error_is_readable() {
+    let runtime = RunningSpike::start();
+    let response = runtime
+        .client()
+        .get(format!("{}/status", runtime.base_url))
+        .header("Origin", TEST_ORIGIN)
+        .bearer_auth("definitely-wrong-secret")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(
+        allow_origin(&response).map(HeaderValue::as_bytes),
+        Some(b"*".as_slice())
+    );
+    assert!(response.text().unwrap().is_empty());
+}
+
+/// SSE responses are plain tower-http responses on the way out; the CORS
+/// headers must be present before the body is consumed.
+#[test]
+fn sse_stream_response_carries_cors_headers() {
+    let runtime = RunningSpike::start();
+    let response = runtime
+        .client()
+        .get(format!("{}/logs/stream?after=0", runtime.base_url))
+        .header("Origin", TEST_ORIGIN)
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        allow_origin(&response).map(HeaderValue::as_bytes),
+        Some(b"*".as_slice())
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/event-stream"
+    );
+    // Dropping the response closes the stream; no need to drain it.
+}
+
+/// The fallback handler must also pass through the CORS layer.
+#[test]
+fn cors_headers_on_not_found() {
+    let runtime = RunningSpike::start();
+    let response = runtime
+        .client()
+        .get(format!("{}/definitely-missing", runtime.base_url))
+        .header("Origin", TEST_ORIGIN)
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        allow_origin(&response).map(HeaderValue::as_bytes),
+        Some(b"*".as_slice())
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&response.text().unwrap()).unwrap();
+    assert_eq!(body["ok"], false);
+}
