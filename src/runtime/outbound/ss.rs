@@ -139,8 +139,7 @@ async fn dial_ss_aead2017_over(
         max_payload: MAX_PAYLOAD,
         rx_raw: BytesMut::new(),
         pending_payload_len: None,
-        plain: Vec::new(),
-        plain_pos: 0,
+        plain_len: 0,
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_accepted: 0,
@@ -208,8 +207,7 @@ async fn dial_ss2022_over(
         max_payload: MAX_PAYLOAD_2022,
         rx_raw: BytesMut::new(),
         pending_payload_len: None,
-        plain: Vec::new(),
-        plain_pos: 0,
+        plain_len: 0,
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_accepted: 0,
@@ -309,8 +307,10 @@ struct SsStream {
     rx_raw: BytesMut,
     /// After length frame decrypted, expected payload ciphertext size (plen + tag).
     pending_payload_len: Option<usize>,
-    plain: Vec<u8>,
-    plain_pos: usize,
+    /// Decrypted plaintext bytes waiting at the front of `rx_raw`. The tag
+    /// of their frame follows immediately behind and is skipped once the
+    /// plaintext is fully served.
+    plain_len: usize,
     /// Ciphertext waiting to be written to TCP.
     tx_cipher: Vec<u8>,
     /// Flushed prefix of `tx_cipher`.
@@ -439,6 +439,11 @@ fn validate_ss2022_timestamp(bytes: &[u8]) -> io::Result<()> {
 
 impl SsStream {
     fn pump_decrypt(&mut self) -> io::Result<()> {
+        // The head of rx_raw is plaintext awaiting delivery; frames behind it
+        // can only be parsed once it (and its tag) are drained.
+        if self.plain_len > 0 {
+            return Ok(());
+        }
         if !self.dec.initialize(
             &mut self.rx_raw,
             &mut self.pending_payload_len,
@@ -457,10 +462,11 @@ impl SsStream {
                 let n = dec.next_nonce();
                 dec.open_detached(n, &mut self.rx_raw[..need - TAG_LEN], &tag)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                self.plain.extend_from_slice(&self.rx_raw[..need - TAG_LEN]);
-                self.rx_raw.advance(need);
+                // Serve straight out of rx_raw; the tag stays behind the
+                // plaintext until it is drained.
+                self.plain_len = need - TAG_LEN;
                 self.pending_payload_len = None;
-                continue;
+                return Ok(());
             }
 
             let len_frame_size = LEN_SIZE + TAG_LEN;
@@ -498,13 +504,16 @@ impl AsyncRead for SsStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
-            if self.plain_pos < self.plain.len() {
-                let n = std::cmp::min(buf.remaining(), self.plain.len() - self.plain_pos);
-                buf.put_slice(&self.plain[self.plain_pos..self.plain_pos + n]);
-                self.plain_pos += n;
-                if self.plain_pos >= self.plain.len() {
-                    self.plain.clear();
-                    self.plain_pos = 0;
+            if self.plain_len > 0 {
+                let n = std::cmp::min(buf.remaining(), self.plain_len);
+                buf.put_slice(&self.rx_raw[..n]);
+                self.rx_raw.advance(n);
+                self.plain_len -= n;
+                if self.plain_len == 0 {
+                    self.rx_raw.advance(TAG_LEN);
+                    if !self.rx_raw.is_empty() {
+                        self.pump_decrypt()?;
+                    }
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -1377,15 +1386,15 @@ mod tests {
             max_payload: MAX_PAYLOAD,
             rx_raw: [response_salt, response].concat().as_slice().into(),
             pending_payload_len: None,
-            plain: Vec::new(),
-            plain_pos: 0,
+            plain_len: 0,
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
         };
 
         stream.pump_decrypt().unwrap();
-        assert_eq!(stream.plain, b"reference-response");
+        assert_eq!(stream.plain_len, b"reference-response".len());
+        assert_eq!(&stream.rx_raw[..stream.plain_len], b"reference-response");
     }
 
     #[test]
@@ -1426,15 +1435,15 @@ mod tests {
                 .as_slice()
                 .into(),
             pending_payload_len: None,
-            plain: Vec::new(),
-            plain_pos: 0,
+            plain_len: 0,
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
         };
 
         stream.pump_decrypt().unwrap();
-        assert_eq!(stream.plain, payload);
+        assert_eq!(stream.plain_len, payload.len());
+        assert_eq!(&stream.rx_raw[..stream.plain_len], &payload[..]);
     }
 
     #[tokio::test]
@@ -1448,8 +1457,7 @@ mod tests {
             max_payload: MAX_PAYLOAD,
             rx_raw: BytesMut::new(),
             pending_payload_len: None,
-            plain: Vec::new(),
-            plain_pos: 0,
+            plain_len: 0,
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
@@ -1480,8 +1488,7 @@ mod tests {
             max_payload: MAX_PAYLOAD,
             rx_raw: BytesMut::new(),
             pending_payload_len: None,
-            plain: Vec::new(),
-            plain_pos: 0,
+            plain_len: 0,
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
@@ -1499,6 +1506,43 @@ mod tests {
         .expect("read stalled")
         .unwrap();
         assert_eq!(&got, b"payload-bytes");
+    }
+
+    #[tokio::test]
+    async fn read_reassembles_frames_split_across_polls() {
+        let method = SsMethod::Aes128Gcm;
+        // 1-byte buffer: every poll sees only a sliver of the ciphertext.
+        let (transport, mut peer) = tokio::io::duplex(1);
+        let mut stream = SsStream {
+            stream: AnyStream::new(transport),
+            enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+            dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+            max_payload: MAX_PAYLOAD,
+            rx_raw: BytesMut::new(),
+            pending_payload_len: None,
+            plain_len: 0,
+            tx_cipher: Vec::new(),
+            tx_pos: 0,
+            tx_accepted: 0,
+        };
+        let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
+        let mut ct = encrypt_chunk(&mut enc, b"first-frame", MAX_PAYLOAD).unwrap();
+        ct.extend_from_slice(&encrypt_chunk(&mut enc, b"second", MAX_PAYLOAD).unwrap());
+        let writer = tokio::spawn(async move {
+            peer.write_all(&ct).await.unwrap();
+        });
+
+        let mut got = vec![0u8; 11 + 6];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.read_exact(&mut got),
+        )
+        .await
+        .expect("split-frame read stalled")
+        .unwrap();
+        assert_eq!(&got[..11], b"first-frame");
+        assert_eq!(&got[11..], b"second");
+        writer.await.unwrap();
     }
 
     #[test]
@@ -1674,8 +1718,7 @@ pub mod bench {
             max_payload: MAX_PAYLOAD,
             rx_raw: BytesMut::new(),
             pending_payload_len: None,
-            plain: Vec::new(),
-            plain_pos: 0,
+            plain_len: 0,
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
@@ -1705,8 +1748,7 @@ pub mod bench {
             max_payload: MAX_PAYLOAD,
             rx_raw: BytesMut::new(),
             pending_payload_len: None,
-            plain: Vec::new(),
-            plain_pos: 0,
+            plain_len: 0,
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
@@ -1714,10 +1756,15 @@ pub mod bench {
         let mut total = 0;
         for chunk in ciphertext.chunks(16 * 1024) {
             stream.rx_raw.extend_from_slice(chunk);
-            stream.pump_decrypt().unwrap();
-            total += stream.plain.len();
-            stream.plain.clear();
-            stream.plain_pos = 0;
+            loop {
+                stream.pump_decrypt().unwrap();
+                if stream.plain_len == 0 {
+                    break;
+                }
+                total += stream.plain_len;
+                stream.rx_raw.advance(stream.plain_len + TAG_LEN);
+                stream.plain_len = 0;
+            }
         }
         total
     }
