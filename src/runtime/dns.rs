@@ -556,21 +556,39 @@ struct UpstreamOutcome {
 
 type InflightSlot = tokio::sync::watch::Receiver<Option<Arc<UpstreamOutcome>>>;
 
+/// One in-flight singleflight slot plus the id of the flight that created
+/// it, so cleanups can tell a stale entry from one a newer leader replaced.
+struct InflightEntry {
+    slot: InflightSlot,
+    id: u64,
+}
+
 /// Removes a singleflight entry on drop, covering leader cancellation: if
 /// the leading future is dropped mid-chain the sender dies, waiters fall
 /// back to local resolution, and this guard clears the stale entry so later
-/// queries can start a fresh flight.
+/// queries can start a fresh flight. The removal is conditional on the flight
+/// id still matching: a successor leader may have already replaced the entry.
 struct InflightCleanup {
-    inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightSlot>>>,
+    inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightEntry>>>,
     host: String,
+    id: u64,
 }
 
 impl Drop for InflightCleanup {
     fn drop(&mut self) {
         let inflight = Arc::clone(&self.inflight);
         let host = std::mem::take(&mut self.host);
-        drop(tokio::spawn(async move {
-            inflight.lock().await.remove(&host);
+        let id = self.id;
+        // Skip silently outside a runtime: nothing can drive the resolver
+        // there anyway, and spawning would panic.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        drop(handle.spawn(async move {
+            let mut map = inflight.lock().await;
+            if map.get(&host).is_some_and(|entry| entry.id == id) {
+                map.remove(&host);
+            }
         }));
     }
 }
@@ -583,7 +601,9 @@ pub struct DnsResolver {
     cache_epoch: AtomicU64,
     fake: RwLock<FakeIpPool>,
     /// In-flight upstream resolutions keyed by name, for singleflight.
-    inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightSlot>>>,
+    inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightEntry>>>,
+    /// Monotonic ids handed to singleflight flights for entry comparison.
+    flight_ids: AtomicU64,
     http: reqwest::Client,
     dot_pool: DotPool,
     outbound_dns_pool: OutboundDnsConnPool,
@@ -659,6 +679,7 @@ impl DnsResolver {
             cache_epoch: AtomicU64::new(1),
             fake: RwLock::new(FakeIpPool::new()),
             inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            flight_ids: AtomicU64::new(0),
             http,
             dot_pool: DotPool::default(),
             outbound_dns_pool: OutboundDnsConnPool::default(),
@@ -985,27 +1006,42 @@ impl DnsResolver {
     /// shared outcome and whether this caller joined an existing flight.
     async fn resolve_upstream_singleflight(&self, host: &str) -> (Arc<UpstreamOutcome>, bool) {
         enum Role {
-            Lead(tokio::sync::watch::Sender<Option<Arc<UpstreamOutcome>>>),
+            Lead(
+                tokio::sync::watch::Sender<Option<Arc<UpstreamOutcome>>>,
+                u64,
+            ),
             Join(InflightSlot),
         }
         let role = {
             let mut inflight = self.inflight.lock().await;
-            if let Some(slot) = inflight.get(host) {
-                Role::Join(slot.clone())
+            if let Some(entry) = inflight.get(host) {
+                Role::Join(entry.slot.clone())
             } else {
                 let (sender, receiver) = tokio::sync::watch::channel(None);
-                inflight.insert(host.to_string(), receiver);
-                Role::Lead(sender)
+                let id = self.flight_ids.fetch_add(1, Ordering::Relaxed) + 1;
+                inflight.insert(host.to_string(), InflightEntry { slot: receiver, id });
+                Role::Lead(sender, id)
             }
         };
         match role {
-            Role::Lead(sender) => {
-                let _cleanup = InflightCleanup {
+            Role::Lead(sender, id) => {
+                // Cancellation path only: if the leading future is dropped
+                // mid-chain the guard removes the stale entry (id-checked so
+                // it never evicts a successor flight). On completion the
+                // removal below is synchronous and the guard is disarmed.
+                let mut cleanup = Some(InflightCleanup {
                     inflight: Arc::clone(&self.inflight),
                     host: host.to_string(),
-                };
+                    id,
+                });
                 let outcome = self.run_upstream_chain(host).await;
-                self.inflight.lock().await.remove(host);
+                {
+                    let mut inflight = self.inflight.lock().await;
+                    if inflight.get(host).is_some_and(|entry| entry.id == id) {
+                        inflight.remove(host);
+                    }
+                }
+                cleanup.take();
                 let _ = sender.send(Some(Arc::clone(&outcome)));
                 (outcome, false)
             }
@@ -1266,13 +1302,17 @@ impl DnsResolver {
     async fn doh_exchange_pooled(&self, url: &reqwest::Url, query: &[u8]) -> Result<Vec<u8>> {
         let host = url.host_str().context("DoH URL has no host")?;
         let port = url.port_or_known_default().context("DoH URL has no port")?;
-        let route = self
-            .route_encrypted_endpoint(host, port, "DOH", Some(url.as_str()))
-            .await?;
-        // The pool key carries the selected policy: after a routing change a
-        // connection dialed through the old outbound must not be reused.
-        let key = format!("doh:{}:{url}", route.policy);
-        if let Some(OutboundDnsConn::Doh(sender)) = self.outbound_dns_pool.take(&key)
+        // Pool lookup uses the bootstrap-free route; the plaintext bootstrap
+        // query is only paid on a miss. Entries are validated against the
+        // policy and its group generation so routing or member changes do
+        // not reuse connections dialed through the old outbound.
+        let lookup =
+            self.route_encrypted_endpoint_unresolved(host, port, "DOH", Some(url.as_str()))?;
+        let generation = self.policy_generation_of(&lookup.policy);
+        let key = format!("doh:{url}");
+        if let Some(OutboundDnsConn::Doh(sender)) =
+            self.outbound_dns_pool
+                .take(&key, &lookup.policy, generation)
             && !sender.is_closed()
         {
             let attempt = async {
@@ -1281,21 +1321,29 @@ impl DnsResolver {
             };
             match tokio::time::timeout(DOT_REUSE_ATTEMPT_TIMEOUT, attempt).await {
                 Ok(Ok((sender, response))) => {
-                    self.outbound_dns_pool
-                        .put(key, OutboundDnsConn::Doh(sender));
+                    self.outbound_dns_pool.put(
+                        key,
+                        OutboundDnsConn::Doh(sender),
+                        lookup.policy,
+                        generation,
+                    );
                     return parse_doh_body(response).await;
                 }
                 Ok(Err(error)) => debug!(%error, "pooled DoH outbound request failed; redialing"),
                 Err(_) => debug!("pooled DoH outbound request stalled; redialing"),
             }
         }
+        let route = self
+            .route_encrypted_endpoint(host, port, "DOH", Some(url.as_str()))
+            .await?;
+        let generation = self.policy_generation_of(&route.policy);
         let stream = self.dial_encrypted_route(host, port, &route).await?;
         let (sender, protocol) =
             doh_handshake_over_stream(stream, url, self.cfg.skip_cert_verify).await?;
         let request = build_doh_request(url, protocol, query)?;
         let (sender, response) = send_doh_request(sender, request).await?;
         self.outbound_dns_pool
-            .put(key, OutboundDnsConn::Doh(sender));
+            .put(key, OutboundDnsConn::Doh(sender), route.policy, generation);
         parse_doh_body(response).await
     }
 
@@ -1310,13 +1358,14 @@ impl DnsResolver {
         } else {
             addr.ip().to_string()
         };
-        let route = self
-            .route_encrypted_endpoint(&host, addr.port(), "TCP", None)
-            .await?;
-        // The pool key carries the selected policy: after a routing change a
-        // connection dialed through the old outbound must not be reused.
-        let key = format!("dot:{}:{addr}:{sni}", route.policy);
-        if let Some(OutboundDnsConn::Dot(mut tls)) = self.outbound_dns_pool.take(&key) {
+        // Pool lookup stays bootstrap-free; see doh_exchange_pooled.
+        let lookup = self.route_encrypted_endpoint_unresolved(&host, addr.port(), "TCP", None)?;
+        let generation = self.policy_generation_of(&lookup.policy);
+        let key = format!("dot:{addr}:{sni}");
+        if let Some(OutboundDnsConn::Dot(mut tls)) =
+            self.outbound_dns_pool
+                .take(&key, &lookup.policy, generation)
+        {
             let result = {
                 let exchange = dot_exchange(&mut tls, query);
                 tokio::pin!(exchange);
@@ -1324,7 +1373,12 @@ impl DnsResolver {
             };
             match result {
                 Ok(Ok(response)) => {
-                    self.outbound_dns_pool.put(key, OutboundDnsConn::Dot(tls));
+                    self.outbound_dns_pool.put(
+                        key,
+                        OutboundDnsConn::Dot(tls),
+                        lookup.policy,
+                        generation,
+                    );
                     return Ok(response);
                 }
                 Ok(Err(error)) => {
@@ -1333,6 +1387,10 @@ impl DnsResolver {
                 Err(_) => debug!("pooled DoT outbound exchange stalled; redialing"),
             }
         }
+        let route = self
+            .route_encrypted_endpoint(&host, addr.port(), "TCP", None)
+            .await?;
+        let generation = self.policy_generation_of(&route.policy);
         let stream = self
             .dial_encrypted_route(&host, addr.port(), &route)
             .await?;
@@ -1347,8 +1405,33 @@ impl DnsResolver {
         .await
         .context("DoT handshake over outbound policy")?;
         let response = dot_exchange(&mut tls, query).await?;
-        self.outbound_dns_pool.put(key, OutboundDnsConn::Dot(tls));
+        self.outbound_dns_pool
+            .put(key, OutboundDnsConn::Dot(tls), route.policy, generation);
         Ok(response)
+    }
+
+    /// Bootstrap-free route used only to validate pool entries on lookup.
+    /// Domain rules match without a resolved IP; an endpoint routed by IP
+    /// rules falls through to the default policy, which then mismatches the
+    /// full route stored at dial time and simply forces a redial.
+    fn route_encrypted_endpoint_unresolved(
+        &self,
+        host: &str,
+        port: u16,
+        protocol: &str,
+        url: Option<&str>,
+    ) -> Result<EncryptedEndpointRoute> {
+        self.match_encrypted_endpoint(host, port, protocol, url, host.parse::<IpAddr>().ok())
+    }
+
+    /// Generation of a policy's group state, used to invalidate pooled
+    /// connections after member switches. Policies without group state
+    /// (DIRECT and friends) report a constant.
+    fn policy_generation_of(&self, policy: &str) -> u64 {
+        self.outbound
+            .as_ref()
+            .and_then(|outbound| outbound.engine.policy_generation(policy))
+            .unwrap_or(0)
     }
 
     /// Selects the outbound policy for an encrypted DNS endpoint.
@@ -1359,11 +1442,22 @@ impl DnsResolver {
         protocol: &str,
         url: Option<&str>,
     ) -> Result<EncryptedEndpointRoute> {
+        let resolved_ip = self.bootstrap_endpoint_ip(host, port).await;
+        self.match_encrypted_endpoint(host, port, protocol, url, resolved_ip)
+    }
+
+    fn match_encrypted_endpoint(
+        &self,
+        host: &str,
+        port: u16,
+        protocol: &str,
+        url: Option<&str>,
+        resolved_ip: Option<IpAddr>,
+    ) -> Result<EncryptedEndpointRoute> {
         let outbound = self
             .outbound
             .as_ref()
             .context("encrypted DNS outbound routing is unavailable")?;
-        let resolved_ip = self.bootstrap_endpoint_ip(host, port).await;
         let meta = RequestMeta {
             host: host.to_string(),
             port,
@@ -1700,6 +1794,11 @@ enum OutboundDnsConn {
 struct PooledOutboundDnsConn {
     conn: OutboundDnsConn,
     last_used: Instant,
+    /// Outbound policy the connection was dialed through, plus that
+    /// policy's generation at dial time. Entries whose policy or group
+    /// state has since changed are discarded on take.
+    policy: String,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -1708,22 +1807,24 @@ struct OutboundDnsConnPool {
 }
 
 impl OutboundDnsConnPool {
-    fn take(&self, key: &str) -> Option<OutboundDnsConn> {
+    fn take(&self, key: &str, policy: &str, generation: u64) -> Option<OutboundDnsConn> {
         let mut pool = self
             .connections
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let list = pool.get_mut(key)?;
         while let Some(entry) = list.pop() {
-            if entry.last_used.elapsed() < DOT_IDLE_MAX {
+            let current = entry.policy == policy && entry.generation == generation;
+            if entry.last_used.elapsed() < DOT_IDLE_MAX && current {
                 return Some(entry.conn);
             }
+            // Idle-expired, or dialed before a routing/group change.
         }
         pool.remove(key);
         None
     }
 
-    fn put(&self, key: String, conn: OutboundDnsConn) {
+    fn put(&self, key: String, conn: OutboundDnsConn, policy: String, generation: u64) {
         let mut pool = self
             .connections
             .lock()
@@ -1737,6 +1838,8 @@ impl OutboundDnsConnPool {
             list.push(PooledOutboundDnsConn {
                 conn,
                 last_used: Instant::now(),
+                policy,
+                generation,
             });
         }
     }
@@ -3053,6 +3156,158 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[test]
+    fn outbound_dns_pool_entries_are_isolated_by_policy_and_generation() {
+        fn pooled_conn() -> OutboundDnsConn {
+            let (local, _peer) = tokio::io::duplex(8);
+            OutboundDnsConn::Dot(AnyStream::new(local))
+        }
+        let pool = OutboundDnsConnPool::default();
+        // A routing change must not hand back a connection dialed through
+        // the old outbound policy.
+        pool.put("endpoint".into(), pooled_conn(), "PROXY-A".into(), 1);
+        assert!(pool.take("endpoint", "PROXY-B", 1).is_none());
+        // Same policy but bumped group state (member switch) is stale too.
+        pool.put("endpoint".into(), pooled_conn(), "PROXY-A".into(), 1);
+        assert!(pool.take("endpoint", "PROXY-A", 2).is_none());
+        // Matching policy and generation reuses the connection.
+        pool.put("endpoint".into(), pooled_conn(), "PROXY-A".into(), 1);
+        assert!(pool.take("endpoint", "PROXY-A", 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn pooled_doh_outbound_stall_redials_a_fresh_connection() {
+        let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_address = bootstrap.local_addr().unwrap();
+        // One bootstrap answer per dial: initial dial plus the redial.
+        let bootstrap_task = tokio::spawn(async move {
+            let mut names = Vec::new();
+            for _ in 0..2 {
+                let mut request = [0u8; 512];
+                let (length, peer) = bootstrap.recv_from(&mut request).await.unwrap();
+                let question = parse_dns_question(&request[..length]).unwrap();
+                let response = a_response(&request[..length], Ipv4Addr::LOCALHOST);
+                bootstrap.send_to(&response, peer).await.unwrap();
+                names.push(question.name);
+            }
+            names
+        });
+
+        let certified = rcgen::generate_simple_self_signed(vec!["doh.test".into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        tls_config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+
+        let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let doh_port = doh.local_addr().unwrap().port();
+        let doh_task = tokio::spawn(async move {
+            // First connection answers one request, then stalls: a half-open
+            // pooled connection.
+            let (stream, _) = doh.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let service = hyper::service::service_fn(
+                move |request: hyper::Request<hyper::body::Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                            let query = request.into_body().collect().await.unwrap().to_bytes();
+                            let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 20));
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(hyper::StatusCode::OK)
+                                    .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                                    .body(Full::new(Bytes::from(response)))
+                                    .unwrap(),
+                            )
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                },
+            );
+            drop(tokio::spawn(
+                hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service),
+            ));
+
+            // The redialed connection answers normally.
+            let (stream, _) = doh.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let service = hyper::service::service_fn(
+                |request: hyper::Request<hyper::body::Incoming>| async move {
+                    let query = request.into_body().collect().await.unwrap().to_bytes();
+                    let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 21));
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(hyper::StatusCode::OK)
+                            .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                            .body(Full::new(Bytes::from(response)))
+                            .unwrap(),
+                    )
+                },
+            );
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), service)
+                .await
+        });
+
+        let resolver = outbound_resolver(
+            DnsConfig {
+                read_etc_hosts: false,
+                servers: vec![bootstrap_address],
+                encrypted: vec![EncryptedUpstream::Doh {
+                    url: format!("https://doh.test:{doh_port}/dns-query"),
+                }],
+                follow_outbound: true,
+                skip_cert_verify: true,
+                ..Default::default()
+            },
+            "[Rule]\nPROTOCOL,DOH,DIRECT\nFINAL,REJECT\n",
+            None,
+        )
+        .await;
+
+        let first = resolver
+            .query_diagnostic("stall-first.test", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.addresses,
+            vec!["203.0.113.20".parse::<IpAddr>().unwrap()]
+        );
+        // Different name (cache miss) reuses the pooled endpoint connection,
+        // hits the stall, and must redial within the budget.
+        let second = tokio::time::timeout(
+            Duration::from_secs(10),
+            resolver.query_diagnostic("stall-second.test", 1, false),
+        )
+        .await
+        .expect("the stalled pooled DoH connection was not redialed in time")
+        .unwrap();
+        assert_eq!(
+            second.addresses,
+            vec!["203.0.113.21".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            bootstrap_task.await.unwrap(),
+            vec!["doh.test".to_string(), "doh.test".to_string()],
+            "bootstrap runs on the initial dial and the redial only"
+        );
+        drop(resolver);
+        doh_task.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn dropping_dot_pool_closes_its_idle_connections() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3569,6 +3824,50 @@ mod tests {
         assert!(resolver.inflight.lock().await.is_empty());
         drop(resolver);
         drop(dns);
+    }
+
+    #[tokio::test]
+    async fn stale_singleflight_cleanup_does_not_remove_a_successor_entry() {
+        let config = DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        let resolver = DnsResolver::new(config);
+        // A successor flight has already taken over the entry (id 7).
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        resolver.inflight.lock().await.insert(
+            "successor.test".into(),
+            InflightEntry {
+                slot: receiver,
+                id: 7,
+            },
+        );
+        // A late cleanup from the replaced flight (id 6) must leave it alone.
+        drop(InflightCleanup {
+            inflight: Arc::clone(&resolver.inflight),
+            host: "successor.test".into(),
+            id: 6,
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            resolver
+                .inflight
+                .lock()
+                .await
+                .get("successor.test")
+                .map(|entry| entry.id),
+            Some(7),
+            "a stale cleanup must not evict the successor flight"
+        );
+        // The successor's own cleanup still removes it.
+        drop(InflightCleanup {
+            inflight: Arc::clone(&resolver.inflight),
+            host: "successor.test".into(),
+            id: 7,
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(resolver.inflight.lock().await.is_empty());
+        drop(sender);
     }
 
     #[tokio::test]
