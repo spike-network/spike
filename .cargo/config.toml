@@ -4,6 +4,11 @@
 # time (the backend itself requires the `aes` target feature, enabled via
 # rustflags). All Apple Silicon and virtually all ARMv8 server/desktop chips
 # have it.
+#
+# Note: a `RUSTFLAGS` environment variable REPLACES these per-target flags
+# (cargo does not merge them). If you need your own RUSTFLAGS, re-add
+# `-C target-feature=+aes --cfg aes_armv8` for aarch64 builds, or set
+# `CARGO_ENCODED_RUSTFLAGS` (which takes precedence over RUSTFLAGS) instead.
 [target.aarch64-apple-darwin]
 rustflags = ["-C", "target-feature=+aes", "--cfg", "aes_armv8"]
 
