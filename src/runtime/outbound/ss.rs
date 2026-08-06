@@ -462,10 +462,16 @@ impl SsStream {
                 let n = dec.next_nonce();
                 dec.open_detached(n, &mut self.rx_raw[..need - TAG_LEN], &tag)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                self.pending_payload_len = None;
+                if need == TAG_LEN {
+                    // Empty frame: nothing to serve, so poll_read would never
+                    // drain past its tag. Skip it here and keep parsing.
+                    self.rx_raw.advance(TAG_LEN);
+                    continue;
+                }
                 // Serve straight out of rx_raw; the tag stays behind the
                 // plaintext until it is drained.
                 self.plain_len = need - TAG_LEN;
-                self.pending_payload_len = None;
                 return Ok(());
             }
 
@@ -1542,6 +1548,43 @@ mod tests {
         .unwrap();
         assert_eq!(&got[..11], b"first-frame");
         assert_eq!(&got[11..], b"second");
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_skips_empty_payload_frames() {
+        let method = SsMethod::Aes128Gcm;
+        let (transport, mut peer) = tokio::io::duplex(64);
+        let mut stream = SsStream {
+            stream: AnyStream::new(transport),
+            enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+            dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+            max_payload: MAX_PAYLOAD,
+            rx_raw: BytesMut::new(),
+            pending_payload_len: None,
+            plain_len: 0,
+            tx_cipher: Vec::new(),
+            tx_pos: 0,
+            tx_accepted: 0,
+        };
+        let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
+        let mut ct = encrypt_chunk(&mut enc, b"before", MAX_PAYLOAD).unwrap();
+        ct.extend_from_slice(&encrypt_chunk(&mut enc, b"", MAX_PAYLOAD).unwrap());
+        ct.extend_from_slice(&encrypt_chunk(&mut enc, b"after", MAX_PAYLOAD).unwrap());
+        let writer = tokio::spawn(async move {
+            peer.write_all(&ct).await.unwrap();
+        });
+
+        let mut got = vec![0u8; 6 + 5];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.read_exact(&mut got),
+        )
+        .await
+        .expect("read across an empty frame stalled")
+        .unwrap();
+        assert_eq!(&got[..6], b"before");
+        assert_eq!(&got[6..], b"after");
         writer.await.unwrap();
     }
 
