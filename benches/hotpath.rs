@@ -14,7 +14,7 @@ fn ss_tcp(c: &mut Criterion) {
         let payload = vec![0xA5u8; size];
         group.throughput(Throughput::Bytes((size * FRAMES) as u64));
         group.bench_with_input(BenchmarkId::new("encrypt", size), &payload, |b, p| {
-            b.iter(|| ss::tcp_encrypt_frames(black_box(p), FRAMES));
+            b.iter(|| ss::tcp_write_frames(black_box(p), FRAMES));
         });
         let ciphertext = ss::tcp_ciphertext(&payload, FRAMES);
         group.bench_with_input(BenchmarkId::new("decrypt", size), &ciphertext, |b, ct| {

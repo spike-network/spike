@@ -1655,15 +1655,6 @@ pub mod bench {
         AeadCipher::new(method, &subkey).unwrap()
     }
 
-    pub fn tcp_encrypt_frames(payload: &[u8], repeat: usize) -> usize {
-        let mut enc = bench_cipher();
-        let mut total = 0;
-        for _ in 0..repeat {
-            total += encrypt_chunk(&mut enc, payload, MAX_PAYLOAD).unwrap().len();
-        }
-        total
-    }
-
     pub fn tcp_ciphertext(payload: &[u8], repeat: usize) -> Vec<u8> {
         let mut enc = bench_cipher();
         let mut out = Vec::new();
@@ -1671,6 +1662,39 @@ pub mod bench {
             out.extend_from_slice(&encrypt_chunk(&mut enc, payload, MAX_PAYLOAD).unwrap());
         }
         out
+    }
+
+    /// Drives the real stream write path (`poll_write` over a null sink),
+    /// covering the in-buffer framing that production actually uses.
+    pub fn tcp_write_frames(payload: &[u8], repeat: usize) -> usize {
+        let mut stream = SsStream {
+            stream: AnyStream::new(NullIo),
+            enc: bench_cipher(),
+            dec: SsDecryptor::Ready(Box::new(bench_cipher())),
+            max_payload: MAX_PAYLOAD,
+            rx_raw: BytesMut::new(),
+            pending_payload_len: None,
+            plain: Vec::new(),
+            plain_pos: 0,
+            tx_cipher: Vec::new(),
+            tx_pos: 0,
+            tx_accepted: 0,
+        };
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut total = 0;
+        for _ in 0..repeat {
+            let mut written = 0;
+            while written < payload.len() {
+                match Pin::new(&mut stream).poll_write(&mut cx, &payload[written..]) {
+                    Poll::Ready(Ok(n)) => written += n,
+                    Poll::Ready(Err(e)) => panic!("ss write failed: {e}"),
+                    Poll::Pending => panic!("ss write stalled"),
+                }
+            }
+            total += written;
+        }
+        total
     }
 
     pub fn tcp_decrypt_frames(ciphertext: &[u8]) -> usize {
