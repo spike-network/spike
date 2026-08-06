@@ -52,9 +52,8 @@ impl DomainSuffixTrie {
     fn insert(&mut self, suffix: &str, idx: usize) {
         let mut node = self;
         for label in suffix.rsplit('.') {
-            if label.is_empty() {
-                continue;
-            }
+            // Keep empty labels: the literal suffix match evaluates them too
+            // (".example.com", "a..b"), so the index must not normalize.
             node = node.children.entry(label.to_string()).or_default();
         }
         node.rule = Some(node.rule.map_or(idx, |existing| existing.min(idx)));
@@ -1472,8 +1471,24 @@ impl Router {
                 );
             }
         }
+        // The indexed rule (if any) was evaluated at `window_end`; a hit can
+        // still fail eval (index keys are shaped differently from literal
+        // rule matching), so any remaining scan resumes after it.
+        let resume_from = window_end + usize::from(domain_hit == Some(window_end));
         if resolve_attempted {
-            // The window scan already covered every rule.
+            let ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
+            for (idx, compiled) in self.rules.iter().enumerate().skip(resume_from) {
+                if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
+                    return self.retain_compatible_addresses(
+                        meta,
+                        geoip,
+                        &host_cmp,
+                        resolution_start_idx,
+                        detail,
+                        resolved_addresses,
+                    );
+                }
+            }
             let detail = Self::default_detail(meta.ip, resolved_addresses.clone());
             return self.retain_compatible_addresses(
                 meta,
@@ -1485,7 +1500,7 @@ impl Router {
             );
         }
 
-        for (idx, compiled) in self.rules.iter().enumerate().skip(window_end) {
+        for (idx, compiled) in self.rules.iter().enumerate().skip(resume_from) {
             if !resolve_attempted && rule_needs_resolve(&compiled.matcher) {
                 resolve_attempted = true;
                 resolution_start_idx = idx;
@@ -1589,6 +1604,22 @@ impl Router {
                 resolved_addresses,
             );
         }
+        // An index hit can fail eval (index keys are shaped differently from
+        // literal rule matching); keep scanning past it rather than falling
+        // through to the default policy.
+        let resume_from = window_end + usize::from(domain_hit == Some(window_end));
+        for (idx, compiled) in self.rules.iter().enumerate().skip(resume_from) {
+            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
+                return self.retain_compatible_addresses(
+                    meta,
+                    geoip,
+                    &host_cmp,
+                    0,
+                    detail,
+                    resolved_addresses,
+                );
+            }
+        }
         let detail = Self::default_detail(ip, resolved_addresses.clone());
         self.retain_compatible_addresses(meta, geoip, &host_cmp, 0, detail, resolved_addresses)
     }
@@ -1618,6 +1649,13 @@ impl Router {
             )
         {
             return detail;
+        }
+        // An index hit can fail eval; keep scanning past it.
+        let resume_from = window_end + usize::from(domain_hit == Some(window_end));
+        for (idx, compiled) in self.rules.iter().enumerate().skip(resume_from) {
+            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
+                return detail;
+            }
         }
         Self::default_detail(ip, resolved_addresses)
     }
@@ -2464,6 +2502,36 @@ FINAL,DIRECT
                 ..Default::default()
             }),
             "SUFFIX-POLICY"
+        );
+    }
+
+    #[test]
+    fn dotted_suffix_rule_falls_through_to_final() {
+        let r = router(
+            r#"
+[Rule]
+DOMAIN-SUFFIX,.example.com,BLOCKED
+FINAL,PROXY
+"#,
+        );
+        // ".example.com" does not literally match a normal subdomain; the
+        // index must not shadow the FINAL rule.
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "www.example.com".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "PROXY"
+        );
+        // A host with an empty label matches the literal suffix.
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "www..example.com".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "BLOCKED"
         );
     }
 }
