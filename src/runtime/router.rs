@@ -1500,10 +1500,12 @@ impl Router {
             );
         }
 
+        let mut ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
         for (idx, compiled) in self.rules.iter().enumerate().skip(resume_from) {
             if !resolve_attempted && rule_needs_resolve(&compiled.matcher) {
                 resolve_attempted = true;
                 resolution_start_idx = idx;
+                drop(ctx);
                 if let Some(dns) = dns {
                     let addresses = dns.resolve(&host_cmp).await;
                     meta.ip = addresses.first().copied();
@@ -1512,8 +1514,10 @@ impl Router {
                     }
                     resolved_addresses = ResolvedAddresses::resolved(addresses);
                 }
+                // Only rebuilt here: `meta.ip` may have changed, so cached
+                // GEOIP lookups no longer apply.
+                ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
             }
-            let ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
             if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
                 return self.retain_compatible_addresses(
                     meta,
