@@ -399,16 +399,18 @@ struct GroupRuntimeState {
     url_test_winner: HashMap<String, String>,
     /// load-balance sticky host -> member
     sticky: HashMap<String, String>,
-    /// load-balance non-persistent round-robin cursor per group
-    round_robin: HashMap<String, u64>,
+    /// load-balance non-persistent round-robin cursor per group; atomic so
+    /// dials advance it under the shared read lock.
+    round_robin: HashMap<String, AtomicU64>,
     /// Smart-group per-(group, protocol, hostname) affinity and feedback.
     smart_sites: HashMap<String, SmartSiteRecord>,
     /// Smart destination keys ordered by feedback time for bounded eviction.
     smart_sites_by_age: BTreeSet<(Instant, String)>,
     /// Last expired-record sweep; capacity eviction is enforced on every insert.
     last_smart_site_cleanup: Option<Instant>,
-    /// Smart-group exploration cursor per group.
-    smart_cursor: HashMap<String, u64>,
+    /// Smart-group exploration cursor per group; atomic so dials advance it
+    /// under the shared read lock.
+    smart_cursor: HashMap<String, AtomicU64>,
     /// Last connector selected successfully by each smart group.
     smart_last_selected: HashMap<String, String>,
 }
@@ -435,6 +437,12 @@ impl GroupRuntimeState {
                 "smart site age index contained a stale key"
             );
         }
+    }
+
+    fn smart_site_prune_due(&self, now: Instant) -> bool {
+        self.last_smart_site_cleanup.is_none_or(|last_cleanup| {
+            now.duration_since(last_cleanup) >= SMART_SITE_CLEANUP_INTERVAL
+        })
     }
 
     fn prune_expired_smart_sites_if_due(&mut self, now: Instant) {
@@ -1171,14 +1179,22 @@ impl PolicyEngine {
                     let index = fnv_hash(target_host) as usize % pool.len();
                     return Ok((pool[index].clone(), "host_hash_preview"));
                 }
-                let cursor = state.round_robin.get(&group.name).copied().unwrap_or(0);
+                let cursor = state
+                    .round_robin
+                    .get(&group.name)
+                    .map(|cursor| cursor.load(Ordering::Relaxed))
+                    .unwrap_or(0);
                 Ok((
                     pool[cursor as usize % pool.len()].clone(),
                     "round_robin_preview",
                 ))
             }
             GroupKind::Smart => {
-                let cursor = state.smart_cursor.get(&group.name).copied().unwrap_or(0);
+                let cursor = state
+                    .smart_cursor
+                    .get(&group.name)
+                    .map(|cursor| cursor.load(Ordering::Relaxed))
+                    .unwrap_or(0);
                 let member =
                     smart_order(group, target_host, protocol, state, Instant::now(), cursor)
                         .0
@@ -2458,13 +2474,34 @@ impl PolicyEngine {
         protocol: &str,
     ) -> Vec<String> {
         let now = Instant::now();
-        let mut state = self.state.write().await;
-        state.prune_expired_smart_sites_if_due(now);
-        let cursor = state.smart_cursor.get(&group.name).copied().unwrap_or(0);
+        // The expired-site sweep is periodic; only it needs the write lock.
+        if self.state.read().await.smart_site_prune_due(now) {
+            self.state
+                .write()
+                .await
+                .prune_expired_smart_sites_if_due(now);
+        }
+        let state = self.state.read().await;
+        let cursor = state
+            .smart_cursor
+            .get(&group.name)
+            .map(|cursor| cursor.load(Ordering::Relaxed))
+            .unwrap_or(0);
         let (order, advance_cursor) =
             smart_order(group, target_host, protocol, &state, now, cursor);
         if advance_cursor {
-            *state.smart_cursor.entry(group.name.clone()).or_default() = cursor.wrapping_add(1);
+            if let Some(cursor) = state.smart_cursor.get(&group.name) {
+                cursor.fetch_add(1, Ordering::Relaxed);
+            } else {
+                drop(state);
+                self.state
+                    .write()
+                    .await
+                    .smart_cursor
+                    .entry(group.name.clone())
+                    .or_default()
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         order
     }
@@ -2923,10 +2960,15 @@ impl PolicyEngine {
             st.sticky.insert(sticky_key, chosen.clone());
             return Ok(chosen);
         }
+        let state = self.state.read().await;
+        if let Some(cursor) = state.round_robin.get(&group.name) {
+            let idx = cursor.fetch_add(1, Ordering::Relaxed) as usize % pool.len();
+            return Ok(pool[idx].clone());
+        }
+        drop(state);
         let mut state = self.state.write().await;
         let cursor = state.round_robin.entry(group.name.clone()).or_default();
-        let idx = (*cursor as usize) % pool.len();
-        *cursor = cursor.wrapping_add(1);
+        let idx = cursor.fetch_add(1, Ordering::Relaxed) as usize % pool.len();
         Ok(pool[idx].clone())
     }
 
@@ -6190,7 +6232,7 @@ Adaptive = smart, A, B
             .await
             .round_robin
             .get("Balance")
-            .copied();
+            .map(|cursor| cursor.load(Ordering::Relaxed));
         balance.mark_alive("Balance", "REJECT", Some(10)).await;
         let revalidated = balance
             .revalidate_udp_leaf("Balance", "example.com", &initial.group_choices)
@@ -6204,7 +6246,7 @@ Adaptive = smart, A, B
                 .await
                 .round_robin
                 .get("Balance")
-                .copied(),
+                .map(|cursor| cursor.load(Ordering::Relaxed)),
             balance_cursor
         );
 
@@ -6227,7 +6269,7 @@ Adaptive = smart, A, B
             .await
             .smart_cursor
             .get("Adaptive")
-            .copied();
+            .map(|cursor| cursor.load(Ordering::Relaxed));
         smart
             .record_smart_handshake_success("Adaptive", "B", Duration::from_millis(5))
             .await;
@@ -6243,7 +6285,7 @@ Adaptive = smart, A, B
                 .await
                 .smart_cursor
                 .get("Adaptive")
-                .copied(),
+                .map(|cursor| cursor.load(Ordering::Relaxed)),
             smart_cursor
         );
     }
