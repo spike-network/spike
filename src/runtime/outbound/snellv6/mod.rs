@@ -26,18 +26,14 @@ pub(crate) const MAX_PAYLOAD: usize = 0xffff;
 
 pub(crate) const REQUEST_VERSION: u8 = 0x01;
 pub(crate) const CMD_CONNECT_V2: u8 = 0x05;
-#[allow(dead_code)] // wired with UDP relay
 pub(crate) const CMD_UDP: u8 = 0x06;
 
 pub(crate) const REPLY_TUNNEL: u8 = 0x00;
 pub(crate) const REPLY_PONG: u8 = 0x01;
 pub(crate) const REPLY_ERROR: u8 = 0x02;
 
-#[allow(dead_code)] // wired with UDP relay
 pub(crate) const UDP_CMD_FORWARD: u8 = 0x01;
-#[allow(dead_code)] // wired with UDP relay
 pub(crate) const ADDR_TYPE_IPV4: u8 = 0x04;
-#[allow(dead_code)] // wired with UDP relay
 pub(crate) const ADDR_TYPE_IPV6: u8 = 0x06;
 
 /// Transport mode (`mode=`), v6 only.

@@ -156,7 +156,8 @@ impl RawReader {
         }
         let (_, payload_len) = parse_header(&self.header)?;
         if payload_len == 0 {
-            return Ok(None);
+            // Zero-chunk record: logical (reuse) EOF, not the TCP stream end.
+            return Ok(Some(Vec::new()));
         }
         let mut body = vec![0u8; payload_len];
         read_exact(&mut self.upstream, &mut body, "raw payload").await?;
@@ -226,7 +227,7 @@ impl UnshapedReader {
         self.aead.open_in_place(&mut header_cipher, &[])?;
         let (_padding_len, payload_len) = parse_header(&header_cipher)?;
         if payload_len == 0 {
-            return Ok(None);
+            return Ok(Some(Vec::new()));
         }
         let mut body = vec![0u8; payload_len + AEAD_TAG_LEN];
         read_exact(&mut self.upstream, &mut body, "unshaped payload").await?;
@@ -332,7 +333,7 @@ impl ShapedReader {
                 let mut discard = vec![0u8; padding_len];
                 read_exact(&mut self.upstream, &mut discard, "shaped padding").await?;
             }
-            return Ok(None);
+            return Ok(Some(Vec::new()));
         }
 
         let mut padding = vec![0u8; padding_len];

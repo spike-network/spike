@@ -1979,6 +1979,33 @@ async fn run_outbound_session(
             };
             session_tuic(reply_sink, cfg, underlying, opts, rx, idle_timeout).await
         }
+        Outbound::SnellV6 {
+            server,
+            port: sport,
+            psk,
+            user_key,
+            mode,
+            ..
+        } => {
+            if !matches!(underlying, PreparedUnderlying::None) {
+                bail!("snell v6 does not support UDP underlying-proxy");
+            }
+            let client = crate::runtime::outbound::snellv6::client::SnellV6Client::new(
+                psk.as_bytes().to_vec(),
+                user_key.as_bytes().to_vec(),
+                mode,
+            );
+            session_snell_v6(
+                reply_sink,
+                client,
+                server.as_str(),
+                sport,
+                opts,
+                rx,
+                idle_timeout,
+            )
+            .await
+        }
         Outbound::Vmess {
             server,
             port: sport,
@@ -2679,6 +2706,50 @@ async fn session_tuic(
             }
             _ = tokio::time::sleep(idle_timeout) => {
                 if rx.is_empty() { break; }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn session_snell_v6(
+    reply_sink: UdpReplySink,
+    client: crate::runtime::outbound::snellv6::client::SnellV6Client,
+    server: &str,
+    port: u16,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
+        .await
+        .with_context(|| format!("snell v6 udp connect {server}:{port}"))?;
+    let conn = client
+        .dial_udp(crate::runtime::stream::AnyStream::new(tcp))
+        .await?;
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some((host, port, payload)) = msg else { break; };
+                if let Err(e) = conn.send_packet(&host, port, &payload).await {
+                    debug!(error = %e, "snell v6 udp send");
+                }
+            }
+            r = conn.recv_packet() => {
+                match r {
+                    Ok((h, p, data)) => {
+                        reply_sink.send(&h, p, &data).await?;
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "snell v6 udp recv");
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(idle_timeout) => {
+                if rx.is_empty() {
+                    break;
+                }
             }
         }
     }

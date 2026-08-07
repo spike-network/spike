@@ -160,11 +160,13 @@ struct SpikeProcess {
     child: Child,
     profile: PathBuf,
     http_port: u16,
+    socks_port: u16,
 }
 
 impl SpikeProcess {
     async fn start(server_port: u16, mode: &str) -> Self {
         let http_port = reserve_tcp_port();
+        let socks_port = reserve_tcp_port();
         let profile =
             std::env::temp_dir().join(format!("spike-snell-v6-{}-{mode}.conf", std::process::id()));
         std::fs::write(
@@ -176,8 +178,9 @@ impl SpikeProcess {
             ),
         )
         .unwrap();
+        let tag = "plain";
         let log_path = std::env::temp_dir().join(format!(
-            "spike-snell-v6-{}-{mode}.stderr.log",
+            "spike-snell-v6-{}-{mode}-{tag}.stderr.log",
             std::process::id()
         ));
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
@@ -190,6 +193,8 @@ impl SpikeProcess {
                 "127.0.0.1",
                 "--http-port",
                 &http_port.to_string(),
+                "--socks-port",
+                &socks_port.to_string(),
             ])
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&log_path).unwrap())
@@ -200,6 +205,7 @@ impl SpikeProcess {
             child,
             profile,
             http_port,
+            socks_port,
         };
         process.wait_until_ready().await;
         process
@@ -317,7 +323,84 @@ async fn snell_v6_three_modes_interoperate() {
         server.wait_ready(port).await;
         let spike = SpikeProcess::start(port, mode).await;
         echo_round_trip(spike.http_port, echo_port).await;
+        udp_round_trip(spike.socks_port).await;
     }
+
+    echo_task.abort();
+}
+
+/// UDP datagram echo through spike's SOCKS5 UDP relay into snell v6.
+async fn udp_round_trip(socks_port: u16) {
+    use tokio::net::UdpSocket;
+
+    // Local datagram echo.
+    let echo = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, src) = match echo.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if echo.send_to(&buf[..n], src).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // SOCKS5 handshake + UDP ASSOCIATE on spike's socks port.
+    let mut tcp = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port)))
+        .await
+        .unwrap();
+    tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut auth = [0u8; 2];
+    tcp.read_exact(&mut auth).await.unwrap();
+    assert_eq!(&auth, &[0x05, 0x00], "socks5 no-auth");
+    // ASSOCIATE with 0.0.0.0:0 (let the proxy pick a UDP port).
+    tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[0], 0x05, "socks5 reply version");
+    assert_eq!(reply[1], 0x00, "socks5 associate granted");
+    let udp_port = u16::from_be_bytes([reply[8], reply[9]]);
+    assert!(udp_port > 0, "socks5 udp port assigned");
+
+    // Datagram over the UDP relay socket.
+    let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    // Relay expects datagrams addressed to the SOCKS5 session peer; we send to
+    // the echo target through the relay: 0,0,0, atyp(1), addr, port, payload.
+    let mut packet = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+    packet.extend_from_slice(&echo_port.to_be_bytes());
+    let payload: Vec<u8> = (0..1200).map(|i| (i % 251) as u8).collect();
+    packet.extend_from_slice(&payload);
+    udp.send_to(&packet, SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+        .await
+        .expect("udp echo timeout")
+        .unwrap();
+    // Response envelope: 0,0,0, atyp, addr, port, data (addr family aware).
+    assert!(n >= 8, "short udp reply: {n}");
+    assert_eq!(&buf[..3], &[0, 0, 0], "socks5 udp reply fragment");
+    let atyp = buf[3];
+    let addr_len = match atyp {
+        0x01 => 4,
+        0x04 => 16,
+        other => panic!("unexpected atyp {other}"),
+    };
+    let header = 4 + addr_len + 2;
+    assert!(n >= header, "short udp reply after header: {n}");
+    let data = &buf[header..n];
+    assert_eq!(data, payload.as_slice(), "udp echo mismatch");
 
     echo_task.abort();
 }

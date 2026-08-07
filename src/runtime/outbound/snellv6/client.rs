@@ -91,6 +91,10 @@ impl SnellV6Client {
         host: &str,
         port: u16,
     ) -> Result<V6Conn> {
+        self.dial_tcp_inner(stream, host, port).await
+    }
+
+    async fn dial_tcp_inner(&self, stream: AnyStream, host: &str, port: u16) -> Result<V6Conn> {
         let (read, write) = split(stream);
         let mut request = Vec::with_capacity(host.len() + 8);
         self.encode_request(CMD_CONNECT_V2, host, port, &mut request)?;
@@ -112,21 +116,9 @@ impl SnellV6Client {
     }
 
     /// Dial a UDP-associate session.
-    #[allow(dead_code)] // wired with UDP relay
+    /// Dial a UDP-associate session.
     pub(crate) async fn dial_udp(&self, stream: AnyStream) -> Result<V6UdpConn> {
-        let (read, write) = split(stream);
-        let mut request = Vec::with_capacity(4);
-        self.encode_request(CMD_UDP, "", 0, &mut request)?;
-        Ok(V6UdpConn {
-            reader: V6ReaderState::Pending(read),
-            writer: V6WriterState::Pending {
-                write,
-                request,
-                client: self.clone(),
-            },
-            reader_future: None,
-            writer_future: None,
-        })
+        V6UdpConn::dial(stream, self).await
     }
 
     /// Write the first record (handshake) over a fresh socket, returning the
@@ -409,6 +401,8 @@ impl AsyncRead for V6Conn {
                         self.reader = state;
                         match result {
                             Ok(Some(record)) => {
+                                // Reply record: may be empty (tunnel, no
+                                // data); keep reading.
                                 self.pending = record;
                                 self.pending_pos = 0;
                                 continue;
@@ -441,6 +435,10 @@ impl AsyncRead for V6Conn {
                     self.reader = state;
                     match result {
                         Ok(Some(record)) => {
+                            if record.is_empty() {
+                                self.read_eof = true;
+                                return Poll::Ready(Ok(()));
+                            }
                             self.pending = record;
                             self.pending_pos = 0;
                         }
@@ -569,113 +567,51 @@ fn parse_reply(record: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
 
 // UDP -----------------------------------------------------------------------
 
-#[allow(dead_code)] // wired with UDP relay
 pub(crate) struct V6UdpConn {
-    reader: V6ReaderState,
-    writer: V6WriterState,
-    reader_future: Option<BoxFuture<(V6ReaderState, io::Result<()>)>>,
-    writer_future: Option<BoxFuture<(V6WriterState, io::Result<()>)>>,
+    reader: tokio::sync::Mutex<Reader>,
+    writer: tokio::sync::Mutex<Writer>,
+    client: SnellV6Client,
 }
 
-#[allow(dead_code)] // wired with UDP relay
 impl V6UdpConn {
-    fn client(&self) -> io::Result<SnellV6Client> {
-        match &self.writer {
-            V6WriterState::Pending { client, .. } => Ok(client.clone()),
-            _ => Err(io::Error::other("snell v6 client unavailable")),
-        }
-    }
-
-    fn ensure_writer(&mut self) -> io::Result<()> {
-        if self.writer_future.is_some() {
-            return Ok(());
-        }
-        let Some((write, request, client)) = self.writer.take_pending() else {
-            return Ok(());
-        };
-        self.writer_future = Some(Box::pin(async move {
-            let result = client.write_first_record_on(write, &request).await;
-            match result {
-                Ok(writer) => (V6WriterState::Ready(writer), Ok(())),
-                Err(e) => (V6WriterState::Never, Err(io::Error::other(e))),
-            }
-        }));
-        Ok(())
-    }
-
-    fn ensure_reader(&mut self) -> io::Result<()> {
-        if self.reader_future.is_some() {
-            return Ok(());
-        }
-        let Some(read) = self.reader.take_pending() else {
-            return Ok(());
-        };
-        let client = self.client()?;
-        self.reader_future = Some(Box::pin(async move {
-            let mut reader = match build_udp_reader(read, &client).await {
-                Ok(reader) => reader,
-                Err(e) => return (V6ReaderState::Never, Err(io::Error::other(e))),
-            };
-            let result = reader
-                .read_record()
-                .await
-                .map_err(io::Error::other)
-                .and_then(|record| parse_reply(record).map_err(io::Error::other))
-                .map(|_| ());
-            (V6ReaderState::Ready(reader), result)
-        }));
-        Ok(())
-    }
-
-    async fn await_writer(&mut self) -> Result<()> {
-        self.ensure_writer()?;
-        if let Some(future) = self.writer_future.take() {
-            let (state, result) = future.await;
-            self.writer = state;
-            result?;
-        }
-        Ok(())
-    }
-
-    async fn await_reader(&mut self) -> Result<()> {
-        self.ensure_reader()?;
-        if let Some(future) = self.reader_future.take() {
-            let (state, result) = future.await;
-            self.reader = state;
-            result?;
-        }
-        Ok(())
+    /// Dial a UDP-associate session: write the UDP request and consume the
+    /// reply handshake up front, so send/recv never hold an in-flight future
+    /// (safe to use inside a `select!` loop where futures may be dropped).
+    pub(crate) async fn dial(stream: AnyStream, client: &SnellV6Client) -> Result<Self> {
+        let (read, write) = split(stream);
+        let mut request = Vec::with_capacity(4);
+        client.encode_request(CMD_UDP, "", 0, &mut request)?;
+        let writer = client
+            .write_first_record_on(write, &request)
+            .await
+            .map_err(|e| anyhow::anyhow!("snell v6 udp request: {e}"))?;
+        let mut reader = build_udp_reader(read, client).await?;
+        let record = reader
+            .read_record()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("snell v6 udp handshake eof"))?;
+        parse_reply(Some(record))?;
+        Ok(Self {
+            reader: tokio::sync::Mutex::new(reader),
+            writer: tokio::sync::Mutex::new(writer),
+            client: client.clone(),
+        })
     }
 
     /// Send one datagram to `host:port`.
-    pub(crate) async fn send_packet(
-        &mut self,
-        host: &str,
-        port: u16,
-        data: &[u8],
-        client: &SnellV6Client,
-    ) -> Result<()> {
-        self.await_writer().await?;
+    pub(crate) async fn send_packet(&self, host: &str, port: u16, data: &[u8]) -> Result<()> {
         let mut header = Vec::with_capacity(1 + host.len() + 8);
         header.push(UDP_CMD_FORWARD);
-        client.udp_request_addr(host, port, &mut header)?;
+        self.client.udp_request_addr(host, port, &mut header)?;
         let mut packet = header;
         packet.extend_from_slice(data);
-        let V6WriterState::Ready(writer) = &mut self.writer else {
-            bail!("snell v6 writer unavailable");
-        };
+        let mut writer = self.writer.lock().await;
         writer.write_packet(&packet).await
     }
 
     /// Receive one datagram; returns (source_host, source_port, data).
-    pub(crate) async fn recv_packet(
-        &mut self,
-        _client: &SnellV6Client,
-    ) -> Result<(String, u16, Vec<u8>)> {
-        self.await_reader().await?;
-        let V6ReaderState::Ready(reader) = &mut self.reader else {
-            bail!("snell v6 reader unavailable");
-        };
+    pub(crate) async fn recv_packet(&self) -> Result<(String, u16, Vec<u8>)> {
+        let mut reader = self.reader.lock().await;
         let record = match reader.read_record().await? {
             Some(record) => record,
             None => bail!("snell v6 udp closed"),
@@ -805,8 +741,13 @@ mod tests {
                 Writer::Shaped(w)
             }
         };
-        // Echo loop
+        // Echo loop: echo data records; a zero chunk ends the logical
+        // connection (echo the EOF marker back).
         while let Some(record) = reader.read_record().await? {
+            if record.is_empty() {
+                writer.write_zero_chunk().await?;
+                break;
+            }
             writer.write_bytes(&record).await?;
         }
         Ok(())
