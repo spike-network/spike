@@ -123,10 +123,17 @@ smoltcp = { version = "0.13.1", default-features = false, features = [
   "socket-tcp-cubic",
 ] }
 
+[build-dependencies]
+brotli = "8"
+
 [dev-dependencies]
+brotli-decompressor = "4"
 criterion = "0.8"
 pretty_assertions = "1"
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = [
+  "crypto",
+  "ring",
+] }
 
 [[bench]]
 name = "hotpath"

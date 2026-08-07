@@ -1,0 +1,115 @@
+//! Build the embedded spike-web SPA on demand.
+//!
+//! The brotli payloads under `src/embedded/ui/` are generated artifacts and
+//! never committed: this script rebuilds them from `ui/` whenever the SPA
+//! sources change (fingerprint mismatch) or the payloads are missing. Node
+//! (>= 22) is required on the build machine for the vite step; the brotli
+//! compression itself runs in-process.
+//!
+//! The fingerprint is a content hash of the `ui/` sources, so touching any
+//! file under `ui/` (excluding `node_modules`/`dist`) triggers a rebuild.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn main() {
+    // Declared unconditionally so cargo keeps watching ui/ even on the
+    // up-to-date fast path; otherwise a later ui/ edit would not rerun this
+    // script and stale payloads would be embedded.
+    println!("cargo:rerun-if-changed=ui/");
+
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let ui_dir = root.join("ui");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("ui");
+
+    if !ui_dir.join("package.json").exists() {
+        println!("cargo:warning=ui/ sources missing; the web dashboard will not be embedded");
+        return;
+    }
+
+    let fingerprint = ui_fingerprint(&ui_dir);
+    let manifest = out_dir.join("manifest.txt");
+    let up_to_date = out_dir.join("index.html.br").exists()
+        && out_dir.join("assets/ui.js.br").exists()
+        && out_dir.join("assets/ui.css.br").exists()
+        && std::fs::read_to_string(&manifest).ok().as_deref() == Some(fingerprint.as_str());
+    if up_to_date {
+        return;
+    }
+
+    println!("cargo:warning=rebuilding embedded spike-web SPA (ui/ changed)");
+    run(&ui_dir, "npm", &["ci", "--no-audit", "--no-fund"]);
+    run(&ui_dir, "npm", &["run", "build"]);
+
+    let dist = ui_dir.join("dist");
+    std::fs::create_dir_all(out_dir.join("assets")).expect("create output dir");
+    for (src, dst) in [
+        ("index.html", "index.html.br"),
+        ("assets/ui.js", "assets/ui.js.br"),
+        ("assets/ui.css", "assets/ui.css.br"),
+    ] {
+        let data = std::fs::read(dist.join(src))
+            .unwrap_or_else(|e| panic!("missing ui build output {src}: {e}"));
+        let compressed = compress_brotli(&data);
+        std::fs::write(out_dir.join(dst), compressed)
+            .unwrap_or_else(|e| panic!("write {dst}: {e}"));
+    }
+    std::fs::write(manifest, fingerprint).expect("write manifest");
+}
+
+/// Content fingerprint of the `ui/` sources (skips `node_modules`/`dist`).
+fn ui_fingerprint(ui_dir: &Path) -> String {
+    let mut hasher = DefaultHasher::new();
+    walk_ui(ui_dir, ui_dir, &mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn walk_ui(root: &Path, dir: &Path, hasher: &mut DefaultHasher) {
+    let mut entries: Vec<_> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.filter_map(Result::ok).collect(),
+        Err(_) => return,
+    };
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == "node_modules" || name == "dist" || name == ".git" {
+            continue;
+        }
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            walk_ui(root, &path, hasher);
+            continue;
+        }
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        rel.hash(hasher);
+        if let Ok(mut file) = std::fs::File::open(&path) {
+            let mut buf = Vec::new();
+            if file.read_to_end(&mut buf).is_ok() {
+                buf.hash(hasher);
+            }
+        }
+    }
+}
+
+fn compress_brotli(data: &[u8]) -> Vec<u8> {
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: 11,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    brotli::BrotliCompress(&mut std::io::Cursor::new(data), &mut out, &params)
+        .expect("brotli compression");
+    out
+}
+
+fn run(dir: &Path, program: &str, args: &[&str]) {
+    let status = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {program}: {e} (Node >= 22 required)"));
+    assert!(status.success(), "{program} exited with {status}");
+}

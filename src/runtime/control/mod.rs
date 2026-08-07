@@ -37,7 +37,7 @@ use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, WWW_AUTHENTICA
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router as AxumRouter};
 use futures_util::stream::{self, StreamExt};
@@ -1989,6 +1989,8 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/providers/refresh", post(control_provider_refresh))
         .route("/rules/match", get(control_rule_match))
         .route("/rules/explain", post(control_route_explain))
+        // Embedded spike-web SPA assets (`http-api-web-dashboard` only).
+        .route("/assets/{path}", get(control_ui_asset))
         .fallback(control_not_found)
         .layer(RequestBodyLimitLayer::new(MAX_CONTROL_BODY_BYTES))
         .layer(RequestBodyTimeoutLayer::new(CONTROL_READ_TIMEOUT))
@@ -2030,18 +2032,29 @@ async fn control_guard(
         );
     }
     if let Some(password) = state.password.as_deref() {
-        let authorized = request
-            .headers()
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| crate::runtime::stats::api_authorized_value_pub(value, password));
-        if !authorized {
-            let mut response = StatusCode::UNAUTHORIZED.into_response();
-            response.headers_mut().insert(
-                WWW_AUTHENTICATE,
-                HeaderValue::from_static("Basic realm=\"spike\""),
-            );
-            return control_response(response);
+        // The SPA shell and its static assets are browsable without auth (a
+        // browser navigation cannot carry an Authorization header); every API
+        // call inside the page still does. The connection secret is entered in
+        // the UI and stored in localStorage, matching the spike-web design.
+        let is_ui_request = state.web_dashboard
+            && request.method() == Method::GET
+            && (request.uri().path() == "/" || request.uri().path().starts_with("/assets/"));
+        if !is_ui_request {
+            let authorized = request
+                .headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    crate::runtime::stats::api_authorized_value_pub(value, password)
+                });
+            if !authorized {
+                let mut response = StatusCode::UNAUTHORIZED.into_response();
+                response.headers_mut().insert(
+                    WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Basic realm=\"spike\""),
+                );
+                return control_response(response);
+            }
         }
     }
 
@@ -2099,9 +2112,23 @@ fn parse_member_body(body: &[u8]) -> Option<String> {
 
 async fn control_root(State(state): State<ControlApiState>) -> Response {
     if state.web_dashboard {
-        Html(crate::runtime::stats::DASHBOARD_HTML_EXT).into_response()
+        crate::embedded::ui::serve_index()
     } else {
         control_status(State(state)).await
+    }
+}
+
+/// Embedded SPA build assets (`/assets/{name}`), dashboard enabled only.
+async fn control_ui_asset(
+    AxumPath(name): AxumPath<String>,
+    State(state): State<ControlApiState>,
+) -> Response {
+    if !state.web_dashboard {
+        return control_not_found().await;
+    }
+    match crate::embedded::ui::serve_asset(&name) {
+        Some(response) => response,
+        None => control_not_found().await,
     }
 }
 

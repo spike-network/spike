@@ -5,6 +5,9 @@
 pub mod profile;
 pub mod runtime;
 
+// Embedded spike-web SPA assets (brotli payloads, no runtime brotli dep).
+mod embedded;
+
 pub use profile::{
     ParseOptions, Profile, Severity, ValidationReport, parse_file, parse_str, validate,
 };

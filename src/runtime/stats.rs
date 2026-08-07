@@ -719,76 +719,6 @@ pub fn api_authorized_value_pub(value: &str, password: &str) -> bool {
     api_authorized_value(value, password)
 }
 
-pub const DASHBOARD_HTML_EXT: &str = r#"<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>spike</title>
-<style>
-body{font-family:system-ui,sans-serif;margin:1.5rem;background:#0f1115;color:#e8eaed}
-h1{font-size:1.25rem} a{color:#8ab4f8}
-table{border-collapse:collapse;width:100%;margin-top:1rem;font-size:.9rem}
-th,td{border-bottom:1px solid #333;padding:.4rem .5rem;text-align:left}
-th{color:#9aa0a6} .ok{color:#81c995} .err{color:#f28b82}
-code{background:#1e222a;padding:.1rem .3rem;border-radius:3px}
-</style></head><body>
-<h1>spike</h1>
-<p>
-  <a href="/connections">/connections</a> ·
-  <a href="/groups">/groups</a> ·
-  <a href="/status">/status</a> ·
-  <a href="/health">/health</a> ·
-  <a href="/rules/match?host=www.example.com&port=443">/rules/match</a>
-</p>
-<p><code>POST /reload</code> · <code>POST /select {"group":"G","member":"M"}</code></p>
-<div id="s">loading…</div>
-<script>
-function addCell(row,value){
-  const cell=document.createElement('td');
-  cell.textContent=String(value??'');
-  row.appendChild(cell);
-}
-async function refresh(){
-  try{
-    const r=await fetch('/connections');
-    const j=await r.json();
-    const rows=[...(j.live||[]).map(c=>({...c,live:true})),...(j.recent||[]).map(c=>({...c,live:false}))];
-    const root=document.getElementById('s');
-    root.replaceChildren();
-    if(rows.length===0){
-      const empty=document.createElement('p');
-      empty.textContent='no connections';
-      root.appendChild(empty);
-      return;
-    }
-    const table=document.createElement('table');
-    const header=document.createElement('tr');
-    for(const label of ['id','peer','dest','policy','kind','upload','download','status']){
-      const th=document.createElement('th');
-      th.textContent=label;
-      header.appendChild(th);
-    }
-    table.appendChild(header);
-    for(const c of rows.slice(0,100)){
-      const row=document.createElement('tr');
-      addCell(row,c.id);
-      addCell(row,c.peer);
-      addCell(row,`${c.host}:${c.port}`);
-      addCell(row,c.policy);
-      addCell(row,c.kind);
-      addCell(row,c.upload_bytes);
-      addCell(row,c.download_bytes);
-      const status=document.createElement('td');
-      const marker=document.createElement('span');
-      marker.textContent=c.live?'live':(c.ok?'ok':'fail');
-      marker.className=c.live||c.ok?'ok':'err';
-      status.appendChild(marker);
-      row.appendChild(status);
-      table.appendChild(row);
-    }
-    root.appendChild(table);
-  }catch(e){document.getElementById('s').textContent=String(e)}
-}
-refresh(); setInterval(refresh,2000);
-</script></body></html>"#;
-
 fn api_authorized_value(value: &str, password: &str) -> bool {
     let Some((scheme, credentials)) = value.trim().split_once(' ') else {
         return false;
@@ -861,13 +791,6 @@ mod auth_tests {
         // :s3cret → base64
         let encoded = "OnMzY3JldA==";
         assert!(api_authorized_value(&format!("Basic {encoded}"), "s3cret"));
-    }
-
-    #[test]
-    fn dashboard_renders_connection_fields_as_text() {
-        assert!(!DASHBOARD_HTML_EXT.contains("innerHTML"));
-        assert!(DASHBOARD_HTML_EXT.contains("cell.textContent"));
-        assert!(DASHBOARD_HTML_EXT.contains("marker.textContent"));
     }
 
     #[tokio::test]

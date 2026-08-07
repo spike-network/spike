@@ -29,6 +29,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check embedded UI assets are in sync
+        run: scripts/check-ui-sync.sh
+
       - name: Check all targets
         run: cargo check --all-targets --all-features
 
