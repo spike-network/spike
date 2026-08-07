@@ -48,7 +48,7 @@ fn every_external_release_action_is_immutably_pinned() {
             "action has a non-hex revision: {action}"
         );
     }
-    assert_eq!(count, 4);
+    assert_eq!(count, 6);
 }
 
 #[test]
