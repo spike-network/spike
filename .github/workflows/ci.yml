@@ -26,11 +26,13 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.97.1
 
+      - name: Set up Node.js for the embedded web dashboard
+        uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
+        with:
+          node-version: 22
+
       - name: Check formatting
         run: cargo fmt --all -- --check
-
-      - name: Check embedded UI assets are in sync
-        run: scripts/check-ui-sync.sh
 
       - name: Check all targets
         run: cargo check --all-targets --all-features

@@ -123,13 +123,23 @@ fn preflight_bypasses_auth() {
     let runtime = RunningSpike::start();
     let response = runtime
         .client()
-        .request(reqwest::Method::OPTIONS, format!("{}/select", runtime.base_url))
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{}/select", runtime.base_url),
+        )
         .header("Origin", TEST_ORIGIN)
         .header("Access-Control-Request-Method", "POST")
-        .header("Access-Control-Request-Headers", "authorization,content-type")
+        .header(
+            "Access-Control-Request-Headers",
+            "authorization,content-type",
+        )
         .send()
         .unwrap();
-    assert_eq!(response.status(), 200, "preflight must not hit the auth guard");
+    assert_eq!(
+        response.status(),
+        200,
+        "preflight must not hit the auth guard"
+    );
     assert_eq!(
         allow_origin(&response).map(HeaderValue::as_bytes),
         Some(b"*".as_slice())
@@ -142,7 +152,9 @@ fn preflight_bypasses_auth() {
         .unwrap()
         .to_ascii_lowercase();
     assert!(
-        allow_methods.split(',').any(|method| method.trim() == "post"),
+        allow_methods
+            .split(',')
+            .any(|method| method.trim() == "post"),
         "allow-methods must include POST: {allow_methods}"
     );
     let allow_headers = response
@@ -177,8 +189,7 @@ fn cross_origin_authorized_read() {
         allow_origin(&response).map(HeaderValue::as_bytes),
         Some(b"*".as_slice())
     );
-    let body: serde_json::Value =
-        serde_json::from_str(&response.text().unwrap()).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
     assert_eq!(body["revision"], 1);
 }
 
@@ -249,7 +260,6 @@ fn cors_headers_on_not_found() {
         allow_origin(&response).map(HeaderValue::as_bytes),
         Some(b"*".as_slice())
     );
-    let body: serde_json::Value =
-        serde_json::from_str(&response.text().unwrap()).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
     assert_eq!(body["ok"], false);
 }

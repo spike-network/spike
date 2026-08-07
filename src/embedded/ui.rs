@@ -5,7 +5,7 @@
 //! browser decompresses them; no runtime brotli dependency is needed.
 
 use axum::body::Body;
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::Response;
 
 pub(crate) const INDEX_HTML_BR: &[u8] =

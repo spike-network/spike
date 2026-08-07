@@ -1,7 +1,12 @@
 **
 !Cargo.toml
 !Cargo.lock
+!build.rs
 !src/
 !src/**
 !benches/
 !benches/**
+!ui/
+!ui/**
+ui/node_modules/**
+ui/dist/**

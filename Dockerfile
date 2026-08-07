@@ -2,14 +2,34 @@
 
 # Multi-platform Docker Official Image indexes, pinned by digest.
 ARG RUST_IMAGE=docker.io/library/rust:1.97.1-slim-bookworm@sha256:99e09cb2284e2ddbb73a995deee3e91783fd04d177602ccf6eab326d778ee777
+ARG NODE_IMAGE=docker.io/library/node:22-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436
 ARG RUNTIME_IMAGE=docker.io/library/debian:bookworm-20260713-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818
+
+# --- SPA build stage: install ui/ dependencies and produce dist/ ---
+FROM ${NODE_IMAGE} AS ui-builder
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY ui ./
+RUN npm run build
 
 FROM ${RUST_IMAGE} AS builder
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+COPY build.rs ./
 COPY src ./src
 COPY benches ./benches
+# SPA sources plus the dependency tree and dist produced above. build.rs
+# skips `npm ci` when node_modules is present and re-runs the vite build
+# here so the payloads are fingerprint-fresh for this checkout.
+COPY --from=ui-builder /ui ./ui
+# Node/npm for build.rs (vite + in-process brotli). Both stages are Debian
+# 12 slim, so the self-contained node binary runs unmodified.
+COPY --from=ui-builder /usr/local/bin/node /usr/local/bin/node
+COPY --from=ui-builder /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 RUN cargo build --locked --release \
     && strip target/release/spike
 

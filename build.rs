@@ -41,7 +41,11 @@ fn main() {
     }
 
     println!("cargo:warning=rebuilding embedded spike-web SPA (ui/ changed)");
-    run(&ui_dir, "npm", &["ci", "--no-audit", "--no-fund"]);
+    // Skip npm ci when node_modules is already present (Docker layers, local
+    // rebuilds): npm ci would wipe and reinstall a vendored dependency tree.
+    if !ui_dir.join("node_modules").exists() {
+        run(&ui_dir, "npm", &["ci", "--no-audit", "--no-fund"]);
+    }
     run(&ui_dir, "npm", &["run", "build"]);
 
     let dist = ui_dir.join("dist");

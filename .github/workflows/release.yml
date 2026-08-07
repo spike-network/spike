@@ -42,6 +42,11 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.97.1
 
+      - name: Set up Node.js for the embedded web dashboard
+        uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
+        with:
+          node-version: 22
+
       - name: Match tag, Cargo version, and commit
         id: version
         shell: bash
@@ -111,6 +116,11 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Set up Node.js for the embedded web dashboard
+        uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
+        with:
+          node-version: 22
 
       - name: Build and verify static binary
         shell: bash
