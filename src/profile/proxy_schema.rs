@@ -84,6 +84,7 @@ fn param_enum_values(key: &str) -> Option<&'static [&'static str]> {
             "2022-blake3-chacha20-poly1305",
             // legacy / still seen
             "rc4",
+            "salsa20",
             "aes-128-cfb",
             "aes-192-cfb",
             "aes-256-cfb",

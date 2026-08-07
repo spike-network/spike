@@ -30,6 +30,7 @@ pub enum SsMethod {
     Aes128Ctr,
     Aes192Ctr,
     Aes256Ctr,
+    Salsa20,
     Chacha20IetfPoly1305,
     XChacha20IetfPoly1305,
     Blake3Aes128Gcm,
@@ -51,6 +52,7 @@ impl SsMethod {
             "aes-128-ctr" => Ok(Self::Aes128Ctr),
             "aes-192-ctr" => Ok(Self::Aes192Ctr),
             "aes-256-ctr" => Ok(Self::Aes256Ctr),
+            "salsa20" => Ok(Self::Salsa20),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20IetfPoly1305),
             "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Ok(Self::XChacha20IetfPoly1305),
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
@@ -76,7 +78,7 @@ impl SsMethod {
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
             Self::Rc4 | Self::Rc4Md5 | Self::Aes128Cfb | Self::Aes128Ctr => 16,
             Self::Aes192Gcm | Self::Aes192Cfb | Self::Aes192Ctr => 24,
-            Self::Aes256Cfb | Self::Aes256Ctr => 32,
+            Self::Aes256Cfb | Self::Aes256Ctr | Self::Salsa20 => 32,
             Self::Aes256Gcm
             | Self::Chacha20IetfPoly1305
             | Self::XChacha20IetfPoly1305
@@ -228,7 +230,9 @@ fn stream_key(method: SsMethod, password: &str) -> Result<Vec<u8>> {
         }
         SsMethod::Aes128Cfb | SsMethod::Aes128Ctr => Ok(evp_bytes_to_key(password.as_bytes(), 16)),
         SsMethod::Aes192Cfb | SsMethod::Aes192Ctr => Ok(evp_bytes_to_key(password.as_bytes(), 24)),
-        SsMethod::Aes256Cfb | SsMethod::Aes256Ctr => Ok(evp_bytes_to_key(password.as_bytes(), 32)),
+        SsMethod::Aes256Cfb | SsMethod::Aes256Ctr | SsMethod::Salsa20 => {
+            Ok(evp_bytes_to_key(password.as_bytes(), 32))
+        }
         _ => bail!("stream method {method:?} key not implemented"),
     }
 }
@@ -242,6 +246,7 @@ fn stream_salt_len(method: SsMethod) -> usize {
         | SsMethod::Aes128Ctr
         | SsMethod::Aes192Ctr
         | SsMethod::Aes256Ctr => 16,
+        SsMethod::Salsa20 => 8,
         _ => bail_unreachable_salt(method),
     }
 }
@@ -316,6 +321,8 @@ enum StreamCipher {
     Aes192CtrDec(ctr::Ctr128BE<aes::Aes192>),
     Aes256CtrEnc(ctr::Ctr128BE<aes::Aes256>),
     Aes256CtrDec(ctr::Ctr128BE<aes::Aes256>),
+    Salsa20Enc(salsa20::Salsa20),
+    Salsa20Dec(salsa20::Salsa20),
 }
 
 impl StreamCipher {
@@ -386,6 +393,14 @@ impl StreamCipher {
                     }
                 }
             }
+            SsMethod::Salsa20 => {
+                use cipher::KeyIvInit;
+                let (k, v) = (GenericArray::from_slice(key), GenericArray::from_slice(iv));
+                match direction {
+                    Direction::Encrypt => Ok(Self::Salsa20Enc(salsa20::Salsa20::new(k, v))),
+                    Direction::Decrypt => Ok(Self::Salsa20Dec(salsa20::Salsa20::new(k, v))),
+                }
+            }
             _ => bail!("not a stream method"),
         }
     }
@@ -421,6 +436,9 @@ impl StreamCipher {
                 c.apply_keystream(data);
             }
             Self::Aes256CtrEnc(c) | Self::Aes256CtrDec(c) => {
+                c.apply_keystream(data);
+            }
+            Self::Salsa20Enc(c) | Self::Salsa20Dec(c) => {
                 c.apply_keystream(data);
             }
         }
@@ -1141,7 +1159,8 @@ impl AeadCipher {
             | SsMethod::Aes256Cfb
             | SsMethod::Aes128Ctr
             | SsMethod::Aes192Ctr
-            | SsMethod::Aes256Ctr => {
+            | SsMethod::Aes256Ctr
+            | SsMethod::Salsa20 => {
                 bail!("stream cipher method routed to AEAD path")
             }
         }
@@ -1888,6 +1907,21 @@ mod tests {
         let mut dec =
             StreamCipher::new(SsMethod::Aes192Ctr, &key, &iv, Direction::Decrypt).unwrap();
         let plaintext = b"ctr192 roundtrip payload";
+        let mut ciphertext = plaintext.to_vec();
+        enc.apply_keystream(&mut ciphertext);
+        assert_ne!(ciphertext, plaintext);
+        let mut round = ciphertext.clone();
+        dec.apply_keystream(&mut round);
+        assert_eq!(round, plaintext);
+    }
+
+    #[test]
+    fn salsa20_cipher_roundtrip() {
+        let key = evp_bytes_to_key(b"password", 32);
+        let iv = vec![2u8; 8];
+        let mut enc = StreamCipher::new(SsMethod::Salsa20, &key, &iv, Direction::Encrypt).unwrap();
+        let mut dec = StreamCipher::new(SsMethod::Salsa20, &key, &iv, Direction::Decrypt).unwrap();
+        let plaintext = b"salsa20 roundtrip payload";
         let mut ciphertext = plaintext.to_vec();
         enc.apply_keystream(&mut ciphertext);
         assert_ne!(ciphertext, plaintext);
