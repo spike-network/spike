@@ -24,6 +24,7 @@ pub enum SsMethod {
     Aes256Gcm,
     Rc4,
     Rc4Md5,
+    Aes128Cfb,
     Chacha20IetfPoly1305,
     XChacha20IetfPoly1305,
     Blake3Aes128Gcm,
@@ -39,6 +40,7 @@ impl SsMethod {
             "aes-256-gcm" => Ok(Self::Aes256Gcm),
             "rc4" => Ok(Self::Rc4),
             "rc4-md5" => Ok(Self::Rc4Md5),
+            "aes-128-cfb" => Ok(Self::Aes128Cfb),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20IetfPoly1305),
             "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Ok(Self::XChacha20IetfPoly1305),
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
@@ -56,13 +58,13 @@ impl SsMethod {
     }
 
     pub fn is_stream(self) -> bool {
-        matches!(self, Self::Rc4 | Self::Rc4Md5)
+        matches!(self, Self::Rc4 | Self::Rc4Md5 | Self::Aes128Cfb)
     }
 
     pub fn key_len(self) -> usize {
         match self {
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
-            Self::Rc4 | Self::Rc4Md5 => 16,
+            Self::Rc4 | Self::Rc4Md5 | Self::Aes128Cfb => 16,
             Self::Aes192Gcm => 24,
             Self::Aes256Gcm
             | Self::Chacha20IetfPoly1305
@@ -171,22 +173,33 @@ async fn dial_ss_stream_over(
     target_host: &str,
     target_port: u16,
 ) -> Result<AnyStream> {
-    let key = match method {
-        SsMethod::Rc4 => evp_bytes_to_key(password.as_bytes(), 16),
-        SsMethod::Rc4Md5 => {
-            use md5::{Digest, Md5};
-            Md5::digest(password.as_bytes()).to_vec()
-        }
-        _ => bail!("stream method {method:?} not implemented"),
+    let key = stream_key(method, password)?;
+    let salt_len = stream_salt_len(method);
+    // Client direction: random salt (IV) is written for ciphers that need
+    // one; rc4/rc4-md5 have no IV and use the same key both ways.
+    let mut salt = vec![0u8; salt_len];
+    if salt_len > 0 {
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
+        stream.write_all(&salt).await?;
+    }
+    let enc = StreamCipher::new(method, &key, &salt, Direction::Encrypt)?;
+    let dec = if salt_len == 0 {
+        Some(StreamCipher::new(method, &key, &[], Direction::Decrypt)?)
+    } else {
+        None
     };
-    let mut cipher = StreamCipher::new(method, &key)?;
     let addr = encode_addr(target_host, target_port)?;
     let mut first = addr;
-    cipher.apply_keystream(&mut first);
+    let mut enc_guard = enc;
+    enc_guard.apply_keystream(&mut first);
     stream.write_all(&first).await?;
     Ok(AnyStream::new(SsStreamLegacy {
         stream,
-        cipher,
+        method,
+        enc: enc_guard,
+        dec_key: key,
+        dec,
+        dec_salt_len: salt_len,
         rx_raw: BytesMut::new(),
         pending_payload_len: None,
         tx_cipher: Vec::new(),
@@ -195,20 +208,106 @@ async fn dial_ss_stream_over(
     }))
 }
 
+fn stream_key(method: SsMethod, password: &str) -> Result<Vec<u8>> {
+    match method {
+        SsMethod::Rc4 => Ok(evp_bytes_to_key(password.as_bytes(), 16)),
+        SsMethod::Rc4Md5 => {
+            use md5::{Digest, Md5};
+            Ok(Md5::digest(password.as_bytes()).to_vec())
+        }
+        SsMethod::Aes128Cfb => Ok(evp_bytes_to_key(password.as_bytes(), 16)),
+        _ => bail!("stream method {method:?} key not implemented"),
+    }
+}
+
+fn stream_salt_len(method: SsMethod) -> usize {
+    match method {
+        SsMethod::Rc4 | SsMethod::Rc4Md5 => 0,
+        SsMethod::Aes128Cfb => 16,
+        _ => bail_unreachable_salt(method),
+    }
+}
+
+fn bail_unreachable_salt(method: SsMethod) -> usize {
+    unreachable!("stream salt for {method:?}")
+}
+
 /// Stream-cipher state for legacy Shadowsocks methods.
+#[derive(Clone, Copy)]
+enum Direction {
+    Encrypt,
+    Decrypt,
+}
+
+/// Manual CFB mode over an AES block cipher (encryption and decryption are
+/// symmetric in CFB: the keystream is E(iv), and the IV feedbacks the
+/// ciphertext block).
+struct CfbCipher<C> {
+    cipher: C,
+    iv: [u8; 16],
+    buffer: [u8; 16],
+    pos: usize,
+}
+
+impl<C: cipher::KeyInit> CfbCipher<C> {
+    fn new(key: Vec<u8>, iv: Vec<u8>) -> Self {
+        let mut iv_block = [0u8; 16];
+        iv_block[..iv.len().min(16)].copy_from_slice(&iv[..iv.len().min(16)]);
+        Self {
+            cipher: C::new(cipher::generic_array::GenericArray::from_slice(&key)),
+            iv: iv_block,
+            buffer: [0u8; 16],
+            pos: 16,
+        }
+    }
+
+    fn apply_keystream(&mut self, data: &mut [u8], encrypt: bool)
+    where
+        C: cipher::BlockEncrypt,
+    {
+        use cipher::generic_array::GenericArray;
+        for byte in data {
+            if self.pos == 16 {
+                let mut block = GenericArray::clone_from_slice(&self.iv);
+                self.cipher.encrypt_block(&mut block);
+                self.buffer.copy_from_slice(&block);
+                self.pos = 0;
+            }
+            let original = *byte;
+            *byte ^= self.buffer[self.pos];
+            // CFB feeds the ciphertext block back into the IV: encryption
+            // produces it, decryption consumes the original cipher byte.
+            self.iv[self.pos] = if encrypt { *byte } else { original };
+            self.pos += 1;
+        }
+    }
+}
+
 enum StreamCipher {
     Rc4(rc4::Rc4<cipher::consts::U16>),
     Rc4Md5(rc4::Rc4<cipher::consts::U16>),
+    Aes128CfbEnc(CfbCipher<aes::Aes128>),
+    Aes128CfbDec(CfbCipher<aes::Aes128>),
 }
 
 impl StreamCipher {
-    fn new(method: SsMethod, key: &[u8]) -> Result<Self> {
+    fn new(method: SsMethod, key: &[u8], iv: &[u8], direction: Direction) -> Result<Self> {
         use cipher::KeyInit;
         use cipher::generic_array::GenericArray;
-        let rc4 = |k: &[u8]| rc4::Rc4::<cipher::consts::U16>::new(GenericArray::from_slice(k));
         match method {
-            SsMethod::Rc4 => Ok(Self::Rc4(rc4(key))),
-            SsMethod::Rc4Md5 => Ok(Self::Rc4Md5(rc4(key))),
+            SsMethod::Rc4 => Ok(Self::Rc4(rc4::Rc4::<cipher::consts::U16>::new(
+                GenericArray::from_slice(key),
+            ))),
+            SsMethod::Rc4Md5 => Ok(Self::Rc4Md5(rc4::Rc4::<cipher::consts::U16>::new(
+                GenericArray::from_slice(key),
+            ))),
+            SsMethod::Aes128Cfb => {
+                let (k, v) = (key.to_vec(), iv.to_vec());
+                match direction {
+                    Direction::Encrypt => Ok(Self::Aes128CfbEnc(CfbCipher::new(k, v))),
+                    Direction::Decrypt => Ok(Self::Aes128CfbDec(CfbCipher::new(k, v))),
+                }
+            }
             _ => bail!("not a stream method"),
         }
     }
@@ -219,6 +318,12 @@ impl StreamCipher {
             Self::Rc4(c) | Self::Rc4Md5(c) => {
                 c.apply_keystream(data);
             }
+            Self::Aes128CfbEnc(c) => {
+                c.apply_keystream(data, true);
+            }
+            Self::Aes128CfbDec(c) => {
+                c.apply_keystream(data, false);
+            }
         }
     }
 }
@@ -226,7 +331,11 @@ impl StreamCipher {
 /// Legacy stream-cipher tunnel: continuous keystream, 2-byte framed lengths.
 struct SsStreamLegacy {
     stream: AnyStream,
-    cipher: StreamCipher,
+    method: SsMethod,
+    enc: StreamCipher,
+    dec_key: Vec<u8>,
+    dec: Option<StreamCipher>,
+    dec_salt_len: usize,
     rx_raw: BytesMut,
     pending_payload_len: Option<usize>,
     tx_cipher: Vec<u8>,
@@ -240,8 +349,33 @@ impl SsStreamLegacy {
         if n == 0 {
             return 0;
         }
+        // Ensure the decrypt cipher is initialized (server salt consumed).
+        if self.dec.is_none() {
+            if self.dec_salt_len > 0 {
+                if self.rx_raw.len() < self.dec_salt_len {
+                    return 0;
+                }
+                let salt = self.rx_raw.split_to(self.dec_salt_len).to_vec();
+                let dec =
+                    StreamCipher::new(self.method, &self.dec_key, &salt, Direction::Decrypt).ok();
+                let Some(dec) = dec else {
+                    return 0;
+                };
+                self.dec = Some(dec);
+            } else {
+                let dec =
+                    StreamCipher::new(self.method, &self.dec_key, &[], Direction::Decrypt).ok();
+                let Some(dec) = dec else {
+                    return 0;
+                };
+                self.dec = Some(dec);
+            }
+        }
+        let Some(dec) = self.dec.as_mut() else {
+            return 0;
+        };
         let slice = &mut self.rx_raw[..];
-        self.cipher.apply_keystream(slice);
+        dec.apply_keystream(slice);
         n
     }
 
@@ -329,7 +463,7 @@ impl AsyncWrite for SsStreamLegacy {
         let mut frame = Vec::with_capacity(2 + len);
         frame.extend_from_slice(&(len as u16).to_be_bytes());
         frame.extend_from_slice(&buf[..len]);
-        self.cipher.apply_keystream(&mut frame);
+        self.enc.apply_keystream(&mut frame);
         self.tx_cipher = frame;
         self.tx_pos = 0;
         self.tx_accepted = len;
@@ -901,7 +1035,7 @@ impl AeadCipher {
                     .map_err(|e| anyhow::anyhow!("xchacha key: {e}"))?,
                 0,
             )),
-            SsMethod::Rc4 | SsMethod::Rc4Md5 => {
+            SsMethod::Rc4 | SsMethod::Rc4Md5 | SsMethod::Aes128Cfb => {
                 bail!("stream cipher method routed to AEAD path")
             }
         }
@@ -1610,8 +1744,8 @@ mod tests {
                     Md5::digest(b"password").to_vec()
                 }
             };
-            let mut enc = StreamCipher::new(method, &key).unwrap();
-            let mut dec = StreamCipher::new(method, &key).unwrap();
+            let mut enc = StreamCipher::new(method, &key, &[], Direction::Encrypt).unwrap();
+            let mut dec = StreamCipher::new(method, &key, &[], Direction::Decrypt).unwrap();
             let plaintext = b"the quick brown fox jumps over the lazy dog";
             let mut ciphertext = plaintext.to_vec();
             enc.apply_keystream(&mut ciphertext);
@@ -1620,6 +1754,23 @@ mod tests {
             dec.apply_keystream(&mut round);
             assert_eq!(round, plaintext);
         }
+    }
+
+    #[test]
+    fn cfb_cipher_roundtrip() {
+        let key = evp_bytes_to_key(b"password", 16);
+        let iv = vec![7u8; 16];
+        let mut enc =
+            StreamCipher::new(SsMethod::Aes128Cfb, &key, &iv, Direction::Encrypt).unwrap();
+        let mut dec =
+            StreamCipher::new(SsMethod::Aes128Cfb, &key, &iv, Direction::Decrypt).unwrap();
+        let plaintext = b"cfb mode roundtrip test payload";
+        let mut ciphertext = plaintext.to_vec();
+        enc.apply_keystream(&mut ciphertext);
+        assert_ne!(ciphertext, plaintext);
+        let mut round = ciphertext.clone();
+        dec.apply_keystream(&mut round);
+        assert_eq!(round, plaintext);
     }
 
     #[test]
