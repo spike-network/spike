@@ -314,6 +314,8 @@ enum StreamCipher {
     Aes128CtrDec(ctr::Ctr128BE<aes::Aes128>),
     Aes192CtrEnc(ctr::Ctr128BE<aes::Aes192>),
     Aes192CtrDec(ctr::Ctr128BE<aes::Aes192>),
+    Aes256CtrEnc(ctr::Ctr128BE<aes::Aes256>),
+    Aes256CtrDec(ctr::Ctr128BE<aes::Aes256>),
 }
 
 impl StreamCipher {
@@ -372,6 +374,18 @@ impl StreamCipher {
                     }
                 }
             }
+            SsMethod::Aes256Ctr => {
+                use cipher::KeyIvInit;
+                let (k, v) = (GenericArray::from_slice(key), GenericArray::from_slice(iv));
+                match direction {
+                    Direction::Encrypt => {
+                        Ok(Self::Aes256CtrEnc(ctr::Ctr128BE::<aes::Aes256>::new(k, v)))
+                    }
+                    Direction::Decrypt => {
+                        Ok(Self::Aes256CtrDec(ctr::Ctr128BE::<aes::Aes256>::new(k, v)))
+                    }
+                }
+            }
             _ => bail!("not a stream method"),
         }
     }
@@ -404,6 +418,9 @@ impl StreamCipher {
                 c.apply_keystream(data);
             }
             Self::Aes192CtrEnc(c) | Self::Aes192CtrDec(c) => {
+                c.apply_keystream(data);
+            }
+            Self::Aes256CtrEnc(c) | Self::Aes256CtrDec(c) => {
                 c.apply_keystream(data);
             }
         }
@@ -1871,6 +1888,23 @@ mod tests {
         let mut dec =
             StreamCipher::new(SsMethod::Aes192Ctr, &key, &iv, Direction::Decrypt).unwrap();
         let plaintext = b"ctr192 roundtrip payload";
+        let mut ciphertext = plaintext.to_vec();
+        enc.apply_keystream(&mut ciphertext);
+        assert_ne!(ciphertext, plaintext);
+        let mut round = ciphertext.clone();
+        dec.apply_keystream(&mut round);
+        assert_eq!(round, plaintext);
+    }
+
+    #[test]
+    fn ctr256_cipher_roundtrip() {
+        let key = evp_bytes_to_key(b"password", 32);
+        let iv = vec![8u8; 16];
+        let mut enc =
+            StreamCipher::new(SsMethod::Aes256Ctr, &key, &iv, Direction::Encrypt).unwrap();
+        let mut dec =
+            StreamCipher::new(SsMethod::Aes256Ctr, &key, &iv, Direction::Decrypt).unwrap();
+        let plaintext = b"ctr256 roundtrip payload";
         let mut ciphertext = plaintext.to_vec();
         enc.apply_keystream(&mut ciphertext);
         assert_ne!(ciphertext, plaintext);
