@@ -23,6 +23,7 @@ pub enum SsMethod {
     Aes192Gcm,
     Aes256Gcm,
     Rc4,
+    Rc4Md5,
     Chacha20IetfPoly1305,
     XChacha20IetfPoly1305,
     Blake3Aes128Gcm,
@@ -37,6 +38,7 @@ impl SsMethod {
             "aes-192-gcm" => Ok(Self::Aes192Gcm),
             "aes-256-gcm" => Ok(Self::Aes256Gcm),
             "rc4" => Ok(Self::Rc4),
+            "rc4-md5" => Ok(Self::Rc4Md5),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20IetfPoly1305),
             "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Ok(Self::XChacha20IetfPoly1305),
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
@@ -54,13 +56,13 @@ impl SsMethod {
     }
 
     pub fn is_stream(self) -> bool {
-        matches!(self, Self::Rc4)
+        matches!(self, Self::Rc4 | Self::Rc4Md5)
     }
 
     pub fn key_len(self) -> usize {
         match self {
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
-            Self::Rc4 => 16,
+            Self::Rc4 | Self::Rc4Md5 => 16,
             Self::Aes192Gcm => 24,
             Self::Aes256Gcm
             | Self::Chacha20IetfPoly1305
@@ -171,6 +173,10 @@ async fn dial_ss_stream_over(
 ) -> Result<AnyStream> {
     let key = match method {
         SsMethod::Rc4 => evp_bytes_to_key(password.as_bytes(), 16),
+        SsMethod::Rc4Md5 => {
+            use md5::{Digest, Md5};
+            Md5::digest(password.as_bytes()).to_vec()
+        }
         _ => bail!("stream method {method:?} not implemented"),
     };
     let mut cipher = StreamCipher::new(method, &key)?;
@@ -192,6 +198,7 @@ async fn dial_ss_stream_over(
 /// Stream-cipher state for legacy Shadowsocks methods.
 enum StreamCipher {
     Rc4(rc4::Rc4<cipher::consts::U16>),
+    Rc4Md5(rc4::Rc4<cipher::consts::U16>),
 }
 
 impl StreamCipher {
@@ -201,6 +208,7 @@ impl StreamCipher {
         let rc4 = |k: &[u8]| rc4::Rc4::<cipher::consts::U16>::new(GenericArray::from_slice(k));
         match method {
             SsMethod::Rc4 => Ok(Self::Rc4(rc4(key))),
+            SsMethod::Rc4Md5 => Ok(Self::Rc4Md5(rc4(key))),
             _ => bail!("not a stream method"),
         }
     }
@@ -208,7 +216,7 @@ impl StreamCipher {
     fn apply_keystream(&mut self, data: &mut [u8]) {
         use cipher::StreamCipher;
         match self {
-            Self::Rc4(c) => {
+            Self::Rc4(c) | Self::Rc4Md5(c) => {
                 c.apply_keystream(data);
             }
         }
@@ -893,7 +901,7 @@ impl AeadCipher {
                     .map_err(|e| anyhow::anyhow!("xchacha key: {e}"))?,
                 0,
             )),
-            SsMethod::Rc4 => {
+            SsMethod::Rc4 | SsMethod::Rc4Md5 => {
                 bail!("stream cipher method routed to AEAD path")
             }
         }
@@ -1589,13 +1597,19 @@ mod tests {
             SsMethod::Chacha20IetfPoly1305
         );
         assert_eq!(SsMethod::parse("rc4").unwrap(), SsMethod::Rc4);
+        assert_eq!(SsMethod::parse("rc4-md5").unwrap(), SsMethod::Rc4Md5);
     }
 
     #[test]
     fn stream_cipher_roundtrip() {
-        {
-            let method = SsMethod::Rc4;
-            let key = evp_bytes_to_key(b"password", 16);
+        for method in [SsMethod::Rc4, SsMethod::Rc4Md5] {
+            let key = match method {
+                SsMethod::Rc4 => evp_bytes_to_key(b"password", 16),
+                _ => {
+                    use md5::{Digest, Md5};
+                    Md5::digest(b"password").to_vec()
+                }
+            };
             let mut enc = StreamCipher::new(method, &key).unwrap();
             let mut dec = StreamCipher::new(method, &key).unwrap();
             let plaintext = b"the quick brown fox jumps over the lazy dog";
