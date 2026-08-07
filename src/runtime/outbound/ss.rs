@@ -28,6 +28,8 @@ pub enum SsMethod {
     Aes192Cfb,
     Aes256Cfb,
     Aes128Ctr,
+    Aes192Ctr,
+    Aes256Ctr,
     Chacha20IetfPoly1305,
     XChacha20IetfPoly1305,
     Blake3Aes128Gcm,
@@ -47,6 +49,8 @@ impl SsMethod {
             "aes-192-cfb" => Ok(Self::Aes192Cfb),
             "aes-256-cfb" => Ok(Self::Aes256Cfb),
             "aes-128-ctr" => Ok(Self::Aes128Ctr),
+            "aes-192-ctr" => Ok(Self::Aes192Ctr),
+            "aes-256-ctr" => Ok(Self::Aes256Ctr),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20IetfPoly1305),
             "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Ok(Self::XChacha20IetfPoly1305),
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
@@ -71,8 +75,8 @@ impl SsMethod {
         match self {
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
             Self::Rc4 | Self::Rc4Md5 | Self::Aes128Cfb | Self::Aes128Ctr => 16,
-            Self::Aes192Gcm | Self::Aes192Cfb => 24,
-            Self::Aes256Cfb => 32,
+            Self::Aes192Gcm | Self::Aes192Cfb | Self::Aes192Ctr => 24,
+            Self::Aes256Cfb | Self::Aes256Ctr => 32,
             Self::Aes256Gcm
             | Self::Chacha20IetfPoly1305
             | Self::XChacha20IetfPoly1305
@@ -223,8 +227,8 @@ fn stream_key(method: SsMethod, password: &str) -> Result<Vec<u8>> {
             Ok(Md5::digest(password.as_bytes()).to_vec())
         }
         SsMethod::Aes128Cfb | SsMethod::Aes128Ctr => Ok(evp_bytes_to_key(password.as_bytes(), 16)),
-        SsMethod::Aes192Cfb => Ok(evp_bytes_to_key(password.as_bytes(), 24)),
-        SsMethod::Aes256Cfb => Ok(evp_bytes_to_key(password.as_bytes(), 32)),
+        SsMethod::Aes192Cfb | SsMethod::Aes192Ctr => Ok(evp_bytes_to_key(password.as_bytes(), 24)),
+        SsMethod::Aes256Cfb | SsMethod::Aes256Ctr => Ok(evp_bytes_to_key(password.as_bytes(), 32)),
         _ => bail!("stream method {method:?} key not implemented"),
     }
 }
@@ -232,7 +236,12 @@ fn stream_key(method: SsMethod, password: &str) -> Result<Vec<u8>> {
 fn stream_salt_len(method: SsMethod) -> usize {
     match method {
         SsMethod::Rc4 | SsMethod::Rc4Md5 => 0,
-        SsMethod::Aes128Cfb | SsMethod::Aes192Cfb | SsMethod::Aes256Cfb | SsMethod::Aes128Ctr => 16,
+        SsMethod::Aes128Cfb
+        | SsMethod::Aes192Cfb
+        | SsMethod::Aes256Cfb
+        | SsMethod::Aes128Ctr
+        | SsMethod::Aes192Ctr
+        | SsMethod::Aes256Ctr => 16,
         _ => bail_unreachable_salt(method),
     }
 }
@@ -303,6 +312,8 @@ enum StreamCipher {
     Aes256CfbDec(CfbCipher<aes::Aes256>),
     Aes128CtrEnc(ctr::Ctr128BE<aes::Aes128>),
     Aes128CtrDec(ctr::Ctr128BE<aes::Aes128>),
+    Aes192CtrEnc(ctr::Ctr128BE<aes::Aes192>),
+    Aes192CtrDec(ctr::Ctr128BE<aes::Aes192>),
 }
 
 impl StreamCipher {
@@ -349,6 +360,18 @@ impl StreamCipher {
                     }
                 }
             }
+            SsMethod::Aes192Ctr => {
+                use cipher::KeyIvInit;
+                let (k, v) = (GenericArray::from_slice(key), GenericArray::from_slice(iv));
+                match direction {
+                    Direction::Encrypt => {
+                        Ok(Self::Aes192CtrEnc(ctr::Ctr128BE::<aes::Aes192>::new(k, v)))
+                    }
+                    Direction::Decrypt => {
+                        Ok(Self::Aes192CtrDec(ctr::Ctr128BE::<aes::Aes192>::new(k, v)))
+                    }
+                }
+            }
             _ => bail!("not a stream method"),
         }
     }
@@ -378,6 +401,9 @@ impl StreamCipher {
                 c.apply_keystream(data, false);
             }
             Self::Aes128CtrEnc(c) | Self::Aes128CtrDec(c) => {
+                c.apply_keystream(data);
+            }
+            Self::Aes192CtrEnc(c) | Self::Aes192CtrDec(c) => {
                 c.apply_keystream(data);
             }
         }
@@ -1096,7 +1122,9 @@ impl AeadCipher {
             | SsMethod::Aes128Cfb
             | SsMethod::Aes192Cfb
             | SsMethod::Aes256Cfb
-            | SsMethod::Aes128Ctr => {
+            | SsMethod::Aes128Ctr
+            | SsMethod::Aes192Ctr
+            | SsMethod::Aes256Ctr => {
                 bail!("stream cipher method routed to AEAD path")
             }
         }
@@ -1826,6 +1854,23 @@ mod tests {
         let mut dec =
             StreamCipher::new(SsMethod::Aes192Cfb, &key, &iv, Direction::Decrypt).unwrap();
         let plaintext = b"cfb192 roundtrip payload";
+        let mut ciphertext = plaintext.to_vec();
+        enc.apply_keystream(&mut ciphertext);
+        assert_ne!(ciphertext, plaintext);
+        let mut round = ciphertext.clone();
+        dec.apply_keystream(&mut round);
+        assert_eq!(round, plaintext);
+    }
+
+    #[test]
+    fn ctr192_cipher_roundtrip() {
+        let key = evp_bytes_to_key(b"password", 24);
+        let iv = vec![6u8; 16];
+        let mut enc =
+            StreamCipher::new(SsMethod::Aes192Ctr, &key, &iv, Direction::Encrypt).unwrap();
+        let mut dec =
+            StreamCipher::new(SsMethod::Aes192Ctr, &key, &iv, Direction::Decrypt).unwrap();
+        let plaintext = b"ctr192 roundtrip payload";
         let mut ciphertext = plaintext.to_vec();
         enc.apply_keystream(&mut ciphertext);
         assert_ne!(ciphertext, plaintext);
