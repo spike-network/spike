@@ -26,6 +26,7 @@ pub enum SsMethod {
     Rc4Md5,
     Aes128Cfb,
     Aes192Cfb,
+    Aes256Cfb,
     Aes128Ctr,
     Chacha20IetfPoly1305,
     XChacha20IetfPoly1305,
@@ -44,6 +45,7 @@ impl SsMethod {
             "rc4-md5" => Ok(Self::Rc4Md5),
             "aes-128-cfb" => Ok(Self::Aes128Cfb),
             "aes-192-cfb" => Ok(Self::Aes192Cfb),
+            "aes-256-cfb" => Ok(Self::Aes256Cfb),
             "aes-128-ctr" => Ok(Self::Aes128Ctr),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20IetfPoly1305),
             "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Ok(Self::XChacha20IetfPoly1305),
@@ -70,6 +72,7 @@ impl SsMethod {
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
             Self::Rc4 | Self::Rc4Md5 | Self::Aes128Cfb | Self::Aes128Ctr => 16,
             Self::Aes192Gcm | Self::Aes192Cfb => 24,
+            Self::Aes256Cfb => 32,
             Self::Aes256Gcm
             | Self::Chacha20IetfPoly1305
             | Self::XChacha20IetfPoly1305
@@ -221,6 +224,7 @@ fn stream_key(method: SsMethod, password: &str) -> Result<Vec<u8>> {
         }
         SsMethod::Aes128Cfb | SsMethod::Aes128Ctr => Ok(evp_bytes_to_key(password.as_bytes(), 16)),
         SsMethod::Aes192Cfb => Ok(evp_bytes_to_key(password.as_bytes(), 24)),
+        SsMethod::Aes256Cfb => Ok(evp_bytes_to_key(password.as_bytes(), 32)),
         _ => bail!("stream method {method:?} key not implemented"),
     }
 }
@@ -228,7 +232,7 @@ fn stream_key(method: SsMethod, password: &str) -> Result<Vec<u8>> {
 fn stream_salt_len(method: SsMethod) -> usize {
     match method {
         SsMethod::Rc4 | SsMethod::Rc4Md5 => 0,
-        SsMethod::Aes128Cfb | SsMethod::Aes192Cfb | SsMethod::Aes128Ctr => 16,
+        SsMethod::Aes128Cfb | SsMethod::Aes192Cfb | SsMethod::Aes256Cfb | SsMethod::Aes128Ctr => 16,
         _ => bail_unreachable_salt(method),
     }
 }
@@ -295,6 +299,8 @@ enum StreamCipher {
     Aes128CfbDec(CfbCipher<aes::Aes128>),
     Aes192CfbEnc(CfbCipher<aes::Aes192>),
     Aes192CfbDec(CfbCipher<aes::Aes192>),
+    Aes256CfbEnc(CfbCipher<aes::Aes256>),
+    Aes256CfbDec(CfbCipher<aes::Aes256>),
     Aes128CtrEnc(ctr::Ctr128BE<aes::Aes128>),
     Aes128CtrDec(ctr::Ctr128BE<aes::Aes128>),
 }
@@ -322,6 +328,13 @@ impl StreamCipher {
                 match direction {
                     Direction::Encrypt => Ok(Self::Aes192CfbEnc(CfbCipher::new(k, v))),
                     Direction::Decrypt => Ok(Self::Aes192CfbDec(CfbCipher::new(k, v))),
+                }
+            }
+            SsMethod::Aes256Cfb => {
+                let (k, v) = (key.to_vec(), iv.to_vec());
+                match direction {
+                    Direction::Encrypt => Ok(Self::Aes256CfbEnc(CfbCipher::new(k, v))),
+                    Direction::Decrypt => Ok(Self::Aes256CfbDec(CfbCipher::new(k, v))),
                 }
             }
             SsMethod::Aes128Ctr => {
@@ -356,6 +369,12 @@ impl StreamCipher {
                 c.apply_keystream(data, true);
             }
             Self::Aes192CfbDec(c) => {
+                c.apply_keystream(data, false);
+            }
+            Self::Aes256CfbEnc(c) => {
+                c.apply_keystream(data, true);
+            }
+            Self::Aes256CfbDec(c) => {
                 c.apply_keystream(data, false);
             }
             Self::Aes128CtrEnc(c) | Self::Aes128CtrDec(c) => {
@@ -1076,6 +1095,7 @@ impl AeadCipher {
             | SsMethod::Rc4Md5
             | SsMethod::Aes128Cfb
             | SsMethod::Aes192Cfb
+            | SsMethod::Aes256Cfb
             | SsMethod::Aes128Ctr => {
                 bail!("stream cipher method routed to AEAD path")
             }
@@ -1806,6 +1826,23 @@ mod tests {
         let mut dec =
             StreamCipher::new(SsMethod::Aes192Cfb, &key, &iv, Direction::Decrypt).unwrap();
         let plaintext = b"cfb192 roundtrip payload";
+        let mut ciphertext = plaintext.to_vec();
+        enc.apply_keystream(&mut ciphertext);
+        assert_ne!(ciphertext, plaintext);
+        let mut round = ciphertext.clone();
+        dec.apply_keystream(&mut round);
+        assert_eq!(round, plaintext);
+    }
+
+    #[test]
+    fn cfb256_cipher_roundtrip() {
+        let key = evp_bytes_to_key(b"password", 32);
+        let iv = vec![5u8; 16];
+        let mut enc =
+            StreamCipher::new(SsMethod::Aes256Cfb, &key, &iv, Direction::Encrypt).unwrap();
+        let mut dec =
+            StreamCipher::new(SsMethod::Aes256Cfb, &key, &iv, Direction::Decrypt).unwrap();
+        let plaintext = b"cfb256 roundtrip payload";
         let mut ciphertext = plaintext.to_vec();
         enc.apply_keystream(&mut ciphertext);
         assert_ne!(ciphertext, plaintext);
