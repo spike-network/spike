@@ -20,6 +20,7 @@ const LEN_SIZE: usize = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SsMethod {
     Aes128Gcm,
+    Aes192Gcm,
     Aes256Gcm,
     Chacha20IetfPoly1305,
     XChacha20IetfPoly1305,
@@ -32,6 +33,7 @@ impl SsMethod {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "aes-128-gcm" => Ok(Self::Aes128Gcm),
+            "aes-192-gcm" => Ok(Self::Aes192Gcm),
             "aes-256-gcm" => Ok(Self::Aes256Gcm),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20IetfPoly1305),
             "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Ok(Self::XChacha20IetfPoly1305),
@@ -52,6 +54,7 @@ impl SsMethod {
     pub fn key_len(self) -> usize {
         match self {
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
+            Self::Aes192Gcm => 24,
             Self::Aes256Gcm
             | Self::Chacha20IetfPoly1305
             | Self::XChacha20IetfPoly1305
@@ -646,6 +649,10 @@ impl AsyncWrite for SsStream {
 #[allow(clippy::large_enum_variant)] // cipher struct sizes differ per AEAD impl
 enum AeadCipher {
     Aes128(aes_gcm::Aes128Gcm, u64),
+    Aes192(
+        aes_gcm::AesGcm<aes::Aes192, aes_gcm::aead::generic_array::typenum::U12>,
+        u64,
+    ),
     Aes256(aes_gcm::Aes256Gcm, u64),
     ChaCha(chacha20poly1305::ChaCha20Poly1305, u64),
     XChaCha(chacha20poly1305::XChaCha20Poly1305, u64),
@@ -658,6 +665,11 @@ impl AeadCipher {
             SsMethod::Aes128Gcm | SsMethod::Blake3Aes128Gcm => Ok(Self::Aes128(
                 aes_gcm::Aes128Gcm::new_from_slice(key)
                     .map_err(|e| anyhow::anyhow!("aes-128 key: {e}"))?,
+                0,
+            )),
+            SsMethod::Aes192Gcm => Ok(Self::Aes192(
+                aes_gcm::AesGcm::<aes::Aes192, _>::new_from_slice(key)
+                    .map_err(|e| anyhow::anyhow!("aes-192 key: {e}"))?,
                 0,
             )),
             SsMethod::Aes256Gcm | SsMethod::Blake3Aes256Gcm => Ok(Self::Aes256(
@@ -680,7 +692,11 @@ impl AeadCipher {
 
     fn next_nonce(&mut self) -> u64 {
         match self {
-            Self::Aes128(_, n) | Self::Aes256(_, n) | Self::ChaCha(_, n) | Self::XChaCha(_, n) => {
+            Self::Aes128(_, n)
+            | Self::Aes192(_, n)
+            | Self::Aes256(_, n)
+            | Self::ChaCha(_, n)
+            | Self::XChaCha(_, n) => {
                 let cur = *n;
                 *n += 1;
                 cur
@@ -693,6 +709,9 @@ impl AeadCipher {
         let nonce = nonce_bytes(counter);
         match self {
             Self::Aes128(c, _) => c
+                .encrypt(aes_gcm::Nonce::from_slice(&nonce), plaintext)
+                .map_err(|_| anyhow::anyhow!("encrypt failed")),
+            Self::Aes192(c, _) => c
                 .encrypt(aes_gcm::Nonce::from_slice(&nonce), plaintext)
                 .map_err(|_| anyhow::anyhow!("encrypt failed")),
             Self::Aes256(c, _) => c
@@ -715,6 +734,9 @@ impl AeadCipher {
         let nonce = nonce_bytes(counter);
         match self {
             Self::Aes128(c, _) => c
+                .decrypt(aes_gcm::Nonce::from_slice(&nonce), ciphertext)
+                .map_err(|_| anyhow::anyhow!("decrypt failed")),
+            Self::Aes192(c, _) => c
                 .decrypt(aes_gcm::Nonce::from_slice(&nonce), ciphertext)
                 .map_err(|_| anyhow::anyhow!("decrypt failed")),
             Self::Aes256(c, _) => c
@@ -741,6 +763,9 @@ impl AeadCipher {
             Self::Aes128(c, _) => {
                 c.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", frame)
             }
+            Self::Aes192(c, _) => {
+                c.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", frame)
+            }
             Self::Aes256(c, _) => {
                 c.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", frame)
             }
@@ -764,6 +789,9 @@ impl AeadCipher {
         let tag = GenericArray::from_slice(tag);
         let result = match self {
             Self::Aes128(c, _) => {
+                c.decrypt_in_place_detached(aes_gcm::Nonce::from_slice(&nonce), b"", body, tag)
+            }
+            Self::Aes192(c, _) => {
                 c.decrypt_in_place_detached(aes_gcm::Nonce::from_slice(&nonce), b"", body, tag)
             }
             Self::Aes256(c, _) => {
@@ -792,6 +820,9 @@ impl AeadCipher {
         let nonce = nonce_bytes(counter);
         let result = match self {
             Self::Aes128(c, _) => {
+                c.encrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", buffer)
+            }
+            Self::Aes192(c, _) => {
                 c.encrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", buffer)
             }
             Self::Aes256(c, _) => {
