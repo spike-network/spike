@@ -164,16 +164,17 @@ struct SpikeProcess {
 }
 
 impl SpikeProcess {
-    async fn start(server_port: u16, mode: &str) -> Self {
+    async fn start(server_port: u16, mode: &str, reuse: bool) -> Self {
         let http_port = reserve_tcp_port();
         let socks_port = reserve_tcp_port();
         let profile =
             std::env::temp_dir().join(format!("spike-snell-v6-{}-{mode}.conf", std::process::id()));
+        let reuse_param = if reuse { ", reuse=true" } else { "" };
         std::fs::write(
             &profile,
             format!(
                 "[General]\nloglevel = debug\n\
-                 [Proxy]\nV6 = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=6, mode={mode}\n\
+                 [Proxy]\nV6 = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=6, mode={mode}{reuse_param}\n\
                  [Rule]\nFINAL,V6\n"
             ),
         )
@@ -321,9 +322,13 @@ async fn snell_v6_three_modes_interoperate() {
             };
         let server = SnellServer::start(mode, port);
         server.wait_ready(port).await;
-        let spike = SpikeProcess::start(port, mode).await;
+        let spike = SpikeProcess::start(port, mode, false).await;
         echo_round_trip(spike.http_port, echo_port).await;
         udp_round_trip(spike.socks_port).await;
+        // reuse=true: two sequential TCP echoes share one session.
+        let spike_reuse = SpikeProcess::start(port, mode, true).await;
+        echo_round_trip(spike_reuse.http_port, echo_port).await;
+        echo_round_trip(spike_reuse.http_port, echo_port).await;
     }
 
     echo_task.abort();

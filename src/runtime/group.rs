@@ -833,6 +833,7 @@ impl PolicyEngine {
                 .await;
         }
         crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
         Ok((group, member))
     }
 
@@ -857,6 +858,7 @@ impl PolicyEngine {
                 .await;
         }
         crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
         Ok(group)
     }
 
@@ -1409,6 +1411,7 @@ impl PolicyEngine {
                 "{:p}:",
                 self
             ));
+            crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
         }
     }
 
@@ -2266,6 +2269,7 @@ impl PolicyEngine {
                 target_port,
                 self.dial_opts,
                 dial_context.target_addresses,
+                &format!("{:p}:", self),
             )
             .await,
             policy,
@@ -3187,6 +3191,7 @@ impl PolicyEngine {
                 "{:p}:",
                 self
             ));
+            crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
         }
     }
 

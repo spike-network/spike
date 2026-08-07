@@ -14,6 +14,7 @@ pub(crate) mod client;
 pub(crate) mod crypto;
 pub(crate) mod profile;
 pub(crate) mod record;
+pub(crate) mod reuse;
 
 pub(crate) const HEADER_VERSION: u8 = 0x04;
 /// Plain header: version(1) + reserved(2) + padding_len(2) + payload_len(2).
@@ -37,7 +38,8 @@ pub(crate) const ADDR_TYPE_IPV4: u8 = 0x04;
 pub(crate) const ADDR_TYPE_IPV6: u8 = 0x06;
 
 /// Transport mode (`mode=`), v6 only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Mode {
     Default,
     Unshaped,

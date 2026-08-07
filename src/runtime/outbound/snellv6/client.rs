@@ -38,7 +38,13 @@ impl SnellV6Client {
         }
     }
 
-    fn encode_request(&self, command: u8, host: &str, port: u16, out: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn encode_request(
+        &self,
+        command: u8,
+        host: &str,
+        port: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         if host.len() > 255 {
             bail!("snell v6 host too long");
         }
@@ -123,7 +129,7 @@ impl SnellV6Client {
 
     /// Write the first record (handshake) over a fresh socket, returning the
     /// record writer for subsequent traffic.
-    async fn write_first_record_on(
+    pub(crate) async fn write_first_record_on(
         &self,
         write: tokio::io::WriteHalf<AnyStream>,
         payload: &[u8],
@@ -517,7 +523,7 @@ impl AsyncWrite for V6Conn {
     }
 }
 
-async fn build_tcp_reader(
+pub(crate) async fn build_tcp_reader(
     read: tokio::io::ReadHalf<AnyStream>,
     client: &SnellV6Client,
 ) -> Result<Reader> {
@@ -538,7 +544,7 @@ async fn build_tcp_reader(
     }
 }
 
-fn parse_reply(record: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+pub(crate) fn parse_reply(record: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
     let Some(mut record) = record else {
         return Ok(None);
     };
@@ -876,5 +882,128 @@ mod tests {
         // Ranges from the reference implementation.
         assert!((0x18..=0xa0).contains(&a.pad_min));
         assert!(a.chunk_initial >= 0x60 && a.chunk_initial <= 0x05b4);
+    }
+
+    /// Serve a reuse-capable v6 session: multiple sequential logical
+    /// connections on one TCP stream. Returns the logical-connection count.
+    async fn serve_reuse_session(stream: AnyStream, psk: &[u8], mode: Mode) -> Result<u32> {
+        let profile = (mode == Mode::Default).then(|| new_profile(psk));
+        let (read, write) = tokio::io::split(stream);
+        let mut reader = match mode {
+            Mode::UnsafeRaw => Reader::Raw(RawReader::new(read)),
+            Mode::Unshaped => {
+                let mut salt = [0u8; SALT_LEN];
+                let mut read = read;
+                read.read_exact(&mut salt).await?;
+                let key = derive_key(psk, &salt)?;
+                Reader::Unshaped(UnshapedReader::new(read, key))
+            }
+            Mode::Default => Reader::Shaped(ShapedReader::new(read, psk, profile.unwrap())),
+        };
+        let mut writer = match mode {
+            Mode::UnsafeRaw => Writer::Raw(RawWriter::new(write)),
+            Mode::Unshaped => {
+                let salt = random_salt();
+                let key = derive_key(psk, &salt)?;
+                let mut write = write;
+                write.write_all(&salt).await?;
+                Writer::Unshaped(UnshapedWriter::with_aead(write, V6Aead::new(&key)))
+            }
+            Mode::Default => {
+                let salt = random_salt();
+                let key = derive_key(psk, &salt)?;
+                Writer::Shaped(ShapedWriter::new(write, new_profile(psk), salt, key))
+            }
+        };
+        let mut connections = 0u32;
+        loop {
+            if connections >= 2 {
+                return Ok(connections);
+            }
+            let request = match reader.read_record().await? {
+                Some(record) if !record.is_empty() => record,
+                _ => break,
+            };
+            assert_eq!(request[0], REQUEST_VERSION);
+            assert_eq!(request[1], CMD_CONNECT_V2);
+            connections += 1;
+            match &mut writer {
+                Writer::Shaped(w) => w.write_bytes(&[REPLY_TUNNEL]).await?,
+                Writer::Unshaped(w) => w.write_bytes(&[REPLY_TUNNEL]).await?,
+                Writer::Raw(w) => w.write_bytes(&[REPLY_TUNNEL]).await?,
+            }
+            loop {
+                match reader.read_record().await? {
+                    Some(record) if record.is_empty() => break,
+                    Some(record) => writer.write_bytes(&record).await?,
+                    None => return Ok(connections),
+                }
+            }
+            match &mut writer {
+                Writer::Shaped(w) => w.write_zero_chunk().await?,
+                Writer::Unshaped(w) => w.write_zero_chunk().await?,
+                Writer::Raw(w) => w.write_zero_chunk().await?,
+            }
+        }
+        Ok(connections)
+    }
+
+    #[tokio::test]
+    async fn reuse_reuses_one_tcp_for_two_logical_connections() {
+        let mode = Mode::Default;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode)
+                .await
+                .unwrap()
+        });
+        let conn1 = crate::runtime::outbound::snellv6::reuse::V6ReuseConn::dial(
+            AnyStream::new(a),
+            client.clone(),
+            "test-scope",
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        let payload: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+        let mut conn1 = conn1;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        conn1.write_all(&payload).await.unwrap();
+        let mut got = vec![0u8; 512];
+        conn1.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+        conn1.shutdown().await.unwrap();
+        let mut tail = Vec::new();
+        let _ = conn1.read_to_end(&mut tail).await;
+        drop(conn1);
+
+        let (a2, _b2) = tokio::io::duplex(1 << 20);
+        let mut conn2 = crate::runtime::outbound::snellv6::reuse::V6ReuseConn::dial(
+            AnyStream::new(a2),
+            client,
+            "test-scope",
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        conn2.write_all(&payload).await.unwrap();
+        let mut got2 = vec![0u8; 512];
+        conn2.read_exact(&mut got2).await.unwrap();
+        assert_eq!(got2, payload);
+        conn2.shutdown().await.unwrap();
+        let _ = conn2.read_to_end(&mut tail).await;
+
+        let connections = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("server timeout")
+            .unwrap();
+        assert!(
+            connections >= 2,
+            "expected >= 2 logical connections on one TCP, got {connections}"
+        );
+        crate::runtime::outbound::snellv6::reuse::clear_scope("test-scope");
     }
 }

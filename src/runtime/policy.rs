@@ -1019,6 +1019,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                         psk,
                         user_key,
                         mode,
+                        reuse: param_bool_strict(p, "reuse")?.unwrap_or(false),
                     })
                 }
                 _ => {

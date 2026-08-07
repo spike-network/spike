@@ -426,6 +426,7 @@ pub enum Outbound {
         psk: String,
         user_key: String,
         mode: snellv6::Mode,
+        reuse: bool,
     },
     AnyTls {
         server: String,
@@ -638,6 +639,7 @@ pub async fn dial_with_transport(
     target_port: u16,
     opts: DialOptions,
     resolved: ResolvedAddresses,
+    reuse_scope: &str,
 ) -> Result<AnyStream> {
     match outbound {
         Outbound::Reject => bail!("rejected by policy"),
@@ -842,6 +844,7 @@ pub async fn dial_with_transport(
             psk,
             user_key,
             mode,
+            reuse,
         } => {
             let client = snellv6::client::SnellV6Client::new(
                 psk.as_bytes().to_vec(),
@@ -855,6 +858,17 @@ pub async fn dial_with_transport(
                     .map(AnyStream::new)
                     .with_context(|| format!("snell v6 connect {server}:{port}"))?,
             };
+            if *reuse {
+                return snellv6::reuse::V6ReuseConn::dial(
+                    stream,
+                    client,
+                    reuse_scope,
+                    target_host,
+                    target_port,
+                )
+                .await
+                .with_context(|| format!("snell v6 reuse dial {server}:{port}"));
+            }
             let conn = client
                 .dial_tcp(stream, target_host, target_port)
                 .await
@@ -1574,6 +1588,7 @@ mod parse_tests {
             443,
             DialOptions::default(),
             ResolvedAddresses::Unresolved,
+            "test-scope",
         );
         let inspect = async move {
             let mut record = [0u8; 3];
