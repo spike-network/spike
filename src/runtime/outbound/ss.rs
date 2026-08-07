@@ -31,6 +31,7 @@ pub enum SsMethod {
     Aes192Ctr,
     Aes256Ctr,
     Salsa20,
+    Chacha20,
     Chacha20IetfPoly1305,
     XChacha20IetfPoly1305,
     Blake3Aes128Gcm,
@@ -53,6 +54,7 @@ impl SsMethod {
             "aes-192-ctr" => Ok(Self::Aes192Ctr),
             "aes-256-ctr" => Ok(Self::Aes256Ctr),
             "salsa20" => Ok(Self::Salsa20),
+            "chacha20" => Ok(Self::Chacha20),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20IetfPoly1305),
             "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Ok(Self::XChacha20IetfPoly1305),
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
@@ -78,7 +80,7 @@ impl SsMethod {
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
             Self::Rc4 | Self::Rc4Md5 | Self::Aes128Cfb | Self::Aes128Ctr => 16,
             Self::Aes192Gcm | Self::Aes192Cfb | Self::Aes192Ctr => 24,
-            Self::Aes256Cfb | Self::Aes256Ctr | Self::Salsa20 => 32,
+            Self::Aes256Cfb | Self::Aes256Ctr | Self::Salsa20 | Self::Chacha20 => 32,
             Self::Aes256Gcm
             | Self::Chacha20IetfPoly1305
             | Self::XChacha20IetfPoly1305
@@ -323,6 +325,8 @@ enum StreamCipher {
     Aes256CtrDec(ctr::Ctr128BE<aes::Aes256>),
     Salsa20Enc(salsa20::Salsa20),
     Salsa20Dec(salsa20::Salsa20),
+    Chacha20Enc(chacha20::ChaCha20Legacy),
+    Chacha20Dec(chacha20::ChaCha20Legacy),
 }
 
 impl StreamCipher {
@@ -401,6 +405,18 @@ impl StreamCipher {
                     Direction::Decrypt => Ok(Self::Salsa20Dec(salsa20::Salsa20::new(k, v))),
                 }
             }
+            SsMethod::Chacha20 => {
+                use cipher::KeyIvInit;
+                let (k, v) = (GenericArray::from_slice(key), GenericArray::from_slice(iv));
+                match direction {
+                    Direction::Encrypt => {
+                        Ok(Self::Chacha20Enc(chacha20::ChaCha20Legacy::new(k, v)))
+                    }
+                    Direction::Decrypt => {
+                        Ok(Self::Chacha20Dec(chacha20::ChaCha20Legacy::new(k, v)))
+                    }
+                }
+            }
             _ => bail!("not a stream method"),
         }
     }
@@ -439,6 +455,9 @@ impl StreamCipher {
                 c.apply_keystream(data);
             }
             Self::Salsa20Enc(c) | Self::Salsa20Dec(c) => {
+                c.apply_keystream(data);
+            }
+            Self::Chacha20Enc(c) | Self::Chacha20Dec(c) => {
                 c.apply_keystream(data);
             }
         }
@@ -1160,7 +1179,8 @@ impl AeadCipher {
             | SsMethod::Aes128Ctr
             | SsMethod::Aes192Ctr
             | SsMethod::Aes256Ctr
-            | SsMethod::Salsa20 => {
+            | SsMethod::Salsa20
+            | SsMethod::Chacha20 => {
                 bail!("stream cipher method routed to AEAD path")
             }
         }
@@ -1907,6 +1927,21 @@ mod tests {
         let mut dec =
             StreamCipher::new(SsMethod::Aes192Ctr, &key, &iv, Direction::Decrypt).unwrap();
         let plaintext = b"ctr192 roundtrip payload";
+        let mut ciphertext = plaintext.to_vec();
+        enc.apply_keystream(&mut ciphertext);
+        assert_ne!(ciphertext, plaintext);
+        let mut round = ciphertext.clone();
+        dec.apply_keystream(&mut round);
+        assert_eq!(round, plaintext);
+    }
+
+    #[test]
+    fn chacha20_cipher_roundtrip() {
+        let key = evp_bytes_to_key(b"password", 32);
+        let iv = vec![4u8; 8];
+        let mut enc = StreamCipher::new(SsMethod::Chacha20, &key, &iv, Direction::Encrypt).unwrap();
+        let mut dec = StreamCipher::new(SsMethod::Chacha20, &key, &iv, Direction::Decrypt).unwrap();
+        let plaintext = b"chacha20 roundtrip payload";
         let mut ciphertext = plaintext.to_vec();
         enc.apply_keystream(&mut ciphertext);
         assert_ne!(ciphertext, plaintext);
