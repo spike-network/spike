@@ -883,8 +883,13 @@ impl PolicyEngine {
             } else {
                 "TCP"
             };
+            // Re-resolve against the host actually used at dial time.
+            // `snap.host` may carry display-only annotations (e.g. MTProto
+            // `(Telegram DC n …)` labels); host-sensitive decisions (smart
+            // site affinity, load-balance sticky/hash) must be re-evaluated
+            // with the same key the dial used, or retests diverge spuriously.
             let explanation = self
-                .explain_policy(&snap.entry_policy, &snap.host, protocol)
+                .explain_policy(&snap.entry_policy, &snap.dial_host, protocol)
                 .await;
             let new_chain = if explanation.policy_chain.is_empty() {
                 continue;
@@ -4646,6 +4651,62 @@ Bar = select, A, B
         assert!(
             !bar_conn.kill_requested(),
             "Bar→A tunnel must survive when only Foo changes"
+        );
+    }
+
+    #[tokio::test]
+    async fn retest_resolves_with_dial_host_not_display_label() {
+        // MTProto connections log an annotated display host (`… (Telegram DC n
+        // …)`); a retest must re-resolve against the bare dial host, otherwise
+        // host-sensitive groups (load-balance sticky/hash, smart site affinity)
+        // would look up a different key and flip the decision.
+        use crate::runtime::stats::ConnectionLog;
+
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Neo = http, 127.0.0.1, 8081
+HK = http, 127.0.0.1, 8082
+[Proxy Group]
+Balance = load-balance, Neo, HK, persistent=true
+Other = select, Neo, HK
+"#,
+        );
+        // Seed host affinity the way the dial did: bare dial host `x` -> Neo.
+        // Also seed the annotated display label -> HK so a retest that (wrongly)
+        // re-resolves with the label would flip the exit to HK. Note the key
+        // separator is a literal backslash-zero (same as the runtime's
+        // `format!("{}\\0{}", …)`), not a NUL byte.
+        {
+            let mut state = engine.state.write().await;
+            state.sticky.insert("Balance\\0x".into(), "Neo".into());
+            state.sticky.insert(
+                "Balance\\0[x]:443 (telegram dc 1 static)".into(),
+                "HK".into(),
+            );
+        }
+        let conn_log = ConnectionLog::new(16);
+        engine.attach_connection_log(Arc::clone(&conn_log));
+        let conn = conn_log
+            .start(
+                "127.0.0.1:1".into(),
+                "[x]:443 (Telegram DC 1 Static)".into(),
+                443,
+                "Balance".into(),
+                "mtproto",
+            )
+            .await;
+        conn_log.set_dial_host(conn.id(), "x".into()).await;
+        conn_log
+            .set_resolved_route(conn.id(), "Neo".into(), "Balance -> Neo".into())
+            .await;
+
+        // Unrelated decision change triggers the retest.
+        engine.select_member("Other", "HK").await.unwrap();
+
+        assert!(
+            !conn.kill_requested(),
+            "retest must re-resolve with the dial host (x -> Neo), not the display label"
         );
     }
 

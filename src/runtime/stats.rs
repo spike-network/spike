@@ -292,6 +292,9 @@ struct LiveConn {
     id: u64,
     peer: String,
     host: String,
+    /// Host used for dial-time policy resolution. Differs from `host` when the
+    /// display label carries annotations (e.g. MTProto `(Telegram DC n …)`).
+    dial_host: String,
     port: u16,
     /// Rule-matched entry policy (group or leaf) at connection start.
     policy: String,
@@ -312,6 +315,8 @@ struct LiveConn {
 pub(crate) struct LiveRouteSnapshot {
     pub id: u64,
     pub host: String,
+    /// Dial-time target host used for policy re-resolution (see [`LiveConn`]).
+    pub dial_host: String,
     #[allow(dead_code)] // reserved for future host:port retests
     pub port: u16,
     pub entry_policy: String,
@@ -429,6 +434,7 @@ impl ConnectionLog {
                 id,
                 peer: peer.clone(),
                 host: host.clone(),
+                dial_host: host.clone(),
                 port,
                 policy: policy.clone(),
                 resolved_leaf: String::new(),
@@ -559,6 +565,15 @@ impl ConnectionLog {
         }
     }
 
+    /// Record the host the connection actually dialed against, used by policy
+    /// retests so display-only host annotations never skew re-resolution.
+    pub(crate) async fn set_dial_host(&self, id: u64, dial_host: String) {
+        let mut state = self.state.write().await;
+        if let Some(connection) = state.live.get_mut(&id) {
+            connection.dial_host = dial_host;
+        }
+    }
+
     /// Live connections that have completed dial (have a resolved leaf).
     pub(crate) async fn live_route_snapshots(&self) -> Vec<LiveRouteSnapshot> {
         let state = self.state.read().await;
@@ -569,6 +584,7 @@ impl ConnectionLog {
             .map(|connection| LiveRouteSnapshot {
                 id: connection.id,
                 host: connection.host.clone(),
+                dial_host: connection.dial_host.clone(),
                 port: connection.port,
                 entry_policy: connection.policy.clone(),
                 resolved_leaf: connection.resolved_leaf.clone(),

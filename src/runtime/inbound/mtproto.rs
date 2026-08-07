@@ -1216,6 +1216,9 @@ pub async fn handle_connection(
         .await;
     let cid = connection.id();
     activity.bind(cid, connection.activity_marker());
+    // The display `host` carries an annotated label (`… (Telegram DC n …)`);
+    // retests must re-resolve with the bare dial host instead.
+    conn_log.set_dial_host(cid, host.clone()).await;
     inbound::record_data_plane_route(cid, &engine, &route, &target_label).await;
 
     info!(
