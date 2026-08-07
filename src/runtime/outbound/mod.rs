@@ -11,6 +11,7 @@ pub(crate) mod quinn_datagram;
 mod salamander;
 mod simple_obfs;
 pub(crate) mod snell;
+pub mod snellv6;
 pub(crate) mod ss;
 pub(crate) mod trojan;
 pub(crate) mod tuic;
@@ -419,6 +420,13 @@ pub enum Outbound {
         obfs_host: Option<String>,
         obfs_uri: Option<String>,
     },
+    SnellV6 {
+        server: String,
+        port: u16,
+        psk: String,
+        user_key: String,
+        mode: snellv6::Mode,
+    },
     AnyTls {
         server: String,
         port: u16,
@@ -499,6 +507,7 @@ impl Outbound {
             Self::Shadowsocks { .. } => "shadowsocks",
             Self::Trojan { .. } => "trojan",
             Self::Snell { .. } => "snell",
+            Self::SnellV6 { .. } => "snell-v6",
             Self::AnyTls { .. } => "anytls",
             Self::Hysteria2 { .. } => "hysteria2",
             Self::Tuic { .. } => "tuic",
@@ -516,6 +525,7 @@ impl Outbound {
             | Outbound::Shadowsocks { server, port, .. }
             | Outbound::Trojan { server, port, .. }
             | Outbound::Snell { server, port, .. }
+            | Outbound::SnellV6 { server, port, .. }
             | Outbound::AnyTls { server, port, .. }
             | Outbound::Vmess { server, port, .. }
             | Outbound::H2Connect { server, port, .. } => Some((server.as_str(), *port)),
@@ -541,6 +551,7 @@ impl Outbound {
             Self::Socks5 { udp_relay, .. } | Self::Shadowsocks { udp_relay, .. } => *udp_relay,
             Self::Trojan { .. }
             | Self::Snell { .. }
+            | Self::SnellV6 { .. }
             | Self::Vmess { .. }
             | Self::Hysteria2 { .. }
             | Self::Tuic { .. } => true,
@@ -824,6 +835,31 @@ pub async fn dial_with_transport(
                 )
                 .await
             }
+        }
+        Outbound::SnellV6 {
+            server,
+            port,
+            psk,
+            user_key,
+            mode,
+        } => {
+            let client = snellv6::client::SnellV6Client::new(
+                psk.as_bytes().to_vec(),
+                user_key.as_bytes().to_vec(),
+                *mode,
+            );
+            let stream = match transport {
+                Some(t) => AnyStream::new(t),
+                None => crate::runtime::outbound::tcp_connect(server, *port, opts)
+                    .await
+                    .map(AnyStream::new)
+                    .with_context(|| format!("snell v6 connect {server}:{port}"))?,
+            };
+            let conn = client
+                .dial_tcp(stream, target_host, target_port)
+                .await
+                .with_context(|| format!("snell v6 dial {server}:{port}"))?;
+            Ok(AnyStream::new(conn))
         }
         Outbound::AnyTls {
             server,

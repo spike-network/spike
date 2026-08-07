@@ -1,0 +1,939 @@
+//! v6 TCP/UDP client: request encoding, handshake, and stream conns.
+
+use super::crypto::{V6Aead, derive_key};
+use super::profile::{Profile, new_profile};
+use super::record::{
+    RawReader, RawWriter, Reader, ShapedReader, ShapedWriter, UnshapedReader, UnshapedWriter,
+    Writer,
+};
+use super::{
+    ADDR_TYPE_IPV4, ADDR_TYPE_IPV6, AEAD_TAG_LEN, CMD_CONNECT_V2, CMD_UDP, HEADER_CIPHER_LEN,
+    HEADER_PLAIN_LEN, MAX_PAYLOAD, Mode, REPLY_ERROR, REPLY_PONG, REPLY_TUNNEL, REQUEST_VERSION,
+    SALT_LEN, UDP_CMD_FORWARD,
+};
+use crate::runtime::outbound::AnyStream;
+use anyhow::{Result, bail};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, split};
+
+#[derive(Clone)]
+pub(crate) struct SnellV6Client {
+    pub(crate) psk: Vec<u8>,
+    pub(crate) user_key: Vec<u8>,
+    pub(crate) mode: Mode,
+    pub(crate) profile: Option<Profile>,
+}
+
+impl SnellV6Client {
+    pub(crate) fn new(psk: Vec<u8>, user_key: Vec<u8>, mode: Mode) -> Self {
+        let profile = (mode == Mode::Default).then(|| new_profile(&psk));
+        Self {
+            psk,
+            user_key,
+            mode,
+            profile,
+        }
+    }
+
+    fn encode_request(&self, command: u8, host: &str, port: u16, out: &mut Vec<u8>) -> Result<()> {
+        if host.len() > 255 {
+            bail!("snell v6 host too long");
+        }
+        if self.user_key.len() > 255 {
+            bail!("snell v6 client id too long");
+        }
+        out.push(REQUEST_VERSION);
+        out.push(command);
+        out.push(self.user_key.len() as u8);
+        out.extend_from_slice(&self.user_key);
+        if command == CMD_CONNECT_V2 {
+            out.push(host.len() as u8);
+            out.extend_from_slice(host.as_bytes());
+            out.extend_from_slice(&port.to_be_bytes());
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // wired with UDP relay
+    fn udp_request_addr(&self, host: &str, port: u16, out: &mut Vec<u8>) -> Result<()> {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            out.push(0x00);
+            match ip {
+                std::net::IpAddr::V4(v4) => {
+                    out.push(ADDR_TYPE_IPV4);
+                    out.extend_from_slice(&v4.octets());
+                }
+                std::net::IpAddr::V6(v6) => {
+                    out.push(ADDR_TYPE_IPV6);
+                    out.extend_from_slice(&v6.octets());
+                }
+            }
+            out.extend_from_slice(&port.to_be_bytes());
+            return Ok(());
+        }
+        if host.is_empty() || host.len() > 255 {
+            bail!("snell v6 invalid udp host");
+        }
+        out.push(host.len() as u8);
+        out.extend_from_slice(host.as_bytes());
+        out.extend_from_slice(&port.to_be_bytes());
+        Ok(())
+    }
+
+    /// Dial a TCP tunnel: write the CONNECT request immediately, lazily read
+    /// the reply on first poll_read.
+    pub(crate) async fn dial_tcp(
+        &self,
+        stream: AnyStream,
+        host: &str,
+        port: u16,
+    ) -> Result<V6Conn> {
+        let (read, write) = split(stream);
+        let mut request = Vec::with_capacity(host.len() + 8);
+        self.encode_request(CMD_CONNECT_V2, host, port, &mut request)?;
+        Ok(V6Conn {
+            client: self.clone(),
+            reader: V6ReaderState::Pending(read),
+            writer: V6WriterState::Pending {
+                write,
+                request,
+                client: self.clone(),
+            },
+            reader_future: None,
+            writer_future: None,
+            steady_future: None,
+            pending: Vec::new(),
+            pending_pos: 0,
+            read_eof: false,
+        })
+    }
+
+    /// Dial a UDP-associate session.
+    #[allow(dead_code)] // wired with UDP relay
+    pub(crate) async fn dial_udp(&self, stream: AnyStream) -> Result<V6UdpConn> {
+        let (read, write) = split(stream);
+        let mut request = Vec::with_capacity(4);
+        self.encode_request(CMD_UDP, "", 0, &mut request)?;
+        Ok(V6UdpConn {
+            reader: V6ReaderState::Pending(read),
+            writer: V6WriterState::Pending {
+                write,
+                request,
+                client: self.clone(),
+            },
+            reader_future: None,
+            writer_future: None,
+        })
+    }
+
+    /// Write the first record (handshake) over a fresh socket, returning the
+    /// record writer for subsequent traffic.
+    async fn write_first_record_on(
+        &self,
+        write: tokio::io::WriteHalf<AnyStream>,
+        payload: &[u8],
+    ) -> Result<Writer> {
+        let first_len = payload.len().min(MAX_PAYLOAD);
+        let first = &payload[..first_len];
+        let rest = payload[first_len..].to_vec();
+        let writer = match self.mode {
+            Mode::UnsafeRaw => {
+                let mut writer = RawWriter::new(write);
+                if first.len() > MAX_PAYLOAD {
+                    writer.write_bytes(first).await?;
+                } else {
+                    let mut header = [0u8; HEADER_PLAIN_LEN];
+                    super::put_header(&mut header, 0, first.len());
+                    let mut out = Vec::with_capacity(HEADER_PLAIN_LEN + first.len());
+                    out.extend_from_slice(&header);
+                    out.extend_from_slice(first);
+                    writer.write_all_raw(&out).await?;
+                }
+                Writer::Raw(writer)
+            }
+            Mode::Unshaped => {
+                let salt = random_salt();
+                let key = derive_key(&self.psk, &salt)?;
+                let mut aead = V6Aead::new(&key);
+                let record_count = if first.is_empty() {
+                    1
+                } else {
+                    first.len().div_ceil(MAX_PAYLOAD)
+                };
+                let payload_cipher_len = first.len() + record_count * AEAD_TAG_LEN;
+                let mut out = Vec::with_capacity(
+                    SALT_LEN + record_count * HEADER_CIPHER_LEN + payload_cipher_len,
+                );
+                out.extend_from_slice(&salt);
+                let mut remaining = first;
+                loop {
+                    let record_len = remaining.len().min(MAX_PAYLOAD);
+                    let mut plain = [0u8; HEADER_PLAIN_LEN];
+                    super::put_header(&mut plain, 0, record_len);
+                    let mut sealed = plain.to_vec();
+                    aead.seal_in_place(&mut sealed, &[])?;
+                    out.extend_from_slice(&sealed);
+                    if record_len > 0 {
+                        let mut chunk = remaining[..record_len].to_vec();
+                        aead.seal_in_place(&mut chunk, &[])?;
+                        out.extend_from_slice(&chunk);
+                        remaining = &remaining[record_len..];
+                        if !remaining.is_empty() {
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let mut write = write;
+                write.write_all(&out).await?;
+                Writer::Unshaped(UnshapedWriter::with_aead(write, aead))
+            }
+            Mode::Default => {
+                let salt = random_salt();
+                let key = derive_key(&self.psk, &salt)?;
+                let profile = self.profile.clone().unwrap();
+                let mut writer = ShapedWriter::new(write, profile, salt, key);
+                if first.is_empty() {
+                    writer.write_zero_chunk().await?;
+                } else {
+                    writer.write_bytes(first).await?;
+                }
+                Writer::Shaped(writer)
+            }
+        };
+        if !rest.is_empty() {
+            let mut writer = writer;
+            writer.write_bytes(&rest).await?;
+            return Ok(writer);
+        }
+        Ok(writer)
+    }
+}
+
+fn random_salt() -> [u8; SALT_LEN] {
+    let mut salt = [0u8; SALT_LEN];
+    getrandom::fill(&mut salt).expect("random salt");
+    salt
+}
+
+#[allow(clippy::large_enum_variant)]
+enum V6WriterState {
+    Pending {
+        write: tokio::io::WriteHalf<AnyStream>,
+        request: Vec<u8>,
+        client: SnellV6Client,
+    },
+    Ready(Writer),
+    Never,
+}
+
+impl V6WriterState {
+    fn take_pending(
+        &mut self,
+    ) -> Option<(tokio::io::WriteHalf<AnyStream>, Vec<u8>, SnellV6Client)> {
+        match std::mem::replace(self, V6WriterState::Never) {
+            V6WriterState::Pending {
+                write,
+                request,
+                client,
+            } => Some((write, request, client)),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn is_pending(&self) -> bool {
+        matches!(self, V6WriterState::Pending { .. })
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum V6ReaderState {
+    Pending(tokio::io::ReadHalf<AnyStream>),
+    Ready(Reader),
+    Never,
+}
+
+impl V6ReaderState {
+    fn take_pending(&mut self) -> Option<tokio::io::ReadHalf<AnyStream>> {
+        match std::mem::replace(self, V6ReaderState::Never) {
+            V6ReaderState::Pending(read) => Some(read),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn is_pending(&self) -> bool {
+        matches!(self, V6ReaderState::Pending(_))
+    }
+
+    fn take_ready(&mut self) -> Option<Reader> {
+        match std::mem::replace(self, V6ReaderState::Never) {
+            V6ReaderState::Ready(reader) => Some(reader),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+type ReaderFuture = BoxFuture<(V6ReaderState, io::Result<Option<Vec<u8>>>)>;
+type WriterFuture = BoxFuture<(V6WriterState, io::Result<()>)>;
+
+pub(crate) struct V6Conn {
+    client: SnellV6Client,
+    reader: V6ReaderState,
+    writer: V6WriterState,
+    reader_future: Option<ReaderFuture>,
+    writer_future: Option<WriterFuture>,
+    steady_future: Option<ReaderFuture>,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    read_eof: bool,
+}
+
+impl V6Conn {
+    fn client(&self) -> io::Result<SnellV6Client> {
+        Ok(self.client.clone())
+    }
+
+    fn start_reader(&mut self) -> io::Result<()> {
+        if self.reader_future.is_some() {
+            return Ok(());
+        }
+        let Some(read) = self.reader.take_pending() else {
+            return Ok(());
+        };
+        let client = self.client()?;
+        self.reader_future = Some(Box::pin(async move {
+            let mut reader = match build_tcp_reader(read, &client).await {
+                Ok(reader) => reader,
+                Err(e) => return (V6ReaderState::Never, Err(io::Error::other(e))),
+            };
+            let result = reader
+                .read_record()
+                .await
+                .map_err(io::Error::other)
+                .and_then(|record| parse_reply(record).map_err(io::Error::other));
+            (V6ReaderState::Ready(reader), result)
+        }));
+        Ok(())
+    }
+
+    fn start_writer(&mut self) -> io::Result<()> {
+        if self.writer_future.is_some() {
+            return Ok(());
+        }
+        let Some((write, request, client)) = self.writer.take_pending() else {
+            return Err(io::Error::other("snell v6 writer unavailable"));
+        };
+        self.writer_future = Some(Box::pin(async move {
+            let result = client.write_first_record_on(write, &request).await;
+            match result {
+                Ok(writer) => (V6WriterState::Ready(writer), Ok(())),
+                Err(e) => (V6WriterState::Never, Err(io::Error::other(e))),
+            }
+        }));
+        Ok(())
+    }
+
+    fn poll_writer_ready(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<Option<&mut Writer>>> {
+        if let Some(future) = self.writer_future.as_mut() {
+            match Pin::new(future).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready((state, result)) => {
+                    self.writer_future = None;
+                    self.writer = state;
+                    if let Err(e) = result {
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+        }
+        match &mut self.writer {
+            V6WriterState::Ready(writer) => Poll::Ready(Ok(Some(writer))),
+            V6WriterState::Pending { .. } => Poll::Ready(Ok(None)),
+            V6WriterState::Never => {
+                Poll::Ready(Err(io::Error::other("snell v6 writer state lost")))
+            }
+        }
+    }
+}
+
+impl AsyncRead for V6Conn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if self.pending_pos < self.pending.len() {
+                let n = buf.remaining().min(self.pending.len() - self.pending_pos);
+                buf.put_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
+                self.pending_pos += n;
+                return Poll::Ready(Ok(()));
+            }
+            if self.read_eof {
+                return Poll::Ready(Ok(()));
+            }
+            if self.reader_future.is_none() {
+                match &self.reader {
+                    V6ReaderState::Pending(_) => {
+                        self.start_reader()?;
+                    }
+                    V6ReaderState::Ready(_) | V6ReaderState::Never => {}
+                }
+            }
+            if let Some(future) = self.reader_future.as_mut() {
+                match Pin::new(future).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready((state, result)) => {
+                        self.reader_future = None;
+                        self.reader = state;
+                        match result {
+                            Ok(Some(record)) => {
+                                self.pending = record;
+                                self.pending_pos = 0;
+                                continue;
+                            }
+                            Ok(None) => {
+                                self.read_eof = true;
+                                return Poll::Ready(Ok(()));
+                            }
+                            Err(e) => return Poll::Ready(Err(e)),
+                        }
+                    }
+                }
+            }
+            // Steady-state read from the ready reader (future-cached to
+            // avoid borrowing self.reader across the poll).
+            if self.steady_future.is_none() {
+                let Some(mut reader) = self.reader.take_ready() else {
+                    return Poll::Ready(Ok(()));
+                };
+                self.steady_future = Some(Box::pin(async move {
+                    let result = reader.read_record().await.map_err(io::Error::other);
+                    (V6ReaderState::Ready(reader), result)
+                }));
+            }
+            let future = self.steady_future.as_mut().unwrap();
+            match Pin::new(future).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready((state, result)) => {
+                    self.steady_future = None;
+                    self.reader = state;
+                    match result {
+                        Ok(Some(record)) => {
+                            self.pending = record;
+                            self.pending_pos = 0;
+                        }
+                        Ok(None) => {
+                            self.read_eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for V6Conn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // First write completes the CONNECT handshake (request only); the
+        // payload then goes through the ready record writer.
+        if self.writer_future.is_none() && matches!(self.writer, V6WriterState::Pending { .. }) {
+            self.start_writer()?;
+            match self.poll_writer_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(_)) => {}
+            }
+        }
+        if let Some(writer) = match self.poll_writer_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(writer)) => writer,
+        } {
+            let payload = buf.to_vec();
+            let len = payload.len();
+            let mut future = Box::pin(writer.write_bytes(&payload));
+            match Pin::new(&mut future).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(len)),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(io::Error::other(e))),
+            }
+        } else {
+            Poll::Ready(Err(io::Error::other("snell v6 writer unavailable")))
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.poll_writer_ready(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.poll_writer_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(_)) => {}
+        }
+        let V6WriterState::Ready(writer) = &mut self.writer else {
+            return Poll::Ready(Ok(()));
+        };
+        let mut future = Box::pin(writer.write_zero_chunk());
+        match Pin::new(&mut future).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(io::Error::other(e))),
+        }
+    }
+}
+
+async fn build_tcp_reader(
+    read: tokio::io::ReadHalf<AnyStream>,
+    client: &SnellV6Client,
+) -> Result<Reader> {
+    match client.mode {
+        Mode::UnsafeRaw => Ok(Reader::Raw(RawReader::new(read))),
+        Mode::Unshaped => {
+            let mut read = read;
+            let mut salt = [0u8; SALT_LEN];
+            read.read_exact(&mut salt).await?;
+            let key = derive_key(&client.psk, &salt)?;
+            Ok(Reader::Unshaped(UnshapedReader::new(read, key)))
+        }
+        Mode::Default => Ok(Reader::Shaped(ShapedReader::new(
+            read,
+            &client.psk,
+            client.profile.clone().unwrap(),
+        ))),
+    }
+}
+
+fn parse_reply(record: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+    let Some(mut record) = record else {
+        return Ok(None);
+    };
+    if record.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let opcode = record[0];
+    record.remove(0);
+    match opcode {
+        REPLY_TUNNEL | REPLY_PONG => Ok(Some(record)),
+        REPLY_ERROR => {
+            if record.len() < 2 {
+                bail!("snell v6 truncated error reply");
+            }
+            let code = record[0];
+            let msg_len = record[1] as usize;
+            if record.len() < 2 + msg_len {
+                bail!("snell v6 truncated error message");
+            }
+            let message = String::from_utf8_lossy(&record[2..2 + msg_len]);
+            bail!("snell v6 server error {code}: {message}")
+        }
+        other => bail!("snell v6 unexpected reply {other}"),
+    }
+}
+
+// UDP -----------------------------------------------------------------------
+
+#[allow(dead_code)] // wired with UDP relay
+pub(crate) struct V6UdpConn {
+    reader: V6ReaderState,
+    writer: V6WriterState,
+    reader_future: Option<BoxFuture<(V6ReaderState, io::Result<()>)>>,
+    writer_future: Option<BoxFuture<(V6WriterState, io::Result<()>)>>,
+}
+
+#[allow(dead_code)] // wired with UDP relay
+impl V6UdpConn {
+    fn client(&self) -> io::Result<SnellV6Client> {
+        match &self.writer {
+            V6WriterState::Pending { client, .. } => Ok(client.clone()),
+            _ => Err(io::Error::other("snell v6 client unavailable")),
+        }
+    }
+
+    fn ensure_writer(&mut self) -> io::Result<()> {
+        if self.writer_future.is_some() {
+            return Ok(());
+        }
+        let Some((write, request, client)) = self.writer.take_pending() else {
+            return Ok(());
+        };
+        self.writer_future = Some(Box::pin(async move {
+            let result = client.write_first_record_on(write, &request).await;
+            match result {
+                Ok(writer) => (V6WriterState::Ready(writer), Ok(())),
+                Err(e) => (V6WriterState::Never, Err(io::Error::other(e))),
+            }
+        }));
+        Ok(())
+    }
+
+    fn ensure_reader(&mut self) -> io::Result<()> {
+        if self.reader_future.is_some() {
+            return Ok(());
+        }
+        let Some(read) = self.reader.take_pending() else {
+            return Ok(());
+        };
+        let client = self.client()?;
+        self.reader_future = Some(Box::pin(async move {
+            let mut reader = match build_udp_reader(read, &client).await {
+                Ok(reader) => reader,
+                Err(e) => return (V6ReaderState::Never, Err(io::Error::other(e))),
+            };
+            let result = reader
+                .read_record()
+                .await
+                .map_err(io::Error::other)
+                .and_then(|record| parse_reply(record).map_err(io::Error::other))
+                .map(|_| ());
+            (V6ReaderState::Ready(reader), result)
+        }));
+        Ok(())
+    }
+
+    async fn await_writer(&mut self) -> Result<()> {
+        self.ensure_writer()?;
+        if let Some(future) = self.writer_future.take() {
+            let (state, result) = future.await;
+            self.writer = state;
+            result?;
+        }
+        Ok(())
+    }
+
+    async fn await_reader(&mut self) -> Result<()> {
+        self.ensure_reader()?;
+        if let Some(future) = self.reader_future.take() {
+            let (state, result) = future.await;
+            self.reader = state;
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Send one datagram to `host:port`.
+    pub(crate) async fn send_packet(
+        &mut self,
+        host: &str,
+        port: u16,
+        data: &[u8],
+        client: &SnellV6Client,
+    ) -> Result<()> {
+        self.await_writer().await?;
+        let mut header = Vec::with_capacity(1 + host.len() + 8);
+        header.push(UDP_CMD_FORWARD);
+        client.udp_request_addr(host, port, &mut header)?;
+        let mut packet = header;
+        packet.extend_from_slice(data);
+        let V6WriterState::Ready(writer) = &mut self.writer else {
+            bail!("snell v6 writer unavailable");
+        };
+        writer.write_packet(&packet).await
+    }
+
+    /// Receive one datagram; returns (source_host, source_port, data).
+    pub(crate) async fn recv_packet(
+        &mut self,
+        _client: &SnellV6Client,
+    ) -> Result<(String, u16, Vec<u8>)> {
+        self.await_reader().await?;
+        let V6ReaderState::Ready(reader) = &mut self.reader else {
+            bail!("snell v6 reader unavailable");
+        };
+        let record = match reader.read_record().await? {
+            Some(record) => record,
+            None => bail!("snell v6 udp closed"),
+        };
+        parse_udp_response(&record)
+    }
+}
+
+#[allow(dead_code)] // wired with UDP relay
+async fn build_udp_reader(
+    read: tokio::io::ReadHalf<AnyStream>,
+    client: &SnellV6Client,
+) -> Result<Reader> {
+    match client.mode {
+        Mode::UnsafeRaw => Ok(Reader::Raw(RawReader::new(read))),
+        Mode::Unshaped => {
+            let mut read = read;
+            let mut salt = [0u8; SALT_LEN];
+            read.read_exact(&mut salt).await?;
+            let key = derive_key(&client.psk, &salt)?;
+            Ok(Reader::Unshaped(UnshapedReader::new(read, key)))
+        }
+        Mode::Default => Ok(Reader::Shaped(ShapedReader::new(
+            read,
+            &client.psk,
+            client.profile.clone().unwrap(),
+        ))),
+    }
+}
+
+#[allow(dead_code)] // wired with UDP relay
+fn parse_udp_response(record: &[u8]) -> Result<(String, u16, Vec<u8>)> {
+    if record.len() < 3 {
+        bail!("snell v6 truncated udp response");
+    }
+    let addr_type = record[0];
+    let (host, port, data_start) = match addr_type {
+        ADDR_TYPE_IPV4 => {
+            if record.len() < 7 {
+                bail!("snell v6 truncated ipv4 response");
+            }
+            let ip = std::net::Ipv4Addr::new(record[1], record[2], record[3], record[4]);
+            let port = u16::from_be_bytes([record[5], record[6]]);
+            (ip.to_string(), port, 7)
+        }
+        ADDR_TYPE_IPV6 => {
+            if record.len() < 19 {
+                bail!("snell v6 truncated ipv6 response");
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&record[1..17]);
+            let ip = std::net::Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([record[17], record[18]]);
+            (ip.to_string(), port, 19)
+        }
+        other => bail!("snell v6 unexpected udp address type {other}"),
+    };
+    Ok((host, port, record[data_start..].to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::outbound::AnyStream;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const PSK: &str = "snell-rc-test-psk";
+
+    /// Serve one v6 session in a background task: read the CONNECT request
+    /// (mode-dependent), reply tunnel, then echo data both ways.
+    async fn serve_session(stream: AnyStream, psk: &[u8], mode: Mode) -> Result<()> {
+        let profile = (mode == Mode::Default).then(|| new_profile(psk));
+        let (read, mut write) = tokio::io::split(stream);
+        let mut reader = match mode {
+            Mode::UnsafeRaw => Reader::Raw(RawReader::new(read)),
+            Mode::Unshaped => {
+                let mut salt = [0u8; SALT_LEN];
+                let mut read = read;
+                read.read_exact(&mut salt).await?;
+                let key = derive_key(psk, &salt)?;
+                Reader::Unshaped(UnshapedReader::new(read, key))
+            }
+            Mode::Default => Reader::Shaped(ShapedReader::new(read, psk, profile.unwrap())),
+        };
+        // Read request
+        let request = reader
+            .read_record()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("request eof"))?;
+        // REQUEST_VERSION + CMD_CONNECT_V2 + client-id + host + port
+        assert_eq!(request[0], REQUEST_VERSION);
+        assert_eq!(request[1], CMD_CONNECT_V2);
+        let id_len = request[2] as usize;
+        let host_len = request[3 + id_len] as usize;
+        let host = String::from_utf8_lossy(&request[4 + id_len..4 + id_len + host_len]);
+        assert_eq!(host, "example.test");
+        // Reply tunnel
+        let mut writer = match mode {
+            Mode::UnsafeRaw => {
+                let mut w = RawWriter::new(write);
+                w.write_bytes(&[REPLY_TUNNEL]).await?;
+                Writer::Raw(w)
+            }
+            Mode::Unshaped => {
+                let salt = random_salt();
+                let key = derive_key(psk, &salt)?;
+                let mut out = Vec::with_capacity(SALT_LEN + 24);
+                out.extend_from_slice(&salt);
+                let mut aead = V6Aead::new(&key);
+                let mut plain = [0u8; HEADER_PLAIN_LEN];
+                crate::runtime::outbound::snellv6::put_header(&mut plain, 0, 1);
+                let mut sealed = plain.to_vec();
+                aead.seal_in_place(&mut sealed, &[])?;
+                out.extend_from_slice(&sealed);
+                let mut payload = vec![REPLY_TUNNEL];
+                aead.seal_in_place(&mut payload, &[])?;
+                out.extend_from_slice(&payload);
+                write.write_all(&out).await?;
+                Writer::Unshaped(UnshapedWriter::with_aead(write, aead))
+            }
+            Mode::Default => {
+                let salt = random_salt();
+                let key = derive_key(psk, &salt)?;
+                let mut w = ShapedWriter::new(write, new_profile(psk), salt, key);
+                w.write_bytes(&[REPLY_TUNNEL]).await?;
+                Writer::Shaped(w)
+            }
+        };
+        // Echo loop
+        while let Some(record) = reader.read_record().await? {
+            writer.write_bytes(&record).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_echo(mode: Mode) {
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            if let Err(error) = serve_session(AnyStream::new(b), PSK.as_bytes(), mode).await {
+                eprintln!("server error: {error:#}");
+                panic!("server session failed: {error:#}");
+            }
+        });
+        let mut conn = client
+            .dial_tcp(AnyStream::new(a), "example.test", 443)
+            .await
+            .unwrap();
+        // First write triggers the CONNECT handshake.
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        conn.write_all(&payload).await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        // Give the server time to write the reply and echo before reading.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), conn.read_exact(&mut got))
+            .await
+            .expect("read echo timeout")
+            .unwrap();
+        assert_eq!(got, payload, "echo mismatch in {mode:?}");
+        // Half-close: zero chunk then read EOF.
+        conn.shutdown().await.unwrap();
+        let mut tail = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            conn.read_to_end(&mut tail),
+        )
+        .await
+        .expect("read_to_end timeout")
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn echo_default_mode() {
+        run_echo(Mode::Default).await;
+    }
+
+    #[tokio::test]
+    async fn echo_unshaped_mode() {
+        run_echo(Mode::Unshaped).await;
+    }
+
+    #[tokio::test]
+    async fn echo_unsafe_raw_mode() {
+        run_echo(Mode::UnsafeRaw).await;
+    }
+
+    #[test]
+    fn salt_block_roundtrip() {
+        let psk = b"roundtrip-psk";
+        let profile = new_profile(psk);
+        let salt: [u8; SALT_LEN] = std::array::from_fn(|i| i as u8);
+        let mut block = vec![0u8; profile.salt_block_len];
+        profile.fill_padding(0xffff_ffff, &mut block);
+        profile.write_salt_block(&salt, &mut block);
+        let extracted = profile.extract_salt(&block);
+        assert_eq!(extracted, salt, "salt must survive the shuffle roundtrip");
+    }
+
+    #[test]
+    fn header_aead_roundtrip() {
+        let key = derive_key(b"psk", b"0123456789abcdef").unwrap();
+        let mut aead = V6Aead::new(&key);
+        let mut plain = [0u8; HEADER_PLAIN_LEN];
+        crate::runtime::outbound::snellv6::put_header(&mut plain, 123, 456);
+        let mut sealed = plain.to_vec();
+        let aad = b"prefix-bytes";
+        aead.seal_in_place(&mut sealed, aad).unwrap();
+        let mut opened = sealed;
+        let mut aead2 = V6Aead::new(&key);
+        aead2.open_in_place(&mut opened, aad).unwrap();
+        assert_eq!(
+            &opened[..HEADER_PLAIN_LEN],
+            &plain[..],
+            "header must roundtrip"
+        );
+    }
+
+    #[tokio::test]
+    async fn shaped_writer_reader_roundtrip() {
+        let psk = b"roundtrip-psk";
+        let salt: [u8; SALT_LEN] = std::array::from_fn(|i| i as u8);
+        let key = derive_key(psk, &salt).unwrap();
+        let payload: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (a_read, a_write) = tokio::io::split(AnyStream::new(a));
+        let (b_read, b_write) = tokio::io::split(AnyStream::new(b));
+        let mut writer = ShapedWriter::new(a_write, new_profile(psk), salt, key);
+        writer.write_bytes(&payload).await.unwrap();
+        let mut reader = ShapedReader::new(b_read, psk, new_profile(psk));
+        let got = match reader.read_record().await {
+            Ok(Some(got)) => got,
+            Ok(None) => panic!("record: eof"),
+            Err(e) => panic!("record: {e:#}"),
+        };
+        assert_eq!(got, payload, "shaped roundtrip mismatch");
+        // Second record continues the stream.
+        writer.write_bytes(&payload).await.unwrap();
+        let got2 = reader.read_record().await.unwrap().expect("record 2");
+        assert_eq!(got2, payload);
+        let _ = (a_read, b_write);
+    }
+
+    #[test]
+    fn profile_is_deterministic_and_psk_sensitive() {
+        let a = new_profile(b"psk-one");
+        let b = new_profile(b"psk-one");
+        let c = new_profile(b"psk-two");
+        assert_eq!(a.generator, b.generator);
+        assert_eq!(a.chunk_initial, b.chunk_initial);
+        assert_eq!(a.salt_block_len, b.salt_block_len);
+        assert!(
+            a.generator != c.generator || a.chunk_initial != c.chunk_initial,
+            "different PSKs should diverge somewhere"
+        );
+        // Ranges from the reference implementation.
+        assert!((0x18..=0xa0).contains(&a.pad_min));
+        assert!(a.chunk_initial >= 0x60 && a.chunk_initial <= 0x05b4);
+    }
+}

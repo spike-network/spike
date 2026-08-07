@@ -142,7 +142,7 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         name: "snell",
         layout: ProxyLayout::ServerPort,
         required_params: &["psk", "version"],
-        optional_params: &["reuse", "obfs", "obfs-host", "obfs-uri"],
+        optional_params: &["reuse", "obfs", "obfs-host", "obfs-uri", "mode", "user-key"],
         supports_udp_flag: true,
     },
     ProxyTypeSchema {
@@ -718,8 +718,10 @@ fn validate_snell_parameters(
     err: &impl Fn(String) -> Diagnostic,
     diags: &mut Vec<Diagnostic>,
 ) {
-    // Spike fail-closes versions outside its v4/v5 TCP subset. Within that
-    // subset, Surge permits the reuse flag and HTTP obfs but rejects TLS obfs.
+    // Spike supports TCP v4/v5 (shared AEAD framing) and the v6 protocol
+    // (PSK-derived profile, `mode` transport). Within v4/v5, Surge permits
+    // the reuse flag and HTTP obfs but rejects TLS obfs; v6 has no obfs and
+    // adds the `mode` parameter.
     let Some(version_value) = parsed
         .params
         .iter()
@@ -734,9 +736,9 @@ fn validate_snell_parameters(
         )));
         return;
     };
-    if !matches!(version, 4 | 5) {
+    if !(4..=6).contains(&version) {
         diags.push(err(format!(
-            "proxy `{name}` (snell): version {version} is unsupported by Spike; supported TCP versions are 4 and 5"
+            "proxy `{name}` (snell): version {version} is unsupported by Spike; supported TCP versions are 4, 5 and 6"
         )));
         return;
     }
@@ -751,7 +753,18 @@ fn validate_snell_parameters(
 
     // Surge: v4/v5 reject TLS obfuscating; HTTP obfs is accepted. Spike only
     // implements simple-obfs HTTP in front of the shared v4/v5 AEAD path.
-    if let Some(obfs) = parameter("obfs") {
+    if version == 6 {
+        if let Some(mode) = parameter("mode")
+            && !matches!(
+                mode.to_ascii_lowercase().as_str(),
+                "default" | "unshaped" | "unsafe-raw"
+            )
+        {
+            diags.push(err(format!(
+                "proxy `{name}` (snell): v6 mode must be `default`, `unshaped` or `unsafe-raw`, got `{mode}`"
+            )));
+        }
+    } else if let Some(obfs) = parameter("obfs") {
         if obfs.eq_ignore_ascii_case("tls") {
             diags.push(err(format!(
                 "proxy `{name}` (snell): version {version} does not support TLS obfuscating (Surge rejects obfs=tls on v4/v5)"
@@ -876,10 +889,12 @@ mod tests {
 
     #[test]
     fn validate_snell_version_specific_parameters() {
-        // Align with Surge: v5+reuse is valid; v4+obfs=tls is rejected; v6 unsupported by Spike.
+        // Align with Surge: v5+reuse and v4+obfs=http are valid; v4/v5+obfs=tls
+        // is rejected; v6 accepts only default/unshaped/unsafe-raw modes.
         let profile = parse_str(
             "[Proxy]\n\
 V6 = snell, 1.2.3.4, 8000, psk=secret, version=6\n\
+V6Bad = snell, 1.2.3.4, 8000, psk=secret, version=6, mode=weird\n\
 V5Reuse = snell, 1.2.3.4, 8000, psk=secret, version=5, reuse=true\n\
 V5HttpObfs = snell, 1.2.3.4, 8000, psk=secret, version=5, obfs=http, obfs-host=cdn.example.com\n\
 V4Tls = snell, 1.2.3.4, 8000, psk=secret, version=4, obfs=tls\n\
@@ -893,8 +908,14 @@ V4Http = snell, 1.2.3.4, 8000, psk=secret, version=4, reuse=true, obfs=http\n\
         .unwrap();
         let diags = validate_proxies(&profile, false, true);
         assert!(
-            diags.iter().any(|diag| diag.message.contains("version 6")),
-            "expected v6 unsupported: {diags:?}"
+            diags.iter().any(|diag| diag.message.contains("V6Bad")),
+            "expected v6 bad mode diagnostic: {diags:?}"
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|diag| diag.message.contains("proxy `V6` (snell)")),
+            "plain v6 (no mode) must be accepted: {diags:?}"
         );
         assert!(
             !diags.iter().any(|diag| diag.message.contains("V5Reuse")),

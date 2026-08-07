@@ -970,41 +970,61 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             let version = version_value
                 .parse::<u8>()
                 .with_context(|| format!("invalid Snell version `{version_value}`"))?;
+            let server = p
+                .server
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing server"))?;
+            let port = p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?;
+            let user_key = param_str(p, "user-key").unwrap_or_default();
             match version {
-                4 | 5 => {}
-                6 => bail!(
-                    "Snell v6 is not implemented; refusing to use the incompatible v4/v5 wire format"
-                ),
-                _ => bail!("unsupported Snell version `{version}`; Spike supports v4 and v5 TCP"),
-            }
-            let reuse = param_bool_strict(p, "reuse")?.unwrap_or(false);
-            let obfs = param_str(p, "obfs");
-            let obfs_host = param_str(p, "obfs-host");
-            let obfs_uri = param_str(p, "obfs-uri");
-            // Surge: v4/v5 reject TLS obfuscating; HTTP simple-obfs is allowed.
-            if let Some(mode) = obfs.as_deref() {
-                if mode.eq_ignore_ascii_case("tls") {
-                    bail!(
-                        "Snell version {version} does not support TLS obfuscating (Surge rejects obfs=tls on v4/v5)"
-                    );
+                4 | 5 => {
+                    let reuse = param_bool_strict(p, "reuse")?.unwrap_or(false);
+                    let obfs = param_str(p, "obfs");
+                    let obfs_host = param_str(p, "obfs-host");
+                    let obfs_uri = param_str(p, "obfs-uri");
+                    // Surge: v4/v5 reject TLS obfuscating; HTTP simple-obfs is
+                    // allowed.
+                    if let Some(mode) = obfs.as_deref() {
+                        if mode.eq_ignore_ascii_case("tls") {
+                            bail!(
+                                "Snell version {version} does not support TLS obfuscating (Surge rejects obfs=tls on v4/v5)"
+                            );
+                        }
+                        if !mode.eq_ignore_ascii_case("http") {
+                            bail!("Snell obfs only supports `http`, got `{mode}`");
+                        }
+                    }
+                    Ok(Outbound::Snell {
+                        server,
+                        port,
+                        psk,
+                        version,
+                        reuse,
+                        obfs,
+                        obfs_host,
+                        obfs_uri,
+                    })
                 }
-                if !mode.eq_ignore_ascii_case("http") {
-                    bail!("Snell obfs only supports `http`, got `{mode}`");
+                6 => {
+                    let mode_value = param_str(p, "mode").unwrap_or_else(|| "default".to_string());
+                    let mode = crate::runtime::outbound::snellv6::Mode::parse(&mode_value)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Snell v6 mode must be `default`, `unshaped` or `unsafe-raw`, got `{mode_value}`"
+                            )
+                        })?;
+                    Ok(Outbound::SnellV6 {
+                        server,
+                        port,
+                        psk,
+                        user_key,
+                        mode,
+                    })
+                }
+                _ => {
+                    bail!("unsupported Snell version `{version}`; Spike supports v4, v5 and v6 TCP")
                 }
             }
-            Ok(Outbound::Snell {
-                server: p
-                    .server
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
-                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
-                psk,
-                version,
-                reuse,
-                obfs,
-                obfs_host,
-                obfs_uri,
-            })
         }
         "anytls" => {
             let password = param_str(p, "password")
@@ -1438,6 +1458,18 @@ mod tests {
             }
         ));
 
+        // v6 resolves to the SnellV6 outbound with mode/user-key.
+        let v6 =
+            outbound_from_proxy_body("snell, 1.2.3.4, 11280, psk=secret, version=6, mode=unshaped")
+                .unwrap();
+        assert!(matches!(
+            v6,
+            Outbound::SnellV6 {
+                mode: crate::runtime::outbound::snellv6::Mode::Unshaped,
+                ..
+            }
+        ));
+
         for (body, expected) in [
             ("snell, 1.2.3.4, 11280, psk=secret", "required version"),
             (
@@ -1445,8 +1477,8 @@ mod tests {
                 "invalid Snell version",
             ),
             (
-                "snell, 1.2.3.4, 11280, psk=secret, version=6",
-                "Snell v6 is not implemented",
+                "snell, 1.2.3.4, 11280, psk=secret, version=6, mode=bogus",
+                "must be `default`, `unshaped` or `unsafe-raw`",
             ),
             (
                 "snell, 1.2.3.4, 11280, psk=secret, version=4, obfs=tls",
