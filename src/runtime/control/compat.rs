@@ -308,6 +308,8 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("psk", CapabilityStatus::Active),
     registered("version", CapabilityStatus::Partial),
     registered("reuse", CapabilityStatus::Active),
+    registered("mode", CapabilityStatus::Active),
+    registered("user-key", CapabilityStatus::Active),
     registered("username", CapabilityStatus::Active),
     registered("ws", CapabilityStatus::Active),
     registered("ws-path", CapabilityStatus::Active),
