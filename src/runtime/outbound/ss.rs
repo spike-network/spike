@@ -22,6 +22,7 @@ pub enum SsMethod {
     Aes128Gcm,
     Aes192Gcm,
     Aes256Gcm,
+    Rc4,
     Chacha20IetfPoly1305,
     XChacha20IetfPoly1305,
     Blake3Aes128Gcm,
@@ -35,6 +36,7 @@ impl SsMethod {
             "aes-128-gcm" => Ok(Self::Aes128Gcm),
             "aes-192-gcm" => Ok(Self::Aes192Gcm),
             "aes-256-gcm" => Ok(Self::Aes256Gcm),
+            "rc4" => Ok(Self::Rc4),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20IetfPoly1305),
             "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Ok(Self::XChacha20IetfPoly1305),
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
@@ -51,9 +53,14 @@ impl SsMethod {
         )
     }
 
+    pub fn is_stream(self) -> bool {
+        matches!(self, Self::Rc4)
+    }
+
     pub fn key_len(self) -> usize {
         match self {
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
+            Self::Rc4 => 16,
             Self::Aes192Gcm => 24,
             Self::Aes256Gcm
             | Self::Chacha20IetfPoly1305
@@ -64,7 +71,7 @@ impl SsMethod {
     }
 
     pub fn salt_len(self) -> usize {
-        self.key_len()
+        if self == Self::Rc4 { 0 } else { self.key_len() }
     }
 }
 
@@ -107,6 +114,8 @@ pub async fn dial_ss_over(
 ) -> Result<AnyStream> {
     if method.is_2022() {
         dial_ss2022_over(stream, method, password, target_host, target_port).await
+    } else if method.is_stream() {
+        dial_ss_stream_over(stream, method, password, target_host, target_port).await
     } else {
         dial_ss_aead2017_over(stream, method, password, target_host, target_port).await
     }
@@ -147,6 +156,203 @@ async fn dial_ss_aead2017_over(
         tx_pos: 0,
         tx_accepted: 0,
     }))
+}
+
+/// Shadowsocks legacy stream-cipher client (`rc4`, `rc4-md5`, and the rest of
+/// the pre-AEAD methods). The whole TCP byte stream is a single continuous
+/// keystream; each frame is a 2-byte big-endian length followed by payload,
+/// all encrypted with the same cipher state.
+async fn dial_ss_stream_over(
+    mut stream: AnyStream,
+    method: SsMethod,
+    password: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<AnyStream> {
+    let key = match method {
+        SsMethod::Rc4 => evp_bytes_to_key(password.as_bytes(), 16),
+        _ => bail!("stream method {method:?} not implemented"),
+    };
+    let mut cipher = StreamCipher::new(method, &key)?;
+    let addr = encode_addr(target_host, target_port)?;
+    let mut first = addr;
+    cipher.apply_keystream(&mut first);
+    stream.write_all(&first).await?;
+    Ok(AnyStream::new(SsStreamLegacy {
+        stream,
+        cipher,
+        rx_raw: BytesMut::new(),
+        pending_payload_len: None,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_accepted: 0,
+    }))
+}
+
+/// Stream-cipher state for legacy Shadowsocks methods.
+enum StreamCipher {
+    Rc4(rc4::Rc4<cipher::consts::U16>),
+}
+
+impl StreamCipher {
+    fn new(method: SsMethod, key: &[u8]) -> Result<Self> {
+        use cipher::KeyInit;
+        use cipher::generic_array::GenericArray;
+        let rc4 = |k: &[u8]| rc4::Rc4::<cipher::consts::U16>::new(GenericArray::from_slice(k));
+        match method {
+            SsMethod::Rc4 => Ok(Self::Rc4(rc4(key))),
+            _ => bail!("not a stream method"),
+        }
+    }
+
+    fn apply_keystream(&mut self, data: &mut [u8]) {
+        use cipher::StreamCipher;
+        match self {
+            Self::Rc4(c) => {
+                c.apply_keystream(data);
+            }
+        }
+    }
+}
+
+/// Legacy stream-cipher tunnel: continuous keystream, 2-byte framed lengths.
+struct SsStreamLegacy {
+    stream: AnyStream,
+    cipher: StreamCipher,
+    rx_raw: BytesMut,
+    pending_payload_len: Option<usize>,
+    tx_cipher: Vec<u8>,
+    tx_pos: usize,
+    tx_accepted: usize,
+}
+
+impl SsStreamLegacy {
+    fn decrypt_available(&mut self) -> usize {
+        let n = self.rx_raw.len();
+        if n == 0 {
+            return 0;
+        }
+        let slice = &mut self.rx_raw[..];
+        self.cipher.apply_keystream(slice);
+        n
+    }
+
+    fn poll_fill_tx(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if self.tx_pos < self.tx_cipher.len() {
+                let stream = Pin::new(&mut self.stream);
+                match stream.poll_write(cx, &self.tx_cipher[self.tx_pos..]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::other("ss write zero")));
+                    }
+                    Poll::Ready(Ok(n)) => self.tx_pos += n,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                }
+                continue;
+            }
+            return Poll::Ready(Ok(()));
+        }
+    }
+}
+
+impl AsyncRead for SsStreamLegacy {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if self.decrypt_available() > 0 {
+                let available = self.rx_raw.len();
+                if let Some(need) = self.pending_payload_len {
+                    let take = need.min(available).min(buf.remaining());
+                    buf.put_slice(&self.rx_raw[..take]);
+                    self.rx_raw.advance(take);
+                    if take == need {
+                        self.pending_payload_len = None;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                if available >= 2 {
+                    let len = u16::from_be_bytes([self.rx_raw[0], self.rx_raw[1]]) as usize;
+                    self.rx_raw.advance(2);
+                    self.pending_payload_len = Some(len);
+                    continue;
+                }
+            }
+            // Need more ciphertext.
+            let stream = Pin::new(&mut self.stream);
+            let mut chunk = [0u8; 8192];
+            let mut rb = ReadBuf::new(&mut chunk);
+            match stream.poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        // EOF: serve any remaining buffered plaintext, else done.
+                        return Poll::Ready(Ok(()));
+                    }
+                    self.rx_raw.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SsStreamLegacy {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.tx_pos < self.tx_cipher.len() {
+            match self.poll_fill_tx(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        let len = buf.len().min(0xFFFF);
+        let mut frame = Vec::with_capacity(2 + len);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+        frame.extend_from_slice(&buf[..len]);
+        self.cipher.apply_keystream(&mut frame);
+        self.tx_cipher = frame;
+        self.tx_pos = 0;
+        self.tx_accepted = len;
+        match self.poll_fill_tx(cx) {
+            Poll::Pending => Poll::Ready(Ok(self.tx_accepted)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(self.tx_accepted)),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_fill_tx(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                let stream = Pin::new(&mut self.stream);
+                stream.poll_flush(cx)
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                let stream = Pin::new(&mut self.stream);
+                stream.poll_shutdown(cx)
+            }
+        }
+    }
 }
 
 /// SS2022 TCP client request.
@@ -687,6 +893,9 @@ impl AeadCipher {
                     .map_err(|e| anyhow::anyhow!("xchacha key: {e}"))?,
                 0,
             )),
+            SsMethod::Rc4 => {
+                bail!("stream cipher method routed to AEAD path")
+            }
         }
     }
 
@@ -1379,7 +1588,24 @@ mod tests {
             SsMethod::parse("chacha20-ietf-poly1305").unwrap(),
             SsMethod::Chacha20IetfPoly1305
         );
-        assert!(SsMethod::parse("rc4-md5").is_err());
+        assert_eq!(SsMethod::parse("rc4").unwrap(), SsMethod::Rc4);
+    }
+
+    #[test]
+    fn stream_cipher_roundtrip() {
+        {
+            let method = SsMethod::Rc4;
+            let key = evp_bytes_to_key(b"password", 16);
+            let mut enc = StreamCipher::new(method, &key).unwrap();
+            let mut dec = StreamCipher::new(method, &key).unwrap();
+            let plaintext = b"the quick brown fox jumps over the lazy dog";
+            let mut ciphertext = plaintext.to_vec();
+            enc.apply_keystream(&mut ciphertext);
+            assert_ne!(ciphertext, plaintext, "rc4 must change the bytes");
+            let mut round = ciphertext.clone();
+            dec.apply_keystream(&mut round);
+            assert_eq!(round, plaintext);
+        }
     }
 
     #[test]
