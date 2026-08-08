@@ -289,6 +289,7 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("skip-server-cert-verify", CapabilityStatus::Partial),
     registered("sni", CapabilityStatus::Partial),
     registered("server-cert-fingerprint-sha256", CapabilityStatus::Partial),
+    registered("server-cert-verify-name", CapabilityStatus::Active),
     registered("alpn", CapabilityStatus::Partial),
     registered("client-cert", CapabilityStatus::Unsupported),
     registered("shadow-tls-password", CapabilityStatus::Unsupported),

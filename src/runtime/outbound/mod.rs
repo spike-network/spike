@@ -366,6 +366,9 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        /// Validate the server certificate against this name instead of the SNI
+        /// (Surge `server-cert-verify-name`).
+        server_cert_verify_name: Option<String>,
         always_use_connect: bool,
         headers: Option<String>,
     },
@@ -380,6 +383,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        server_cert_verify_name: Option<String>,
         /// Surge requires an explicit `udp-relay=true` opt-in.
         udp_relay: bool,
     },
@@ -404,6 +408,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        server_cert_verify_name: Option<String>,
         ws: bool,
         ws_path: Option<String>,
         ws_headers: Option<String>,
@@ -436,6 +441,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        server_cert_verify_name: Option<String>,
         reuse: bool,
     },
     Hysteria2 {
@@ -446,6 +452,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        server_cert_verify_name: Option<String>,
         /// Inclusive port range for hopping.
         port_hopping: Option<PortHoppingConfig>,
         salamander: Option<String>,
@@ -462,6 +469,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        server_cert_verify_name: Option<String>,
         headers: Option<String>,
         max_streams: usize,
         trust_tunnel: bool,
@@ -477,6 +485,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        server_cert_verify_name: Option<String>,
         ws: bool,
         ws_path: Option<String>,
         ws_headers: Option<String>,
@@ -491,6 +500,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        server_cert_verify_name: Option<String>,
         port_hopping: Option<PortHoppingConfig>,
     },
 }
@@ -569,6 +579,7 @@ fn hysteria2_config(outbound: &Outbound) -> Hy2Config {
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        server_cert_verify_name,
         port_hopping,
         salamander,
         gecko,
@@ -589,6 +600,7 @@ fn hysteria2_config(outbound: &Outbound) -> Hy2Config {
         skip_cert_verify: *skip_cert_verify,
         server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
         alpn: alpn.clone(),
+        server_cert_verify_name: server_cert_verify_name.clone(),
         port_hopping: port_hopping.clone(),
         salamander: salamander.clone(),
         gecko: gecko.clone(),
@@ -611,6 +623,7 @@ fn tuic_config(outbound: &Outbound) -> TuicConfig {
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        server_cert_verify_name,
         port_hopping,
     } = outbound
     else {
@@ -626,6 +639,7 @@ fn tuic_config(outbound: &Outbound) -> TuicConfig {
         skip_cert_verify: *skip_cert_verify,
         server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
         alpn: alpn.clone(),
+        server_cert_verify_name: server_cert_verify_name.clone(),
         port_hopping: port_hopping.clone(),
     }
 }
@@ -681,6 +695,7 @@ pub async fn dial_with_transport(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            server_cert_verify_name,
             ..
         } => {
             let mut stream = match transport {
@@ -699,6 +714,7 @@ pub async fn dial_with_transport(
                     *skip_cert_verify,
                     *server_cert_fingerprint_sha256,
                     alpn,
+                    server_cert_verify_name.as_deref(),
                 )
                 .await
                 .with_context(|| format!("TLS to socks5-tls {server}"))?;
@@ -752,6 +768,7 @@ pub async fn dial_with_transport(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            server_cert_verify_name,
             ws,
             ws_path,
             ws_headers,
@@ -765,6 +782,7 @@ pub async fn dial_with_transport(
                     *skip_cert_verify,
                     *server_cert_fingerprint_sha256,
                     alpn,
+                    server_cert_verify_name.as_deref(),
                 )
                 .await
                 .context("trojan TLS over underlying-proxy")?;
@@ -791,6 +809,7 @@ pub async fn dial_with_transport(
                     *skip_cert_verify,
                     *server_cert_fingerprint_sha256,
                     alpn,
+                    server_cert_verify_name.as_deref(),
                     *ws,
                     ws_path.as_deref(),
                     ws_headers.as_deref(),
@@ -883,6 +902,7 @@ pub async fn dial_with_transport(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            server_cert_verify_name,
             reuse,
         } => {
             if let Some(t) = transport {
@@ -893,6 +913,7 @@ pub async fn dial_with_transport(
                     *skip_cert_verify,
                     *server_cert_fingerprint_sha256,
                     alpn,
+                    server_cert_verify_name.as_deref(),
                 )
                 .await
                 .context("anytls TLS over underlying-proxy")?;
@@ -906,6 +927,7 @@ pub async fn dial_with_transport(
                     *skip_cert_verify,
                     *server_cert_fingerprint_sha256,
                     alpn,
+                    server_cert_verify_name.as_deref(),
                     *reuse,
                     target_host,
                     target_port,
@@ -930,6 +952,7 @@ pub async fn dial_with_transport(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            server_cert_verify_name,
             headers,
             max_streams,
             trust_tunnel,
@@ -943,6 +966,7 @@ pub async fn dial_with_transport(
                 skip_cert_verify: *skip_cert_verify,
                 server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
                 alpn: alpn.clone(),
+                server_cert_verify_name: server_cert_verify_name.clone(),
                 headers: headers.clone(),
                 max_streams: *max_streams,
                 trust_tunnel: *trust_tunnel,
@@ -975,6 +999,7 @@ pub async fn dial_with_transport(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            server_cert_verify_name,
             ws,
             ws_path,
             ws_headers,
@@ -988,6 +1013,7 @@ pub async fn dial_with_transport(
                         *skip_cert_verify,
                         *server_cert_fingerprint_sha256,
                         alpn,
+                        server_cert_verify_name.as_deref(),
                     )
                     .await
                     .context("vmess TLS over underlying-proxy")?;
@@ -1018,6 +1044,7 @@ pub async fn dial_with_transport(
                     *skip_cert_verify,
                     *server_cert_fingerprint_sha256,
                     alpn,
+                    server_cert_verify_name.as_deref(),
                     *ws,
                     ws_path.as_deref(),
                     ws_headers.as_deref(),
@@ -1053,6 +1080,7 @@ pub(crate) async fn dial_http_forward(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        server_cert_verify_name,
         ..
     } = outbound
     else {
@@ -1074,6 +1102,7 @@ pub(crate) async fn dial_http_forward(
             *skip_cert_verify,
             *server_cert_fingerprint_sha256,
             alpn,
+            server_cert_verify_name.as_deref(),
         )
         .await
         .with_context(|| format!("TLS to https proxy {server}"))?;
@@ -1653,6 +1682,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                server_cert_verify_name: None,
                 always_use_connect: false,
                 headers: None,
             },
@@ -1666,6 +1696,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                server_cert_verify_name: None,
                 udp_relay: false,
             },
             Outbound::Trojan {
@@ -1676,6 +1707,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                server_cert_verify_name: None,
                 ws: false,
                 ws_path: None,
                 ws_headers: None,
@@ -1688,6 +1720,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                server_cert_verify_name: None,
                 reuse: false,
             },
             Outbound::Vmess {
@@ -1700,6 +1733,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                server_cert_verify_name: None,
                 ws: false,
                 ws_path: None,
                 ws_headers: None,
@@ -1713,6 +1747,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                server_cert_verify_name: None,
                 headers: None,
                 max_streams: 3,
                 trust_tunnel: false,

@@ -47,6 +47,7 @@ pub struct Hy2Config {
     pub skip_cert_verify: bool,
     pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
     pub alpn: Vec<String>,
+    pub server_cert_verify_name: Option<String>,
     /// Inclusive range for port hopping, e.g. `(28000, 29000)`.
     pub port_hopping: Option<PortHoppingConfig>,
     /// Salamander obfuscation PSK (`salamander-password=`).
@@ -116,6 +117,7 @@ async fn dial_hysteria2_inner(
         &cfg.alpn,
         cfg.upload_bandwidth_bps,
         disable_sni,
+        cfg.server_cert_verify_name.as_deref(),
     )?;
     endpoint.set_default_client_config(client_cfg);
 
@@ -229,6 +231,7 @@ impl Hy2UdpConn {
             &cfg.alpn,
             cfg.upload_bandwidth_bps,
             disable_sni,
+            cfg.server_cert_verify_name.as_deref(),
         )?);
         let conn = endpoint
             .connect(addr, server_name)
@@ -671,6 +674,7 @@ fn make_client_config(
     configured_alpn: &[String],
     upload_bps: Option<u64>,
     disable_sni: bool,
+    verify_name: Option<&str>,
 ) -> Result<ClientConfig> {
     let alpn = if configured_alpn.is_empty() {
         vec![b"h3".to_vec()]
@@ -684,6 +688,7 @@ fn make_client_config(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         &alpn,
+        verify_name,
     )?;
     tls.enable_sni = !disable_sni;
     // Hysteria masquerades as HTTP/3

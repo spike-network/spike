@@ -2184,6 +2184,7 @@ impl PolicyEngine {
                 skip_cert_verify,
                 server_cert_fingerprint_sha256,
                 alpn,
+                server_cert_verify_name,
                 reuse: true,
             },
         ) = (&leaf.underlying, &leaf.outbound)
@@ -2200,6 +2201,7 @@ impl PolicyEngine {
                     *skip_cert_verify,
                     *server_cert_fingerprint_sha256,
                     alpn,
+                    server_cert_verify_name.as_deref(),
                     target_host,
                     target_port,
                     || async {
@@ -2222,6 +2224,7 @@ impl PolicyEngine {
                             *skip_cert_verify,
                             *server_cert_fingerprint_sha256,
                             alpn,
+                            server_cert_verify_name.as_deref(),
                         )
                         .await
                         .context("anytls TLS over underlying-proxy")

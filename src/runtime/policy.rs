@@ -888,6 +888,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 always_use_connect: param_bool(p, &["always-use-connect"]),
                 headers: param_str(p, "headers"),
             })
@@ -907,6 +908,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-common-name-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 udp_relay: param_bool(p, &["udp-relay"]),
             })
         }
@@ -958,6 +960,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 ws,
                 ws_path: param_str(p, "ws-path"),
                 ws_headers: param_str(p, "ws-headers"),
@@ -1041,6 +1044,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 reuse: param_bool_or(p, &["reuse"], true),
             })
         }
@@ -1067,6 +1071,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 port_hopping,
                 salamander: param_str(p, "salamander-password"),
                 gecko: param_str(p, "gecko-password"),
@@ -1088,6 +1093,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 headers: param_str(p, "headers"),
                 max_streams: crate::runtime::outbound::h2_connect::parse_max_streams(
                     param_str(p, "max-streams").as_deref(),
@@ -1124,6 +1130,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 ws,
                 ws_path: param_str(p, "ws-path"),
                 ws_headers: param_str(p, "ws-headers"),
@@ -1177,6 +1184,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn,
+                server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 port_hopping,
             })
         }
@@ -1273,6 +1281,25 @@ mod tests {
             } => {
                 assert_eq!(server_cert_fingerprint_sha256, Some([0x11; 32]));
                 assert_eq!(alpn, ["http/1.1"]);
+            }
+            _ => panic!("expected HTTPS outbound"),
+        }
+
+        let outbound = outbound_from_proxy_body(
+            "https, proxy.example, 443, sni=cdn.example.com, server-cert-verify-name=origin.example.com",
+        )
+        .unwrap();
+        match outbound {
+            Outbound::Http {
+                sni,
+                server_cert_verify_name,
+                ..
+            } => {
+                assert_eq!(sni.as_deref(), Some("cdn.example.com"));
+                assert_eq!(
+                    server_cert_verify_name.as_deref(),
+                    Some("origin.example.com")
+                );
             }
             _ => panic!("expected HTTPS outbound"),
         }

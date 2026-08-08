@@ -1405,6 +1405,7 @@ impl DnsResolver {
             self.cfg.skip_cert_verify,
             None,
             &[],
+            None,
         )
         .await
         .context("DoT handshake over outbound policy")?;

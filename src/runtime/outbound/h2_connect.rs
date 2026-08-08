@@ -31,6 +31,7 @@ pub struct H2ConnectConfig {
     pub skip_cert_verify: bool,
     pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
     pub alpn: Vec<String>,
+    pub server_cert_verify_name: Option<String>,
     /// Custom headers: `Key:Value|Key2:Value2` or `;` separated.
     pub headers: Option<String>,
     pub max_streams: usize,
@@ -169,6 +170,7 @@ impl H2Session {
             cfg.skip_cert_verify,
             cfg.server_cert_fingerprint_sha256,
             &alpn,
+            cfg.server_cert_verify_name.as_deref(),
         )
         .await
         .context("h2-connect TLS")?;

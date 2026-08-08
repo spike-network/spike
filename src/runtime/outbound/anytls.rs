@@ -56,6 +56,7 @@ pub async fn dial_anytls(
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
+    verify_name: Option<&str>,
     reuse: bool,
     target_host: &str,
     target_port: u16,
@@ -70,6 +71,7 @@ pub async fn dial_anytls(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn: alpn.to_vec(),
+        verify_name: verify_name.map(str::to_string),
     };
 
     let session = if reuse {
@@ -83,6 +85,7 @@ pub async fn dial_anytls(
             key.skip_cert_verify,
             key.server_cert_fingerprint_sha256,
             &key.alpn,
+            key.verify_name.as_deref(),
             opts,
         )
         .await?
@@ -117,6 +120,7 @@ pub(crate) async fn dial_anytls_over_reused<F, Fut>(
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
+    verify_name: Option<&str>,
     target_host: &str,
     target_port: u16,
     connect: F,
@@ -134,6 +138,7 @@ where
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn: alpn.to_vec(),
+        verify_name: verify_name.map(str::to_string),
     };
     let session = if let Some(session) = find_reusable_session(&key) {
         session
@@ -161,6 +166,7 @@ struct PoolKey {
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: Vec<String>,
+    verify_name: Option<String>,
 }
 
 static SESSION_POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<Weak<Session>>>>> =
@@ -186,6 +192,7 @@ async fn get_or_create_session(
         key.skip_cert_verify,
         key.server_cert_fingerprint_sha256,
         &key.alpn,
+        key.verify_name.as_deref(),
         opts,
     )
     .await?;
@@ -350,6 +357,7 @@ impl Session {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: &[String],
+        verify_name: Option<&str>,
         opts: crate::runtime::outbound::DialOptions,
     ) -> Result<Arc<Self>> {
         let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
@@ -363,6 +371,7 @@ impl Session {
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            verify_name,
         )
         .await
         .with_context(|| format!("anytls TLS to {server_name}"))?;
@@ -893,6 +902,7 @@ mod tests {
             true,
             None,
             &[],
+            None,
             "first.test",
             80,
             move || async move {
@@ -915,6 +925,7 @@ mod tests {
             true,
             None,
             &[],
+            None,
             "second.test",
             443,
             move || async move {

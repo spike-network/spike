@@ -44,6 +44,7 @@ pub struct TuicConfig {
     pub skip_cert_verify: bool,
     pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
     pub alpn: Vec<String>,
+    pub server_cert_verify_name: Option<String>,
     pub port_hopping: Option<PortHoppingConfig>,
 }
 
@@ -100,6 +101,7 @@ async fn dial_tuic_inner(
         cfg.server_cert_fingerprint_sha256,
         &alpn,
         disable_sni,
+        cfg.server_cert_verify_name.as_deref(),
     )?);
 
     let conn = endpoint
@@ -220,6 +222,7 @@ impl TuicUdpConn {
             cfg.server_cert_fingerprint_sha256,
             &alpn,
             disable_sni,
+            cfg.server_cert_verify_name.as_deref(),
         )?);
         let conn = endpoint
             .connect(addr, server_name)
@@ -475,11 +478,13 @@ fn make_client_config(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[Vec<u8>],
     disable_sni: bool,
+    verify_name: Option<&str>,
 ) -> Result<ClientConfig> {
     let mut tls = crate::runtime::outbound::trojan::build_tls_config_alpn(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        verify_name,
     )?;
     tls.enable_sni = !disable_sni;
     tls.alpn_protocols = alpn.to_vec();

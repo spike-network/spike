@@ -19,6 +19,10 @@ const CONNECT: u8 = 0x01;
 const UDP_ASSOCIATE: u8 = 0x03;
 
 /// TLS-wrap an arbitrary stream with all common Surge TLS parameters.
+///
+/// `verify_name`, when set, separates certificate validation from SNI: the
+/// ClientHello carries `sni` (or the server hostname) but the server
+/// certificate must be valid for `verify_name` (Surge `server-cert-verify-name`).
 pub async fn wrap_tls_stream_proxy_configured(
     stream: AnyStream,
     server: &str,
@@ -26,6 +30,7 @@ pub async fn wrap_tls_stream_proxy_configured(
     skip_cert_verify: bool,
     fingerprint: Option<[u8; 32]>,
     alpn: &[String],
+    verify_name: Option<&str>,
 ) -> Result<AnyStream> {
     let (server_name, disable_sni) = resolve_sni(server, sni);
     let alpn: Vec<Vec<u8>> = alpn.iter().map(|value| value.as_bytes().to_vec()).collect();
@@ -36,6 +41,7 @@ pub async fn wrap_tls_stream_proxy_configured(
         fingerprint,
         &alpn,
         disable_sni,
+        verify_name,
     )
     .await
 }
@@ -47,8 +53,9 @@ async fn wrap_tls_stream_alpn_inner(
     fingerprint: Option<[u8; 32]>,
     alpn: &[Vec<u8>],
     disable_sni: bool,
+    verify_name: Option<&str>,
 ) -> Result<AnyStream> {
-    let mut config = build_tls_config_alpn(skip_cert_verify, fingerprint, alpn)?;
+    let mut config = build_tls_config_alpn(skip_cert_verify, fingerprint, alpn, verify_name)?;
     config.enable_sni = !disable_sni;
     let connector = TlsConnector::from(Arc::new(config));
     let name = ServerName::try_from(server_name.to_string())
@@ -79,6 +86,7 @@ pub async fn dial_trojan(
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
+    verify_name: Option<&str>,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -98,6 +106,7 @@ pub async fn dial_trojan(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        verify_name,
     )
     .await?;
     if ws {
@@ -138,6 +147,7 @@ pub async fn open_udp_tunnel(
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
+    verify_name: Option<&str>,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -155,6 +165,7 @@ pub async fn open_udp_tunnel(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        verify_name,
         ws,
         ws_path,
         ws_headers,
@@ -177,6 +188,7 @@ pub async fn open_udp_tunnel_over(
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
+    verify_name: Option<&str>,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -189,6 +201,7 @@ pub async fn open_udp_tunnel_over(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        verify_name,
     )
     .await?;
     if ws {
@@ -285,6 +298,7 @@ pub async fn udp_exchange(
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
+    verify_name: Option<&str>,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -301,6 +315,7 @@ pub async fn udp_exchange(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        verify_name,
         ws,
         ws_path,
         ws_headers,
@@ -377,6 +392,7 @@ pub(crate) fn build_tls_config_alpn(
     skip_cert_verify: bool,
     fingerprint: Option<[u8; 32]>,
     alpn: &[Vec<u8>],
+    verify_name: Option<&str>,
 ) -> Result<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
@@ -394,6 +410,22 @@ pub(crate) fn build_tls_config_alpn(
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth()
+    } else if let Some(verify_name) = verify_name {
+        // Full X.509 validation, but against `server-cert-verify-name` instead
+        // of the SNI value.
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|e| anyhow::anyhow!("tls verifier: {e}"))?;
+        let verify_name = ServerName::try_from(verify_name.to_string())
+            .map_err(|e| anyhow::anyhow!("invalid server-cert-verify-name `{verify_name}`: {e}"))?;
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(VerifyNameVerifier { inner, verify_name }))
+            .with_no_client_auth()
     } else {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -407,6 +439,53 @@ pub(crate) fn build_tls_config_alpn(
         config.alpn_protocols = alpn.to_vec();
     }
     Ok(config)
+}
+
+#[derive(Debug)]
+struct VerifyNameVerifier {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    verify_name: ServerName<'static>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for VerifyNameVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.verify_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 #[derive(Debug)]
@@ -519,6 +598,16 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_tls_config_with_verify_name_keeps_sni_enabled() {
+        crate::runtime::ensure_rustls_provider();
+        // `server-cert-verify-name` must not disable SNI; it only redirects
+        // certificate validation to a different name. The config should build
+        // with the custom verifier and keep SNI enabled.
+        let config = build_tls_config_alpn(false, None, &[], Some("verify.example.test")).unwrap();
+        assert!(config.enable_sni);
+    }
 
     #[test]
     fn password_hash_length() {

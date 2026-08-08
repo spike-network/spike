@@ -757,6 +757,7 @@ async fn fetch_dc_config_via_policy(url: &str, policy: &PolicyRouting) -> Result
             false,
             None,
             &[],
+            None,
         )
         .await
         .context("TLS for MTProto DC config HTTPS")?

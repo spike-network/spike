@@ -58,6 +58,7 @@ pub const COMMON_PROXY_PARAMS: &[&str] = &[
     "skip-cert-verify",
     "skip-server-cert-verify",
     "sni",
+    "server-cert-verify-name",
     "server-cert-fingerprint-sha256",
     "alpn",
     "client-cert",
