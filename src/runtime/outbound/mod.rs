@@ -520,7 +520,7 @@ impl Outbound {
             Self::Shadowsocks { .. } => "shadowsocks",
             Self::Trojan { .. } => "trojan",
             Self::Snell { .. } => "snell",
-            Self::SnellV6 { .. } => "snell-v6",
+            Self::SnellV6 { .. } => "snell",
             Self::AnyTls { .. } => "anytls",
             Self::Hysteria2 { .. } => "hysteria2",
             Self::Tuic { .. } => "tuic",
