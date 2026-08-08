@@ -1107,11 +1107,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             })
         }
         "vmess" => {
-            if param_bool_strict(p, "vmess-aead")? == Some(false) {
-                bail!(
-                    "legacy VMess requested by vmess-aead=false is not implemented; refusing to use the AEAD wire format"
-                );
-            }
+            // Surge defaults vmess-aead to false (legacy alterId handshake).
+            let aead = param_bool_strict(p, "vmess-aead")?.unwrap_or(false);
             let uuid = param_str(p, "username")
                 .ok_or_else(|| anyhow::anyhow!("vmess missing username (uuid)"))?;
             let security = crate::runtime::outbound::vmess::VmessSecurity::parse(
@@ -1136,6 +1133,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
                 server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+                aead,
                 ws,
                 ws_path: param_str(p, "ws-path"),
                 ws_headers: param_str(p, "ws-headers"),
@@ -1243,7 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn vmess_websocket_does_not_imply_tls_and_legacy_mode_fails_closed() {
+    fn vmess_websocket_does_not_imply_tls_and_aead_is_opt_in() {
         match outbound_from_proxy_body(
             "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, ws=true, vmess-aead=true",
         )
@@ -1256,11 +1254,24 @@ mod tests {
             _ => panic!("expected vmess"),
         }
 
-        let error = outbound_from_proxy_body(
+        // vmess-aead=false selects the legacy alterId handshake.
+        match outbound_from_proxy_body(
             "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, vmess-aead=false",
         )
-        .unwrap_err();
-        assert!(error.to_string().contains("legacy VMess"));
+        .unwrap()
+        {
+            Outbound::Vmess { aead, .. } => assert!(!aead),
+            _ => panic!("expected vmess"),
+        }
+        // Omitted vmess-aead defaults to legacy (Surge semantics).
+        match outbound_from_proxy_body(
+            "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119",
+        )
+        .unwrap()
+        {
+            Outbound::Vmess { aead, .. } => assert!(!aead),
+            _ => panic!("expected vmess"),
+        }
         assert!(
             outbound_from_proxy_body(
                 "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, vmess-aead=maybe"

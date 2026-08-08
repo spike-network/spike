@@ -23,8 +23,11 @@ const CMD_UDP: u8 = 0x02;
 const ADDR_IPV4: u8 = 0x01;
 const ADDR_DOMAIN: u8 = 0x02;
 const ADDR_IPV6: u8 = 0x03;
+const SEC_LEGACY: u8 = 0x01;
 const SEC_AES128_GCM: u8 = 0x03;
 const SEC_CHACHA20: u8 = 0x04;
+/// Salt for the legacy alter-id key derivation (v2ray `AlterId`).
+const ALTER_ID_SALT: &[u8] = b"16167dc8-16b6-4e6d-b8bb-65dd68113a81";
 const OPT_S: u8 = 0x01; // standard format
 const MAX_BODY_PLAINTEXT: usize = 0x3fff - 16;
 
@@ -65,6 +68,7 @@ pub async fn dial_vmess(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -83,6 +87,7 @@ pub async fn dial_vmess(
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
+        legacy,
         ws,
         ws_path,
         ws_headers,
@@ -109,6 +114,7 @@ pub async fn dial_vmess_udp(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -127,6 +133,7 @@ pub async fn dial_vmess_udp(
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
+        legacy,
         ws,
         ws_path,
         ws_headers,
@@ -156,6 +163,7 @@ pub async fn dial_vmess_udp_over(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -174,6 +182,7 @@ pub async fn dial_vmess_udp_over(
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
+        legacy,
         ws,
         ws_path,
         ws_headers,
@@ -196,6 +205,7 @@ async fn dial_vmess_cmd(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -219,6 +229,7 @@ async fn dial_vmess_cmd(
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
+        legacy,
         ws,
         ws_path,
         ws_headers,
@@ -242,6 +253,7 @@ async fn dial_vmess_over_transport_cmd(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -273,7 +285,16 @@ async fn dial_vmess_over_transport_cmd(
                 .await
                 .context("vmess websocket upgrade")?;
     }
-    dial_vmess_over_cmd(stream, uuid, security, target_host, target_port, cmd).await
+    dial_vmess_over_cmd(
+        stream,
+        uuid,
+        security,
+        target_host,
+        target_port,
+        cmd,
+        legacy,
+    )
+    .await
 }
 
 pub async fn dial_vmess_over(
@@ -282,8 +303,18 @@ pub async fn dial_vmess_over(
     security: VmessSecurity,
     target_host: &str,
     target_port: u16,
+    legacy: bool,
 ) -> Result<AnyStream> {
-    dial_vmess_over_cmd(stream, uuid, security, target_host, target_port, CMD_TCP).await
+    dial_vmess_over_cmd(
+        stream,
+        uuid,
+        security,
+        target_host,
+        target_port,
+        CMD_TCP,
+        legacy,
+    )
+    .await
 }
 
 async fn dial_vmess_over_cmd(
@@ -293,9 +324,15 @@ async fn dial_vmess_over_cmd(
     target_host: &str,
     target_port: u16,
     cmd: u8,
+    legacy: bool,
 ) -> Result<AnyStream> {
     let uuid_bytes = parse_uuid(uuid)?;
     let cmd_key = cmd_key(&uuid_bytes);
+
+    if legacy {
+        return dial_vmess_legacy_over_cmd(stream, &uuid_bytes, target_host, target_port, cmd)
+            .await;
+    }
 
     let mut req_iv = [0u8; 16];
     let mut req_key = [0u8; 16];
@@ -425,6 +462,436 @@ async fn dial_vmess_over_cmd(
 /// Incremental read state for the VMess response stream. Reading is driven
 /// purely by poll_read so the tokio::io::split lock is never held while
 /// waiting for the server, which would deadlock the write side.
+/// AES-128-CFB state for the legacy (alterId) VMess wire format. CFB
+/// encrypt and decrypt are symmetric: the keystream block is E(iv) and the
+/// IV feedbacks the ciphertext (the byte actually sent on the wire).
+struct Cfb128 {
+    cipher: Aes128,
+    iv: [u8; 16],
+    keystream: [u8; 16],
+    pos: usize,
+}
+
+impl Cfb128 {
+    fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        Self {
+            cipher: Aes128::new_from_slice(key).expect("16-byte aes key"),
+            iv: *iv,
+            keystream: [0u8; 16],
+            pos: 16,
+        }
+    }
+
+    /// XOR `data` with the CFB keystream. `encrypt` selects the feedback
+    /// source: the ciphertext byte for encryption, the raw input byte for
+    /// decryption (both equal the wire byte).
+    fn apply(&mut self, data: &mut [u8], encrypt: bool) {
+        for byte in data {
+            if self.pos == 16 {
+                let mut block = self.iv;
+                self.cipher.encrypt_block((&mut block).into());
+                self.keystream = block;
+                self.pos = 0;
+            }
+            let original = *byte;
+            *byte ^= self.keystream[self.pos];
+            self.pos += 1;
+            if encrypt {
+                self.iv[self.pos - 1] = *byte;
+            } else {
+                self.iv[self.pos - 1] = original;
+            }
+        }
+    }
+}
+
+/// Legacy alter-id: HMAC-MD5(alter_key, timestamp_be64).
+fn legacy_alter_id(alter_key: &[u8; 16], timestamp: u64) -> [u8; 16] {
+    use hmac::{Hmac, Mac};
+    type HmacMd5 = Hmac<Md5>;
+    let mut mac = <HmacMd5 as Mac>::new_from_slice(alter_key).expect("hmac key");
+    Mac::update(&mut mac, &timestamp.to_be_bytes());
+    let out = Mac::finalize(mac).into_bytes();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&out);
+    id
+}
+
+fn legacy_alter_key(uuid: &[u8; 16]) -> [u8; 16] {
+    let mut h = Md5::new();
+    h.update(uuid);
+    h.update(ALTER_ID_SALT);
+    h.finalize().into()
+}
+
+/// Legacy (alterId) VMess handshake: plaintext alter-id + AES-128-CFB
+/// encrypted instruction header, then CFB chunked body with fnv1a checksums
+/// on the request direction and plain length-prefixed chunks on the response.
+async fn dial_vmess_legacy_over_cmd(
+    mut stream: AnyStream,
+    uuid: &[u8; 16],
+    target_host: &str,
+    target_port: u16,
+    cmd: u8,
+) -> Result<AnyStream> {
+    let alter_key = legacy_alter_key(uuid);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let alter_id = legacy_alter_id(&alter_key, timestamp);
+
+    let mut req_iv = [0u8; 16];
+    let mut req_key = [0u8; 16];
+    rand::rng().fill_bytes(&mut req_iv);
+    rand::rng().fill_bytes(&mut req_key);
+    let resp_header = rand::random::<u8>();
+
+    // Instruction section, identical shape to AEAD but security=legacy.
+    let mut header = Vec::with_capacity(64);
+    header.push(1); // version
+    header.extend_from_slice(&req_iv);
+    header.extend_from_slice(&req_key);
+    header.push(resp_header);
+    header.push(OPT_S);
+    let padding_len = (rand::random::<u8>() & 0x0f) as usize;
+    header.push(((padding_len as u8) << 4) | SEC_LEGACY);
+    header.push(0); // reserved
+    header.push(cmd);
+    header.extend_from_slice(&target_port.to_be_bytes());
+    append_addr(&mut header, target_host)?;
+    let mut pad = vec![0u8; padding_len];
+    if padding_len > 0 {
+        rand::rng().fill_bytes(&mut pad);
+        header.extend_from_slice(&pad);
+    }
+    let checksum = fnv1a32(&header);
+    header.extend_from_slice(&checksum.to_be_bytes());
+
+    // Header encryption: key = MD5(uuid || AEAD salt), iv = MD5(ts||ts||ts).
+    let cmd_key = cmd_key(uuid);
+    let mut time_hash = Md5::new();
+    for _ in 0..3 {
+        time_hash.update(timestamp.to_be_bytes());
+    }
+    let header_iv: [u8; 16] = time_hash.finalize().into();
+    let mut enc_header = header.clone();
+    Cfb128::new(&cmd_key, &header_iv).apply(&mut enc_header, true);
+
+    let mut req = Vec::with_capacity(16 + enc_header.len());
+    req.extend_from_slice(&alter_id);
+    req.extend_from_slice(&enc_header);
+    stream.write_all(&req).await?;
+
+    // Response keys are the MD5 of the request key/iv.
+    let resp_key: [u8; 16] = {
+        let mut h = Md5::new();
+        h.update(req_key);
+        h.finalize().into()
+    };
+    let resp_iv: [u8; 16] = {
+        let mut h = Md5::new();
+        h.update(req_iv);
+        h.finalize().into()
+    };
+
+    Ok(AnyStream::new(VmessStreamLegacy {
+        inner: stream,
+        enc: Cfb128::new(&req_key, &req_iv),
+        dec: Some(Cfb128::new(&resp_key, &resp_iv)),
+        resp_header,
+        state: LegacyReadState::RespHeader {
+            buf: [0u8; 4],
+            filled: 0,
+        },
+        packet_mode: cmd == CMD_UDP,
+        read_buf: Vec::new(),
+        read_pos: 0,
+        read_waker: None,
+        write_waker: None,
+    }))
+}
+
+/// Incremental read state for the legacy response stream.
+enum LegacyReadState {
+    /// 4-byte response header: resp-header(1) | reserved(1) | cmd-len(2).
+    RespHeader { buf: [u8; 4], filled: usize },
+    /// Dropping the command payload the server attached to the response.
+    CmdData { remaining: usize },
+    /// 2-byte big-endian chunk length.
+    ChunkLen { buf: [u8; 2], filled: usize },
+    /// Payload of a response chunk.
+    Payload { remaining: usize },
+}
+
+/// Legacy (alterId) VMess stream with CFB body encryption.
+struct VmessStreamLegacy {
+    inner: AnyStream,
+    enc: Cfb128,
+    dec: Option<Cfb128>,
+    resp_header: u8,
+    state: LegacyReadState,
+    packet_mode: bool,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_waker: Option<std::task::Waker>,
+    write_waker: Option<std::task::Waker>,
+}
+
+impl VmessStreamLegacy {
+    fn finish_read(
+        &mut self,
+        _cx: &mut TaskContext<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.read_pos < self.read_buf.len() {
+            let n = out.remaining().min(self.read_buf.len() - self.read_pos);
+            out.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
+            self.read_pos += n;
+            if self.read_pos == self.read_buf.len() {
+                self.read_buf.clear();
+                self.read_pos = 0;
+            }
+            if let Some(waker) = self.write_waker.take() {
+                waker.wake();
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(waker) = self.read_waker.take() {
+            waker.wake();
+        }
+        Poll::Pending
+    }
+}
+
+impl VmessStreamLegacy {
+    /// Read exactly `want` bytes into `buf[filled..]`, applying the CFB
+    /// decrypt stream. Works on field borrows so it can run inside a
+    /// `match &mut self.state` arm.
+    fn poll_read_exact_cfb(
+        inner: &mut AnyStream,
+        dec: &mut Cfb128,
+        cx: &mut TaskContext<'_>,
+        buf: &mut [u8],
+        filled: &mut usize,
+        want: usize,
+    ) -> Poll<io::Result<()>> {
+        while *filled < want {
+            let mut slice_buf = [0u8; 512];
+            let n = slice_buf.len().min(want - *filled);
+            let mut rb = ReadBuf::new(&mut slice_buf[..n]);
+            match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let got = rb.filled().len();
+                    if got == 0 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "vmess legacy stream closed mid-frame",
+                        )));
+                    }
+                    let mut data = slice_buf[..got].to_vec();
+                    dec.apply(&mut data, false);
+                    buf[*filled..*filled + got].copy_from_slice(&data);
+                    *filled += got;
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for VmessStreamLegacy {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if this.read_pos < this.read_buf.len() {
+                return this.finish_read(cx, out);
+            }
+            match &mut this.state {
+                LegacyReadState::RespHeader { buf, filled } => {
+                    let dec = this.dec.as_mut().expect("legacy dec initialized");
+                    let inner = &mut this.inner;
+                    match Self::poll_read_exact_cfb(inner, dec, cx, buf, filled, 4) {
+                        Poll::Pending => {
+                            if let Some(waker) = this.read_waker.take() {
+                                waker.wake();
+                            }
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            if buf[0] != this.resp_header {
+                                return Poll::Ready(Err(io::Error::other(
+                                    "bad vmess legacy response header",
+                                )));
+                            }
+                            let cmd_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                            if cmd_len > 0 {
+                                this.state = LegacyReadState::CmdData { remaining: cmd_len };
+                            } else {
+                                this.state = LegacyReadState::ChunkLen {
+                                    buf: [0u8; 2],
+                                    filled: 0,
+                                };
+                            }
+                        }
+                    }
+                }
+                LegacyReadState::CmdData { remaining } => {
+                    let want = (*remaining).min(512);
+                    let mut discard = [0u8; 512];
+                    let mut rb = ReadBuf::new(&mut discard[..want]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                        Poll::Pending => {
+                            if let Some(waker) = this.read_waker.take() {
+                                waker.wake();
+                            }
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let got = rb.filled().len();
+                            if got == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "vmess legacy command data truncated",
+                                )));
+                            }
+                            let dec = this.dec.as_mut().expect("legacy dec initialized");
+                            dec.apply(&mut discard[..got], false);
+                            *remaining -= got;
+                            if *remaining == 0 {
+                                this.state = LegacyReadState::ChunkLen {
+                                    buf: [0u8; 2],
+                                    filled: 0,
+                                };
+                            }
+                        }
+                    }
+                }
+                LegacyReadState::ChunkLen { buf, filled } => {
+                    let dec = this.dec.as_mut().expect("legacy dec initialized");
+                    let inner = &mut this.inner;
+                    match Self::poll_read_exact_cfb(inner, dec, cx, buf, filled, 2) {
+                        Poll::Pending => {
+                            if let Some(waker) = this.read_waker.take() {
+                                waker.wake();
+                            }
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let len = u16::from_be_bytes(*buf) as usize;
+                            if len == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "vmess legacy zero-length chunk",
+                                )));
+                            }
+                            this.read_buf.resize(len, 0);
+                            this.state = LegacyReadState::Payload { remaining: len };
+                        }
+                    }
+                }
+                LegacyReadState::Payload { remaining } => {
+                    let want = (*remaining).min(512);
+                    let mut chunk = [0u8; 512];
+                    let mut rb = ReadBuf::new(&mut chunk[..want]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                        Poll::Pending => {
+                            if let Some(waker) = this.read_waker.take() {
+                                waker.wake();
+                            }
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let got = rb.filled().len();
+                            if got == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "vmess legacy payload truncated",
+                                )));
+                            }
+                            let dec = this.dec.as_mut().expect("legacy dec initialized");
+                            let start = this.read_buf.len() - *remaining;
+                            dec.apply(&mut chunk[..got], false);
+                            this.read_buf[start..start + got].copy_from_slice(&chunk[..got]);
+                            *remaining -= got;
+                            if *remaining == 0 {
+                                if this.packet_mode {
+                                    // Each response chunk is one UDP datagram.
+                                    this.state = LegacyReadState::ChunkLen {
+                                        buf: [0u8; 2],
+                                        filled: 0,
+                                    };
+                                } else {
+                                    this.state = LegacyReadState::Payload { remaining: 0 };
+                                    // Stream mode: emit this chunk, keep reading more.
+                                }
+                            }
+                            // Fall through to finish_read with data available.
+                            this.read_pos = 0;
+                            return this.finish_read(cx, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for VmessStreamLegacy {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // Request chunk: len(2B, = 4 + payload) | fnv1a32(payload)(4B) | payload.
+        let checksum = fnv1a32(buf);
+        let mut chunk = Vec::with_capacity(6 + buf.len());
+        chunk.extend_from_slice(&((4 + buf.len()) as u16).to_be_bytes());
+        chunk.extend_from_slice(&checksum.to_be_bytes());
+        chunk.extend_from_slice(buf);
+        this.enc.apply(&mut chunk, true);
+        match Pin::new(&mut this.inner).poll_write(cx, &chunk) {
+            Poll::Ready(Ok(n)) => {
+                // Only report the payload bytes as written.
+                if n >= 6 {
+                    Poll::Ready(Ok(buf.len()))
+                } else {
+                    Poll::Ready(Ok(0))
+                }
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if let Some(waker) = this.write_waker.take() {
+                    waker.wake();
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 enum ReadState {
     /// AEAD response header length (18 bytes).
     RespLen { buf: [u8; 18], filled: usize },
@@ -2052,6 +2519,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_handshake_wire_format_matches_v2ray_alterid() {
+        use tokio::io::AsyncReadExt;
+        let (client, mut server) = tokio::io::duplex(8192);
+        let client_task = tokio::spawn(async move {
+            let mut uuid = [0u8; 16];
+            uuid[..4].copy_from_slice(&[0x02, 0x33, 0xd1, 0x1c]);
+            dial_vmess_legacy_over_cmd(AnyStream::new(client), &uuid, "origin.test", 443, CMD_TCP)
+                .await
+        });
+
+        // 1. Read the 16-byte plaintext alter-id.
+        let mut alter_id = [0u8; 16];
+        server.read_exact(&mut alter_id).await.unwrap();
+        // 2. Read the CFB-encrypted instruction header and decrypt it.
+        let mut enc = [0u8; 256];
+        let n = server.read(&mut enc).await.unwrap();
+        assert!(n >= 60, "header too short: {n}");
+
+        // Reconstruct the expected header: version(1)+iv(16)+key(16)+resp(1)
+        // +opt(1)+sec(1)+reserved(1)+cmd(1)+port(2)+addr(1+11+2)+pad+fnv(4).
+        let header = enc[..n].to_vec();
+        let uuid = [0x02u8, 0x33, 0xd1, 0x1c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cmd_key = cmd_key(&uuid);
+        // Timestamp is not observable; brute the CFB IV by trying the current
+        // second (the test runs inside the same second the handshake used).
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap();
+        let mut iv: [u8; 16];
+        let mut decrypted = None;
+        for candidate in [ts, ts - 1] {
+            let mut h = Md5::new();
+            for _ in 0..3 {
+                h.update(candidate.to_be_bytes());
+            }
+            iv = h.finalize().into();
+            let mut try_header = header.clone();
+            Cfb128::new(&cmd_key, &iv).apply(&mut try_header, false);
+            if try_header[0] == 1 && try_header.len() >= 41 {
+                // version byte and the fnv1a checksum should match.
+                let payload_len = try_header.len() - 4;
+                let stored = u32::from_be_bytes(try_header[payload_len..].try_into().unwrap());
+                if stored == fnv1a32(&try_header[..payload_len]) {
+                    decrypted = Some(try_header);
+                    break;
+                }
+            }
+        }
+        let header = decrypted.expect("failed to decrypt legacy header");
+        assert_eq!(header[0], 1, "version");
+        assert_eq!(header[34], OPT_S, "option");
+        assert_eq!(header[35] & 0x0f, SEC_LEGACY, "security");
+        assert_eq!(header[37], CMD_TCP, "command");
+        // port(2) then addr: ATYP=0x02 domain "origin.test" (11)
+        assert_eq!(&header[38..40], &443u16.to_be_bytes());
+        assert_eq!(header[40], ADDR_DOMAIN);
+        assert_eq!(header[41], 11); // domain length
+        assert_eq!(&header[42..42 + 11], b"origin.test");
+        // Alter-id is the HMAC-MD5(alter_key, ts).
+        let alter_key = legacy_alter_key(&uuid);
+        assert_eq!(alter_id, legacy_alter_id(&alter_key, ts));
+
+        drop(server);
+        let _ = client_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn udp_can_start_over_an_existing_transport() {
         let (client, mut server) = tokio::io::duplex(4096);
         let _stream = dial_vmess_udp_over(
@@ -2066,6 +2601,7 @@ mod tests {
             None,
             &[],
             None,
+            false,
             false,
             None,
             None,

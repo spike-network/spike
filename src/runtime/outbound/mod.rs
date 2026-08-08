@@ -486,6 +486,8 @@ pub enum Outbound {
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
         server_cert_verify_name: Option<String>,
+        /// AEAD (true) or legacy alterId (false) handshake (`vmess-aead`).
+        aead: bool,
         ws: bool,
         ws_path: Option<String>,
         ws_headers: Option<String>,
@@ -1000,6 +1002,7 @@ pub async fn dial_with_transport(
             server_cert_fingerprint_sha256,
             alpn,
             server_cert_verify_name,
+            aead,
             ws,
             ws_path,
             ws_headers,
@@ -1032,7 +1035,7 @@ pub async fn dial_with_transport(
                     )
                     .await?;
                 }
-                vmess::dial_vmess_over(t, uuid, *security, target_host, target_port).await
+                vmess::dial_vmess_over(t, uuid, *security, target_host, target_port, !*aead).await
             } else {
                 vmess::dial_vmess(
                     server,
@@ -1045,6 +1048,7 @@ pub async fn dial_with_transport(
                     *server_cert_fingerprint_sha256,
                     alpn,
                     server_cert_verify_name.as_deref(),
+                    !*aead,
                     *ws,
                     ws_path.as_deref(),
                     ws_headers.as_deref(),
@@ -1734,6 +1738,7 @@ mod parse_tests {
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
                 server_cert_verify_name: None,
+                aead: true,
                 ws: false,
                 ws_path: None,
                 ws_headers: None,
