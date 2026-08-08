@@ -915,8 +915,13 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
         "ss" => {
             let method = param_str(p, "encrypt-method")
                 .ok_or_else(|| anyhow::anyhow!("ss missing encrypt-method"))?;
-            let password =
-                param_str(p, "password").ok_or_else(|| anyhow::anyhow!("ss missing password"))?;
+            let parsed_method = SsMethod::parse(&method)?;
+            // `none` requires no password; every other method does.
+            let password = if parsed_method == SsMethod::None {
+                param_str(p, "password").unwrap_or_default()
+            } else {
+                param_str(p, "password").ok_or_else(|| anyhow::anyhow!("ss missing password"))?
+            };
             let udp_port = param_str(p, "udp-port")
                 .map(|value| {
                     value
@@ -936,7 +941,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("missing server"))?,
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
-                method: SsMethod::parse(&method)?,
+                method: parsed_method,
                 password,
                 obfs: param_str(p, "obfs"),
                 obfs_host: param_str(p, "obfs-host"),

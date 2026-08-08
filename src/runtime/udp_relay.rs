@@ -12,7 +12,9 @@ use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
 use crate::runtime::outbound::hysteria2::{Hy2Config, Hy2UdpConn};
-use crate::runtime::outbound::ss::{Ss2022UdpSession, SsAead2017Udp, SsMethod};
+use crate::runtime::outbound::ss::{
+    Ss2022UdpSession, SsAead2017Udp, SsMethod, encode_addr, parse_addr,
+};
 use crate::runtime::outbound::tuic::{TuicConfig, TuicUdpConn};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::policy::LeafPolicy;
@@ -2271,10 +2273,15 @@ async fn recv_optional_udp(
 enum SsUdpCrypto {
     Ss2022(Box<Ss2022UdpSession>),
     Aead2017(SsAead2017Udp),
+    /// `none` method: plaintext `addr || payload` datagrams.
+    Plaintext,
 }
 
 impl SsUdpCrypto {
     fn new(method: SsMethod, password: &str) -> Result<Self> {
+        if method == SsMethod::None {
+            return Ok(Self::Plaintext);
+        }
         if method.is_2022() {
             Ok(Self::Ss2022(Box::new(Ss2022UdpSession::new(
                 method, password,
@@ -2288,6 +2295,11 @@ impl SsUdpCrypto {
         match self {
             Self::Ss2022(session) => session.seal(host, port, payload),
             Self::Aead2017(crypto) => crypto.seal(host, port, payload),
+            Self::Plaintext => {
+                let mut packet = encode_addr(host, port)?;
+                packet.extend_from_slice(payload);
+                Ok(packet)
+            }
         }
     }
 
@@ -2295,6 +2307,10 @@ impl SsUdpCrypto {
         match self {
             Self::Ss2022(session) => session.open(packet),
             Self::Aead2017(crypto) => crypto.open(packet),
+            Self::Plaintext => {
+                let (host, port, used) = parse_addr(packet)?;
+                Ok((host, port, packet[used..].to_vec()))
+            }
         }
     }
 }
@@ -2898,6 +2914,19 @@ mod tests {
     use crate::profile::{ParseOptions, parse_str};
     use crate::runtime::policy::PolicyTable;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn ss_none_udp_is_plaintext_addr_payload() {
+        let mut crypto = SsUdpCrypto::new(SsMethod::None, "").unwrap();
+        let packet = crypto.seal("origin.test", 5353, b"hello").unwrap();
+        // Plaintext: starts with a SOCKS5-style domain address.
+        assert_eq!(packet[0], 0x03); // ATYP domain
+        assert_eq!(packet[1], 11); // "origin.test"
+        let (host, port, data) = crypto.open(&packet).unwrap();
+        assert_eq!(host, "origin.test");
+        assert_eq!(port, 5353);
+        assert_eq!(data, b"hello");
+    }
 
     fn engine_from_profile(source: &str) -> Arc<PolicyEngine> {
         let profile = parse_str(

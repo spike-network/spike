@@ -1862,7 +1862,7 @@ enabled = true
     #[test]
     fn invalid_runnable_proxy_is_reported_as_unsupported() {
         let profile = parse_str(
-            "[Proxy]\nBad = ss, 127.0.0.1, 8388, encrypt-method=none, password=x\n",
+            "[Proxy]\nBad = ss, 127.0.0.1, 8388, encrypt-method=aes-256-cfb8, password=x\n",
             &ParseOptions {
                 expand_includes: false,
                 ..Default::default()

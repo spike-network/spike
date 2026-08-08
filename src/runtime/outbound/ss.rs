@@ -19,6 +19,8 @@ const LEN_SIZE: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SsMethod {
+    /// No encryption (Surge `none`); plaintext relay.
+    None,
     Aes128Gcm,
     Aes192Gcm,
     Aes256Gcm,
@@ -43,6 +45,7 @@ pub enum SsMethod {
 impl SsMethod {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
             "aes-128-gcm" => Ok(Self::Aes128Gcm),
             "aes-192-gcm" => Ok(Self::Aes192Gcm),
             "aes-256-gcm" => Ok(Self::Aes256Gcm),
@@ -79,6 +82,7 @@ impl SsMethod {
 
     pub fn key_len(self) -> usize {
         match self {
+            Self::None => 0,
             Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
             Self::Rc4 | Self::Rc4Md5 | Self::Aes128Cfb | Self::Aes128Ctr => 16,
             Self::Aes192Gcm | Self::Aes192Cfb | Self::Aes192Ctr => 24,
@@ -96,7 +100,11 @@ impl SsMethod {
     }
 
     pub fn salt_len(self) -> usize {
-        if self == Self::Rc4 { 0 } else { self.key_len() }
+        if matches!(self, Self::Rc4 | Self::None) {
+            0
+        } else {
+            self.key_len()
+        }
     }
 }
 
@@ -131,12 +139,19 @@ pub async fn dial_ss(
 
 /// Shadowsocks handshake over an already-connected transport.
 pub async fn dial_ss_over(
-    stream: AnyStream,
+    mut stream: AnyStream,
     method: SsMethod,
     password: &str,
     target_host: &str,
     target_port: u16,
 ) -> Result<AnyStream> {
+    if method == SsMethod::None {
+        // Plaintext: the SOCKS5-style address is written unencrypted and the
+        // remainder of the stream is relayed as-is (no salt, no length frames).
+        let addr = encode_addr(target_host, target_port)?;
+        stream.write_all(&addr).await?;
+        return Ok(stream);
+    }
     if method.is_2022() {
         dial_ss2022_over(stream, method, password, target_host, target_port).await
     } else if method.is_stream() {
@@ -1190,6 +1205,9 @@ impl AeadCipher {
                     .map_err(|e| anyhow::anyhow!("xchacha key: {e}"))?,
                 0,
             )),
+            SsMethod::None => {
+                bail!("none routed to AEAD path")
+            }
             SsMethod::Rc4
             | SsMethod::Rc4Md5
             | SsMethod::Aes128Cfb
@@ -1897,6 +1915,35 @@ mod tests {
         );
         assert_eq!(SsMethod::parse("rc4").unwrap(), SsMethod::Rc4);
         assert_eq!(SsMethod::parse("rc4-md5").unwrap(), SsMethod::Rc4Md5);
+        assert_eq!(SsMethod::parse("none").unwrap(), SsMethod::None);
+        assert_eq!(SsMethod::None.key_len(), 0);
+        assert_eq!(SsMethod::None.salt_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn none_method_relays_plaintext() {
+        // Client and server halves share one duplex; the none handshake writes
+        // the address in plaintext and both directions flow unencrypted.
+        let (client, server) = tokio::io::duplex(4096);
+        let client_task = tokio::spawn(async move {
+            dial_ss_over(
+                AnyStream::new(client),
+                SsMethod::None,
+                "",
+                "origin.test",
+                443,
+            )
+            .await
+        });
+        let mut server_half = AnyStream::new(server);
+        let mut addr = Vec::new();
+        server_half.read_buf(&mut addr).await.unwrap();
+        let (host, port, used) = parse_addr(&addr).unwrap();
+        assert_eq!(host, "origin.test");
+        assert_eq!(port, 443);
+        assert_eq!(used, addr.len());
+        let stream = client_task.await.unwrap().unwrap();
+        drop(stream);
     }
 
     #[test]
