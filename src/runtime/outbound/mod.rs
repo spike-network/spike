@@ -826,6 +826,7 @@ pub async fn dial_with_transport(
             server,
             port,
             psk,
+            version,
             reuse,
             obfs,
             obfs_host,
@@ -842,12 +843,13 @@ pub async fn dial_with_transport(
                     obfs_uri.as_deref(),
                 )
                 .await?;
-                snell::dial_snell_over(t, psk, *reuse, target_host, target_port).await
+                snell::dial_snell_over(t, psk, *version, *reuse, target_host, target_port).await
             } else {
                 snell::dial_snell(
                     server,
                     *port,
                     psk,
+                    *version,
                     *reuse,
                     obfs.as_deref(),
                     obfs_host.as_deref(),

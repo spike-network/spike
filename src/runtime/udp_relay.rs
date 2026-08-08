@@ -1989,6 +1989,39 @@ async fn run_outbound_session(
             };
             session_tuic(reply_sink, cfg, underlying, opts, rx, idle_timeout).await
         }
+        Outbound::Snell {
+            server,
+            port: sport,
+            psk,
+            version,
+            ..
+        } => {
+            if version < 3 {
+                bail!("Snell v{version} does not support UDP relay (v3+)");
+            }
+            if !matches!(underlying, PreparedUnderlying::None) {
+                bail!("snell does not support UDP underlying-proxy");
+            }
+            let mut transport = match underlying {
+                PreparedUnderlying::None => None,
+                _ => Some(match underlying {
+                    PreparedUnderlying::Stream(stream) => stream.dial().await?,
+                    _ => unreachable!(),
+                }),
+            };
+            session_snell(
+                reply_sink,
+                &server,
+                sport,
+                &psk,
+                version,
+                transport.take(),
+                opts,
+                rx,
+                idle_timeout,
+            )
+            .await
+        }
         Outbound::SnellV6 {
             server,
             port: sport,
@@ -2584,6 +2617,131 @@ async fn session_socks5_over_policy(
         }
     }
     Ok(())
+}
+
+/// Snell UDP-over-TCP session (v3+): one AEAD-framed TCP stream carries
+/// `0x01 0x06 0x00` (UDP command) then a sequence of packet frames.
+/// Request:  `0x01 forward | domain(len+host) | port | payload`
+///           `0x01 forward | 0x00 0x04/0x06 | ip | port | payload`
+/// Response: `0x04 | ipv4 | port | payload` | `0x06 | ipv6 | port | payload`
+#[allow(clippy::too_many_arguments)] // per-destination session params
+async fn session_snell(
+    reply_sink: UdpReplySink,
+    server: &str,
+    sport: u16,
+    psk: &str,
+    version: u8,
+    transport: Option<AnyStream>,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    use crate::runtime::outbound::snell::{SnellLegacyConn, dial_snell_over};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let stream = match transport {
+        Some(stream) => stream,
+        None => {
+            let tcp = crate::runtime::outbound::tcp_connect(server, sport, opts)
+                .await
+                .with_context(|| format!("snell udp connect {server}:{sport}"))?;
+            AnyStream::new(tcp)
+        }
+    };
+    // Open the Snell stream (SS AEAD-2017 for v3, v4 framing for v4/v5).
+    let mut snell_stream: AnyStream = if version >= 4 {
+        dial_snell_over(stream, psk, version, false, "0.0.0.0", 0).await?
+    } else {
+        let mut conn = SnellLegacyConn::new_for_udp(stream, psk.as_bytes(), version)?;
+        conn.write_udp_header().await?;
+        AnyStream::new(conn)
+    };
+    if version >= 4 {
+        // v4/v5: dial_snell_over wrote a CONNECT header; for UDP we must
+        // instead send the UDP command header. The v4 framing pads the first
+        // frame, so we send the UDP command as the first payload write.
+        snell_stream
+            .write_all(&[0x01, 0x06, 0x00])
+            .await
+            .context("snell udp command")?;
+    }
+
+    let (mut rd, mut wr) = tokio::io::split(snell_stream);
+    let mut buf = vec![0u8; 65535];
+
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some((host, port, payload)) = msg else { break; };
+                let packet = encode_snell_udp(&host, port, &payload);
+                if let Err(error) = wr.write_all(&packet).await {
+                    debug!(error = %error, "snell udp write");
+                    break;
+                }
+            }
+            result = rd.read(&mut buf) => {
+                match result {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Some((host, port, payload)) = parse_snell_udp_reply(&buf[..n]) {
+                            reply_sink.send(&host, port, &payload).await?;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(idle_timeout) => {
+                if rx.is_empty() { break; }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encode one Snell UDP request datagram.
+fn encode_snell_udp(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + payload.len());
+    out.push(0x01); // forward
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        out.push(0x00);
+        out.push(0x04);
+        out.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        out.push(0x00);
+        out.push(0x06);
+        out.extend_from_slice(&ip.octets());
+    } else {
+        out.push(host.len() as u8);
+        out.extend_from_slice(host.as_bytes());
+    }
+    out.extend_from_slice(&port.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Parse a Snell UDP response datagram (IPv4/IPv6 addresses only, as sent by
+/// the server).
+fn parse_snell_udp_reply(packet: &[u8]) -> Option<(String, u16, Vec<u8>)> {
+    match packet.first()? {
+        0x04 => {
+            if packet.len() < 1 + 4 + 2 {
+                return None;
+            }
+            let ip = std::net::Ipv4Addr::new(packet[1], packet[2], packet[3], packet[4]);
+            let port = u16::from_be_bytes([packet[5], packet[6]]);
+            Some((ip.to_string(), port, packet[7..].to_vec()))
+        }
+        0x06 => {
+            if packet.len() < 1 + 16 + 2 {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&packet[1..17]);
+            let ip = std::net::Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([packet[17], packet[18]]);
+            Some((ip.to_string(), port, packet[19..].to_vec()))
+        }
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // per-destination session params

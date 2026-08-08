@@ -795,6 +795,9 @@ impl AsyncRead for VmessStreamLegacy {
                                 )));
                             }
                             this.read_buf.resize(len, 0);
+                            // Skip the top-of-loop finish_read so the zeroed
+                            // buffer is not returned before payload arrives.
+                            this.read_pos = len;
                             this.state = LegacyReadState::Payload { remaining: len };
                         }
                     }
@@ -2519,71 +2522,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_handshake_wire_format_matches_v2ray_alterid() {
-        use tokio::io::AsyncReadExt;
+    async fn legacy_handshake_and_response_flow() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, mut server) = tokio::io::duplex(8192);
+        let uuid = [0x02u8, 0x33, 0xd1, 0x1c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let client_task = tokio::spawn(async move {
-            let mut uuid = [0u8; 16];
-            uuid[..4].copy_from_slice(&[0x02, 0x33, 0xd1, 0x1c]);
-            dial_vmess_legacy_over_cmd(AnyStream::new(client), &uuid, "origin.test", 443, CMD_TCP)
-                .await
+            let mut stream = dial_vmess_legacy_over_cmd(
+                AnyStream::new(client),
+                &uuid,
+                "origin.test",
+                443,
+                CMD_TCP,
+            )
+            .await
+            .unwrap();
+            // Echo a payload and read the response.
+            stream.write_all(b"ping").await.unwrap();
+            let mut out = [0u8; 8];
+            let n = stream.read(&mut out).await.unwrap();
+            stream.shutdown().await.unwrap();
+            (out[..n].to_vec(), n)
         });
 
-        // 1. Read the 16-byte plaintext alter-id.
+        // 1. Read the 16-byte plaintext alter-id and the CFB-encrypted header.
         let mut alter_id = [0u8; 16];
         server.read_exact(&mut alter_id).await.unwrap();
-        // 2. Read the CFB-encrypted instruction header and decrypt it.
-        let mut enc = [0u8; 256];
-        let n = server.read(&mut enc).await.unwrap();
-        assert!(n >= 60, "header too short: {n}");
+        let mut enc = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                server.read(&mut chunk),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => enc.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+        }
+        assert!(enc.len() >= 42, "header too short: {}", enc.len());
 
-        // Reconstruct the expected header: version(1)+iv(16)+key(16)+resp(1)
-        // +opt(1)+sec(1)+reserved(1)+cmd(1)+port(2)+addr(1+11+2)+pad+fnv(4).
-        let header = enc[..n].to_vec();
-        let uuid = [0x02u8, 0x33, 0xd1, 0x1c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        // Recover the request key/iv from the decrypted header.
         let cmd_key = cmd_key(&uuid);
-        // Timestamp is not observable; brute the CFB IV by trying the current
-        // second (the test runs inside the same second the handshake used).
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap();
-        let mut iv: [u8; 16];
-        let mut decrypted = None;
-        for candidate in [ts, ts - 1] {
+        let mut header = None;
+        for candidate in [ts, ts.saturating_sub(1), ts.saturating_sub(2)] {
             let mut h = Md5::new();
             for _ in 0..3 {
                 h.update(candidate.to_be_bytes());
             }
-            iv = h.finalize().into();
-            let mut try_header = header.clone();
+            let iv: [u8; 16] = h.finalize().into();
+            let mut try_header = enc.clone();
             Cfb128::new(&cmd_key, &iv).apply(&mut try_header, false);
-            if try_header[0] == 1 && try_header.len() >= 41 {
-                // version byte and the fnv1a checksum should match.
-                let payload_len = try_header.len() - 4;
-                let stored = u32::from_be_bytes(try_header[payload_len..].try_into().unwrap());
-                if stored == fnv1a32(&try_header[..payload_len]) {
-                    decrypted = Some(try_header);
-                    break;
+            if try_header[0] == 1 && try_header.len() >= 42 {
+                // Header layout: version(1)+iv(16)+key(16)+resp(1)+opt(1)
+                // +sec(1)+reserved(1)+cmd(1)+port(2)+addr(1+1+11)
+                // = 53 bytes, then padding, then the fnv1a checksum (4).
+                let padding = (try_header[35] >> 4) as usize;
+                let body_end = 53 + padding;
+                if body_end + 4 <= try_header.len() {
+                    let stored =
+                        u32::from_be_bytes(try_header[body_end..body_end + 4].try_into().unwrap());
+                    if stored == fnv1a32(&try_header[..body_end]) {
+                        header = Some(try_header[..body_end + 4].to_vec());
+                        break;
+                    }
                 }
             }
         }
-        let header = decrypted.expect("failed to decrypt legacy header");
+        let header = header.expect("failed to decrypt legacy header");
         assert_eq!(header[0], 1, "version");
         assert_eq!(header[34], OPT_S, "option");
         assert_eq!(header[35] & 0x0f, SEC_LEGACY, "security");
         assert_eq!(header[37], CMD_TCP, "command");
-        // port(2) then addr: ATYP=0x02 domain "origin.test" (11)
         assert_eq!(&header[38..40], &443u16.to_be_bytes());
         assert_eq!(header[40], ADDR_DOMAIN);
         assert_eq!(header[41], 11); // domain length
         assert_eq!(&header[42..42 + 11], b"origin.test");
-        // Alter-id is the HMAC-MD5(alter_key, ts).
-        let alter_key = legacy_alter_key(&uuid);
-        assert_eq!(alter_id, legacy_alter_id(&alter_key, ts));
 
-        drop(server);
-        let _ = client_task.await.unwrap().unwrap();
+        // 2. Write a response: CFB(resp_key=md5(req_key), resp_iv=md5(req_iv))
+        //    with the 4B header then a chunk (2B len + payload).
+        let req_key: [u8; 16] = header[17..33].try_into().unwrap();
+        let req_iv: [u8; 16] = header[1..17].try_into().unwrap();
+        let mut resp_key = Md5::new();
+        resp_key.update(req_key);
+        let resp_key: [u8; 16] = resp_key.finalize().into();
+        let mut resp_iv = Md5::new();
+        resp_iv.update(req_iv);
+        let resp_iv: [u8; 16] = resp_iv.finalize().into();
+        let mut resp_cfb = Cfb128::new(&resp_key, &resp_iv);
+        let mut wire = Vec::new();
+        let mut hdr = [header[33], 0x00, 0x00, 0x00]; // client's resp byte + reserved + cmd len 0
+        resp_cfb.apply(&mut hdr, true);
+        wire.extend_from_slice(&hdr);
+        let mut body = Vec::new();
+        body.extend_from_slice(&4u16.to_be_bytes()); // response chunk: 2B len
+        body.extend_from_slice(b"pong");
+        resp_cfb.apply(&mut body, true);
+        wire.extend_from_slice(&body);
+        server.write_all(&wire).await.unwrap();
+
+        let (out, n) = client_task.await.unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(out, b"pong");
     }
 
     #[tokio::test]

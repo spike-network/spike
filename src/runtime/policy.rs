@@ -985,6 +985,25 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             let port = p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?;
             let user_key = param_str(p, "user-key").unwrap_or_default();
             match version {
+                1..=3 => {
+                    // v1: chacha20-poly1305; v2/v3: aes-128-gcm (SS AEAD-2017
+                    // framing). v2 always reuses; v1/v3 never do. Surge allows
+                    // http/tls obfs on v1-v3.
+                    let reuse = version == 2;
+                    let obfs = param_str(p, "obfs");
+                    let obfs_host = param_str(p, "obfs-host");
+                    let obfs_uri = param_str(p, "obfs-uri");
+                    Ok(Outbound::Snell {
+                        server,
+                        port,
+                        psk,
+                        version,
+                        reuse,
+                        obfs,
+                        obfs_host,
+                        obfs_uri,
+                    })
+                }
                 4 | 5 => {
                     let reuse = param_bool_strict(p, "reuse")?.unwrap_or(false);
                     let obfs = param_str(p, "obfs");

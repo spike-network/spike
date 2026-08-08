@@ -1371,7 +1371,7 @@ fn proxy_parameter_classification(
             }
         }
         "version" => {
-            if proxy_type == "snell" && matches!(value.trim(), "4" | "5") {
+            if proxy_type == "snell" && matches!(value.trim(), "1" | "2" | "3" | "4" | "5") {
                 classified(
                     CapabilityStatus::Active,
                     "selects an implemented Snell wire version",
