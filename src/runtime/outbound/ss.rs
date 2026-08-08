@@ -675,7 +675,8 @@ async fn dial_ss2022_over(
     target_host: &str,
     target_port: u16,
 ) -> Result<AnyStream> {
-    let psk = decode_ss2022_psk(password, method.key_len())?;
+    let keys = decode_ss2022_keys(password, method.key_len())?;
+    let psk = keys.server;
     let salt_len = method.salt_len();
     let mut salt = vec![0u8; salt_len];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
@@ -707,9 +708,21 @@ async fn dial_ss2022_over(
     let n1 = enc.next_nonce();
     let enc_var = enc.seal(n1, &var_hdr)?;
 
-    // Single write: salt + fixed + var
-    let mut first = Vec::with_capacity(salt_len + enc_fixed.len() + enc_var.len());
+    // Multi-user identity header (16B) sits between salt and the AEAD chunks.
+    let eih = if let Some(user_key) = &keys.user {
+        Some(ss2022_eih(&psk, &salt, user_key)?)
+    } else {
+        None
+    };
+
+    // Single write: salt + [eih] + fixed + var
+    let mut first = Vec::with_capacity(
+        salt_len + eih.map(|_| 16).unwrap_or(0) + enc_fixed.len() + enc_var.len(),
+    );
     first.extend_from_slice(&salt);
+    if let Some(eih) = eih {
+        first.extend_from_slice(&eih);
+    }
     first.extend_from_slice(&enc_fixed);
     first.extend_from_slice(&enc_var);
     stream.write_all(&first).await?;
@@ -735,9 +748,35 @@ async fn dial_ss2022_over(
     }))
 }
 
-fn decode_ss2022_psk(password: &str, key_len: usize) -> Result<Vec<u8>> {
-    // PSK is base64; also accept raw bytes of exact length
+/// SS2022 keys parsed from `password` (`base64(serverKey)[:base64(userKey)]`).
+struct Ss2022Keys {
+    /// Server identity key; also the AEAD session key source.
+    server: Vec<u8>,
+    /// Optional user identity key for multi-user authentication.
+    user: Option<Vec<u8>>,
+}
+
+fn decode_ss2022_keys(password: &str, key_len: usize) -> Result<Ss2022Keys> {
+    // `serverKey:userKey` multi-user form, both base64 (or raw) of key_len.
     let t = password.trim();
+    if let Some((server_part, user_part)) = t.split_once(':') {
+        let server = decode_ss2022_key(server_part, key_len)
+            .with_context(|| "ss2022 serverKey is invalid")?;
+        let user =
+            decode_ss2022_key(user_part, key_len).with_context(|| "ss2022 userKey is invalid")?;
+        return Ok(Ss2022Keys {
+            server,
+            user: Some(user),
+        });
+    }
+    Ok(Ss2022Keys {
+        server: decode_ss2022_key(t, key_len)?,
+        user: None,
+    })
+}
+
+/// Decode one key: base64 of exactly `key_len` bytes, or raw bytes.
+fn decode_ss2022_key(t: &str, key_len: usize) -> Result<Vec<u8>> {
     if let Ok(b) = b64_decode(t) {
         if b.len() == key_len {
             return Ok(b);
@@ -752,6 +791,25 @@ fn decode_ss2022_psk(password: &str, key_len: usize) -> Result<Vec<u8>> {
         return Ok(t.as_bytes().to_vec());
     }
     bail!("ss2022 password must be base64 PSK of {key_len} bytes");
+}
+
+/// blake3-512 hash truncated to 16 bytes; the SS2022 identity of a user key.
+fn ss2022_identity_hash(user_key: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 64];
+    let mut reader = blake3::Hasher::new().update(user_key).finalize_xof();
+    reader.fill(&mut out);
+    out[..16].try_into().unwrap()
+}
+
+/// AES-ECB-encrypted identity header appended to SS2022 multi-user requests.
+fn ss2022_eih(server_key: &[u8], salt: &[u8], user_key: &[u8]) -> Result<[u8; 16]> {
+    let mut material = Vec::with_capacity(server_key.len() + salt.len());
+    material.extend_from_slice(server_key);
+    material.extend_from_slice(salt);
+    let subkey = blake3::derive_key("shadowsocks 2022 identity subkey", &material);
+    let cipher = AesEcb::new(&subkey[..server_key.len()])?;
+    let identity = ss2022_identity_hash(user_key);
+    Ok(cipher.encrypt_block(&identity))
 }
 
 fn blake3_session_subkey(psk: &[u8], salt: &[u8]) -> [u8; 32] {
@@ -1514,6 +1572,8 @@ pub(crate) fn parse_addr(buf: &[u8]) -> Result<(String, u16, usize)> {
 pub struct Ss2022UdpSession {
     method: SsMethod,
     psk: Vec<u8>,
+    /// Optional user identity key (multi-user `serverKey:userKey`).
+    user_key: Option<Vec<u8>>,
     session_id: [u8; 8],
     packet_id: u64,
     /// Separator block cipher keyed with the PSK, reused for every packet.
@@ -1532,7 +1592,11 @@ impl Ss2022UdpSession {
         if !method.is_2022() {
             bail!("not an ss2022 method");
         }
-        let psk = decode_ss2022_psk(password, method.key_len())?;
+        let keys = decode_ss2022_keys(password, method.key_len())?;
+        if method == SsMethod::Blake3Chacha20Poly1305 && keys.user.is_some() {
+            bail!("2022-blake3-chacha20-poly1305 does not support multi-user auth");
+        }
+        let psk = keys.server;
         let mut session_id = [0u8; 8];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut session_id);
         let seal_subkey = blake3_session_subkey(&psk, &session_id);
@@ -1546,6 +1610,7 @@ impl Ss2022UdpSession {
         Ok(Self {
             method,
             psk,
+            user_key: keys.user,
             session_id,
             packet_id: 0,
             sep_cipher,
@@ -1583,6 +1648,19 @@ impl Ss2022UdpSession {
         sep[8..].copy_from_slice(&self.packet_id.to_be_bytes());
         let enc_sep = self.sep_cipher.encrypt_block(&sep);
 
+        // Multi-user: 16B identity header = AES(serverKey, sep_plain XOR
+        // hash(userKey)) right after the encrypted separator block.
+        let eih = if let Some(user_key) = &self.user_key {
+            let identity = ss2022_identity_hash(user_key);
+            let mut block = sep;
+            for (a, b) in block.iter_mut().zip(identity.iter()) {
+                *a ^= b;
+            }
+            Some(self.sep_cipher.encrypt_block(&block))
+        } else {
+            None
+        };
+
         let mut body = Vec::with_capacity(32 + payload.len());
         body.push(0u8); // client
         body.extend_from_slice(&ts.to_be_bytes());
@@ -1595,8 +1673,11 @@ impl Ss2022UdpSession {
         let ct = self.seal_cipher.seal(&nonce, &body)?;
         self.packet_id = self.packet_id.wrapping_add(1);
 
-        let mut out = Vec::with_capacity(16 + ct.len());
+        let mut out = Vec::with_capacity(16 + eih.map(|_| 16).unwrap_or(0) + ct.len());
         out.extend_from_slice(&enc_sep);
+        if let Some(eih) = eih {
+            out.extend_from_slice(&eih);
+        }
         out.extend_from_slice(&ct);
         Ok(out)
     }
@@ -2390,6 +2471,52 @@ mod tests {
         );
         assert_eq!(SsMethod::XChacha20IetfPoly1305.key_len(), 32);
         assert!(!SsMethod::XChacha20IetfPoly1305.is_2022());
+    }
+
+    #[test]
+    fn ss2022_multi_user_keys_parse_and_eih_roundtrips() {
+        // serverKey:userKey, both base64 of 16 zero bytes (aes-128-gcm).
+        let password = "AAAAAAAAAAAAAAAAAAAAAA==:AAAAAAAAAAAAAAAAAAAAAA==";
+        let keys = decode_ss2022_keys(password, 16).unwrap();
+        assert!(keys.user.is_some());
+
+        // EIH must be recoverable the way the server does it:
+        // decrypt with AES(blake3("shadowsocks 2022 identity subkey", server||salt)).
+        let salt = [7u8; 16];
+        let eih = ss2022_eih(&keys.server, &salt, keys.user.as_ref().unwrap()).unwrap();
+        let mut material = Vec::with_capacity(32);
+        material.extend_from_slice(&keys.server);
+        material.extend_from_slice(&salt);
+        let subkey = blake3::derive_key("shadowsocks 2022 identity subkey", &material);
+        let cipher = AesEcb::new(&subkey[..16]).unwrap();
+        let recovered = cipher.decrypt_block(&eih);
+        assert_eq!(recovered, ss2022_identity_hash(keys.user.as_ref().unwrap()));
+
+        // Raw single-key password still parses as a plain server key.
+        let single = decode_ss2022_keys("AAAAAAAAAAAAAAAAAAAAAA==", 16).unwrap();
+        assert!(single.user.is_none());
+    }
+
+    #[test]
+    fn ss2022_multi_user_udp_packet_has_identity_header() {
+        let password = "AAAAAAAAAAAAAAAAAAAAAA==:AAAAAAAAAAAAAAAAAAAAAA==";
+        let mut s = Ss2022UdpSession::new(SsMethod::Blake3Aes128Gcm, password).unwrap();
+        let pkt = s.seal("1.2.3.4", 53, b"dns").unwrap();
+        let addr_len = 1 + 4 + 2;
+        // enc_sep(16) + eih(16) + AEAD(1+8+2+addr+3)
+        assert_eq!(pkt.len(), 16 + 16 + TAG_LEN + 1 + 8 + 2 + addr_len + 3);
+        // First two blocks are both AES-ECB(serverKey) encrypted; identity
+        // block must differ from the separator block.
+        assert_ne!(&pkt[..16], &pkt[16..32]);
+
+        // chacha20-2022 rejects multi-user.
+        assert!(
+            Ss2022UdpSession::new(
+                SsMethod::Blake3Chacha20Poly1305,
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            )
+            .is_err()
+        );
     }
 
     #[test]
