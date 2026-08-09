@@ -1,4 +1,4 @@
-//! DNS resolution: plain UDP, DoH, DoT, policies, optional hijack listener.
+//! DNS resolution: plain UDP with TCP fallback, DoH, DoT, policies, optional hijack listener.
 //!
 //! Resolve order:
 //! 1. Literal IP
@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tracing::{Instrument, debug, info, warn};
 
@@ -2541,15 +2541,41 @@ async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Vec<
 }
 
 async fn udp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    sock.connect(server).await?;
-    sock.send(query).await?;
-    let mut buf = [0u8; 1500];
-    let n = tokio::time::timeout(QUERY_TIMEOUT, sock.recv(&mut buf))
+    tokio::time::timeout(QUERY_TIMEOUT, async {
+        let sock = UdpSocket::bind("0.0.0.0:0").await?;
+        sock.connect(server).await?;
+        sock.send(query).await?;
+        let mut buf = [0_u8; 1500];
+        let length = sock.recv(&mut buf).await?;
+        let response = &buf[..length];
+        if validate_dns_response_message(query, response, true)? {
+            return tcp_exchange(server, query, qtype).await;
+        }
+        parse_answers(response, qtype)
+    })
+    .await
+    .context("dns query timeout")?
+}
+
+async fn tcp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
+    if query.len() > MAX_DNS_MESSAGE_SIZE {
+        bail!("DNS query exceeds the TCP framing limit");
+    }
+    let mut stream = TcpStream::connect(server)
         .await
-        .context("dns timeout")??;
-    validate_dns_response(query, &buf[..n])?;
-    parse_answers(&buf[..n], qtype)
+        .with_context(|| format!("connect DNS TCP upstream {server}"))?;
+    stream.write_u16(query.len() as u16).await?;
+    stream.write_all(query).await?;
+    stream.flush().await?;
+
+    let length = stream.read_u16().await? as usize;
+    if length < 12 {
+        bail!("DNS TCP response is too short");
+    }
+    let mut response = vec![0_u8; length];
+    stream.read_exact(&mut response).await?;
+    validate_dns_response(query, &response)?;
+    parse_answers(&response, qtype)
 }
 
 /// Races futures and returns the first non-empty success, dropping the rest.
@@ -2597,6 +2623,17 @@ fn build_query(name: &str, qtype: u16) -> Result<Vec<u8>> {
 }
 
 fn validate_dns_response(query: &[u8], response: &[u8]) -> Result<()> {
+    validate_dns_response_message(query, response, false).map(|_| ())
+}
+
+/// Validates the response identity and returns whether the TC bit is set.
+/// Callers may allow TC only when they immediately retry the same query over
+/// a reliable transport.
+fn validate_dns_response_message(
+    query: &[u8],
+    response: &[u8],
+    allow_truncated: bool,
+) -> Result<bool> {
     if query.len() < 12 || response.len() < 12 {
         bail!("DNS query or response is too short");
     }
@@ -2615,7 +2652,8 @@ fn validate_dns_response(query: &[u8], response: &[u8]) -> Result<()> {
     if query_flags & 0x7800 != response_flags & 0x7800 {
         bail!("DNS response opcode mismatch");
     }
-    if response_flags & 0x0200 != 0 {
+    let truncated = response_flags & 0x0200 != 0;
+    if truncated && !allow_truncated {
         bail!("truncated DNS response is not supported");
     }
     let rcode = response_flags & 0x000f;
@@ -2636,7 +2674,7 @@ fn validate_dns_response(query: &[u8], response: &[u8]) -> Result<()> {
     {
         bail!("DNS response question mismatch");
     }
-    Ok(())
+    Ok(truncated)
 }
 
 fn parse_answers(msg: &[u8], want_type: u16) -> Result<Vec<IpAddr>> {
@@ -3679,6 +3717,37 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn plain_dns_retries_truncated_udp_response_over_tcp() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(server).await.unwrap();
+        let upstream = tokio::spawn(async move {
+            let mut udp_query = [0_u8; 512];
+            let (length, peer) = udp.recv_from(&mut udp_query).await.unwrap();
+            let udp_query = udp_query[..length].to_vec();
+            let mut truncated = empty_response(&udp_query);
+            let flags = u16::from_be_bytes([truncated[2], truncated[3]]) | 0x0200;
+            truncated[2..4].copy_from_slice(&flags.to_be_bytes());
+            udp.send_to(&truncated, peer).await.unwrap();
+
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let tcp_length = stream.read_u16().await.unwrap() as usize;
+            let mut tcp_query = vec![0_u8; tcp_length];
+            stream.read_exact(&mut tcp_query).await.unwrap();
+            assert_eq!(tcp_query, udp_query);
+            let response = a_response(&tcp_query, Ipv4Addr::new(203, 0, 113, 64));
+            stream.write_u16(response.len() as u16).await.unwrap();
+            stream.write_all(&response).await.unwrap();
+        });
+
+        assert_eq!(
+            query_udp(server, "fallback.test", false).await.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 64))]
+        );
+        upstream.await.unwrap();
+    }
+
     #[test]
     fn validates_dns_response_identity_and_question() {
         let query = build_query("example.com", 1).unwrap();
@@ -3700,6 +3769,11 @@ mod tests {
         let mut wrong_question = empty_response(&build_query("attacker.example", 1).unwrap());
         wrong_question[0..2].copy_from_slice(&query[0..2]);
         assert!(validate_dns_response(&query, &wrong_question).is_err());
+
+        let mut truncated = response;
+        truncated[2] |= 0x02;
+        assert!(validate_dns_response(&query, &truncated).is_err());
+        assert!(validate_dns_response_message(&query, &truncated, true).unwrap());
     }
 
     #[test]
