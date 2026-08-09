@@ -17,6 +17,7 @@ use crate::runtime::control::client::ControlDnsStep;
 use crate::runtime::general::{GeneralSettings, HostList};
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::outbound::{DialOptions, ResolvedAddresses, tcp_connect_with_addresses};
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
@@ -607,9 +608,11 @@ pub struct DnsResolver {
     http: reqwest::Client,
     dot_pool: DotPool,
     outbound_dns_pool: OutboundDnsConnPool,
-    /// Last bootstrap IP per encrypted endpoint, so the bootstrap-free pool
-    /// lookup routes IP rules the same way as the dial-time route.
-    bootstrap_ips: std::sync::Mutex<HashMap<(String, u16), IpAddr>>,
+    /// Last authoritative bootstrap result per encrypted endpoint, so the
+    /// bootstrap-free pool lookup routes IP rules the same way as the
+    /// dial-time route while retaining every same-policy Happy Eyeballs
+    /// candidate.
+    bootstrap_addresses: std::sync::Mutex<HashMap<(String, u16), ResolvedAddresses>>,
     outbound: Option<EncryptedDnsOutbound>,
 }
 
@@ -623,7 +626,7 @@ struct EncryptedDnsOutbound {
 /// Outbound route chosen for an encrypted DNS endpoint.
 struct EncryptedEndpointRoute {
     policy: String,
-    resolved_ip: Option<IpAddr>,
+    resolved_addresses: ResolvedAddresses,
 }
 
 impl DnsResolver {
@@ -686,7 +689,7 @@ impl DnsResolver {
             http,
             dot_pool: DotPool::default(),
             outbound_dns_pool: OutboundDnsConnPool::default(),
-            bootstrap_ips: std::sync::Mutex::new(HashMap::new()),
+            bootstrap_addresses: std::sync::Mutex::new(HashMap::new()),
             outbound,
         })
     }
@@ -1175,7 +1178,8 @@ impl DnsResolver {
         }
 
         // The system resolver follows the same fail-closed rule. It may still
-        // bootstrap an encrypted endpoint inside `bootstrap_endpoint_ip`.
+        // bootstrap an encrypted endpoint inside
+        // `bootstrap_endpoint_addresses`.
         let started = Instant::now();
         if ips.is_empty() {
             if self.encrypted_dns_enabled() {
@@ -1259,20 +1263,26 @@ impl DnsResolver {
                 Ok(bytes.to_vec())
             }
             EncryptedUpstream::Dot { addr, sni } => {
-                let mut addr = *addr;
-                if addr.ip().is_unspecified() {
-                    // resolve SNI host via system for bootstrap
-                    let port = addr.port();
-                    let resolved: Vec<_> = tokio::net::lookup_host((sni.as_str(), port))
-                        .await
-                        .with_context(|| format!("resolve DoT host {sni}"))?
-                        .collect();
-                    addr = resolved
-                        .into_iter()
-                        .find(|a| self.cfg.ipv6 || a.is_ipv4())
-                        .context("no address for DoT host")?;
-                }
-                query_dot(&self.dot_pool, addr, sni, query, self.cfg.skip_cert_verify).await
+                let resolved_addresses = if addr.ip().is_unspecified() {
+                    self.bootstrap_endpoint_addresses(sni, addr.port()).await
+                } else {
+                    ResolvedAddresses::resolved([addr.ip()])
+                };
+                query_dot_endpoint(
+                    &self.dot_pool,
+                    sni,
+                    addr.port(),
+                    sni,
+                    query,
+                    self.cfg.skip_cert_verify,
+                    DialOptions {
+                        ipv6: self.cfg.ipv6,
+                        read_etc_hosts: self.cfg.read_etc_hosts,
+                        timeout: QUERY_TIMEOUT,
+                    },
+                    resolved_addresses,
+                )
+                .await
             }
         }
     }
@@ -1426,14 +1436,18 @@ impl DnsResolver {
         protocol: &str,
         url: Option<&str>,
     ) -> Result<EncryptedEndpointRoute> {
-        let resolved_ip = host.parse::<IpAddr>().ok().or_else(|| {
-            self.bootstrap_ips
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&(host.to_string(), port))
-                .copied()
-        });
-        self.match_encrypted_endpoint(host, port, protocol, url, resolved_ip)
+        let resolved_addresses = host.parse::<IpAddr>().ok().map_or_else(
+            || {
+                self.bootstrap_addresses
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&(host.to_string(), port))
+                    .cloned()
+                    .unwrap_or(ResolvedAddresses::Unresolved)
+            },
+            |ip| ResolvedAddresses::resolved([ip]),
+        );
+        self.match_encrypted_endpoint(host, port, protocol, url, resolved_addresses)
     }
 
     /// Generation of a policy's group state, used to invalidate pooled
@@ -1454,14 +1468,17 @@ impl DnsResolver {
         protocol: &str,
         url: Option<&str>,
     ) -> Result<EncryptedEndpointRoute> {
-        let resolved_ip = self.bootstrap_endpoint_ip(host, port).await;
-        if let Some(ip) = resolved_ip {
-            self.bootstrap_ips
+        let resolved_addresses = self.bootstrap_endpoint_addresses(host, port).await;
+        if resolved_addresses
+            .addresses()
+            .is_some_and(|addresses| !addresses.is_empty())
+        {
+            self.bootstrap_addresses
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert((host.to_string(), port), ip);
+                .insert((host.to_string(), port), resolved_addresses.clone());
         }
-        self.match_encrypted_endpoint(host, port, protocol, url, resolved_ip)
+        self.match_encrypted_endpoint(host, port, protocol, url, resolved_addresses)
     }
 
     fn match_encrypted_endpoint(
@@ -1470,12 +1487,16 @@ impl DnsResolver {
         port: u16,
         protocol: &str,
         url: Option<&str>,
-        resolved_ip: Option<IpAddr>,
+        resolved_addresses: ResolvedAddresses,
     ) -> Result<EncryptedEndpointRoute> {
         let outbound = self
             .outbound
             .as_ref()
             .context("encrypted DNS outbound routing is unavailable")?;
+        let resolved_ip = resolved_addresses
+            .addresses()
+            .and_then(|addresses| addresses.first().copied())
+            .or_else(|| host.parse::<IpAddr>().ok());
         let meta = RequestMeta {
             host: host.to_string(),
             port,
@@ -1488,9 +1509,11 @@ impl DnsResolver {
         // Never feed this lookup back into `self`: endpoint bootstrap is the
         // only place where traditional DNS is allowed while encrypted DNS is
         // active, and passing the resolver here would recurse on IP rules.
-        let route = outbound
-            .router
-            .match_meta_without_resolve(&meta, Some(&outbound.geoip));
+        let route = outbound.router.match_meta_with_resolved_addresses(
+            &meta,
+            Some(&outbound.geoip),
+            resolved_addresses,
+        );
         debug!(
             endpoint = %host,
             port,
@@ -1501,7 +1524,7 @@ impl DnsResolver {
         );
         Ok(EncryptedEndpointRoute {
             policy: route.policy,
-            resolved_ip,
+            resolved_addresses: route.resolved_addresses,
         })
     }
 
@@ -1517,7 +1540,13 @@ impl DnsResolver {
             .context("encrypted DNS outbound routing is unavailable")?;
         outbound
             .engine
-            .dial_with_ip(&route.policy, host, port, route.resolved_ip)
+            .dial_with_resolution(
+                &route.policy,
+                host,
+                port,
+                route.resolved_addresses.clone(),
+                None,
+            )
             .await
             .with_context(|| {
                 format!(
@@ -1527,49 +1556,70 @@ impl DnsResolver {
             })
     }
 
-    async fn bootstrap_endpoint_ip(&self, host: &str, port: u16) -> Option<IpAddr> {
+    async fn bootstrap_endpoint_addresses(&self, host: &str, port: u16) -> ResolvedAddresses {
         let host = normalize_name(host);
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return (self.cfg.ipv6 || ip.is_ipv4()).then_some(ip);
+            return ResolvedAddresses::resolved((self.cfg.ipv6 || ip.is_ipv4()).then_some(ip));
         }
         if let Some(ips) = self.cfg.static_hosts.get(&host)
-            && let Some(ip) = first_usable_ip(ips.iter().copied(), self.cfg.ipv6)
+            && let Some(addresses) = usable_endpoint_addresses(ips.iter().copied(), self.cfg.ipv6)
         {
-            return Some(ip);
+            return addresses;
         }
         if self.cfg.read_etc_hosts
-            && let Some(ip) = first_usable_ip(lookup_etc_hosts(&host).await, self.cfg.ipv6)
+            && let Some(addresses) =
+                usable_endpoint_addresses(lookup_etc_hosts(&host).await, self.cfg.ipv6)
         {
-            return Some(ip);
+            return addresses;
         }
         if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host) {
             for server in servers {
-                if let Ok(ips) = query_udp(*server, &host, self.cfg.ipv6).await
-                    && let Some(ip) = first_usable_ip(ips, self.cfg.ipv6)
+                if let Some(addresses) =
+                    query_endpoint_addresses(*server, &host, self.cfg.ipv6).await
                 {
-                    return Some(ip);
+                    return addresses;
                 }
             }
         }
         for server in &self.cfg.servers {
-            if let Ok(ips) = query_udp(*server, &host, self.cfg.ipv6).await
-                && let Some(ip) = first_usable_ip(ips, self.cfg.ipv6)
-            {
-                return Some(ip);
+            if let Some(addresses) = query_endpoint_addresses(*server, &host, self.cfg.ipv6).await {
+                return addresses;
             }
         }
-        tokio::net::lookup_host((host.as_str(), port))
+        let addresses = tokio::net::lookup_host((host.as_str(), port))
             .await
             .ok()
             .and_then(|addresses| {
-                first_usable_ip(addresses.map(|address| address.ip()), self.cfg.ipv6)
-            })
+                usable_endpoint_addresses(addresses.map(|address| address.ip()), self.cfg.ipv6)
+            });
+        addresses.unwrap_or_else(|| ResolvedAddresses::resolved(std::iter::empty()))
     }
 }
 
-fn first_usable_ip(ips: impl IntoIterator<Item = IpAddr>, ipv6_enabled: bool) -> Option<IpAddr> {
-    ips.into_iter()
-        .find(|address| ipv6_enabled || address.is_ipv4())
+fn usable_endpoint_addresses(
+    addresses: impl IntoIterator<Item = IpAddr>,
+    ipv6_enabled: bool,
+) -> Option<ResolvedAddresses> {
+    let addresses = ResolvedAddresses::resolved(
+        addresses
+            .into_iter()
+            .filter(|address| ipv6_enabled || address.is_ipv4()),
+    );
+    addresses
+        .addresses()
+        .is_some_and(|addresses| !addresses.is_empty())
+        .then_some(addresses)
+}
+
+async fn query_endpoint_addresses(
+    server: SocketAddr,
+    host: &str,
+    ipv6_enabled: bool,
+) -> Option<ResolvedAddresses> {
+    query_udp(server, host, ipv6_enabled)
+        .await
+        .ok()
+        .and_then(|addresses| usable_endpoint_addresses(addresses, ipv6_enabled))
 }
 
 /// Handshakes a DoH connection and returns the reusable request sender.
@@ -1863,18 +1913,30 @@ impl OutboundDnsConnPool {
     }
 }
 
-async fn dot_connect(addr: SocketAddr, sni: &str, skip_cert: bool) -> Result<DotStream> {
+async fn dot_connect(
+    host: &str,
+    port: u16,
+    sni: &str,
+    skip_cert: bool,
+    options: DialOptions,
+    resolved_addresses: ResolvedAddresses,
+) -> Result<(SocketAddr, DotStream)> {
     use rustls_pki_types::ServerName;
     use tokio_rustls::TlsConnector;
 
-    let tcp = tokio::net::TcpStream::connect(addr)
+    let tcp = tcp_connect_with_addresses(host, port, options, resolved_addresses)
         .await
-        .with_context(|| format!("DoT connect {addr}"))?;
+        .with_context(|| format!("DoT connect {host}:{port}"))?;
+    let peer = tcp.peer_addr().context("read DoT peer address")?;
     let config = build_tls_client(skip_cert)?;
     let connector = TlsConnector::from(config);
     let name =
         ServerName::try_from(sni.to_string()).map_err(|e| anyhow::anyhow!("DoT SNI: {e}"))?;
-    connector.connect(name, tcp).await.context("DoT handshake")
+    let tls = connector
+        .connect(name, tcp)
+        .await
+        .context("DoT handshake")?;
+    Ok((peer, tls))
 }
 
 async fn dot_exchange<S>(tls: &mut S, query: &[u8]) -> Result<Vec<u8>>
@@ -1895,6 +1957,7 @@ where
     Ok(resp)
 }
 
+#[cfg(test)]
 async fn query_dot(
     pool: &DotPool,
     addr: SocketAddr,
@@ -1902,31 +1965,68 @@ async fn query_dot(
     query: &[u8],
     skip_cert: bool,
 ) -> Result<Vec<u8>> {
+    query_dot_endpoint(
+        pool,
+        &addr.ip().to_string(),
+        addr.port(),
+        sni,
+        query,
+        skip_cert,
+        DialOptions {
+            ipv6: addr.is_ipv6(),
+            timeout: QUERY_TIMEOUT,
+            ..DialOptions::default()
+        },
+        ResolvedAddresses::resolved([addr.ip()]),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // endpoint identity, DNS wire request, and dial policy
+async fn query_dot_endpoint(
+    pool: &DotPool,
+    host: &str,
+    port: u16,
+    sni: &str,
+    query: &[u8],
+    skip_cert: bool,
+    options: DialOptions,
+    resolved_addresses: ResolvedAddresses,
+) -> Result<Vec<u8>> {
     let result = tokio::time::timeout(QUERY_TIMEOUT, async {
-        let key = (addr, sni.to_string(), skip_cert);
-        if let Some(mut tls) = pool.take(&key) {
-            match tokio::time::timeout(DOT_REUSE_ATTEMPT_TIMEOUT, dot_exchange(&mut tls, query))
-                .await
-            {
-                Ok(Ok(resp)) => {
-                    pool.put(key, tls);
-                    return Ok(resp);
+        if let Some(addresses) = resolved_addresses.addresses() {
+            for address in addresses {
+                let key = (SocketAddr::new(*address, port), sni.to_string(), skip_cert);
+                if let Some(mut tls) = pool.take(&key) {
+                    match tokio::time::timeout(
+                        DOT_REUSE_ATTEMPT_TIMEOUT,
+                        dot_exchange(&mut tls, query),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) => {
+                            pool.put(key, tls);
+                            return Ok(resp);
+                        }
+                        Ok(Err(error)) => {
+                            tracing::debug!(address = %key.0, %error, "pooled DoT connection failed; reconnecting")
+                        }
+                        Err(_) => tracing::debug!(address = %key.0, "pooled DoT connection stalled; reconnecting"),
+                    }
                 }
-                Ok(Err(error)) => {
-                    tracing::debug!(%addr, %error, "pooled DoT connection failed; reconnecting")
-                }
-                Err(_) => tracing::debug!(%addr, "pooled DoT connection stalled; reconnecting"),
             }
         }
-        let mut tls = dot_connect(addr, sni, skip_cert).await?;
+        let (peer, mut tls) =
+            dot_connect(host, port, sni, skip_cert, options, resolved_addresses).await?;
         let resp = dot_exchange(&mut tls, query).await?;
+        let key = (peer, sni.to_string(), skip_cert);
         pool.put(key, tls);
         Ok(resp)
     })
     .await;
     match result {
         Ok(inner) => inner,
-        Err(_) => bail!("DoT query to {addr} timed out"),
+        Err(_) => bail!("DoT query to {host}:{port} timed out"),
     }
 }
 
@@ -2784,6 +2884,20 @@ mod tests {
         response
     }
 
+    fn aaaa_response(query: &[u8], address: Ipv6Addr) -> Vec<u8> {
+        let mut response = empty_response(query);
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[
+            0xc0, 0x0c, // question-name pointer
+            0x00, 0x1c, // AAAA
+            0x00, 0x01, // IN
+            0x00, 0x00, 0x00, 0x3c, // 60s TTL
+            0x00, 0x10,
+        ]);
+        response.extend_from_slice(&address.octets());
+        response
+    }
+
     fn dot_test_acceptor() -> tokio_rustls::TlsAcceptor {
         let certified = rcgen::generate_simple_self_signed(vec!["dot.test".into()]).unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -3210,6 +3324,133 @@ mod tests {
         .unwrap();
         validate_dns_response(&second, &response).unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dot_endpoint_uses_every_resolved_address_candidate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = dot_test_acceptor();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let query = read_dot_query(&mut stream).await;
+            write_dot_response(&mut stream, &query).await;
+        });
+
+        let query = build_query("happy-eyeballs.test", 1).unwrap();
+        let response = query_dot_endpoint(
+            &DotPool::default(),
+            "dot.test",
+            port,
+            "dot.test",
+            &query,
+            true,
+            DialOptions {
+                ipv6: true,
+                timeout: Duration::from_secs(2),
+                ..DialOptions::default()
+            },
+            ResolvedAddresses::resolved([
+                "::1".parse::<IpAddr>().unwrap(),
+                Ipv4Addr::LOCALHOST.into(),
+            ]),
+        )
+        .await
+        .unwrap();
+
+        validate_dns_response(&query, &response).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dot_bootstrap_queries_both_address_families() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let mut query = [0_u8; 512];
+                let (length, peer) = socket.recv_from(&mut query).await.unwrap();
+                let query = &query[..length];
+                let question = parse_dns_question(query).unwrap();
+                let response = match question.qtype {
+                    1 => a_response(query, Ipv4Addr::new(203, 0, 113, 9)),
+                    28 => aaaa_response(query, "2001:db8::9".parse().unwrap()),
+                    other => panic!("unexpected bootstrap qtype {other}"),
+                };
+                socket.send_to(&response, peer).await.unwrap();
+            }
+        });
+
+        let started = Instant::now();
+        let addresses = query_endpoint_addresses(address, "dot.test", true)
+            .await
+            .unwrap();
+        let query_elapsed = started.elapsed();
+        let server_result = server.await;
+        assert!(
+            server_result.is_ok(),
+            "bootstrap test server failed: {server_result:?}"
+        );
+        assert_eq!(
+            addresses.addresses().unwrap(),
+            [
+                "203.0.113.9".parse::<IpAddr>().unwrap(),
+                "2001:db8::9".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert!(
+            query_elapsed < Duration::from_secs(1),
+            "dual-stack bootstrap took {query_elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dot_follow_outbound_preserves_same_policy_candidates() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = dot_test_acceptor();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let query = read_dot_query(&mut stream).await;
+            write_dot_response(&mut stream, &query).await;
+        });
+
+        let resolver = outbound_resolver(
+            DnsConfig {
+                encrypted: vec![EncryptedUpstream::Dot {
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                    sni: "dot.test".into(),
+                }],
+                encrypted_configured: true,
+                follow_outbound: true,
+                read_etc_hosts: false,
+                ipv6: true,
+                static_hosts: HashMap::from([(
+                    "dot.test".into(),
+                    vec!["::1".parse().unwrap(), Ipv4Addr::LOCALHOST.into()],
+                )]),
+                skip_cert_verify: true,
+                ..Default::default()
+            },
+            "[Rule]\nFINAL,DIRECT\n",
+            None,
+        )
+        .await;
+        let query = build_query("dot-answer.test", 1).unwrap();
+        let result = resolver
+            .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+            .await;
+        let server_result = server.await;
+        assert!(
+            server_result.is_ok(),
+            "DoT test server failed: {server_result:?}"
+        );
+        let addresses = result.unwrap();
+
+        assert_eq!(addresses, vec!["203.0.113.53".parse::<IpAddr>().unwrap()]);
+        drop(resolver);
     }
 
     #[test]
