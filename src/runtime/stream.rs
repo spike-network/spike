@@ -29,7 +29,6 @@ pub(crate) struct OutboundRoute {
 /// segment joined with `::`.
 ///
 /// Used by unit tests and as the shared formatter for dial-time chains.
-/// Pre-dial logging uses [`format_route_chain_from_parts`] from explain.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn format_route_chain(policy_chain: &[String], node: &str) -> String {
     if policy_chain.is_empty() {

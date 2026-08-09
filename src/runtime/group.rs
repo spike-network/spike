@@ -3386,8 +3386,6 @@ fn finish_outbound_route(
     node: &str,
     policy_chain: Vec<String>,
 ) -> Result<AnyStream> {
-    // On failure the span already carries the preview `chain` from
-    // `record_data_plane_route`; do not re-record (text formatter duplicates).
     match result {
         Ok(stream) => Ok(attach_outbound_route(stream, node, policy_chain)),
         Err(error) => Err(error),

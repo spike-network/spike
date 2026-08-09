@@ -4,7 +4,7 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::http::relay;
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
-    record_data_plane_route, resolve_policy_meta,
+    record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
 };
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Result, bail};
@@ -80,8 +80,7 @@ where
                 .await;
             let cid = connection.id();
             ctx.activity.bind(cid, connection.activity_marker());
-            record_data_plane_route(cid, &engine, &route, &host).await;
-            info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT");
+            record_data_plane_request(cid, &route, &host);
 
             match connection
                 .run(engine.dial_with_resolution(
@@ -96,6 +95,7 @@ where
                 Ok(remote) => {
                     let resolved = outbound_route_snapshot(&remote);
                     log_outbound_connected(&conn_log, cid, resolved).await;
+                    info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT");
                     let remote = ActivityStream::remote(remote, ctx.activity.clone());
                     let result = connection
                         .run(async {
@@ -116,9 +116,11 @@ where
                     }
                 }
                 Err(error) if connection.kill_requested() => {
+                    record_data_plane_fallback_chain(&policy_name);
                     conn_log.finish(cid, false, Some(error.to_string())).await;
                 }
                 Err(error) => {
+                    record_data_plane_fallback_chain(&policy_name);
                     warn!(error = %error, %policy_name, id = cid, "SOCKS5 dial failed");
                     socks_reply(&mut client, 0x05).await?;
                     conn_log.finish(cid, false, Some(error.to_string())).await;

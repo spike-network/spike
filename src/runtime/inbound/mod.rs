@@ -15,7 +15,7 @@ use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::ConnectionActivityMarker;
 use crate::runtime::stats::ConnectionLog;
-use crate::runtime::stream::{AnyStream, format_route_chain, format_route_chain_from_parts};
+use crate::runtime::stream::{AnyStream, format_route_chain};
 use anyhow::Result;
 use std::fmt;
 use std::future::Future;
@@ -75,35 +75,23 @@ pub(crate) fn group_for_policy(engine: &PolicyEngine, policy: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Seed data-plane span fields after rule match.
-///
-/// `chain` is recorded once here (tracing's text layer appends duplicate keys
-/// if the same span field is recorded again). The value is a best-effort
-/// preview from current group selections / health winners; it matches the
-/// dial path for select groups and the common url-test/fallback case.
-pub(crate) async fn record_data_plane_route(
+/// Seed inexpensive data-plane span fields after rule match. The real route
+/// chain is recorded only after dial succeeds, avoiding a second recursive
+/// policy resolution on every connection.
+pub(crate) fn record_data_plane_request(
     connection: u64,
-    engine: &PolicyEngine,
     route: &ResolvedPolicy,
     target_host: &str,
 ) {
-    let explanation = engine
-        .explain_policy(&route.policy, target_host, "TCP")
-        .await;
-    let chain = if explanation.policy_chain.is_empty() {
-        route.policy.clone()
-    } else {
-        format_route_chain_from_parts(
-            &explanation.policy_chain,
-            explanation.final_node.as_deref(),
-            &explanation.underlying_chain,
-        )
-    };
     let span = tracing::Span::current();
     span.record("connection", connection);
     span.record("host", tracing::field::display(target_host));
     span.record("rule", tracing::field::display(route.rule.as_str()));
-    span.record("chain", tracing::field::display(chain.as_str()));
+}
+
+/// Record the entry policy when no concrete outbound stream was produced.
+pub(crate) fn record_data_plane_fallback_chain(policy: &str) {
+    tracing::Span::current().record("chain", tracing::field::display(policy));
 }
 
 /// Snapshot dial-time exit leaf/chain (AnyStream is !Sync; call before await).
@@ -120,9 +108,10 @@ pub(crate) async fn log_outbound_connected(
     connection_id: u64,
     resolved: Option<(String, String)>,
 ) {
-    // Prefer the span `chain` recorded at rule-match time. Re-recording the
-    // same field makes the text formatter emit duplicate keys.
+    // Record `chain` exactly once: tracing's text formatter appends duplicate
+    // keys when a span field is updated more than once.
     if let Some((leaf, chain)) = resolved {
+        tracing::Span::current().record("chain", tracing::field::display(chain.as_str()));
         conn_log
             .set_resolved_route(connection_id, leaf, chain)
             .await;

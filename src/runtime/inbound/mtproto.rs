@@ -1220,19 +1220,19 @@ pub async fn handle_connection(
     // The display `host` carries an annotated label (`… (Telegram DC n …)`);
     // retests must re-resolve with the bare dial host instead.
     conn_log.set_dial_host(cid, host.clone()).await;
-    inbound::record_data_plane_route(cid, &engine, &route, &target_label).await;
-
-    info!(
-        %peer,
-        target = %target_label,
-        %note,
-        dc = signed_dc,
-        ?proto,
-        id = cid,
-        "MTProto client"
-    );
+    inbound::record_data_plane_request(cid, &route, &target_label);
 
     if GeneralSettings::is_reject_policy(&policy_name) {
+        inbound::record_data_plane_fallback_chain(&policy_name);
+        info!(
+            %peer,
+            target = %target_label,
+            %note,
+            dc = signed_dc,
+            ?proto,
+            id = cid,
+            "MTProto client"
+        );
         conn_log
             .finish(cid, false, Some("rejected by policy".into()))
             .await;
@@ -1264,6 +1264,7 @@ pub async fn handle_connection(
                 Err(e) => {
                     // §5.7: mark failed so the next connection rotates.
                     runtime.mark_endpoint_failed(signed_dc, target);
+                    inbound::record_data_plane_fallback_chain(&policy_name);
                     return Err(e).context(format!(
                         "MTProto dial {} via {policy_name}",
                         selected.display_target()
@@ -1272,6 +1273,15 @@ pub async fn handle_connection(
             };
             let resolved = inbound::outbound_route_snapshot(&remote);
             inbound::log_outbound_connected(&conn_log, cid, resolved).await;
+            info!(
+                %peer,
+                target = %target_label,
+                %note,
+                dc = signed_dc,
+                ?proto,
+                id = cid,
+                "MTProto client"
+            );
 
             let (tg_init, tg_decrypt, tg_encrypt) = build_tg_handshake(proto, dc_idx);
             let mut remote = remote;

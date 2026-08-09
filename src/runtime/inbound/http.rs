@@ -4,7 +4,7 @@ use crate::runtime::ProxyAuth;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
-    record_data_plane_route, resolve_policy_meta,
+    record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
 };
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
@@ -102,9 +102,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             .await;
         let cid = connection.id();
         ctx.activity.bind(cid, connection.activity_marker());
-        record_data_plane_route(cid, &engine, &route, &host).await;
-        info!(%peer, %host, port, id = cid, "HTTP CONNECT");
+        record_data_plane_request(cid, &route, &host);
         if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+            record_data_plane_fallback_chain(&policy_name);
+            info!(%peer, %host, port, id = cid, "HTTP CONNECT");
             // CONNECT cannot deliver an HTML body after tunnel setup; close with 403.
             let _ = client
                 .write_all(
@@ -129,6 +130,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             Ok(remote) => {
                 let resolved = outbound_route_snapshot(&remote);
                 log_outbound_connected(&conn_log, cid, resolved).await;
+                info!(%peer, %host, port, id = cid, "HTTP CONNECT");
                 let mut remote = ActivityStream::remote(remote, ctx.activity.clone());
                 let result = connection
                     .run(async {
@@ -155,9 +157,11 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 }
             }
             Err(error) if connection.kill_requested() => {
+                record_data_plane_fallback_chain(&policy_name);
                 conn_log.finish(cid, false, Some(error.to_string())).await;
             }
             Err(error) => {
+                record_data_plane_fallback_chain(&policy_name);
                 warn!(error = %error, %policy_name, id = cid, "CONNECT dial failed");
                 write_error_response(
                     &mut client,
@@ -214,9 +218,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         .await;
     let cid = connection.id();
     ctx.activity.bind(cid, connection.activity_marker());
-    record_data_plane_route(cid, &engine, &route, &host).await;
-    info!(%peer, %method, %host, port, id = cid, "HTTP request");
+    record_data_plane_request(cid, &route, &host);
     if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+        record_data_plane_fallback_chain(&policy_name);
+        info!(%peer, %method, %host, port, id = cid, "HTTP request");
         write_reject_response(
             &mut client,
             ctx.general.show_error_page_for_reject,
@@ -242,6 +247,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         Ok(dial) => {
             let resolved = outbound_route_snapshot(&dial.stream);
             log_outbound_connected(&conn_log, cid, resolved).await;
+            info!(%peer, %method, %host, port, id = cid, "HTTP request");
             let mut remote = ActivityStream::remote(dial.stream, ctx.activity.clone());
             let out = match dial.forward {
                 Some(forward) => build_proxy_request_head(
@@ -291,9 +297,11 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             }
         }
         Err(error) if connection.kill_requested() => {
+            record_data_plane_fallback_chain(&policy_name);
             conn_log.finish(cid, false, Some(error.to_string())).await;
         }
         Err(error) => {
+            record_data_plane_fallback_chain(&policy_name);
             warn!(error = %error, %policy_name, id = cid, "HTTP dial failed");
             write_error_response(
                 &mut client,

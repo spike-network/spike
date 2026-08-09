@@ -1176,16 +1176,17 @@ where
         .await;
     let connection_id = connection.id();
     activity.bind(connection_id, connection.activity_marker());
-    inbound::record_data_plane_route(connection_id, &engine, &route, &host).await;
-    info!(
-        peer = %source,
-        %host,
-        port = destination.port(),
-        id = connection_id,
-        %capture,
-        "transparent TCP flow"
-    );
+    inbound::record_data_plane_request(connection_id, &route, &host);
     if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+        inbound::record_data_plane_fallback_chain(&policy_name);
+        info!(
+            peer = %source,
+            %host,
+            port = destination.port(),
+            id = connection_id,
+            %capture,
+            "transparent TCP flow"
+        );
         conn_log
             .finish(connection_id, false, Some("rejected by policy".into()))
             .await;
@@ -1194,7 +1195,7 @@ where
 
     let result = connection
         .run(async {
-            let remote = engine
+            let remote = match engine
                 .dial_with_resolution(
                     &policy_name,
                     &host,
@@ -1202,9 +1203,24 @@ where
                     route.resolved_addresses,
                     Some(Arc::clone(&dns)),
                 )
-                .await?;
+                .await
+            {
+                Ok(remote) => remote,
+                Err(error) => {
+                    inbound::record_data_plane_fallback_chain(&policy_name);
+                    return Err(error);
+                }
+            };
             let resolved = inbound::outbound_route_snapshot(&remote);
             inbound::log_outbound_connected(&conn_log, connection_id, resolved).await;
+            info!(
+                peer = %source,
+                %host,
+                port = destination.port(),
+                id = connection_id,
+                %capture,
+                "transparent TCP flow"
+            );
             let client = inbound::ActivityStream::new(client, activity.clone());
             let remote = inbound::ActivityStream::remote(remote, activity);
             inbound::enforce_idle_timeout(
