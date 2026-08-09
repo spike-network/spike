@@ -353,6 +353,27 @@ impl PolicyTable {
         .collect::<Vec<_>>()
         .await;
 
+        let mut known_names: HashSet<String> = self
+            .leaves
+            .keys()
+            .chain(self.groups.keys())
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        let mut direct_member_names: HashMap<String, HashSet<String>> = self
+            .groups
+            .iter()
+            .map(|(name, group)| {
+                (
+                    name.clone(),
+                    group
+                        .direct_members
+                        .iter()
+                        .map(|member| member.to_ascii_lowercase())
+                        .collect(),
+                )
+            })
+            .collect();
+
         for (group_name, gdef, display_path, result) in loads {
             match result {
                 Ok((text, source)) => {
@@ -368,10 +389,8 @@ impl PolicyTable {
                             gdef.external_policy_name_prefix.as_deref(),
                             gdef.external_policy_modifier.as_deref(),
                         );
-                        let exists = |n: &str| {
-                            self.leaves.keys().any(|k| k.eq_ignore_ascii_case(n))
-                                || self.groups.keys().any(|k| k.eq_ignore_ascii_case(n))
-                        };
+                        let exists =
+                            |candidate: &str| known_names.contains(&candidate.to_ascii_lowercase());
                         // Prefer group-scoped rename over " #2" when names collide across lists
                         if exists(&name) {
                             let scoped = format!("{group_name}/{name}");
@@ -384,11 +403,12 @@ impl PolicyTable {
                         match leaf_from_proxy_body(&body) {
                             Ok(ob) => {
                                 self.leaves.insert(name.clone(), ob);
+                                known_names.insert(name.to_ascii_lowercase());
                                 if let Some(g) = self.groups.get_mut(&group_name)
-                                    && !g
-                                        .direct_members
-                                        .iter()
-                                        .any(|m| m.eq_ignore_ascii_case(&name))
+                                    && direct_member_names
+                                        .entry(group_name.clone())
+                                        .or_default()
+                                        .insert(name.to_ascii_lowercase())
                                 {
                                     g.direct_members.push(name.clone());
                                 }
