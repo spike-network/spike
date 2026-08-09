@@ -38,6 +38,12 @@ const MAX_SESSIONS_PER_KEY: usize = 4;
 /// fast client buffer without bound; data writers wait for permits while
 /// control frames fall back to a non-blocking send.
 const WRITE_QUEUE_FRAMES: u32 = 1024;
+/// Bound remote data retained for one logical stream and for the complete
+/// multiplexed session. AnyTLS has no per-stream receive window, so a stream
+/// that exceeds either limit is closed instead of stalling every other stream
+/// or growing memory without bound.
+const READ_QUEUE_FRAMES_PER_STREAM: usize = 16;
+const READ_QUEUE_FRAMES_PER_SESSION: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -243,13 +249,19 @@ pub(crate) fn clear_reused_transport_scopes(prefix: &str) {
 // ---------------------------------------------------------------------------
 
 enum StreamMsg {
-    Data(Vec<u8>),
+    Data(InboundFrame),
     Fin,
     Err(String),
 }
 
+struct InboundFrame {
+    data: Vec<u8>,
+    _session_permit: OwnedSemaphorePermit,
+}
+
 struct StreamEntry {
-    tx: mpsc::UnboundedSender<StreamMsg>,
+    tx: mpsc::Sender<StreamMsg>,
+    close_reason: Arc<Mutex<Option<String>>>,
 }
 
 struct PendingOpen {
@@ -340,7 +352,7 @@ struct Session {
     /// Serialised write path with backpressure (full wire frames).
     write: WritePipe,
     next_sid: AtomicU32,
-    active: AtomicUsize,
+    active: Arc<AtomicUsize>,
     dead: Arc<AtomicBool>,
     streams: Arc<Mutex<HashMap<u32, StreamEntry>>>,
     pending: Arc<Mutex<HashMap<u32, PendingOpen>>>,
@@ -412,18 +424,29 @@ impl Session {
 
         let streams = Arc::new(Mutex::new(HashMap::new()));
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let read_permits = Arc::new(Semaphore::new(READ_QUEUE_FRAMES_PER_SESSION));
         let dead = Arc::new(AtomicBool::new(false));
 
         let streams_r = streams.clone();
         let pending_r = pending.clone();
+        let active_r = active.clone();
+        let read_permits_r = read_permits.clone();
         let dead_r = dead.clone();
         let write_r = write.clone();
 
         let reader = tokio::spawn(async move {
+            let dispatch_state = DispatchState {
+                streams: &streams_r,
+                pending: &pending_r,
+                active: &active_r,
+                read_permits: &read_permits_r,
+                write: &write_r,
+            };
             loop {
                 match read_frame(&mut rd).await {
                     Ok((cmd, sid, data)) => {
-                        if let Err(e) = dispatch(cmd, sid, data, &streams_r, &pending_r, &write_r) {
+                        if let Err(e) = dispatch(cmd, sid, data, &dispatch_state) {
                             debug!(error = %e, "anytls dispatch");
                             if e.to_string().contains("alert") {
                                 break;
@@ -444,15 +467,19 @@ impl Session {
             }
             if let Ok(mut s) = streams_r.lock() {
                 for (_, ent) in s.drain() {
-                    let _ = ent.tx.send(StreamMsg::Err("session closed".into()));
+                    if let Ok(mut reason) = ent.close_reason.lock() {
+                        *reason = Some("session closed".into());
+                    }
+                    let _ = ent.tx.try_send(StreamMsg::Err("session closed".into()));
                 }
+                active_r.store(0, Ordering::Relaxed);
             }
         });
 
         Ok(Arc::new(Self {
             write,
             next_sid: AtomicU32::new(1),
-            active: AtomicUsize::new(0),
+            active,
             dead,
             streams,
             pending,
@@ -481,12 +508,19 @@ impl Session {
             }
         };
 
-        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let (data_tx, data_rx) = mpsc::channel(READ_QUEUE_FRAMES_PER_STREAM);
+        let close_reason = Arc::new(Mutex::new(None));
         let (ack_tx, ack_rx) = oneshot::channel();
 
         {
             let mut streams = self.streams.lock().unwrap();
-            streams.insert(sid, StreamEntry { tx: data_tx });
+            streams.insert(
+                sid,
+                StreamEntry {
+                    tx: data_tx,
+                    close_reason: close_reason.clone(),
+                },
+            );
         }
         {
             let mut pending = self.pending.lock().unwrap();
@@ -526,8 +560,9 @@ impl Session {
             session: Arc::clone(self),
             sid,
             rx: data_rx,
-            pending: Vec::new(),
+            pending: None,
             pending_pos: 0,
+            close_reason,
             write_off: 0,
             closed: false,
             fin_sent: false,
@@ -535,37 +570,45 @@ impl Session {
     }
 
     fn unregister(&self, sid: u32) {
-        let _ = self.streams.lock().unwrap().remove(&sid);
+        let removed = self.streams.lock().unwrap().remove(&sid).is_some();
         let _ = self.pending.lock().unwrap().remove(&sid);
-        self.active.fetch_sub(1, Ordering::Relaxed);
+        if removed {
+            self.active.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
-fn dispatch(
-    cmd: u8,
-    sid: u32,
-    data: Vec<u8>,
-    streams: &Mutex<HashMap<u32, StreamEntry>>,
-    pending: &Mutex<HashMap<u32, PendingOpen>>,
-    write: &WritePipe,
-) -> Result<()> {
+struct DispatchState<'a> {
+    streams: &'a Mutex<HashMap<u32, StreamEntry>>,
+    pending: &'a Mutex<HashMap<u32, PendingOpen>>,
+    active: &'a AtomicUsize,
+    read_permits: &'a Arc<Semaphore>,
+    write: &'a WritePipe,
+}
+
+fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Result<()> {
     match cmd {
         CMD_WASTE => Ok(()),
         CMD_HEART_REQ => {
-            let _ = write.try_control_frame(CMD_HEART_RESP, sid, &[]);
+            let _ = state.write.try_control_frame(CMD_HEART_RESP, sid, &[]);
             Ok(())
         }
         CMD_ALERT => {
             let msg = String::from_utf8_lossy(&data).into_owned();
-            if let Ok(mut s) = streams.lock() {
+            if let Ok(mut s) = state.streams.lock() {
+                let removed = s.len();
                 for (_, ent) in s.drain() {
-                    let _ = ent.tx.send(StreamMsg::Err(msg.clone()));
+                    if let Ok(mut reason) = ent.close_reason.lock() {
+                        *reason = Some(msg.clone());
+                    }
+                    let _ = ent.tx.try_send(StreamMsg::Err(msg.clone()));
                 }
+                decrement_active(state.active, removed);
             }
             bail!("anytls alert: {msg}");
         }
         CMD_SYNACK => {
-            if let Ok(mut p) = pending.lock()
+            if let Ok(mut p) = state.pending.lock()
                 && let Some(pend) = p.remove(&sid)
             {
                 if data.is_empty() {
@@ -582,28 +625,108 @@ fn dispatch(
         CMD_SETTINGS | CMD_SERVER_SETTINGS => Ok(()),
         CMD_PSH => {
             // Early data can substitute for SYNACK on v1 servers
-            if let Ok(mut p) = pending.lock()
+            if let Ok(mut p) = state.pending.lock()
                 && let Some(pend) = p.remove(&sid)
             {
                 let _ = pend.tx.send(Ok(()));
             }
-            if let Ok(s) = streams.lock()
-                && let Some(ent) = s.get(&sid)
+            let Some(tx) = state
+                .streams
+                .lock()
+                .ok()
+                .and_then(|s| s.get(&sid).map(|entry| entry.tx.clone()))
+            else {
+                return Ok(());
+            };
+            let permit = match state.read_permits.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    fail_stream(
+                        sid,
+                        "anytls inbound session queue full",
+                        state.streams,
+                        state.pending,
+                        state.active,
+                        state.write,
+                    );
+                    return Ok(());
+                }
+            };
+            if tx
+                .try_send(StreamMsg::Data(InboundFrame {
+                    data,
+                    _session_permit: permit,
+                }))
+                .is_err()
             {
-                let _ = ent.tx.send(StreamMsg::Data(data));
+                fail_stream(
+                    sid,
+                    "anytls inbound stream queue full",
+                    state.streams,
+                    state.pending,
+                    state.active,
+                    state.write,
+                );
             }
             Ok(())
         }
         CMD_FIN => {
-            if let Ok(s) = streams.lock()
-                && let Some(ent) = s.get(&sid)
+            let tx = state
+                .streams
+                .lock()
+                .ok()
+                .and_then(|s| s.get(&sid).map(|entry| entry.tx.clone()));
+            if let Some(tx) = tx
+                && tx.try_send(StreamMsg::Fin).is_err()
             {
-                let _ = ent.tx.send(StreamMsg::Fin);
+                close_stream(sid, None, state.streams, state.pending, state.active);
             }
             Ok(())
         }
         _ => Ok(()),
     }
+}
+
+fn fail_stream(
+    sid: u32,
+    reason: &str,
+    streams: &Mutex<HashMap<u32, StreamEntry>>,
+    pending: &Mutex<HashMap<u32, PendingOpen>>,
+    active: &AtomicUsize,
+    write: &WritePipe,
+) {
+    close_stream(sid, Some(reason), streams, pending, active);
+    let _ = write.try_control_frame(CMD_FIN, sid, &[]);
+}
+
+fn close_stream(
+    sid: u32,
+    reason: Option<&str>,
+    streams: &Mutex<HashMap<u32, StreamEntry>>,
+    pending: &Mutex<HashMap<u32, PendingOpen>>,
+    active: &AtomicUsize,
+) {
+    let entry = streams.lock().ok().and_then(|mut s| s.remove(&sid));
+    if let Some(entry) = entry {
+        if let Some(reason) = reason
+            && let Ok(mut close_reason) = entry.close_reason.lock()
+        {
+            *close_reason = Some(reason.to_string());
+        }
+        decrement_active(active, 1);
+    }
+    if let Ok(mut pending) = pending.lock()
+        && let Some(open) = pending.remove(&sid)
+    {
+        let message = reason.unwrap_or("anytls stream closed");
+        let _ = open.tx.send(Err(anyhow::anyhow!(message.to_string())));
+    }
+}
+
+fn decrement_active(active: &AtomicUsize, count: usize) {
+    let _ = active.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_sub(count))
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -613,9 +736,10 @@ fn dispatch(
 struct MuxStream {
     session: Arc<Session>,
     sid: u32,
-    rx: mpsc::UnboundedReceiver<StreamMsg>,
-    pending: Vec<u8>,
+    rx: mpsc::Receiver<StreamMsg>,
+    pending: Option<InboundFrame>,
     pending_pos: usize,
+    close_reason: Arc<Mutex<Option<String>>>,
     /// Resumption offset into the current write buffer when the session
     /// write queue applied backpressure.
     write_off: usize,
@@ -640,12 +764,15 @@ impl AsyncRead for MuxStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
-            if self.pending_pos < self.pending.len() {
-                let n = std::cmp::min(buf.remaining(), self.pending.len() - self.pending_pos);
-                buf.put_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
-                self.pending_pos += n;
-                if self.pending_pos >= self.pending.len() {
-                    self.pending.clear();
+            if let Some(frame) = self.pending.as_ref()
+                && self.pending_pos < frame.data.len()
+            {
+                let frame_len = frame.data.len();
+                let end = (self.pending_pos + buf.remaining()).min(frame_len);
+                buf.put_slice(&frame.data[self.pending_pos..end]);
+                self.pending_pos = end;
+                if self.pending_pos >= frame_len {
+                    self.pending = None;
                     self.pending_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -654,8 +781,11 @@ impl AsyncRead for MuxStream {
                 return Poll::Ready(Ok(()));
             }
             match Pin::new(&mut self.rx).poll_recv(cx) {
-                Poll::Ready(Some(StreamMsg::Data(d))) => {
-                    self.pending = d;
+                Poll::Ready(Some(StreamMsg::Data(frame))) => {
+                    if frame.data.is_empty() {
+                        continue;
+                    }
+                    self.pending = Some(frame);
                     self.pending_pos = 0;
                 }
                 Poll::Ready(Some(StreamMsg::Fin)) => {
@@ -668,7 +798,17 @@ impl AsyncRead for MuxStream {
                 }
                 Poll::Ready(None) => {
                     self.closed = true;
-                    return Poll::Ready(Ok(()));
+                    let reason = self
+                        .close_reason
+                        .lock()
+                        .ok()
+                        .and_then(|reason| reason.clone());
+                    return match reason {
+                        Some(reason) => {
+                            Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, reason)))
+                        }
+                        None => Poll::Ready(Ok(())),
+                    };
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -940,6 +1080,129 @@ mod tests {
 
         assert_eq!(connects.load(Ordering::Relaxed), 1);
         drop((first, second));
+    }
+
+    #[tokio::test]
+    async fn inbound_stream_overflow_closes_only_the_slow_stream() {
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
+        let write = WritePipe {
+            tx: write_tx,
+            permits: Arc::new(Semaphore::new(4)),
+            waiters: Arc::new(Mutex::new(Vec::new())),
+            write_dead: Arc::new(AtomicBool::new(false)),
+        };
+        let streams = Mutex::new(HashMap::new());
+        let pending = Mutex::new(HashMap::new());
+        let active = AtomicUsize::new(2);
+        let read_permits = Arc::new(Semaphore::new(4));
+        let slow_reason = Arc::new(Mutex::new(None));
+        let fast_reason = Arc::new(Mutex::new(None));
+        let (slow_tx, mut slow_rx) = mpsc::channel(1);
+        let (fast_tx, mut fast_rx) = mpsc::channel(1);
+        streams.lock().unwrap().insert(
+            1,
+            StreamEntry {
+                tx: slow_tx,
+                close_reason: slow_reason.clone(),
+            },
+        );
+        streams.lock().unwrap().insert(
+            2,
+            StreamEntry {
+                tx: fast_tx,
+                close_reason: fast_reason,
+            },
+        );
+        let state = DispatchState {
+            streams: &streams,
+            pending: &pending,
+            active: &active,
+            read_permits: &read_permits,
+            write: &write,
+        };
+
+        dispatch(CMD_PSH, 1, vec![1], &state).unwrap();
+        dispatch(CMD_PSH, 1, vec![2], &state).unwrap();
+        dispatch(CMD_PSH, 2, vec![3], &state).unwrap();
+
+        assert!(!streams.lock().unwrap().contains_key(&1));
+        assert!(streams.lock().unwrap().contains_key(&2));
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            slow_reason.lock().unwrap().as_deref(),
+            Some("anytls inbound stream queue full")
+        );
+        let StreamMsg::Data(slow) = slow_rx.recv().await.unwrap() else {
+            panic!("expected queued slow-stream data");
+        };
+        assert_eq!(slow.data, [1]);
+        assert!(slow_rx.recv().await.is_none());
+        let StreamMsg::Data(fast) = fast_rx.recv().await.unwrap() else {
+            panic!("expected fast-stream data");
+        };
+        assert_eq!(fast.data, [3]);
+
+        let (_permit, fin) = write_rx.recv().await.unwrap();
+        assert_eq!(fin[0], CMD_FIN);
+        assert_eq!(u32::from_be_bytes(fin[1..5].try_into().unwrap()), 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_session_limit_rejects_one_stream_without_blocking_dispatch() {
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
+        let write = WritePipe {
+            tx: write_tx,
+            permits: Arc::new(Semaphore::new(4)),
+            waiters: Arc::new(Mutex::new(Vec::new())),
+            write_dead: Arc::new(AtomicBool::new(false)),
+        };
+        let streams = Mutex::new(HashMap::new());
+        let pending = Mutex::new(HashMap::new());
+        let active = AtomicUsize::new(2);
+        let read_permits = Arc::new(Semaphore::new(1));
+        let first_reason = Arc::new(Mutex::new(None));
+        let second_reason = Arc::new(Mutex::new(None));
+        let (first_tx, mut first_rx) = mpsc::channel(1);
+        let (second_tx, mut second_rx) = mpsc::channel(1);
+        streams.lock().unwrap().insert(
+            1,
+            StreamEntry {
+                tx: first_tx,
+                close_reason: first_reason,
+            },
+        );
+        streams.lock().unwrap().insert(
+            2,
+            StreamEntry {
+                tx: second_tx,
+                close_reason: second_reason.clone(),
+            },
+        );
+        let state = DispatchState {
+            streams: &streams,
+            pending: &pending,
+            active: &active,
+            read_permits: &read_permits,
+            write: &write,
+        };
+
+        dispatch(CMD_PSH, 1, vec![1], &state).unwrap();
+        dispatch(CMD_PSH, 2, vec![2], &state).unwrap();
+
+        assert!(streams.lock().unwrap().contains_key(&1));
+        assert!(!streams.lock().unwrap().contains_key(&2));
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            second_reason.lock().unwrap().as_deref(),
+            Some("anytls inbound session queue full")
+        );
+        assert!(second_rx.recv().await.is_none());
+        let StreamMsg::Data(first) = first_rx.recv().await.unwrap() else {
+            panic!("expected first-stream data");
+        };
+        assert_eq!(first.data, [1]);
+        let (_permit, fin) = write_rx.recv().await.unwrap();
+        assert_eq!(u32::from_be_bytes(fin[1..5].try_into().unwrap()), 2);
     }
 
     #[tokio::test]
