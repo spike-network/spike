@@ -150,6 +150,7 @@ pub(crate) struct V6ReuseConn {
     released: bool,
     reply_future: Option<BoxFuture<io::Result<Vec<u8>>>>,
     read_future: Option<BoxFuture<io::Result<Option<Vec<u8>>>>>,
+    write_future: Option<BoxFuture<io::Result<usize>>>,
     shutdown_future: Option<BoxFuture<io::Result<()>>>,
     pending: Vec<u8>,
     pending_pos: usize,
@@ -182,6 +183,7 @@ impl V6ReuseConn {
             released: false,
             reply_future: None,
             read_future: None,
+            write_future: None,
             shutdown_future: None,
             pending: Vec::new(),
             pending_pos: 0,
@@ -255,6 +257,40 @@ impl V6ReuseConn {
             Ok(record)
         }));
         Ok(())
+    }
+
+    fn start_write(&mut self, buf: &[u8]) {
+        if self.write_future.is_some() {
+            return;
+        }
+        let session = Arc::clone(&self.session);
+        let payload = buf.to_vec();
+        let len = payload.len();
+        self.write_future = Some(Box::pin(async move {
+            let mut writer = session.writer.lock().await;
+            writer
+                .as_mut()
+                .ok_or_else(|| io::Error::other("snell v6 writer unavailable"))?
+                .write_bytes(&payload)
+                .await
+                .map_err(io::Error::other)?;
+            Ok(len)
+        }));
+    }
+
+    fn poll_write_operation(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<usize>> {
+        let Some(future) = self.write_future.as_mut() else {
+            return Poll::Ready(Err(io::Error::other(
+                "snell v6 write operation unavailable",
+            )));
+        };
+        match Pin::new(future).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => {
+                self.write_future = None;
+                Poll::Ready(result)
+            }
+        }
     }
 }
 
@@ -363,42 +399,49 @@ impl AsyncRead for V6ReuseConn {
 
 impl AsyncWrite for V6ReuseConn {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if self.write_closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "snell v6 stream is shut down",
+            )));
+        }
+        if self.write_future.is_some() {
+            return self.poll_write_operation(cx);
+        }
         // The request was already written at dial time; data goes straight to
         // the session writer.
-        let session = Arc::clone(&self.session);
-        let payload = buf.to_vec();
-        let len = payload.len();
-        let mut future = Box::pin(async move {
-            let mut writer = session.writer.lock().await;
-            writer
-                .as_mut()
-                .ok_or_else(|| io::Error::other("snell v6 writer unavailable"))?
-                .write_bytes(&payload)
-                .await
-                .map_err(io::Error::other)
-        });
-        match Pin::new(&mut future).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(len)),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-        }
+        self.start_write(buf);
+        self.poll_write_operation(cx)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        let _ = cx;
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.write_future.is_some() {
+            return match self.poll_write_operation(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            };
+        }
         Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if self.write_closed {
             return Poll::Ready(Ok(()));
+        }
+        if self.write_future.is_some() {
+            match self.poll_write_operation(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(_)) => {}
+            }
         }
         if self.shutdown_future.is_none() {
             let session = Arc::clone(&self.session);

@@ -113,11 +113,14 @@ impl SnellV6Client {
                 client: self.clone(),
             },
             reader_future: None,
-            writer_future: None,
+            handshake_future: None,
+            write_future: None,
+            shutdown_future: None,
             steady_future: None,
             pending: Vec::new(),
             pending_pos: 0,
             read_eof: false,
+            write_closed: false,
         })
     }
 
@@ -245,6 +248,16 @@ impl V6WriterState {
         }
     }
 
+    fn take_ready(&mut self) -> Option<Writer> {
+        match std::mem::replace(self, V6WriterState::Never) {
+            V6WriterState::Ready(writer) => Some(writer),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
     #[allow(dead_code)]
     fn is_pending(&self) -> bool {
         matches!(self, V6WriterState::Pending { .. })
@@ -287,18 +300,23 @@ impl V6ReaderState {
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type ReaderFuture = BoxFuture<(V6ReaderState, io::Result<Option<Vec<u8>>>)>;
-type WriterFuture = BoxFuture<(V6WriterState, io::Result<()>)>;
+type HandshakeFuture = BoxFuture<(V6WriterState, io::Result<()>)>;
+type WriteFuture = BoxFuture<(V6WriterState, io::Result<usize>)>;
+type ShutdownFuture = BoxFuture<(V6WriterState, io::Result<()>)>;
 
 pub(crate) struct V6Conn {
     client: SnellV6Client,
     reader: V6ReaderState,
     writer: V6WriterState,
     reader_future: Option<ReaderFuture>,
-    writer_future: Option<WriterFuture>,
+    handshake_future: Option<HandshakeFuture>,
+    write_future: Option<WriteFuture>,
+    shutdown_future: Option<ShutdownFuture>,
     steady_future: Option<ReaderFuture>,
     pending: Vec<u8>,
     pending_pos: usize,
     read_eof: bool,
+    write_closed: bool,
 }
 
 impl V6Conn {
@@ -330,13 +348,13 @@ impl V6Conn {
     }
 
     fn start_writer(&mut self) -> io::Result<()> {
-        if self.writer_future.is_some() {
+        if self.handshake_future.is_some() {
             return Ok(());
         }
         let Some((write, request, client)) = self.writer.take_pending() else {
             return Err(io::Error::other("snell v6 writer unavailable"));
         };
-        self.writer_future = Some(Box::pin(async move {
+        self.handshake_future = Some(Box::pin(async move {
             let result = client.write_first_record_on(write, &request).await;
             match result {
                 Ok(writer) => (V6WriterState::Ready(writer), Ok(())),
@@ -350,11 +368,11 @@ impl V6Conn {
         &mut self,
         cx: &mut TaskContext<'_>,
     ) -> Poll<io::Result<Option<&mut Writer>>> {
-        if let Some(future) = self.writer_future.as_mut() {
+        if let Some(future) = self.handshake_future.as_mut() {
             match Pin::new(future).poll(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready((state, result)) => {
-                    self.writer_future = None;
+                    self.handshake_future = None;
                     self.writer = state;
                     if let Err(e) = result {
                         return Poll::Ready(Err(e));
@@ -367,6 +385,75 @@ impl V6Conn {
             V6WriterState::Pending { .. } => Poll::Ready(Ok(None)),
             V6WriterState::Never => {
                 Poll::Ready(Err(io::Error::other("snell v6 writer state lost")))
+            }
+        }
+    }
+
+    fn start_write(&mut self, buf: &[u8]) -> io::Result<()> {
+        if self.write_future.is_some() {
+            return Ok(());
+        }
+        let Some(mut writer) = self.writer.take_ready() else {
+            return Err(io::Error::other("snell v6 writer unavailable"));
+        };
+        let payload = buf.to_vec();
+        let len = payload.len();
+        self.write_future = Some(Box::pin(async move {
+            match writer.write_bytes(&payload).await {
+                Ok(()) => (V6WriterState::Ready(writer), Ok(len)),
+                Err(error) => (V6WriterState::Never, Err(io::Error::other(error))),
+            }
+        }));
+        Ok(())
+    }
+
+    fn poll_write_operation(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<usize>> {
+        let Some(future) = self.write_future.as_mut() else {
+            return Poll::Ready(Err(io::Error::other(
+                "snell v6 write operation unavailable",
+            )));
+        };
+        match Pin::new(future).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready((state, result)) => {
+                self.write_future = None;
+                self.writer = state;
+                Poll::Ready(result)
+            }
+        }
+    }
+
+    fn start_shutdown(&mut self) -> io::Result<()> {
+        if self.shutdown_future.is_some() {
+            return Ok(());
+        }
+        let Some(mut writer) = self.writer.take_ready() else {
+            return Err(io::Error::other("snell v6 writer unavailable"));
+        };
+        self.shutdown_future = Some(Box::pin(async move {
+            match writer.write_zero_chunk().await {
+                Ok(()) => (V6WriterState::Ready(writer), Ok(())),
+                Err(error) => (V6WriterState::Never, Err(io::Error::other(error))),
+            }
+        }));
+        Ok(())
+    }
+
+    fn poll_shutdown_operation(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let Some(future) = self.shutdown_future.as_mut() else {
+            return Poll::Ready(Err(io::Error::other(
+                "snell v6 shutdown operation unavailable",
+            )));
+        };
+        match Pin::new(future).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready((state, result)) => {
+                self.shutdown_future = None;
+                self.writer = state;
+                if result.is_ok() {
+                    self.write_closed = true;
+                }
+                Poll::Ready(result)
             }
         }
     }
@@ -469,9 +556,18 @@ impl AsyncWrite for V6Conn {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if self.write_closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "snell v6 stream is shut down",
+            )));
+        }
+        if self.write_future.is_some() {
+            return self.poll_write_operation(cx);
+        }
         // First write completes the CONNECT handshake (request only); the
         // payload then goes through the ready record writer.
-        if self.writer_future.is_none() && matches!(self.writer, V6WriterState::Pending { .. }) {
+        if self.handshake_future.is_none() && matches!(self.writer, V6WriterState::Pending { .. }) {
             self.start_writer()?;
             match self.poll_writer_ready(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -479,25 +575,26 @@ impl AsyncWrite for V6Conn {
                 Poll::Ready(Ok(_)) => {}
             }
         }
-        if let Some(writer) = match self.poll_writer_ready(cx) {
+        if match self.poll_writer_ready(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(writer)) => writer,
-        } {
-            let payload = buf.to_vec();
-            let len = payload.len();
-            let mut future = Box::pin(writer.write_bytes(&payload));
-            match Pin::new(&mut future).poll(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok(())) => Poll::Ready(Ok(len)),
-                Poll::Ready(Err(e)) => Poll::Ready(Err(io::Error::other(e))),
-            }
-        } else {
-            Poll::Ready(Err(io::Error::other("snell v6 writer unavailable")))
         }
+        .is_none()
+        {
+            return Poll::Ready(Err(io::Error::other("snell v6 writer unavailable")));
+        }
+        self.start_write(buf)?;
+        self.poll_write_operation(cx)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.write_future.is_some() {
+            return self.poll_write_operation(cx).map_ok(|_| ());
+        }
+        if self.shutdown_future.is_some() {
+            return self.poll_shutdown_operation(cx);
+        }
         match self.poll_writer_ready(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -506,20 +603,29 @@ impl AsyncWrite for V6Conn {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.write_closed {
+            return Poll::Ready(Ok(()));
+        }
+        if self.write_future.is_some() {
+            match self.poll_write_operation(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(_)) => {}
+            }
+        }
+        if self.shutdown_future.is_some() {
+            return self.poll_shutdown_operation(cx);
+        }
         match self.poll_writer_ready(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(_)) => {}
         }
-        let V6WriterState::Ready(writer) = &mut self.writer else {
+        if !matches!(self.writer, V6WriterState::Ready(_)) {
             return Poll::Ready(Ok(()));
-        };
-        let mut future = Box::pin(writer.write_zero_chunk());
-        match Pin::new(&mut future).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(io::Error::other(e))),
         }
+        self.start_shutdown()?;
+        self.poll_shutdown_operation(cx)
     }
 }
 
@@ -794,6 +900,109 @@ mod tests {
         .expect("read_to_end timeout")
         .unwrap();
         server.await.unwrap();
+    }
+
+    /// Read one request followed by application records until the client
+    /// emits its zero chunk. A deliberately tiny duplex transport makes each
+    /// record write yield at least once.
+    async fn collect_backpressured_write(
+        stream: AnyStream,
+        psk: &[u8],
+        mode: Mode,
+    ) -> Result<Vec<u8>> {
+        let profile = (mode == Mode::Default).then(|| new_profile(psk));
+        let (read, _write) = tokio::io::split(stream);
+        let mut reader = match mode {
+            Mode::UnsafeRaw => Reader::Raw(RawReader::new(read)),
+            Mode::Unshaped => {
+                let mut salt = [0u8; SALT_LEN];
+                let mut read = read;
+                read.read_exact(&mut salt).await?;
+                let key = derive_key(psk, &salt)?;
+                Reader::Unshaped(UnshapedReader::new(read, key))
+            }
+            Mode::Default => Reader::Shaped(ShapedReader::new(read, psk, profile.unwrap())),
+        };
+        let request = reader
+            .read_record()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("request eof"))?;
+        assert_eq!(request[0], REQUEST_VERSION);
+        assert_eq!(request[1], CMD_CONNECT_V2);
+
+        let mut data = Vec::new();
+        loop {
+            match reader.read_record().await? {
+                Some(record) if record.is_empty() => return Ok(data),
+                Some(record) => data.extend_from_slice(&record),
+                None => anyhow::bail!("data eof before zero chunk"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_survive_transport_backpressure() {
+        for mode in [Mode::Default, Mode::Unshaped, Mode::UnsafeRaw] {
+            let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+            let (a, b) = tokio::io::duplex(16);
+            let server = tokio::spawn(async move {
+                collect_backpressured_write(AnyStream::new(b), PSK.as_bytes(), mode).await
+            });
+            let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+            let mut conn = client
+                .dial_tcp(AnyStream::new(a), "example.test", 443)
+                .await
+                .unwrap();
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                conn.write_all(&payload).await.unwrap();
+                conn.shutdown().await.unwrap();
+            })
+            .await
+            .unwrap_or_else(|_| panic!("backpressured write timed out in {mode:?}"));
+
+            let got = server.await.unwrap().unwrap();
+            assert_eq!(got, payload, "backpressured write mismatch in {mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reuse_writes_survive_transport_backpressure() {
+        for (mode, scope) in [
+            (Mode::Default, "backpressure-default"),
+            (Mode::Unshaped, "backpressure-unshaped"),
+            (Mode::UnsafeRaw, "backpressure-raw"),
+        ] {
+            let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+            let (a, b) = tokio::io::duplex(16);
+            let server = tokio::spawn(async move {
+                collect_backpressured_write(AnyStream::new(b), PSK.as_bytes(), mode).await
+            });
+            let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+            let mut conn = crate::runtime::outbound::snellv6::reuse::V6ReuseConn::dial(
+                AnyStream::new(a),
+                client,
+                scope,
+                "example.test",
+                443,
+            )
+            .await
+            .unwrap();
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                conn.write_all(&payload).await.unwrap();
+                conn.shutdown().await.unwrap();
+            })
+            .await
+            .unwrap_or_else(|_| panic!("backpressured reuse write timed out in {mode:?}"));
+
+            let got = server.await.unwrap().unwrap();
+            assert_eq!(
+                got, payload,
+                "backpressured reuse write mismatch in {mode:?}"
+            );
+            crate::runtime::outbound::snellv6::reuse::clear_scope(scope);
+        }
     }
 
     #[tokio::test]
