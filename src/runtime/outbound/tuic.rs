@@ -561,15 +561,15 @@ fn make_client_config(
     disable_sni: bool,
     verify_name: Option<&str>,
 ) -> Result<ClientConfig> {
-    let mut tls = crate::runtime::outbound::trojan::build_tls_config_alpn(
+    let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
+        disable_sni,
     )?;
-    tls.enable_sni = !disable_sni;
-    tls.alpn_protocols = alpn.to_vec();
-    let quic_tls = QuicClientConfig::try_from(tls).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let quic_tls =
+        QuicClientConfig::try_from((*tls).clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(ClientConfig::new(Arc::new(quic_tls)))
 }
 

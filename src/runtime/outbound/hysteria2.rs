@@ -762,16 +762,16 @@ fn make_client_config(
             .map(|value| value.as_bytes().to_vec())
             .collect()
     };
-    let mut tls = crate::runtime::outbound::trojan::build_tls_config_alpn(
+    let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         &alpn,
         verify_name,
+        disable_sni,
     )?;
-    tls.enable_sni = !disable_sni;
     // Hysteria masquerades as HTTP/3
-    let quic_tls =
-        QuicClientConfig::try_from(tls).map_err(|e| anyhow::anyhow!("quic tls config: {e}"))?;
+    let quic_tls = QuicClientConfig::try_from((*tls).clone())
+        .map_err(|e| anyhow::anyhow!("quic tls config: {e}"))?;
     let mut client = ClientConfig::new(Arc::new(quic_tls));
     if let Some(bps) = upload_bps {
         let mut transport = quinn::TransportConfig::default();

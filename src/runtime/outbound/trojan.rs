@@ -11,12 +11,14 @@ use anyhow::{Context, Result, bail};
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use sha2::{Digest, Sha224, Sha256};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::AsyncWriteExt;
 use tokio_rustls::TlsConnector;
 
 const CONNECT: u8 = 0x01;
 const UDP_ASSOCIATE: u8 = 0x03;
+const MAX_CACHED_TLS_CONFIGS: usize = 128;
 
 /// TLS-wrap an arbitrary stream with all common Surge TLS parameters.
 ///
@@ -55,9 +57,14 @@ async fn wrap_tls_stream_alpn_inner(
     disable_sni: bool,
     verify_name: Option<&str>,
 ) -> Result<AnyStream> {
-    let mut config = build_tls_config_alpn(skip_cert_verify, fingerprint, alpn, verify_name)?;
-    config.enable_sni = !disable_sni;
-    let connector = TlsConnector::from(Arc::new(config));
+    let config = cached_tls_config_alpn(
+        skip_cert_verify,
+        fingerprint,
+        alpn,
+        verify_name,
+        disable_sni,
+    )?;
+    let connector = TlsConnector::from(config);
     let name = ServerName::try_from(server_name.to_string())
         .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;
     let tls = connector
@@ -388,55 +395,124 @@ fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn build_tls_config_alpn(
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum TlsVerifierKey {
+    WebPki,
+    Skip,
+    Fingerprint([u8; 32]),
+    VerifyName(String),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TlsConfigKey {
+    verifier: TlsVerifierKey,
+    alpn: Vec<Vec<u8>>,
+    disable_sni: bool,
+}
+
+static TLS_CONFIG_CACHE: OnceLock<Mutex<HashMap<TlsConfigKey, Arc<ClientConfig>>>> =
+    OnceLock::new();
+
+fn tls_config_cache() -> &'static Mutex<HashMap<TlsConfigKey, Arc<ClientConfig>>> {
+    TLS_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+}
+
+fn root_cert_store() -> rustls::RootCertStore {
+    static ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            roots
+        })
+        .clone()
+}
+
+pub(crate) fn cached_tls_config_alpn(
     skip_cert_verify: bool,
     fingerprint: Option<[u8; 32]>,
     alpn: &[Vec<u8>],
     verify_name: Option<&str>,
-) -> Result<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    disable_sni: bool,
+) -> Result<Arc<ClientConfig>> {
+    let verifier = if let Some(expected) = fingerprint {
+        TlsVerifierKey::Fingerprint(expected)
+    } else if skip_cert_verify {
+        TlsVerifierKey::Skip
+    } else if let Some(verify_name) = verify_name {
+        TlsVerifierKey::VerifyName(verify_name.to_string())
+    } else {
+        TlsVerifierKey::WebPki
+    };
+    let key = TlsConfigKey {
+        verifier,
+        alpn: alpn.to_vec(),
+        disable_sni,
+    };
+    let mut cache = tls_config_cache().lock().unwrap();
+    if let Some(config) = cache.get(&key) {
+        return Ok(Arc::clone(config));
+    }
+    let config = Arc::new(build_tls_config(&key)?);
+    if cache.len() >= MAX_CACHED_TLS_CONFIGS
+        && let Some(evicted) = cache.keys().next().cloned()
+    {
+        cache.remove(&evicted);
+    }
+    cache.insert(key, Arc::clone(&config));
+    Ok(config)
+}
 
-    let mut config = if let Some(expected) = fingerprint {
-        ClientConfig::builder_with_provider(provider)
+fn build_tls_config(key: &TlsConfigKey) -> Result<ClientConfig> {
+    let provider = tls_provider();
+    let mut config = match &key.verifier {
+        TlsVerifierKey::Fingerprint(expected) => ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(FingerprintVerifier { expected }))
-            .with_no_client_auth()
-    } else if skip_cert_verify {
-        ClientConfig::builder_with_provider(provider)
+            .with_custom_certificate_verifier(Arc::new(FingerprintVerifier {
+                expected: *expected,
+            }))
+            .with_no_client_auth(),
+        TlsVerifierKey::Skip => ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
-            .with_no_client_auth()
-    } else if let Some(verify_name) = verify_name {
-        // Full X.509 validation, but against `server-cert-verify-name` instead
-        // of the SNI value.
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|e| anyhow::anyhow!("tls verifier: {e}"))?;
-        let verify_name = ServerName::try_from(verify_name.to_string())
-            .map_err(|e| anyhow::anyhow!("invalid server-cert-verify-name `{verify_name}`: {e}"))?;
-        ClientConfig::builder_with_provider(provider)
+            .with_no_client_auth(),
+        TlsVerifierKey::VerifyName(verify_name) => {
+            // Full X.509 validation, but against `server-cert-verify-name`
+            // instead of the SNI value.
+            let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_cert_store()))
+                .build()
+                .map_err(|e| anyhow::anyhow!("tls verifier: {e}"))?;
+            let verify_name = ServerName::try_from(verify_name.clone()).map_err(|e| {
+                anyhow::anyhow!("invalid server-cert-verify-name `{verify_name}`: {e}")
+            })?;
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(VerifyNameVerifier {
+                    inner,
+                    verify_name,
+                }))
+                .with_no_client_auth()
+        }
+        TlsVerifierKey::WebPki => ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(VerifyNameVerifier { inner, verify_name }))
-            .with_no_client_auth()
-    } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+            .with_root_certificates(root_cert_store())
+            .with_no_client_auth(),
     };
-    if !alpn.is_empty() {
-        config.alpn_protocols = alpn.to_vec();
+    config.enable_sni = !key.disable_sni;
+    if !key.alpn.is_empty() {
+        config.alpn_protocols = key.alpn.clone();
     }
     Ok(config)
 }
@@ -566,11 +642,12 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
         cert: &rustls_pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        let provider = tls_provider();
         rustls::crypto::verify_tls12_signature(
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &provider.signature_verification_algorithms,
         )
     }
 
@@ -580,16 +657,17 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
         cert: &rustls_pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        let provider = tls_provider();
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        tls_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -605,8 +683,42 @@ mod tests {
         // `server-cert-verify-name` must not disable SNI; it only redirects
         // certificate validation to a different name. The config should build
         // with the custom verifier and keep SNI enabled.
-        let config = build_tls_config_alpn(false, None, &[], Some("verify.example.test")).unwrap();
+        let config =
+            cached_tls_config_alpn(false, None, &[], Some("verify.example.test"), false).unwrap();
         assert!(config.enable_sni);
+    }
+
+    #[test]
+    fn tls_config_cache_reuses_equivalent_inputs() {
+        crate::runtime::ensure_rustls_provider();
+        let first = cached_tls_config_alpn(
+            false,
+            None,
+            &[b"h2".to_vec()],
+            Some("verify.example.test"),
+            false,
+        )
+        .unwrap();
+        let second = cached_tls_config_alpn(
+            false,
+            None,
+            &[b"h2".to_vec()],
+            Some("verify.example.test"),
+            false,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let sni_off = cached_tls_config_alpn(
+            false,
+            None,
+            &[b"h2".to_vec()],
+            Some("verify.example.test"),
+            true,
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&first, &sni_off));
+        assert!(!sni_off.enable_sni);
     }
 
     #[test]
