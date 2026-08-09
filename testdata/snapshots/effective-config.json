@@ -107,13 +107,13 @@
     {
       "name": "Shell",
       "type": "ssh",
-      "runtime_status": "parse-only",
+      "runtime_status": "partial",
       "server": "shell.example",
       "port": 22,
       "authentication": "configured",
       "parameters": {
-        "private-key": "<redacted>",
-        "username": "root"
+        "password": "<redacted>",
+        "username": "mock-user"
       }
     },
     {

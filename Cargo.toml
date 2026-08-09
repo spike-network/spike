@@ -21,6 +21,7 @@ interop-tests = []
 interop-standard-proxy = ["interop-tests"]
 interop-shadowsocks = ["interop-tests"]
 interop-shadow-tls = ["interop-tests"]
+interop-ssh = ["interop-tests"]
 interop-trojan = ["interop-tests"]
 interop-vmess = ["interop-tests"]
 interop-hysteria2 = ["interop-tests"]
@@ -133,6 +134,11 @@ smoltcp = { version = "0.13.1", default-features = false, features = [
   "proto-ipv4",
   "socket-tcp",
   "socket-tcp-cubic",
+] }
+russh = { version = "0.62.5", default-features = false, features = [
+  "dsa",
+  "ring",
+  "rsa",
 ] }
 
 [build-dependencies]

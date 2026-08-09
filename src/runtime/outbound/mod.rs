@@ -16,6 +16,7 @@ mod sip003;
 pub(crate) mod snell;
 pub mod snellv6;
 pub(crate) mod ss;
+pub(crate) mod ssh;
 pub(crate) mod trojan;
 pub(crate) mod tuic;
 pub(crate) mod vmess;
@@ -523,6 +524,7 @@ pub enum Outbound {
         server_cert_verify_name: Option<String>,
         port_hopping: Option<PortHoppingConfig>,
     },
+    Ssh(ssh::SshConfig),
 }
 
 impl Outbound {
@@ -544,6 +546,7 @@ impl Outbound {
             Self::Tuic { .. } => "tuic",
             Self::Vmess { .. } => "vmess",
             Self::H2Connect { .. } => "h2-connect",
+            Self::Ssh(_) => "ssh",
         }
     }
 
@@ -560,6 +563,7 @@ impl Outbound {
             | Outbound::AnyTls { server, port, .. }
             | Outbound::Vmess { server, port, .. }
             | Outbound::H2Connect { server, port, .. } => Some((server.as_str(), *port)),
+            Outbound::Ssh(config) => Some((config.server.as_str(), config.port)),
             Outbound::Hysteria2 { .. }
             | Outbound::Tuic { .. }
             | Outbound::Direct
@@ -576,7 +580,7 @@ impl Outbound {
     pub fn udp_capable(&self) -> bool {
         match self {
             Self::Direct => true,
-            Self::Reject | Self::Http { .. } | Self::H2Connect { .. } => false,
+            Self::Reject | Self::Http { .. } | Self::H2Connect { .. } | Self::Ssh(_) => false,
             Self::Socks5 { udp_relay, .. } => *udp_relay,
             Self::Shadowsocks {
                 udp_relay, plugin, ..
@@ -750,6 +754,19 @@ pub async fn dial_with_transport(
             socks5_handshake(&mut stream, username.as_deref(), password.as_deref()).await?;
             socks5_connect(&mut stream, target_host, target_port).await?;
             Ok(stream)
+        }
+        Outbound::Ssh(config) => {
+            let stream = match transport {
+                Some(stream) => stream,
+                None => AnyStream::new(
+                    tcp_connect(&config.server, config.port, opts)
+                        .await
+                        .with_context(|| {
+                            format!("SSH connect {}:{}", config.server, config.port)
+                        })?,
+                ),
+            };
+            ssh::dial_ssh_over(stream, config, target_host, target_port, opts.timeout).await
         }
         Outbound::Shadowsocks {
             server,

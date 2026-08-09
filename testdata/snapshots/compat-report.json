@@ -4,9 +4,9 @@
   "parsed": true,
   "summary": {
     "total": 26,
-    "active": 7,
-    "partial": 7,
-    "parse_only": 9,
+    "active": 9,
+    "partial": 8,
+    "parse_only": 6,
     "unsupported": 3
   },
   "capabilities": [
@@ -115,8 +115,8 @@
     {
       "category": "proxy-type",
       "name": "ssh",
-      "status": "parse-only",
-      "reason": "proxy schema is accepted but no runtime dialer exists",
+      "status": "partial",
+      "reason": "runtime dialer exists with documented protocol and parameter limits",
       "subject": "Shell",
       "source": "<string>",
       "line": 11
@@ -124,8 +124,8 @@
     {
       "category": "proxy-parameter",
       "name": "password",
-      "status": "parse-only",
-      "reason": "parameter is accepted, but its proxy type has no runtime dialer",
+      "status": "active",
+      "reason": "parameter is consumed by at least one supported proxy runtime path",
       "subject": "Shell",
       "source": "<string>",
       "line": 11
@@ -133,8 +133,8 @@
     {
       "category": "proxy-parameter",
       "name": "username",
-      "status": "parse-only",
-      "reason": "parameter is accepted, but its proxy type has no runtime dialer",
+      "status": "active",
+      "reason": "parameter is consumed by at least one supported proxy runtime path",
       "subject": "Shell",
       "source": "<string>",
       "line": 11
@@ -234,9 +234,8 @@
       "line": 21
     }
   ],
-  "runtime_supported_proxies": 2,
+  "runtime_supported_proxies": 3,
   "runtime_unsupported_proxies": [
-    "Shell (ssh): proxy schema is accepted but no runtime dialer exists",
     "Future (future-proxy): unknown proxy type has no runtime dialer"
   ],
   "rule_types": [

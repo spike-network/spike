@@ -6,6 +6,7 @@ use crate::profile::{
 use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::shadow_tls::{ShadowTlsConfig, ShadowTlsVersion};
 use crate::runtime::outbound::ss::SsMethod;
+use crate::runtime::outbound::ssh::{SshAuth, SshConfig};
 use crate::runtime::outbound::trojan::TlsClientIdentity;
 use crate::runtime::provider::remote_cache;
 use anyhow::{Context, Result, bail};
@@ -160,6 +161,7 @@ struct KeystoreItem {
     base64: String,
     password: Option<String>,
     client_identity: OnceLock<std::result::Result<Arc<TlsClientIdentity>, String>>,
+    ssh_private_key: OnceLock<std::result::Result<Arc<russh::keys::PrivateKey>, String>>,
 }
 
 #[derive(Clone, Default)]
@@ -228,6 +230,7 @@ impl KeystoreStore {
                         base64: encoded,
                         password: param_str(&parsed, "password"),
                         client_identity: OnceLock::new(),
+                        ssh_private_key: OnceLock::new(),
                     }),
                 );
             }
@@ -256,6 +259,39 @@ impl KeystoreStore {
             .clone()
             .map_err(|reason| anyhow::anyhow!("client-cert `{}`: {reason}", item.name))
     }
+
+    fn ssh_private_key(&self, name: &str) -> Result<Arc<russh::keys::PrivateKey>> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("private-key must name a [Keystore] item");
+        }
+        let item = self.items.get(&name.to_ascii_lowercase()).ok_or_else(|| {
+            anyhow::anyhow!("private-key references unknown keystore item `{name}`")
+        })?;
+        if item.kind != KeystoreItemKind::OpensshPrivateKey {
+            bail!(
+                "private-key `{}` must reference an openssh-private-key keystore item",
+                item.name
+            );
+        }
+        item.ssh_private_key
+            .get_or_init(|| decode_ssh_private_key(item))
+            .clone()
+            .map_err(|reason| anyhow::anyhow!("private-key `{}`: {reason}", item.name))
+    }
+}
+
+fn decode_ssh_private_key(
+    item: &KeystoreItem,
+) -> std::result::Result<Arc<russh::keys::PrivateKey>, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(item.base64.trim())
+        .map_err(|_| "base64 data is invalid".to_string())?;
+    let encoded = std::str::from_utf8(&bytes)
+        .map_err(|_| "OpenSSH private key is not UTF-8 text".to_string())?;
+    russh::keys::decode_secret_key(encoded, item.password.as_deref())
+        .map(Arc::new)
+        .map_err(|_| "OpenSSH private key or password is invalid".to_string())
 }
 
 fn decode_pkcs12_identity(
@@ -1567,6 +1603,33 @@ fn outbound_from_parsed(
                 port_hopping,
             })
         }
+        "ssh" => {
+            let username = param_str(p, "username")
+                .filter(|value| !value.is_empty())
+                .context("ssh missing username")?;
+            let auth = if let Some(key_name) = param_str(p, "private-key") {
+                SshAuth::PrivateKey(keystore.ssh_private_key(&key_name)?)
+            } else {
+                SshAuth::Password(
+                    param_str(p, "password")
+                        .filter(|value| !value.is_empty())
+                        .context("ssh requires a non-empty password or private-key")?,
+                )
+            };
+            Ok(Outbound::Ssh(SshConfig {
+                server: p
+                    .server
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                username,
+                auth,
+                idle_timeout: SshConfig::idle_timeout(param_str(p, "idle-timeout").as_deref())?,
+                server_fingerprints: crate::runtime::outbound::ssh::parse_server_fingerprints(
+                    param_str(p, "server-fingerprint").as_deref(),
+                )?,
+            }))
+        }
         other => bail!("runtime does not support proxy type `{other}` yet"),
     }
 }
@@ -1803,6 +1866,89 @@ mod tests {
         ] {
             let profile = parse_str(
                 &source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let error = PolicyTable::from_profile(&profile).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "unexpected error: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_password_and_private_key_profiles_build_runtime_outbounds() {
+        let password = outbound_from_proxy_body(
+            "ssh, proxy.example.test, 22, username=mock-user, password=mock-pass, idle-timeout=45",
+        )
+        .unwrap();
+        match password {
+            Outbound::Ssh(config) => {
+                assert_eq!(config.username, "mock-user");
+                assert_eq!(config.idle_timeout, Duration::from_secs(45));
+                assert!(matches!(config.auth, SshAuth::Password(_)));
+                let debug = format!("{config:?}");
+                assert!(debug.contains("<redacted>"));
+                assert!(!debug.contains("mock-pass"));
+            }
+            other => panic!("expected SSH outbound, got {other:?}"),
+        }
+
+        let key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(
+            key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .unwrap()
+                .as_bytes(),
+        );
+        let profile = parse_str(
+            &format!(
+                "[Proxy]\nSecure Shell = ssh, proxy.example.test, 22, username=mock-user, private-key=Client Key\n\
+                 [Keystore]\nClient Key = type=openssh-private-key, base64={encoded}\n"
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        match &table.find_leaf("Secure Shell").unwrap().outbound {
+            Outbound::Ssh(config) => {
+                assert!(matches!(config.auth, SshAuth::PrivateKey(_)));
+                assert_eq!(config.idle_timeout, Duration::from_secs(180));
+            }
+            other => panic!("expected SSH outbound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ssh_rejects_invalid_key_timeout_and_fingerprint_configuration() {
+        for (source, expected) in [
+            (
+                "[Proxy]\nSecure Shell = ssh, proxy.example.test, 22, username=mock-user, private-key=Missing\n",
+                "unknown keystore item",
+            ),
+            (
+                "[Proxy]\nSecure Shell = ssh, proxy.example.test, 22, username=mock-user, private-key=Client\n[Keystore]\nClient = type=p12, base64=bW9jaw==, password=mock-pass\n",
+                "must reference an openssh-private-key",
+            ),
+            (
+                "[Proxy]\nSecure Shell = ssh, proxy.example.test, 22, username=mock-user, password=mock-pass, idle-timeout=0\n",
+                "must be greater than zero",
+            ),
+            (
+                "[Proxy]\nSecure Shell = ssh, proxy.example.test, 22, username=mock-user, password=mock-pass, server-fingerprint=ssh-ed25519 invalid\n",
+                "invalid public key",
+            ),
+        ] {
+            let profile = parse_str(
+                source,
                 &ParseOptions {
                     expand_includes: false,
                     ..Default::default()

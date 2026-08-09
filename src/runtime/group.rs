@@ -836,6 +836,7 @@ impl PolicyEngine {
         crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
         crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
         Ok((group, member))
     }
 
@@ -863,6 +864,7 @@ impl PolicyEngine {
         crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
         crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
         Ok(group)
     }
 
@@ -1418,6 +1420,7 @@ impl PolicyEngine {
             crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
             crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
             crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
+            crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
         }
     }
 
@@ -2181,6 +2184,73 @@ impl PolicyEngine {
                     chain,
                 );
             }
+        }
+        if let Outbound::Ssh(config) = &leaf.outbound {
+            let underlying = leaf.underlying.clone();
+            let shadow_tls = leaf.shadow_tls.clone();
+            let transport_scope = format!(
+                "{:p}:{policy}:{}:shadow={}",
+                Arc::as_ptr(self),
+                underlying.as_deref().unwrap_or("DIRECT"),
+                shadow_tls
+                    .as_ref()
+                    .map_or(0, |config| config.version().as_u8())
+            );
+            let route_chain = chain.clone();
+            return finish_outbound_route(
+                crate::runtime::outbound::ssh::dial_ssh_reused(
+                    transport_scope,
+                    config,
+                    target_host,
+                    target_port,
+                    self.dial_opts.timeout,
+                    || async {
+                        let transport = if let Some(underlying) = underlying.as_deref() {
+                            self.dial_inner(
+                                underlying,
+                                &config.server,
+                                config.port,
+                                chain.clone(),
+                                DialContext::unresolved(dial_context.probe_resolver.clone()),
+                            )
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "underlying-proxy `{underlying}` to {}:{}",
+                                    config.server, config.port
+                                )
+                            })?
+                        } else {
+                            AnyStream::new(
+                                crate::runtime::outbound::tcp_connect(
+                                    &config.server,
+                                    config.port,
+                                    self.dial_opts,
+                                )
+                                .await
+                                .with_context(|| {
+                                    format!("SSH connect {}:{}", config.server, config.port)
+                                })?,
+                            )
+                        };
+                        if let Some(shadow) = shadow_tls.as_ref() {
+                            crate::runtime::outbound::shadow_tls::wrap(
+                                transport,
+                                &config.server,
+                                shadow,
+                                self.dial_opts.timeout,
+                            )
+                            .await
+                            .context("SSH over ShadowTLS")
+                        } else {
+                            Ok(transport)
+                        }
+                    },
+                )
+                .await,
+                policy,
+                route_chain,
+            );
         }
         if let Outbound::AnyTls {
             server,
@@ -3265,6 +3335,7 @@ impl PolicyEngine {
             crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
             crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
             crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
+            crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
         }
     }
 

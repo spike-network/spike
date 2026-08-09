@@ -21,6 +21,11 @@
             "platform": "linux/amd64",
             "reference": "ghcr.io/ihciah/shadow-tls:v0.2.25@sha256:6c3284695af4b9ec83ec0eafe67a55d7f22af95cef943617728ea252759b5a19"
         },
+        "openssh-server": {
+            "version": "10.3_p1-r0-ls233",
+            "platform": "linux/amd64",
+            "reference": "lscr.io/linuxserver/openssh-server:10.3_p1-r0-ls233@sha256:4e3054a3c64f19cf4ee28dcac64c030f3a722a4fe46a319f68f9e0952c7de074"
+        },
         "shadowsocks-libev": {
             "version": "v3.3.5",
             "platform": "linux/amd64",
