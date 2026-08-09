@@ -13,6 +13,7 @@ use tokio::net::{TcpStream, UdpSocket};
 
 const ORIGIN_HOST: &str = "origin.test";
 const HOST_ECHO_NAME: &str = "host.test";
+const SNELL_HOST: &str = "snell.test";
 const PASSWORD: &str = "interop-password";
 const SNELL_V1_PORT: u16 = 8385;
 const SNELL_V2_PORT: u16 = 8386;
@@ -23,6 +24,7 @@ const SNELL_V4_OBFS_PORT: u16 = 8390;
 const SNELL_V5_OBFS_PORT: u16 = 8391;
 const SNELL_V4_TCP_ONLY_PORT: u16 = 8392;
 const SNELL_V4_UDP_OVERRIDE_PORT: u16 = 8393;
+const HTTP_RELAY_PORT: u16 = 8080;
 
 #[derive(Clone, Copy)]
 enum SnellCase {
@@ -36,6 +38,7 @@ enum SnellCase {
     V4HttpObfs,
     V5HttpObfs,
     V4UdpPort(u16),
+    V4Underlying(u16),
     WrongPsk,
 }
 
@@ -150,7 +153,7 @@ impl Drop for SpikeProcess {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker; run only in the dedicated Snell interop job"]
-async fn snell_v1_v5_tcp_udp_port_reuse_http_obfs_and_auth_interoperate() {
+async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     let network = DockerNetwork::start("snell", false).unwrap();
     let udp_echo = UdpEcho::start().await;
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -173,6 +176,7 @@ async fn snell_v1_v5_tcp_udp_port_reuse_http_obfs_and_auth_interoperate() {
     let snell = DockerService::start(
         DockerServiceSpec::new("snell-server", interop::reference_image("mihomo").unwrap())
             .network(&network)
+            .network_alias(SNELL_HOST)
             .extra_host(HOST_ECHO_NAME, "host-gateway")
             .publish(PublishedPort::tcp(SNELL_V1_PORT))
             .publish(PublishedPort::tcp(SNELL_V2_PORT))
@@ -204,6 +208,23 @@ async fn snell_v1_v5_tcp_udp_port_reuse_http_obfs_and_auth_interoperate() {
         snell.wait_for_tcp(port, Duration::from_secs(30)).unwrap();
     }
     let host_echo_address = snell.host_entry_address(HOST_ECHO_NAME).unwrap();
+
+    let relay = DockerService::start(
+        DockerServiceSpec::new(
+            "snell-http-relay",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(HTTP_RELAY_PORT))
+        .command(["-L", "http://:8080"]),
+    )
+    .unwrap();
+    relay
+        .wait_for_tcp(HTTP_RELAY_PORT, Duration::from_secs(30))
+        .unwrap();
+    let relay_port = relay
+        .host_port(PublishedPort::tcp(HTTP_RELAY_PORT))
+        .unwrap();
 
     let cases = [
         (SNELL_V1_PORT, SnellCase::V1, "Snell v1", true),
@@ -253,6 +274,16 @@ async fn snell_v1_v5_tcp_udp_port_reuse_http_obfs_and_auth_interoperate() {
     )
     .await;
 
+    let spike = SpikeProcess::start(SNELL_V4_PORT, SnellCase::V4Underlying(relay_port)).await;
+    assert_tcp_round_trip(spike.http_port, "Snell v4 HTTP underlying", false).await;
+    assert_udp_round_trip(
+        spike.socks_port,
+        host_echo_address,
+        udp_echo.port,
+        "Snell v4 HTTP underlying",
+    )
+    .await;
+
     let server_port = snell.host_port(PublishedPort::tcp(SNELL_V4_PORT)).unwrap();
     let spike = SpikeProcess::start(server_port, SnellCase::WrongPsk).await;
     assert_proxy_failure(spike.http_port, "Snell wrong PSK").await;
@@ -262,11 +293,16 @@ async fn snell_v1_v5_tcp_udp_port_reuse_http_obfs_and_auth_interoperate() {
         snell_log.contains("metacubex/mihomo:v1.19.29@sha256:"),
         "{snell_log}"
     );
+    let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
+    assert!(
+        relay_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{relay_log}"
+    );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     let origin_requests = origin_log.matches("GET / HTTP/1.1").count();
     assert!(
-        (10..=17).contains(&origin_requests),
-        "expected ten cases plus at most one retry per retryable case: {origin_log}"
+        (11..=18).contains(&origin_requests),
+        "expected eleven cases plus at most one retry per retryable case: {origin_log}"
     );
     network.stop().unwrap();
 }
@@ -321,6 +357,11 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
         SnellCase::V4UdpPort(udp_port) => format!(
             "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=4, \
              udp-port={udp_port}"
+        ),
+        SnellCase::V4Underlying(relay_port) => format!(
+            "Relay = http, 127.0.0.1, {relay_port}\n\
+             Reference = snell, {SNELL_HOST}, {server_port}, psk={PASSWORD}, version=4, \
+             underlying-proxy=Relay"
         ),
         SnellCase::WrongPsk => {
             format!("Reference = snell, 127.0.0.1, {server_port}, psk=wrong-password, version=4")

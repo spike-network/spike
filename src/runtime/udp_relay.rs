@@ -1725,6 +1725,25 @@ async fn open_leaf_datagram(
                 chain,
                 probe_resolver: resolvers.probe.clone(),
             }),
+            Outbound::Snell {
+                server,
+                port,
+                udp_port,
+                ..
+            }
+            | Outbound::SnellV6 {
+                server,
+                port,
+                udp_port,
+                ..
+            } => PreparedUnderlying::Stream(StreamUnderlying {
+                engine: Arc::clone(engine),
+                policy: underlying.to_string(),
+                server: server.clone(),
+                port: udp_port.unwrap_or(*port),
+                chain,
+                probe_resolver: resolvers.probe.clone(),
+            }),
             Outbound::Vmess { server, port, .. } => PreparedUnderlying::Stream(StreamUnderlying {
                 engine: Arc::clone(engine),
                 policy: underlying.to_string(),
@@ -2000,15 +2019,12 @@ async fn run_outbound_session(
             if version < 3 {
                 bail!("Snell v{version} does not support UDP relay (v3+)");
             }
-            if !matches!(underlying, PreparedUnderlying::None) {
-                bail!("snell does not support UDP underlying-proxy");
-            }
-            let mut transport = match underlying {
+            let transport = match underlying {
                 PreparedUnderlying::None => None,
-                _ => Some(match underlying {
-                    PreparedUnderlying::Stream(stream) => stream.dial().await?,
-                    _ => unreachable!(),
-                }),
+                PreparedUnderlying::Stream(stream) => Some(stream.dial().await?),
+                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid datagram transport prepared for Snell")
+                }
             };
             session_snell(
                 reply_sink,
@@ -2016,7 +2032,7 @@ async fn run_outbound_session(
                 udp_port.unwrap_or(sport),
                 &psk,
                 version,
-                transport.take(),
+                transport,
                 opts,
                 rx,
                 idle_timeout,
@@ -2032,9 +2048,13 @@ async fn run_outbound_session(
             mode,
             ..
         } => {
-            if !matches!(underlying, PreparedUnderlying::None) {
-                bail!("snell v6 does not support UDP underlying-proxy");
-            }
+            let transport = match underlying {
+                PreparedUnderlying::None => None,
+                PreparedUnderlying::Stream(stream) => Some(stream.dial().await?),
+                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid datagram transport prepared for Snell v6")
+                }
+            };
             let client = crate::runtime::outbound::snellv6::client::SnellV6Client::new(
                 psk.as_bytes().to_vec(),
                 user_key.as_bytes().to_vec(),
@@ -2045,6 +2065,7 @@ async fn run_outbound_session(
                 client,
                 server.as_str(),
                 udp_port.unwrap_or(sport),
+                transport,
                 opts,
                 rx,
                 idle_timeout,
@@ -2905,21 +2926,27 @@ async fn session_tuic(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // session parameters include optional chained transport
 async fn session_snell_v6(
     reply_sink: UdpReplySink,
     client: crate::runtime::outbound::snellv6::client::SnellV6Client,
     server: &str,
     port: u16,
+    transport: Option<AnyStream>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
-        .await
-        .with_context(|| format!("snell v6 udp connect {server}:{port}"))?;
-    let conn = client
-        .dial_udp(crate::runtime::stream::AnyStream::new(tcp))
-        .await?;
+    let stream = match transport {
+        Some(stream) => stream,
+        None => {
+            let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
+                .await
+                .with_context(|| format!("snell v6 udp connect {server}:{port}"))?;
+            AnyStream::new(tcp)
+        }
+    };
+    let conn = client.dial_udp(stream).await?;
     loop {
         tokio::select! {
             msg = rx.recv() => {
