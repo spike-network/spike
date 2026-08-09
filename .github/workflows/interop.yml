@@ -481,7 +481,7 @@ jobs:
           retention-days: 7
 
   anytls:
-    name: AnyTLS TLS/reuse/failures/rebuild
+    name: AnyTLS TLS/TCP/UDP/reuse/failures/rebuild
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -505,7 +505,7 @@ jobs:
       - name: Run AnyTLS reference suite
         run: >-
           cargo test --features interop-anytls --test interop_anytls
-          anytls_tls_reuse_and_tcp_interoperate
+          anytls_tls_reuse_tcp_and_udp_interoperate
           -- --ignored --exact --nocapture
 
       - name: Remove leaked interop resources

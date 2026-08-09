@@ -59,7 +59,7 @@
         "anytls": {
             "version": "0.0.13",
             "platform": "linux/amd64",
-            "reference": "docker.io/domizhang/anytls:0.0.13@sha256:ebca9c9734ebcd3c9c454c700c7a84aef679368bee92d32bf1249ba356b11b25"
+            "reference": "docker.io/domizhang/anytls:0.0.13@sha256:03bb54e9ec93566f0c6db04835037f83d2c789427239581a28624ab368c8be6a"
         },
         "sing-box": {
             "version": "v1.13.12",

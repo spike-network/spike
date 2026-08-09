@@ -5,7 +5,7 @@
 //! packets (and many destinations) until the control channel closes or idle.
 //!
 //! Outbounds: DIRECT, SS AEAD-2017 / SS2022, SOCKS5 / SOCKS5-TLS, Trojan
-//! (+ optional WS), Hysteria2, TUIC, and VMess.
+//! (+ optional WS), Hysteria2, TUIC, VMess, and AnyTLS UoT v2.
 
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
@@ -624,6 +624,7 @@ struct StreamUnderlying {
     port: u16,
     chain: Vec<String>,
     probe_resolver: Option<Arc<DnsResolver>>,
+    reuse_scope: String,
 }
 
 impl StreamUnderlying {
@@ -1728,6 +1729,7 @@ async fn open_leaf_datagram(
                 port: *port,
                 chain,
                 probe_resolver: resolvers.probe.clone(),
+                reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
             }),
             Outbound::Snell {
                 server,
@@ -1747,15 +1749,19 @@ async fn open_leaf_datagram(
                 port: udp_port.unwrap_or(*port),
                 chain,
                 probe_resolver: resolvers.probe.clone(),
+                reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
             }),
-            Outbound::Vmess { server, port, .. } => PreparedUnderlying::Stream(StreamUnderlying {
-                engine: Arc::clone(engine),
-                policy: underlying.to_string(),
-                server: server.clone(),
-                port: *port,
-                chain,
-                probe_resolver: resolvers.probe.clone(),
-            }),
+            Outbound::Vmess { server, port, .. } | Outbound::AnyTls { server, port, .. } => {
+                PreparedUnderlying::Stream(StreamUnderlying {
+                    engine: Arc::clone(engine),
+                    policy: underlying.to_string(),
+                    server: server.clone(),
+                    port: *port,
+                    chain,
+                    probe_resolver: resolvers.probe.clone(),
+                    reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
+                })
+            }
             _ => bail!(
                 "UDP policy `{leaf_name}` cannot use underlying-proxy `{underlying}` with its current transport"
             ),
@@ -2080,6 +2086,42 @@ async fn run_outbound_session(
             )
             .await
         }
+        Outbound::AnyTls {
+            server,
+            port: sport,
+            password,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            server_cert_verify_name,
+            reuse,
+        } => {
+            let transport = match underlying {
+                PreparedUnderlying::None => None,
+                PreparedUnderlying::Stream(underlying) => Some(underlying),
+                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid datagram transport prepared for AnyTLS")
+                }
+            };
+            session_anytls(
+                reply_sink,
+                &server,
+                sport,
+                &password,
+                sni.as_deref(),
+                skip_cert_verify,
+                server_cert_fingerprint_sha256,
+                &alpn,
+                server_cert_verify_name.as_deref(),
+                reuse,
+                transport,
+                opts,
+                rx,
+                idle_timeout,
+            )
+            .await
+        }
         Outbound::Vmess {
             server,
             port: sport,
@@ -2131,6 +2173,141 @@ async fn run_outbound_session(
             std::mem::discriminant(&other)
         ),
     }
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors the AnyTLS policy parameters
+async fn session_anytls(
+    reply_sink: UdpReplySink,
+    server: &str,
+    sport: u16,
+    password: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
+    verify_name: Option<&str>,
+    reuse: bool,
+    transport: Option<StreamUnderlying>,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    let stream = match transport {
+        Some(transport) if reuse => {
+            let reuse_scope = transport.reuse_scope.clone();
+            crate::runtime::outbound::anytls::dial_anytls_udp_over_reused(
+                reuse_scope,
+                server,
+                sport,
+                password,
+                sni,
+                skip_cert_verify,
+                server_cert_fingerprint_sha256,
+                alpn,
+                verify_name,
+                || async move {
+                    let stream = transport.dial().await?;
+                    crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+                        stream,
+                        server,
+                        sni,
+                        skip_cert_verify,
+                        server_cert_fingerprint_sha256,
+                        alpn,
+                        verify_name,
+                    )
+                    .await
+                    .context("AnyTLS UDP TLS over underlying-proxy")
+                },
+            )
+            .await?
+        }
+        Some(transport) => {
+            let stream = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+                transport.dial().await?,
+                server,
+                sni,
+                skip_cert_verify,
+                server_cert_fingerprint_sha256,
+                alpn,
+                verify_name,
+            )
+            .await
+            .context("AnyTLS UDP TLS over underlying-proxy")?;
+            crate::runtime::outbound::anytls::dial_anytls_udp_over(stream, password).await?
+        }
+        None => {
+            crate::runtime::outbound::anytls::dial_anytls_udp(
+                server,
+                sport,
+                password,
+                sni,
+                skip_cert_verify,
+                server_cert_fingerprint_sha256,
+                alpn,
+                verify_name,
+                reuse,
+                opts,
+            )
+            .await?
+        }
+    };
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (packet_tx, mut packet_rx) = mpsc::channel::<Result<UdpSessionPacket>>(64);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let packet = crate::runtime::outbound::anytls::read_uot_datagram(&mut reader).await;
+            let failed = packet.is_err();
+            if packet_tx.send(packet).await.is_err() || failed {
+                break;
+            }
+        }
+    });
+
+    let result = loop {
+        tokio::select! {
+            message = rx.recv() => {
+                let Some((host, port, payload)) = message else { break Ok(()); };
+                let frame = match crate::runtime::outbound::anytls::encode_uot_datagram(
+                    &host,
+                    port,
+                    &payload,
+                ) {
+                    Ok(frame) => frame,
+                    Err(error) => break Err(error),
+                };
+                if let Err(error) = writer
+                    .write_all(&frame)
+                    .await
+                    .context("write AnyTLS UoT datagram")
+                {
+                    break Err(error);
+                }
+            }
+            packet = packet_rx.recv() => {
+                let Some(packet) = packet else {
+                    break Err(anyhow::anyhow!("AnyTLS UoT reader stopped"));
+                };
+                let (host, port, payload) = match packet {
+                    Ok(packet) => packet,
+                    Err(error) => break Err(error),
+                };
+                if let Err(error) = reply_sink.send(&host, port, &payload).await {
+                    break Err(error);
+                }
+            }
+            _ = tokio::time::sleep(idle_timeout) => {
+                if rx.is_empty() {
+                    break Ok(());
+                }
+            }
+        }
+    };
+    reader_task.abort();
+    let _ = reader_task.await;
+    let _ = writer.shutdown().await;
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

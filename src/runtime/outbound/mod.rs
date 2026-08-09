@@ -567,9 +567,7 @@ impl Outbound {
     pub fn udp_capable(&self) -> bool {
         match self {
             Self::Direct => true,
-            Self::Reject | Self::Http { .. } | Self::H2Connect { .. } | Self::AnyTls { .. } => {
-                false
-            }
+            Self::Reject | Self::Http { .. } | Self::H2Connect { .. } => false,
             Self::Socks5 { udp_relay, .. } => *udp_relay,
             Self::Shadowsocks {
                 udp_relay, plugin, ..
@@ -577,6 +575,7 @@ impl Outbound {
             Self::Trojan { .. }
             | Self::Snell { .. }
             | Self::SnellV6 { .. }
+            | Self::AnyTls { .. }
             | Self::Vmess { .. }
             | Self::Hysteria2 { .. }
             | Self::Tuic { .. } => true,

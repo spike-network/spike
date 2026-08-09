@@ -44,6 +44,7 @@ const WRITE_QUEUE_FRAMES: u32 = 1024;
 /// or growing memory without bound.
 const READ_QUEUE_FRAMES_PER_STREAM: usize = 16;
 const READ_QUEUE_FRAMES_PER_SESSION: usize = 256;
+const UOT_V2_MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -101,6 +102,56 @@ pub async fn dial_anytls(
     Ok(AnyStream::new(stream))
 }
 
+/// Dial AnyTLS and open a sing-box UDP-over-TCP v2 packet stream.
+///
+/// The UoT request is sent together with the logical stream destination.
+/// anytls-go waits for that request before reporting handshake success, so
+/// sending it as early data avoids the TCP-oriented SYNACK wait timing out.
+#[allow(clippy::too_many_arguments)] // dial params mirror the Surge AnyTLS schema
+pub(crate) async fn dial_anytls_udp(
+    server: &str,
+    port: u16,
+    password: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
+    verify_name: Option<&str>,
+    reuse: bool,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<AnyStream> {
+    let key = PoolKey {
+        transport_scope: "direct".to_string(),
+        server: server.to_string(),
+        port,
+        password: password.to_string(),
+        sni: sni.map(str::to_string),
+        skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn: alpn.to_vec(),
+        verify_name: verify_name.map(str::to_string),
+    };
+
+    let session = if reuse {
+        get_or_create_session(&key, opts).await?
+    } else {
+        Session::connect(
+            &key.server,
+            key.port,
+            &key.password,
+            key.sni.as_deref(),
+            key.skip_cert_verify,
+            key.server_cert_fingerprint_sha256,
+            &key.alpn,
+            key.verify_name.as_deref(),
+            opts,
+        )
+        .await?
+    };
+
+    Ok(AnyStream::new(session.open_uot_stream().await?))
+}
+
 /// Dial over an already-connected transport (underlying-proxy). No pooling.
 pub async fn dial_anytls_over(
     stream: AnyStream,
@@ -111,6 +162,12 @@ pub async fn dial_anytls_over(
     let session = Session::from_raw(stream, password).await?;
     let s = session.open_stream(target_host, target_port).await?;
     Ok(AnyStream::new(s))
+}
+
+/// Open a UoT v2 packet stream over an already TLS-wrapped transport.
+pub(crate) async fn dial_anytls_udp_over(stream: AnyStream, password: &str) -> Result<AnyStream> {
+    let session = Session::from_raw(stream, password).await?;
+    Ok(AnyStream::new(session.open_uot_stream().await?))
 }
 
 /// Reuse an AnyTLS session established through an arbitrary underlying
@@ -156,6 +213,46 @@ where
     Ok(AnyStream::new(
         session.open_stream(target_host, target_port).await?,
     ))
+}
+
+/// Reuse an AnyTLS session over an arbitrary underlying transport and open a
+/// UoT v2 packet stream on it.
+#[allow(clippy::too_many_arguments)] // common TLS settings form the safe pool key
+pub(crate) async fn dial_anytls_udp_over_reused<F, Fut>(
+    transport_scope: String,
+    server: &str,
+    port: u16,
+    password: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: &[String],
+    verify_name: Option<&str>,
+    connect: F,
+) -> Result<AnyStream>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<AnyStream>> + Send,
+{
+    let key = PoolKey {
+        transport_scope,
+        server: server.to_string(),
+        port,
+        password: password.to_string(),
+        sni: sni.map(str::to_string),
+        skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn: alpn.to_vec(),
+        verify_name: verify_name.map(str::to_string),
+    };
+    let session = if let Some(session) = find_reusable_session(&key) {
+        session
+    } else {
+        let session = Session::from_raw(connect().await?, password).await?;
+        store_session(key, &session);
+        session
+    };
+    Ok(AnyStream::new(session.open_uot_stream().await?))
 }
 
 // ---------------------------------------------------------------------------
@@ -496,6 +593,21 @@ impl Session {
     }
 
     async fn open_stream(self: &Arc<Self>, host: &str, port: u16) -> Result<MuxStream> {
+        self.open_stream_with_early_data(host, port, &[]).await
+    }
+
+    async fn open_uot_stream(self: &Arc<Self>) -> Result<MuxStream> {
+        let request = encode_uot_request();
+        self.open_stream_with_early_data(UOT_V2_MAGIC_HOST, 0, &request)
+            .await
+    }
+
+    async fn open_stream_with_early_data(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        early_data: &[u8],
+    ) -> Result<MuxStream> {
         if !self.alive() {
             bail!("anytls session dead");
         }
@@ -536,6 +648,7 @@ impl Session {
 
         let mut addr = Vec::new();
         append_socks_addr(&mut addr, host, port)?;
+        addr.extend_from_slice(early_data);
         self.write.send_frame(CMD_PSH, sid, &addr).await?;
 
         // Wait for SYNACK (v2) with timeout; v1 servers may never send one.
@@ -954,6 +1067,89 @@ fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// UoT v2 request: packet mode (`isConnect=false`) followed by an ignored
+/// standard SOCKS address. The server binds one UDP socket for the stream and
+/// reads the actual destination from every packet frame.
+fn encode_uot_request() -> Vec<u8> {
+    vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+}
+
+/// Encode one sing-box UDP-over-TCP v2 packet in packet mode.
+pub(crate) fn encode_uot_datagram(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
+    if payload.len() > u16::MAX as usize {
+        bail!("AnyTLS UoT datagram is too large");
+    }
+    let mut frame = Vec::with_capacity(1 + 16 + 2 + 2 + payload.len());
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        frame.push(0x00);
+        frame.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        frame.push(0x01);
+        frame.extend_from_slice(&ip.octets());
+    } else {
+        let host = host.as_bytes();
+        if host.len() > u8::MAX as usize {
+            bail!("AnyTLS UoT hostname is too long");
+        }
+        frame.push(0x02);
+        frame.push(host.len() as u8);
+        frame.extend_from_slice(host);
+    }
+    frame.extend_from_slice(&port.to_be_bytes());
+    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+/// Read one complete sing-box UDP-over-TCP v2 packet in packet mode.
+pub(crate) async fn read_uot_datagram(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> Result<(String, u16, Vec<u8>)> {
+    let family = reader.read_u8().await.context("read AnyTLS UoT family")?;
+    let host = match family {
+        0x00 => {
+            let mut octets = [0_u8; 4];
+            reader
+                .read_exact(&mut octets)
+                .await
+                .context("read AnyTLS UoT IPv4 address")?;
+            std::net::Ipv4Addr::from(octets).to_string()
+        }
+        0x01 => {
+            let mut octets = [0_u8; 16];
+            reader
+                .read_exact(&mut octets)
+                .await
+                .context("read AnyTLS UoT IPv6 address")?;
+            std::net::Ipv6Addr::from(octets).to_string()
+        }
+        0x02 => {
+            let length = reader
+                .read_u8()
+                .await
+                .context("read AnyTLS UoT hostname length")? as usize;
+            let mut host = vec![0_u8; length];
+            reader
+                .read_exact(&mut host)
+                .await
+                .context("read AnyTLS UoT hostname")?;
+            String::from_utf8(host).context("AnyTLS UoT hostname is not UTF-8")?
+        }
+        other => bail!("unsupported AnyTLS UoT address family {other:#04x}"),
+    };
+    let port = reader.read_u16().await.context("read AnyTLS UoT port")?;
+    let length = reader
+        .read_u16()
+        .await
+        .context("read AnyTLS UoT payload length")? as usize;
+    let mut payload = vec![0_u8; length];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .context("read AnyTLS UoT payload")?;
+    Ok((host, port, payload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,6 +1203,100 @@ mod tests {
         .unwrap();
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
         drop(stream);
+    }
+
+    #[tokio::test]
+    async fn uot_request_is_early_data_before_synack_wait() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut authentication = [0_u8; 64];
+            server.read_exact(&mut authentication).await.unwrap();
+            let (command, _, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(command, CMD_SETTINGS);
+            let (command, sid, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(command, CMD_SYN);
+            let (command, data_sid, data) = read_frame(&mut server).await.unwrap();
+            assert_eq!(command, CMD_PSH);
+            assert_eq!(data_sid, sid);
+
+            let mut expected = Vec::new();
+            append_socks_addr(&mut expected, UOT_V2_MAGIC_HOST, 0).unwrap();
+            expected.extend_from_slice(&encode_uot_request());
+            assert_eq!(data, expected);
+
+            server
+                .write_all(&build_frame(CMD_SYNACK, sid, &[]))
+                .await
+                .unwrap();
+        });
+
+        let session = Session::from_raw(AnyStream::new(client), "secret")
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            session.open_uot_stream(),
+        )
+        .await
+        .expect("UoT open must not wait for the optimistic SYNACK timeout")
+        .unwrap();
+    }
+
+    #[test]
+    fn uot_datagram_encodes_packet_mode_address_families() {
+        assert_eq!(
+            encode_uot_datagram("192.0.2.1", 53, b"v4").unwrap(),
+            [&[0x00, 192, 0, 2, 1, 0, 53, 0, 2], b"v4".as_slice(),].concat()
+        );
+        assert_eq!(
+            encode_uot_datagram("dns.example.test", 5353, b"domain").unwrap(),
+            [
+                &[0x02, 16],
+                b"dns.example.test".as_slice(),
+                &[0x14, 0xe9, 0, 6],
+                b"domain".as_slice(),
+            ]
+            .concat()
+        );
+        let ipv6 = encode_uot_datagram("2001:db8::1", 443, b"v6").unwrap();
+        assert_eq!(ipv6[0], 0x01);
+        assert_eq!(&ipv6[17..], &[0x01, 0xbb, 0, 2, b'v', b'6']);
+    }
+
+    #[tokio::test]
+    async fn uot_datagram_reader_preserves_fragmented_packet_boundaries() {
+        let first =
+            encode_uot_datagram("echo.example.test", 9000, b"first").expect("encode first packet");
+        let second =
+            encode_uot_datagram("2001:db8::7", 9001, b"second").expect("encode second packet");
+        let wire = [first, second].concat();
+        let (mut writer, mut reader) = tokio::io::duplex(8);
+        tokio::spawn(async move {
+            for chunk in wire.chunks(3) {
+                writer.write_all(chunk).await.unwrap();
+            }
+        });
+
+        assert_eq!(
+            read_uot_datagram(&mut reader).await.unwrap(),
+            ("echo.example.test".to_string(), 9000, b"first".to_vec())
+        );
+        assert_eq!(
+            read_uot_datagram(&mut reader).await.unwrap(),
+            ("2001:db8::7".to_string(), 9001, b"second".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn uot_datagram_reader_rejects_unknown_address_family() {
+        let mut input = &[0xff_u8][..];
+        let error = read_uot_datagram(&mut input).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported AnyTLS UoT address family 0xff"),
+            "{error:#}"
+        );
     }
 
     #[test]
