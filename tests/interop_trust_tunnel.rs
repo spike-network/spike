@@ -147,7 +147,7 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
 
     let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
     assert!(
-        proxy_log.contains("metacubex/mihomo:v1.19.28@sha256:"),
+        proxy_log.contains("metacubex/mihomo:v1.19.29@sha256:"),
         "{proxy_log}"
     );
     let clients = successful_clients(&proxy_log);

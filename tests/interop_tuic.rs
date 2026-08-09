@@ -341,7 +341,7 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
 
     let tuic_log = std::fs::read_to_string(tuic.stop().unwrap()).unwrap();
     assert!(
-        tuic_log.contains("metacubex/mihomo:v1.19.28@sha256:"),
+        tuic_log.contains("metacubex/mihomo:v1.19.29@sha256:"),
         "{tuic_log}"
     );
 
