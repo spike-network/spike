@@ -12,18 +12,21 @@ use tokio::net::UdpSocket;
 
 const DOQ_PORT: u16 = 8853;
 const DOH3_PORT: u16 = 8443;
+const TCP_PORT: u16 = 5353;
 const ANSWER_NAME: &str = "encrypted-dns-answer.example.test";
 const ANSWER_ADDRESS: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 77);
 
 #[derive(Clone, Copy)]
-enum EncryptedDnsTransport {
+enum DedicatedDnsTransport {
+    PlainTcp,
     Doh3,
     Doq,
 }
 
-impl EncryptedDnsTransport {
+impl DedicatedDnsTransport {
     fn label(self) -> &'static str {
         match self {
+            Self::PlainTcp => "tcp",
             Self::Doh3 => "doh3",
             Self::Doq => "doq",
         }
@@ -31,6 +34,7 @@ impl EncryptedDnsTransport {
 
     fn port(self) -> u16 {
         match self {
+            Self::PlainTcp => TCP_PORT,
             Self::Doh3 => DOH3_PORT,
             Self::Doq => DOQ_PORT,
         }
@@ -38,35 +42,51 @@ impl EncryptedDnsTransport {
 
     fn endpoint(self, host_port: u16) -> String {
         match self {
+            Self::PlainTcp => format!("tcp://127.0.0.1:{host_port}"),
             Self::Doh3 => format!("h3://127.0.0.1:{host_port}/dns-query"),
             Self::Doq => format!("quic://127.0.0.1:{host_port}"),
         }
     }
 
     fn server_command(self, origin_port: u16) -> Vec<String> {
-        let mut command = vec![
-            "-l".into(),
-            "0.0.0.0".into(),
+        let mut command = vec!["-l".into(), "0.0.0.0".into()];
+        command.extend([
             match self {
+                Self::PlainTcp => "-p".into(),
                 Self::Doh3 => "--https-port".into(),
                 Self::Doq => "--quic-port".into(),
             },
             self.port().to_string(),
-        ];
+        ]);
         if matches!(self, Self::Doh3) {
             command.push("--http3".into());
         }
-        command.extend([
-            "--tls-crt".into(),
-            "/config/server.crt".into(),
-            "--tls-key".into(),
-            "/config/server.key".into(),
-            "-u".into(),
-            format!("origin.example.test:{origin_port}"),
-            "-p".into(),
-            "0".into(),
-        ]);
+        if !matches!(self, Self::PlainTcp) {
+            command.extend([
+                "--tls-crt".into(),
+                "/config/server.crt".into(),
+                "--tls-key".into(),
+                "/config/server.key".into(),
+                "-p".into(),
+                "0".into(),
+            ]);
+        }
+        command.extend(["-u".into(), format!("origin.example.test:{origin_port}")]);
         command
+    }
+
+    fn published_port(self) -> PublishedPort {
+        match self {
+            Self::PlainTcp => PublishedPort::tcp(self.port()),
+            Self::Doh3 | Self::Doq => PublishedPort::udp(self.port()),
+        }
+    }
+
+    fn profile_setting(self, endpoint: &str) -> String {
+        match self {
+            Self::PlainTcp => format!("dns-server = {endpoint}"),
+            Self::Doh3 | Self::Doq => format!("encrypted-dns-server = {endpoint}"),
+        }
     }
 }
 
@@ -104,7 +124,7 @@ impl TestFiles {
         }
     }
 
-    fn write_profile(&self, endpoint: &str, dns_port: u16) {
+    fn write_profile(&self, transport: DedicatedDnsTransport, endpoint: &str, dns_port: u16) {
         std::fs::write(
             &self.profile,
             format!(
@@ -112,12 +132,13 @@ impl TestFiles {
                  loglevel = info\n\
                  mixed-port = 0\n\
                  hijack-dns = 127.0.0.1:{dns_port}\n\
-                 encrypted-dns-server = {endpoint}\n\
+                 {}\n\
                  encrypted-dns-skip-cert-verification = true\n\
                  read-etc-hosts = false\n\
                  always-real-ip = {ANSWER_NAME}\n\
                  [Rule]\n\
-                 FINAL,DIRECT\n"
+                 FINAL,DIRECT\n",
+                transport.profile_setting(endpoint),
             ),
         )
         .unwrap();
@@ -153,11 +174,11 @@ impl SpikeProcess {
                 return process;
             }
             if let Some(status) = process.child.try_wait().unwrap() {
-                panic!("Spike exited before encrypted-DNS listener startup: {status}");
+                panic!("Spike exited before dedicated-DNS listener startup: {status}");
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("Spike encrypted-DNS listener did not start");
+        panic!("Spike dedicated-DNS listener did not start");
     }
 }
 
@@ -169,18 +190,24 @@ impl Drop for SpikeProcess {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Docker; run only in the dedicated encrypted-DNS interop job"]
+#[ignore = "requires Docker; run only in the dedicated DNS interop job"]
 async fn doq_reference_server_interoperates() {
-    reference_server_interoperates(EncryptedDnsTransport::Doq).await;
+    reference_server_interoperates(DedicatedDnsTransport::Doq).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Docker; run only in the dedicated encrypted-DNS interop job"]
+#[ignore = "requires Docker; run only in the dedicated DNS interop job"]
 async fn doh3_reference_server_interoperates() {
-    reference_server_interoperates(EncryptedDnsTransport::Doh3).await;
+    reference_server_interoperates(DedicatedDnsTransport::Doh3).await;
 }
 
-async fn reference_server_interoperates(transport: EncryptedDnsTransport) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker; run only in the dedicated DNS interop job"]
+async fn dns_over_tcp_reference_server_interoperates() {
+    reference_server_interoperates(DedicatedDnsTransport::PlainTcp).await;
+}
+
+async fn reference_server_interoperates(transport: DedicatedDnsTransport) {
     let origin = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
     let origin_port = origin.local_addr().unwrap().port();
     let origin_task = tokio::spawn(async move {
@@ -197,18 +224,27 @@ async fn reference_server_interoperates(transport: EncryptedDnsTransport) {
             format!("{}-reference", transport.label()),
             interop::reference_image("dnsproxy").unwrap(),
         )
-        .publish(PublishedPort::udp(transport.port()))
+        .publish(transport.published_port())
         .extra_host("origin.example.test", "host-gateway")
         .mount_read_only(&files.certificate, "/config/server.crt")
         .mount_read_only(&files.key, "/config/server.key")
         .command(transport.server_command(origin_port)),
     )
     .unwrap();
-    let encrypted_address = service
-        .wait_for_udp(transport.port(), Duration::from_secs(30))
-        .unwrap();
+    let endpoint_address = match transport {
+        DedicatedDnsTransport::PlainTcp => service
+            .wait_for_tcp(transport.port(), Duration::from_secs(30))
+            .unwrap(),
+        DedicatedDnsTransport::Doh3 | DedicatedDnsTransport::Doq => service
+            .wait_for_udp(transport.port(), Duration::from_secs(30))
+            .unwrap(),
+    };
 
-    files.write_profile(&transport.endpoint(encrypted_address.port()), dns_port);
+    files.write_profile(
+        transport,
+        &transport.endpoint(endpoint_address.port()),
+        dns_port,
+    );
     let dns_address = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_port));
     let _spike = SpikeProcess::start(&files.profile, dns_address).await;
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

@@ -306,6 +306,10 @@ fn effective_dns(config: &DnsConfig) -> EffectiveDns {
         .encrypted
         .iter()
         .map(|server| match server {
+            EncryptedUpstream::Tcp { host, port } => EffectiveEncryptedDns {
+                kind: "tcp".into(),
+                endpoint: format!("tcp://{}", format_host_port(&redact_endpoint(host), *port)),
+            },
             EncryptedUpstream::Doh { url } => EffectiveEncryptedDns {
                 kind: "doh".into(),
                 endpoint: redact_url(url),
@@ -886,9 +890,13 @@ mod tests {
     }
 
     #[test]
-    fn effective_dns_reports_quic_endpoints() {
+    fn effective_dns_reports_dedicated_endpoints() {
         let config = DnsConfig {
             encrypted: vec![
+                EncryptedUpstream::Tcp {
+                    host: "dns.example".into(),
+                    port: 5353,
+                },
                 EncryptedUpstream::Doq {
                     host: "2001:db8::53".into(),
                     port: 8853,
@@ -900,15 +908,20 @@ mod tests {
             ..Default::default()
         };
         let effective = effective_dns(&config);
-        assert_eq!(effective.encrypted_servers.len(), 2);
-        assert_eq!(effective.encrypted_servers[0].kind, "doq");
+        assert_eq!(effective.encrypted_servers.len(), 3);
+        assert_eq!(effective.encrypted_servers[0].kind, "tcp");
         assert_eq!(
             effective.encrypted_servers[0].endpoint,
-            "quic://[2001:db8::53]:8853"
+            "tcp://dns.example:5353"
         );
-        assert_eq!(effective.encrypted_servers[1].kind, "doh3");
+        assert_eq!(effective.encrypted_servers[1].kind, "doq");
         assert_eq!(
             effective.encrypted_servers[1].endpoint,
+            "quic://[2001:db8::53]:8853"
+        );
+        assert_eq!(effective.encrypted_servers[2].kind, "doh3");
+        assert_eq!(
+            effective.encrypted_servers[2].endpoint,
             "h3://dns.example/REDACTED"
         );
     }

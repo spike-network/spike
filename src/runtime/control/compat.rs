@@ -935,11 +935,11 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "dns-server" => classified(
             CapabilityStatus::Active,
-            "configures plain UDP DNS upstreams",
+            "configures plain UDP endpoints or persistent tcp:// DNS upstreams",
         ),
         "encrypted-dns-server" | "doh-server" => classified(
             CapabilityStatus::Active,
-            "configures DoH, DoH3, DoT, or DoQ upstreams",
+            "configures TCP DNS, DoH, DoH3, DoT, or DoQ upstreams",
         ),
         "encrypted-dns-skip-cert-verification" => classified(
             CapabilityStatus::Active,
@@ -947,7 +947,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "encrypted-dns-follow-outbound-mode" => classified(
             CapabilityStatus::Active,
-            "routes DoH, DoH3, DoT, and DoQ endpoint connections through ordered rules and policies",
+            "routes TCP DNS, DoH, DoH3, DoT, and DoQ endpoint connections through ordered rules and policies",
         ),
         "always-real-ip" => classified(
             CapabilityStatus::Active,

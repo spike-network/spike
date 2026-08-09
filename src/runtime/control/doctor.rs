@@ -901,19 +901,38 @@ fn check_dns(
         .as_deref()
         .unwrap_or_default()
         .trim();
-    let configured_plain = plain_raw
+    let configured_plain_udp = plain_raw
         .split(',')
         .filter(|part| {
             let part = part.trim();
-            !part.is_empty() && !part.eq_ignore_ascii_case("system")
+            !part.is_empty()
+                && !part.eq_ignore_ascii_case("system")
+                && !part.to_ascii_lowercase().starts_with("tcp://")
         })
+        .count();
+    let configured_plain_tcp = plain_raw
+        .split(',')
+        .filter(|part| part.trim().to_ascii_lowercase().starts_with("tcp://"))
         .count();
     let configured_encrypted = encrypted_raw
         .split(',')
         .filter(|part| !part.trim().is_empty())
         .count();
-    let invalid_plain = configured_plain != dns.servers.len();
-    let invalid_encrypted = configured_encrypted != dns.encrypted.len();
+    let tcp_endpoints = dns
+        .encrypted
+        .iter()
+        .filter(|upstream| matches!(upstream, EncryptedUpstream::Tcp { .. }))
+        .count();
+    let encrypted_endpoints = dns.encrypted.len().saturating_sub(tcp_endpoints);
+    let invalid_plain = configured_plain_udp != dns.servers.len();
+    let invalid_encrypted = configured_plain_tcp + configured_encrypted != dns.encrypted.len();
+    let endpoint_details = || {
+        [
+            format!("plain_udp_endpoints={}", dns.servers.len()),
+            format!("plain_tcp_endpoints={tcp_endpoints}"),
+            format!("encrypted_endpoints={encrypted_endpoints}"),
+        ]
+    };
     if invalid_plain || invalid_encrypted {
         let profile_arg = options
             .profile
@@ -927,10 +946,7 @@ fn check_dns(
                 DoctorStatus::Fail,
                 "configured DNS endpoints did not produce a runnable resolver",
             )
-            .details([
-                format!("plain_endpoints={}", dns.servers.len()),
-                format!("encrypted_endpoints={}", dns.encrypted.len()),
-            ])
+            .details(endpoint_details())
             .remediation([format!("spike check --strict-general-values{profile_arg}")]),
         );
     } else {
@@ -945,10 +961,7 @@ fn check_dns(
                     DoctorStatus::Warning,
                     "an encrypted DNS endpoint uses cleartext HTTP",
                 )
-                .details([
-                    format!("plain_endpoints={}", dns.servers.len()),
-                    format!("encrypted_endpoints={}", dns.encrypted.len()),
-                ])
+                .details(endpoint_details())
                 .remediation([
                     "replace every http:// DoH endpoint with its documented https:// URL".into(),
                 ]),
@@ -961,10 +974,7 @@ fn check_dns(
                     DoctorStatus::Pass,
                     "DNS resolver configuration is usable",
                 )
-                .details([
-                    format!("plain_endpoints={}", dns.servers.len()),
-                    format!("encrypted_endpoints={}", dns.encrypted.len()),
-                ]),
+                .details(endpoint_details()),
             );
         }
     }
@@ -1631,6 +1641,25 @@ mod tests {
         check_dns(&general, &dns, &DoctorOptions::default(), &mut checks);
         assert_eq!(checks[0].status, DoctorStatus::Fail);
         assert!(checks[0].summary.contains("did not produce"));
+    }
+
+    #[test]
+    fn accepts_plain_tcp_dns_endpoints() {
+        let profile = minimal_profile();
+        let general = GeneralSettings {
+            dns_server: Some("192.0.2.53,tcp://dns.example.test:5353".into()),
+            ..Default::default()
+        };
+        let dns = DnsConfig::from_general(&profile, &general);
+        let mut checks = Vec::new();
+        check_dns(&general, &dns, &DoctorOptions::default(), &mut checks);
+        assert_eq!(checks[0].status, DoctorStatus::Pass);
+        assert!(
+            checks[0]
+                .details
+                .iter()
+                .any(|detail| detail == "plain_tcp_endpoints=1")
+        );
     }
 
     #[test]

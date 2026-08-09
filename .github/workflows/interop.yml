@@ -532,7 +532,7 @@ jobs:
           retention-days: 7
 
   encrypted-dns:
-    name: DoQ/DoH3 reference server
+    name: TCP/DoQ/DoH3 reference server
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -550,8 +550,14 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.97.1
 
-      - name: Validate encrypted-DNS suite without Docker startup
+      - name: Validate dedicated-DNS suite without Docker startup
         run: cargo test --features interop-dns --test interop_dns
+
+      - name: Run DNS-over-TCP reference suite
+        run: >-
+          cargo test --features interop-dns --test interop_dns
+          dns_over_tcp_reference_server_interoperates
+          -- --ignored --exact --nocapture
 
       - name: Run DNS-over-QUIC reference suite
         run: >-

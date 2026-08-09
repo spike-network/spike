@@ -1,4 +1,4 @@
-//! DNS resolution: plain UDP with TCP fallback, DoH, DoH3, DoT, DoQ, policies, optional hijack listener.
+//! DNS resolution: UDP, persistent TCP, DoH, DoH3, DoT, DoQ, policies, optional hijack listener.
 //!
 //! Resolve order:
 //! 1. Literal IP
@@ -81,9 +81,11 @@ struct HijackConfig {
     rules: Vec<DnsHijackRule>,
 }
 
-/// Encrypted upstream endpoint.
+/// Dedicated DNS upstream endpoint. `Tcp` is intentionally unencrypted.
 #[derive(Debug, Clone)]
 pub enum EncryptedUpstream {
+    /// Traditional DNS over a persistent RFC 1035 TCP connection.
+    Tcp { host: String, port: u16 },
     /// RFC 8484 POST `application/dns-message`
     Doh { url: String },
     /// RFC 8484 DNS messages over RFC 9114 HTTP/3
@@ -98,8 +100,8 @@ pub enum EncryptedUpstream {
 pub struct DnsConfig {
     pub servers: Vec<SocketAddr>,
     pub encrypted: Vec<EncryptedUpstream>,
-    /// The profile explicitly enabled encrypted DNS, even if every endpoint
-    /// uses a transport this build cannot execute (for example DoQ/DoH3).
+    /// The profile explicitly enabled a dedicated upstream, even if every
+    /// configured endpoint was invalid and therefore could not be parsed.
     pub encrypted_configured: bool,
     pub skip_cert_verify: bool,
     /// When true, encrypted DNS endpoint connections follow rules and policy selection.
@@ -144,10 +146,16 @@ impl DnsConfig {
     pub fn from_general(profile: &Profile, general: &GeneralSettings) -> Self {
         let (static_hosts, domain_servers) = parse_host_section(profile);
         let hijack = parse_hijack_config(general.hijack_dns.as_deref());
-        let encrypted_configured = general
-            .encrypted_dns_server
-            .as_deref()
-            .is_some_and(encrypted_dns_is_explicitly_enabled);
+        let (servers, mut dedicated, tcp_configured) =
+            parse_dns_server_list(general.dns_server.as_deref());
+        let encrypted_configured = tcp_configured
+            || general
+                .encrypted_dns_server
+                .as_deref()
+                .is_some_and(encrypted_dns_is_explicitly_enabled);
+        dedicated.extend(parse_encrypted_list(
+            general.encrypted_dns_server.as_deref(),
+        ));
         // Fake-IP only meaningful when hijacking DNS for clients
         let fake_ip_enabled = !hijack.rules.is_empty();
         Self {
@@ -156,8 +164,8 @@ impl DnsConfig {
             skip_cert_verify: general.encrypted_dns_skip_cert_verify,
             follow_outbound: general.encrypted_dns_follow_outbound_mode,
             always_real_ip: general.always_real_ip.clone(),
-            servers: parse_plain_dns_list(general.dns_server.as_deref()),
-            encrypted: parse_encrypted_list(general.encrypted_dns_server.as_deref()),
+            servers,
+            encrypted: dedicated,
             encrypted_configured,
             static_hosts,
             domain_servers,
@@ -210,9 +218,61 @@ fn parse_plain_dns_list(raw: Option<&str>) -> Vec<SocketAddr> {
     servers
 }
 
+fn parse_dns_server_list(raw: Option<&str>) -> (Vec<SocketAddr>, Vec<EncryptedUpstream>, bool) {
+    let mut plain = Vec::new();
+    let mut tcp = Vec::new();
+    let mut tcp_configured = false;
+    let Some(raw) = raw else {
+        return (plain, tcp, tcp_configured);
+    };
+    for part in raw.split(',') {
+        let endpoint = part.trim();
+        if endpoint.is_empty() || endpoint.eq_ignore_ascii_case("system") {
+            continue;
+        }
+        if endpoint.to_ascii_lowercase().starts_with("tcp://") {
+            tcp_configured = true;
+            if let Some(upstream) = parse_tcp_dns_endpoint(endpoint) {
+                tcp.push(upstream);
+            }
+            continue;
+        }
+        let host = endpoint.split('%').next().unwrap_or(endpoint);
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            plain.push(SocketAddr::new(ip, 53));
+        } else if let Ok(address) = host.parse::<SocketAddr>() {
+            plain.push(address);
+        }
+    }
+    (plain, tcp, tcp_configured)
+}
+
+fn parse_tcp_dns_endpoint(endpoint: &str) -> Option<EncryptedUpstream> {
+    match reqwest::Url::parse(endpoint) {
+        Ok(url)
+            if url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && matches!(url.path(), "" | "/")
+                && url.query().is_none()
+                && url.fragment().is_none() =>
+        {
+            Some(EncryptedUpstream::Tcp {
+                host: normalize_name(url.host_str().unwrap()),
+                port: url.port().unwrap_or(53),
+            })
+        }
+        Ok(_) | Err(_) => {
+            warn!(endpoint, "dns: invalid TCP endpoint ignored");
+            None
+        }
+    }
+}
+
 /// Parse `encrypted-dns-server` / `doh-server` list.
 ///
 /// Accepts:
+/// - `tcp://dns.example:53`
 /// - `https://cloudflare-dns.com/dns-query`
 /// - `h3://dns.example/dns-query`
 /// - `tls://1.1.1.1` / `tls://dns.google:853`
@@ -229,7 +289,11 @@ pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
             continue;
         }
         let lower = t.to_ascii_lowercase();
-        if lower.starts_with("https://") || lower.starts_with("http://") {
+        if lower.starts_with("tcp://") {
+            if let Some(upstream) = parse_tcp_dns_endpoint(t) {
+                out.push(upstream);
+            }
+        } else if lower.starts_with("https://") || lower.starts_with("http://") {
             out.push(EncryptedUpstream::Doh { url: t.to_string() });
         } else if lower.starts_with("h3://") {
             match reqwest::Url::parse(t) {
@@ -646,6 +710,7 @@ pub struct DnsResolver {
     /// Monotonic ids handed to singleflight flights for entry comparison.
     flight_ids: AtomicU64,
     http: reqwest::Client,
+    tcp_pool: PlainTcpPool,
     dot_pool: DotPool,
     doq_pool: SessionCache<DoqSessionKey, DoqSession>,
     doh3_pool: SessionCache<Doh3SessionKey, Doh3Session>,
@@ -713,11 +778,11 @@ impl DnsResolver {
             info!(
                 count = cfg.encrypted.len(),
                 skip_cert = cfg.skip_cert_verify,
-                "dns: encrypted upstreams configured"
+                "dns: dedicated stream/encrypted upstreams configured"
             );
         } else if cfg.encrypted_configured {
             warn!(
-                "dns: encrypted DNS was explicitly configured but no supported upstream is usable; target queries will fail closed"
+                "dns: dedicated DNS was explicitly configured but no supported upstream is usable; target queries will fail closed"
             );
         }
         Arc::new(Self {
@@ -729,6 +794,7 @@ impl DnsResolver {
             inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             flight_ids: AtomicU64::new(0),
             http,
+            tcp_pool: PlainTcpPool::default(),
             dot_pool: DotPool::default(),
             doq_pool: SessionCache::new(DOQ_POOL_CAPACITY),
             doh3_pool: SessionCache::new(DOH3_POOL_CAPACITY),
@@ -1146,7 +1212,7 @@ impl DnsResolver {
             record_dns_step(&mut steps, true, "domain-server", "skipped", started);
         }
 
-        // Encrypted DNS first when configured
+        // Dedicated TCP/encrypted DNS first when configured.
         let started = Instant::now();
         if ips.is_empty() {
             if !self.encrypted_dns_enabled() {
@@ -1183,7 +1249,7 @@ impl DnsResolver {
             record_dns_step(&mut steps, true, "encrypted", "skipped", started);
         }
 
-        // Global plain DNS is bootstrap-only once encrypted DNS is configured.
+        // Global UDP DNS is bootstrap-only once a dedicated upstream is configured.
         // A per-domain `[Host] server:` entry above remains an explicit override.
         let started = Instant::now();
         if ips.is_empty() {
@@ -1222,7 +1288,7 @@ impl DnsResolver {
         }
 
         // The system resolver follows the same fail-closed rule. It may still
-        // bootstrap an encrypted endpoint inside
+        // bootstrap a dedicated endpoint inside
         // `bootstrap_endpoint_addresses`.
         let started = Instant::now();
         if ips.is_empty() {
@@ -1290,6 +1356,9 @@ impl DnsResolver {
             return self.exchange_encrypted_via_outbound(up, query).await;
         }
         match up {
+            EncryptedUpstream::Tcp { host, port } => {
+                self.tcp_exchange_direct(host, *port, query).await
+            }
             EncryptedUpstream::Doh { url } => {
                 let resp = self
                     .http
@@ -1348,6 +1417,10 @@ impl DnsResolver {
     ) -> Result<Vec<u8>> {
         let exchange = async {
             match upstream {
+                EncryptedUpstream::Tcp { host, port } => {
+                    self.tcp_exchange_pooled_over_outbound(host, *port, query)
+                        .await
+                }
                 EncryptedUpstream::Doh { url } => {
                     let url = reqwest::Url::parse(url).context("parse DoH URL")?;
                     let scheme = url.scheme();
@@ -1394,7 +1467,7 @@ impl DnsResolver {
                 let request = build_doh_request(url, sender.protocol(), query)?;
                 send_doh_request(sender, request).await
             };
-            match tokio::time::timeout(DOT_REUSE_ATTEMPT_TIMEOUT, attempt).await {
+            match tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, attempt).await {
                 Ok(Ok((sender, response))) => {
                     self.outbound_dns_pool.put(
                         key,
@@ -1422,6 +1495,96 @@ impl DnsResolver {
         parse_doh_body(response).await
     }
 
+    async fn tcp_exchange_pooled_over_outbound(
+        &self,
+        host: &str,
+        port: u16,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        let lookup = self.route_encrypted_endpoint_unresolved(host, port, "DNS", None)?;
+        let generation = self.policy_generation_of(&lookup.policy);
+        let key = format!("tcp:{host}:{port}");
+        if let Some(OutboundDnsConn::Tcp(mut stream)) =
+            self.outbound_dns_pool
+                .take(&key, &lookup.policy, generation)
+        {
+            match tokio::time::timeout(
+                DNS_STREAM_REUSE_ATTEMPT_TIMEOUT,
+                dns_tcp_exchange(&mut stream, query),
+            )
+            .await
+            {
+                Ok(Ok(response)) => {
+                    self.outbound_dns_pool.put(
+                        key,
+                        OutboundDnsConn::Tcp(stream),
+                        lookup.policy,
+                        generation,
+                    );
+                    return Ok(response);
+                }
+                Ok(Err(error)) => {
+                    debug!(%error, "pooled DNS-over-TCP outbound exchange failed; redialing")
+                }
+                Err(_) => debug!("pooled DNS-over-TCP outbound exchange stalled; redialing"),
+            }
+        }
+        let route = self
+            .route_encrypted_endpoint(host, port, "DNS", None)
+            .await?;
+        let generation = self.policy_generation_of(&route.policy);
+        let mut stream = self.dial_encrypted_route(host, port, &route).await?;
+        let response = dns_tcp_exchange(&mut stream, query).await?;
+        self.outbound_dns_pool
+            .put(key, OutboundDnsConn::Tcp(stream), route.policy, generation);
+        Ok(response)
+    }
+
+    async fn tcp_exchange_direct(&self, host: &str, port: u16, query: &[u8]) -> Result<Vec<u8>> {
+        let key = (normalize_name(host), port);
+        let result = tokio::time::timeout(QUERY_TIMEOUT, async {
+            if let Some(mut stream) = self.tcp_pool.take(&key) {
+                match tokio::time::timeout(
+                    DNS_STREAM_REUSE_ATTEMPT_TIMEOUT,
+                    dns_tcp_exchange(&mut stream, query),
+                )
+                .await
+                {
+                    Ok(Ok(response)) => {
+                        self.tcp_pool.put(key.clone(), stream);
+                        return Ok(response);
+                    }
+                    Ok(Err(error)) => {
+                        debug!(%error, "pooled DNS-over-TCP connection failed; reconnecting")
+                    }
+                    Err(_) => debug!("pooled DNS-over-TCP connection stalled; reconnecting"),
+                }
+            }
+            let resolved_addresses = self.bootstrap_endpoint_addresses(host, port).await;
+            let stream = tcp_connect_with_addresses(
+                host,
+                port,
+                DialOptions {
+                    ipv6: self.cfg.ipv6,
+                    read_etc_hosts: self.cfg.read_etc_hosts,
+                    timeout: QUERY_TIMEOUT,
+                },
+                resolved_addresses,
+            )
+            .await
+            .with_context(|| format!("DNS-over-TCP connect {host}:{port}"))?;
+            let mut stream = stream;
+            let response = dns_tcp_exchange(&mut stream, query).await?;
+            self.tcp_pool.put(key, stream);
+            Ok(response)
+        })
+        .await;
+        match result {
+            Ok(inner) => inner,
+            Err(_) => bail!("DNS-over-TCP query to {host}:{port} timed out"),
+        }
+    }
+
     async fn dot_exchange_pooled_over_outbound(
         &self,
         addr: SocketAddr,
@@ -1442,9 +1605,9 @@ impl DnsResolver {
                 .take(&key, &lookup.policy, generation)
         {
             let result = {
-                let exchange = dot_exchange(&mut tls, query);
+                let exchange = dns_tcp_exchange(&mut tls, query);
                 tokio::pin!(exchange);
-                tokio::time::timeout(DOT_REUSE_ATTEMPT_TIMEOUT, exchange).await
+                tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, exchange).await
             };
             match result {
                 Ok(Ok(response)) => {
@@ -1480,7 +1643,7 @@ impl DnsResolver {
         )
         .await
         .context("DoT handshake over outbound policy")?;
-        let response = dot_exchange(&mut tls, query).await?;
+        let response = dns_tcp_exchange(&mut tls, query).await?;
         self.outbound_dns_pool
             .put(key, OutboundDnsConn::Dot(tls), route.policy, generation);
         Ok(response)
@@ -2226,6 +2389,55 @@ struct QuicClientSession {
     endpoint: quinn::Endpoint,
 }
 
+struct PlainTcpConn {
+    stream: TcpStream,
+    last_used: Instant,
+}
+
+const DNS_STREAM_POOL_MAX_PER_KEY: usize = 4;
+const DNS_STREAM_IDLE_MAX: Duration = Duration::from_secs(20);
+const DNS_STREAM_REUSE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct PlainTcpPool {
+    connections: std::sync::Mutex<HashMap<(String, u16), Vec<PlainTcpConn>>>,
+}
+
+impl PlainTcpPool {
+    fn take(&self, key: &(String, u16)) -> Option<TcpStream> {
+        let mut pool = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let list = pool.get_mut(key)?;
+        while let Some(connection) = list.pop() {
+            if connection.last_used.elapsed() < DNS_STREAM_IDLE_MAX {
+                return Some(connection.stream);
+            }
+        }
+        pool.remove(key);
+        None
+    }
+
+    fn put(&self, key: (String, u16), stream: TcpStream) {
+        let mut pool = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.retain(|_, list| {
+            list.retain(|connection| connection.last_used.elapsed() < DNS_STREAM_IDLE_MAX);
+            !list.is_empty()
+        });
+        let list = pool.entry(key).or_default();
+        if list.len() < DNS_STREAM_POOL_MAX_PER_KEY {
+            list.push(PlainTcpConn {
+                stream,
+                last_used: Instant::now(),
+            });
+        }
+    }
+}
+
 fn parse_doh3_url(raw_url: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(raw_url).context("parse DoH3 URL")?;
     if url.scheme() != "h3" {
@@ -2499,13 +2711,6 @@ struct DotConn {
     last_used: Instant,
 }
 
-const DOT_POOL_MAX_PER_KEY: usize = 4;
-// Public DoT servers close idle connections quickly; treat older ones as dead.
-const DOT_IDLE_MAX: Duration = Duration::from_secs(20);
-// A silently half-closed pooled connection must leave enough of the overall
-// query budget to establish a fresh connection and retry once.
-const DOT_REUSE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
-
 #[derive(Default)]
 struct DotPool {
     connections: std::sync::Mutex<HashMap<DotKey, Vec<DotConn>>>,
@@ -2519,7 +2724,7 @@ impl DotPool {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let list = pool.get_mut(key)?;
         while let Some(conn) = list.pop() {
-            if conn.last_used.elapsed() < DOT_IDLE_MAX {
+            if conn.last_used.elapsed() < DNS_STREAM_IDLE_MAX {
                 return Some(conn.tls);
             }
         }
@@ -2533,11 +2738,11 @@ impl DotPool {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pool.retain(|_, list| {
-            list.retain(|conn| conn.last_used.elapsed() < DOT_IDLE_MAX);
+            list.retain(|conn| conn.last_used.elapsed() < DNS_STREAM_IDLE_MAX);
             !list.is_empty()
         });
         let list = pool.entry(key).or_default();
-        if list.len() < DOT_POOL_MAX_PER_KEY {
+        if list.len() < DNS_STREAM_POOL_MAX_PER_KEY {
             list.push(DotConn {
                 tls,
                 last_used: Instant::now(),
@@ -2550,6 +2755,7 @@ impl DotPool {
 /// Without this every cache miss would pay proxy dial + TLS + HTTP
 /// handshake costs again.
 enum OutboundDnsConn {
+    Tcp(AnyStream),
     Dot(AnyStream),
     Doh(DohSender),
 }
@@ -2578,7 +2784,7 @@ impl OutboundDnsConnPool {
         let list = pool.get_mut(key)?;
         while let Some(entry) = list.pop() {
             let current = entry.policy == policy && entry.generation == generation;
-            if entry.last_used.elapsed() < DOT_IDLE_MAX && current {
+            if entry.last_used.elapsed() < DNS_STREAM_IDLE_MAX && current {
                 return Some(entry.conn);
             }
             // Idle-expired, or dialed before a routing/group change.
@@ -2593,11 +2799,11 @@ impl OutboundDnsConnPool {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pool.retain(|_, list| {
-            list.retain(|entry| entry.last_used.elapsed() < DOT_IDLE_MAX);
+            list.retain(|entry| entry.last_used.elapsed() < DNS_STREAM_IDLE_MAX);
             !list.is_empty()
         });
         let list = pool.entry(key).or_default();
-        if list.len() < DOT_POOL_MAX_PER_KEY {
+        if list.len() < DNS_STREAM_POOL_MAX_PER_KEY {
             list.push(PooledOutboundDnsConn {
                 conn,
                 last_used: Instant::now(),
@@ -2634,21 +2840,20 @@ async fn dot_connect(
     Ok((peer, tls))
 }
 
-async fn dot_exchange<S>(tls: &mut S, query: &[u8]) -> Result<Vec<u8>>
+async fn dns_tcp_exchange<S>(stream: &mut S, query: &[u8]) -> Result<Vec<u8>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // DNS over TLS: 2-byte length prefix
-    let len = query.len() as u16;
-    tls.write_all(&len.to_be_bytes()).await?;
-    tls.write_all(query).await?;
-    tls.flush().await?;
+    let len = u16::try_from(query.len()).context("DNS TCP query exceeds 65535 bytes")?;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(query).await?;
+    stream.flush().await?;
 
     let mut len_buf = [0u8; 2];
-    tls.read_exact(&mut len_buf).await?;
+    stream.read_exact(&mut len_buf).await?;
     let rlen = u16::from_be_bytes(len_buf) as usize;
     let mut resp = vec![0u8; rlen];
-    tls.read_exact(&mut resp).await?;
+    stream.read_exact(&mut resp).await?;
     Ok(resp)
 }
 
@@ -2694,8 +2899,8 @@ async fn query_dot_endpoint(
                 let key = (SocketAddr::new(*address, port), sni.to_string(), skip_cert);
                 if let Some(mut tls) = pool.take(&key) {
                     match tokio::time::timeout(
-                        DOT_REUSE_ATTEMPT_TIMEOUT,
-                        dot_exchange(&mut tls, query),
+                        DNS_STREAM_REUSE_ATTEMPT_TIMEOUT,
+                        dns_tcp_exchange(&mut tls, query),
                     )
                     .await
                     {
@@ -2713,7 +2918,7 @@ async fn query_dot_endpoint(
         }
         let (peer, mut tls) =
             dot_connect(host, port, sni, skip_cert, options, resolved_addresses).await?;
-        let resp = dot_exchange(&mut tls, query).await?;
+        let resp = dns_tcp_exchange(&mut tls, query).await?;
         let key = (peer, sni.to_string(), skip_cert);
         pool.put(key, tls);
         Ok(resp)
@@ -3833,19 +4038,24 @@ mod tests {
     #[test]
     fn encrypted_parse_doh_doh3_dot_and_doq() {
         let list = parse_encrypted_list(Some(
-            "https://cloudflare-dns.com/dns-query, tls://1.1.1.1, 8.8.8.8, quic://dns.example:8853, h3://dns.example/dns-query",
+            "tcp://dns.example:5353, https://cloudflare-dns.com/dns-query, tls://1.1.1.1, 8.8.8.8, quic://dns.example:8853, h3://dns.example/dns-query",
         ));
-        assert_eq!(list.len(), 5);
-        assert!(matches!(list[0], EncryptedUpstream::Doh { .. }));
-        assert!(matches!(list[1], EncryptedUpstream::Dot { .. }));
-        assert!(matches!(list[2], EncryptedUpstream::Dot { .. }));
+        assert_eq!(list.len(), 6);
         assert!(matches!(
-            &list[3],
+            &list[0],
+            EncryptedUpstream::Tcp { host, port }
+                if host == "dns.example" && *port == 5353
+        ));
+        assert!(matches!(list[1], EncryptedUpstream::Doh { .. }));
+        assert!(matches!(list[2], EncryptedUpstream::Dot { .. }));
+        assert!(matches!(list[3], EncryptedUpstream::Dot { .. }));
+        assert!(matches!(
+            &list[4],
             EncryptedUpstream::Doq { host, port }
                 if host == "dns.example" && *port == 8853
         ));
         assert!(matches!(
-            &list[4],
+            &list[5],
             EncryptedUpstream::Doh3 { url }
                 if url == "h3://dns.example/dns-query"
         ));
@@ -3856,6 +4066,181 @@ mod tests {
         ));
         assert!(parse_encrypted_list(Some("quic://dns.example/path")).is_empty());
         assert!(parse_encrypted_list(Some("h3://mock-user@dns.example/dns-query")).is_empty());
+    }
+
+    #[test]
+    fn dns_server_parse_separates_udp_and_tcp_endpoints() {
+        let (plain, tcp, configured) = parse_dns_server_list(Some(
+            "192.0.2.53, tcp://dns.example:5353, tcp://[2001:db8::53], system",
+        ));
+        assert!(configured);
+        assert_eq!(plain, ["192.0.2.53:53".parse().unwrap()]);
+        assert!(matches!(
+            &tcp[0],
+            EncryptedUpstream::Tcp { host, port }
+                if host == "dns.example" && *port == 5353
+        ));
+        assert!(matches!(
+            &tcp[1],
+            EncryptedUpstream::Tcp { host, port }
+                if host == "2001:db8::53" && *port == 53
+        ));
+        let (_, invalid, configured) = parse_dns_server_list(Some("tcp://dns.example/path"));
+        assert!(configured, "invalid TCP intent must remain fail-closed");
+        assert!(invalid.is_empty());
+
+        let profile = parse_str(
+            "[General]\ndns-server = 192.0.2.53, tcp://dns.example:5353\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let general = GeneralSettings::from_profile(&profile);
+        let config = DnsConfig::from_general(&profile, &general);
+        assert!(config.encrypted_configured);
+        assert_eq!(config.servers, ["192.0.2.53:53".parse().unwrap()]);
+        assert!(matches!(
+            &config.encrypted[0],
+            EncryptedUpstream::Tcp { host, port }
+                if host == "dns.example" && *port == 5353
+        ));
+    }
+
+    #[tokio::test]
+    async fn tcp_dns_uses_rfc_framing_and_reuses_one_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut names = Vec::new();
+            for _ in 0..2 {
+                let query = read_dot_query(&mut stream).await;
+                names.push(parse_dns_question(&query).unwrap().name);
+                write_dot_response(&mut stream, &query).await;
+            }
+            names
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted: vec![EncryptedUpstream::Tcp {
+                host: "tcp-dns.test".into(),
+                port,
+            }],
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([(
+                "tcp-dns.test".into(),
+                vec![Ipv4Addr::LOCALHOST.into()],
+            )]),
+            ..Default::default()
+        });
+
+        for name in ["tcp-first.test", "tcp-second.test"] {
+            let query = build_query(name, 1).unwrap();
+            let addresses = resolver
+                .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+                .await
+                .unwrap();
+            assert_eq!(addresses, vec!["203.0.113.53".parse::<IpAddr>().unwrap()]);
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap(),
+            ["tcp-first.test", "tcp-second.test"]
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_dns_makes_udp_peer_bootstrap_only() {
+        let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_address = bootstrap.local_addr().unwrap();
+        let bootstrap_task = tokio::spawn(async move {
+            let mut packet = [0u8; 512];
+            let (length, peer) = bootstrap.recv_from(&mut packet).await.unwrap();
+            let question = parse_dns_question(&packet[..length]).unwrap();
+            let response = a_response(&packet[..length], Ipv4Addr::LOCALHOST);
+            bootstrap.send_to(&response, peer).await.unwrap();
+            let leaked =
+                tokio::time::timeout(Duration::from_millis(150), bootstrap.recv_from(&mut packet))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|(length, _)| parse_dns_question(&packet[..length]).ok())
+                    .map(|question| question.name);
+            (question.name, leaked)
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for _ in 0..2 {
+                let query = read_dot_query(&mut stream).await;
+                write_dot_response(&mut stream, &query).await;
+            }
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![bootstrap_address],
+            encrypted: vec![EncryptedUpstream::Tcp {
+                host: "tcp-dns.test".into(),
+                port,
+            }],
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        for name in ["tcp-target-first.test", "tcp-target-second.test"] {
+            let result = resolver.query_diagnostic(name, 1, false).await.unwrap();
+            assert_eq!(
+                result.addresses,
+                ["203.0.113.53".parse::<IpAddr>().unwrap()]
+            );
+        }
+        server.await.unwrap();
+        let (bootstrap_name, leaked) = bootstrap_task.await.unwrap();
+        assert_eq!(bootstrap_name, "tcp-dns.test");
+        assert_eq!(leaked, None, "target query leaked to UDP DNS: {leaked:?}");
+    }
+
+    #[tokio::test]
+    async fn tcp_dns_follow_outbound_uses_dns_protocol_rule() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let query = read_dot_query(&mut stream).await;
+            write_dot_response(&mut stream, &query).await;
+            parse_dns_question(&query).unwrap().name
+        });
+        let resolver = outbound_resolver(
+            DnsConfig {
+                encrypted: vec![EncryptedUpstream::Tcp {
+                    host: "tcp-dns.test".into(),
+                    port,
+                }],
+                encrypted_configured: true,
+                follow_outbound: true,
+                read_etc_hosts: false,
+                static_hosts: HashMap::from([(
+                    "tcp-dns.test".into(),
+                    vec![Ipv4Addr::LOCALHOST.into()],
+                )]),
+                ..Default::default()
+            },
+            "[Rule]\nPROTOCOL,DNS,DIRECT\nFINAL,REJECT\n",
+            None,
+        )
+        .await;
+        let query = build_query("tcp-policy.test", 1).unwrap();
+        let addresses = resolver
+            .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+            .await
+            .unwrap();
+        assert_eq!(addresses, vec!["203.0.113.53".parse::<IpAddr>().unwrap()]);
+        assert_eq!(server.await.unwrap(), "tcp-policy.test");
     }
 
     #[tokio::test]
