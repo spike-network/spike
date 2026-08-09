@@ -5,7 +5,7 @@ use crate::profile::{
     lookup_group_type, lookup_proxy_type, lookup_rule_type, parse_group_body, parse_proxy_body,
     parse_rule_line,
 };
-use crate::runtime::policy::outbound_from_proxy_body;
+use crate::runtime::policy::{outbound_from_proxy_body, outbound_from_proxy_body_with_profile};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -291,7 +291,7 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("server-cert-fingerprint-sha256", CapabilityStatus::Partial),
     registered("server-cert-verify-name", CapabilityStatus::Active),
     registered("alpn", CapabilityStatus::Partial),
-    registered("client-cert", CapabilityStatus::Unsupported),
+    registered("client-cert", CapabilityStatus::Partial),
     registered("shadow-tls-password", CapabilityStatus::Unsupported),
     registered("shadow-tls-sni", CapabilityStatus::Unsupported),
     registered("shadow-tls-version", CapabilityStatus::Unsupported),
@@ -562,7 +562,7 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
 
             match section.name.to_ascii_lowercase().as_str() {
                 "general" => scan_general_entry(&mut findings, entry),
-                "proxy" => scan_proxy_entry(&mut findings, entry),
+                "proxy" => scan_proxy_entry(&mut findings, entry, profile),
                 "proxy group" => scan_group_entry(&mut findings, entry),
                 "rule" => scan_rule_entry(&mut findings, entry),
                 _ => {}
@@ -649,7 +649,7 @@ fn scan_general_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
     );
 }
 
-fn scan_proxy_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
+fn scan_proxy_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry, profile: &Profile) {
     let Entry::Named { name, body, .. } = entry else {
         return;
     };
@@ -671,10 +671,19 @@ fn scan_proxy_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
     let type_name = parsed.type_name.to_ascii_lowercase();
     let base = proxy_type_classification(&type_name);
     let mut type_was_reported = false;
+    let runtime_result = if parsed
+        .params
+        .iter()
+        .any(|(parameter, _)| parameter.eq_ignore_ascii_case("client-cert"))
+    {
+        outbound_from_proxy_body_with_profile(body, profile)
+    } else {
+        outbound_from_proxy_body(body)
+    };
     if matches!(
         base.status,
         CapabilityStatus::Active | CapabilityStatus::Partial
-    ) && let Err(error) = outbound_from_proxy_body(body)
+    ) && let Err(error) = runtime_result
     {
         push_dynamic(
             findings,
@@ -902,8 +911,12 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             CapabilityStatus::Active,
             "Telegram MTProxy inbound: secret auth, DC map, PROTOCOL,MTProto, AES-CTR relay",
         ),
+        "keystore" => classified(
+            CapabilityStatus::Partial,
+            "PKCS#12 entries provide TLS client certificates; OpenSSH keys remain parse-only",
+        ),
         "url rewrite" | "header rewrite" | "body rewrite" | "map local" | "mitm" | "panel"
-        | "keystore" | "wireguard" | "ssid setting" | "replica" => classified(
+        | "wireguard" | "ssid setting" | "replica" => classified(
             CapabilityStatus::ParseOnly,
             "section is preserved but has no runtime executor",
         ),
@@ -1257,6 +1270,23 @@ fn proxy_parameter_classification(
                 classified(
                     CapabilityStatus::ParseOnly,
                     "parameter is accepted but this proxy type has no matching TLS wrapper",
+                )
+            }
+        }
+        "client-cert" if value.trim().is_empty() => classified(
+            CapabilityStatus::Unsupported,
+            "client-cert must name a PKCS#12 item from [Keystore]",
+        ),
+        "client-cert" => {
+            if proxy_uses_tls_parameter(proxy, name) {
+                classified(
+                    CapabilityStatus::Active,
+                    "loads a PKCS#12 identity from [Keystore] for mutual TLS",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::Unsupported,
+                    "client-cert is valid only for a TLS- or QUIC-capable proxy",
                 )
             }
         }
@@ -2016,6 +2046,42 @@ enabled = true
             CapabilityCategory::ProxyParameter,
             "vmess-aead",
             "VmessLegacy",
+            CapabilityStatus::Active,
+        );
+    }
+
+    #[test]
+    fn client_certificate_capabilities_use_keystore_context() {
+        let encoded = crate::runtime::policy::test_client_pkcs12("mock-pass");
+        let profile = parse_str(
+            &format!(
+                "[Proxy]\nMtls = https, proxy.example.test, 443, skip-cert-verify=true, client-cert=Client\n\
+                 [Keystore]\nClient = type=p12, base64={encoded}, password=mock-pass\n"
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::Section,
+            "Keystore",
+            "Keystore",
+            CapabilityStatus::Partial,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyType,
+            "https",
+            "Mtls",
+            CapabilityStatus::Partial,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "client-cert",
+            "Mtls",
             CapabilityStatus::Active,
         );
     }

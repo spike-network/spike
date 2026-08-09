@@ -6,6 +6,7 @@
 //! (`cmdSYN` / `cmdPSH` / `cmdFIN`). A background reader demuxes frames by
 //! `streamId`. With `reuse=true`, sessions are pooled across dials.
 
+use crate::runtime::outbound::trojan::TlsClientIdentity;
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use rand::Rng;
@@ -64,6 +65,7 @@ pub async fn dial_anytls(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&TlsClientIdentity>,
     reuse: bool,
     target_host: &str,
     target_port: u16,
@@ -79,6 +81,7 @@ pub async fn dial_anytls(
         server_cert_fingerprint_sha256,
         alpn: alpn.to_vec(),
         verify_name: verify_name.map(str::to_string),
+        client_identity: client_identity.cloned().map(Arc::new),
     };
 
     let session = if reuse {
@@ -93,6 +96,7 @@ pub async fn dial_anytls(
             key.server_cert_fingerprint_sha256,
             &key.alpn,
             key.verify_name.as_deref(),
+            key.client_identity.as_deref(),
             opts,
         )
         .await?
@@ -117,6 +121,7 @@ pub(crate) async fn dial_anytls_udp(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&TlsClientIdentity>,
     reuse: bool,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
@@ -130,6 +135,7 @@ pub(crate) async fn dial_anytls_udp(
         server_cert_fingerprint_sha256,
         alpn: alpn.to_vec(),
         verify_name: verify_name.map(str::to_string),
+        client_identity: client_identity.cloned().map(Arc::new),
     };
 
     let session = if reuse {
@@ -144,6 +150,7 @@ pub(crate) async fn dial_anytls_udp(
             key.server_cert_fingerprint_sha256,
             &key.alpn,
             key.verify_name.as_deref(),
+            key.client_identity.as_deref(),
             opts,
         )
         .await?
@@ -184,6 +191,7 @@ pub(crate) async fn dial_anytls_over_reused<F, Fut>(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&TlsClientIdentity>,
     target_host: &str,
     target_port: u16,
     connect: F,
@@ -202,6 +210,7 @@ where
         server_cert_fingerprint_sha256,
         alpn: alpn.to_vec(),
         verify_name: verify_name.map(str::to_string),
+        client_identity: client_identity.cloned().map(Arc::new),
     };
     let session = if let Some(session) = find_reusable_session(&key) {
         session
@@ -228,6 +237,7 @@ pub(crate) async fn dial_anytls_udp_over_reused<F, Fut>(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&TlsClientIdentity>,
     connect: F,
 ) -> Result<AnyStream>
 where
@@ -244,6 +254,7 @@ where
         server_cert_fingerprint_sha256,
         alpn: alpn.to_vec(),
         verify_name: verify_name.map(str::to_string),
+        client_identity: client_identity.cloned().map(Arc::new),
     };
     let session = if let Some(session) = find_reusable_session(&key) {
         session
@@ -270,6 +281,7 @@ struct PoolKey {
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: Vec<String>,
     verify_name: Option<String>,
+    client_identity: Option<Arc<TlsClientIdentity>>,
 }
 
 static SESSION_POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<Weak<Session>>>>> =
@@ -296,6 +308,7 @@ async fn get_or_create_session(
         key.server_cert_fingerprint_sha256,
         &key.alpn,
         key.verify_name.as_deref(),
+        key.client_identity.as_deref(),
         opts,
     )
     .await?;
@@ -467,13 +480,14 @@ impl Session {
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: &[String],
         verify_name: Option<&str>,
+        client_identity: Option<&TlsClientIdentity>,
         opts: crate::runtime::outbound::DialOptions,
     ) -> Result<Arc<Self>> {
         let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
             .await
             .with_context(|| format!("anytls connect {server}:{port}"))?;
         let (server_name, _) = crate::runtime::outbound::trojan::resolve_sni(server, sni);
-        let tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+        let tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
             AnyStream::new(tcp),
             server,
             sni,
@@ -481,6 +495,7 @@ impl Session {
             server_cert_fingerprint_sha256,
             alpn,
             verify_name,
+            client_identity,
         )
         .await
         .with_context(|| format!("anytls TLS to {server_name}"))?;
@@ -1333,6 +1348,7 @@ mod tests {
             None,
             &[],
             None,
+            None,
             "first.test",
             80,
             move || async move {
@@ -1355,6 +1371,7 @@ mod tests {
             true,
             None,
             &[],
+            None,
             None,
             "second.test",
             443,

@@ -31,6 +31,7 @@ pub struct H2ConnectConfig {
     pub skip_cert_verify: bool,
     pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
     pub alpn: Vec<String>,
+    pub client_identity: Option<Arc<crate::runtime::outbound::trojan::TlsClientIdentity>>,
     pub server_cert_verify_name: Option<String>,
     /// Custom headers: `Key:Value|Key2:Value2` or `;` separated.
     pub headers: Option<String>,
@@ -77,6 +78,7 @@ struct PoolKey {
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: Vec<String>,
+    client_identity: Option<[u8; 32]>,
     headers: String,
     trust: bool,
 }
@@ -105,6 +107,10 @@ async fn get_or_create_session(
         skip_cert_verify: cfg.skip_cert_verify,
         server_cert_fingerprint_sha256: cfg.server_cert_fingerprint_sha256,
         alpn: cfg.alpn.clone(),
+        client_identity: cfg
+            .client_identity
+            .as_deref()
+            .map(crate::runtime::outbound::trojan::TlsClientIdentity::cache_key),
         headers: cfg.headers.clone().unwrap_or_default(),
         trust: cfg.trust_tunnel,
     };
@@ -163,7 +169,7 @@ impl H2Session {
         } else {
             cfg.alpn.clone()
         };
-        let tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+        let tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             &cfg.server,
             cfg.sni.as_deref(),
@@ -171,6 +177,7 @@ impl H2Session {
             cfg.server_cert_fingerprint_sha256,
             &alpn,
             cfg.server_cert_verify_name.as_deref(),
+            cfg.client_identity.as_deref(),
         )
         .await
         .context("h2-connect TLS")?;

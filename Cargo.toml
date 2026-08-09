@@ -33,6 +33,7 @@ interop-dns = ["interop-tests"]
 [dependencies]
 anyhow = "1"
 axum = "0.8.9"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -116,6 +117,7 @@ hyper-util = { version = "0.1", features = ["service", "tokio"] }
 http-body-util = "0.1"
 quinn-proto = { version = "0.11", default-features = false }
 maxminddb = "0.30"
+p12-keystore = "0.3.1"
 arc-swap = "1"
 notify = "8"
 regex = "1"

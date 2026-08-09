@@ -5,11 +5,15 @@ use crate::profile::{
 };
 use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::ss::SsMethod;
+use crate::runtime::outbound::trojan::TlsClientIdentity;
 use crate::runtime::provider::remote_cache;
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use futures_util::stream::{self, StreamExt};
+use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const POLICY_PATH_LOAD_CONCURRENCY: usize = 8;
@@ -137,6 +141,149 @@ pub struct PolicyTable {
     /// From `[General] proxy-test-url` / `internet-test-url`.
     pub proxy_test_url: String,
     pub test_timeout: Duration,
+    keystore: KeystoreStore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeystoreItemKind {
+    Pkcs12,
+    OpensshPrivateKey,
+}
+
+struct KeystoreItem {
+    name: String,
+    kind: KeystoreItemKind,
+    base64: String,
+    password: Option<String>,
+    client_identity: OnceLock<std::result::Result<Arc<TlsClientIdentity>, String>>,
+}
+
+#[derive(Clone, Default)]
+struct KeystoreStore {
+    items: Arc<HashMap<String, Arc<KeystoreItem>>>,
+}
+
+impl fmt::Debug for KeystoreStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KeystoreStore")
+            .field("item_count", &self.items.len())
+            .finish()
+    }
+}
+
+impl KeystoreStore {
+    fn from_profile(profile: &Profile) -> Result<Self> {
+        let mut items: HashMap<String, Arc<KeystoreItem>> = HashMap::new();
+        for section in profile.sections_named("Keystore") {
+            for entry in &section.entries {
+                let Entry::Named { name, body, .. } = entry else {
+                    continue;
+                };
+                let synthetic = if body.trim().is_empty() {
+                    "direct".to_string()
+                } else {
+                    format!("direct,{body}")
+                };
+                let parsed = parse_proxy_body(&synthetic)
+                    .map_err(|error| anyhow::anyhow!(error))
+                    .with_context(|| format!("keystore item `{name}`"))?;
+                if !parsed.positional.is_empty() {
+                    bail!("keystore item `{name}` contains a value without a parameter name");
+                }
+
+                let explicit_kind = param_str(&parsed, "type");
+                let kind = match explicit_kind.as_deref().map(str::trim) {
+                    Some(value) if value.eq_ignore_ascii_case("p12") => KeystoreItemKind::Pkcs12,
+                    Some(value) if value.eq_ignore_ascii_case("openssh-private-key") => {
+                        KeystoreItemKind::OpensshPrivateKey
+                    }
+                    Some(value) => {
+                        bail!("keystore item `{name}` has unsupported type `{value}`")
+                    }
+                    None if param_str(&parsed, "password").is_some() => KeystoreItemKind::Pkcs12,
+                    None => KeystoreItemKind::OpensshPrivateKey,
+                };
+                let encoded = param_str(&parsed, "base64")
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("keystore item `{name}` is missing base64"))?;
+                let folded = name.to_ascii_lowercase();
+                if let Some(existing) = items.get(&folded)
+                    && existing.name != *name
+                {
+                    bail!(
+                        "keystore item name collision: `{name}` conflicts with `{}`",
+                        existing.name
+                    );
+                }
+                items.insert(
+                    folded,
+                    Arc::new(KeystoreItem {
+                        name: name.clone(),
+                        kind,
+                        base64: encoded,
+                        password: param_str(&parsed, "password"),
+                        client_identity: OnceLock::new(),
+                    }),
+                );
+            }
+        }
+        Ok(Self {
+            items: Arc::new(items),
+        })
+    }
+
+    fn client_identity(&self, name: &str) -> Result<Arc<TlsClientIdentity>> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("client-cert must name a [Keystore] item");
+        }
+        let item = self.items.get(&name.to_ascii_lowercase()).ok_or_else(|| {
+            anyhow::anyhow!("client-cert references unknown keystore item `{name}`")
+        })?;
+        if item.kind != KeystoreItemKind::Pkcs12 {
+            bail!(
+                "client-cert `{}` must reference a p12 keystore item",
+                item.name
+            );
+        }
+        item.client_identity
+            .get_or_init(|| decode_pkcs12_identity(item))
+            .clone()
+            .map_err(|reason| anyhow::anyhow!("client-cert `{}`: {reason}", item.name))
+    }
+}
+
+fn decode_pkcs12_identity(
+    item: &KeystoreItem,
+) -> std::result::Result<Arc<TlsClientIdentity>, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(item.base64.trim())
+        .map_err(|_| "base64 data is invalid".to_string())?;
+    let keystore = KeyStore::from_pkcs12(
+        &bytes,
+        item.password.as_deref().unwrap_or(""),
+        Pkcs12ImportPolicy::Strict,
+    )
+    .map_err(|_| "PKCS#12 data or password is invalid".to_string())?;
+    let mut keychains = keystore.entries().filter_map(|(_, entry)| match entry {
+        KeyStoreEntry::PrivateKeyChain(chain) => Some(chain),
+        _ => None,
+    });
+    let chain = keychains
+        .next()
+        .ok_or_else(|| "PKCS#12 contains no private-key certificate chain".to_string())?;
+    if keychains.next().is_some() {
+        return Err("PKCS#12 contains more than one private-key certificate chain".to_string());
+    }
+    let certificates = chain
+        .certs()
+        .iter()
+        .map(|certificate| certificate.as_der().to_vec())
+        .collect();
+    TlsClientIdentity::from_pkcs8_der(certificates, chain.key().as_der().to_vec())
+        .map(Arc::new)
+        .map_err(|_| "PKCS#12 client identity is incomplete".to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +343,7 @@ fn register_policy_name(
 
 impl PolicyTable {
     pub fn from_profile(profile: &Profile) -> Result<Self> {
+        let keystore = KeystoreStore::from_profile(profile)?;
         let mut policy_names = HashMap::new();
         let mut leaves: HashMap<String, LeafPolicy> = HashMap::new();
         for name in BUILTIN_POLICIES {
@@ -216,8 +364,8 @@ impl PolicyTable {
             for entry in &section.entries {
                 if let Entry::Named { name, body, .. } = entry {
                     register_policy_name(&mut policy_names, name, PolicyNameKind::Proxy)?;
-                    let leaf =
-                        leaf_from_proxy_body(body).with_context(|| format!("proxy `{name}`"))?;
+                    let leaf = leaf_from_proxy_body_with_keystore(body, &keystore)
+                        .with_context(|| format!("proxy `{name}`"))?;
                     leaves.insert(name.clone(), leaf);
                 }
             }
@@ -258,6 +406,7 @@ impl PolicyTable {
             group_order,
             proxy_test_url,
             test_timeout,
+            keystore,
         };
         table.validate_compiled_policy_names()?;
         table.reexpand_include_other_groups()?;
@@ -400,7 +549,7 @@ impl PolicyTable {
                                 scoped
                             };
                         }
-                        match leaf_from_proxy_body(&body) {
+                        match leaf_from_proxy_body_with_keystore(&body, &self.keystore) {
                             Ok(ob) => {
                                 self.leaves.insert(name.clone(), ob);
                                 known_names.insert(name.to_ascii_lowercase());
@@ -791,6 +940,10 @@ fn simple_regex_match(pattern: &str, text: &str) -> bool {
 
 /// Parse proxy body into leaf (outbound + optional underlying-proxy).
 pub fn leaf_from_proxy_body(body: &str) -> Result<LeafPolicy> {
+    leaf_from_proxy_body_with_keystore(body, &KeystoreStore::default())
+}
+
+fn leaf_from_proxy_body_with_keystore(body: &str, keystore: &KeystoreStore) -> Result<LeafPolicy> {
     let p = parse_proxy_body(body).map_err(|e| anyhow::anyhow!(e))?;
     let underlying = p
         .params
@@ -818,7 +971,7 @@ pub fn leaf_from_proxy_body(body: &str) -> Result<LeafPolicy> {
         ),
         None => None,
     };
-    let outbound = outbound_from_parsed(&p)?;
+    let outbound = outbound_from_parsed(&p, keystore)?;
     Ok(LeafPolicy {
         outbound,
         underlying,
@@ -830,6 +983,35 @@ pub fn leaf_from_proxy_body(body: &str) -> Result<LeafPolicy> {
 /// Back-compat helper used by tests.
 pub fn outbound_from_proxy_body(body: &str) -> Result<Outbound> {
     Ok(leaf_from_proxy_body(body)?.outbound)
+}
+
+/// Validate and build one proxy body with the profile's `[Keystore]` context.
+///
+/// The compatibility report uses this path for `client-cert` policies so it
+/// does not incorrectly classify a valid PKCS#12 reference as unsupported.
+pub(crate) fn outbound_from_proxy_body_with_profile(
+    body: &str,
+    profile: &Profile,
+) -> Result<Outbound> {
+    let keystore = KeystoreStore::from_profile(profile)?;
+    Ok(leaf_from_proxy_body_with_keystore(body, &keystore)?.outbound)
+}
+
+#[cfg(test)]
+pub(crate) fn test_client_pkcs12(password: &str) -> String {
+    use base64::Engine as _;
+
+    let certified = rcgen::generate_simple_self_signed(vec!["client.example.test".into()]).unwrap();
+    let private_key =
+        p12_keystore::PrivateKey::from_der(&certified.signing_key.serialize_der()).unwrap();
+    let certificate = p12_keystore::Certificate::from_der(certified.cert.der()).unwrap();
+    let chain = p12_keystore::PrivateKeyChain::new("client", private_key, [certificate]);
+    let mut store = p12_keystore::KeyStore::new();
+    store.add_entry(
+        "client",
+        p12_keystore::KeyStoreEntry::PrivateKeyChain(chain),
+    );
+    base64::engine::general_purpose::STANDARD.encode(store.writer(password).write().unwrap())
 }
 
 fn param_bool(p: &crate::profile::ParsedProxy, keys: &[&str]) -> bool {
@@ -895,11 +1077,6 @@ fn tls_fingerprint(p: &crate::profile::ParsedProxy) -> Result<Option<[u8; 32]>> 
 }
 
 fn reject_unimplemented_tls_wrappers(p: &crate::profile::ParsedProxy) -> Result<()> {
-    if let Some(name) = param_str(p, "client-cert") {
-        bail!(
-            "client-cert `{name}` is not implemented; refusing to start instead of ignoring mTLS"
-        );
-    }
     if param_str(p, "shadow-tls-password").is_some()
         || param_str(p, "shadow-tls-sni").is_some()
         || param_str(p, "shadow-tls-version").is_some()
@@ -911,9 +1088,26 @@ fn reject_unimplemented_tls_wrappers(p: &crate::profile::ParsedProxy) -> Result<
     Ok(())
 }
 
-fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
+fn outbound_from_parsed(
+    p: &crate::profile::ParsedProxy,
+    keystore: &KeystoreStore,
+) -> Result<Outbound> {
     reject_unimplemented_tls_wrappers(p)?;
     let t = p.type_name.to_ascii_lowercase();
+    let uses_tls = match t.as_str() {
+        "https" | "socks5-tls" | "trojan" | "anytls" | "hysteria2" | "tuic" | "tuic-v5"
+        | "h2-connect" | "trust-tunnel" => true,
+        "vmess" => param_str(p, "sni").is_some() || param_bool(p, &["tls"]),
+        _ => false,
+    };
+    let client_identity = match param_str(p, "client-cert") {
+        Some(name) if uses_tls => Some(keystore.client_identity(&name)?),
+        Some(_) => bail!(
+            "client-cert is only valid for a TLS or QUIC policy, not `{}`",
+            p.type_name
+        ),
+        None => None,
+    };
     match t.as_str() {
         "direct" => Ok(Outbound::Direct),
         "http" | "https" => {
@@ -931,6 +1125,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                client_identity: client_identity.clone(),
                 server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 always_use_connect: param_bool(p, &["always-use-connect"]),
                 headers: param_str(p, "headers"),
@@ -951,6 +1146,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-common-name-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                client_identity: client_identity.clone(),
                 server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 udp_relay: param_bool(p, &["udp-relay"]),
             })
@@ -1027,6 +1223,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                client_identity: client_identity.clone(),
                 server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 ws,
                 ws_path: param_str(p, "ws-path"),
@@ -1158,6 +1355,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                client_identity: client_identity.clone(),
                 server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 reuse: param_bool_or(p, &["reuse"], true),
             })
@@ -1190,6 +1388,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                client_identity: client_identity.clone(),
                 server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 port_hopping,
                 salamander,
@@ -1226,6 +1425,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                client_identity: client_identity.clone(),
                 server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 headers: param_str(p, "headers"),
                 max_streams: crate::runtime::outbound::h2_connect::parse_max_streams(
@@ -1260,6 +1460,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn: tls_alpn(p),
+                client_identity: client_identity.clone(),
                 server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 aead,
                 ws,
@@ -1315,6 +1516,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
                 alpn,
+                client_identity,
                 server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 port_hopping,
             })
@@ -1470,6 +1672,84 @@ mod tests {
             .to_string()
             .contains("ShadowTLS")
         );
+    }
+
+    #[test]
+    fn client_cert_loads_pkcs12_from_keystore_and_builds_tls_config() {
+        let encoded = test_client_pkcs12("mock-pass");
+        let profile = parse_str(
+            &format!(
+                "[Proxy]\nSecure = https, proxy.example.test, 443, skip-cert-verify=true, client-cert=Client Identity\n\
+                 [Keystore]\nClient Identity = base64={encoded}, password=mock-pass\n"
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        let identity = match &table.find_leaf("Secure").unwrap().outbound {
+            Outbound::Http {
+                client_identity: Some(identity),
+                ..
+            } => identity,
+            other => panic!("expected HTTPS client identity, got {other:?}"),
+        };
+        crate::runtime::outbound::trojan::cached_tls_config_alpn_with_identity(
+            true,
+            None,
+            &[],
+            None,
+            false,
+            Some(identity),
+        )
+        .unwrap();
+        let debug = format!("{:?}", table.find_leaf("Secure").unwrap().outbound);
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&encoded));
+    }
+
+    #[test]
+    fn client_cert_rejects_wrong_keystore_type_password_and_plain_transport() {
+        let encoded = test_client_pkcs12("mock-pass");
+        for (source, expected) in [
+            (
+                format!(
+                    "[Proxy]\nSecure = https, proxy.example.test, 443, client-cert=Client\n\
+                     [Keystore]\nClient = type=openssh-private-key, base64={encoded}\n"
+                ),
+                "must reference a p12",
+            ),
+            (
+                format!(
+                    "[Proxy]\nSecure = https, proxy.example.test, 443, client-cert=Client\n\
+                     [Keystore]\nClient = type=p12, base64={encoded}, password=wrong-pass\n"
+                ),
+                "PKCS#12 data or password is invalid",
+            ),
+            (
+                format!(
+                    "[Proxy]\nPlain = http, proxy.example.test, 80, client-cert=Client\n\
+                     [Keystore]\nClient = type=p12, base64={encoded}, password=mock-pass\n"
+                ),
+                "only valid for a TLS or QUIC policy",
+            ),
+        ] {
+            let profile = parse_str(
+                &source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let error = PolicyTable::from_profile(&profile).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "unexpected error: {error:#}"
+            );
+        }
     }
 
     #[test]

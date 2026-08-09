@@ -46,6 +46,7 @@ pub struct TuicConfig {
     pub skip_cert_verify: bool,
     pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
     pub alpn: Vec<String>,
+    pub client_identity: Option<Arc<crate::runtime::outbound::trojan::TlsClientIdentity>>,
     pub server_cert_verify_name: Option<String>,
     pub port_hopping: Option<PortHoppingConfig>,
 }
@@ -209,6 +210,7 @@ async fn connect_session(
         &alpn,
         disable_sni,
         cfg.server_cert_verify_name.as_deref(),
+        cfg.client_identity.as_deref(),
     )?);
 
     let conn = endpoint
@@ -304,6 +306,7 @@ impl TuicUdpConn {
             &alpn,
             disable_sni,
             cfg.server_cert_verify_name.as_deref(),
+            cfg.client_identity.as_deref(),
         )?);
         let conn = endpoint
             .connect(addr, server_name)
@@ -560,13 +563,15 @@ fn make_client_config(
     alpn: &[Vec<u8>],
     disable_sni: bool,
     verify_name: Option<&str>,
+    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
 ) -> Result<ClientConfig> {
-    let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn(
+    let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn_with_identity(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
         disable_sni,
+        client_identity,
     )?;
     let quic_tls =
         QuicClientConfig::try_from((*tls).clone()).map_err(|e| anyhow::anyhow!("{e}"))?;

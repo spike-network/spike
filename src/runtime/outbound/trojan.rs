@@ -9,9 +9,11 @@
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use rustls::ClientConfig;
-use rustls_pki_types::ServerName;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use sha2::{Digest, Sha224, Sha256};
 use std::collections::HashMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::AsyncWriteExt;
 use tokio_rustls::TlsConnector;
@@ -19,6 +21,89 @@ use tokio_rustls::TlsConnector;
 const CONNECT: u8 = 0x01;
 const UDP_ASSOCIATE: u8 = 0x03;
 const MAX_CACHED_TLS_CONFIGS: usize = 128;
+
+/// Client certificate chain and PKCS#8 key used by Surge `client-cert`.
+///
+/// The material is intentionally hidden from `Debug`; equality and hashing use
+/// a content digest so it can safely participate in TLS/session cache keys.
+#[derive(Clone)]
+pub struct TlsClientIdentity {
+    cert_chain_der: Arc<[Vec<u8>]>,
+    private_key_pkcs8_der: Arc<[u8]>,
+    cache_key: [u8; 32],
+}
+
+impl TlsClientIdentity {
+    pub fn from_pkcs8_der(
+        cert_chain_der: Vec<Vec<u8>>,
+        private_key_pkcs8_der: Vec<u8>,
+    ) -> Result<Self> {
+        if cert_chain_der.is_empty() {
+            bail!("TLS client identity has no certificate chain");
+        }
+        if cert_chain_der.iter().any(Vec::is_empty) {
+            bail!("TLS client identity contains an empty certificate");
+        }
+        if private_key_pkcs8_der.is_empty() {
+            bail!("TLS client identity has no private key");
+        }
+
+        let mut digest = Sha256::new();
+        for certificate in &cert_chain_der {
+            digest.update((certificate.len() as u64).to_be_bytes());
+            digest.update(certificate);
+        }
+        digest.update((private_key_pkcs8_der.len() as u64).to_be_bytes());
+        digest.update(&private_key_pkcs8_der);
+
+        Ok(Self {
+            cert_chain_der: cert_chain_der.into(),
+            private_key_pkcs8_der: private_key_pkcs8_der.into(),
+            cache_key: digest.finalize().into(),
+        })
+    }
+
+    pub(crate) fn cache_key(&self) -> [u8; 32] {
+        self.cache_key
+    }
+
+    fn rustls_material(&self) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        let certificates = self
+            .cert_chain_der
+            .iter()
+            .cloned()
+            .map(CertificateDer::from)
+            .collect();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            self.private_key_pkcs8_der.to_vec(),
+        ));
+        (certificates, key)
+    }
+}
+
+impl fmt::Debug for TlsClientIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TlsClientIdentity")
+            .field("certificate_count", &self.cert_chain_der.len())
+            .field("private_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl PartialEq for TlsClientIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.cache_key == other.cache_key
+    }
+}
+
+impl Eq for TlsClientIdentity {}
+
+impl Hash for TlsClientIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.cache_key.hash(state);
+    }
+}
 
 /// TLS-wrap an arbitrary stream with all common Surge TLS parameters.
 ///
@@ -34,6 +119,31 @@ pub async fn wrap_tls_stream_proxy_configured(
     alpn: &[String],
     verify_name: Option<&str>,
 ) -> Result<AnyStream> {
+    wrap_tls_stream_proxy_configured_with_identity(
+        stream,
+        server,
+        sni,
+        skip_cert_verify,
+        fingerprint,
+        alpn,
+        verify_name,
+        None,
+    )
+    .await
+}
+
+/// TLS-wrap a stream and optionally present a client certificate.
+#[allow(clippy::too_many_arguments)] // arguments mirror Surge's common TLS parameters
+pub async fn wrap_tls_stream_proxy_configured_with_identity(
+    stream: AnyStream,
+    server: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    fingerprint: Option<[u8; 32]>,
+    alpn: &[String],
+    verify_name: Option<&str>,
+    client_identity: Option<&TlsClientIdentity>,
+) -> Result<AnyStream> {
     let (server_name, disable_sni) = resolve_sni(server, sni);
     let alpn: Vec<Vec<u8>> = alpn.iter().map(|value| value.as_bytes().to_vec()).collect();
     wrap_tls_stream_alpn_inner(
@@ -44,10 +154,12 @@ pub async fn wrap_tls_stream_proxy_configured(
         &alpn,
         disable_sni,
         verify_name,
+        client_identity,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // arguments mirror the shared TLS policy surface
 async fn wrap_tls_stream_alpn_inner(
     stream: AnyStream,
     server_name: &str,
@@ -56,13 +168,15 @@ async fn wrap_tls_stream_alpn_inner(
     alpn: &[Vec<u8>],
     disable_sni: bool,
     verify_name: Option<&str>,
+    client_identity: Option<&TlsClientIdentity>,
 ) -> Result<AnyStream> {
-    let config = cached_tls_config_alpn(
+    let config = cached_tls_config_alpn_with_identity(
         skip_cert_verify,
         fingerprint,
         alpn,
         verify_name,
         disable_sni,
+        client_identity,
     )?;
     let connector = TlsConnector::from(config);
     let name = ServerName::try_from(server_name.to_string())
@@ -94,6 +208,7 @@ pub async fn dial_trojan(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&TlsClientIdentity>,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -106,7 +221,7 @@ pub async fn dial_trojan(
         .with_context(|| format!("trojan connect {server}:{port}"))?;
 
     let (server_name, _) = resolve_sni(server, sni);
-    let mut stream = wrap_tls_stream_proxy_configured(
+    let mut stream = wrap_tls_stream_proxy_configured_with_identity(
         AnyStream::new(tcp),
         server,
         sni,
@@ -114,6 +229,7 @@ pub async fn dial_trojan(
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
+        client_identity,
     )
     .await?;
     if ws {
@@ -155,6 +271,7 @@ pub async fn open_udp_tunnel(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&TlsClientIdentity>,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -173,6 +290,7 @@ pub async fn open_udp_tunnel(
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
+        client_identity,
         ws,
         ws_path,
         ws_headers,
@@ -196,12 +314,13 @@ pub async fn open_udp_tunnel_over(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&TlsClientIdentity>,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
 ) -> Result<AnyStream> {
     let (server_name, _) = resolve_sni(server, sni);
-    let mut stream = wrap_tls_stream_proxy_configured(
+    let mut stream = wrap_tls_stream_proxy_configured_with_identity(
         stream,
         server,
         sni,
@@ -209,6 +328,7 @@ pub async fn open_udp_tunnel_over(
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
+        client_identity,
     )
     .await?;
     if ws {
@@ -323,6 +443,7 @@ pub async fn udp_exchange(
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
+        None,
         ws,
         ws_path,
         ws_headers,
@@ -408,6 +529,7 @@ struct TlsConfigKey {
     verifier: TlsVerifierKey,
     alpn: Vec<Vec<u8>>,
     disable_sni: bool,
+    client_identity: Option<[u8; 32]>,
 }
 
 static TLS_CONFIG_CACHE: OnceLock<Mutex<HashMap<TlsConfigKey, Arc<ClientConfig>>>> =
@@ -440,6 +562,24 @@ pub(crate) fn cached_tls_config_alpn(
     verify_name: Option<&str>,
     disable_sni: bool,
 ) -> Result<Arc<ClientConfig>> {
+    cached_tls_config_alpn_with_identity(
+        skip_cert_verify,
+        fingerprint,
+        alpn,
+        verify_name,
+        disable_sni,
+        None,
+    )
+}
+
+pub(crate) fn cached_tls_config_alpn_with_identity(
+    skip_cert_verify: bool,
+    fingerprint: Option<[u8; 32]>,
+    alpn: &[Vec<u8>],
+    verify_name: Option<&str>,
+    disable_sni: bool,
+    client_identity: Option<&TlsClientIdentity>,
+) -> Result<Arc<ClientConfig>> {
     let verifier = if let Some(expected) = fingerprint {
         TlsVerifierKey::Fingerprint(expected)
     } else if skip_cert_verify {
@@ -453,12 +593,13 @@ pub(crate) fn cached_tls_config_alpn(
         verifier,
         alpn: alpn.to_vec(),
         disable_sni,
+        client_identity: client_identity.map(TlsClientIdentity::cache_key),
     };
     let mut cache = tls_config_cache().lock().unwrap();
     if let Some(config) = cache.get(&key) {
         return Ok(Arc::clone(config));
     }
-    let config = Arc::new(build_tls_config(&key)?);
+    let config = Arc::new(build_tls_config(&key, client_identity)?);
     if cache.len() >= MAX_CACHED_TLS_CONFIGS
         && let Some(evicted) = cache.keys().next().cloned()
     {
@@ -468,23 +609,24 @@ pub(crate) fn cached_tls_config_alpn(
     Ok(config)
 }
 
-fn build_tls_config(key: &TlsConfigKey) -> Result<ClientConfig> {
+fn build_tls_config(
+    key: &TlsConfigKey,
+    client_identity: Option<&TlsClientIdentity>,
+) -> Result<ClientConfig> {
     let provider = tls_provider();
-    let mut config = match &key.verifier {
+    let builder = match &key.verifier {
         TlsVerifierKey::Fingerprint(expected) => ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(FingerprintVerifier {
                 expected: *expected,
-            }))
-            .with_no_client_auth(),
+            })),
         TlsVerifierKey::Skip => ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifier))
-            .with_no_client_auth(),
+            .with_custom_certificate_verifier(Arc::new(NoVerifier)),
         TlsVerifierKey::VerifyName(verify_name) => {
             // Full X.509 validation, but against `server-cert-verify-name`
             // instead of the SNI value.
@@ -502,13 +644,19 @@ fn build_tls_config(key: &TlsConfigKey) -> Result<ClientConfig> {
                     inner,
                     verify_name,
                 }))
-                .with_no_client_auth()
         }
         TlsVerifierKey::WebPki => ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
-            .with_root_certificates(root_cert_store())
-            .with_no_client_auth(),
+            .with_root_certificates(root_cert_store()),
+    };
+    let mut config = if let Some(identity) = client_identity {
+        let (certificates, key) = identity.rustls_material();
+        builder
+            .with_client_auth_cert(certificates, key)
+            .context("invalid TLS client certificate or private key")?
+    } else {
+        builder.with_no_client_auth()
     };
     config.enable_sni = !key.disable_sni;
     if !key.alpn.is_empty() {

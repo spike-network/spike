@@ -2192,6 +2192,7 @@ impl PolicyEngine {
                 skip_cert_verify,
                 server_cert_fingerprint_sha256,
                 alpn,
+                client_identity,
                 server_cert_verify_name,
                 reuse: true,
             },
@@ -2210,6 +2211,7 @@ impl PolicyEngine {
                     *server_cert_fingerprint_sha256,
                     alpn,
                     server_cert_verify_name.as_deref(),
+                    client_identity.as_deref(),
                     target_host,
                     target_port,
                     || async {
@@ -2225,7 +2227,7 @@ impl PolicyEngine {
                             .with_context(|| {
                                 format!("underlying-proxy `{underlying}` to {server}:{port}")
                             })?;
-                        crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+                        crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
                             transport,
                             server,
                             sni.as_deref(),
@@ -2233,6 +2235,7 @@ impl PolicyEngine {
                             *server_cert_fingerprint_sha256,
                             alpn,
                             server_cert_verify_name.as_deref(),
+                            client_identity.as_deref(),
                         )
                         .await
                         .context("anytls TLS over underlying-proxy")

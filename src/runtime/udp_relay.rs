@@ -1947,6 +1947,7 @@ async fn run_outbound_session(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             udp_relay: _,
         } => {
@@ -1972,6 +1973,7 @@ async fn run_outbound_session(
                 server_cert_fingerprint_sha256,
                 &alpn,
                 server_cert_verify_name.as_deref(),
+                client_identity.as_deref(),
                 control,
                 datagram,
                 opts,
@@ -1988,6 +1990,7 @@ async fn run_outbound_session(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             ws,
             ws_path,
@@ -2010,6 +2013,7 @@ async fn run_outbound_session(
                 server_cert_fingerprint_sha256,
                 &alpn,
                 server_cert_verify_name.as_deref(),
+                client_identity.as_deref(),
                 ws,
                 ws_path.as_deref(),
                 ws_headers.as_deref(),
@@ -2028,6 +2032,7 @@ async fn run_outbound_session(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             port_hopping,
             salamander,
@@ -2057,6 +2062,7 @@ async fn run_outbound_session(
                 skip_cert_verify,
                 server_cert_fingerprint_sha256,
                 alpn,
+                client_identity,
                 server_cert_verify_name,
                 port_hopping,
                 salamander,
@@ -2076,6 +2082,7 @@ async fn run_outbound_session(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             port_hopping,
         } => {
@@ -2096,6 +2103,7 @@ async fn run_outbound_session(
                 skip_cert_verify,
                 server_cert_fingerprint_sha256,
                 alpn,
+                client_identity,
                 server_cert_verify_name,
                 port_hopping,
             };
@@ -2173,6 +2181,7 @@ async fn run_outbound_session(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             reuse,
         } => {
@@ -2193,6 +2202,7 @@ async fn run_outbound_session(
                 server_cert_fingerprint_sha256,
                 &alpn,
                 server_cert_verify_name.as_deref(),
+                client_identity.as_deref(),
                 reuse,
                 transport,
                 opts,
@@ -2211,6 +2221,7 @@ async fn run_outbound_session(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             aead,
             ws,
@@ -2236,6 +2247,7 @@ async fn run_outbound_session(
                 server_cert_fingerprint_sha256,
                 &alpn,
                 server_cert_verify_name.as_deref(),
+                client_identity.as_deref(),
                 !aead,
                 ws,
                 ws_path.as_deref(),
@@ -2265,6 +2277,7 @@ async fn session_anytls(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
     reuse: bool,
     transport: Option<StreamUnderlying>,
     opts: DialOptions,
@@ -2284,9 +2297,10 @@ async fn session_anytls(
                 server_cert_fingerprint_sha256,
                 alpn,
                 verify_name,
+                client_identity,
                 || async move {
                     let stream = transport.dial().await?;
-                    crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+                    crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
                         stream,
                         server,
                         sni,
@@ -2294,6 +2308,7 @@ async fn session_anytls(
                         server_cert_fingerprint_sha256,
                         alpn,
                         verify_name,
+                        client_identity,
                     )
                     .await
                     .context("AnyTLS UDP TLS over underlying-proxy")
@@ -2302,17 +2317,19 @@ async fn session_anytls(
             .await?
         }
         Some(transport) => {
-            let stream = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
-                transport.dial().await?,
-                server,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                verify_name,
-            )
-            .await
-            .context("AnyTLS UDP TLS over underlying-proxy")?;
+            let stream =
+                crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
+                    transport.dial().await?,
+                    server,
+                    sni,
+                    skip_cert_verify,
+                    server_cert_fingerprint_sha256,
+                    alpn,
+                    verify_name,
+                    client_identity,
+                )
+                .await
+                .context("AnyTLS UDP TLS over underlying-proxy")?;
             crate::runtime::outbound::anytls::dial_anytls_udp_over(stream, password).await?
         }
         None => {
@@ -2325,6 +2342,7 @@ async fn session_anytls(
                 server_cert_fingerprint_sha256,
                 alpn,
                 verify_name,
+                client_identity,
                 reuse,
                 opts,
             )
@@ -2413,6 +2431,7 @@ async fn session_vmess(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
     legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
@@ -2449,6 +2468,7 @@ async fn session_vmess(
                                 server_cert_fingerprint_sha256,
                                 alpn,
                                 verify_name,
+                                client_identity,
                                 legacy,
                                 ws,
                                 ws_path,
@@ -2470,6 +2490,7 @@ async fn session_vmess(
                                 server_cert_fingerprint_sha256,
                                 alpn,
                                 verify_name,
+                                client_identity,
                                 legacy,
                                 ws,
                                 ws_path,
@@ -2751,6 +2772,7 @@ async fn session_socks5(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
     control: Option<AnyStream>,
     datagram: Option<PolicyDatagram>,
     opts: DialOptions,
@@ -2766,7 +2788,7 @@ async fn session_socks5(
         ),
     };
     if tls {
-        control = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+        control = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
             control,
             server,
             sni,
@@ -2774,6 +2796,7 @@ async fn session_socks5(
             server_cert_fingerprint_sha256,
             alpn,
             verify_name,
+            client_identity,
         )
         .await
         .context("socks5-tls")?;
@@ -3355,6 +3378,7 @@ async fn session_trojan(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
+    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
@@ -3375,6 +3399,7 @@ async fn session_trojan(
                 server_cert_fingerprint_sha256,
                 alpn,
                 verify_name,
+                client_identity,
                 ws,
                 ws_path,
                 ws_headers,
@@ -3391,6 +3416,7 @@ async fn session_trojan(
                 server_cert_fingerprint_sha256,
                 alpn,
                 verify_name,
+                client_identity,
                 ws,
                 ws_path,
                 ws_headers,

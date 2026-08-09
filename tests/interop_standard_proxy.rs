@@ -3,7 +3,12 @@
 #[path = "support/interop.rs"]
 mod interop;
 
+use base64::Engine as _;
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, IpFamily, PublishedPort};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose,
+};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,6 +19,7 @@ use tokio::net::TcpStream;
 const USERNAME: &str = "spike";
 const PASSWORD: &str = "interop-password";
 const WRONG_PASSWORD: &str = "wrong-password";
+const PKCS12_PASSWORD: &str = "interop-p12-password";
 
 #[derive(Clone, Copy, Debug)]
 enum ProxyKind {
@@ -61,9 +67,10 @@ impl SpikeProcess {
         proxy_port: u16,
         password: &str,
         skip_cert_verify: bool,
+        client_pkcs12: Option<&str>,
     ) -> Self {
         let port = reserve_tcp_port();
-        let profile = write_profile(kind, proxy_port, password, skip_cert_verify);
+        let profile = write_profile(kind, proxy_port, password, skip_cert_verify, client_pkcs12);
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -103,6 +110,90 @@ impl SpikeProcess {
     }
 }
 
+struct MtlsFixture {
+    directory: PathBuf,
+    ca_certificate: PathBuf,
+    server_certificate: PathBuf,
+    server_key: PathBuf,
+    client_pkcs12: String,
+}
+
+impl MtlsFixture {
+    fn generate() -> Self {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-interop-mtls-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+        ];
+        let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+
+        let server_key_pair = KeyPair::generate().unwrap();
+        let mut server_params =
+            CertificateParams::new(vec!["mtls-proxy.example.test".into()]).unwrap();
+        server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let server_certificate = server_params.signed_by(&server_key_pair, &ca).unwrap();
+
+        let client_key_pair = KeyPair::generate().unwrap();
+        let mut client_params =
+            CertificateParams::new(vec!["spike-client.example.test".into()]).unwrap();
+        client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let client_certificate = client_params.signed_by(&client_key_pair, &ca).unwrap();
+
+        let ca_certificate_path = directory.join("ca.pem");
+        let server_certificate_path = directory.join("server.pem");
+        let server_key_path = directory.join("server-key.pem");
+        std::fs::write(&ca_certificate_path, ca.pem()).unwrap();
+        std::fs::write(&server_certificate_path, server_certificate.pem()).unwrap();
+        std::fs::write(&server_key_path, server_key_pair.serialize_pem()).unwrap();
+
+        let private_key =
+            p12_keystore::PrivateKey::from_der(&client_key_pair.serialize_der()).unwrap();
+        let client_certificate =
+            p12_keystore::Certificate::from_der(client_certificate.der()).unwrap();
+        let ca_certificate = p12_keystore::Certificate::from_der(ca.der()).unwrap();
+        let keychain = p12_keystore::PrivateKeyChain::new(
+            "spike-client",
+            private_key,
+            [client_certificate, ca_certificate],
+        );
+        let mut keystore = p12_keystore::KeyStore::new();
+        keystore.add_entry(
+            "spike-client",
+            p12_keystore::KeyStoreEntry::PrivateKeyChain(keychain),
+        );
+        let client_pkcs12 = base64::engine::general_purpose::STANDARD
+            .encode(keystore.writer(PKCS12_PASSWORD).write().unwrap());
+
+        Self {
+            directory,
+            ca_certificate: ca_certificate_path,
+            server_certificate: server_certificate_path,
+            server_key: server_key_path,
+            client_pkcs12,
+        }
+    }
+}
+
+impl Drop for MtlsFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
 impl Drop for SpikeProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -115,6 +206,7 @@ impl Drop for SpikeProcess {
 #[ignore = "requires Docker; run only in the dedicated standard-proxy interop job"]
 async fn http_and_socks5_reference_servers_interoperate() {
     let network = DockerNetwork::start("standard-proxy", true).unwrap();
+    let mtls = MtlsFixture::generate();
     let nginx_config =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/interop/nginx-dual-stack.conf");
     let origin = DockerService::start(
@@ -140,6 +232,10 @@ async fn http_and_socks5_reference_servers_interoperate() {
         .publish(PublishedPort::tcp(8443))
         .publish(PublishedPort::tcp(1080))
         .publish(PublishedPort::tcp(1081))
+        .publish(PublishedPort::tcp(8444))
+        .mount_read_only(&mtls.ca_certificate, "/certs/ca.pem")
+        .mount_read_only(&mtls.server_certificate, "/certs/server.pem")
+        .mount_read_only(&mtls.server_key, "/certs/server-key.pem")
         .command([
             "-L",
             "http://spike:interop-password@:8080",
@@ -149,6 +245,8 @@ async fn http_and_socks5_reference_servers_interoperate() {
             "socks5://spike:interop-password@:1080?notls=true",
             "-L",
             "socks5+tls://spike:interop-password@:1081?notls=true",
+            "-L",
+            "http+tls://:8444?certFile=/certs/server.pem&keyFile=/certs/server-key.pem&caFile=/certs/ca.pem",
         ]),
     )
     .unwrap();
@@ -167,19 +265,19 @@ async fn http_and_socks5_reference_servers_interoperate() {
         let proxy_port = proxy
             .host_port(PublishedPort::tcp(kind.container_port()))
             .unwrap();
-        let spike = SpikeProcess::start(kind, proxy_port, PASSWORD, true).await;
+        let spike = SpikeProcess::start(kind, proxy_port, PASSWORD, true, None).await;
         for (label, target) in &targets {
             assert_tcp_round_trip(spike.port, target, 80, kind, label).await;
         }
         assert_connect_status(spike.port, "origin.test", 1, 502, kind, "closed target").await;
         drop(spike);
 
-        let wrong_auth = SpikeProcess::start(kind, proxy_port, WRONG_PASSWORD, true).await;
+        let wrong_auth = SpikeProcess::start(kind, proxy_port, WRONG_PASSWORD, true, None).await;
         assert_connect_status(wrong_auth.port, "origin.test", 80, 502, kind, "wrong auth").await;
         drop(wrong_auth);
 
         if kind.uses_tls() {
-            let verified = SpikeProcess::start(kind, proxy_port, PASSWORD, false).await;
+            let verified = SpikeProcess::start(kind, proxy_port, PASSWORD, false, None).await;
             assert_connect_status(
                 verified.port,
                 "origin.test",
@@ -191,6 +289,38 @@ async fn http_and_socks5_reference_servers_interoperate() {
             .await;
         }
     }
+
+    proxy.wait_for_tcp(8444, Duration::from_secs(20)).unwrap();
+    let mtls_port = proxy.host_port(PublishedPort::tcp(8444)).unwrap();
+    let with_certificate = SpikeProcess::start(
+        ProxyKind::Https,
+        mtls_port,
+        PASSWORD,
+        true,
+        Some(&mtls.client_pkcs12),
+    )
+    .await;
+    assert_tcp_round_trip(
+        with_certificate.port,
+        "origin.test",
+        80,
+        ProxyKind::Https,
+        "PKCS#12 client certificate",
+    )
+    .await;
+    drop(with_certificate);
+
+    let without_certificate =
+        SpikeProcess::start(ProxyKind::Https, mtls_port, PASSWORD, true, None).await;
+    assert_connect_status(
+        without_certificate.port,
+        "origin.test",
+        80,
+        502,
+        ProxyKind::Https,
+        "missing client certificate",
+    )
+    .await;
 
     let proxy_log = proxy.stop().unwrap();
     let proxy_log = std::fs::read_to_string(proxy_log).unwrap();
@@ -228,6 +358,7 @@ fn write_profile(
     proxy_port: u16,
     password: &str,
     skip_cert_verify: bool,
+    client_pkcs12: Option<&str>,
 ) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-standard-{}-{}-{}.conf",
@@ -239,10 +370,20 @@ fn write_profile(
             .as_nanos()
     ));
     let tls_options = if kind.uses_tls() {
-        format!(", sni=localhost, skip-cert-verify={skip_cert_verify}")
+        let client_cert = if client_pkcs12.is_some() {
+            ", client-cert=Interop Client"
+        } else {
+            ""
+        };
+        format!(", sni=localhost, skip-cert-verify={skip_cert_verify}{client_cert}")
     } else {
         String::new()
     };
+    let keystore = client_pkcs12.map_or_else(String::new, |encoded| {
+        format!(
+            "[Keystore]\nInterop Client = type=p12, base64={encoded}, password={PKCS12_PASSWORD}\n"
+        )
+    });
     std::fs::write(
         &path,
         format!(
@@ -252,7 +393,8 @@ fn write_profile(
              [Proxy]\n\
              Reference = {}, 127.0.0.1, {proxy_port}, {USERNAME}, {password}{tls_options}\n\
              [Rule]\n\
-             FINAL,Reference\n",
+             FINAL,Reference\n\
+             {keystore}",
             kind.profile_type()
         ),
     )

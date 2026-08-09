@@ -368,6 +368,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        client_identity: Option<Arc<trojan::TlsClientIdentity>>,
         /// Validate the server certificate against this name instead of the SNI
         /// (Surge `server-cert-verify-name`).
         server_cert_verify_name: Option<String>,
@@ -385,6 +386,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        client_identity: Option<Arc<trojan::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
         /// Surge requires an explicit `udp-relay=true` opt-in.
         udp_relay: bool,
@@ -413,6 +415,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        client_identity: Option<Arc<trojan::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
         ws: bool,
         ws_path: Option<String>,
@@ -450,6 +453,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        client_identity: Option<Arc<trojan::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
         reuse: bool,
     },
@@ -461,6 +465,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        client_identity: Option<Arc<trojan::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
         /// Inclusive port range for hopping.
         port_hopping: Option<PortHoppingConfig>,
@@ -478,6 +483,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        client_identity: Option<Arc<trojan::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
         headers: Option<String>,
         max_streams: usize,
@@ -494,6 +500,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        client_identity: Option<Arc<trojan::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
         /// AEAD (true) or legacy alterId (false) handshake (`vmess-aead`).
         aead: bool,
@@ -511,6 +518,7 @@ pub enum Outbound {
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
         alpn: Vec<String>,
+        client_identity: Option<Arc<trojan::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
         port_hopping: Option<PortHoppingConfig>,
     },
@@ -592,6 +600,7 @@ fn hysteria2_config(outbound: &Outbound) -> Hy2Config {
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        client_identity,
         server_cert_verify_name,
         port_hopping,
         salamander,
@@ -613,6 +622,7 @@ fn hysteria2_config(outbound: &Outbound) -> Hy2Config {
         skip_cert_verify: *skip_cert_verify,
         server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
         alpn: alpn.clone(),
+        client_identity: client_identity.clone(),
         server_cert_verify_name: server_cert_verify_name.clone(),
         port_hopping: port_hopping.clone(),
         salamander: salamander.clone(),
@@ -636,6 +646,7 @@ fn tuic_config(outbound: &Outbound) -> TuicConfig {
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        client_identity,
         server_cert_verify_name,
         port_hopping,
     } = outbound
@@ -652,6 +663,7 @@ fn tuic_config(outbound: &Outbound) -> TuicConfig {
         skip_cert_verify: *skip_cert_verify,
         server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
         alpn: alpn.clone(),
+        client_identity: client_identity.clone(),
         server_cert_verify_name: server_cert_verify_name.clone(),
         port_hopping: port_hopping.clone(),
     }
@@ -708,6 +720,7 @@ pub async fn dial_with_transport(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             ..
         } => {
@@ -720,7 +733,7 @@ pub async fn dial_with_transport(
                 ),
             };
             if *tls {
-                stream = trojan::wrap_tls_stream_proxy_configured(
+                stream = trojan::wrap_tls_stream_proxy_configured_with_identity(
                     stream,
                     server,
                     sni.as_deref(),
@@ -728,6 +741,7 @@ pub async fn dial_with_transport(
                     *server_cert_fingerprint_sha256,
                     alpn,
                     server_cert_verify_name.as_deref(),
+                    client_identity.as_deref(),
                 )
                 .await
                 .with_context(|| format!("TLS to socks5-tls {server}"))?;
@@ -796,6 +810,7 @@ pub async fn dial_with_transport(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             ws,
             ws_path,
@@ -803,7 +818,7 @@ pub async fn dial_with_transport(
         } => {
             if let Some(t) = transport {
                 let (server_name, _) = trojan::resolve_sni(server, sni.as_deref());
-                let mut stream = trojan::wrap_tls_stream_proxy_configured(
+                let mut stream = trojan::wrap_tls_stream_proxy_configured_with_identity(
                     t,
                     server,
                     sni.as_deref(),
@@ -811,6 +826,7 @@ pub async fn dial_with_transport(
                     *server_cert_fingerprint_sha256,
                     alpn,
                     server_cert_verify_name.as_deref(),
+                    client_identity.as_deref(),
                 )
                 .await
                 .context("trojan TLS over underlying-proxy")?;
@@ -838,6 +854,7 @@ pub async fn dial_with_transport(
                     *server_cert_fingerprint_sha256,
                     alpn,
                     server_cert_verify_name.as_deref(),
+                    client_identity.as_deref(),
                     *ws,
                     ws_path.as_deref(),
                     ws_headers.as_deref(),
@@ -933,11 +950,12 @@ pub async fn dial_with_transport(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             reuse,
         } => {
             if let Some(t) = transport {
-                let t = trojan::wrap_tls_stream_proxy_configured(
+                let t = trojan::wrap_tls_stream_proxy_configured_with_identity(
                     t,
                     server,
                     sni.as_deref(),
@@ -945,6 +963,7 @@ pub async fn dial_with_transport(
                     *server_cert_fingerprint_sha256,
                     alpn,
                     server_cert_verify_name.as_deref(),
+                    client_identity.as_deref(),
                 )
                 .await
                 .context("anytls TLS over underlying-proxy")?;
@@ -959,6 +978,7 @@ pub async fn dial_with_transport(
                     *server_cert_fingerprint_sha256,
                     alpn,
                     server_cert_verify_name.as_deref(),
+                    client_identity.as_deref(),
                     *reuse,
                     target_host,
                     target_port,
@@ -983,6 +1003,7 @@ pub async fn dial_with_transport(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             headers,
             max_streams,
@@ -997,6 +1018,7 @@ pub async fn dial_with_transport(
                 skip_cert_verify: *skip_cert_verify,
                 server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
                 alpn: alpn.clone(),
+                client_identity: client_identity.clone(),
                 server_cert_verify_name: server_cert_verify_name.clone(),
                 headers: headers.clone(),
                 max_streams: *max_streams,
@@ -1030,6 +1052,7 @@ pub async fn dial_with_transport(
             skip_cert_verify,
             server_cert_fingerprint_sha256,
             alpn,
+            client_identity,
             server_cert_verify_name,
             aead,
             ws,
@@ -1038,7 +1061,7 @@ pub async fn dial_with_transport(
         } => {
             if let Some(mut t) = transport {
                 if *tls {
-                    t = trojan::wrap_tls_stream_proxy_configured(
+                    t = trojan::wrap_tls_stream_proxy_configured_with_identity(
                         t,
                         server,
                         sni.as_deref(),
@@ -1046,6 +1069,7 @@ pub async fn dial_with_transport(
                         *server_cert_fingerprint_sha256,
                         alpn,
                         server_cert_verify_name.as_deref(),
+                        client_identity.as_deref(),
                     )
                     .await
                     .context("vmess TLS over underlying-proxy")?;
@@ -1077,6 +1101,7 @@ pub async fn dial_with_transport(
                     *server_cert_fingerprint_sha256,
                     alpn,
                     server_cert_verify_name.as_deref(),
+                    client_identity.as_deref(),
                     !*aead,
                     *ws,
                     ws_path.as_deref(),
@@ -1113,6 +1138,7 @@ pub(crate) async fn dial_http_forward(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
+        client_identity,
         server_cert_verify_name,
         ..
     } = outbound
@@ -1128,7 +1154,7 @@ pub(crate) async fn dial_http_forward(
         ),
     };
     if *tls {
-        stream = trojan::wrap_tls_stream_proxy_configured(
+        stream = trojan::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             server,
             sni.as_deref(),
@@ -1136,6 +1162,7 @@ pub(crate) async fn dial_http_forward(
             *server_cert_fingerprint_sha256,
             alpn,
             server_cert_verify_name.as_deref(),
+            client_identity.as_deref(),
         )
         .await
         .with_context(|| format!("TLS to https proxy {server}"))?;
@@ -1732,6 +1759,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                client_identity: None,
                 server_cert_verify_name: None,
                 always_use_connect: false,
                 headers: None,
@@ -1746,6 +1774,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                client_identity: None,
                 server_cert_verify_name: None,
                 udp_relay: false,
             },
@@ -1757,6 +1786,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                client_identity: None,
                 server_cert_verify_name: None,
                 ws: false,
                 ws_path: None,
@@ -1770,6 +1800,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                client_identity: None,
                 server_cert_verify_name: None,
                 reuse: false,
             },
@@ -1783,6 +1814,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                client_identity: None,
                 server_cert_verify_name: None,
                 aead: true,
                 ws: false,
@@ -1798,6 +1830,7 @@ mod parse_tests {
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,
                 alpn: Vec::new(),
+                client_identity: None,
                 server_cert_verify_name: None,
                 headers: None,
                 max_streams: 3,
