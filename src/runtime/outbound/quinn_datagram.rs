@@ -2,6 +2,7 @@
 
 use crate::runtime::udp_relay::PolicyDatagram;
 use quinn::{AsyncUdpSocket, UdpPoller};
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -10,14 +11,24 @@ use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+pub(crate) const POLICY_PACKET_QUEUE_CAPACITY: usize = 256;
+type OutgoingPacket = (u16, Vec<u8>);
+type ReserveFuture = Pin<
+    Box<
+        dyn Future<Output = Result<mpsc::OwnedPermit<OutgoingPacket>, mpsc::error::SendError<()>>>
+            + Send
+            + Sync,
+    >,
+>;
+
 /// Adapts message-preserving policy I/O to Quinn's abstract UDP socket.
 ///
 /// Quinn invokes `try_send` synchronously, so outgoing QUIC packets are queued
 /// to a driver task. That task is the sole owner of the policy datagram and
 /// concurrently forwards replies back into `poll_recv`.
 pub(crate) struct PolicyUdpSocket {
-    outgoing: mpsc::UnboundedSender<(u16, Vec<u8>)>,
-    incoming: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    outgoing: mpsc::Sender<OutgoingPacket>,
+    incoming: Mutex<mpsc::Receiver<Vec<u8>>>,
     driver_error: Arc<Mutex<Option<String>>>,
     peer: SocketAddr,
     local: SocketAddr,
@@ -26,8 +37,9 @@ pub(crate) struct PolicyUdpSocket {
 
 impl PolicyUdpSocket {
     pub(crate) fn new(mut datagram: PolicyDatagram, server: String, peer: SocketAddr) -> Arc<Self> {
-        let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel::<(u16, Vec<u8>)>();
-        let (incoming_tx, incoming) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (outgoing, mut outgoing_rx) =
+            mpsc::channel::<OutgoingPacket>(POLICY_PACKET_QUEUE_CAPACITY);
+        let (incoming_tx, incoming) = mpsc::channel::<Vec<u8>>(POLICY_PACKET_QUEUE_CAPACITY);
         let driver_error = Arc::new(Mutex::new(None));
         let task_error = Arc::clone(&driver_error);
         let task = tokio::spawn(async move {
@@ -40,7 +52,7 @@ impl PolicyUdpSocket {
                         }
                         reply = datagram.recv() => {
                             let (_host, _port, packet) = reply?;
-                            if incoming_tx.send(packet).is_err() {
+                            if incoming_tx.send(packet).await.is_err() {
                                 break;
                             }
                         }
@@ -71,14 +83,17 @@ impl PolicyUdpSocket {
     }
 
     fn closed_error(&self) -> io::Error {
-        let message = self
-            .driver_error
-            .lock()
-            .ok()
-            .and_then(|error| error.clone())
-            .unwrap_or_else(|| "policy datagram transport closed".to_string());
-        io::Error::new(io::ErrorKind::ConnectionAborted, message)
+        driver_closed_error(&self.driver_error)
     }
+}
+
+fn driver_closed_error(driver_error: &Mutex<Option<String>>) -> io::Error {
+    let message = driver_error
+        .lock()
+        .ok()
+        .and_then(|error| error.clone())
+        .unwrap_or_else(|| "policy datagram transport closed".to_string());
+    io::Error::new(io::ErrorKind::ConnectionAborted, message)
 }
 
 impl std::fmt::Debug for PolicyUdpSocket {
@@ -91,7 +106,11 @@ impl std::fmt::Debug for PolicyUdpSocket {
 
 impl AsyncUdpSocket for PolicyUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(AlwaysWritable)
+        Box::pin(ChannelWritable {
+            outgoing: self.outgoing.clone(),
+            driver_error: Arc::clone(&self.driver_error),
+            reserve: None,
+        })
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
@@ -106,15 +125,29 @@ impl AsyncUdpSocket for PolicyUdpSocket {
         }
 
         if let Some(segment_size) = transmit.segment_size {
-            for segment in transmit.contents.chunks(segment_size) {
+            if segment_size == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "policy UDP segment size must be non-zero",
+                ));
+            }
+            let segment_count = transmit.contents.len().div_ceil(segment_size);
+            let permits =
                 self.outgoing
-                    .send((transmit.destination.port(), segment.to_vec()))
-                    .map_err(|_| self.closed_error())?;
+                    .try_reserve_many(segment_count)
+                    .map_err(|error| match error {
+                        mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                        mpsc::error::TrySendError::Closed(_) => self.closed_error(),
+                    })?;
+            for (permit, segment) in permits.zip(transmit.contents.chunks(segment_size)) {
+                permit.send((transmit.destination.port(), segment.to_vec()));
             }
         } else {
-            self.outgoing
-                .send((transmit.destination.port(), transmit.contents.to_vec()))
-                .map_err(|_| self.closed_error())?;
+            let permit = self.outgoing.try_reserve().map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                mpsc::error::TrySendError::Closed(_) => self.closed_error(),
+            })?;
+            permit.send((transmit.destination.port(), transmit.contents.to_vec()));
         }
         Ok(())
     }
@@ -169,11 +202,36 @@ impl Drop for PolicyUdpSocket {
     }
 }
 
-#[derive(Debug)]
-struct AlwaysWritable;
+struct ChannelWritable {
+    outgoing: mpsc::Sender<OutgoingPacket>,
+    driver_error: Arc<Mutex<Option<String>>>,
+    reserve: Option<ReserveFuture>,
+}
 
-impl UdpPoller for AlwaysWritable {
-    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+impl std::fmt::Debug for ChannelWritable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ChannelWritable")
+    }
+}
+
+impl UdpPoller for ChannelWritable {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.reserve.is_none() {
+            let outgoing = self.outgoing.clone();
+            self.reserve = Some(Box::pin(async move { outgoing.reserve_owned().await }));
+        }
+        let reserve = self.reserve.as_mut().unwrap();
+        match reserve.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(permit)) => {
+                self.reserve = None;
+                drop(permit);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(_)) => {
+                self.reserve = None;
+                Poll::Ready(Err(driver_closed_error(&self.driver_error)))
+            }
+        }
     }
 }

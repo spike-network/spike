@@ -4618,6 +4618,78 @@ Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRE
     }
 
     #[tokio::test]
+    async fn quinn_socket_applies_bounded_policy_backpressure() {
+        use crate::runtime::outbound::quinn_datagram::{
+            POLICY_PACKET_QUEUE_CAPACITY, PolicyUdpSocket,
+        };
+        use quinn::AsyncUdpSocket;
+        use std::future::{pending, poll_fn};
+
+        let (session_tx, mut session_rx) = mpsc::channel(1);
+        let (reply_tx, reply_rx) = mpsc::channel(1);
+        let (done_tx, done) = oneshot::channel::<Result<()>>();
+        let task = tokio::spawn(async move {
+            let _guards = (reply_tx, done_tx);
+            pending::<()>().await;
+        });
+        let datagram = PolicyDatagram {
+            tx: session_tx,
+            rx: reply_rx,
+            done,
+            task,
+            smart_observer: None,
+        };
+        let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let socket = PolicyUdpSocket::new(datagram, "proxy.example.test".into(), peer);
+        let single = quinn::udp::Transmit {
+            destination: peer,
+            ecn: None,
+            contents: b"x",
+            segment_size: None,
+            src_ip: None,
+        };
+
+        for _ in 0..POLICY_PACKET_QUEUE_CAPACITY - 1 {
+            socket.try_send(&single).unwrap();
+        }
+        let segmented = quinn::udp::Transmit {
+            destination: peer,
+            ecn: None,
+            contents: b"ab",
+            segment_size: Some(1),
+            src_ip: None,
+        };
+        assert_eq!(
+            socket.try_send(&segmented).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a segmented transmit must reserve its whole batch"
+        );
+        socket.try_send(&single).unwrap();
+        assert_eq!(
+            socket.try_send(&single).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let mut poller = Arc::clone(&socket).create_io_poller();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            poll_fn(|cx| poller.as_mut().poll_writable(cx)),
+        )
+        .await
+        .expect("writable poller was not woken")
+        .unwrap();
+        socket.try_send(&single).unwrap();
+
+        let sent = tokio::time::timeout(Duration::from_secs(1), session_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.0, "proxy.example.test");
+        assert_eq!(sent.1, peer.port());
+        assert_eq!(sent.2, b"x");
+    }
+
+    #[tokio::test]
     async fn datagram_underlying_supports_five_recursive_layers() {
         let echo = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
         let echo_port = echo.local_addr().unwrap().port();
