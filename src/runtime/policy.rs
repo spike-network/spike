@@ -1023,8 +1023,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
         }
         "snell" => {
             let psk = param_str(p, "psk").ok_or_else(|| anyhow::anyhow!("snell missing psk"))?;
-            let version_value = param_str(p, "version")
-                .ok_or_else(|| anyhow::anyhow!("snell missing required version"))?;
+            let version_value = param_str(p, "version").unwrap_or_else(|| "1".to_string());
             let version = version_value
                 .parse::<u8>()
                 .with_context(|| format!("invalid Snell version `{version_value}`"))?;
@@ -1572,6 +1571,14 @@ mod tests {
             outbound_from_proxy_body("snell, 1.2.3.4, 11280, psk=secret, version=5").unwrap(),
             Outbound::Snell { version: 5, .. }
         ));
+        assert!(matches!(
+            outbound_from_proxy_body("snell, 1.2.3.4, 11280, psk=secret").unwrap(),
+            Outbound::Snell {
+                version: 1,
+                reuse: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1604,7 +1611,6 @@ mod tests {
         ));
 
         for (body, expected) in [
-            ("snell, 1.2.3.4, 11280, psk=secret", "required version"),
             (
                 "snell, 1.2.3.4, 11280, psk=secret, version=latest",
                 "invalid Snell version",

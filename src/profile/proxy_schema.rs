@@ -159,8 +159,9 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
     ProxyTypeSchema {
         name: "snell",
         layout: ProxyLayout::ServerPort,
-        required_params: &["psk", "version"],
+        required_params: &["psk"],
         optional_params: &[
+            "version",
             "reuse",
             "obfs",
             "obfs-host",
@@ -1005,6 +1006,7 @@ mod tests {
         let profile = parse_str(
             "[Proxy]\n\
 V1Tls = snell, 1.2.3.4, 8000, psk=secret, version=1, obfs=tls\n\
+DefaultV1 = snell, 1.2.3.4, 8000, psk=secret\n\
 V2Http = snell, 1.2.3.4, 8000, psk=secret, version=2, obfs=http\n\
 V3 = snell, 1.2.3.4, 8000, psk=secret, version=3\n\
 V6 = snell, 1.2.3.4, 8000, psk=secret, version=6\n\
@@ -1021,7 +1023,7 @@ V4Http = snell, 1.2.3.4, 8000, psk=secret, version=4, reuse=true, obfs=http\n\
         )
         .unwrap();
         let diags = validate_proxies(&profile, false, true);
-        for name in ["V1Tls", "V2Http", "V3"] {
+        for name in ["V1Tls", "DefaultV1", "V2Http", "V3"] {
             assert!(
                 !diags
                     .iter()

@@ -31,7 +31,7 @@ const SS_RELAY_PORT: u16 = 8488;
 
 #[derive(Clone, Copy)]
 enum SnellCase {
-    V1,
+    V1Default,
     V2,
     V3,
     V4,
@@ -287,7 +287,12 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
         .unwrap();
 
     let cases = [
-        (SNELL_V1_PORT, SnellCase::V1, "Snell v1", true),
+        (
+            SNELL_V1_PORT,
+            SnellCase::V1Default,
+            "Snell default v1",
+            true,
+        ),
         (SNELL_V2_PORT, SnellCase::V2, "Snell v2", true),
         (SNELL_V3_PORT, SnellCase::V3, "Snell v3", true),
         (SNELL_V4_PORT, SnellCase::V4, "Snell v4", false),
@@ -428,8 +433,8 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
             .as_nanos()
     ));
     let proxy = match case {
-        SnellCase::V1 => {
-            format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=1")
+        SnellCase::V1Default => {
+            format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}")
         }
         SnellCase::V2 => {
             format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=2")
