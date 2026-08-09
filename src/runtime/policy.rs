@@ -1183,14 +1183,28 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
         }
         "h2-connect" | "trust-tunnel" => {
             let trust = p.type_name.eq_ignore_ascii_case("trust-tunnel");
+            let mut username = param_str(p, "username");
+            let mut password = param_str(p, "password");
+            if trust {
+                username = Some(
+                    username
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("trust-tunnel missing username"))?,
+                );
+                password = Some(
+                    password
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("trust-tunnel missing password"))?,
+                );
+            }
             Ok(Outbound::H2Connect {
                 server: p
                     .server
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("missing server"))?,
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
-                username: param_str(p, "username"),
-                password: param_str(p, "password"),
+                username,
+                password,
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,
@@ -1697,6 +1711,41 @@ mod tests {
             }
             _ => panic!("expected ss"),
         }
+    }
+
+    #[test]
+    fn trust_tunnel_requires_credentials_while_h2_connect_does_not() {
+        for body in [
+            "trust-tunnel, 192.0.2.1, 443",
+            "trust-tunnel, 192.0.2.1, 443, username=mock-user",
+            "trust-tunnel, 192.0.2.1, 443, password=mock-pass",
+            "trust-tunnel, 192.0.2.1, 443, username=, password=mock-pass",
+            "trust-tunnel, 192.0.2.1, 443, username=mock-user, password=",
+        ] {
+            assert!(outbound_from_proxy_body(body).is_err(), "{body}");
+        }
+
+        assert!(matches!(
+            outbound_from_proxy_body(
+                "trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-pass"
+            )
+            .unwrap(),
+            Outbound::H2Connect {
+                username: Some(ref username),
+                password: Some(ref password),
+                trust_tunnel: true,
+                ..
+            } if username == "mock-user" && password == "mock-pass"
+        ));
+        assert!(matches!(
+            outbound_from_proxy_body("h2-connect, 192.0.2.1, 443").unwrap(),
+            Outbound::H2Connect {
+                username: None,
+                password: None,
+                trust_tunnel: false,
+                ..
+            }
+        ));
     }
 
     #[test]

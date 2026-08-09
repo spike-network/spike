@@ -232,8 +232,8 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
     ProxyTypeSchema {
         name: "trust-tunnel",
         layout: ProxyLayout::ServerPort,
-        required_params: &[],
-        optional_params: &["username", "password", "headers", "max-streams"],
+        required_params: &["username", "password"],
+        optional_params: &["headers", "max-streams"],
         supports_udp_flag: false,
     },
     ProxyTypeSchema {
@@ -676,6 +676,21 @@ fn validate_one_proxy(
         }
     }
 
+    if schema.name == "trust-tunnel" {
+        for credential in ["username", "password"] {
+            if parsed
+                .params
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(credential))
+                .is_some_and(|(_, value)| value.is_empty())
+            {
+                diags.push(err(format!(
+                    "proxy `{name}` (trust-tunnel): required parameter `{credential}` must not be empty"
+                )));
+            }
+        }
+    }
+
     // Surge permits an omitted password only for the plaintext `none`
     // method. All encrypted Shadowsocks methods still require it.
     if schema.name == "ss" {
@@ -1010,6 +1025,40 @@ mod tests {
         .unwrap();
         let diags = validate_proxies(&profile, false, true);
         assert!(diags.iter().any(|d| d.message.contains("not-a-real-param")));
+    }
+
+    #[test]
+    fn validate_trust_tunnel_requires_nonempty_credentials() {
+        let profile = parse_str(
+            "[Proxy]\n\
+Valid = trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-pass\n\
+MissingUser = trust-tunnel, 192.0.2.1, 443, password=mock-pass\n\
+MissingPassword = trust-tunnel, 192.0.2.1, 443, username=mock-user\n\
+EmptyUser = trust-tunnel, 192.0.2.1, 443, username=, password=mock-pass\n\
+EmptyPassword = trust-tunnel, 192.0.2.1, 443, username=mock-user, password=\n\
+AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
+[Rule]\nFINAL,Valid\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let diags = validate_proxies(&profile, false, true);
+        for valid in ["Valid", "AnonymousH2"] {
+            assert!(
+                !diags.iter().any(|diag| diag.message.contains(valid)),
+                "{valid} should remain valid: {diags:?}"
+            );
+        }
+        for invalid in [
+            "MissingUser",
+            "MissingPassword",
+            "EmptyUser",
+            "EmptyPassword",
+        ] {
+            assert!(
+                diags.iter().any(|diag| diag.message.contains(invalid)),
+                "expected credential diagnostic for {invalid}: {diags:?}"
+            );
+        }
     }
 
     #[test]
