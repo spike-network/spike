@@ -1050,13 +1050,35 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             if version != 6 && mode_value.is_some() {
                 bail!("Snell mode is only supported by v6, not version {version}");
             }
+            let obfs = param_str(p, "obfs");
+            if version == 6
+                && (obfs.is_some()
+                    || param_str(p, "obfs-host").is_some()
+                    || param_str(p, "obfs-uri").is_some())
+            {
+                bail!("Snell v6 does not support obfuscation parameters");
+            }
+            if let Some(mode) = obfs.as_deref() {
+                if version <= 3 && !matches!(mode.to_ascii_lowercase().as_str(), "http" | "tls") {
+                    bail!("Snell v1-v3 obfs expects `http` or `tls`, got `{mode}`");
+                }
+                if matches!(version, 4 | 5) {
+                    if mode.eq_ignore_ascii_case("tls") {
+                        bail!(
+                            "Snell version {version} does not support TLS obfuscating (Surge rejects obfs=tls on v4/v5)"
+                        );
+                    }
+                    if !mode.eq_ignore_ascii_case("http") {
+                        bail!("Snell obfs only supports `http`, got `{mode}`");
+                    }
+                }
+            }
             match version {
                 1..=3 => {
                     // v1: chacha20-poly1305; v2/v3: aes-128-gcm (SS AEAD-2017
                     // framing). v2 always reuses; v1/v3 never do. Surge allows
                     // http/tls obfs on v1-v3.
                     let reuse = version == 2;
-                    let obfs = param_str(p, "obfs");
                     let obfs_host = param_str(p, "obfs-host");
                     let obfs_uri = param_str(p, "obfs-uri");
                     Ok(Outbound::Snell {
@@ -1073,21 +1095,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 }
                 4 | 5 => {
                     let reuse = param_bool_strict(p, "reuse")?.unwrap_or(false);
-                    let obfs = param_str(p, "obfs");
                     let obfs_host = param_str(p, "obfs-host");
                     let obfs_uri = param_str(p, "obfs-uri");
-                    // Surge: v4/v5 reject TLS obfuscating; HTTP simple-obfs is
-                    // allowed.
-                    if let Some(mode) = obfs.as_deref() {
-                        if mode.eq_ignore_ascii_case("tls") {
-                            bail!(
-                                "Snell version {version} does not support TLS obfuscating (Surge rejects obfs=tls on v4/v5)"
-                            );
-                        }
-                        if !mode.eq_ignore_ascii_case("http") {
-                            bail!("Snell obfs only supports `http`, got `{mode}`");
-                        }
-                    }
                     Ok(Outbound::Snell {
                         server,
                         port,
@@ -1630,6 +1639,18 @@ mod tests {
             (
                 "snell, 1.2.3.4, 11280, psk=secret, version=5, mode=unshaped",
                 "only supported by v6",
+            ),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, obfs=ws",
+                "expects `http` or `tls`",
+            ),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, version=6, obfs=http",
+                "does not support obfuscation parameters",
+            ),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, version=6, obfs-host=cdn.example.com",
+                "does not support obfuscation parameters",
             ),
             (
                 "snell, 1.2.3.4, 11280, psk=secret, version=4, udp-port=0",

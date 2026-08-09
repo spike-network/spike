@@ -842,14 +842,26 @@ fn validate_snell_parameters(
                 "proxy `{name}` (snell): v6 mode must be `default`, `unshaped` or `unsafe-raw`, got `{mode}`"
             )));
         }
+        if ["obfs", "obfs-host", "obfs-uri"]
+            .iter()
+            .any(|key| parameter(key).is_some())
+        {
+            diags.push(err(format!(
+                "proxy `{name}` (snell): Snell v6 does not support obfuscation parameters"
+            )));
+        }
     } else if parameter("mode").is_some() {
         diags.push(err(format!(
             "proxy `{name}` (snell): `mode` is only supported by Snell v6, not version {version}"
         )));
-    } else if version >= 4
-        && let Some(obfs) = parameter("obfs")
-    {
-        if obfs.eq_ignore_ascii_case("tls") {
+    } else if let Some(obfs) = parameter("obfs") {
+        if version <= 3 {
+            if !matches!(obfs.to_ascii_lowercase().as_str(), "http" | "tls") {
+                diags.push(err(format!(
+                    "proxy `{name}` (snell): v1-v3 obfs expects `http` or `tls`, got `{obfs}`"
+                )));
+            }
+        } else if obfs.eq_ignore_ascii_case("tls") {
             diags.push(err(format!(
                 "proxy `{name}` (snell): version {version} does not support TLS obfuscating (Surge rejects obfs=tls on v4/v5)"
             )));
@@ -1019,6 +1031,9 @@ V4Tls = snell, 1.2.3.4, 8000, psk=secret, version=4, obfs=tls\n\
 V4Http = snell, 1.2.3.4, 8000, psk=secret, version=4, reuse=true, obfs=http\n\
 DefaultV1Mode = snell, 1.2.3.4, 8000, psk=secret, mode=unshaped\n\
 V5Mode = snell, 1.2.3.4, 8000, psk=secret, version=5, mode=unshaped\n\
+V1BadObfs = snell, 1.2.3.4, 8000, psk=secret, obfs=ws\n\
+V6Obfs = snell, 1.2.3.4, 8000, psk=secret, version=6, obfs=http\n\
+V6ObfsHost = snell, 1.2.3.4, 8000, psk=secret, version=6, obfs-host=cdn.example.com\n\
 [Rule]\nFINAL,V6\n",
             &ParseOptions {
                 expand_includes: false,
@@ -1071,6 +1086,24 @@ V5Mode = snell, 1.2.3.4, 8000, psk=secret, version=5, mode=unshaped\n\
                         && diag.message.contains("only supported by Snell v6")
                 }),
                 "expected old-version mode rejection for {name}: {diags:?}"
+            );
+        }
+        assert!(
+            diags.iter().any(|diag| {
+                diag.message.contains("V1BadObfs")
+                    && diag.message.contains("expects `http` or `tls`")
+            }),
+            "expected v1 bad obfs rejection: {diags:?}"
+        );
+        for name in ["V6Obfs", "V6ObfsHost"] {
+            assert!(
+                diags.iter().any(|diag| {
+                    diag.message.contains(name)
+                        && diag
+                            .message
+                            .contains("does not support obfuscation parameters")
+                }),
+                "expected v6 obfuscation rejection for {name}: {diags:?}"
             );
         }
     }
