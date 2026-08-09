@@ -143,8 +143,15 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
     ProxyTypeSchema {
         name: "ss",
         layout: ProxyLayout::ServerPort,
-        required_params: &["encrypt-method", "password"],
-        optional_params: &["udp-relay", "obfs", "obfs-host", "obfs-uri", "udp-port"],
+        required_params: &["encrypt-method"],
+        optional_params: &[
+            "password",
+            "udp-relay",
+            "obfs",
+            "obfs-host",
+            "obfs-uri",
+            "udp-port",
+        ],
         supports_udp_flag: true,
     },
     ProxyTypeSchema {
@@ -666,6 +673,25 @@ fn validate_one_proxy(
         }
     }
 
+    // Surge permits an omitted password only for the plaintext `none`
+    // method. All encrypted Shadowsocks methods still require it.
+    if schema.name == "ss" {
+        let method = parsed
+            .params
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("encrypt-method"))
+            .map(|(_, value)| value.as_str());
+        let has_password = parsed
+            .params
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("password"));
+        if method.is_some_and(|value| !value.eq_ignore_ascii_case("none")) && !has_password {
+            diags.push(err(format!(
+                "proxy `{name}` (ss): missing required parameter `password`"
+            )));
+        }
+    }
+
     if schema.name == "snell" {
         validate_snell_parameters(name, &parsed, &err, diags);
     }
@@ -889,6 +915,17 @@ mod tests {
         .unwrap();
         let diags = validate_proxies(&profile, false, true);
         assert!(diags.iter().any(|d| d.message.contains("password")));
+    }
+
+    #[test]
+    fn shadowsocks_none_does_not_require_password() {
+        let profile = parse_str(
+            "[Proxy]\nPlain = ss, 192.0.2.1, 8388, encrypt-method=none\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let diags = validate_proxies(&profile, false, true);
+        assert!(diags.is_empty(), "{diags:#?}");
     }
 
     #[test]

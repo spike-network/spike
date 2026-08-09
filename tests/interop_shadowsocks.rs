@@ -115,6 +115,12 @@ const LEGACY_LIBEV_CIPHERS: [CipherCase; 2] = [
     },
 ];
 
+const NONE_CIPHER: CipherCase = CipherCase {
+    method: "none",
+    password: "",
+    port: 8406,
+};
+
 struct SpikeProcess {
     child: Child,
     profile: PathBuf,
@@ -247,12 +253,18 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
             .publish(PublishedPort::tcp(case.port))
             .publish(PublishedPort::udp(case.port));
     }
+    server_spec = server_spec
+        .publish(PublishedPort::tcp(NONE_CIPHER.port))
+        .publish(PublishedPort::udp(NONE_CIPHER.port));
     let shadowsocks = DockerService::start(server_spec).unwrap();
     for case in CIPHERS.into_iter().chain(LEGACY_RUST_CIPHERS) {
         shadowsocks
             .wait_for_tcp(case.port, Duration::from_secs(20))
             .unwrap();
     }
+    shadowsocks
+        .wait_for_tcp(NONE_CIPHER.port, Duration::from_secs(20))
+        .unwrap();
 
     // xchacha20-ietf-poly1305: shadowsocks-rust removed the method years
     // ago, so use sing-box as the reference server for this one case.
@@ -339,6 +351,22 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         let udp_spike = SpikeProcess::start(case, udp_server_port, None).await;
         assert_udp_round_trip(udp_spike.socks_port, udp_echo.port, case.method).await;
     }
+
+    let none_server_port = shadowsocks
+        .host_port(PublishedPort::tcp(NONE_CIPHER.port))
+        .unwrap();
+    let none_spike = SpikeProcess::start(NONE_CIPHER, none_server_port, None).await;
+    assert_tcp_round_trip(none_spike.http_port, "none without password").await;
+    let none_udp_server_port = shadowsocks
+        .host_port(PublishedPort::udp(NONE_CIPHER.port))
+        .unwrap();
+    let none_udp_spike = SpikeProcess::start(NONE_CIPHER, none_udp_server_port, None).await;
+    assert_udp_round_trip(
+        none_udp_spike.socks_port,
+        udp_echo.port,
+        "none without password",
+    )
+    .await;
 
     let obfs_cipher = CIPHERS[0];
     for (mode, service, port) in [("http", &obfs_http, 9000), ("tls", &obfs_tls, 9001)] {
@@ -443,14 +471,19 @@ fn write_profile(case: CipherCase, server_port: u16, obfs: Option<&str>) -> Path
     let obfs = obfs
         .map(|mode| format!(", obfs={mode}, obfs-host=www.bing.com"))
         .unwrap_or_default();
+    let password = if case.password.is_empty() {
+        String::new()
+    } else {
+        format!(", password={}", case.password)
+    };
     std::fs::write(
         &path,
         format!(
             "[Proxy]\n\
-             Reference = ss, 127.0.0.1, {server_port}, encrypt-method={}, password={}, udp-relay=true{}\n\
+             Reference = ss, 127.0.0.1, {server_port}, encrypt-method={}{password}, udp-relay=true{}\n\
              [Rule]\n\
              FINAL,Reference\n",
-            case.method, case.password, obfs
+            case.method, obfs
         ),
     )
     .unwrap();
