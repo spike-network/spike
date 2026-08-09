@@ -267,6 +267,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 .try_init();
         }
     }
+    crate::runtime::limits::maximize_open_file_limit();
     info!(
         loglevel = ?snap.general.loglevel,
         log_format = ?opts.log_format,
