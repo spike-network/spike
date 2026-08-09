@@ -572,8 +572,8 @@ impl Outbound {
             Self::Shadowsocks {
                 udp_relay, plugin, ..
             } => *udp_relay && plugin.is_none(),
+            Self::Snell { version, .. } => *version >= 3,
             Self::Trojan { .. }
-            | Self::Snell { .. }
             | Self::SnellV6 { .. }
             | Self::AnyTls { .. }
             | Self::Vmess { .. }
@@ -1703,6 +1703,20 @@ mod parse_tests {
             }
             _ => panic!("expected Http"),
         }
+    }
+
+    #[test]
+    fn snell_udp_capability_starts_with_version_three() {
+        use crate::runtime::policy::outbound_from_proxy_body;
+
+        let v1 =
+            outbound_from_proxy_body("snell,proxy.example.test,8388,psk=mock-secret,version=1")
+                .unwrap();
+        let v3 =
+            outbound_from_proxy_body("snell,proxy.example.test,8388,psk=mock-secret,version=3")
+                .unwrap();
+        assert!(!v1.udp_capable());
+        assert!(v3.udp_capable());
     }
 
     #[tokio::test]

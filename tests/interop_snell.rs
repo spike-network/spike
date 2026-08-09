@@ -14,6 +14,7 @@ use tokio::net::{TcpStream, UdpSocket};
 const ORIGIN_HOST: &str = "origin.test";
 const HOST_ECHO_NAME: &str = "host.test";
 const SNELL_HOST: &str = "snell.test";
+const SNELL_QPM_HOST: &str = "snell-qpm.test";
 const PASSWORD: &str = "interop-password";
 const SNELL_V1_PORT: u16 = 8385;
 const SNELL_V2_PORT: u16 = 8386;
@@ -26,6 +27,7 @@ const SNELL_V4_TCP_ONLY_PORT: u16 = 8392;
 const SNELL_V4_UDP_OVERRIDE_PORT: u16 = 8393;
 const SNELL_V5_QUIC_PROXY_PORT: u16 = 8394;
 const HTTP_RELAY_PORT: u16 = 8080;
+const SS_RELAY_PORT: u16 = 8488;
 
 #[derive(Clone, Copy)]
 enum SnellCase {
@@ -40,7 +42,9 @@ enum SnellCase {
     V5HttpObfs,
     V4UdpPort(u16),
     V4Underlying(u16),
+    V5Underlying(u16),
     V5QuicProxy,
+    V5QuicProxyUnderlying(u16),
     WrongPsk,
 }
 
@@ -217,6 +221,7 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
             interop::reference_image("opensnell-server").unwrap(),
         )
         .network(&network)
+        .network_alias(SNELL_QPM_HOST)
         .extra_host(HOST_ECHO_NAME, "host-gateway")
         .publish(PublishedPort::udp(SNELL_V5_QUIC_PROXY_PORT))
         .environment(
@@ -249,6 +254,36 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
         .unwrap();
     let relay_port = relay
         .host_port(PublishedPort::tcp(HTTP_RELAY_PORT))
+        .unwrap();
+
+    let datagram_relay = DockerService::start(
+        DockerServiceSpec::new(
+            "snell-ss-relay",
+            interop::reference_image("shadowsocks-libev").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(SS_RELAY_PORT))
+        .publish(PublishedPort::udp(SS_RELAY_PORT))
+        .command([
+            "ss-server".to_string(),
+            "-s".to_string(),
+            "0.0.0.0".to_string(),
+            "-p".to_string(),
+            SS_RELAY_PORT.to_string(),
+            "-k".to_string(),
+            PASSWORD.to_string(),
+            "-m".to_string(),
+            "chacha20-ietf-poly1305".to_string(),
+            "-u".to_string(),
+            "-v".to_string(),
+        ]),
+    )
+    .unwrap();
+    datagram_relay
+        .wait_for_tcp(SS_RELAY_PORT, Duration::from_secs(30))
+        .unwrap();
+    let datagram_relay_port = datagram_relay
+        .host_port(PublishedPort::udp(SS_RELAY_PORT))
         .unwrap();
 
     let cases = [
@@ -299,6 +334,29 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     )
     .await;
 
+    let spike = SpikeProcess::start(SNELL_V5_PORT, SnellCase::V5Underlying(relay_port)).await;
+    assert_tcp_round_trip(spike.http_port, "Snell v5 HTTP underlying", false).await;
+    assert_quic_proxy_round_trip(
+        spike.socks_port,
+        host_echo_address,
+        udp_echo.port,
+        "Snell v5 stream-only underlying UDP-over-TCP fallback",
+    )
+    .await;
+
+    let spike = SpikeProcess::start(
+        SNELL_V5_QUIC_PROXY_PORT,
+        SnellCase::V5QuicProxyUnderlying(datagram_relay_port),
+    )
+    .await;
+    assert_quic_proxy_round_trip(
+        spike.socks_port,
+        qpm_echo_address,
+        udp_echo.port,
+        "Snell v5 QUIC Proxy Mode through Shadowsocks UDP underlying",
+    )
+    .await;
+
     let spike = SpikeProcess::start(SNELL_V4_PORT, SnellCase::V4Underlying(relay_port)).await;
     assert_tcp_round_trip(spike.http_port, "Snell v4 HTTP underlying", false).await;
     assert_udp_round_trip(
@@ -331,6 +389,11 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     assert!(
         relay_log.contains("gogost/gost:3.2.6@sha256:"),
         "{relay_log}"
+    );
+    let datagram_relay_log = std::fs::read_to_string(datagram_relay.stop().unwrap()).unwrap();
+    assert!(
+        datagram_relay_log.contains("shadowsocks/shadowsocks-libev:v3.3.5@sha256:"),
+        "{datagram_relay_log}"
     );
     let qpm_log = std::fs::read_to_string(qpm.stop().unwrap()).unwrap();
     assert!(
@@ -403,9 +466,20 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
              Reference = snell, {SNELL_HOST}, {server_port}, psk={PASSWORD}, version=4, \
              underlying-proxy=Relay"
         ),
+        SnellCase::V5Underlying(relay_port) => format!(
+            "Relay = http, 127.0.0.1, {relay_port}\n\
+             Reference = snell, {SNELL_HOST}, {server_port}, psk={PASSWORD}, version=5, \
+             underlying-proxy=Relay"
+        ),
         SnellCase::V5QuicProxy => {
             format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=5")
         }
+        SnellCase::V5QuicProxyUnderlying(relay_port) => format!(
+            "Relay = ss, 127.0.0.1, {relay_port}, encrypt-method=chacha20-ietf-poly1305, \
+             password={PASSWORD}, udp-relay=true\n\
+             Reference = snell, {SNELL_QPM_HOST}, {server_port}, psk={PASSWORD}, version=5, \
+             underlying-proxy=Relay"
+        ),
         SnellCase::WrongPsk => {
             format!("Reference = snell, 127.0.0.1, {server_port}, psk=wrong-password, version=4")
         }

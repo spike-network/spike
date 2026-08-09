@@ -625,6 +625,7 @@ struct StreamUnderlying {
     chain: Vec<String>,
     probe_resolver: Option<Arc<DnsResolver>>,
     reuse_scope: String,
+    datagram: Option<DatagramUnderlying>,
 }
 
 impl StreamUnderlying {
@@ -644,6 +645,50 @@ impl StreamUnderlying {
                     self.policy, self.server, self.port
                 )
             })
+    }
+}
+
+#[derive(Clone)]
+struct DatagramUnderlying {
+    engine: Arc<PolicyEngine>,
+    policy: String,
+    server: String,
+    chain: Vec<String>,
+    idle_timeout: Duration,
+    dial_options: DialOptions,
+    resolvers: DatagramResolvers,
+}
+
+impl DatagramUnderlying {
+    async fn udp_capable(&self) -> Result<bool> {
+        let resolved = self
+            .engine
+            .resolve_udp_leaf_with_resolver(
+                &self.policy,
+                &self.server,
+                self.resolvers.probe.clone(),
+            )
+            .await?;
+        Ok(resolved.leaf.outbound.udp_capable())
+    }
+
+    async fn dial(&self) -> Result<PolicyDatagram> {
+        open_policy_datagram_inner(
+            &self.engine,
+            &self.policy,
+            &self.server,
+            self.chain.clone(),
+            self.idle_timeout,
+            self.dial_options,
+            self.resolvers.clone(),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "datagram underlying-proxy `{}` to {}",
+                self.policy, self.server
+            )
+        })
     }
 }
 
@@ -1730,7 +1775,39 @@ async fn open_leaf_datagram(
                 chain,
                 probe_resolver: resolvers.probe.clone(),
                 reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
+                datagram: None,
             }),
+            Outbound::Snell {
+                server,
+                port,
+                udp_port,
+                version: 5,
+                ..
+            } => {
+                let datagram = DatagramUnderlying {
+                    engine: Arc::clone(engine),
+                    policy: underlying.to_string(),
+                    server: server.clone(),
+                    chain: chain.clone(),
+                    idle_timeout,
+                    dial_options,
+                    resolvers: DatagramResolvers {
+                        target: None,
+                        probe: resolvers.probe.clone(),
+                        suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
+                    },
+                };
+                PreparedUnderlying::Stream(StreamUnderlying {
+                    engine: Arc::clone(engine),
+                    policy: underlying.to_string(),
+                    server: server.clone(),
+                    port: udp_port.unwrap_or(*port),
+                    chain,
+                    probe_resolver: resolvers.probe.clone(),
+                    reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
+                    datagram: Some(datagram),
+                })
+            }
             Outbound::Snell {
                 server,
                 port,
@@ -1750,6 +1827,7 @@ async fn open_leaf_datagram(
                 chain,
                 probe_resolver: resolvers.probe.clone(),
                 reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
+                datagram: None,
             }),
             Outbound::Vmess { server, port, .. } | Outbound::AnyTls { server, port, .. } => {
                 PreparedUnderlying::Stream(StreamUnderlying {
@@ -1760,6 +1838,7 @@ async fn open_leaf_datagram(
                     chain,
                     probe_resolver: resolvers.probe.clone(),
                     reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
+                    datagram: None,
                 })
             }
             _ => bail!(
@@ -2035,7 +2114,7 @@ async fn run_outbound_session(
             }
             let transport = match underlying {
                 PreparedUnderlying::None => None,
-                PreparedUnderlying::Stream(stream) => Some(stream.dial().await?),
+                PreparedUnderlying::Stream(stream) => Some(stream),
                 PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid datagram transport prepared for Snell")
                 }
@@ -2844,17 +2923,28 @@ async fn session_snell(
     sport: u16,
     psk: &str,
     version: u8,
-    transport: Option<AnyStream>,
+    transport: Option<StreamUnderlying>,
     opts: DialOptions,
     rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    if version == 5 && transport.is_none() {
+    if version == 5 {
+        let quic_transport = match transport.as_ref() {
+            None => Some(SnellV5QuicTransport::Direct),
+            Some(transport) => match transport.datagram.as_ref() {
+                Some(datagram) if datagram.udp_capable().await? => {
+                    Some(SnellV5QuicTransport::Policy(datagram.clone()))
+                }
+                Some(_) | None => None,
+            },
+        };
         return session_snell_v5_auto_quic_proxy(
             reply_sink,
             server,
             sport,
             psk,
+            transport,
+            quic_transport,
             opts,
             rx,
             idle_timeout,
@@ -2881,6 +2971,12 @@ enum SnellV5DestinationMode {
     UdpOverTcp,
 }
 
+#[derive(Clone)]
+enum SnellV5QuicTransport {
+    Direct,
+    Policy(DatagramUnderlying),
+}
+
 /// Snell v5 chooses QUIC Proxy Mode when a destination's first datagram is a
 /// QUIC Initial. One native UDP socket is required per destination because the
 /// server keys its target mapping by the client's UDP source address. Other
@@ -2891,6 +2987,8 @@ async fn session_snell_v5_auto_quic_proxy(
     server: &str,
     sport: u16,
     psk: &str,
+    stream_underlying: Option<StreamUnderlying>,
+    quic_transport: Option<SnellV5QuicTransport>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
@@ -2922,7 +3020,7 @@ async fn session_snell_v5_auto_quic_proxy(
                             .await
                             .map_err(|_| anyhow::anyhow!("snell v5 UDP-over-TCP flow closed"))?;
                     }
-                    None if is_quic_initial(&payload) => {
+                    None if quic_transport.is_some() && is_quic_initial(&payload) => {
                         if quic_proxy_flow_count >= MAX_SNELL_QPM_FLOWS_PER_SESSION {
                             bail!(
                                 "Snell v5 QUIC proxy flow limit ({MAX_SNELL_QPM_FLOWS_PER_SESSION}) reached"
@@ -2938,6 +3036,9 @@ async fn session_snell_v5_auto_quic_proxy(
                             payload,
                             flow_rx,
                             transport_reply_tx.clone(),
+                            quic_transport
+                                .clone()
+                                .context("Snell v5 QUIC transport disappeared")?,
                             opts,
                         ));
                         destinations.insert(key, SnellV5DestinationMode::QuicProxy(sender));
@@ -2951,6 +3052,7 @@ async fn session_snell_v5_auto_quic_proxy(
                             let server = server.to_string();
                             let psk = psk.to_string();
                             let transport_replies = transport_reply_tx.clone();
+                            let stream_underlying = stream_underlying.clone();
                             transports.spawn(async move {
                                 session_snell_udp_over_tcp(
                                     UdpReplySink::Channel(transport_replies),
@@ -2958,7 +3060,7 @@ async fn session_snell_v5_auto_quic_proxy(
                                     sport,
                                     &psk,
                                     5,
-                                    None,
+                                    stream_underlying,
                                     opts,
                                     transport_rx,
                                     idle_timeout,
@@ -3009,9 +3111,65 @@ async fn snell_v5_quic_proxy_flow(
     first_payload: Vec<u8>,
     mut rx: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<UdpSessionPacket>,
+    transport: SnellV5QuicTransport,
     opts: DialOptions,
 ) -> Result<()> {
-    let destination = crate::runtime::outbound::resolve_addresses(&server, sport, opts)
+    let envelope = crate::runtime::outbound::snell::encode_quic_proxy_envelope(
+        psk.as_bytes(),
+        &host,
+        port,
+        &first_payload,
+    )?;
+
+    match transport {
+        SnellV5QuicTransport::Direct => {
+            snell_v5_quic_proxy_flow_direct(
+                &server, sport, &host, port, envelope, rx, replies, opts,
+            )
+            .await
+        }
+        SnellV5QuicTransport::Policy(underlying) => {
+            let mut datagram = underlying.dial().await?;
+            datagram
+                .send(server.clone(), sport, envelope)
+                .await
+                .context("send Snell QUIC proxy envelope through underlying-proxy")?;
+            loop {
+                tokio::select! {
+                    message = rx.recv() => {
+                        let Some(payload) = message else { break; };
+                        datagram
+                            .send(server.clone(), sport, payload)
+                            .await
+                            .context("send Snell QUIC proxy datagram through underlying-proxy")?;
+                    }
+                    received = datagram.recv() => {
+                        let (_server, _server_port, payload) = received
+                            .context("receive Snell QUIC proxy datagram through underlying-proxy")?;
+                        replies
+                            .send((host.clone(), port, payload))
+                            .await
+                            .map_err(|_| anyhow::anyhow!("snell QUIC proxy reply channel closed"))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn snell_v5_quic_proxy_flow_direct(
+    server: &str,
+    sport: u16,
+    host: &str,
+    port: u16,
+    envelope: Vec<u8>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<UdpSessionPacket>,
+    opts: DialOptions,
+) -> Result<()> {
+    let destination = crate::runtime::outbound::resolve_addresses(server, sport, opts)
         .await?
         .into_iter()
         .next()
@@ -3028,12 +3186,6 @@ async fn snell_v5_quic_proxy_flow(
         .connect(destination)
         .await
         .with_context(|| format!("connect Snell QUIC proxy {destination}"))?;
-    let envelope = crate::runtime::outbound::snell::encode_quic_proxy_envelope(
-        psk.as_bytes(),
-        &host,
-        port,
-        &first_payload,
-    )?;
     socket
         .send(&envelope)
         .await
@@ -3052,7 +3204,7 @@ async fn snell_v5_quic_proxy_flow(
             received = socket.recv(&mut buffer) => {
                 let length = received.context("receive Snell QUIC proxy datagram")?;
                 replies
-                    .send((host.clone(), port, buffer[..length].to_vec()))
+                    .send((host.to_string(), port, buffer[..length].to_vec()))
                     .await
                     .map_err(|_| anyhow::anyhow!("snell QUIC proxy reply channel closed"))?;
             }
@@ -3085,7 +3237,7 @@ async fn session_snell_udp_over_tcp(
     sport: u16,
     psk: &str,
     version: u8,
-    transport: Option<AnyStream>,
+    transport: Option<StreamUnderlying>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
@@ -3094,7 +3246,7 @@ async fn session_snell_udp_over_tcp(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let stream = match transport {
-        Some(stream) => stream,
+        Some(stream) => stream.dial().await?,
         None => {
             let tcp = crate::runtime::outbound::tcp_connect(server, sport, opts)
                 .await
