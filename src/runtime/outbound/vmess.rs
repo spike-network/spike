@@ -4,12 +4,12 @@
 
 use crate::runtime::stream::AnyStream;
 use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
-use aes_gcm::{Aes128Gcm, Nonce, aead::Aead};
+use aes::cipher::{BlockCipherEncrypt, KeyInit as AesKeyInit};
+use aes_gcm::{Aes128Gcm, aead::Aead};
 use anyhow::{Context, Result, bail};
 use chacha20poly1305::ChaCha20Poly1305;
 use md5::{Digest as Md5Digest, Md5};
-use rand::RngCore;
+use rand::Rng;
 use sha2::Sha256;
 use std::io;
 use std::pin::Pin;
@@ -379,7 +379,7 @@ async fn dial_vmess_over_cmd(
     let len_aead = Aes128Gcm::new_from_slice(&len_key).map_err(|e| anyhow::anyhow!("{e}"))?;
     let len_ct = len_aead
         .encrypt(
-            Nonce::from_slice(&len_iv),
+            (&len_iv).into(),
             aes_gcm::aead::Payload {
                 msg: &len_be,
                 aad: &auth_id,
@@ -399,7 +399,7 @@ async fn dial_vmess_over_cmd(
     let hdr_aead = Aes128Gcm::new_from_slice(&hdr_key).map_err(|e| anyhow::anyhow!("{e}"))?;
     let hdr_ct = hdr_aead
         .encrypt(
-            Nonce::from_slice(&hdr_iv),
+            (&hdr_iv).into(),
             aes_gcm::aead::Payload {
                 msg: &header,
                 aad: &auth_id,
@@ -509,7 +509,7 @@ impl Cfb128 {
 fn legacy_alter_id(alter_key: &[u8; 16], timestamp: u64) -> [u8; 16] {
     use hmac::{Hmac, Mac};
     type HmacMd5 = Hmac<Md5>;
-    let mut mac = <HmacMd5 as Mac>::new_from_slice(alter_key).expect("hmac key");
+    let mut mac = <HmacMd5 as hmac::KeyInit>::new_from_slice(alter_key).expect("hmac key");
     Mac::update(&mut mac, &timestamp.to_be_bytes());
     let out = Mac::finalize(mac).into_bytes();
     let mut id = [0u8; 16];
@@ -963,15 +963,15 @@ impl VmessAead {
 
     fn encrypt(&self, nonce: &[u8; 12], data: &[u8]) -> Result<Vec<u8>, aes_gcm::Error> {
         match self {
-            Self::Aes(aead) => aead.encrypt(Nonce::from_slice(nonce), data),
-            Self::Chacha(aead) => aead.encrypt(Nonce::from_slice(nonce), data),
+            Self::Aes(aead) => aead.encrypt(nonce.into(), data),
+            Self::Chacha(aead) => aead.encrypt(nonce.into(), data),
         }
     }
 
     fn decrypt(&self, nonce: &[u8; 12], data: &[u8]) -> Result<Vec<u8>, aes_gcm::Error> {
         match self {
-            Self::Aes(aead) => aead.decrypt(Nonce::from_slice(nonce), data),
-            Self::Chacha(aead) => aead.decrypt(Nonce::from_slice(nonce), data),
+            Self::Aes(aead) => aead.decrypt(nonce.into(), data),
+            Self::Chacha(aead) => aead.decrypt(nonce.into(), data),
         }
     }
 }
@@ -1207,11 +1207,10 @@ impl VmessStream {
                             let rlen_iv = kdf12(&self.resp_iv, &[b"AEAD Resp Header Len IV"]);
                             let rlen_aead = Aes128Gcm::new_from_slice(&rlen_key)
                                 .map_err(|e| io::Error::other(format!("{e}")))?;
-                            let rlen_pt = rlen_aead
-                                .decrypt(Nonce::from_slice(&rlen_iv), buf.as_ref())
-                                .map_err(|e| {
-                                    io::Error::other(format!("vmess resp len open: {e}"))
-                                })?;
+                            let rlen_pt =
+                                rlen_aead.decrypt((&rlen_iv).into(), buf.as_ref()).map_err(
+                                    |e| io::Error::other(format!("vmess resp len open: {e}")),
+                                )?;
                             if rlen_pt.len() < 2 {
                                 return Err(io::Error::other("vmess resp len short"));
                             }
@@ -1233,11 +1232,12 @@ impl VmessStream {
                             let rh_iv = kdf12(&self.resp_iv, &[b"AEAD Resp Header IV"]);
                             let rh_aead = Aes128Gcm::new_from_slice(&rh_key)
                                 .map_err(|e| io::Error::other(format!("{e}")))?;
-                            let resp_pt = rh_aead
-                                .decrypt(Nonce::from_slice(&rh_iv), buf.as_ref())
-                                .map_err(|e| {
-                                    io::Error::other(format!("vmess resp header open: {e}"))
-                                })?;
+                            let resp_pt =
+                                rh_aead
+                                    .decrypt((&rh_iv).into(), buf.as_ref())
+                                    .map_err(|e| {
+                                        io::Error::other(format!("vmess resp header open: {e}"))
+                                    })?;
                             if resp_pt.is_empty() || resp_pt[0] != self.resp_header {
                                 return Err(io::Error::other("vmess response header mismatch"));
                             }
@@ -1565,7 +1565,7 @@ fn kdf(cmd_key: &[u8], path: &[&[u8]]) -> Vec<u8> {
     type HmacSha256 = Hmac<Sha256>;
 
     fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("hmac key");
+        let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(key).expect("hmac key");
         Mac::update(&mut mac, data);
         Mac::finalize(mac).into_bytes().to_vec()
     }
@@ -1872,10 +1872,7 @@ mod tests {
             offset += 2;
             let end = offset + ciphertext_len;
             let nonce = VmessStream::aead_nonce(count, &iv);
-            frames.push(
-                aead.decrypt(Nonce::from_slice(&nonce), &wire[offset..end])
-                    .unwrap(),
-            );
+            frames.push(aead.decrypt((&nonce).into(), &wire[offset..end]).unwrap());
             count = count.wrapping_add(1);
             offset = end;
         }
@@ -2372,7 +2369,7 @@ mod tests {
         let (mut eof_stream, _, _, _) = test_stream([], None, None);
         let aead = Aes128Gcm::new_from_slice(&eof_stream.resp_key).unwrap();
         let nonce = VmessStream::aead_nonce(0, &eof_stream.resp_iv);
-        let ciphertext = aead.encrypt(Nonce::from_slice(&nonce), &[][..]).unwrap();
+        let ciphertext = aead.encrypt((&nonce).into(), &[][..]).unwrap();
         eof_stream.read_state = ReadState::ChunkBody {
             filled: ciphertext.len(),
             buf: ciphertext,
@@ -2756,7 +2753,7 @@ pub mod bench {
         for count in 0..=repeat {
             let body: &[u8] = if count < repeat { payload } else { &[] };
             let nonce = VmessStream::aead_nonce(count as u16, &RESP_IV);
-            let ct = aead.encrypt(Nonce::from_slice(&nonce), body).unwrap();
+            let ct = aead.encrypt((&nonce).into(), body).unwrap();
             wire.extend_from_slice(&(ct.len() as u16).to_be_bytes());
             wire.extend_from_slice(&ct);
         }

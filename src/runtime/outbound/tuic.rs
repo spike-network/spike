@@ -626,7 +626,7 @@ impl AsyncWrite for TuicStream {
 }
 
 // need Rng for port hop
-use rand::Rng;
+use rand::RngExt;
 
 #[cfg(test)]
 mod tests {

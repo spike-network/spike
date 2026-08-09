@@ -8,7 +8,7 @@
 
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;

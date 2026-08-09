@@ -1,8 +1,7 @@
 //! v6 key derivation (Argon2id) and AES-128-GCM helpers.
 
 use crate::runtime::outbound::snellv6::{AEAD_TAG_LEN, NONCE_LEN};
-use aes_gcm::aead::AeadInPlace;
-use aes_gcm::aead::generic_array::GenericArray;
+use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes128Gcm, KeyInit};
 use anyhow::{Result, bail};
 
@@ -15,7 +14,7 @@ pub(crate) struct V6Aead {
 impl V6Aead {
     pub(crate) fn new(key: &[u8; 16]) -> Self {
         Self {
-            cipher: Aes128Gcm::new(GenericArray::from_slice(key)),
+            cipher: Aes128Gcm::new_from_slice(key).expect("16-byte AES key"),
             nonce: [0u8; NONCE_LEN],
         }
     }
@@ -23,10 +22,10 @@ impl V6Aead {
     /// Seal `plaintext` in place, appending the 16-byte tag, with `aad`
     /// authenticated but not encrypted.
     pub(crate) fn seal_in_place(&mut self, plaintext: &mut Vec<u8>, aad: &[u8]) -> Result<()> {
-        let nonce = GenericArray::from_slice(&self.nonce);
+        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(self.nonce);
         let tag = self
             .cipher
-            .encrypt_in_place_detached(nonce, aad, plaintext)
+            .encrypt_inout_detached(&nonce, aad, plaintext.as_mut_slice().into())
             .map_err(|_| anyhow::anyhow!("snell v6 encrypt failed"))?;
         plaintext.extend_from_slice(&tag);
         self.bump_nonce();
@@ -39,9 +38,12 @@ impl V6Aead {
         if tag.len() != AEAD_TAG_LEN {
             bail!("snell v6 truncated ciphertext");
         }
-        let nonce = GenericArray::from_slice(&self.nonce);
+        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(self.nonce);
+        let tag: &aes_gcm::Tag = (&*tag)
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("snell v6 invalid tag length"))?;
         self.cipher
-            .decrypt_in_place_detached(nonce, aad, body, GenericArray::from_slice(tag))
+            .decrypt_inout_detached(&nonce, aad, body.into(), tag)
             .map_err(|_| anyhow::anyhow!("snell v6 decrypt failed"))?;
         self.bump_nonce();
         Ok(())

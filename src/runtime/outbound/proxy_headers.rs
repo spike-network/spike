@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use rand::Rng;
+use rand::RngExt;
 
 const MAX_RANDOM_STRING_LENGTH: usize = 8 * 1024;
 const URL_SAFE_ALPHABET: &[u8] =

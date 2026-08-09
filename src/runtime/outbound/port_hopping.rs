@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use quinn::{AsyncUdpSocket, UdpPoller};
-use rand::Rng;
+use rand::RngExt;
 use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;

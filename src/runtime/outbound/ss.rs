@@ -171,7 +171,7 @@ async fn dial_ss_aead2017_over(
     let master = evp_bytes_to_key(password.as_bytes(), method.key_len());
 
     let mut salt = vec![0u8; method.salt_len()];
-    rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
     stream.write_all(&salt).await?;
 
     let subkey = hkdf_sha1_ss(&master, &salt, method.key_len())?;
@@ -215,7 +215,7 @@ async fn dial_ss_stream_over(
     // one; rc4/rc4-md5 have no IV and use the same key both ways.
     let mut salt = vec![0u8; salt_len];
     if salt_len > 0 {
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
         stream.write_all(&salt).await?;
     }
     let enc = StreamCipher::new(method, &key, &salt, Direction::Encrypt)?;
@@ -300,7 +300,7 @@ impl<C: cipher::KeyInit> CfbCipher<C> {
         let mut iv_block = [0u8; 16];
         iv_block[..iv.len().min(16)].copy_from_slice(&iv[..iv.len().min(16)]);
         Self {
-            cipher: C::new(cipher::generic_array::GenericArray::from_slice(&key)),
+            cipher: C::new_from_slice(&key).expect("validated AES key length"),
             iv: iv_block,
             buffer: [0u8; 16],
             pos: 16,
@@ -309,12 +309,12 @@ impl<C: cipher::KeyInit> CfbCipher<C> {
 
     fn apply_keystream(&mut self, data: &mut [u8], encrypt: bool)
     where
-        C: cipher::BlockEncrypt,
+        C: cipher::BlockCipherEncrypt,
     {
-        use cipher::generic_array::GenericArray;
         for byte in data {
             if self.pos == 16 {
-                let mut block = GenericArray::clone_from_slice(&self.iv);
+                let mut block = cipher::Block::<C>::try_from(self.iv.as_slice())
+                    .expect("AES has a 16-byte block size");
                 self.cipher.encrypt_block(&mut block);
                 self.buffer.copy_from_slice(&block);
                 self.pos = 0;
@@ -330,8 +330,8 @@ impl<C: cipher::KeyInit> CfbCipher<C> {
 }
 
 enum StreamCipher {
-    Rc4(rc4::Rc4<cipher::consts::U16>),
-    Rc4Md5(rc4::Rc4<cipher::consts::U16>),
+    Rc4(rc4::Rc4),
+    Rc4Md5(rc4::Rc4),
     Aes128CfbEnc(CfbCipher<aes::Aes128>),
     Aes128CfbDec(CfbCipher<aes::Aes128>),
     Aes192CfbEnc(CfbCipher<aes::Aes192>),
@@ -354,15 +354,14 @@ enum StreamCipher {
 
 impl StreamCipher {
     fn new(method: SsMethod, key: &[u8], iv: &[u8], direction: Direction) -> Result<Self> {
-        use cipher::KeyInit;
-        use cipher::generic_array::GenericArray;
+        use cipher::{KeyInit, KeyIvInit};
         match method {
-            SsMethod::Rc4 => Ok(Self::Rc4(rc4::Rc4::<cipher::consts::U16>::new(
-                GenericArray::from_slice(key),
-            ))),
-            SsMethod::Rc4Md5 => Ok(Self::Rc4Md5(rc4::Rc4::<cipher::consts::U16>::new(
-                GenericArray::from_slice(key),
-            ))),
+            SsMethod::Rc4 => Ok(Self::Rc4(
+                rc4::Rc4::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid RC4 key"))?,
+            )),
+            SsMethod::Rc4Md5 => Ok(Self::Rc4Md5(
+                rc4::Rc4::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid RC4 key"))?,
+            )),
             SsMethod::Aes128Cfb => {
                 let (k, v) = (key.to_vec(), iv.to_vec());
                 match direction {
@@ -385,67 +384,51 @@ impl StreamCipher {
                 }
             }
             SsMethod::Aes128Ctr => {
-                use cipher::KeyIvInit;
-                let (k, v) = (GenericArray::from_slice(key), GenericArray::from_slice(iv));
+                let cipher = ctr::Ctr128BE::<aes::Aes128>::new_from_slices(key, iv)
+                    .map_err(|_| anyhow::anyhow!("invalid AES-128-CTR key or IV"))?;
                 match direction {
-                    Direction::Encrypt => {
-                        Ok(Self::Aes128CtrEnc(ctr::Ctr128BE::<aes::Aes128>::new(k, v)))
-                    }
-                    Direction::Decrypt => {
-                        Ok(Self::Aes128CtrDec(ctr::Ctr128BE::<aes::Aes128>::new(k, v)))
-                    }
+                    Direction::Encrypt => Ok(Self::Aes128CtrEnc(cipher)),
+                    Direction::Decrypt => Ok(Self::Aes128CtrDec(cipher)),
                 }
             }
             SsMethod::Aes192Ctr => {
-                use cipher::KeyIvInit;
-                let (k, v) = (GenericArray::from_slice(key), GenericArray::from_slice(iv));
+                let cipher = ctr::Ctr128BE::<aes::Aes192>::new_from_slices(key, iv)
+                    .map_err(|_| anyhow::anyhow!("invalid AES-192-CTR key or IV"))?;
                 match direction {
-                    Direction::Encrypt => {
-                        Ok(Self::Aes192CtrEnc(ctr::Ctr128BE::<aes::Aes192>::new(k, v)))
-                    }
-                    Direction::Decrypt => {
-                        Ok(Self::Aes192CtrDec(ctr::Ctr128BE::<aes::Aes192>::new(k, v)))
-                    }
+                    Direction::Encrypt => Ok(Self::Aes192CtrEnc(cipher)),
+                    Direction::Decrypt => Ok(Self::Aes192CtrDec(cipher)),
                 }
             }
             SsMethod::Aes256Ctr => {
-                use cipher::KeyIvInit;
-                let (k, v) = (GenericArray::from_slice(key), GenericArray::from_slice(iv));
+                let cipher = ctr::Ctr128BE::<aes::Aes256>::new_from_slices(key, iv)
+                    .map_err(|_| anyhow::anyhow!("invalid AES-256-CTR key or IV"))?;
                 match direction {
-                    Direction::Encrypt => {
-                        Ok(Self::Aes256CtrEnc(ctr::Ctr128BE::<aes::Aes256>::new(k, v)))
-                    }
-                    Direction::Decrypt => {
-                        Ok(Self::Aes256CtrDec(ctr::Ctr128BE::<aes::Aes256>::new(k, v)))
-                    }
+                    Direction::Encrypt => Ok(Self::Aes256CtrEnc(cipher)),
+                    Direction::Decrypt => Ok(Self::Aes256CtrDec(cipher)),
                 }
             }
             SsMethod::Salsa20 => {
-                use cipher::KeyIvInit;
-                let (k, v) = (GenericArray::from_slice(key), GenericArray::from_slice(iv));
+                let cipher = salsa20::Salsa20::new_from_slices(key, iv)
+                    .map_err(|_| anyhow::anyhow!("invalid Salsa20 key or IV"))?;
                 match direction {
-                    Direction::Encrypt => Ok(Self::Salsa20Enc(salsa20::Salsa20::new(k, v))),
-                    Direction::Decrypt => Ok(Self::Salsa20Dec(salsa20::Salsa20::new(k, v))),
+                    Direction::Encrypt => Ok(Self::Salsa20Enc(cipher)),
+                    Direction::Decrypt => Ok(Self::Salsa20Dec(cipher)),
                 }
             }
             SsMethod::Chacha20 => {
-                use cipher::KeyIvInit;
-                let (k, v) = (GenericArray::from_slice(key), GenericArray::from_slice(iv));
+                let cipher = chacha20::ChaCha20Legacy::new_from_slices(key, iv)
+                    .map_err(|_| anyhow::anyhow!("invalid ChaCha20 key or IV"))?;
                 match direction {
-                    Direction::Encrypt => {
-                        Ok(Self::Chacha20Enc(chacha20::ChaCha20Legacy::new(k, v)))
-                    }
-                    Direction::Decrypt => {
-                        Ok(Self::Chacha20Dec(chacha20::ChaCha20Legacy::new(k, v)))
-                    }
+                    Direction::Encrypt => Ok(Self::Chacha20Enc(cipher)),
+                    Direction::Decrypt => Ok(Self::Chacha20Dec(cipher)),
                 }
             }
             SsMethod::Chacha20Ietf => {
-                use cipher::KeyIvInit;
-                let (k, v) = (GenericArray::from_slice(key), GenericArray::from_slice(iv));
+                let cipher = chacha20::ChaCha20::new_from_slices(key, iv)
+                    .map_err(|_| anyhow::anyhow!("invalid ChaCha20-IETF key or IV"))?;
                 match direction {
-                    Direction::Encrypt => Ok(Self::Chacha20IetfEnc(chacha20::ChaCha20::new(k, v))),
-                    Direction::Decrypt => Ok(Self::Chacha20IetfDec(chacha20::ChaCha20::new(k, v))),
+                    Direction::Encrypt => Ok(Self::Chacha20IetfEnc(cipher)),
+                    Direction::Decrypt => Ok(Self::Chacha20IetfDec(cipher)),
                 }
             }
             _ => bail!("not a stream method"),
@@ -679,7 +662,7 @@ async fn dial_ss2022_over(
     let psk = keys.server;
     let salt_len = method.salt_len();
     let mut salt = vec![0u8; salt_len];
-    rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
 
     let subkey = blake3_session_subkey(&psk, &salt);
     let key = &subkey[..method.key_len()];
@@ -690,7 +673,7 @@ async fn dial_ss2022_over(
     let pad_len = 1 + (rand::random::<u16>() % 64) as usize; // non-zero padding required if no payload
     var_hdr.extend_from_slice(&(pad_len as u16).to_be_bytes());
     let mut pad = vec![0u8; pad_len];
-    rand::RngCore::fill_bytes(&mut rand::rng(), &mut pad);
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut pad);
     var_hdr.extend_from_slice(&pad);
 
     // Fixed header: type=0 | timestamp u64be | length of var header u16be
@@ -1226,7 +1209,7 @@ impl AsyncWrite for SsStream {
 enum AeadCipher {
     Aes128(aes_gcm::Aes128Gcm, u64),
     Aes192(
-        aes_gcm::AesGcm<aes::Aes192, aes_gcm::aead::generic_array::typenum::U12>,
+        aes_gcm::AesGcm<aes::Aes192, aes_gcm::aead::consts::U12>,
         u64,
     ),
     Aes256(aes_gcm::Aes256Gcm, u64),
@@ -1298,50 +1281,46 @@ impl AeadCipher {
 
     fn seal(&mut self, counter: u64, plaintext: &[u8]) -> Result<Vec<u8>> {
         use aes_gcm::aead::Aead;
-        let nonce = nonce_bytes(counter);
+        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(nonce_bytes(counter));
+        let xnonce = chacha20poly1305::XNonce::from(xnonce_bytes(counter));
         match self {
             Self::Aes128(c, _) => c
-                .encrypt(aes_gcm::Nonce::from_slice(&nonce), plaintext)
+                .encrypt(&nonce, plaintext)
                 .map_err(|_| anyhow::anyhow!("encrypt failed")),
             Self::Aes192(c, _) => c
-                .encrypt(aes_gcm::Nonce::from_slice(&nonce), plaintext)
+                .encrypt(&nonce, plaintext)
                 .map_err(|_| anyhow::anyhow!("encrypt failed")),
             Self::Aes256(c, _) => c
-                .encrypt(aes_gcm::Nonce::from_slice(&nonce), plaintext)
+                .encrypt(&nonce, plaintext)
                 .map_err(|_| anyhow::anyhow!("encrypt failed")),
             Self::ChaCha(c, _) => c
-                .encrypt(chacha20poly1305::Nonce::from_slice(&nonce), plaintext)
+                .encrypt(&nonce, plaintext)
                 .map_err(|_| anyhow::anyhow!("encrypt failed")),
             Self::XChaCha(c, _) => c
-                .encrypt(
-                    chacha20poly1305::XNonce::from_slice(&xnonce_bytes(counter)),
-                    plaintext,
-                )
+                .encrypt(&xnonce, plaintext)
                 .map_err(|_| anyhow::anyhow!("encrypt failed")),
         }
     }
 
     fn open(&mut self, counter: u64, ciphertext: &[u8]) -> Result<Vec<u8>> {
         use aes_gcm::aead::Aead;
-        let nonce = nonce_bytes(counter);
+        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(nonce_bytes(counter));
+        let xnonce = chacha20poly1305::XNonce::from(xnonce_bytes(counter));
         match self {
             Self::Aes128(c, _) => c
-                .decrypt(aes_gcm::Nonce::from_slice(&nonce), ciphertext)
+                .decrypt(&nonce, ciphertext)
                 .map_err(|_| anyhow::anyhow!("decrypt failed")),
             Self::Aes192(c, _) => c
-                .decrypt(aes_gcm::Nonce::from_slice(&nonce), ciphertext)
+                .decrypt(&nonce, ciphertext)
                 .map_err(|_| anyhow::anyhow!("decrypt failed")),
             Self::Aes256(c, _) => c
-                .decrypt(aes_gcm::Nonce::from_slice(&nonce), ciphertext)
+                .decrypt(&nonce, ciphertext)
                 .map_err(|_| anyhow::anyhow!("decrypt failed")),
             Self::ChaCha(c, _) => c
-                .decrypt(chacha20poly1305::Nonce::from_slice(&nonce), ciphertext)
+                .decrypt(&nonce, ciphertext)
                 .map_err(|_| anyhow::anyhow!("decrypt failed")),
             Self::XChaCha(c, _) => c
-                .decrypt(
-                    chacha20poly1305::XNonce::from_slice(&xnonce_bytes(counter)),
-                    ciphertext,
-                )
+                .decrypt(&xnonce, ciphertext)
                 .map_err(|_| anyhow::anyhow!("decrypt failed")),
         }
     }
@@ -1349,26 +1328,15 @@ impl AeadCipher {
     /// Decrypts `frame` (ciphertext || tag) in place and returns the
     /// plaintext prefix.
     fn open_in_place(&mut self, counter: u64, frame: &mut Vec<u8>) -> Result<()> {
-        use aes_gcm::aead::AeadInPlace;
-        let nonce = nonce_bytes(counter);
+        use aes_gcm::aead::AeadInOut;
+        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(nonce_bytes(counter));
+        let xnonce = chacha20poly1305::XNonce::from(xnonce_bytes(counter));
         let result = match self {
-            Self::Aes128(c, _) => {
-                c.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", frame)
-            }
-            Self::Aes192(c, _) => {
-                c.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", frame)
-            }
-            Self::Aes256(c, _) => {
-                c.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", frame)
-            }
-            Self::ChaCha(c, _) => {
-                c.decrypt_in_place(chacha20poly1305::Nonce::from_slice(&nonce), b"", frame)
-            }
-            Self::XChaCha(c, _) => c.decrypt_in_place(
-                chacha20poly1305::XNonce::from_slice(&xnonce_bytes(counter)),
-                b"",
-                frame,
-            ),
+            Self::Aes128(c, _) => c.decrypt_in_place(&nonce, b"", frame),
+            Self::Aes192(c, _) => c.decrypt_in_place(&nonce, b"", frame),
+            Self::Aes256(c, _) => c.decrypt_in_place(&nonce, b"", frame),
+            Self::ChaCha(c, _) => c.decrypt_in_place(&nonce, b"", frame),
+            Self::XChaCha(c, _) => c.decrypt_in_place(&xnonce, b"", frame),
         };
         result.map_err(|_| anyhow::anyhow!("decrypt failed"))
     }
@@ -1376,31 +1344,18 @@ impl AeadCipher {
     /// Decrypts `body` in place against a detached trailing `tag`, so a
     /// frame can be decrypted directly inside the caller's receive buffer.
     fn open_detached(&mut self, counter: u64, body: &mut [u8], tag: &[u8]) -> Result<()> {
-        use aes_gcm::aead::{AeadInPlace, generic_array::GenericArray};
-        let nonce = nonce_bytes(counter);
-        let tag = GenericArray::from_slice(tag);
+        use aes_gcm::aead::AeadInOut;
+        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(nonce_bytes(counter));
+        let xnonce = chacha20poly1305::XNonce::from(xnonce_bytes(counter));
+        let tag: &aes_gcm::Tag = tag
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid authentication tag length"))?;
         let result = match self {
-            Self::Aes128(c, _) => {
-                c.decrypt_in_place_detached(aes_gcm::Nonce::from_slice(&nonce), b"", body, tag)
-            }
-            Self::Aes192(c, _) => {
-                c.decrypt_in_place_detached(aes_gcm::Nonce::from_slice(&nonce), b"", body, tag)
-            }
-            Self::Aes256(c, _) => {
-                c.decrypt_in_place_detached(aes_gcm::Nonce::from_slice(&nonce), b"", body, tag)
-            }
-            Self::ChaCha(c, _) => c.decrypt_in_place_detached(
-                chacha20poly1305::Nonce::from_slice(&nonce),
-                b"",
-                body,
-                tag,
-            ),
-            Self::XChaCha(c, _) => c.decrypt_in_place_detached(
-                chacha20poly1305::XNonce::from_slice(&xnonce_bytes(counter)),
-                b"",
-                body,
-                tag,
-            ),
+            Self::Aes128(c, _) => c.decrypt_inout_detached(&nonce, b"", body.into(), tag),
+            Self::Aes192(c, _) => c.decrypt_inout_detached(&nonce, b"", body.into(), tag),
+            Self::Aes256(c, _) => c.decrypt_inout_detached(&nonce, b"", body.into(), tag),
+            Self::ChaCha(c, _) => c.decrypt_inout_detached(&nonce, b"", body.into(), tag),
+            Self::XChaCha(c, _) => c.decrypt_inout_detached(&xnonce, b"", body.into(), tag),
         };
         result.map_err(|_| anyhow::anyhow!("decrypt failed"))
     }
@@ -1408,26 +1363,15 @@ impl AeadCipher {
     /// Encrypts `buffer` in place, appending the authentication tag, so a
     /// frame can be built in one growable buffer without extra copies.
     fn seal_in_place_buf(&mut self, counter: u64, buffer: &mut Vec<u8>) -> Result<()> {
-        use aes_gcm::aead::AeadInPlace;
-        let nonce = nonce_bytes(counter);
+        use aes_gcm::aead::AeadInOut;
+        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(nonce_bytes(counter));
+        let xnonce = chacha20poly1305::XNonce::from(xnonce_bytes(counter));
         let result = match self {
-            Self::Aes128(c, _) => {
-                c.encrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", buffer)
-            }
-            Self::Aes192(c, _) => {
-                c.encrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", buffer)
-            }
-            Self::Aes256(c, _) => {
-                c.encrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), b"", buffer)
-            }
-            Self::ChaCha(c, _) => {
-                c.encrypt_in_place(chacha20poly1305::Nonce::from_slice(&nonce), b"", buffer)
-            }
-            Self::XChaCha(c, _) => c.encrypt_in_place(
-                chacha20poly1305::XNonce::from_slice(&xnonce_bytes(counter)),
-                b"",
-                buffer,
-            ),
+            Self::Aes128(c, _) => c.encrypt_in_place(&nonce, b"", buffer),
+            Self::Aes192(c, _) => c.encrypt_in_place(&nonce, b"", buffer),
+            Self::Aes256(c, _) => c.encrypt_in_place(&nonce, b"", buffer),
+            Self::ChaCha(c, _) => c.encrypt_in_place(&nonce, b"", buffer),
+            Self::XChaCha(c, _) => c.encrypt_in_place(&xnonce, b"", buffer),
         };
         result.map_err(|_| anyhow::anyhow!("encrypt failed"))
     }
@@ -1598,7 +1542,7 @@ impl Ss2022UdpSession {
         }
         let psk = keys.server;
         let mut session_id = [0u8; 8];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut session_id);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut session_id);
         let seal_subkey = blake3_session_subkey(&psk, &session_id);
         let sep_cipher = AesEcb::new(&psk)?;
         let seal_key = if method == SsMethod::Blake3Chacha20Poly1305 {
@@ -1723,7 +1667,7 @@ impl Ss2022UdpSession {
 
     fn seal_chacha(&mut self, host: &str, port: u16, payload: &[u8], ts: u64) -> Result<Vec<u8>> {
         let mut nonce = [0u8; 24];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut nonce);
 
         let mut body = Vec::with_capacity(48 + payload.len());
         body.extend_from_slice(&self.session_id);
@@ -1797,7 +1741,7 @@ impl AesEcb {
     }
 
     fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
-        use aes::cipher::BlockEncrypt;
+        use aes::cipher::BlockCipherEncrypt;
         let mut out = *block;
         match self {
             Self::Aes128(c) => c.encrypt_block((&mut out).into()),
@@ -1807,7 +1751,7 @@ impl AesEcb {
     }
 
     fn decrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
-        use aes::cipher::BlockDecrypt;
+        use aes::cipher::BlockCipherDecrypt;
         let mut out = *block;
         match self {
             Self::Aes128(c) => c.decrypt_block((&mut out).into()),
@@ -1848,13 +1792,28 @@ impl Ss2022UdpCipher {
         use aes_gcm::aead::Aead;
         match self {
             Self::Aes128(c) => c
-                .encrypt(aes_gcm::Nonce::from_slice(nonce), plain)
+                .encrypt(
+                    nonce
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid AES-GCM nonce length"))?,
+                    plain,
+                )
                 .map_err(|_| anyhow::anyhow!("ss2022 seal")),
             Self::Aes256(c) => c
-                .encrypt(aes_gcm::Nonce::from_slice(nonce), plain)
+                .encrypt(
+                    nonce
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid AES-GCM nonce length"))?,
+                    plain,
+                )
                 .map_err(|_| anyhow::anyhow!("ss2022 seal")),
             Self::XChaCha(c) => c
-                .encrypt(chacha20poly1305::XNonce::from_slice(nonce), plain)
+                .encrypt(
+                    nonce
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid XChaCha20 nonce length"))?,
+                    plain,
+                )
                 .map_err(|_| anyhow::anyhow!("ss2022 seal")),
         }
     }
@@ -1863,13 +1822,28 @@ impl Ss2022UdpCipher {
         use aes_gcm::aead::Aead;
         match self {
             Self::Aes128(c) => c
-                .decrypt(aes_gcm::Nonce::from_slice(nonce), ct)
+                .decrypt(
+                    nonce
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid AES-GCM nonce length"))?,
+                    ct,
+                )
                 .map_err(|_| anyhow::anyhow!("ss2022 open")),
             Self::Aes256(c) => c
-                .decrypt(aes_gcm::Nonce::from_slice(nonce), ct)
+                .decrypt(
+                    nonce
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid AES-GCM nonce length"))?,
+                    ct,
+                )
                 .map_err(|_| anyhow::anyhow!("ss2022 open")),
             Self::XChaCha(c) => c
-                .decrypt(chacha20poly1305::XNonce::from_slice(nonce), ct)
+                .decrypt(
+                    nonce
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid XChaCha20 nonce length"))?,
+                    ct,
+                )
                 .map_err(|_| anyhow::anyhow!("ss2022 open")),
         }
     }
@@ -1897,41 +1871,36 @@ impl SsAead2017Udp {
         let key_len = self.method.key_len();
         let salt_len = self.method.salt_len();
         let mut salt = vec![0u8; salt_len];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
         let subkey = hkdf_sha1_ss(&self.master, &salt, key_len)?;
         let mut plain = encode_addr(host, port)?;
         plain.extend_from_slice(payload);
-        let nonce = [0u8; 12];
+        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from([0u8; 12]);
+        let xnonce = chacha20poly1305::XNonce::from([0u8; 24]);
         let ct = match self.method {
             SsMethod::Aes128Gcm => {
                 let c = aes_gcm::Aes128Gcm::new_from_slice(&subkey)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice())
+                c.encrypt(&nonce, plain.as_slice())
                     .map_err(|_| anyhow::anyhow!("ss udp seal"))?
             }
             SsMethod::Aes256Gcm => {
                 let c = aes_gcm::Aes256Gcm::new_from_slice(&subkey)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice())
+                c.encrypt(&nonce, plain.as_slice())
                     .map_err(|_| anyhow::anyhow!("ss udp seal"))?
             }
             SsMethod::Chacha20IetfPoly1305 => {
                 let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&subkey)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.encrypt(
-                    chacha20poly1305::Nonce::from_slice(&nonce),
-                    plain.as_slice(),
-                )
-                .map_err(|_| anyhow::anyhow!("ss udp seal"))?
+                c.encrypt(&nonce, plain.as_slice())
+                    .map_err(|_| anyhow::anyhow!("ss udp seal"))?
             }
             SsMethod::XChacha20IetfPoly1305 => {
                 let c = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&subkey)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.encrypt(
-                    chacha20poly1305::XNonce::from_slice(&[0u8; 24]),
-                    plain.as_slice(),
-                )
-                .map_err(|_| anyhow::anyhow!("ss udp seal"))?
+                c.encrypt(&xnonce, plain.as_slice())
+                    .map_err(|_| anyhow::anyhow!("ss udp seal"))?
             }
             _ => bail!("ss aead2017 method"),
         };
@@ -1950,30 +1919,31 @@ impl SsAead2017Udp {
         let salt = &packet[..salt_len];
         let ct = &packet[salt_len..];
         let subkey = hkdf_sha1_ss(&self.master, salt, key_len)?;
-        let nonce = [0u8; 12];
+        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from([0u8; 12]);
+        let xnonce = chacha20poly1305::XNonce::from([0u8; 24]);
         let plain = match self.method {
             SsMethod::Aes128Gcm => {
                 let c = aes_gcm::Aes128Gcm::new_from_slice(&subkey)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.decrypt(aes_gcm::Nonce::from_slice(&nonce), ct)
+                c.decrypt(&nonce, ct)
                     .map_err(|_| anyhow::anyhow!("ss udp open"))?
             }
             SsMethod::Aes256Gcm => {
                 let c = aes_gcm::Aes256Gcm::new_from_slice(&subkey)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.decrypt(aes_gcm::Nonce::from_slice(&nonce), ct)
+                c.decrypt(&nonce, ct)
                     .map_err(|_| anyhow::anyhow!("ss udp open"))?
             }
             SsMethod::Chacha20IetfPoly1305 => {
                 let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&subkey)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.decrypt(chacha20poly1305::Nonce::from_slice(&nonce), ct)
+                c.decrypt(&nonce, ct)
                     .map_err(|_| anyhow::anyhow!("ss udp open"))?
             }
             SsMethod::XChacha20IetfPoly1305 => {
                 let c = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&subkey)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.decrypt(chacha20poly1305::XNonce::from_slice(&[0u8; 24]), ct)
+                c.decrypt(&xnonce, ct)
                     .map_err(|_| anyhow::anyhow!("ss udp open"))?
             }
             _ => bail!("ss aead2017 method"),

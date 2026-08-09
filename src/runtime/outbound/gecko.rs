@@ -9,7 +9,7 @@
 //! ```
 
 use anyhow::{Result, bail};
-use rand::Rng;
+use rand::RngExt;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -68,7 +68,7 @@ pub fn fragment(packet: &[u8], min_size: usize, max_size: usize) -> Result<Vec<V
         frame.extend_from_slice(&pad_len.to_be_bytes());
         if pad_len > 0 {
             let mut pad = vec![0u8; pad_len as usize];
-            use rand::RngCore;
+            use rand::Rng;
             rng.fill_bytes(&mut pad);
             frame.extend_from_slice(&pad);
         }

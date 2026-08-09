@@ -4,7 +4,7 @@
 
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
-use rand::RngCore;
+use rand::Rng;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io;

@@ -16,12 +16,12 @@
 
 use crate::runtime::stream::AnyStream;
 use aes_gcm::{
-    Aes128Gcm, Nonce,
+    Aes128Gcm,
     aead::{Aead, KeyInit},
 };
 use anyhow::{Context, Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
-use rand::RngCore;
+use rand::Rng;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -300,7 +300,7 @@ impl SnellReader {
             return Ok(Vec::new());
         }
         let header = cipher
-            .decrypt(Nonce::from_slice(&self.nonce), header_cipher.as_ref())
+            .decrypt((&self.nonce).into(), header_cipher.as_ref())
             .map_err(|error| anyhow::anyhow!("snell open header: {error}"))?;
         incr_nonce(&mut self.nonce);
         if header.len() != HEADER_PLAIN || header[0] != 4 {
@@ -329,7 +329,7 @@ impl SnellReader {
             swap_padding(padding, payload_cipher);
         }
         let plain = cipher
-            .decrypt(Nonce::from_slice(&self.nonce), payload_cipher.as_ref())
+            .decrypt((&self.nonce).into(), payload_cipher.as_ref())
             .map_err(|error| anyhow::anyhow!("snell open payload: {error}"))?;
         incr_nonce(&mut self.nonce);
         Ok(plain)
@@ -386,7 +386,7 @@ impl SnellWriter {
 
         let header_cipher = self
             .aead
-            .encrypt(Nonce::from_slice(&self.nonce), header.as_ref())
+            .encrypt((&self.nonce).into(), header.as_ref())
             .map_err(|error| anyhow::anyhow!("snell seal header: {error}"))?;
         incr_nonce(&mut self.nonce);
         let mut payload_cipher = if payload.is_empty() {
@@ -394,7 +394,7 @@ impl SnellWriter {
         } else {
             let encrypted = self
                 .aead
-                .encrypt(Nonce::from_slice(&self.nonce), payload)
+                .encrypt((&self.nonce).into(), payload)
                 .map_err(|error| anyhow::anyhow!("snell seal payload: {error}"))?;
             incr_nonce(&mut self.nonce);
             encrypted
@@ -456,7 +456,8 @@ impl LegacyCipher {
         if version == 1 {
             let key = snell_kdf32(psk, salt)?;
             Ok(Self::Chacha(Box::new(
-                chacha20poly1305::ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key)),
+                chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key)
+                    .expect("32-byte ChaCha20-Poly1305 key"),
             )))
         } else {
             let key = snell_kdf(psk, salt)?;
@@ -467,10 +468,10 @@ impl LegacyCipher {
     fn seal(&self, nonce: &[u8; 12], data: &[u8]) -> Result<Vec<u8>> {
         match self {
             Self::Aes(c) => c
-                .encrypt(Nonce::from_slice(nonce), data)
+                .encrypt(nonce.into(), data)
                 .map_err(|e| anyhow::anyhow!("snell legacy seal: {e}")),
             Self::Chacha(c) => c
-                .encrypt(Nonce::from_slice(nonce), data)
+                .encrypt(nonce.into(), data)
                 .map_err(|e| anyhow::anyhow!("snell legacy seal: {e}")),
         }
     }
@@ -478,10 +479,10 @@ impl LegacyCipher {
     fn open(&self, nonce: &[u8; 12], data: &[u8]) -> Result<Vec<u8>> {
         match self {
             Self::Aes(c) => c
-                .decrypt(Nonce::from_slice(nonce), data)
+                .decrypt(nonce.into(), data)
                 .map_err(|e| anyhow::anyhow!("snell legacy open: {e}")),
             Self::Chacha(c) => c
-                .decrypt(Nonce::from_slice(nonce), data)
+                .decrypt(nonce.into(), data)
                 .map_err(|e| anyhow::anyhow!("snell legacy open: {e}")),
         }
     }
@@ -1020,11 +1021,9 @@ mod tests {
         header[0] = 4;
         header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
 
-        let header_cipher = cipher
-            .encrypt(Nonce::from_slice(&nonce), header.as_ref())
-            .unwrap();
+        let header_cipher = cipher.encrypt((&nonce).into(), header.as_ref()).unwrap();
         incr_nonce(&mut nonce);
-        let payload_cipher = cipher.encrypt(Nonce::from_slice(&nonce), payload).unwrap();
+        let payload_cipher = cipher.encrypt((&nonce).into(), payload).unwrap();
 
         let mut frame = Vec::with_capacity(salt.len() + header_cipher.len() + payload_cipher.len());
         frame.extend_from_slice(&salt);
@@ -1061,7 +1060,7 @@ mod tests {
         let mut ct = vec![0u8; len + 16];
         server.read_exact(&mut ct).await.unwrap();
         let plain = cipher
-            .decrypt(Nonce::from_slice(&[0u8; NONCE_SIZE]), ct.as_ref())
+            .decrypt((&[0u8; NONCE_SIZE]).into(), ct.as_ref())
             .unwrap();
         assert_eq!(plain[0], 0x01, "header version");
         assert_eq!(plain[1], CMD_CONNECT, "v3 uses Connect");
@@ -1100,7 +1099,7 @@ mod tests {
         let mut ct = vec![0u8; len + 16];
         server.read_exact(&mut ct).await.unwrap();
         let plain = cipher
-            .decrypt(Nonce::from_slice(&[0u8; NONCE_SIZE]), ct.as_ref())
+            .decrypt((&[0u8; NONCE_SIZE]).into(), ct.as_ref())
             .unwrap();
         assert_eq!(plain[1], CMD_CONNECT_V2, "v2 uses ConnectV2");
         drop(server);
@@ -1122,15 +1121,14 @@ mod tests {
         let mut salt = [0u8; SALT_SIZE];
         server.read_exact(&mut salt).await.unwrap();
         let key = snell_kdf32(b"test-psk", &salt).unwrap();
-        let chacha =
-            chacha20poly1305::ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key));
+        let chacha = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key).unwrap();
         let mut len_buf = [0u8; 2];
         server.read_exact(&mut len_buf).await.unwrap();
         let len = u16::from_be_bytes(len_buf) as usize;
         let mut ct = vec![0u8; len + 16];
         server.read_exact(&mut ct).await.unwrap();
         let plain = chacha
-            .decrypt(Nonce::from_slice(&[0u8; NONCE_SIZE]), ct.as_ref())
+            .decrypt((&[0u8; NONCE_SIZE]).into(), ct.as_ref())
             .unwrap();
         assert_eq!(plain[1], CMD_CONNECT, "v1 uses Connect");
         drop(server);
@@ -1152,7 +1150,7 @@ mod tests {
         let mut header_cipher = vec![0u8; HEADER_CIPHER];
         stream.read_exact(&mut header_cipher).await.unwrap();
         let header = cipher
-            .decrypt(Nonce::from_slice(nonce), header_cipher.as_ref())
+            .decrypt((&*nonce).into(), header_cipher.as_ref())
             .unwrap();
         incr_nonce(nonce);
         let padding_len = u16::from_be_bytes([header[3], header[4]]) as usize;
@@ -1162,7 +1160,7 @@ mod tests {
         let (padding, payload_cipher) = frame.split_at_mut(padding_len);
         swap_padding(padding, payload_cipher);
         let payload = cipher
-            .decrypt(Nonce::from_slice(nonce), payload_cipher.as_ref())
+            .decrypt((&*nonce).into(), payload_cipher.as_ref())
             .unwrap();
         incr_nonce(nonce);
         payload

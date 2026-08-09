@@ -6,7 +6,7 @@
 use anyhow::{Result, bail};
 use blake2::Blake2bVar;
 use blake2::digest::{Update, VariableOutput};
-use rand::RngCore;
+use rand::Rng;
 
 const SALT_LEN: usize = 8;
 const KEY_LEN: usize = 32;

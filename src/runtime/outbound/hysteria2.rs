@@ -26,7 +26,7 @@ use bytes::BufMut;
 use http::{Method, Request};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
-use rand::Rng;
+use rand::RngExt;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::pin::Pin;

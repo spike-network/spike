@@ -4,7 +4,7 @@
 
 use crate::runtime::stream::AnyStream;
 use anyhow::{Result, bail};
-use rand::RngCore;
+use rand::Rng;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
