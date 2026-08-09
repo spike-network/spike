@@ -1067,7 +1067,7 @@ pub async fn dial_with_transport(
                 bail!("tuic cannot use underlying-proxy (requires QUIC/UDP)");
             }
             let cfg = tuic_config(value);
-            tuic::dial_tuic(&cfg, target_host, target_port, opts).await
+            tuic::dial_tuic(&cfg, target_host, target_port, opts, reuse_scope).await
         }
     }
 }
@@ -1145,6 +1145,7 @@ pub(crate) async fn dial_with_datagram(
                 target_host,
                 target_port,
                 opts,
+                reuse_scope,
                 datagram,
             )
             .await

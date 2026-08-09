@@ -835,6 +835,7 @@ impl PolicyEngine {
         crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
         crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
         Ok((group, member))
     }
 
@@ -861,6 +862,7 @@ impl PolicyEngine {
         crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
         crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
         Ok(group)
     }
 
@@ -1415,6 +1417,7 @@ impl PolicyEngine {
             ));
             crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
             crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
+            crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
         }
     }
 
@@ -3201,6 +3204,7 @@ impl PolicyEngine {
             ));
             crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
             crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
+            crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
         }
     }
 

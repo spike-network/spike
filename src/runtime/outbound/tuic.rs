@@ -8,6 +8,7 @@
 use crate::runtime::outbound::port_hopping::{
     PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp,
 };
+use crate::runtime::outbound::quic_session::SessionCache;
 use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::PolicyDatagram;
@@ -16,7 +17,7 @@ use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::debug;
@@ -29,8 +30,9 @@ const CMD_PACKET: u8 = 0x02;
 const ADDR_IPV4: u8 = 0x01;
 const ADDR_IPV6: u8 = 0x02;
 const ADDR_DOMAIN: u8 = 0x00; // tuic-core: Domain=0, IPv4=1, IPv6=2
+const MAX_CACHED_SESSIONS: usize = 128;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TuicConfig {
     pub server: String,
     pub port: u16,
@@ -48,13 +50,38 @@ pub struct TuicConfig {
     pub port_hopping: Option<PortHoppingConfig>,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TuicSessionKey {
+    scope: String,
+    config: TuicConfig,
+    ipv6: bool,
+    policy_transport: bool,
+}
+
+struct TuicSession {
+    conn: Connection,
+    _endpoint: Endpoint,
+}
+
+static SESSION_CACHE: OnceLock<SessionCache<TuicSessionKey, TuicSession>> = OnceLock::new();
+
+fn session_cache() -> &'static SessionCache<TuicSessionKey, TuicSession> {
+    SESSION_CACHE.get_or_init(|| SessionCache::new(MAX_CACHED_SESSIONS))
+}
+
+/// Drop cached sessions whose runtime scope starts with `prefix`.
+pub(crate) fn clear_session_scopes(prefix: &str) {
+    session_cache().retain(|key| !key.scope.starts_with(prefix));
+}
+
 pub async fn dial_tuic(
     cfg: &TuicConfig,
     target_host: &str,
     target_port: u16,
     dial_opts: crate::runtime::outbound::DialOptions,
+    scope: &str,
 ) -> Result<AnyStream> {
-    dial_tuic_inner(cfg, target_host, target_port, dial_opts, None).await
+    dial_tuic_inner(cfg, target_host, target_port, dial_opts, scope, None).await
 }
 
 pub(crate) async fn dial_tuic_over_policy(
@@ -62,9 +89,18 @@ pub(crate) async fn dial_tuic_over_policy(
     target_host: &str,
     target_port: u16,
     dial_opts: crate::runtime::outbound::DialOptions,
+    scope: &str,
     datagram: PolicyDatagram,
 ) -> Result<AnyStream> {
-    dial_tuic_inner(cfg, target_host, target_port, dial_opts, Some(datagram)).await
+    dial_tuic_inner(
+        cfg,
+        target_host,
+        target_port,
+        dial_opts,
+        scope,
+        Some(datagram),
+    )
+    .await
 }
 
 async fn dial_tuic_inner(
@@ -72,8 +108,79 @@ async fn dial_tuic_inner(
     target_host: &str,
     target_port: u16,
     dial_opts: crate::runtime::outbound::DialOptions,
+    scope: &str,
     datagram: Option<PolicyDatagram>,
 ) -> Result<AnyStream> {
+    let key = TuicSessionKey {
+        scope: scope.to_string(),
+        config: cfg.clone(),
+        ipv6: dial_opts.ipv6,
+        policy_transport: datagram.is_some(),
+    };
+    let cache = session_cache();
+    let cached = cache
+        .get(&key)
+        .filter(|(_, session)| session.conn.close_reason().is_none());
+    let (cell, session) = if let Some(cached) = cached {
+        cached
+    } else {
+        if let Some((cell, _)) = cache.get(&key) {
+            cache.remove_if(&key, &cell);
+        }
+        let config = cfg.clone();
+        cache
+            .get_or_try_init(key.clone(), || async move {
+                connect_session(&config, dial_opts, datagram)
+                    .await
+                    .map(Arc::new)
+            })
+            .await?
+    };
+
+    // TCP Connect on bi stream: `VER + 0x01 + ADDR` (tuic-core framing).
+    let (mut send, mut recv) = match session.conn.open_bi().await {
+        Ok(streams) => streams,
+        Err(error) => {
+            cache.remove_if(&key, &cell);
+            return Err(error).context("tuic open_bi");
+        }
+    };
+    let mut hdr = Vec::new();
+    if cfg.token.is_some() {
+        hdr.push(VER4);
+    } else {
+        hdr.push(VER5);
+    }
+    hdr.push(CMD_CONNECT);
+    append_addr(&mut hdr, target_host, target_port)?;
+    if let Err(error) = send.write_all(&hdr).await {
+        cache.remove_if(&key, &cell);
+        return Err(error).context("tuic write Connect");
+    }
+
+    if cfg.token.is_some() {
+        let mut response = [0_u8; 3];
+        if let Err(error) = recv.read_exact(&mut response).await {
+            cache.remove_if(&key, &cell);
+            return Err(error).context("tuic v4 read Connect response");
+        }
+        if response != [VER4, 0xff, 0x00] {
+            bail!("tuic v4 Connect failed: response {response:02x?}");
+        }
+    }
+
+    Ok(AnyStream::new(TuicStream {
+        send,
+        recv,
+        _session: session,
+    }))
+}
+
+async fn connect_session(
+    cfg: &TuicConfig,
+    dial_opts: crate::runtime::outbound::DialOptions,
+    datagram: Option<PolicyDatagram>,
+) -> Result<TuicSession> {
     let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
     let port = hopping
         .as_ref()
@@ -119,36 +226,10 @@ async fn dial_tuic_inner(
         bail!("tuic requires token= (v4) or uuid=+password= (v5)");
     }
 
-    // TCP Connect on bi stream: `VER + 0x01 + ADDR` (tuic-core framing).
-    let (mut send, mut recv) = conn.open_bi().await.context("tuic open_bi")?;
-    let mut hdr = Vec::new();
-    if cfg.token.is_some() {
-        hdr.push(VER4);
-    } else {
-        hdr.push(VER5);
-    }
-    hdr.push(CMD_CONNECT);
-    append_addr(&mut hdr, target_host, target_port)?;
-    {
-        send.write_all(&hdr).await.context("tuic write Connect")?;
-    }
-
-    if cfg.token.is_some() {
-        let mut response = [0_u8; 3];
-        recv.read_exact(&mut response)
-            .await
-            .context("tuic v4 read Connect response")?;
-        if response != [VER4, 0xff, 0x00] {
-            bail!("tuic v4 Connect failed: response {response:02x?}");
-        }
-    }
-
-    Ok(AnyStream::new(TuicStream {
-        send,
-        recv,
-        _conn: conn,
+    Ok(TuicSession {
+        conn,
         _endpoint: endpoint,
-    }))
+    })
 }
 
 /// One-shot TUIC UDP packet over a v4 or v5 QUIC native datagram.
@@ -495,8 +576,7 @@ fn make_client_config(
 struct TuicStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-    _conn: Connection,
-    _endpoint: Endpoint,
+    _session: Arc<TuicSession>,
 }
 
 impl AsyncRead for TuicStream {
