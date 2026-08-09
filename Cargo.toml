@@ -60,7 +60,11 @@ sha1 = "0.10"
 md-5 = "0.10"
 rand = "0.9"
 # Trojan TLS
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = [
+  "logging",
+  "ring",
+  "tls12",
+] }
 rustls = { version = "0.23", default-features = false, features = [
   "ring",
   "std",
