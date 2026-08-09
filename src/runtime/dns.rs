@@ -1,11 +1,11 @@
-//! DNS resolution: plain UDP with TCP fallback, DoH, DoT, DoQ, policies, optional hijack listener.
+//! DNS resolution: plain UDP with TCP fallback, DoH, DoH3, DoT, DoQ, policies, optional hijack listener.
 //!
 //! Resolve order:
 //! 1. Literal IP
 //! 2. `[Host]` static A/AAAA
 //! 3. `/etc/hosts` when enabled
 //! 4. Per-domain `server:` from `[Host]`
-//! 5. Encrypted DNS (DoH / DoT / DoQ) when configured
+//! 5. Encrypted DNS (DoH / DoH3 / DoT / DoQ) when configured
 //! 6. Plain `dns-server=` UDP (only when encrypted DNS is not configured)
 //! 7. System resolver (only when encrypted DNS is not configured)
 //!
@@ -25,7 +25,7 @@ use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::open_policy_datagram;
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -86,6 +86,8 @@ struct HijackConfig {
 pub enum EncryptedUpstream {
     /// RFC 8484 POST `application/dns-message`
     Doh { url: String },
+    /// RFC 8484 DNS messages over RFC 9114 HTTP/3
+    Doh3 { url: String },
     /// DNS-over-TLS on port 853 (default)
     Dot { addr: SocketAddr, sni: String },
     /// RFC 9250 DNS-over-QUIC on UDP port 853 (default)
@@ -100,7 +102,7 @@ pub struct DnsConfig {
     /// uses a transport this build cannot execute (for example DoQ/DoH3).
     pub encrypted_configured: bool,
     pub skip_cert_verify: bool,
-    /// When true, DoH/DoT/DoQ endpoint connections follow rules and policy selection.
+    /// When true, encrypted DNS endpoint connections follow rules and policy selection.
     pub follow_outbound: bool,
     pub read_etc_hosts: bool,
     pub ipv6: bool,
@@ -212,6 +214,7 @@ fn parse_plain_dns_list(raw: Option<&str>) -> Vec<SocketAddr> {
 ///
 /// Accepts:
 /// - `https://cloudflare-dns.com/dns-query`
+/// - `h3://dns.example/dns-query`
 /// - `tls://1.1.1.1` / `tls://dns.google:853`
 /// - `quic://dns.example:853`
 /// - bare `https://…` comma-separated
@@ -228,6 +231,20 @@ pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
         let lower = t.to_ascii_lowercase();
         if lower.starts_with("https://") || lower.starts_with("http://") {
             out.push(EncryptedUpstream::Doh { url: t.to_string() });
+        } else if lower.starts_with("h3://") {
+            match reqwest::Url::parse(t) {
+                Ok(url)
+                    if url.host_str().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.fragment().is_none() =>
+                {
+                    out.push(EncryptedUpstream::Doh3 { url: t.to_string() });
+                }
+                Ok(_) | Err(_) => {
+                    warn!(endpoint = %t, "dns: invalid DoH3 endpoint ignored");
+                }
+            }
         } else if lower.starts_with("tls://") {
             let rest = t[4..].trim(); // after "tls:"
             let rest = rest.strip_prefix("//").unwrap_or(rest);
@@ -270,9 +287,6 @@ pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
                     warn!(endpoint = %t, "dns: invalid DoQ endpoint ignored");
                 }
             }
-        } else if lower.starts_with("h3://") {
-            // DoH3 is intentionally outside the current transport set.
-            warn!(endpoint = %t, "dns: encrypted DNS transport not implemented, retaining fail-closed intent");
         } else {
             // bare host: try as DoT IP
             if let Ok(ip) = t.parse::<IpAddr>() {
@@ -634,6 +648,7 @@ pub struct DnsResolver {
     http: reqwest::Client,
     dot_pool: DotPool,
     doq_pool: SessionCache<DoqSessionKey, DoqSession>,
+    doh3_pool: SessionCache<Doh3SessionKey, Doh3Session>,
     outbound_dns_pool: OutboundDnsConnPool,
     /// Last authoritative bootstrap result per encrypted endpoint, so the
     /// bootstrap-free pool lookup routes IP rules the same way as the
@@ -716,6 +731,7 @@ impl DnsResolver {
             http,
             dot_pool: DotPool::default(),
             doq_pool: SessionCache::new(DOQ_POOL_CAPACITY),
+            doh3_pool: SessionCache::new(DOH3_POOL_CAPACITY),
             outbound_dns_pool: OutboundDnsConnPool::default(),
             bootstrap_addresses: std::sync::Mutex::new(HashMap::new()),
             outbound,
@@ -1290,6 +1306,11 @@ impl DnsResolver {
                 let bytes = resp.bytes().await?;
                 Ok(bytes.to_vec())
             }
+            EncryptedUpstream::Doh3 { url } => {
+                tokio::time::timeout(QUERY_TIMEOUT, self.doh3_exchange_direct(url, query))
+                    .await
+                    .context("DoH3 exchange timed out")?
+            }
             EncryptedUpstream::Dot { addr, sni } => {
                 let resolved_addresses = if addr.ip().is_unspecified() {
                     self.bootstrap_endpoint_addresses(sni, addr.port()).await
@@ -1334,6 +1355,9 @@ impl DnsResolver {
                         bail!("unsupported DoH URL scheme `{scheme}`");
                     }
                     self.doh_exchange_pooled(&url, query).await
+                }
+                EncryptedUpstream::Doh3 { url } => {
+                    self.doh3_exchange_pooled_over_outbound(url, query).await
                 }
                 EncryptedUpstream::Dot { addr, sni } => {
                     self.dot_exchange_pooled_over_outbound(*addr, sni, query)
@@ -1462,12 +1486,174 @@ impl DnsResolver {
         Ok(response)
     }
 
+    async fn doh3_exchange_direct(&self, raw_url: &str, query: &[u8]) -> Result<Vec<u8>> {
+        let url = parse_doh3_url(raw_url)?;
+        let host = normalize_name(url.host_str().context("DoH3 URL has no host")?);
+        let port = url.port().unwrap_or(443);
+        let key = Doh3SessionKey {
+            host: host.clone(),
+            port,
+            skip_cert_verify: self.cfg.skip_cert_verify,
+            route: EncryptedQuicRouteKey::Direct,
+        };
+        self.doh3_exchange_cached(key, &url, query, || async {
+            let resolved_addresses = self.bootstrap_endpoint_addresses(&host, port).await;
+            connect_doh3_direct(&host, port, self.cfg.skip_cert_verify, resolved_addresses).await
+        })
+        .await
+    }
+
+    async fn doh3_exchange_pooled_over_outbound(
+        &self,
+        raw_url: &str,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        let url = parse_doh3_url(raw_url)?;
+        let host = normalize_name(url.host_str().context("DoH3 URL has no host")?);
+        let port = url.port().unwrap_or(443);
+        let lookup =
+            self.route_encrypted_endpoint_unresolved(&host, port, "DOH3", Some(raw_url))?;
+        let lookup_key = Doh3SessionKey {
+            host: host.clone(),
+            port,
+            skip_cert_verify: self.cfg.skip_cert_verify,
+            route: EncryptedQuicRouteKey::Policy {
+                name: lookup.policy.clone(),
+                generation: self.policy_generation_of(&lookup.policy),
+            },
+        };
+        if let Some((cell, session)) = self.doh3_pool.get(&lookup_key) {
+            if session.connection.close_reason().is_none() {
+                match doh3_exchange(&session.sender, &url, query).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) => {
+                        debug!(%error, "pooled DoH3 outbound exchange failed; redialing");
+                    }
+                }
+            }
+            self.doh3_pool.remove_if(&lookup_key, &cell);
+        }
+
+        let route = self
+            .route_encrypted_endpoint(&host, port, "DOH3", Some(raw_url))
+            .await?;
+        let key = Doh3SessionKey {
+            host: host.clone(),
+            port,
+            skip_cert_verify: self.cfg.skip_cert_verify,
+            route: EncryptedQuicRouteKey::Policy {
+                name: route.policy.clone(),
+                generation: self.policy_generation_of(&route.policy),
+            },
+        };
+        self.doh3_exchange_cached(key, &url, query, || {
+            self.connect_doh3_via_outbound(&host, port, &route)
+        })
+        .await
+    }
+
+    async fn doh3_exchange_cached<F, Fut>(
+        &self,
+        key: Doh3SessionKey,
+        url: &reqwest::Url,
+        query: &[u8],
+        connect: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<Doh3Session>>>,
+    {
+        for attempt in 0..2 {
+            let cached = self
+                .doh3_pool
+                .get(&key)
+                .filter(|(_, session)| session.connection.close_reason().is_none());
+            let (cell, session) = if let Some(cached) = cached {
+                cached
+            } else {
+                if let Some((cell, _)) = self.doh3_pool.get(&key) {
+                    self.doh3_pool.remove_if(&key, &cell);
+                }
+                self.doh3_pool
+                    .get_or_try_init(key.clone(), &connect)
+                    .await?
+            };
+            match doh3_exchange(&session.sender, url, query).await {
+                Ok(response) => return Ok(response),
+                Err(error) if attempt == 0 => {
+                    debug!(%error, "DoH3 exchange failed; replacing session once");
+                    self.doh3_pool.remove_if(&key, &cell);
+                }
+                Err(error) => {
+                    self.doh3_pool.remove_if(&key, &cell);
+                    return Err(error);
+                }
+            }
+        }
+        unreachable!("DoH3 retry loop always returns")
+    }
+
+    async fn connect_doh3_via_outbound(
+        &self,
+        host: &str,
+        port: u16,
+        route: &EncryptedEndpointRoute,
+    ) -> Result<Arc<Doh3Session>> {
+        let outbound = self
+            .outbound
+            .as_ref()
+            .context("encrypted DNS outbound routing is unavailable")?;
+        let addresses = route
+            .resolved_addresses
+            .addresses()
+            .context("DoH3 endpoint has no resolved addresses")?;
+        if addresses.is_empty() {
+            bail!("DoH3 endpoint {host}:{port} resolved to no usable addresses");
+        }
+
+        let mut last_error = None;
+        for address in addresses {
+            let peer = SocketAddr::new(*address, port);
+            let datagram = match open_policy_datagram(
+                &outbound.engine,
+                &route.policy,
+                host,
+                Vec::new(),
+                DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                DialOptions {
+                    ipv6: self.cfg.ipv6,
+                    read_etc_hosts: self.cfg.read_etc_hosts,
+                    timeout: QUERY_TIMEOUT,
+                },
+                None,
+            )
+            .await
+            {
+                Ok(datagram) => datagram,
+                Err(error) => {
+                    last_error = Some(
+                        error.context(format!("open DoH3 policy datagram via `{}`", route.policy)),
+                    );
+                    continue;
+                }
+            };
+            let socket: Arc<dyn quinn::AsyncUdpSocket> =
+                PolicyUdpSocket::new(datagram, address.to_string(), peer);
+            match connect_doh3_session(host, peer, self.cfg.skip_cert_verify, Some(socket)).await {
+                Ok(session) => return Ok(Arc::new(session)),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DoH3 endpoint candidate was tried")))
+            .with_context(|| format!("DoH3 endpoint {host}:{port} via policy `{}`", route.policy))
+    }
+
     async fn doq_exchange_direct(&self, host: &str, port: u16, query: &[u8]) -> Result<Vec<u8>> {
         let key = DoqSessionKey {
             host: normalize_name(host),
             port,
             skip_cert_verify: self.cfg.skip_cert_verify,
-            route: DoqRouteKey::Direct,
+            route: EncryptedQuicRouteKey::Direct,
         };
         self.doq_exchange_cached(key, query, || async {
             let resolved_addresses = self.bootstrap_endpoint_addresses(host, port).await;
@@ -1489,7 +1675,7 @@ impl DnsResolver {
             host: normalize_name(host),
             port,
             skip_cert_verify: self.cfg.skip_cert_verify,
-            route: DoqRouteKey::Policy {
+            route: EncryptedQuicRouteKey::Policy {
                 name: lookup.policy.clone(),
                 generation: self.policy_generation_of(&lookup.policy),
             },
@@ -1513,7 +1699,7 @@ impl DnsResolver {
             host: normalize_name(host),
             port,
             skip_cert_verify: self.cfg.skip_cert_verify,
-            route: DoqRouteKey::Policy {
+            route: EncryptedQuicRouteKey::Policy {
                 name: route.policy.clone(),
                 generation: self.policy_generation_of(&route.policy),
             },
@@ -1990,19 +2176,29 @@ fn format_http_host(host: &str, port: u16, scheme: &str) -> String {
 
 type DotStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 type DotKey = (SocketAddr, String, bool);
+type Doh3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
 const DOQ_POOL_CAPACITY: usize = 128;
+const DOH3_POOL_CAPACITY: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DoqSessionKey {
     host: String,
     port: u16,
     skip_cert_verify: bool,
-    route: DoqRouteKey,
+    route: EncryptedQuicRouteKey,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum DoqRouteKey {
+struct Doh3SessionKey {
+    host: String,
+    port: u16,
+    skip_cert_verify: bool,
+    route: EncryptedQuicRouteKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum EncryptedQuicRouteKey {
     Direct,
     Policy { name: String, generation: u64 },
 }
@@ -2010,6 +2206,149 @@ enum DoqRouteKey {
 struct DoqSession {
     connection: quinn::Connection,
     _endpoint: quinn::Endpoint,
+}
+
+struct Doh3Session {
+    connection: quinn::Connection,
+    sender: Doh3Sender,
+    _endpoint: quinn::Endpoint,
+    driver: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Doh3Session {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+struct QuicClientSession {
+    connection: quinn::Connection,
+    endpoint: quinn::Endpoint,
+}
+
+fn parse_doh3_url(raw_url: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw_url).context("parse DoH3 URL")?;
+    if url.scheme() != "h3" {
+        bail!("unsupported DoH3 URL scheme `{}`", url.scheme());
+    }
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("invalid DoH3 endpoint URL");
+    }
+    Ok(url)
+}
+
+fn doh3_https_uri(url: &reqwest::Url) -> Result<String> {
+    let host = normalize_name(url.host_str().context("DoH3 URL has no host")?);
+    let port = url.port().unwrap_or(443);
+    let authority = format_http_host(&host, port, "https");
+    let path = if url.path().is_empty() {
+        "/"
+    } else {
+        url.path()
+    };
+    Ok(match url.query() {
+        Some(query) => format!("https://{authority}{path}?{query}"),
+        None => format!("https://{authority}{path}"),
+    })
+}
+
+async fn connect_doh3_direct(
+    host: &str,
+    port: u16,
+    skip_cert_verify: bool,
+    resolved_addresses: ResolvedAddresses,
+) -> Result<Arc<Doh3Session>> {
+    let addresses = resolved_addresses
+        .addresses()
+        .context("DoH3 endpoint has no resolved addresses")?;
+    if addresses.is_empty() {
+        bail!("DoH3 endpoint {host}:{port} resolved to no usable addresses");
+    }
+
+    let mut last_error = None;
+    for address in addresses {
+        let peer = SocketAddr::new(*address, port);
+        match connect_doh3_session(host, peer, skip_cert_verify, None).await {
+            Ok(session) => return Ok(Arc::new(session)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DoH3 endpoint candidate was tried")))
+        .with_context(|| format!("connect DoH3 endpoint {host}:{port}"))
+}
+
+async fn connect_doh3_session(
+    server_name: &str,
+    peer: SocketAddr,
+    skip_cert_verify: bool,
+    socket: Option<Arc<dyn quinn::AsyncUdpSocket>>,
+) -> Result<Doh3Session> {
+    let session =
+        connect_quic_client(server_name, peer, skip_cert_verify, socket, b"h3", "DoH3").await?;
+    let (mut driver, sender) =
+        h3::client::new(h3_quinn::Connection::new(session.connection.clone()))
+            .await
+            .context("initialize HTTP/3 client")?;
+    let driver_task = tokio::spawn(async move {
+        let error = std::future::poll_fn(|context| driver.poll_close(context)).await;
+        debug!(%error, "DoH3 connection driver stopped");
+    });
+    Ok(Doh3Session {
+        connection: session.connection,
+        sender,
+        _endpoint: session.endpoint,
+        driver: driver_task,
+    })
+}
+
+async fn doh3_exchange(sender: &Doh3Sender, url: &reqwest::Url, query: &[u8]) -> Result<Vec<u8>> {
+    if query.len() > MAX_DNS_MESSAGE_SIZE {
+        bail!("DoH3 query exceeds {MAX_DNS_MESSAGE_SIZE} bytes");
+    }
+    let request = Request::post(doh3_https_uri(url)?)
+        .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+        .header(hyper::header::ACCEPT, "application/dns-message")
+        .body(())
+        .context("build DoH3 request")?;
+    let mut sender = sender.clone();
+    let mut stream = sender
+        .send_request(request)
+        .await
+        .context("send DoH3 request headers")?;
+    stream
+        .send_data(Bytes::copy_from_slice(query))
+        .await
+        .context("send DoH3 request body")?;
+    stream.finish().await.context("finish DoH3 request")?;
+
+    let response = stream
+        .recv_response()
+        .await
+        .context("receive DoH3 response headers")?;
+    if !response.status().is_success() {
+        bail!("DoH3 status {}", response.status());
+    }
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream
+        .recv_data()
+        .await
+        .context("receive DoH3 response body")?
+    {
+        if body.len().saturating_add(chunk.remaining()) > MAX_DNS_MESSAGE_SIZE {
+            bail!("DoH3 response exceeds {MAX_DNS_MESSAGE_SIZE} bytes");
+        }
+        while chunk.has_remaining() {
+            let bytes = chunk.chunk();
+            body.extend_from_slice(bytes);
+            let length = bytes.len();
+            chunk.advance(length);
+        }
+    }
+    Ok(body)
 }
 
 async fn connect_doq_direct(
@@ -2043,9 +2382,26 @@ async fn connect_doq_session(
     skip_cert_verify: bool,
     socket: Option<Arc<dyn quinn::AsyncUdpSocket>>,
 ) -> Result<DoqSession> {
+    let session =
+        connect_quic_client(server_name, peer, skip_cert_verify, socket, b"doq", "DoQ").await?;
+    Ok(DoqSession {
+        connection: session.connection,
+        _endpoint: session.endpoint,
+    })
+}
+
+async fn connect_quic_client(
+    server_name: &str,
+    peer: SocketAddr,
+    skip_cert_verify: bool,
+    socket: Option<Arc<dyn quinn::AsyncUdpSocket>>,
+    alpn: &[u8],
+    label: &str,
+) -> Result<QuicClientSession> {
     use quinn::crypto::rustls::QuicClientConfig;
 
-    let runtime = quinn::default_runtime().context("no async runtime for DoQ")?;
+    let runtime =
+        quinn::default_runtime().with_context(|| format!("no async runtime for {label}"))?;
     let socket = match socket {
         Some(socket) => socket,
         None => {
@@ -2054,11 +2410,12 @@ async fn connect_doq_session(
             } else {
                 "[::]:0"
             };
-            let socket = std::net::UdpSocket::bind(bind).context("bind UDP socket for DoQ")?;
+            let socket = std::net::UdpSocket::bind(bind)
+                .with_context(|| format!("bind UDP socket for {label}"))?;
             socket.set_nonblocking(true)?;
             runtime
                 .wrap_udp_socket(socket)
-                .context("wrap UDP socket for DoQ")?
+                .with_context(|| format!("wrap UDP socket for {label}"))?
         }
     };
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -2067,25 +2424,25 @@ async fn connect_doq_session(
         socket,
         runtime,
     )
-    .context("create DoQ endpoint")?;
+    .with_context(|| format!("create {label} endpoint"))?;
     let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn(
         skip_cert_verify,
         None,
-        &[b"doq".to_vec()],
+        &[alpn.to_vec()],
         None,
         false,
     )?;
     let quic_tls = QuicClientConfig::try_from((*tls).clone())
-        .map_err(|error| anyhow::anyhow!("DoQ TLS config: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("{label} TLS config: {error}"))?;
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_tls)));
     let connection = endpoint
         .connect(peer, server_name)
-        .with_context(|| format!("set up DoQ connection to {peer}"))?
+        .with_context(|| format!("set up {label} connection to {peer}"))?
         .await
-        .with_context(|| format!("DoQ QUIC handshake with {server_name} at {peer}"))?;
-    Ok(DoqSession {
+        .with_context(|| format!("{label} QUIC handshake with {server_name} at {peer}"))?;
+    Ok(QuicClientSession {
         connection,
-        _endpoint: endpoint,
+        endpoint,
     })
 }
 
@@ -3252,10 +3609,10 @@ mod tests {
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
 
-    fn doq_test_endpoint() -> quinn::Endpoint {
+    fn encrypted_quic_test_endpoint(server_name: &str, alpn: &[u8]) -> quinn::Endpoint {
         use quinn::crypto::rustls::QuicServerConfig;
 
-        let certified = rcgen::generate_simple_self_signed(vec!["doq.test".into()]).unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec![server_name.into()]).unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -3267,10 +3624,66 @@ mod tests {
                     .into(),
             )
             .unwrap();
-        tls.alpn_protocols = vec![b"doq".to_vec()];
+        tls.alpn_protocols = vec![alpn.to_vec()];
         let server =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
         quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap()
+    }
+
+    async fn serve_doh3_queries(
+        endpoint: quinn::Endpoint,
+        count: usize,
+    ) -> (
+        Vec<String>,
+        quinn::Endpoint,
+        quinn::Connection,
+        h3::server::Connection<h3_quinn::Connection, Bytes>,
+    ) {
+        let incoming = endpoint
+            .accept()
+            .await
+            .expect("DoH3 client did not connect");
+        let connection = incoming.await.expect("DoH3 handshake failed");
+        let connection_guard = connection.clone();
+        let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection))
+            .await
+            .unwrap();
+        let mut names = Vec::with_capacity(count);
+        for _ in 0..count {
+            let resolver = h3.accept().await.unwrap().expect("missing DoH3 request");
+            let (request, mut stream) = resolver.resolve_request().await.unwrap();
+            assert_eq!(request.method(), http::Method::POST);
+            assert_eq!(request.uri().scheme_str(), Some("https"));
+            assert_eq!(request.uri().path(), "/dns-query");
+            assert_eq!(
+                request.headers()[hyper::header::CONTENT_TYPE],
+                "application/dns-message"
+            );
+            let mut query = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                while chunk.has_remaining() {
+                    let bytes = chunk.chunk();
+                    query.extend_from_slice(bytes);
+                    let length = bytes.len();
+                    chunk.advance(length);
+                }
+            }
+            names.push(parse_dns_question(&query).unwrap().name);
+            let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 55));
+            stream
+                .send_response(
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.send_data(Bytes::from(response)).await.unwrap();
+            stream.finish().await.unwrap();
+        }
+        (names, endpoint, connection_guard, h3)
     }
 
     async fn serve_doq_queries(endpoint: quinn::Endpoint, count: usize) -> Vec<String> {
@@ -3418,11 +3831,11 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_parse_doh_dot_and_doq() {
+    fn encrypted_parse_doh_doh3_dot_and_doq() {
         let list = parse_encrypted_list(Some(
-            "https://cloudflare-dns.com/dns-query, tls://1.1.1.1, 8.8.8.8, quic://dns.example:8853",
+            "https://cloudflare-dns.com/dns-query, tls://1.1.1.1, 8.8.8.8, quic://dns.example:8853, h3://dns.example/dns-query",
         ));
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 5);
         assert!(matches!(list[0], EncryptedUpstream::Doh { .. }));
         assert!(matches!(list[1], EncryptedUpstream::Dot { .. }));
         assert!(matches!(list[2], EncryptedUpstream::Dot { .. }));
@@ -3432,16 +3845,92 @@ mod tests {
                 if host == "dns.example" && *port == 8853
         ));
         assert!(matches!(
+            &list[4],
+            EncryptedUpstream::Doh3 { url }
+                if url == "h3://dns.example/dns-query"
+        ));
+        assert!(matches!(
             parse_encrypted_list(Some("quic://[2001:db8::53]"))[0],
             EncryptedUpstream::Doq { ref host, port }
                 if host == "2001:db8::53" && port == 853
         ));
         assert!(parse_encrypted_list(Some("quic://dns.example/path")).is_empty());
+        assert!(parse_encrypted_list(Some("h3://mock-user@dns.example/dns-query")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn doh3_posts_dns_messages_and_reuses_one_connection() {
+        let endpoint = encrypted_quic_test_endpoint("doh3.test", b"h3");
+        let port = endpoint.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_doh3_queries(endpoint, 2));
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted: vec![EncryptedUpstream::Doh3 {
+                url: format!("h3://doh3.test:{port}/dns-query"),
+            }],
+            encrypted_configured: true,
+            skip_cert_verify: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([("doh3.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+            ..Default::default()
+        });
+
+        for name in ["doh3-first.test", "doh3-second.test"] {
+            let query = build_query(name, 1).unwrap();
+            let addresses = resolver
+                .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+                .await
+                .unwrap();
+            assert_eq!(addresses, vec!["203.0.113.55".parse::<IpAddr>().unwrap()]);
+        }
+        let (names, _endpoint, _connection, _h3) =
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(names, ["doh3-first.test", "doh3-second.test"]);
+    }
+
+    #[tokio::test]
+    async fn doh3_follow_outbound_uses_doh3_protocol_rule() {
+        let endpoint = encrypted_quic_test_endpoint("doh3.test", b"h3");
+        let port = endpoint.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_doh3_queries(endpoint, 1));
+        let resolver = outbound_resolver(
+            DnsConfig {
+                encrypted: vec![EncryptedUpstream::Doh3 {
+                    url: format!("h3://doh3.test:{port}/dns-query"),
+                }],
+                encrypted_configured: true,
+                follow_outbound: true,
+                skip_cert_verify: true,
+                read_etc_hosts: false,
+                static_hosts: HashMap::from([(
+                    "doh3.test".into(),
+                    vec![Ipv4Addr::LOCALHOST.into()],
+                )]),
+                ..Default::default()
+            },
+            "[Rule]\nPROTOCOL,DOH3,DIRECT\nFINAL,REJECT\n",
+            None,
+        )
+        .await;
+        let query = build_query("doh3-policy.test", 1).unwrap();
+        let addresses = resolver
+            .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+            .await
+            .unwrap();
+        assert_eq!(addresses, vec!["203.0.113.55".parse::<IpAddr>().unwrap()]);
+        let (names, _endpoint, _connection, _h3) =
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(names, ["doh3-policy.test"]);
     }
 
     #[tokio::test]
     async fn doq_uses_rfc_framing_and_reuses_one_connection() {
-        let endpoint = doq_test_endpoint();
+        let endpoint = encrypted_quic_test_endpoint("doq.test", b"doq");
         let port = endpoint.local_addr().unwrap().port();
         let server = tokio::spawn(serve_doq_queries(endpoint, 2));
         let resolver = DnsResolver::new(DnsConfig {
@@ -3475,7 +3964,7 @@ mod tests {
 
     #[tokio::test]
     async fn doq_rejects_an_untrusted_certificate() {
-        let endpoint = doq_test_endpoint();
+        let endpoint = encrypted_quic_test_endpoint("doq.test", b"doq");
         let port = endpoint.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let incoming = endpoint.accept().await.unwrap();
@@ -3506,7 +3995,7 @@ mod tests {
 
     #[tokio::test]
     async fn doq_follow_outbound_uses_doq_protocol_rule() {
-        let endpoint = doq_test_endpoint();
+        let endpoint = encrypted_quic_test_endpoint("doq.test", b"doq");
         let port = endpoint.local_addr().unwrap().port();
         let server = tokio::spawn(serve_doq_queries(endpoint, 1));
         let resolver = outbound_resolver(
@@ -3597,13 +4086,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_only_encrypted_config_never_leaks_to_plain_dns() {
+    async fn invalid_only_encrypted_config_never_leaks_to_plain_dns() {
         let plain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let plain_address = plain.local_addr().unwrap();
         let profile = parse_str(
             &format!(
                 "[General]\ndns-server = {plain_address}\n\
-                 encrypted-dns-server = quic://dns.example/dns-query, h3://dns.example/dns-query\n"
+                 encrypted-dns-server = quic://dns.example/dns-query, h3://dns.example/dns-query#fragment\n"
             ),
             &ParseOptions {
                 expand_includes: false,
@@ -3641,7 +4130,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(100), plain.recv_from(&mut packet))
                 .await
                 .is_err(),
-            "unsupported encrypted transport leaked the target query to plain DNS"
+            "invalid encrypted endpoint leaked the target query to plain DNS"
         );
     }
 

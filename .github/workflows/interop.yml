@@ -532,7 +532,7 @@ jobs:
           retention-days: 7
 
   encrypted-dns:
-    name: DNS-over-QUIC reference server
+    name: DoQ/DoH3 reference server
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -557,6 +557,12 @@ jobs:
         run: >-
           cargo test --features interop-dns --test interop_dns
           doq_reference_server_interoperates
+          -- --ignored --exact --nocapture
+
+      - name: Run DNS-over-HTTP/3 reference suite
+        run: >-
+          cargo test --features interop-dns --test interop_dns
+          doh3_reference_server_interoperates
           -- --ignored --exact --nocapture
 
       - name: Remove leaked interop resources

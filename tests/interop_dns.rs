@@ -11,8 +11,64 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 
 const DOQ_PORT: u16 = 8853;
-const ANSWER_NAME: &str = "doq-answer.example.test";
+const DOH3_PORT: u16 = 8443;
+const ANSWER_NAME: &str = "encrypted-dns-answer.example.test";
 const ANSWER_ADDRESS: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 77);
+
+#[derive(Clone, Copy)]
+enum EncryptedDnsTransport {
+    Doh3,
+    Doq,
+}
+
+impl EncryptedDnsTransport {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Doh3 => "doh3",
+            Self::Doq => "doq",
+        }
+    }
+
+    fn port(self) -> u16 {
+        match self {
+            Self::Doh3 => DOH3_PORT,
+            Self::Doq => DOQ_PORT,
+        }
+    }
+
+    fn endpoint(self, host_port: u16) -> String {
+        match self {
+            Self::Doh3 => format!("h3://127.0.0.1:{host_port}/dns-query"),
+            Self::Doq => format!("quic://127.0.0.1:{host_port}"),
+        }
+    }
+
+    fn server_command(self, origin_port: u16) -> Vec<String> {
+        let mut command = vec![
+            "-l".into(),
+            "0.0.0.0".into(),
+            match self {
+                Self::Doh3 => "--https-port".into(),
+                Self::Doq => "--quic-port".into(),
+            },
+            self.port().to_string(),
+        ];
+        if matches!(self, Self::Doh3) {
+            command.push("--http3".into());
+        }
+        command.extend([
+            "--tls-crt".into(),
+            "/config/server.crt".into(),
+            "--tls-key".into(),
+            "/config/server.key".into(),
+            "-u".into(),
+            format!("origin.example.test:{origin_port}"),
+            "-p".into(),
+            "0".into(),
+        ]);
+        command
+    }
+}
 
 struct TestFiles {
     directory: PathBuf,
@@ -24,7 +80,7 @@ struct TestFiles {
 impl TestFiles {
     fn new() -> Self {
         let directory = std::env::temp_dir().join(format!(
-            "spike-interop-doq-{}-{}",
+            "spike-interop-encrypted-dns-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -36,7 +92,8 @@ impl TestFiles {
         let key = directory.join("server.key");
         let profile = directory.join("spike.conf");
         let certified =
-            rcgen::generate_simple_self_signed(vec!["doq-reference.example.test".into()]).unwrap();
+            rcgen::generate_simple_self_signed(vec!["encrypted-dns-reference.example.test".into()])
+                .unwrap();
         std::fs::write(&certificate, certified.cert.pem()).unwrap();
         std::fs::write(&key, certified.signing_key.serialize_pem()).unwrap();
         Self {
@@ -47,7 +104,7 @@ impl TestFiles {
         }
     }
 
-    fn write_profile(&self, doq_port: u16, dns_port: u16) {
+    fn write_profile(&self, endpoint: &str, dns_port: u16) {
         std::fs::write(
             &self.profile,
             format!(
@@ -55,7 +112,7 @@ impl TestFiles {
                  loglevel = info\n\
                  mixed-port = 0\n\
                  hijack-dns = 127.0.0.1:{dns_port}\n\
-                 encrypted-dns-server = quic://127.0.0.1:{doq_port}\n\
+                 encrypted-dns-server = {endpoint}\n\
                  encrypted-dns-skip-cert-verification = true\n\
                  read-etc-hosts = false\n\
                  always-real-ip = {ANSWER_NAME}\n\
@@ -96,11 +153,11 @@ impl SpikeProcess {
                 return process;
             }
             if let Some(status) = process.child.try_wait().unwrap() {
-                panic!("Spike exited before DoQ DNS listener startup: {status}");
+                panic!("Spike exited before encrypted-DNS listener startup: {status}");
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("Spike DoQ DNS listener did not start");
+        panic!("Spike encrypted-DNS listener did not start");
     }
 }
 
@@ -114,6 +171,16 @@ impl Drop for SpikeProcess {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker; run only in the dedicated encrypted-DNS interop job"]
 async fn doq_reference_server_interoperates() {
+    reference_server_interoperates(EncryptedDnsTransport::Doq).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker; run only in the dedicated encrypted-DNS interop job"]
+async fn doh3_reference_server_interoperates() {
+    reference_server_interoperates(EncryptedDnsTransport::Doh3).await;
+}
+
+async fn reference_server_interoperates(transport: EncryptedDnsTransport) {
     let origin = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
     let origin_port = origin.local_addr().unwrap().port();
     let origin_task = tokio::spawn(async move {
@@ -127,34 +194,21 @@ async fn doq_reference_server_interoperates() {
     let files = TestFiles::new();
     let service = DockerService::start(
         DockerServiceSpec::new(
-            "doq-reference",
+            format!("{}-reference", transport.label()),
             interop::reference_image("dnsproxy").unwrap(),
         )
-        .publish(PublishedPort::udp(DOQ_PORT))
+        .publish(PublishedPort::udp(transport.port()))
         .extra_host("origin.example.test", "host-gateway")
         .mount_read_only(&files.certificate, "/config/server.crt")
         .mount_read_only(&files.key, "/config/server.key")
-        .command([
-            "-l".to_string(),
-            "0.0.0.0".to_string(),
-            "--quic-port".to_string(),
-            DOQ_PORT.to_string(),
-            "--tls-crt".to_string(),
-            "/config/server.crt".to_string(),
-            "--tls-key".to_string(),
-            "/config/server.key".to_string(),
-            "-u".to_string(),
-            format!("origin.example.test:{origin_port}"),
-            "-p".to_string(),
-            "0".to_string(),
-        ]),
+        .command(transport.server_command(origin_port)),
     )
     .unwrap();
-    let doq_address = service
-        .wait_for_udp(DOQ_PORT, Duration::from_secs(30))
+    let encrypted_address = service
+        .wait_for_udp(transport.port(), Duration::from_secs(30))
         .unwrap();
 
-    files.write_profile(doq_address.port(), dns_port);
+    files.write_profile(&transport.endpoint(encrypted_address.port()), dns_port);
     let dns_address = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_port));
     let _spike = SpikeProcess::start(&files.profile, dns_address).await;
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -166,7 +220,7 @@ async fn doq_reference_server_interoperates() {
     let (length, peer) =
         tokio::time::timeout(Duration::from_secs(10), client.recv_from(&mut response))
             .await
-            .expect("Spike did not return the DoQ answer")
+            .unwrap_or_else(|_| panic!("Spike did not return the {} answer", transport.label()))
             .unwrap();
     assert_eq!(peer, dns_address);
     assert_eq!(&response[length - 4..length], &ANSWER_ADDRESS.octets());
