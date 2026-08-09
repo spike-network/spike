@@ -691,6 +691,20 @@ fn validate_one_proxy(
         }
     }
 
+    if schema.name == "hysteria2" {
+        let has_parameter = |name: &str| {
+            parsed
+                .params
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(name))
+        };
+        if has_parameter("salamander-password") && has_parameter("gecko-password") {
+            diags.push(err(format!(
+                "proxy `{name}` (hysteria2): `salamander-password` and `gecko-password` are mutually exclusive"
+            )));
+        }
+    }
+
     // Surge permits an omitted password only for the plaintext `none`
     // method. All encrypted Shadowsocks methods still require it.
     if schema.name == "ss" {
@@ -1059,6 +1073,33 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
                 "expected credential diagnostic for {invalid}: {diags:?}"
             );
         }
+    }
+
+    #[test]
+    fn validate_hysteria2_obfuscation_is_mutually_exclusive() {
+        let profile = parse_str(
+            "[Proxy]\n\
+Plain = hysteria2, 192.0.2.1, 443, password=mock-pass\n\
+Salamander = hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-secret\n\
+Gecko = hysteria2, 192.0.2.1, 443, password=mock-pass, gecko-password=mock-secret\n\
+Both = hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-secret, gecko-password=mock-secret\n\
+[Rule]\nFINAL,Plain\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let diags = validate_proxies(&profile, false, true);
+        for valid in ["Plain", "Salamander", "Gecko"] {
+            assert!(
+                !diags.iter().any(|diag| diag.message.contains(valid)),
+                "{valid} should remain valid: {diags:?}"
+            );
+        }
+        assert!(
+            diags.iter().any(|diag| {
+                diag.message.contains("Both") && diag.message.contains("mutually exclusive")
+            }),
+            "expected mixed-obfuscation diagnostic: {diags:?}"
+        );
     }
 
     #[test]

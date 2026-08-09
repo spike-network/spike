@@ -1153,6 +1153,11 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
         "hysteria2" => {
             let password = param_str(p, "password")
                 .ok_or_else(|| anyhow::anyhow!("hysteria2 missing password"))?;
+            let salamander = param_str(p, "salamander-password");
+            let gecko = param_str(p, "gecko-password");
+            if salamander.is_some() && gecko.is_some() {
+                bail!("hysteria2 salamander-password and gecko-password are mutually exclusive");
+            }
             let hopping_interval = param_str(p, "port-hopping-interval");
             let port_hopping = param_str(p, "port-hopping")
                 .map(|value| {
@@ -1175,8 +1180,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 alpn: tls_alpn(p),
                 server_cert_verify_name: param_str(p, "server-cert-verify-name"),
                 port_hopping,
-                salamander: param_str(p, "salamander-password"),
-                gecko: param_str(p, "gecko-password"),
+                salamander,
+                gecko,
                 download_bandwidth: param_str(p, "download-bandwidth"),
                 upload_bandwidth: param_str(p, "upload-bandwidth"),
             })
@@ -1529,6 +1534,14 @@ mod tests {
             }
             _ => panic!("expected hysteria2"),
         }
+        let error = outbound_from_proxy_body(
+            "hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-secret, gecko-password=mock-secret",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("mutually exclusive"),
+            "{error:#}"
+        );
     }
 
     #[test]
