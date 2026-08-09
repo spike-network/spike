@@ -3,7 +3,7 @@
 //! The brotli payloads under `src/embedded/ui/` are generated artifacts and
 //! never committed: this script rebuilds them from `ui/` whenever the SPA
 //! sources change (fingerprint mismatch) or the payloads are missing. Node
-//! (>= 22) is required on the build machine for the vite step; the brotli
+//! (>= 26) is required on the build machine for the vite step; the brotli
 //! compression itself runs in-process.
 //!
 //! The fingerprint is a content hash of the `ui/` sources, so touching any
@@ -114,6 +114,6 @@ fn run(dir: &Path, program: &str, args: &[&str]) {
         .args(args)
         .current_dir(dir)
         .status()
-        .unwrap_or_else(|e| panic!("failed to run {program}: {e} (Node >= 22 required)"));
+        .unwrap_or_else(|e| panic!("failed to run {program}: {e} (Node >= 26 required)"));
     assert!(status.success(), "{program} exited with {status}");
 }

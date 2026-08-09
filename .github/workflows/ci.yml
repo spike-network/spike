@@ -29,7 +29,7 @@ jobs:
       - name: Set up Node.js for the embedded web dashboard
         uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Check formatting
         run: cargo fmt --all -- --check
