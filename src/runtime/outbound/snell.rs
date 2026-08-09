@@ -37,11 +37,15 @@ const MAX_PAYLOAD: usize = 0x3FFF;
 const CMD_CONNECT: u8 = 1;
 const CMD_CONNECT_V2: u8 = 5;
 const CMD_UDP: u8 = 6;
+const QUIC_PROXY_FRAME_TYPE: u8 = 4;
+const QUIC_PROXY_REQUEST_VERSION: u8 = 1;
+const QUIC_PROXY_REQUEST_COMMAND: u8 = 1;
 const RESP_TUNNEL: u8 = 0;
 const RESP_PONG: u8 = 1;
 const RESP_ERROR: u8 = 2;
 const INITIAL_PAD_MIN: usize = 0x100;
 const INITIAL_PAD_SPAN: usize = 0x100;
+const MAX_UDP_PAYLOAD: usize = 65_507;
 
 #[derive(Debug)]
 pub(crate) enum ReplyError {
@@ -97,6 +101,66 @@ fn snell_kdf32(psk: &[u8], salt: &[u8]) -> Result<[u8; 32]> {
 
 fn aead(key: &[u8; 16]) -> Result<Aes128Gcm> {
     Aes128Gcm::new_from_slice(key).map_err(|e| anyhow::anyhow!("aes-gcm: {e}"))
+}
+
+/// Wrap the first QUIC Initial of one Snell v5 QUIC Proxy Mode flow.
+///
+/// The server associates the client's UDP source address with `host:port`
+/// after opening this envelope. Later datagrams on the same socket are sent
+/// as raw QUIC packets, so callers must create one socket per destination.
+pub(crate) fn encode_quic_proxy_envelope(
+    psk: &[u8],
+    host: &str,
+    port: u16,
+    inner_quic: &[u8],
+) -> Result<Vec<u8>> {
+    if host.is_empty() || host.len() > u8::MAX as usize {
+        bail!("snell QUIC proxy target host length must be 1..=255 bytes");
+    }
+    if inner_quic.is_empty() {
+        bail!("snell QUIC proxy Initial packet is empty");
+    }
+
+    let mut request = Vec::with_capacity(6 + host.len() + inner_quic.len());
+    request.extend_from_slice(&[
+        QUIC_PROXY_REQUEST_VERSION,
+        QUIC_PROXY_REQUEST_COMMAND,
+        0, // client ID length
+        host.len() as u8,
+    ]);
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&port.to_be_bytes());
+    request.extend_from_slice(inner_quic);
+    let request_len = u16::try_from(request.len())
+        .context("snell QUIC proxy envelope payload exceeds 65535 bytes")?;
+
+    let mut salt = [0u8; SALT_SIZE];
+    rand::rng().fill_bytes(&mut salt);
+    let cipher = aead(&snell_kdf(psk, &salt)?)?;
+
+    let mut header = [0u8; HEADER_PLAIN];
+    header[0] = QUIC_PROXY_FRAME_TYPE;
+    header[5..7].copy_from_slice(&request_len.to_be_bytes());
+    let nonce0 = [0u8; NONCE_SIZE];
+    let encrypted_header = cipher
+        .encrypt((&nonce0).into(), header.as_ref())
+        .map_err(|error| anyhow::anyhow!("snell QUIC proxy seal header: {error}"))?;
+    let mut nonce1 = nonce0;
+    incr_nonce(&mut nonce1);
+    let encrypted_request = cipher
+        .encrypt((&nonce1).into(), request.as_ref())
+        .map_err(|error| anyhow::anyhow!("snell QUIC proxy seal payload: {error}"))?;
+
+    let envelope_len = SALT_SIZE + encrypted_header.len() + encrypted_request.len();
+    if envelope_len > MAX_UDP_PAYLOAD {
+        bail!("snell QUIC proxy envelope exceeds maximum UDP payload");
+    }
+
+    let mut envelope = Vec::with_capacity(envelope_len);
+    envelope.extend_from_slice(&salt);
+    envelope.extend_from_slice(&encrypted_header);
+    envelope.extend_from_slice(&encrypted_request);
+    Ok(envelope)
 }
 
 fn incr_nonce(n: &mut [u8; NONCE_SIZE]) {
@@ -1014,6 +1078,47 @@ mod tests {
         incr_nonce(&mut n);
         assert_eq!(n[0], 0);
         assert_eq!(n[1], 1);
+    }
+
+    #[test]
+    fn quic_proxy_envelope_contains_target_and_initial() {
+        let psk = b"mock-secret";
+        let inner = [0xc0, 0, 0, 0, 1, 0xaa, 0xbb];
+        let envelope = encode_quic_proxy_envelope(psk, "origin.example.test", 443, &inner).unwrap();
+        let salt: [u8; SALT_SIZE] = envelope[..SALT_SIZE].try_into().unwrap();
+        let cipher = aead(&snell_kdf(psk, &salt).unwrap()).unwrap();
+
+        let header_start = SALT_SIZE;
+        let header_end = header_start + HEADER_CIPHER;
+        let nonce0 = [0u8; NONCE_SIZE];
+        let header = cipher
+            .decrypt((&nonce0).into(), &envelope[header_start..header_end])
+            .unwrap();
+        assert_eq!(header[0], QUIC_PROXY_FRAME_TYPE);
+        assert_eq!(&header[3..5], &[0, 0]);
+
+        let mut nonce1 = nonce0;
+        incr_nonce(&mut nonce1);
+        let request = cipher
+            .decrypt((&nonce1).into(), &envelope[header_end..])
+            .unwrap();
+        assert_eq!(
+            u16::from_be_bytes(header[5..7].try_into().unwrap()) as usize,
+            request.len()
+        );
+        assert_eq!(&request[..4], &[1, 1, 0, 19]);
+        assert_eq!(&request[4..23], b"origin.example.test");
+        assert_eq!(&request[23..25], &443u16.to_be_bytes());
+        assert_eq!(&request[25..], &inner);
+    }
+
+    #[test]
+    fn quic_proxy_envelope_rejects_unrepresentable_inputs() {
+        assert!(encode_quic_proxy_envelope(b"mock-secret", "", 443, b"x").is_err());
+        assert!(encode_quic_proxy_envelope(b"mock-secret", &"a".repeat(256), 443, b"x").is_err());
+        assert!(
+            encode_quic_proxy_envelope(b"mock-secret", "origin.example.test", 443, b"").is_err()
+        );
     }
 
     fn server_reply_frame(psk: &[u8], payload: &[u8]) -> Vec<u8> {

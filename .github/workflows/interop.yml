@@ -125,7 +125,7 @@ jobs:
           retention-days: 7
 
   snell:
-    name: Snell v1-v5 TCP/UDP/chain/udp-port/obfs/auth
+    name: Snell v1-v5 TCP/UDP/QPM/chain/udp-port/obfs/auth
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

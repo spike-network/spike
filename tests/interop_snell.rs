@@ -24,6 +24,7 @@ const SNELL_V4_OBFS_PORT: u16 = 8390;
 const SNELL_V5_OBFS_PORT: u16 = 8391;
 const SNELL_V4_TCP_ONLY_PORT: u16 = 8392;
 const SNELL_V4_UDP_OVERRIDE_PORT: u16 = 8393;
+const SNELL_V5_QUIC_PROXY_PORT: u16 = 8394;
 const HTTP_RELAY_PORT: u16 = 8080;
 
 #[derive(Clone, Copy)]
@@ -39,6 +40,7 @@ enum SnellCase {
     V5HttpObfs,
     V4UdpPort(u16),
     V4Underlying(u16),
+    V5QuicProxy,
     WrongPsk,
 }
 
@@ -209,6 +211,29 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     }
     let host_echo_address = snell.host_entry_address(HOST_ECHO_NAME).unwrap();
 
+    let qpm = DockerService::start(
+        DockerServiceSpec::new(
+            "snell-quic-proxy",
+            interop::reference_image("opensnell-server").unwrap(),
+        )
+        .network(&network)
+        .extra_host(HOST_ECHO_NAME, "host-gateway")
+        .publish(PublishedPort::udp(SNELL_V5_QUIC_PROXY_PORT))
+        .environment(
+            "SNELL_LISTEN",
+            format!("0.0.0.0:{SNELL_V5_QUIC_PROXY_PORT}"),
+        )
+        .environment("SNELL_PSK", PASSWORD)
+        .environment("SNELL_UDP", "false")
+        .environment("SNELL_QUIC", "true")
+        .environment("SNELL_IPV6", "false"),
+    )
+    .unwrap();
+    let qpm_address = qpm
+        .wait_for_udp(SNELL_V5_QUIC_PROXY_PORT, Duration::from_secs(30))
+        .unwrap();
+    let qpm_echo_address = qpm.host_entry_address(HOST_ECHO_NAME).unwrap();
+
     let relay = DockerService::start(
         DockerServiceSpec::new(
             "snell-http-relay",
@@ -284,6 +309,15 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     )
     .await;
 
+    let spike = SpikeProcess::start(qpm_address.port(), SnellCase::V5QuicProxy).await;
+    assert_quic_proxy_round_trip(
+        spike.socks_port,
+        qpm_echo_address,
+        udp_echo.port,
+        "Snell v5 QUIC Proxy Mode",
+    )
+    .await;
+
     let server_port = snell.host_port(PublishedPort::tcp(SNELL_V4_PORT)).unwrap();
     let spike = SpikeProcess::start(server_port, SnellCase::WrongPsk).await;
     assert_proxy_failure(spike.http_port, "Snell wrong PSK").await;
@@ -297,6 +331,12 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     assert!(
         relay_log.contains("gogost/gost:3.2.6@sha256:"),
         "{relay_log}"
+    );
+    let qpm_log = std::fs::read_to_string(qpm.stop().unwrap()).unwrap();
+    assert!(
+        qpm_log.contains("snell quic flow")
+            && qpm_log.contains("ghcr.io/missuo/opensnell-server:1.0.3@sha256:"),
+        "{qpm_log}"
     );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     let origin_requests = origin_log.matches("GET / HTTP/1.1").count();
@@ -363,6 +403,9 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
              Reference = snell, {SNELL_HOST}, {server_port}, psk={PASSWORD}, version=4, \
              underlying-proxy=Relay"
         ),
+        SnellCase::V5QuicProxy => {
+            format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=5")
+        }
         SnellCase::WrongPsk => {
             format!("Reference = snell, 127.0.0.1, {server_port}, psk=wrong-password, version=4")
         }
@@ -475,6 +518,38 @@ async fn assert_udp_round_trip(
     echo_port: u16,
     case: &str,
 ) {
+    let payload = format!("spike-udp-{case}").into_bytes();
+    assert_socks5_udp_payloads_round_trip(spike_port, echo_host, echo_port, case, vec![payload])
+        .await;
+}
+
+async fn assert_quic_proxy_round_trip(
+    spike_port: u16,
+    echo_host: std::net::IpAddr,
+    echo_port: u16,
+    case: &str,
+) {
+    let mut payload = vec![0u8; 1200];
+    payload[..5].copy_from_slice(&[0xc0, 0, 0, 0, 1]);
+    payload[5..29].copy_from_slice(b"spike-quic-proxy-initial");
+    let subsequent = b"\x40spike-quic-proxy-short-header".to_vec();
+    assert_socks5_udp_payloads_round_trip(
+        spike_port,
+        echo_host,
+        echo_port,
+        case,
+        vec![payload, subsequent],
+    )
+    .await;
+}
+
+async fn assert_socks5_udp_payloads_round_trip(
+    spike_port: u16,
+    echo_host: std::net::IpAddr,
+    echo_port: u16,
+    case: &str,
+    payloads: Vec<Vec<u8>>,
+) {
     let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
@@ -490,36 +565,38 @@ async fn assert_udp_round_trip(
     control.write_all(&associate).await.unwrap();
     let relay_port = read_socks5_reply_port(&mut control, case).await;
 
-    let payload = format!("spike-udp-{case}").into_bytes();
-    let mut packet = vec![0x00, 0x00, 0x00];
-    match echo_host {
-        std::net::IpAddr::V4(address) => {
-            packet.push(0x01);
-            packet.extend_from_slice(&address.octets());
-        }
-        std::net::IpAddr::V6(address) => {
-            packet.push(0x04);
-            packet.extend_from_slice(&address.octets());
-        }
-    }
-    packet.extend_from_slice(&echo_port.to_be_bytes());
-    packet.extend_from_slice(&payload);
-    client
-        .send_to(&packet, (Ipv4Addr::LOCALHOST, relay_port))
-        .await
-        .unwrap();
-
     let mut response = vec![0u8; 65_535];
-    let len = tokio::time::timeout(Duration::from_secs(10), client.recv(&mut response))
-        .await
-        .unwrap_or_else(|_| panic!("{case}: UDP response timed out"))
-        .unwrap();
-    response.truncate(len);
-    assert_eq!(
-        socks5_udp_payload(&response),
-        payload,
-        "{case}: UDP payload"
-    );
+    for payload in payloads {
+        let mut packet = vec![0x00, 0x00, 0x00];
+        match echo_host {
+            std::net::IpAddr::V4(address) => {
+                packet.push(0x01);
+                packet.extend_from_slice(&address.octets());
+            }
+            std::net::IpAddr::V6(address) => {
+                packet.push(0x04);
+                packet.extend_from_slice(&address.octets());
+            }
+        }
+        packet.extend_from_slice(&echo_port.to_be_bytes());
+        packet.extend_from_slice(&payload);
+        client
+            .send_to(&packet, (Ipv4Addr::LOCALHOST, relay_port))
+            .await
+            .unwrap();
+
+        let len = tokio::time::timeout(Duration::from_secs(10), client.recv(&mut response))
+            .await
+            .unwrap_or_else(|_| panic!("{case}: UDP response timed out"))
+            .unwrap();
+        response.truncate(len);
+        assert_eq!(
+            socks5_udp_payload(&response),
+            payload,
+            "{case}: UDP payload"
+        );
+        response.resize(65_535, 0);
+    }
 }
 
 async fn read_socks5_reply_port(control: &mut TcpStream, case: &str) -> u16 {

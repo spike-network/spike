@@ -46,6 +46,11 @@
             "platform": "linux/amd64",
             "reference": "docker.io/metacubex/mihomo:v1.19.29@sha256:5e7bcc5e7a866afcc8b007ef827c9ba773f2f34b6d7311b6d39ed1751f37cfd5"
         },
+        "opensnell-server": {
+            "version": "1.0.3",
+            "platform": "linux/amd64",
+            "reference": "ghcr.io/missuo/opensnell-server:1.0.3@sha256:f06560eeb9118388120e21d0abd087fb8348928c7efb162914d42e3b45081fa3"
+        },
         "anytls": {
             "version": "0.0.13",
             "platform": "linux/amd64",

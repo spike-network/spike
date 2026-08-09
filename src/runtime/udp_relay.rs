@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{Instrument, debug, info, warn};
 
 const MAX_SESSIONS_PER_ASSOCIATE: usize = 256;
@@ -42,6 +42,7 @@ const DIRECT_ADDRESS_CACHE_POSITIVE_TTL: Duration = Duration::from_secs(60);
 const DIRECT_ADDRESS_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const MAX_DIRECT_ADDRESS_CACHE_ENTRIES: usize = 512;
 const MAX_DIRECT_ADDRESSES_PER_DESTINATION: usize = 32;
+const MAX_SNELL_QPM_FLOWS_PER_SESSION: usize = 256;
 const UDP_SESSION_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2656,6 +2657,247 @@ async fn session_snell(
     version: u8,
     transport: Option<AnyStream>,
     opts: DialOptions,
+    rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    if version == 5 && transport.is_none() {
+        return session_snell_v5_auto_quic_proxy(
+            reply_sink,
+            server,
+            sport,
+            psk,
+            opts,
+            rx,
+            idle_timeout,
+        )
+        .await;
+    }
+    session_snell_udp_over_tcp(
+        reply_sink,
+        server,
+        sport,
+        psk,
+        version,
+        transport,
+        opts,
+        rx,
+        idle_timeout,
+    )
+    .await
+}
+
+#[derive(Clone)]
+enum SnellV5DestinationMode {
+    QuicProxy(mpsc::Sender<Vec<u8>>),
+    UdpOverTcp,
+}
+
+/// Snell v5 chooses QUIC Proxy Mode when a destination's first datagram is a
+/// QUIC Initial. One native UDP socket is required per destination because the
+/// server keys its target mapping by the client's UDP source address. Other
+/// traffic continues to share one lazily opened UDP-over-TCP tunnel.
+#[allow(clippy::too_many_arguments)]
+async fn session_snell_v5_auto_quic_proxy(
+    reply_sink: UdpReplySink,
+    server: &str,
+    sport: u16,
+    psk: &str,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    let mut destinations = HashMap::<(String, u16), SnellV5DestinationMode>::new();
+    let mut quic_proxy_flow_count = 0usize;
+    let mut udp_over_tcp = None::<mpsc::Sender<UdpSessionPacket>>;
+    let mut transports = JoinSet::<Result<()>>::new();
+    let (transport_reply_tx, mut transport_reply_rx) = mpsc::channel(256);
+
+    loop {
+        tokio::select! {
+            message = rx.recv() => {
+                let Some((host, port, payload)) = message else { break; };
+                let key = (host.clone(), port);
+                match destinations.get(&key).cloned() {
+                    Some(SnellV5DestinationMode::QuicProxy(sender)) => {
+                        sender
+                            .send(payload)
+                            .await
+                            .map_err(|_| anyhow::anyhow!("snell v5 QUIC proxy flow closed"))?;
+                    }
+                    Some(SnellV5DestinationMode::UdpOverTcp) => {
+                        let sender = udp_over_tcp
+                            .as_ref()
+                            .context("snell v5 UDP-over-TCP transport is unavailable")?;
+                        sender
+                            .send((host, port, payload))
+                            .await
+                            .map_err(|_| anyhow::anyhow!("snell v5 UDP-over-TCP flow closed"))?;
+                    }
+                    None if is_quic_initial(&payload) => {
+                        if quic_proxy_flow_count >= MAX_SNELL_QPM_FLOWS_PER_SESSION {
+                            bail!(
+                                "Snell v5 QUIC proxy flow limit ({MAX_SNELL_QPM_FLOWS_PER_SESSION}) reached"
+                            );
+                        }
+                        let (sender, flow_rx) = mpsc::channel(256);
+                        transports.spawn(snell_v5_quic_proxy_flow(
+                            server.to_string(),
+                            sport,
+                            psk.to_string(),
+                            host.clone(),
+                            port,
+                            payload,
+                            flow_rx,
+                            transport_reply_tx.clone(),
+                            opts,
+                        ));
+                        destinations.insert(key, SnellV5DestinationMode::QuicProxy(sender));
+                        quic_proxy_flow_count += 1;
+                    }
+                    None => {
+                        let sender = if let Some(sender) = udp_over_tcp.as_ref() {
+                            sender.clone()
+                        } else {
+                            let (sender, transport_rx) = mpsc::channel(256);
+                            let server = server.to_string();
+                            let psk = psk.to_string();
+                            let transport_replies = transport_reply_tx.clone();
+                            transports.spawn(async move {
+                                session_snell_udp_over_tcp(
+                                    UdpReplySink::Channel(transport_replies),
+                                    &server,
+                                    sport,
+                                    &psk,
+                                    5,
+                                    None,
+                                    opts,
+                                    transport_rx,
+                                    idle_timeout,
+                                )
+                                .await
+                            });
+                            udp_over_tcp = Some(sender.clone());
+                            sender
+                        };
+                        destinations.insert(key, SnellV5DestinationMode::UdpOverTcp);
+                        sender
+                            .send((host, port, payload))
+                            .await
+                            .map_err(|_| anyhow::anyhow!("snell v5 UDP-over-TCP flow closed"))?;
+                    }
+                }
+            }
+            reply = transport_reply_rx.recv() => {
+                let Some((host, port, payload)) = reply else {
+                    bail!("snell v5 UDP transports stopped unexpectedly");
+                };
+                reply_sink.send(&host, port, &payload).await?;
+            }
+            completed = transports.join_next(), if !transports.is_empty() => {
+                match completed {
+                    Some(Ok(Ok(()))) => bail!("snell v5 UDP transport stopped unexpectedly"),
+                    Some(Ok(Err(error))) => return Err(error),
+                    Some(Err(error)) => bail!("snell v5 UDP transport task failed: {error}"),
+                    None => bail!("snell v5 UDP transports stopped unexpectedly"),
+                }
+            }
+            _ = tokio::time::sleep(idle_timeout) => {
+                if rx.is_empty() { break; }
+            }
+        }
+    }
+    transports.abort_all();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn snell_v5_quic_proxy_flow(
+    server: String,
+    sport: u16,
+    psk: String,
+    host: String,
+    port: u16,
+    first_payload: Vec<u8>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<UdpSessionPacket>,
+    opts: DialOptions,
+) -> Result<()> {
+    let destination = crate::runtime::outbound::resolve_addresses(&server, sport, opts)
+        .await?
+        .into_iter()
+        .next()
+        .with_context(|| format!("no usable Snell QUIC proxy address for {server}:{sport}"))?;
+    let bind_address = if destination.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind_address)
+        .await
+        .context("bind Snell QUIC proxy socket")?;
+    socket
+        .connect(destination)
+        .await
+        .with_context(|| format!("connect Snell QUIC proxy {destination}"))?;
+    let envelope = crate::runtime::outbound::snell::encode_quic_proxy_envelope(
+        psk.as_bytes(),
+        &host,
+        port,
+        &first_payload,
+    )?;
+    socket
+        .send(&envelope)
+        .await
+        .context("send Snell QUIC proxy envelope")?;
+
+    let mut buffer = vec![0u8; 65_535];
+    loop {
+        tokio::select! {
+            message = rx.recv() => {
+                let Some(payload) = message else { break; };
+                socket
+                    .send(&payload)
+                    .await
+                    .context("send Snell QUIC proxy datagram")?;
+            }
+            received = socket.recv(&mut buffer) => {
+                let length = received.context("receive Snell QUIC proxy datagram")?;
+                replies
+                    .send((host.clone(), port, buffer[..length].to_vec()))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("snell QUIC proxy reply channel closed"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_quic_initial(packet: &[u8]) -> bool {
+    if packet.len() < 5 || packet[0] & 0xc0 != 0xc0 {
+        return false;
+    }
+    let version = u32::from_be_bytes(packet[1..5].try_into().unwrap());
+    if version == 0 {
+        return false;
+    }
+    let long_packet_type = (packet[0] >> 4) & 0x03;
+    const QUIC_V2: u32 = 0x6b33_43cf;
+    if version == QUIC_V2 {
+        long_packet_type == 1
+    } else {
+        long_packet_type == 0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session_snell_udp_over_tcp(
+    reply_sink: UdpReplySink,
+    server: &str,
+    sport: u16,
+    psk: &str,
+    version: u8,
+    transport: Option<AnyStream>,
+    opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
@@ -3100,6 +3342,25 @@ mod tests {
     use crate::profile::{ParseOptions, parse_str};
     use crate::runtime::policy::PolicyTable;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn quic_initial_detection_handles_v1_and_v2_packet_types() {
+        let mut v1 = vec![0xc0, 0, 0, 0, 1];
+        v1.resize(1200, 0);
+        assert!(is_quic_initial(&v1));
+
+        let mut v2 = vec![0xd0];
+        v2.extend_from_slice(&0x6b33_43cf_u32.to_be_bytes());
+        v2.resize(1200, 0);
+        assert!(is_quic_initial(&v2));
+
+        v1[0] = 0xe0; // v1 Handshake
+        assert!(!is_quic_initial(&v1));
+        v2[0] = 0xc0; // v2 Retry
+        assert!(!is_quic_initial(&v2));
+        assert!(!is_quic_initial(&[0xc0, 0, 0, 0, 0]));
+        assert!(!is_quic_initial(&[0x40, 0, 0, 0, 1]));
+    }
 
     #[test]
     fn ss_none_udp_is_plaintext_addr_payload() {
