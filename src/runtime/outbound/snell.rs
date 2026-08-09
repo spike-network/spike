@@ -806,6 +806,18 @@ impl SnellConn {
         })
     }
 
+    pub fn new_for_udp(raw: AnyStream, psk: &[u8]) -> Result<Self> {
+        Self::new(raw, psk)
+    }
+
+    pub async fn write_udp_header(&mut self) -> Result<()> {
+        self.writer
+            .as_mut()
+            .context("snell writer unavailable")?
+            .write_all_framed(&[0x01, CMD_UDP, 0x00])
+            .await
+    }
+
     async fn write_connect_header(&mut self, host: &str, port: u16, reuse: bool) -> Result<()> {
         if host.len() > 255 {
             bail!("snell host too long");

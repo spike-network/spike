@@ -2636,7 +2636,7 @@ async fn session_snell(
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    use crate::runtime::outbound::snell::{SnellLegacyConn, dial_snell_over};
+    use crate::runtime::outbound::snell::{SnellConn, SnellLegacyConn};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let stream = match transport {
@@ -2648,23 +2648,17 @@ async fn session_snell(
             AnyStream::new(tcp)
         }
     };
-    // Open the Snell stream (SS AEAD-2017 for v3, v4 framing for v4/v5).
-    let mut snell_stream: AnyStream = if version >= 4 {
-        dial_snell_over(stream, psk, version, false, "0.0.0.0", 0).await?
+    // The UDP command must be the first encrypted payload. Sending a CONNECT
+    // first makes the reference server enter TCP tunnel mode permanently.
+    let snell_stream: AnyStream = if version >= 4 {
+        let mut conn = SnellConn::new_for_udp(stream, psk.as_bytes())?;
+        conn.write_udp_header().await?;
+        AnyStream::new(conn)
     } else {
         let mut conn = SnellLegacyConn::new_for_udp(stream, psk.as_bytes(), version)?;
         conn.write_udp_header().await?;
         AnyStream::new(conn)
     };
-    if version >= 4 {
-        // v4/v5: dial_snell_over wrote a CONNECT header; for UDP we must
-        // instead send the UDP command header. The v4 framing pads the first
-        // frame, so we send the UDP command as the first payload write.
-        snell_stream
-            .write_all(&[0x01, 0x06, 0x00])
-            .await
-            .context("snell udp command")?;
-    }
 
     let (mut rd, mut wr) = tokio::io::split(snell_stream);
     let mut buf = vec![0u8; 65535];

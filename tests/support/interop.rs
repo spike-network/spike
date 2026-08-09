@@ -404,6 +404,26 @@ impl DockerService {
         Ok(service)
     }
 
+    pub fn host_entry_address(&self, hostname: &str) -> Result<IpAddr> {
+        ensure!(!hostname.trim().is_empty(), "host entry name is empty");
+        let output = docker_output(["exec", self.container_id.as_str(), "cat", "/etc/hosts"])?;
+        ensure_command_success("docker exec cat /etc/hosts", &output)?;
+        let hosts = String::from_utf8_lossy(&output.stdout);
+        hosts
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let address = fields.next()?;
+                fields
+                    .any(|candidate| candidate == hostname)
+                    .then_some(address)
+            })
+            .next()
+            .with_context(|| format!("container host entry `{hostname}` is missing"))?
+            .parse()
+            .with_context(|| format!("container host entry `{hostname}` is not an IP address"))
+    }
+
     pub fn container_id(&self) -> &str {
         &self.container_id
     }
