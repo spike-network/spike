@@ -1046,6 +1046,10 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 })
                 .transpose()?;
             let user_key = param_str(p, "user-key").unwrap_or_default();
+            let mode_value = param_str(p, "mode");
+            if version != 6 && mode_value.is_some() {
+                bail!("Snell mode is only supported by v6, not version {version}");
+            }
             match version {
                 1..=3 => {
                     // v1: chacha20-poly1305; v2/v3: aes-128-gcm (SS AEAD-2017
@@ -1097,7 +1101,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     })
                 }
                 6 => {
-                    let mode_value = param_str(p, "mode").unwrap_or_else(|| "default".to_string());
+                    let mode_value = mode_value.unwrap_or_else(|| "default".to_string());
                     let mode = crate::runtime::outbound::snellv6::Mode::parse(&mode_value)
                         .ok_or_else(|| {
                             anyhow::anyhow!(
@@ -1618,6 +1622,14 @@ mod tests {
             (
                 "snell, 1.2.3.4, 11280, psk=secret, version=6, mode=bogus",
                 "must be `default`, `unshaped` or `unsafe-raw`",
+            ),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, mode=unshaped",
+                "only supported by v6",
+            ),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, version=5, mode=unshaped",
+                "only supported by v6",
             ),
             (
                 "snell, 1.2.3.4, 11280, psk=secret, version=4, udp-port=0",

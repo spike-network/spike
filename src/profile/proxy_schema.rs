@@ -802,14 +802,12 @@ fn validate_snell_parameters(
     // Spike supports Snell TCP v1-v6. Versions 1-3 use the legacy AEAD-2017
     // framing, v4/v5 use the shared padded framing, and v6 uses its own
     // PSK-derived profile plus `mode` transport selection.
-    let Some(version_value) = parsed
+    let version_value = parsed
         .params
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("version"))
         .map(|(_, value)| value.as_str())
-    else {
-        return;
-    };
+        .unwrap_or("1");
     let Ok(version) = version_value.parse::<u8>() else {
         diags.push(err(format!(
             "proxy `{name}` (snell): invalid version `{version_value}`"
@@ -844,6 +842,10 @@ fn validate_snell_parameters(
                 "proxy `{name}` (snell): v6 mode must be `default`, `unshaped` or `unsafe-raw`, got `{mode}`"
             )));
         }
+    } else if parameter("mode").is_some() {
+        diags.push(err(format!(
+            "proxy `{name}` (snell): `mode` is only supported by Snell v6, not version {version}"
+        )));
     } else if version >= 4
         && let Some(obfs) = parameter("obfs")
     {
@@ -1015,6 +1017,8 @@ V5Reuse = snell, 1.2.3.4, 8000, psk=secret, version=5, reuse=true\n\
 V5HttpObfs = snell, 1.2.3.4, 8000, psk=secret, version=5, obfs=http, obfs-host=cdn.example.com\n\
 V4Tls = snell, 1.2.3.4, 8000, psk=secret, version=4, obfs=tls\n\
 V4Http = snell, 1.2.3.4, 8000, psk=secret, version=4, reuse=true, obfs=http\n\
+DefaultV1Mode = snell, 1.2.3.4, 8000, psk=secret, mode=unshaped\n\
+V5Mode = snell, 1.2.3.4, 8000, psk=secret, version=5, mode=unshaped\n\
 [Rule]\nFINAL,V6\n",
             &ParseOptions {
                 expand_includes: false,
@@ -1060,5 +1064,14 @@ V4Http = snell, 1.2.3.4, 8000, psk=secret, version=4, reuse=true, obfs=http\n\
             }),
             "expected TLS obfs rejection: {diags:?}"
         );
+        for name in ["DefaultV1Mode", "V5Mode"] {
+            assert!(
+                diags.iter().any(|diag| {
+                    diag.message.contains(name)
+                        && diag.message.contains("only supported by Snell v6")
+                }),
+                "expected old-version mode rejection for {name}: {diags:?}"
+            );
+        }
     }
 }
