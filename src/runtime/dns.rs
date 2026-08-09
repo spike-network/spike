@@ -1434,7 +1434,7 @@ impl DnsResolver {
             addr.ip().to_string()
         };
         // Pool lookup stays bootstrap-free; see doh_exchange_pooled.
-        let lookup = self.route_encrypted_endpoint_unresolved(&host, addr.port(), "TCP", None)?;
+        let lookup = self.route_encrypted_endpoint_unresolved(&host, addr.port(), "DOT", None)?;
         let generation = self.policy_generation_of(&lookup.policy);
         let key = format!("dot:{addr}:{sni}");
         if let Some(OutboundDnsConn::Dot(mut tls)) =
@@ -1463,7 +1463,7 @@ impl DnsResolver {
             }
         }
         let route = self
-            .route_encrypted_endpoint(&host, addr.port(), "TCP", None)
+            .route_encrypted_endpoint(&host, addr.port(), "DOT", None)
             .await?;
         let generation = self.policy_generation_of(&route.policy);
         let stream = self
@@ -4709,7 +4709,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dot_endpoint_uses_tcp_rule_without_recursive_dns_fallback() {
+    async fn dot_endpoint_uses_dot_rule_without_recursive_dns_fallback() {
         let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let bootstrap_address = bootstrap.local_addr().unwrap();
         let bootstrap_task = tokio::spawn(serve_bootstrap_query(bootstrap, "dot.test"));
@@ -4736,7 +4736,7 @@ mod tests {
                 skip_cert_verify: true,
                 ..Default::default()
             },
-            "[Rule]\nPROTOCOL,TCP,DIRECT\nFINAL,REJECT\n",
+            "[Rule]\nPROTOCOL,DOT,DIRECT\nFINAL,REJECT\n",
             None,
         )
         .await;
