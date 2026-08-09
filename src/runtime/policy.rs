@@ -1050,7 +1050,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     })
                 }
                 _ => {
-                    bail!("unsupported Snell version `{version}`; Spike supports v4, v5 and v6 TCP")
+                    bail!("unsupported Snell version `{version}`; Spike implements v1 through v6")
                 }
             }
         }

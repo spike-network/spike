@@ -1234,6 +1234,7 @@ fn proxy_parameter_classification(
         | "skip-server-cert-verify"
         | "sni"
         | "server-cert-fingerprint-sha256"
+        | "server-cert-verify-name"
         | "alpn" => {
             if proxy_uses_tls_parameter(proxy, name) {
                 classified(
@@ -1371,7 +1372,7 @@ fn proxy_parameter_classification(
             }
         }
         "version" => {
-            if proxy_type == "snell" && matches!(value.trim(), "1" | "2" | "3" | "4" | "5") {
+            if proxy_type == "snell" && matches!(value.trim(), "4" | "5" | "6") {
                 classified(
                     CapabilityStatus::Active,
                     "selects an implemented Snell wire version",
@@ -1383,22 +1384,20 @@ fn proxy_parameter_classification(
                 )
             }
         }
-        "vmess-aead" => {
-            if matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "true" | "1" | "yes" | "on"
-            ) {
-                classified(
-                    CapabilityStatus::Active,
-                    "selects the implemented VMess AEAD wire format",
-                )
-            } else {
-                classified(
-                    CapabilityStatus::Unsupported,
-                    "legacy or invalid VMess AEAD selection is rejected by the runtime",
-                )
-            }
-        }
+        "vmess-aead" => match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => classified(
+                CapabilityStatus::Active,
+                "selects the implemented VMess AEAD wire format",
+            ),
+            "false" | "0" | "no" | "off" => classified(
+                CapabilityStatus::Active,
+                "selects the implemented legacy VMess alterId wire format",
+            ),
+            _ => classified(
+                CapabilityStatus::Unsupported,
+                "VMess AEAD selection is not a recognized boolean",
+            ),
+        },
         _ => registered,
     }
 }
@@ -1409,12 +1408,16 @@ fn encrypt_method_classification(proxy_type: &str, value: &str) -> Classificatio
         "ss" => matches!(
             value.as_str(),
             "aes-128-gcm"
+                | "aes-192-gcm"
                 | "aes-256-gcm"
                 | "chacha20-ietf-poly1305"
                 | "chacha20-poly1305"
+                | "xchacha20-ietf-poly1305"
+                | "xchacha20-poly1305"
                 | "2022-blake3-aes-128-gcm"
                 | "2022-blake3-aes-256-gcm"
                 | "2022-blake3-chacha20-poly1305"
+                | "none"
         ),
         "vmess" => matches!(
             value.as_str(),
@@ -1887,6 +1890,45 @@ enabled = true
     }
 
     #[test]
+    fn implemented_proxy_variants_are_reported_as_active() {
+        let profile = parse_str(
+            "[Proxy]\n\
+             Aes192 = ss, proxy.example.test, 8388, encrypt-method=aes-192-gcm, password=mock-secret\n\
+             Xchacha = ss, proxy.example.test, 8389, encrypt-method=xchacha20-ietf-poly1305, password=mock-secret\n\
+             Plain = ss, proxy.example.test, 8390, encrypt-method=none, password=mock-secret\n\
+             Snell6 = snell, proxy.example.test, 443, psk=mock-secret, version=6\n\
+             VmessLegacy = vmess, proxy.example.test, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, vmess-aead=false\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        for subject in ["Aes192", "Xchacha", "Plain"] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                "encrypt-method",
+                subject,
+                CapabilityStatus::Active,
+            );
+        }
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "version",
+            "Snell6",
+            CapabilityStatus::Active,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "vmess-aead",
+            "VmessLegacy",
+            CapabilityStatus::Active,
+        );
+    }
+
+    #[test]
     fn parameter_and_modifier_capabilities_are_reported_per_occurrence() {
         let profile = parse_str(
             "[Proxy]\n\
@@ -1967,7 +2009,7 @@ enabled = true
     fn context_sensitive_proxy_parameters_report_effective_runtime_status() {
         let profile = parse_str(
             "[Proxy]\n\
-             Tls = https, proxy.example, 443, sni=proxy.example, skip-cert-verify=true, skip-server-cert-verify=true, server-cert-fingerprint-sha256=0000000000000000000000000000000000000000000000000000000000000000, alpn=h2\n\
+             Tls = https, proxy.example, 443, sni=proxy.example, skip-cert-verify=true, skip-server-cert-verify=true, server-cert-fingerprint-sha256=0000000000000000000000000000000000000000000000000000000000000000, server-cert-verify-name=origin.example, alpn=h2\n\
              Socks = socks5, proxy.example, 1080, udp-relay=true\n\
              SocksTls = socks5-tls, proxy.example, 1081, skip-server-cert-verify=true\n\
              Ss = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, udp-relay=true, udp-port=8389\n\
@@ -1985,7 +2027,7 @@ enabled = true
              HyNoHop = hysteria2, proxy.example, 443, password=secret, port-hopping-interval=15\n\
              HyHop = hysteria2, proxy.example, 443, password=secret, port-hopping=28000;29000, port-hopping-interval=15\n\
              Shell = ssh, proxy.example, 22, username=root, password=secret, token=invalid\n\
-             Plain = direct, sni=unused.example, underlying-proxy=Tls\n",
+             Plain = direct, sni=unused.example, server-cert-verify-name=unused.example, underlying-proxy=Tls\n",
             &ParseOptions::default(),
         )
         .unwrap();
@@ -1996,6 +2038,7 @@ enabled = true
             "skip-cert-verify",
             "skip-server-cert-verify",
             "server-cert-fingerprint-sha256",
+            "server-cert-verify-name",
             "alpn",
         ] {
             assert_subject_finding_status(
@@ -2026,6 +2069,13 @@ enabled = true
             &findings,
             CapabilityCategory::ProxyParameter,
             "sni",
+            "Plain",
+            CapabilityStatus::ParseOnly,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "server-cert-verify-name",
             "Plain",
             CapabilityStatus::ParseOnly,
         );
