@@ -14,6 +14,7 @@ use crate::runtime::geoip::GeoDb;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Result, bail};
+use futures_util::stream::{self, StreamExt};
 use regex::Regex;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -21,6 +22,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
+
+const REMOTE_RULESET_LOAD_CONCURRENCY: usize = 8;
 
 /// Compiled matcher over expanded rules.
 #[derive(Debug, Clone)]
@@ -1282,19 +1285,29 @@ impl Router {
         let mut remote_texts = HashMap::new();
         let mut load_errors = Vec::new();
         let mut loaded = 0usize;
-        for url in urls {
-            let safe_url = remote_cache::redact_remote_url(&url);
-            match remote_cache::load_text_with_policy(
-                &url,
-                &base_dir,
-                "ruleset",
-                "ruleset",
-                update_interval,
-                &remote_opts,
-                fetch_policy,
-            )
-            .await
-            {
+        let loads = stream::iter(urls.into_iter().map(|url| {
+            let base_dir = &base_dir;
+            let remote_opts = &remote_opts;
+            async move {
+                let safe_url = remote_cache::redact_remote_url(&url);
+                let result = remote_cache::load_text_with_policy(
+                    &url,
+                    base_dir,
+                    "ruleset",
+                    "ruleset",
+                    update_interval,
+                    remote_opts,
+                    fetch_policy,
+                )
+                .await;
+                (url, safe_url, result)
+            }
+        }))
+        .buffered(REMOTE_RULESET_LOAD_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        for (url, safe_url, result) in loads {
+            match result {
                 Ok((text, path)) => {
                     info!(url = %safe_url, path = %path.display(), "ruleset loaded");
                     remote_texts.insert(url, text);
@@ -2467,6 +2480,80 @@ FINAL,DIRECT
             Err(err) => err,
         };
         assert!(err.to_string().contains("failed to load 1 remote ruleset"));
+    }
+
+    #[tokio::test]
+    async fn async_router_loads_remote_rulesets_concurrently() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        tokio::spawn({
+            let arrived = arrived.clone();
+            let notify = notify.clone();
+            async move {
+                for index in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let arrived = arrived.clone();
+                    let notify = notify.clone();
+                    tokio::spawn(async move {
+                        let mut request = [0u8; 1024];
+                        assert!(socket.read(&mut request).await.unwrap() > 0);
+                        arrived.fetch_add(1, Ordering::SeqCst);
+                        notify.notify_waiters();
+                        loop {
+                            let notified = notify.notified();
+                            if arrived.load(Ordering::SeqCst) == 2 {
+                                break;
+                            }
+                            notified.await;
+                        }
+                        let body = format!("DOMAIN,source-{index}.example.test\n");
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    });
+                }
+            }
+        });
+
+        let profile = parse_str(
+            &format!(
+                "[Rule]\nRULE-SET,http://{address}/one.list,REJECT\n\
+                 RULE-SET,http://{address}/two.list,DIRECT\nFINAL,DIRECT\n"
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let opts = RemoteCacheOptions {
+            cache_dir: std::env::temp_dir().join("spike-router-parallel-rulesets"),
+            force_refresh: true,
+            cache_writes: false,
+            allow_stale_on_error: false,
+            timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+
+        let (_, loaded) = tokio::time::timeout(
+            Duration::from_secs(3),
+            Router::from_profile_async(&profile, PathBuf::from("."), opts, Duration::ZERO),
+        )
+        .await
+        .expect("parallel ruleset loading stalled")
+        .unwrap();
+        assert_eq!(loaded, 2);
+        assert_eq!(arrived.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
