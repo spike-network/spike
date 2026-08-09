@@ -34,10 +34,10 @@ pub struct Router {
     domain_exact: HashMap<String, usize>,
     /// Plain (non-extended) DOMAIN-SUFFIX rules in a reversed-label trie.
     domain_suffix: DomainSuffixTrie,
-    /// Index of the first rule that may require resolving the host, or
-    /// `rules.len()` when no such rule exists. Rules before it never need
-    /// DNS, so an indexed domain hit at or after it must not shortcut them.
-    first_resolve_rule: usize,
+    /// Sorted indices of rules that cannot be decided by the exact/suffix
+    /// domain indexes. Matching merges these with the lowest indexed hit, so
+    /// first-rule ordering is preserved without scanning irrelevant domains.
+    unindexed_rules: Vec<usize>,
 }
 
 /// Reversed-label trie mapping hosts to the lowest-index matching
@@ -1122,6 +1122,19 @@ fn normalize_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_indexed_domain_rule(rule: &MatchRule) -> bool {
+    matches!(
+        rule,
+        MatchRule::Domain {
+            extended: false,
+            ..
+        } | MatchRule::DomainSuffix {
+            extended: false,
+            ..
+        }
+    )
+}
+
 fn rule_needs_resolve(rule: &MatchRule) -> bool {
     match rule {
         MatchRule::IpCidr { no_resolve, .. } => !no_resolve,
@@ -1400,17 +1413,20 @@ impl Router {
                 _ => {}
             }
         }
-        let first_resolve_rule = rules
+        let unindexed_rules = rules
             .iter()
-            .position(|compiled| rule_needs_resolve(&compiled.matcher))
-            .unwrap_or(rules.len());
+            .enumerate()
+            .filter_map(|(idx, compiled)| {
+                (!is_indexed_domain_rule(&compiled.matcher)).then_some(idx)
+            })
+            .collect();
         Self {
             rules,
             address_dependent_rules,
             scripts,
             domain_exact,
             domain_suffix,
-            first_resolve_rule,
+            unindexed_rules,
         }
     }
 
@@ -1448,86 +1464,18 @@ impl Router {
             |ip| ResolvedAddresses::resolved([ip]),
         );
 
-        // Resolve lazily: only when a rule that needs a resolved IP is reached
-        // and no earlier rule matched, so domain-rule hits skip DNS entirely.
+        // Plain DOMAIN/DOMAIN-SUFFIX misses are already ruled out by the
+        // indexes. Evaluate only unindexed rules that occur before the lowest
+        // matching indexed rule, resolving lazily at the same original index.
         let mut resolve_attempted = meta.ip.is_some();
         let mut resolution_start_idx = 0;
-
-        // Fast path: an indexed DOMAIN/DOMAIN-SUFFIX hit lets us skip the
-        // linear scan of the (potentially huge) rule list. Rules before the
-        // hit still get scanned so first-match ordering holds, and without a
-        // resolved IP the scan stops at the first resolution-dependent rule.
         let domain_hit = self.domain_index_hit(&host_cmp);
-        let window_end = if resolve_attempted {
-            domain_hit.unwrap_or(self.rules.len())
-        } else {
-            domain_hit
-                .unwrap_or(usize::MAX)
-                .min(self.first_resolve_rule)
-        };
-        {
-            let ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
-            for (idx, compiled) in self.rules.iter().enumerate().take(window_end) {
-                if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
-                    return self.retain_compatible_addresses(
-                        meta,
-                        geoip,
-                        &host_cmp,
-                        resolution_start_idx,
-                        detail,
-                        resolved_addresses,
-                    );
-                }
-            }
-            if domain_hit == Some(window_end)
-                && let Some(detail) = Self::eval_rule(
-                    &ctx,
-                    window_end,
-                    &self.rules[window_end],
-                    &resolved_addresses,
-                )
-            {
-                return self.retain_compatible_addresses(
-                    meta,
-                    geoip,
-                    &host_cmp,
-                    resolution_start_idx,
-                    detail,
-                    resolved_addresses,
-                );
-            }
-        }
-        // The indexed rule (if any) was evaluated at `window_end`; a hit can
-        // still fail eval (index keys are shaped differently from literal
-        // rule matching), so any remaining scan resumes after it.
-        let resume_from = window_end + usize::from(domain_hit == Some(window_end));
-        if resolve_attempted {
-            let ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
-            for (idx, compiled) in self.rules.iter().enumerate().skip(resume_from) {
-                if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
-                    return self.retain_compatible_addresses(
-                        meta,
-                        geoip,
-                        &host_cmp,
-                        resolution_start_idx,
-                        detail,
-                        resolved_addresses,
-                    );
-                }
-            }
-            let detail = Self::default_detail(meta.ip, resolved_addresses.clone());
-            return self.retain_compatible_addresses(
-                meta,
-                geoip,
-                &host_cmp,
-                resolution_start_idx,
-                detail,
-                resolved_addresses,
-            );
-        }
-
+        let unindexed_end = domain_hit.map_or(self.unindexed_rules.len(), |hit| {
+            self.unindexed_rules.partition_point(|idx| *idx < hit)
+        });
         let mut ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
-        for (idx, compiled) in self.rules.iter().enumerate().skip(resume_from) {
+        for &idx in &self.unindexed_rules[..unindexed_end] {
+            let compiled = &self.rules[idx];
             if !resolve_attempted && rule_needs_resolve(&compiled.matcher) {
                 resolve_attempted = true;
                 resolution_start_idx = idx;
@@ -1553,6 +1501,50 @@ impl Router {
                     detail,
                     resolved_addresses,
                 );
+            }
+        }
+
+        if let Some(hit) = domain_hit {
+            if let Some(detail) = Self::eval_rule(&ctx, hit, &self.rules[hit], &resolved_addresses)
+            {
+                return self.retain_compatible_addresses(
+                    meta,
+                    geoip,
+                    &host_cmp,
+                    resolution_start_idx,
+                    detail,
+                    resolved_addresses,
+                );
+            }
+
+            // Defensive fallback for unusual literal suffix shapes: if an
+            // index candidate does not satisfy the matcher, resume the full
+            // ordered scan so a later indexed rule can still win.
+            for (idx, compiled) in self.rules.iter().enumerate().skip(hit + 1) {
+                if !resolve_attempted && rule_needs_resolve(&compiled.matcher) {
+                    resolve_attempted = true;
+                    resolution_start_idx = idx;
+                    drop(ctx);
+                    if let Some(dns) = dns {
+                        let addresses = dns.resolve(&host_cmp).await;
+                        meta.ip = addresses.first().copied();
+                        if addresses.is_empty() {
+                            meta.dns_failed = true;
+                        }
+                        resolved_addresses = ResolvedAddresses::resolved(addresses);
+                    }
+                    ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
+                }
+                if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
+                    return self.retain_compatible_addresses(
+                        meta,
+                        geoip,
+                        &host_cmp,
+                        resolution_start_idx,
+                        detail,
+                        resolved_addresses,
+                    );
+                }
             }
         }
         let detail = Self::default_detail(meta.ip, resolved_addresses.clone());
@@ -1602,55 +1594,10 @@ impl Router {
         let host_cmp = normalize_host(&meta.host);
         let ip = meta.ip.or_else(|| host_cmp.parse().ok());
         let domain_hit = self.domain_index_hit(&host_cmp);
-        let window_end = domain_hit.unwrap_or(self.rules.len());
         let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host_cmp);
-
-        for (idx, compiled) in self.rules.iter().enumerate().take(window_end) {
-            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
-                return self.retain_compatible_addresses(
-                    meta,
-                    geoip,
-                    &host_cmp,
-                    0,
-                    detail,
-                    resolved_addresses,
-                );
-            }
-        }
-        if domain_hit.is_some()
-            && let Some(detail) = Self::eval_rule(
-                &ctx,
-                window_end,
-                &self.rules[window_end],
-                &resolved_addresses,
-            )
-        {
-            return self.retain_compatible_addresses(
-                meta,
-                geoip,
-                &host_cmp,
-                0,
-                detail,
-                resolved_addresses,
-            );
-        }
-        // An index hit can fail eval (index keys are shaped differently from
-        // literal rule matching); keep scanning past it rather than falling
-        // through to the default policy.
-        let resume_from = window_end + usize::from(domain_hit == Some(window_end));
-        for (idx, compiled) in self.rules.iter().enumerate().skip(resume_from) {
-            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
-                return self.retain_compatible_addresses(
-                    meta,
-                    geoip,
-                    &host_cmp,
-                    0,
-                    detail,
-                    resolved_addresses,
-                );
-            }
-        }
-        let detail = Self::default_detail(ip, resolved_addresses.clone());
+        let detail = self
+            .match_indexed_candidates(&ctx, domain_hit, &resolved_addresses)
+            .unwrap_or_else(|| Self::default_detail(ip, resolved_addresses.clone()));
         self.retain_compatible_addresses(meta, geoip, &host_cmp, 0, detail, resolved_addresses)
     }
 
@@ -1662,32 +1609,34 @@ impl Router {
             |ip| ResolvedAddresses::resolved([ip]),
         );
         let domain_hit = self.domain_index_hit(&host_cmp);
-        let window_end = domain_hit.unwrap_or(self.rules.len());
         let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host_cmp);
+        self.match_indexed_candidates(&ctx, domain_hit, &resolved_addresses)
+            .unwrap_or_else(|| Self::default_detail(ip, resolved_addresses))
+    }
 
-        for (idx, compiled) in self.rules.iter().enumerate().take(window_end) {
-            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
-                return detail;
+    fn match_indexed_candidates(
+        &self,
+        ctx: &MatchCtx<'_>,
+        domain_hit: Option<usize>,
+        resolved_addresses: &ResolvedAddresses,
+    ) -> Option<MatchDetail> {
+        let unindexed_end = domain_hit.map_or(self.unindexed_rules.len(), |hit| {
+            self.unindexed_rules.partition_point(|idx| *idx < hit)
+        });
+        for &idx in &self.unindexed_rules[..unindexed_end] {
+            if let Some(detail) = Self::eval_rule(ctx, idx, &self.rules[idx], resolved_addresses) {
+                return Some(detail);
             }
         }
-        if domain_hit.is_some()
-            && let Some(detail) = Self::eval_rule(
-                &ctx,
-                window_end,
-                &self.rules[window_end],
-                &resolved_addresses,
-            )
-        {
-            return detail;
+        let hit = domain_hit?;
+        if let Some(detail) = Self::eval_rule(ctx, hit, &self.rules[hit], resolved_addresses) {
+            return Some(detail);
         }
-        // An index hit can fail eval; keep scanning past it.
-        let resume_from = window_end + usize::from(domain_hit == Some(window_end));
-        for (idx, compiled) in self.rules.iter().enumerate().skip(resume_from) {
-            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
-                return detail;
-            }
-        }
-        Self::default_detail(ip, resolved_addresses)
+        self.rules
+            .iter()
+            .enumerate()
+            .skip(hit + 1)
+            .find_map(|(idx, compiled)| Self::eval_rule(ctx, idx, compiled, resolved_addresses))
     }
 
     fn eval_rule(
@@ -1764,16 +1713,11 @@ impl Router {
         ctx: &MatchCtx<'_>,
         start_idx: usize,
     ) -> AddressCompatibilityPlan<'a> {
-        let invariant_match = self.rules[start_idx..]
-            .iter()
-            .enumerate()
-            .find(|(_, compiled)| {
-                !rule_depends_on_destination_ip(&compiled.matcher) && ctx.rule(&compiled.matcher)
-            });
+        let invariant_match = self.first_address_invariant_match(ctx, start_idx);
         let (cutoff_idx, fallback_policy) =
-            invariant_match.map_or((self.rules.len(), "DIRECT"), |(relative_idx, compiled)| {
+            invariant_match.map_or((self.rules.len(), "DIRECT"), |(idx, compiled)| {
                 (
-                    start_idx + relative_idx,
+                    idx,
                     rule_policy(&compiled.matcher).expect("a matching rule has a policy"),
                 )
             });
@@ -1788,6 +1732,48 @@ impl Router {
             dependent_rule_indices: &self.address_dependent_rules[dependent_start..dependent_end],
             fallback_policy,
         }
+    }
+
+    fn first_address_invariant_match<'a>(
+        &'a self,
+        ctx: &MatchCtx<'_>,
+        start_idx: usize,
+    ) -> Option<(usize, &'a CompiledMatchRule)> {
+        let domain_hit = self.domain_index_hit(ctx.host);
+        if domain_hit.is_some_and(|hit| hit < start_idx) {
+            return self.rules[start_idx..]
+                .iter()
+                .enumerate()
+                .find(|(_, compiled)| {
+                    !rule_depends_on_destination_ip(&compiled.matcher)
+                        && ctx.rule(&compiled.matcher)
+                })
+                .map(|(relative, compiled)| (start_idx + relative, compiled));
+        }
+
+        let unindexed_start = self.unindexed_rules.partition_point(|idx| *idx < start_idx);
+        let unindexed_end = domain_hit.map_or(self.unindexed_rules.len(), |hit| {
+            self.unindexed_rules.partition_point(|idx| *idx < hit)
+        });
+        for &idx in &self.unindexed_rules[unindexed_start..unindexed_end] {
+            let compiled = &self.rules[idx];
+            if !rule_depends_on_destination_ip(&compiled.matcher) && ctx.rule(&compiled.matcher) {
+                return Some((idx, compiled));
+            }
+        }
+
+        let hit = domain_hit?;
+        let compiled = &self.rules[hit];
+        if ctx.rule(&compiled.matcher) {
+            return Some((hit, compiled));
+        }
+        self.rules[hit + 1..]
+            .iter()
+            .enumerate()
+            .find(|(_, compiled)| {
+                !rule_depends_on_destination_ip(&compiled.matcher) && ctx.rule(&compiled.matcher)
+            })
+            .map(|(relative, compiled)| (hit + 1 + relative, compiled))
     }
 
     /// Match only the supplied rules and return a policy borrowed from the
@@ -1811,6 +1797,54 @@ impl Router {
 struct AddressCompatibilityPlan<'a> {
     dependent_rule_indices: &'a [usize],
     fallback_policy: &'a str,
+}
+
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    pub struct DomainTable {
+        router: Router,
+        late_hit: String,
+    }
+
+    pub fn domain_table(rule_count: usize) -> DomainTable {
+        let mut config = String::from("[Rule]\n");
+        for index in 0..rule_count {
+            config.push_str(&format!("DOMAIN,host-{index}.example.test,PROXY\n"));
+        }
+        config.push_str("FINAL,DIRECT\n");
+        let profile = parse_str(
+            &config,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .expect("benchmark profile");
+        DomainTable {
+            router: Router::from_profile(&profile, PathBuf::from(".")),
+            late_hit: format!("host-{}.example.test", rule_count.saturating_sub(1)),
+        }
+    }
+
+    pub fn match_late(table: &DomainTable) -> String {
+        table.router.match_policy(&RequestMeta {
+            host: table.late_hit.clone(),
+            port: 443,
+            ..Default::default()
+        })
+    }
+
+    pub fn match_miss(table: &DomainTable) -> String {
+        table.router.match_policy(&RequestMeta {
+            host: "missing.example.test".into(),
+            port: 443,
+            ..Default::default()
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2533,6 +2567,54 @@ FINAL,DIRECT
             }),
             "SUFFIX-POLICY"
         );
+    }
+
+    #[test]
+    fn large_domain_table_scans_only_non_indexed_candidates() {
+        let domain_count = 10_000;
+        let mut config = String::from("[Rule]\nDEST-PORT,8443,EARLY\n");
+        for index in 0..domain_count {
+            config.push_str(&format!(
+                "DOMAIN,host-{index}.example.test,DOMAIN-{index}\n"
+            ));
+        }
+        config.push_str("FINAL,FALLBACK\n");
+        let router = router(&config);
+
+        assert_eq!(router.rules.len(), domain_count + 2);
+        assert_eq!(router.unindexed_rules, [0, domain_count + 1]);
+        let early = router.match_detail(
+            &RequestMeta {
+                host: format!("host-{}.example.test", domain_count - 1),
+                port: 8443,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(early.policy, "EARLY");
+        assert_eq!(early.rule_index, Some(0));
+
+        let indexed = router.match_detail(
+            &RequestMeta {
+                host: format!("host-{}.example.test", domain_count - 1),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(indexed.policy, format!("DOMAIN-{}", domain_count - 1));
+        assert_eq!(indexed.rule_index, Some(domain_count));
+
+        let fallback = router.match_detail(
+            &RequestMeta {
+                host: "missing.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(fallback.policy, "FALLBACK");
+        assert_eq!(fallback.rule_index, Some(domain_count + 1));
     }
 
     #[test]

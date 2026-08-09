@@ -3,7 +3,7 @@
 //! Run with: `cargo bench --features bench-internals`
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use spike_core::runtime::bench::{ss, vmess};
+use spike_core::runtime::bench::{router, ss, vmess};
 use std::hint::black_box;
 
 const FRAMES: usize = 64;
@@ -57,5 +57,23 @@ fn vmess_frames(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, ss_tcp, ss_udp, vmess_frames);
+fn router_domains(c: &mut Criterion) {
+    let mut group = c.benchmark_group("router_domains");
+    for rule_count in [1_000usize, 10_000, 100_000] {
+        let table = router::domain_table(rule_count);
+        group.bench_with_input(
+            BenchmarkId::new("late_hit", rule_count),
+            &table,
+            |b, table| b.iter(|| router::match_late(black_box(table))),
+        );
+        group.bench_with_input(
+            BenchmarkId::new("miss_to_final", rule_count),
+            &table,
+            |b, table| b.iter(|| router::match_miss(black_box(table))),
+        );
+    }
+    group.finish();
+}
+
+criterion_group!(benches, ss_tcp, ss_udp, vmess_frames, router_domains);
 criterion_main!(benches);
