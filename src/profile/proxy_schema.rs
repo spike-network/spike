@@ -150,6 +150,8 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "obfs",
             "obfs-host",
             "obfs-uri",
+            "plugin",
+            "plugin-opts",
             "udp-port",
         ],
         supports_udp_flag: true,
@@ -676,6 +678,13 @@ fn validate_one_proxy(
     // Surge permits an omitted password only for the plaintext `none`
     // method. All encrypted Shadowsocks methods still require it.
     if schema.name == "ss" {
+        let value = |name: &str| {
+            parsed
+                .params
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
         let method = parsed
             .params
             .iter()
@@ -688,6 +697,34 @@ fn validate_one_proxy(
         if method.is_some_and(|value| !value.eq_ignore_ascii_case("none")) && !has_password {
             diags.push(err(format!(
                 "proxy `{name}` (ss): missing required parameter `password`"
+            )));
+        }
+        let plugin = value("plugin");
+        if plugin.is_some_and(|executable| executable.trim().is_empty()) {
+            diags.push(err(format!(
+                "proxy `{name}` (ss): `plugin` executable must not be empty"
+            )));
+        }
+        if value("plugin-opts").is_some() && plugin.is_none() {
+            diags.push(err(format!(
+                "proxy `{name}` (ss): `plugin-opts` requires `plugin`"
+            )));
+        }
+        if plugin.is_some() && value("obfs").is_some() {
+            diags.push(err(format!(
+                "proxy `{name}` (ss): SIP003 `plugin` cannot be combined with built-in `obfs`"
+            )));
+        }
+        if plugin.is_some()
+            && value("udp-relay").is_some_and(|enabled| {
+                matches!(
+                    enabled.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                )
+            })
+        {
+            diags.push(err(format!(
+                "proxy `{name}` (ss): classic SIP003 plugins carry TCP only and cannot enable `udp-relay`"
             )));
         }
     }
@@ -926,6 +963,24 @@ mod tests {
         .unwrap();
         let diags = validate_proxies(&profile, false, true);
         assert!(diags.is_empty(), "{diags:#?}");
+    }
+
+    #[test]
+    fn validates_sip003_parameter_combinations() {
+        let profile = parse_str(
+            "[Proxy]\n\
+             Plugin = ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, plugin-opts=mode=ws\n\
+             Missing = ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin-opts=mode=ws\n\
+             Stacked = ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, obfs=http\n\
+             Udp = ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, udp-relay=true\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let diags = validate_proxies(&profile, false, true);
+        assert!(!diags.iter().any(|diag| diag.message.contains("Plugin")));
+        assert!(diags.iter().any(|diag| diag.message.contains("Missing")));
+        assert!(diags.iter().any(|diag| diag.message.contains("Stacked")));
+        assert!(diags.iter().any(|diag| diag.message.contains("Udp")));
     }
 
     #[test]

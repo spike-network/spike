@@ -1610,6 +1610,9 @@ async fn open_leaf_datagram(
             udp_relay: false, ..
         } => bail!("SOCKS5 UDP relay is disabled for policy `{leaf_name}`"),
         Outbound::Shadowsocks {
+            plugin: Some(_), ..
+        } => bail!("classic SIP003 plugins carry TCP only for policy `{leaf_name}`"),
+        Outbound::Shadowsocks {
             udp_relay: false, ..
         } => bail!("Shadowsocks UDP relay is disabled for policy `{leaf_name}`"),
         _ => {}
@@ -1821,8 +1824,12 @@ async fn run_outbound_session(
             udp_port,
             method,
             password,
+            plugin,
             ..
         } => {
+            if plugin.is_some() {
+                bail!("classic SIP003 plugins do not carry Shadowsocks UDP");
+            }
             let underlying = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Datagram(datagram) => Some(datagram),

@@ -966,6 +966,23 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                         })
                 })
                 .transpose()?;
+            let plugin = param_str(p, "plugin");
+            let plugin_opts = param_str(p, "plugin-opts");
+            if plugin
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                bail!("Shadowsocks SIP003 plugin executable must not be empty");
+            }
+            if plugin_opts.is_some() && plugin.is_none() {
+                bail!("Shadowsocks plugin-opts requires plugin");
+            }
+            if plugin.is_some() && param_str(p, "obfs").is_some() {
+                bail!("Shadowsocks SIP003 plugin cannot be combined with built-in obfs");
+            }
+            if plugin.is_some() && param_bool(p, &["udp-relay"]) {
+                bail!("classic Shadowsocks SIP003 plugins do not carry UDP");
+            }
             Ok(Outbound::Shadowsocks {
                 server: p
                     .server
@@ -977,6 +994,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 obfs: param_str(p, "obfs"),
                 obfs_host: param_str(p, "obfs-host"),
                 obfs_uri: param_str(p, "obfs-uri"),
+                plugin,
+                plugin_opts,
                 udp_port,
                 udp_relay: param_bool(p, &["udp-relay"]),
             })
@@ -1638,6 +1657,33 @@ mod tests {
                 assert_eq!(udp_port, Some(8389));
             }
             _ => panic!("expected ss"),
+        }
+    }
+
+    #[test]
+    fn sip003_plugin_is_parsed_and_rejects_unsupported_stacking() {
+        let leaf = leaf_from_proxy_body(
+            "ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, plugin-opts=mode=ws",
+        )
+        .unwrap();
+        match leaf.outbound {
+            Outbound::Shadowsocks {
+                plugin,
+                plugin_opts,
+                ..
+            } => {
+                assert_eq!(plugin.as_deref(), Some("mock-plugin"));
+                assert_eq!(plugin_opts.as_deref(), Some("mode=ws"));
+            }
+            _ => panic!("expected Shadowsocks"),
+        }
+
+        for body in [
+            "ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin-opts=mode=ws",
+            "ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, obfs=http",
+            "ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, udp-relay=true",
+        ] {
+            assert!(outbound_from_proxy_body(body).is_err(), "{body}");
         }
     }
 

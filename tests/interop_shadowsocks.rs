@@ -130,12 +130,32 @@ struct SpikeProcess {
 
 impl SpikeProcess {
     async fn start(case: CipherCase, server_port: u16, obfs: Option<&str>) -> Self {
+        Self::start_profile(write_profile(case, server_port, obfs)).await
+    }
+
+    async fn start_sip003(
+        case: CipherCase,
+        server_port: u16,
+        executable: &Path,
+        options: &str,
+        underlying: bool,
+    ) -> Self {
+        Self::start_profile(write_sip003_profile(
+            case,
+            server_port,
+            executable,
+            options,
+            underlying,
+        ))
+        .await
+    }
+
+    async fn start_profile(profile: PathBuf) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
-        let profile = write_profile(case, server_port, obfs);
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -375,6 +395,50 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         assert_tcp_round_trip(spike.http_port, &format!("simple-obfs {mode}")).await;
     }
 
+    let sip003 = compile_sip003_plugin();
+    let direct_marker = unique_temp_path("sip003-direct", "txt");
+    let direct_options = format!("mode=passthrough;marker={}", direct_marker.display());
+    let plugin_case = CIPHERS[0];
+    let plugin_server_port = shadowsocks
+        .host_port(PublishedPort::tcp(plugin_case.port))
+        .unwrap();
+    let plugin_spike = SpikeProcess::start_sip003(
+        plugin_case,
+        plugin_server_port,
+        &sip003,
+        &direct_options,
+        false,
+    )
+    .await;
+    assert_tcp_round_trip(plugin_spike.http_port, "SIP003 direct").await;
+    drop(plugin_spike);
+    let marker = std::fs::read_to_string(&direct_marker).unwrap();
+    assert!(
+        marker.contains(&format!("remote=127.0.0.1:{plugin_server_port}")),
+        "{marker}"
+    );
+    assert!(
+        marker.contains(&format!("options={direct_options}")),
+        "{marker}"
+    );
+
+    let chained_marker = unique_temp_path("sip003-chained", "txt");
+    let chained_options = format!("mode=passthrough;marker={}", chained_marker.display());
+    let chained_spike = SpikeProcess::start_sip003(
+        plugin_case,
+        plugin_server_port,
+        &sip003,
+        &chained_options,
+        true,
+    )
+    .await;
+    assert_tcp_round_trip(chained_spike.http_port, "SIP003 underlying-proxy").await;
+    drop(chained_spike);
+    assert!(chained_marker.exists());
+    let _ = std::fs::remove_file(direct_marker);
+    let _ = std::fs::remove_file(chained_marker);
+    let _ = std::fs::remove_file(sip003);
+
     drop(udp_echo);
     let http_log = std::fs::read_to_string(obfs_http.stop().unwrap()).unwrap();
     assert!(http_log.contains("liaohuqiu/simple-obfs:0.0.2@sha256:"));
@@ -487,6 +551,64 @@ fn write_profile(case: CipherCase, server_port: u16, obfs: Option<&str>) -> Path
         ),
     )
     .unwrap();
+    path
+}
+
+fn write_sip003_profile(
+    case: CipherCase,
+    server_port: u16,
+    executable: &Path,
+    options: &str,
+    underlying: bool,
+) -> PathBuf {
+    let path = unique_temp_path("sip003-profile", "conf");
+    let underlying = if underlying {
+        ", underlying-proxy=DIRECT"
+    } else {
+        ""
+    };
+    std::fs::write(
+        &path,
+        format!(
+            "[Proxy]\n\
+             Reference = ss, 127.0.0.1, {server_port}, encrypt-method={}, password={}, plugin={}, plugin-opts={options}{underlying}\n\
+             [Rule]\n\
+             FINAL,Reference\n",
+            case.method,
+            case.password,
+            executable.display(),
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn compile_sip003_plugin() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("tests/support/sip003_passthrough.rs");
+    let executable = unique_temp_path("sip003-plugin", std::env::consts::EXE_EXTENSION);
+    let status = Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&executable)
+        .arg(source)
+        .status()
+        .unwrap();
+    assert!(status.success(), "compile SIP003 fixture: {status}");
+    executable
+}
+
+fn unique_temp_path(label: &str, extension: &str) -> PathBuf {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut path = std::env::temp_dir().join(format!(
+        "spike-interop-{label}-{}-{suffix}",
+        std::process::id()
+    ));
+    if !extension.is_empty() {
+        path.set_extension(extension);
+    }
     path
 }
 

@@ -11,6 +11,7 @@ mod quic_session;
 pub(crate) mod quinn_datagram;
 mod salamander;
 mod simple_obfs;
+mod sip003;
 pub(crate) mod snell;
 pub mod snellv6;
 pub(crate) mod ss;
@@ -396,6 +397,9 @@ pub enum Outbound {
         obfs: Option<String>,
         obfs_host: Option<String>,
         obfs_uri: Option<String>,
+        /// SIP003 plugin executable and its opaque option string.
+        plugin: Option<String>,
+        plugin_opts: Option<String>,
         /// Optional UDP-only server port (`udp-port=`).
         udp_port: Option<u16>,
         /// Surge requires an explicit `udp-relay=true` opt-in.
@@ -566,7 +570,10 @@ impl Outbound {
             Self::Reject | Self::Http { .. } | Self::H2Connect { .. } | Self::AnyTls { .. } => {
                 false
             }
-            Self::Socks5 { udp_relay, .. } | Self::Shadowsocks { udp_relay, .. } => *udp_relay,
+            Self::Socks5 { udp_relay, .. } => *udp_relay,
+            Self::Shadowsocks {
+                udp_relay, plugin, ..
+            } => *udp_relay && plugin.is_none(),
             Self::Trojan { .. }
             | Self::Snell { .. }
             | Self::SnellV6 { .. }
@@ -738,8 +745,23 @@ pub async fn dial_with_transport(
             obfs,
             obfs_host,
             obfs_uri,
+            plugin,
+            plugin_opts,
             ..
         } => {
+            if let Some(executable) = plugin.as_deref() {
+                let stream = sip003::connect(
+                    executable,
+                    plugin_opts.as_deref(),
+                    server,
+                    *port,
+                    transport,
+                    opts.timeout,
+                    reuse_scope,
+                )
+                .await?;
+                return ss::dial_ss_over(stream, *method, password, target_host, target_port).await;
+            }
             if let Some(t) = transport {
                 let host = obfs_host.as_deref().unwrap_or(server);
                 let t = crate::runtime::outbound::simple_obfs::wrap_obfs(

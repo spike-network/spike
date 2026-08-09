@@ -305,6 +305,8 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("obfs", CapabilityStatus::Partial),
     registered("obfs-host", CapabilityStatus::Active),
     registered("obfs-uri", CapabilityStatus::Active),
+    registered("plugin", CapabilityStatus::Active),
+    registered("plugin-opts", CapabilityStatus::Active),
     registered("udp-port", CapabilityStatus::Active),
     registered("psk", CapabilityStatus::Active),
     registered("version", CapabilityStatus::Partial),
@@ -1292,7 +1294,12 @@ fn proxy_parameter_classification(
             }
         }
         "udp-relay" => {
-            if matches!(proxy_type, "socks5" | "socks5-tls" | "ss") {
+            if proxy_type == "ss" && proxy_param_nonempty(proxy, "plugin") {
+                classified(
+                    CapabilityStatus::Unsupported,
+                    "classic SIP003 plugins carry TCP only",
+                )
+            } else if matches!(proxy_type, "socks5" | "socks5-tls" | "ss") {
                 classified(
                     CapabilityStatus::Active,
                     "flag enables this proxy dialer's datagram relay path",
@@ -1329,6 +1336,23 @@ fn proxy_parameter_classification(
                 classified(
                     CapabilityStatus::ParseOnly,
                     "obfs-uri is only consumed when obfs=http",
+                )
+            }
+        }
+        "plugin" => classified(
+            CapabilityStatus::Active,
+            "starts the configured SIP003 executable and tunnels Shadowsocks TCP through it",
+        ),
+        "plugin-opts" => {
+            if proxy_param_nonempty(proxy, "plugin") {
+                classified(
+                    CapabilityStatus::Active,
+                    "passes the opaque option string through SS_PLUGIN_OPTIONS",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::Unsupported,
+                    "plugin-opts has no effect without a SIP003 plugin executable",
                 )
             }
         }
@@ -1971,6 +1995,25 @@ enabled = true
             "VmessLegacy",
             CapabilityStatus::Active,
         );
+    }
+
+    #[test]
+    fn sip003_parameters_are_reported_as_active() {
+        let profile = parse_str(
+            "[Proxy]\nPlugin = ss, proxy.example.test, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, plugin-opts=mode=ws\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+        for parameter in ["plugin", "plugin-opts"] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                "Plugin",
+                CapabilityStatus::Active,
+            );
+        }
     }
 
     #[test]
