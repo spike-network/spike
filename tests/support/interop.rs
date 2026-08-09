@@ -646,17 +646,55 @@ impl Drop for DockerService {
 fn ensure_docker_image(image: &ReferenceImage) -> Result<()> {
     ensure_docker_available()?;
 
-    let inspect = docker_output(["image", "inspect", image.reference.as_str()])?;
-    if inspect.status.success() {
+    let installed_platform = inspect_docker_image_platform(&image.reference)?;
+    if installed_platform.as_deref() == Some(image.platform.as_str()) {
         return Ok(());
     }
     ensure!(
         std::env::var("SPIKE_INTEROP_ALLOW_PULL").as_deref() == Ok("1"),
-        "reference image `{}` is not local; pull it explicitly or set SPIKE_INTEROP_ALLOW_PULL=1 in the dedicated interop job",
-        image.reference
+        "reference image `{}` is not local for platform `{}` (installed platform: {}); pull that platform explicitly or set SPIKE_INTEROP_ALLOW_PULL=1 in the dedicated interop job",
+        image.reference,
+        image.platform,
+        installed_platform.as_deref().unwrap_or("none"),
     );
-    let pull = docker_output(["pull", image.reference.as_str()])?;
-    ensure_command_success("docker pull", &pull)
+    let pull = docker_output([
+        "pull",
+        "--platform",
+        image.platform.as_str(),
+        image.reference.as_str(),
+    ])?;
+    ensure_command_success("docker pull", &pull)?;
+    let installed_platform = inspect_docker_image_platform(&image.reference)?;
+    ensure!(
+        installed_platform.as_deref() == Some(image.platform.as_str()),
+        "reference image `{}` resolved to platform `{}` after pulling requested platform `{}`",
+        image.reference,
+        installed_platform.as_deref().unwrap_or("none"),
+        image.platform,
+    );
+    Ok(())
+}
+
+fn inspect_docker_image_platform(reference: &str) -> Result<Option<String>> {
+    let inspect = docker_output([
+        "image",
+        "inspect",
+        "--format",
+        "{{.Os}}/{{.Architecture}}",
+        reference,
+    ])?;
+    if !inspect.status.success() {
+        return Ok(None);
+    }
+    let platform = String::from_utf8(inspect.stdout)
+        .context("Docker returned a non-UTF-8 image platform")?
+        .trim()
+        .to_string();
+    ensure!(
+        !platform.is_empty(),
+        "Docker returned an empty image platform"
+    );
+    Ok(Some(platform))
 }
 
 fn ensure_docker_available() -> Result<()> {

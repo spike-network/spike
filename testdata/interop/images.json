@@ -39,7 +39,7 @@
         "hysteria": {
             "version": "v2.11.0",
             "platform": "linux/amd64",
-            "reference": "docker.io/tobyxdd/hysteria:v2.11.0@sha256:529b17525e3ccc0a7311295af28aeec7aef63185678eae6a687e27c2526818c9"
+            "reference": "docker.io/tobyxdd/hysteria:v2.11.0@sha256:f362b00d8a85d0f9f8eb4f6cef2db12b4291b6ec0a891396bcc934f0d8b5d0a2"
         },
         "tuic-server": {
             "version": "2.0.0-dev1",
