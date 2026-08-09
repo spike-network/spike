@@ -17,6 +17,7 @@ use crate::runtime::outbound::gecko::{self, GeckoReassembler};
 use crate::runtime::outbound::port_hopping::{
     PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp,
 };
+use crate::runtime::outbound::quic_session::SessionCache;
 use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::PolicyDatagram;
@@ -29,16 +30,17 @@ use rand::Rng;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::debug;
 
 const FRAME_TCP_REQUEST: u64 = 0x401;
 const AUTH_STATUS_OK: u16 = 233;
+const MAX_CACHED_SESSIONS: usize = 128;
 
 /// Dial options specific to Hysteria2.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Hy2Config {
     pub server: String,
     pub port: u16,
@@ -60,14 +62,39 @@ pub struct Hy2Config {
     pub upload_bandwidth_bps: Option<u64>,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Hy2SessionKey {
+    scope: String,
+    config: Hy2Config,
+    ipv6: bool,
+    policy_transport: bool,
+}
+
+struct Hy2Session {
+    conn: Connection,
+    _endpoint: Endpoint,
+}
+
+static SESSION_CACHE: OnceLock<SessionCache<Hy2SessionKey, Hy2Session>> = OnceLock::new();
+
+fn session_cache() -> &'static SessionCache<Hy2SessionKey, Hy2Session> {
+    SESSION_CACHE.get_or_init(|| SessionCache::new(MAX_CACHED_SESSIONS))
+}
+
+/// Drop cached sessions whose runtime scope starts with `prefix`.
+pub(crate) fn clear_session_scopes(prefix: &str) {
+    session_cache().retain(|key| !key.scope.starts_with(prefix));
+}
+
 /// Open a TCP tunnel to `target_host:target_port` via Hysteria2.
 pub async fn dial_hysteria2(
     cfg: &Hy2Config,
     target_host: &str,
     target_port: u16,
     dial_opts: crate::runtime::outbound::DialOptions,
+    scope: &str,
 ) -> Result<AnyStream> {
-    dial_hysteria2_inner(cfg, target_host, target_port, dial_opts, None).await
+    dial_hysteria2_inner(cfg, target_host, target_port, dial_opts, scope, None).await
 }
 
 pub(crate) async fn dial_hysteria2_over_policy(
@@ -75,9 +102,18 @@ pub(crate) async fn dial_hysteria2_over_policy(
     target_host: &str,
     target_port: u16,
     dial_opts: crate::runtime::outbound::DialOptions,
+    scope: &str,
     datagram: PolicyDatagram,
 ) -> Result<AnyStream> {
-    dial_hysteria2_inner(cfg, target_host, target_port, dial_opts, Some(datagram)).await
+    dial_hysteria2_inner(
+        cfg,
+        target_host,
+        target_port,
+        dial_opts,
+        scope,
+        Some(datagram),
+    )
+    .await
 }
 
 async fn dial_hysteria2_inner(
@@ -85,8 +121,68 @@ async fn dial_hysteria2_inner(
     target_host: &str,
     target_port: u16,
     dial_opts: crate::runtime::outbound::DialOptions,
+    scope: &str,
     datagram: Option<PolicyDatagram>,
 ) -> Result<AnyStream> {
+    let key = Hy2SessionKey {
+        scope: scope.to_string(),
+        config: cfg.clone(),
+        ipv6: dial_opts.ipv6,
+        policy_transport: datagram.is_some(),
+    };
+    let cache = session_cache();
+    let cached = cache
+        .get(&key)
+        .filter(|(_, session)| session.conn.close_reason().is_none());
+    let (cell, session) = if let Some(cached) = cached {
+        cached
+    } else {
+        if let Some((cell, _)) = cache.get(&key) {
+            cache.remove_if(&key, &cell);
+        }
+        let config = cfg.clone();
+        cache
+            .get_or_try_init(key.clone(), || async move {
+                connect_session(&config, dial_opts, datagram)
+                    .await
+                    .map(Arc::new)
+            })
+            .await?
+    };
+
+    // Open proxy stream on the shared authenticated connection.
+    let (mut send, mut recv) = match session.conn.open_bi().await {
+        Ok(streams) => streams,
+        Err(error) => {
+            cache.remove_if(&key, &cell);
+            return Err(error).context("hysteria2 open_bi");
+        }
+    };
+
+    let addr_str = format!("{target_host}:{target_port}");
+    let req = encode_tcp_request(&addr_str);
+    send.write_all(&req)
+        .await
+        .context("hysteria2 write TCPRequest")?;
+
+    // Read TCPResponse
+    let (ok, msg) = read_tcp_response(&mut recv).await?;
+    if !ok {
+        bail!("hysteria2 TCP dial rejected: {msg}");
+    }
+
+    Ok(AnyStream::new(Hy2Stream {
+        send,
+        recv,
+        _session: session,
+    }))
+}
+
+async fn connect_session(
+    cfg: &Hy2Config,
+    dial_opts: crate::runtime::outbound::DialOptions,
+    datagram: Option<PolicyDatagram>,
+) -> Result<Hy2Session> {
     let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
     let port = hopping
         .as_ref()
@@ -131,28 +227,10 @@ async fn dial_hysteria2_inner(
     // HTTP/3 auth on this connection
     auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
 
-    // Open proxy stream
-    let (mut send, mut recv) = conn.open_bi().await.context("hysteria2 open_bi")?;
-
-    let addr_str = format!("{target_host}:{target_port}");
-    let req = encode_tcp_request(&addr_str);
-    send.write_all(&req)
-        .await
-        .context("hysteria2 write TCPRequest")?;
-
-    // Read TCPResponse
-    let (ok, msg) = read_tcp_response(&mut recv).await?;
-    if !ok {
-        bail!("hysteria2 TCP dial rejected: {msg}");
-    }
-
-    // Keep endpoint + connection alive by moving into stream wrapper.
-    Ok(AnyStream::new(Hy2Stream {
-        send,
-        recv,
-        _conn: conn,
+    Ok(Hy2Session {
+        conn,
         _endpoint: endpoint,
-    }))
+    })
 }
 
 /// One-shot Hysteria2 UDP relay over QUIC datagrams.
@@ -866,8 +944,7 @@ fn put_varint(buf: &mut Vec<u8>, n: u64) {
 struct Hy2Stream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-    _conn: Connection,
-    _endpoint: Endpoint,
+    _session: Arc<Hy2Session>,
 }
 
 impl AsyncRead for Hy2Stream {

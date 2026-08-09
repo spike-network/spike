@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PortHoppingConfig {
     ports: Arc<[u16]>,
     interval: Duration,

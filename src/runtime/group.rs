@@ -834,6 +834,7 @@ impl PolicyEngine {
         }
         crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
+        crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
         Ok((group, member))
     }
 
@@ -859,6 +860,7 @@ impl PolicyEngine {
         }
         crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
+        crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
         Ok(group)
     }
 
@@ -1412,6 +1414,7 @@ impl PolicyEngine {
                 self
             ));
             crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
+            crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
         }
     }
 
@@ -2160,6 +2163,7 @@ impl PolicyEngine {
                 )
                 .await
                 .with_context(|| format!("datagram underlying-proxy `{underlying}` to {server}"))?;
+                let reuse_scope = format!("{:p}:{policy}:{underlying}", Arc::as_ptr(self));
                 return finish_outbound_route(
                     outbound::dial_with_datagram(
                         &leaf.outbound,
@@ -2167,6 +2171,7 @@ impl PolicyEngine {
                         target_host,
                         target_port,
                         self.dial_opts,
+                        &reuse_scope,
                     )
                     .await,
                     policy,
@@ -3195,6 +3200,7 @@ impl PolicyEngine {
                 self
             ));
             crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
+            crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
         }
     }
 

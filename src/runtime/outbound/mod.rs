@@ -7,6 +7,7 @@ pub(crate) mod h2_connect;
 pub(crate) mod hysteria2;
 pub(crate) mod port_hopping;
 pub(crate) mod proxy_headers;
+mod quic_session;
 pub(crate) mod quinn_datagram;
 mod salamander;
 mod simple_obfs;
@@ -945,7 +946,7 @@ pub async fn dial_with_transport(
                 bail!("hysteria2 cannot use underlying-proxy (requires QUIC/UDP)");
             }
             let cfg = hysteria2_config(value);
-            hysteria2::dial_hysteria2(&cfg, target_host, target_port, opts).await
+            hysteria2::dial_hysteria2(&cfg, target_host, target_port, opts, reuse_scope).await
         }
         Outbound::H2Connect {
             server,
@@ -1124,6 +1125,7 @@ pub(crate) async fn dial_with_datagram(
     target_host: &str,
     target_port: u16,
     opts: DialOptions,
+    reuse_scope: &str,
 ) -> Result<AnyStream> {
     match outbound {
         value @ Outbound::Hysteria2 { .. } => {
@@ -1132,6 +1134,7 @@ pub(crate) async fn dial_with_datagram(
                 target_host,
                 target_port,
                 opts,
+                reuse_scope,
                 datagram,
             )
             .await
