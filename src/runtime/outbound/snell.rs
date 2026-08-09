@@ -21,6 +21,7 @@ use aes_gcm::{
 };
 use anyhow::{Context, Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
+use bytes::BytesMut;
 use rand::Rng;
 use std::future::Future;
 use std::io;
@@ -421,8 +422,8 @@ type ReadFrameFuture =
 type WriteFramesFuture =
     Pin<Box<dyn Future<Output = (SnellWriter, io::Result<usize>)> + Send + 'static>>;
 
-/// Snell v1-v3 stream: SS AEAD-2017 framing (salt + [2B len][AEAD(len||data)])
-/// around the Snell CONNECT header, no v4 padding.
+/// Snell v1-v3 stream: SS AEAD-2017 framing around the Snell CONNECT header,
+/// with independent encrypted length and payload records and no v4 padding.
 pub struct SnellLegacyConn {
     raw: AnyStream,
     psk: Vec<u8>,
@@ -433,17 +434,15 @@ pub struct SnellLegacyConn {
     dec_nonce: [u8; NONCE_SIZE],
     salt: [u8; SALT_SIZE],
     salt_sent: bool,
-    /// Read framing: 0 = expect server salt; 1 = expect frame header;
-    /// 2 = expect frame payload; 3 = running (status consumed).
-    read_state: u8,
-    frame_len: usize,
-    pending: Vec<u8>,
+    rx_raw: BytesMut,
+    pending_payload_len: Option<usize>,
     rx_plain: Vec<u8>,
     rx_pos: usize,
     status_pending: bool,
     read_eof: bool,
     pending_write: Vec<u8>,
     pending_write_pos: usize,
+    pending_write_accepted: usize,
 }
 
 enum LegacyCipher {
@@ -503,15 +502,15 @@ impl SnellLegacyConn {
             dec_nonce: [0u8; NONCE_SIZE],
             salt,
             salt_sent: false,
-            read_state: 0,
-            frame_len: 0,
-            pending: Vec::new(),
+            rx_raw: BytesMut::new(),
+            pending_payload_len: None,
             rx_plain: Vec::new(),
             rx_pos: 0,
             status_pending: true,
             read_eof: false,
             pending_write: Vec::new(),
             pending_write_pos: 0,
+            pending_write_accepted: 0,
         })
     }
 
@@ -548,13 +547,115 @@ impl SnellLegacyConn {
             self.raw.write_all(&self.salt).await?;
             self.salt_sent = true;
         }
-        let mut frame = Vec::with_capacity(2 + data.len() + 16);
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        let ct = self.enc.seal(&self.enc_nonce, data)?;
-        incr_nonce(&mut self.enc_nonce);
-        frame.extend_from_slice(&ct);
+        let frame = self.frame_for_write(data)?;
         self.raw.write_all(&frame).await?;
         Ok(())
+    }
+
+    fn pump_decrypt(&mut self) -> io::Result<()> {
+        if self.rx_pos < self.rx_plain.len() || self.read_eof {
+            return Ok(());
+        }
+        if self.dec.is_none() {
+            if self.rx_raw.len() < SALT_SIZE {
+                return Ok(());
+            }
+            let salt = self.rx_raw.split_to(SALT_SIZE);
+            self.dec = Some(
+                LegacyCipher::new(&self.psk, &salt, self.version)
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+            );
+        }
+
+        loop {
+            if let Some(payload_len) = self.pending_payload_len {
+                let wire_len = payload_len + 16;
+                if self.rx_raw.len() < wire_len {
+                    return Ok(());
+                }
+                let payload = self.rx_raw.split_to(wire_len);
+                let plain = self
+                    .dec
+                    .as_ref()
+                    .expect("snell legacy decryptor initialized")
+                    .open(&self.dec_nonce, &payload)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                incr_nonce(&mut self.dec_nonce);
+                self.pending_payload_len = None;
+
+                if self.status_pending {
+                    let Some((&status, payload)) = plain.split_first() else {
+                        return Err(io::Error::other("snell legacy empty status frame"));
+                    };
+                    match status {
+                        RESP_TUNNEL | RESP_PONG => {}
+                        RESP_ERROR => {
+                            self.read_eof = true;
+                            return Err(io::Error::other(ReplyError::Rejected));
+                        }
+                        other => {
+                            self.read_eof = true;
+                            return Err(io::Error::other(ReplyError::Unknown(other)));
+                        }
+                    }
+                    self.status_pending = false;
+                    self.rx_plain.extend_from_slice(payload);
+                } else {
+                    self.rx_plain = plain;
+                }
+                self.rx_pos = 0;
+                if !self.rx_plain.is_empty() {
+                    return Ok(());
+                }
+                continue;
+            }
+
+            let length_wire_len = 2 + 16;
+            if self.rx_raw.len() < length_wire_len {
+                return Ok(());
+            }
+            let encrypted_len = self.rx_raw.split_to(length_wire_len);
+            let plain_len = self
+                .dec
+                .as_ref()
+                .expect("snell legacy decryptor initialized")
+                .open(&self.dec_nonce, &encrypted_len)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            incr_nonce(&mut self.dec_nonce);
+            if plain_len.len() != 2 {
+                return Err(io::Error::other("snell legacy invalid length frame"));
+            }
+            let payload_len = u16::from_be_bytes([plain_len[0], plain_len[1]]) as usize;
+            if payload_len > MAX_PAYLOAD {
+                return Err(io::Error::other("snell legacy frame too large"));
+            }
+            if payload_len == 0 {
+                self.read_eof = true;
+                return Ok(());
+            }
+            self.pending_payload_len = Some(payload_len);
+        }
+    }
+
+    fn poll_flush_pending(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        while self.pending_write_pos < self.pending_write.len() {
+            match Pin::new(&mut self.raw)
+                .poll_write(cx, &self.pending_write[self.pending_write_pos..])
+            {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "snell legacy write zero",
+                    )));
+                }
+                Poll::Ready(Ok(written)) => self.pending_write_pos += written,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.pending_write.clear();
+        self.pending_write_pos = 0;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -577,140 +678,30 @@ impl AsyncRead for SnellLegacyConn {
                 return Poll::Ready(Ok(()));
             }
             if this.read_eof {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "snell legacy closed",
-                )));
+                return Poll::Ready(Ok(()));
             }
-            match this.read_state {
-                0 => {
-                    // Server salt.
-                    let mut salt = [0u8; SALT_SIZE];
-                    let mut filled = 0;
-                    loop {
-                        let mut chunk = [0u8; 64];
-                        let n = (SALT_SIZE - filled).min(chunk.len());
-                        let mut rb = ReadBuf::new(&mut chunk[..n]);
-                        match Pin::new(&mut this.raw).poll_read(cx, &mut rb) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Ready(Ok(())) => {
-                                let got = rb.filled().len();
-                                if got == 0 {
-                                    this.read_eof = true;
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::UnexpectedEof,
-                                        "snell legacy server salt truncated",
-                                    )));
-                                }
-                                salt[filled..filled + got].copy_from_slice(&chunk[..got]);
-                                filled += got;
-                                if filled == SALT_SIZE {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    let dec = LegacyCipher::new(&this.psk, &salt, this.version)
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    this.dec = Some(dec);
-                    this.read_state = 1;
-                }
-                1 => {
-                    // Frame header: 2-byte length.
-                    let mut len_buf = [0u8; 2];
-                    let mut filled = 0;
-                    while filled < 2 {
-                        let mut chunk = [0u8; 16];
-                        let mut rb = ReadBuf::new(&mut chunk[..2 - filled]);
-                        match Pin::new(&mut this.raw).poll_read(cx, &mut rb) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Ready(Ok(())) => {
-                                let got = rb.filled().len();
-                                if got == 0 {
-                                    this.read_eof = true;
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::UnexpectedEof,
-                                        "snell legacy frame header truncated",
-                                    )));
-                                }
-                                len_buf[filled..filled + got].copy_from_slice(&chunk[..got]);
-                                filled += got;
-                            }
-                        }
-                    }
-                    let len = u16::from_be_bytes(len_buf) as usize;
-                    if len > MAX_PAYLOAD {
-                        return Poll::Ready(Err(io::Error::other("snell legacy frame too large")));
-                    }
-                    if len == 0 {
-                        this.read_eof = true;
+            if let Err(error) = this.pump_decrypt() {
+                return Poll::Ready(Err(error));
+            }
+            if this.rx_pos < this.rx_plain.len() || this.read_eof {
+                continue;
+            }
+
+            let mut chunk = [0u8; 16 * 1024];
+            let mut read_buf = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut this.raw).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
+                    this.read_eof = true;
+                    if this.status_pending {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "snell legacy zero-length frame",
+                            ReplyError::Closed,
                         )));
                     }
-                    this.frame_len = len;
-                    this.pending = vec![0u8; len + 16];
-                    this.read_state = 2;
                 }
-                2 => {
-                    // Frame payload: len + 16-byte AEAD tag.
-                    let want = this.frame_len + 16;
-                    let mut filled = 0;
-                    while filled < want {
-                        let n = (want - filled).min(512);
-                        let mut chunk = [0u8; 512];
-                        let mut rb = ReadBuf::new(&mut chunk[..n]);
-                        match Pin::new(&mut this.raw).poll_read(cx, &mut rb) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Ready(Ok(())) => {
-                                let got = rb.filled().len();
-                                if got == 0 {
-                                    this.read_eof = true;
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::UnexpectedEof,
-                                        "snell legacy frame payload truncated",
-                                    )));
-                                }
-                                this.pending[filled..filled + got].copy_from_slice(&chunk[..got]);
-                                filled += got;
-                            }
-                        }
-                    }
-                    let dec = this.dec.as_ref().expect("snell legacy dec ready");
-                    let plain = dec
-                        .open(&this.dec_nonce, &this.pending)
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    incr_nonce(&mut this.dec_nonce);
-                    if this.status_pending {
-                        // First frame carries the 1-byte reply status.
-                        if plain.is_empty() {
-                            return Poll::Ready(Err(io::Error::other(
-                                "snell legacy empty status frame",
-                            )));
-                        }
-                        let status = plain[0];
-                        if status != RESP_TUNNEL {
-                            this.read_eof = true;
-                            let err = if status == RESP_ERROR {
-                                io::Error::other("snell server reported error")
-                            } else {
-                                io::Error::other(format!("snell unknown response 0x{status:02x}"))
-                            };
-                            return Poll::Ready(Err(err));
-                        }
-                        this.status_pending = false;
-                        this.rx_plain = plain[1..].to_vec();
-                    } else {
-                        this.rx_plain = plain;
-                    }
-                    this.rx_pos = 0;
-                    this.read_state = 1;
-                }
-                _ => unreachable!(),
+                Poll::Ready(Ok(())) => this.rx_raw.extend_from_slice(read_buf.filled()),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
             }
         }
     }
@@ -723,62 +714,63 @@ impl AsyncWrite for SnellLegacyConn {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        // Flush a partially-written frame first.
-        if this.pending_write_pos < this.pending_write.len() {
-            let remaining = &this.pending_write[this.pending_write_pos..];
-            match Pin::new(&mut this.raw).poll_write(cx, remaining) {
-                Poll::Ready(Ok(n)) => {
-                    this.pending_write_pos += n;
-                    if this.pending_write_pos == this.pending_write.len() {
-                        this.pending_write.clear();
-                        this.pending_write_pos = 0;
-                    }
-                    Poll::Ready(Ok(0))
+        match this.poll_flush_pending(cx) {
+            Poll::Ready(Ok(())) => {
+                if this.pending_write_accepted != 0 {
+                    return Poll::Ready(Ok(std::mem::take(&mut this.pending_write_accepted)));
                 }
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
             }
-        } else {
-            let frame = match this.frame_for_write(buf) {
-                Ok(frame) => frame,
-                Err(e) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
-            };
-            match Pin::new(&mut this.raw).poll_write(cx, &frame) {
-                Poll::Ready(Ok(n)) if n == frame.len() => Poll::Ready(Ok(buf.len())),
-                Poll::Ready(Ok(n)) => {
-                    // Partial frame write: hold the remainder, report the
-                    // payload as consumed (ordering is preserved).
-                    this.pending_write = frame;
-                    this.pending_write_pos = n;
-                    Poll::Ready(Ok(buf.len()))
-                }
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => {
-                    this.pending_write = frame;
-                    this.pending_write_pos = 0;
-                    Poll::Pending
-                }
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let accepted = buf.len().min(MAX_PAYLOAD);
+        this.pending_write = match this.frame_for_write(&buf[..accepted]) {
+            Ok(frame) => frame,
+            Err(error) => return Poll::Ready(Err(io::Error::other(error.to_string()))),
+        };
+        match this.poll_flush_pending(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(accepted)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => {
+                this.pending_write_accepted = accepted;
+                Poll::Pending
             }
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.raw).poll_flush(cx)
+        match self.poll_flush_pending(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.raw).poll_flush(cx),
+            other => other,
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.raw).poll_shutdown(cx)
+        match self.as_mut().poll_flush(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.raw).poll_shutdown(cx),
+            other => other,
+        }
     }
 }
 
 /// Marker helpers to keep the borrow checker happy inside poll_write.
 impl SnellLegacyConn {
     fn frame_for_write(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        let mut frame = Vec::with_capacity(2 + data.len() + 16);
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        let ct = self.enc.seal(&self.enc_nonce, data)?;
+        if data.len() > MAX_PAYLOAD {
+            bail!("snell legacy payload too large");
+        }
+        let encrypted_len = self
+            .enc
+            .seal(&self.enc_nonce, &(data.len() as u16).to_be_bytes())?;
         incr_nonce(&mut self.enc_nonce);
-        frame.extend_from_slice(&ct);
+        let encrypted_payload = self.enc.seal(&self.enc_nonce, data)?;
+        incr_nonce(&mut self.enc_nonce);
+        let mut frame = Vec::with_capacity(encrypted_len.len() + encrypted_payload.len());
+        frame.extend_from_slice(&encrypted_len);
+        frame.extend_from_slice(&encrypted_payload);
         Ok(frame)
     }
 }
@@ -1032,11 +1024,46 @@ mod tests {
         frame
     }
 
+    async fn read_legacy_client_frame(
+        stream: &mut tokio::io::DuplexStream,
+        psk: &[u8],
+        version: u8,
+    ) -> Vec<u8> {
+        let mut salt = [0u8; SALT_SIZE];
+        stream.read_exact(&mut salt).await.unwrap();
+        let cipher = LegacyCipher::new(psk, &salt, version).unwrap();
+        let mut nonce = [0u8; NONCE_SIZE];
+        let mut encrypted_len = [0u8; 2 + 16];
+        stream.read_exact(&mut encrypted_len).await.unwrap();
+        let plain_len = cipher.open(&nonce, &encrypted_len).unwrap();
+        incr_nonce(&mut nonce);
+        let payload_len = u16::from_be_bytes(plain_len.try_into().unwrap()) as usize;
+        let mut encrypted_payload = vec![0u8; payload_len + 16];
+        stream.read_exact(&mut encrypted_payload).await.unwrap();
+        cipher.open(&nonce, &encrypted_payload).unwrap()
+    }
+
+    fn legacy_server_reply_frame(psk: &[u8], version: u8, payload: &[u8]) -> Vec<u8> {
+        let salt = *b"server-test-salt";
+        let cipher = LegacyCipher::new(psk, &salt, version).unwrap();
+        let mut nonce = [0u8; NONCE_SIZE];
+        let encrypted_len = cipher
+            .seal(&nonce, &(payload.len() as u16).to_be_bytes())
+            .unwrap();
+        incr_nonce(&mut nonce);
+        let encrypted_payload = cipher.seal(&nonce, payload).unwrap();
+        let mut frame =
+            Vec::with_capacity(salt.len() + encrypted_len.len() + encrypted_payload.len());
+        frame.extend_from_slice(&salt);
+        frame.extend_from_slice(&encrypted_len);
+        frame.extend_from_slice(&encrypted_payload);
+        frame
+    }
+
     #[tokio::test]
     async fn legacy_handshake_uses_ss_aead2017_frames() {
-        use tokio::io::AsyncReadExt;
-        // v3: aes-128-gcm + Connect cmd. Verify the wire: salt, then a
-        // [2B len][AEAD] frame whose plaintext is the Snell CONNECT header.
+        // v3: aes-128-gcm + Connect cmd. Verify the wire uses independently
+        // encrypted length and payload records.
         let (client, mut server) = tokio::io::duplex(8192);
         let client_task = tokio::spawn(async move {
             dial_snell_over(
@@ -1050,18 +1077,7 @@ mod tests {
             .await
         });
 
-        let mut salt = [0u8; SALT_SIZE];
-        server.read_exact(&mut salt).await.unwrap();
-        let key = snell_kdf(b"test-psk", &salt).unwrap();
-        let cipher = aead(&key).unwrap();
-        let mut len_buf = [0u8; 2];
-        server.read_exact(&mut len_buf).await.unwrap();
-        let len = u16::from_be_bytes(len_buf) as usize;
-        let mut ct = vec![0u8; len + 16];
-        server.read_exact(&mut ct).await.unwrap();
-        let plain = cipher
-            .decrypt((&[0u8; NONCE_SIZE]).into(), ct.as_ref())
-            .unwrap();
+        let plain = read_legacy_client_frame(&mut server, b"test-psk", 3).await;
         assert_eq!(plain[0], 0x01, "header version");
         assert_eq!(plain[1], CMD_CONNECT, "v3 uses Connect");
         assert_eq!(plain[2], 0, "empty client id");
@@ -1075,7 +1091,6 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_v2_sends_connect_v2_and_v1_uses_chacha() {
-        use tokio::io::AsyncReadExt;
         // v2: aes-128-gcm + ConnectV2 command.
         let (client, mut server) = tokio::io::duplex(8192);
         let client_task = tokio::spawn(async move {
@@ -1089,18 +1104,7 @@ mod tests {
             )
             .await
         });
-        let mut salt = [0u8; SALT_SIZE];
-        server.read_exact(&mut salt).await.unwrap();
-        let key = snell_kdf(b"test-psk", &salt).unwrap();
-        let cipher = aead(&key).unwrap();
-        let mut len_buf = [0u8; 2];
-        server.read_exact(&mut len_buf).await.unwrap();
-        let len = u16::from_be_bytes(len_buf) as usize;
-        let mut ct = vec![0u8; len + 16];
-        server.read_exact(&mut ct).await.unwrap();
-        let plain = cipher
-            .decrypt((&[0u8; NONCE_SIZE]).into(), ct.as_ref())
-            .unwrap();
+        let plain = read_legacy_client_frame(&mut server, b"test-psk", 2).await;
         assert_eq!(plain[1], CMD_CONNECT_V2, "v2 uses ConnectV2");
         drop(server);
         let _ = client_task.await.unwrap().unwrap();
@@ -1118,21 +1122,39 @@ mod tests {
             )
             .await
         });
-        let mut salt = [0u8; SALT_SIZE];
-        server.read_exact(&mut salt).await.unwrap();
-        let key = snell_kdf32(b"test-psk", &salt).unwrap();
-        let chacha = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key).unwrap();
-        let mut len_buf = [0u8; 2];
-        server.read_exact(&mut len_buf).await.unwrap();
-        let len = u16::from_be_bytes(len_buf) as usize;
-        let mut ct = vec![0u8; len + 16];
-        server.read_exact(&mut ct).await.unwrap();
-        let plain = chacha
-            .decrypt((&[0u8; NONCE_SIZE]).into(), ct.as_ref())
-            .unwrap();
+        let plain = read_legacy_client_frame(&mut server, b"test-psk", 1).await;
         assert_eq!(plain[1], CMD_CONNECT, "v1 uses Connect");
         drop(server);
         let _ = client_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_response_survives_fragmented_transport_reads() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let server_task = tokio::spawn(async move {
+            let connect = read_legacy_client_frame(&mut server, b"test-psk", 3).await;
+            assert_eq!(connect[1], CMD_CONNECT);
+            let response = legacy_server_reply_frame(b"test-psk", 3, &[RESP_TUNNEL, b'O', b'K']);
+            for byte in response {
+                server.write_all(&[byte]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut stream = dial_snell_over(
+            AnyStream::new(client),
+            "test-psk",
+            3,
+            false,
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        let mut response = [0u8; 2];
+        stream.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"OK");
+        server_task.await.unwrap();
     }
 
     async fn read_client_frame(

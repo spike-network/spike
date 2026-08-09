@@ -13,6 +13,9 @@ use tokio::net::TcpStream;
 
 const ORIGIN_HOST: &str = "origin.test";
 const PASSWORD: &str = "interop-password";
+const SNELL_V1_PORT: u16 = 8385;
+const SNELL_V2_PORT: u16 = 8386;
+const SNELL_V3_PORT: u16 = 8387;
 const SNELL_V4_PORT: u16 = 8388;
 const SNELL_V5_PORT: u16 = 8389;
 const SNELL_V4_OBFS_PORT: u16 = 8390;
@@ -20,6 +23,9 @@ const SNELL_V5_OBFS_PORT: u16 = 8391;
 
 #[derive(Clone, Copy)]
 enum SnellCase {
+    V1,
+    V2,
+    V3,
     V4,
     V5,
     V4Reuse,
@@ -103,7 +109,7 @@ impl Drop for SpikeProcess {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker; run only in the dedicated Snell interop job"]
-async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
+async fn snell_v1_v5_reuse_http_obfs_and_auth_interoperate() {
     let network = DockerNetwork::start("snell", false).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture = |name: &str| root.join("testdata/interop").join(name);
@@ -125,6 +131,9 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
     let snell = DockerService::start(
         DockerServiceSpec::new("snell-server", interop::reference_image("mihomo").unwrap())
             .network(&network)
+            .publish(PublishedPort::tcp(SNELL_V1_PORT))
+            .publish(PublishedPort::tcp(SNELL_V2_PORT))
+            .publish(PublishedPort::tcp(SNELL_V3_PORT))
             .publish(PublishedPort::tcp(SNELL_V4_PORT))
             .publish(PublishedPort::tcp(SNELL_V5_PORT))
             .publish(PublishedPort::tcp(SNELL_V4_OBFS_PORT))
@@ -137,6 +146,9 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
     )
     .unwrap();
     for port in [
+        SNELL_V1_PORT,
+        SNELL_V2_PORT,
+        SNELL_V3_PORT,
         SNELL_V4_PORT,
         SNELL_V5_PORT,
         SNELL_V4_OBFS_PORT,
@@ -146,6 +158,9 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
     }
 
     let cases = [
+        (SNELL_V1_PORT, SnellCase::V1, "Snell v1", true),
+        (SNELL_V2_PORT, SnellCase::V2, "Snell v2", true),
+        (SNELL_V3_PORT, SnellCase::V3, "Snell v3", true),
         (SNELL_V4_PORT, SnellCase::V4, "Snell v4", false),
         (SNELL_V5_PORT, SnellCase::V5, "Snell v5", false),
         (SNELL_V4_PORT, SnellCase::V4Reuse, "Snell v4 reuse", true),
@@ -177,14 +192,14 @@ async fn snell_v4_v5_reuse_http_obfs_and_auth_interoperate() {
 
     let snell_log = std::fs::read_to_string(snell.stop().unwrap()).unwrap();
     assert!(
-        snell_log.contains("metacubex/mihomo:v1.19.28@sha256:"),
+        snell_log.contains("metacubex/mihomo:v1.19.29@sha256:"),
         "{snell_log}"
     );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     let origin_requests = origin_log.matches("GET / HTTP/1.1").count();
     assert!(
-        (6..=8).contains(&origin_requests),
-        "expected six cases plus at most one retry per reuse case: {origin_log}"
+        (9..=16).contains(&origin_requests),
+        "expected nine cases plus at most one retry per retryable case: {origin_log}"
     );
     network.stop().unwrap();
 }
@@ -207,6 +222,15 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
             .as_nanos()
     ));
     let proxy = match case {
+        SnellCase::V1 => {
+            format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=1")
+        }
+        SnellCase::V2 => {
+            format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=2")
+        }
+        SnellCase::V3 => {
+            format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=3")
+        }
         SnellCase::V4 => {
             format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=4")
         }

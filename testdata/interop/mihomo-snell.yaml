@@ -2,6 +2,24 @@ mode: direct
 log-level: debug
 ipv6: false
 listeners:
+  - name: snell-v1
+    type: snell
+    port: 8385
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 1
+  - name: snell-v2
+    type: snell
+    port: 8386
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 2
+  - name: snell-v3
+    type: snell
+    port: 8387
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 3
   - name: snell-v4
     type: snell
     port: 8388

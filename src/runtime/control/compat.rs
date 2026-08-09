@@ -1305,7 +1305,7 @@ fn proxy_parameter_classification(
             }
         }
         "encrypt-method" => encrypt_method_classification(proxy_type, value),
-        "obfs" => obfs_classification(proxy_type, value),
+        "obfs" => obfs_classification(proxy, value),
         "obfs-host" => {
             if proxy_has_active_obfs(proxy) {
                 classified(
@@ -1372,7 +1372,7 @@ fn proxy_parameter_classification(
             }
         }
         "version" => {
-            if proxy_type == "snell" && matches!(value.trim(), "4" | "5" | "6") {
+            if proxy_type == "snell" && matches!(value.trim(), "1" | "2" | "3" | "4" | "5" | "6") {
                 classified(
                     CapabilityStatus::Active,
                     "selects an implemented Snell wire version",
@@ -1438,10 +1438,15 @@ fn encrypt_method_classification(proxy_type: &str, value: &str) -> Classificatio
     }
 }
 
-fn obfs_classification(proxy_type: &str, value: &str) -> Classification {
+fn obfs_classification(proxy: &crate::profile::ParsedProxy, value: &str) -> Classification {
+    let proxy_type = proxy.type_name.to_ascii_lowercase();
     let value = value.trim().to_ascii_lowercase();
+    let snell_legacy_tls = proxy_type == "snell"
+        && value == "tls"
+        && proxy_param(proxy, "version").is_some_and(|version| matches!(version, "1" | "2" | "3"));
     if (proxy_type == "ss" && matches!(value.as_str(), "http" | "tls"))
         || (proxy_type == "snell" && value == "http")
+        || snell_legacy_tls
     {
         classified(
             CapabilityStatus::Active,
@@ -1896,6 +1901,7 @@ enabled = true
              Aes192 = ss, proxy.example.test, 8388, encrypt-method=aes-192-gcm, password=mock-secret\n\
              Xchacha = ss, proxy.example.test, 8389, encrypt-method=xchacha20-ietf-poly1305, password=mock-secret\n\
              Plain = ss, proxy.example.test, 8390, encrypt-method=none, password=mock-secret\n\
+             Snell1 = snell, proxy.example.test, 442, psk=mock-secret, version=1, obfs=tls\n\
              Snell6 = snell, proxy.example.test, 443, psk=mock-secret, version=6\n\
              VmessLegacy = vmess, proxy.example.test, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, vmess-aead=false\n",
             &ParseOptions::default(),
@@ -1912,6 +1918,20 @@ enabled = true
                 CapabilityStatus::Active,
             );
         }
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "version",
+            "Snell1",
+            CapabilityStatus::Active,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "obfs",
+            "Snell1",
+            CapabilityStatus::Active,
+        );
         assert_subject_finding_status(
             &findings,
             CapabilityCategory::ProxyParameter,
