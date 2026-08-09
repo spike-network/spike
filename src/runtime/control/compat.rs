@@ -1229,6 +1229,15 @@ fn proxy_parameter_classification(
             CapabilityStatus::Unsupported,
             "DIRECT cannot wrap an underlying policy and an empty chain target has no runtime meaning",
         ),
+        "underlying-proxy"
+            if matches!(proxy_type, "hysteria2" | "tuic" | "tuic-v5")
+                && proxy_param_nonempty(proxy, "port-hopping") =>
+        {
+            classified(
+                CapabilityStatus::Unsupported,
+                "Surge forbids combining QUIC port hopping with an underlying proxy",
+            )
+        }
         "underlying-proxy" => classified(
             CapabilityStatus::Active,
             "builds the recursive TCP and datagram policy chain",
@@ -1369,6 +1378,19 @@ fn proxy_parameter_classification(
                     "WebSocket transport parameter is not consumed unless ws is enabled",
                 )
             }
+        }
+        "port-hopping" if proxy_param_nonempty(proxy, "underlying-proxy") => classified(
+            CapabilityStatus::Unsupported,
+            "Surge forbids combining QUIC port hopping with an underlying proxy",
+        ),
+        "port-hopping-interval"
+            if proxy_param_nonempty(proxy, "port-hopping")
+                && proxy_param_nonempty(proxy, "underlying-proxy") =>
+        {
+            classified(
+                CapabilityStatus::Unsupported,
+                "the configured port-hopping schedule belongs to an invalid underlying-proxy combination",
+            )
         }
         "port-hopping-interval" => {
             if proxy_param_nonempty(proxy, "port-hopping") {
@@ -2115,6 +2137,8 @@ enabled = true
              VmessWs = vmess, proxy.example, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, ws=true, ws-path=/active, ws-headers=Host:active.example\n\
              HyNoHop = hysteria2, proxy.example, 443, password=secret, port-hopping-interval=15\n\
              HyHop = hysteria2, proxy.example, 443, password=secret, port-hopping=28000;29000, port-hopping-interval=15\n\
+             HyHopChain = hysteria2, proxy.example, 443, password=secret, port-hopping=28000;29000, port-hopping-interval=15, underlying-proxy=Tls\n\
+             TuicHopChain = tuic, proxy.example, 443, token=secret, port-hopping=28000;29000, underlying-proxy=Tls\n\
              Shell = ssh, proxy.example, 22, username=root, password=secret, token=invalid\n\
              Plain = direct, sni=unused.example, server-cert-verify-name=unused.example, underlying-proxy=Tls\n",
             &ParseOptions::default(),
@@ -2173,6 +2197,24 @@ enabled = true
             CapabilityCategory::ProxyParameter,
             "underlying-proxy",
             "Plain",
+            CapabilityStatus::Unsupported,
+        );
+        for subject in ["HyHopChain", "TuicHopChain"] {
+            for parameter in ["port-hopping", "underlying-proxy"] {
+                assert_subject_finding_status(
+                    &findings,
+                    CapabilityCategory::ProxyParameter,
+                    parameter,
+                    subject,
+                    CapabilityStatus::Unsupported,
+                );
+            }
+        }
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "port-hopping-interval",
+            "HyHopChain",
             CapabilityStatus::Unsupported,
         );
         assert_subject_finding_status(

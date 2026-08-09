@@ -798,6 +798,18 @@ pub fn leaf_from_proxy_body(body: &str) -> Result<LeafPolicy> {
         .find(|(k, _)| k.eq_ignore_ascii_case("underlying-proxy"))
         .map(|(_, v)| v.trim().trim_matches('"').to_string())
         .filter(|s| !s.is_empty());
+    if underlying.is_some()
+        && matches!(
+            p.type_name.to_ascii_lowercase().as_str(),
+            "hysteria2" | "tuic" | "tuic-v5"
+        )
+        && param_str(&p, "port-hopping").is_some_and(|value| !value.trim().is_empty())
+    {
+        bail!(
+            "{} port-hopping cannot be combined with underlying-proxy",
+            p.type_name
+        );
+    }
     let test_url = param_str(&p, "test-url").filter(|value| !value.is_empty());
     let test_timeout = match param_str(&p, "test-timeout") {
         Some(value) => Some(
@@ -1541,6 +1553,31 @@ mod tests {
         assert!(
             error.to_string().contains("mutually exclusive"),
             "{error:#}"
+        );
+    }
+
+    #[test]
+    fn quic_port_hopping_rejects_underlying_proxy() {
+        for body in [
+            "hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay",
+            "tuic, 192.0.2.1, 443, token=mock-token, port-hopping=8443;9443, underlying-proxy=Relay",
+            "tuic-v5, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay",
+        ] {
+            let error = leaf_from_proxy_body(body).unwrap_err();
+            assert!(
+                error.to_string().contains("cannot be combined"),
+                "{body}: {error:#}"
+            );
+        }
+        assert!(
+            leaf_from_proxy_body(
+                "hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443"
+            )
+            .is_ok()
+        );
+        assert!(
+            leaf_from_proxy_body("tuic, 192.0.2.1, 443, token=mock-token, underlying-proxy=Relay")
+                .is_ok()
         );
     }
 

@@ -705,6 +705,22 @@ fn validate_one_proxy(
         }
     }
 
+    if matches!(schema.name, "hysteria2" | "tuic" | "tuic-v5") {
+        let nonempty_parameter = |name: &str| {
+            parsed
+                .params
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .is_some_and(|(_, value)| !value.trim().is_empty())
+        };
+        if nonempty_parameter("port-hopping") && nonempty_parameter("underlying-proxy") {
+            diags.push(err(format!(
+                "proxy `{name}` ({}): `port-hopping` cannot be combined with `underlying-proxy`",
+                schema.name
+            )));
+        }
+    }
+
     // Surge permits an omitted password only for the plaintext `none`
     // method. All encrypted Shadowsocks methods still require it.
     if schema.name == "ss" {
@@ -1100,6 +1116,37 @@ Both = hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-s
             }),
             "expected mixed-obfuscation diagnostic: {diags:?}"
         );
+    }
+
+    #[test]
+    fn validate_quic_port_hopping_rejects_underlying_proxy() {
+        let profile = parse_str(
+            "[Proxy]\n\
+Relay = ss, 192.0.2.2, 8388, encrypt-method=aes-128-gcm, password=mock-secret, udp-relay=true\n\
+HyHop = hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443\n\
+HyChain = hysteria2, 192.0.2.1, 443, password=mock-pass, underlying-proxy=Relay\n\
+HyBoth = hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay\n\
+TuicBoth = tuic, 192.0.2.1, 443, token=mock-token, port-hopping=8443;9443, underlying-proxy=Relay\n\
+TuicV5Both = tuic-v5, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay\n\
+[Rule]\nFINAL,HyHop\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let diags = validate_proxies(&profile, false, true);
+        for valid in ["HyHop", "HyChain"] {
+            assert!(
+                !diags.iter().any(|diag| diag.message.contains(valid)),
+                "{valid} should remain valid: {diags:?}"
+            );
+        }
+        for invalid in ["HyBoth", "TuicBoth", "TuicV5Both"] {
+            assert!(
+                diags.iter().any(|diag| {
+                    diag.message.contains(invalid) && diag.message.contains("cannot be combined")
+                }),
+                "expected hopping/underlying diagnostic for {invalid}: {diags:?}"
+            );
+        }
     }
 
     #[test]
