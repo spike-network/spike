@@ -1695,7 +1695,79 @@ async fn open_leaf_datagram(
         _ => {}
     }
 
-    let prepared = if let Some(underlying) = leaf.underlying.as_deref() {
+    let wireguard_session = if let Outbound::WireGuard(config) = &leaf.outbound {
+        let underlying = leaf.underlying.clone();
+        if let Some(underlying) = underlying.as_deref()
+            && let Some(cycle_start) = chain
+                .iter()
+                .position(|visited| visited.eq_ignore_ascii_case(underlying))
+        {
+            let mut cycle = chain[cycle_start..].to_vec();
+            cycle.push(underlying.to_string());
+            bail!("policy chain cycle: {}", cycle.join(" -> "));
+        }
+        let scope = format!(
+            "{:p}:{leaf_name}:{}",
+            Arc::as_ptr(engine),
+            underlying.as_deref().unwrap_or("DIRECT")
+        );
+        let config = Arc::clone(config);
+        Some(
+            crate::runtime::outbound::wireguard::session_reused(
+                scope,
+                Arc::clone(&config),
+                || async {
+                    if let Some(underlying) = underlying.as_deref() {
+                        let mut transports = Vec::with_capacity(config.peers().len());
+                        for peer in config.peers() {
+                            let datagram = open_policy_datagram_inner(
+                                engine,
+                                underlying,
+                                peer.endpoint_host(),
+                                chain.clone(),
+                                idle_timeout,
+                                dial_options,
+                                DatagramResolvers {
+                                    target: None,
+                                    probe: resolvers.probe.clone(),
+                                    suppress_smart_failure: Arc::clone(
+                                        &resolvers.suppress_smart_failure,
+                                    ),
+                                },
+                            )
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "WireGuard underlying-proxy `{underlying}` to {}:{}",
+                                    peer.endpoint_host(),
+                                    peer.endpoint_port()
+                                )
+                            })?;
+                            transports.push(
+                                crate::runtime::outbound::wireguard::PeerTransport::Policy(
+                                    datagram,
+                                ),
+                            );
+                        }
+                        Ok(transports)
+                    } else {
+                        crate::runtime::outbound::wireguard::prepare_direct_transports(
+                            &config,
+                            resolvers.probe.clone(),
+                        )
+                        .await
+                    }
+                },
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let prepared = if wireguard_session.is_some() {
+        PreparedUnderlying::None
+    } else if let Some(underlying) = leaf.underlying.as_deref() {
         if let Some(cycle_start) = chain
             .iter()
             .position(|visited| visited.eq_ignore_ascii_case(underlying))
@@ -1891,6 +1963,7 @@ async fn open_leaf_datagram(
         idle_timeout,
         opts: dial_options,
         resolver: resolvers.target,
+        wireguard_session,
     };
     let task = tokio::spawn(async move {
         let result = run_outbound_session(session, UdpReplySink::Channel(reply_tx), rx).await;
@@ -1921,6 +1994,7 @@ struct PreparedOutboundSession {
     idle_timeout: Duration,
     opts: DialOptions,
     resolver: Option<Arc<DnsResolver>>,
+    wireguard_session: Option<Arc<crate::runtime::outbound::wireguard::WireGuardSession>>,
 }
 
 async fn run_outbound_session(
@@ -1936,6 +2010,7 @@ async fn run_outbound_session(
         idle_timeout,
         opts,
         resolver,
+        wireguard_session,
     } = session;
     match outbound {
         Outbound::Direct => match underlying {
@@ -2329,6 +2404,31 @@ async fn run_outbound_session(
                 idle_timeout,
             )
             .await
+        }
+        Outbound::WireGuard(_) => {
+            let session = wireguard_session
+                .context("WireGuard UDP session was not prepared by the policy engine")?;
+            let mut datagram = session.open_udp().await?;
+            let mut rx = rx;
+            loop {
+                tokio::select! {
+                    packet = rx.recv() => {
+                        let Some((host, port, payload)) = packet else {
+                            return Ok(());
+                        };
+                        datagram.send(&host, port, &payload).await?;
+                    }
+                    reply = datagram.recv() => {
+                        let (host, port, payload) = reply?;
+                        reply_sink.send(&host, port, &payload).await?;
+                    }
+                    _ = tokio::time::sleep(idle_timeout) => {
+                        if rx.is_empty() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
         }
         other => bail!(
             "udp relay not implemented for {:?}",

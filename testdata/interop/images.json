@@ -26,6 +26,11 @@
             "platform": "linux/amd64",
             "reference": "lscr.io/linuxserver/openssh-server:10.3_p1-r0-ls233@sha256:4e3054a3c64f19cf4ee28dcac64c030f3a722a4fe46a319f68f9e0952c7de074"
         },
+        "wireguard-server": {
+            "version": "1.0.20260223-r0-ls120",
+            "platform": "linux/amd64",
+            "reference": "lscr.io/linuxserver/wireguard:1.0.20260223-r0-ls120@sha256:917277d4b3f490d96120c56279c3fd2bdd1f8081e631921bb7c3fec02d3a0d1b"
+        },
         "shadowsocks-libev": {
             "version": "v3.3.5",
             "platform": "linux/amd64",

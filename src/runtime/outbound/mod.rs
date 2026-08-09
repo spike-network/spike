@@ -20,6 +20,7 @@ pub(crate) mod ssh;
 pub(crate) mod trojan;
 pub(crate) mod tuic;
 pub(crate) mod vmess;
+pub(crate) mod wireguard;
 mod ws;
 
 use crate::runtime::dns::DnsResolver;
@@ -525,6 +526,7 @@ pub enum Outbound {
         port_hopping: Option<PortHoppingConfig>,
     },
     Ssh(ssh::SshConfig),
+    WireGuard(Arc<wireguard::WireGuardConfig>),
 }
 
 impl Outbound {
@@ -547,6 +549,7 @@ impl Outbound {
             Self::Vmess { .. } => "vmess",
             Self::H2Connect { .. } => "h2-connect",
             Self::Ssh(_) => "ssh",
+            Self::WireGuard(_) => "wireguard",
         }
     }
 
@@ -564,6 +567,7 @@ impl Outbound {
             | Outbound::Vmess { server, port, .. }
             | Outbound::H2Connect { server, port, .. } => Some((server.as_str(), *port)),
             Outbound::Ssh(config) => Some((config.server.as_str(), config.port)),
+            Outbound::WireGuard(_) => None,
             Outbound::Hysteria2 { .. }
             | Outbound::Tuic { .. }
             | Outbound::Direct
@@ -581,6 +585,7 @@ impl Outbound {
         match self {
             Self::Direct => true,
             Self::Reject | Self::Http { .. } | Self::H2Connect { .. } | Self::Ssh(_) => false,
+            Self::WireGuard(_) => true,
             Self::Socks5 { udp_relay, .. } => *udp_relay,
             Self::Shadowsocks {
                 udp_relay, plugin, ..
@@ -767,6 +772,9 @@ pub async fn dial_with_transport(
                 ),
             };
             ssh::dial_ssh_over(stream, config, target_host, target_port, opts.timeout).await
+        }
+        Outbound::WireGuard(_) => {
+            bail!("WireGuard requires a policy-engine scoped userspace network session")
         }
         Outbound::Shadowsocks {
             server,

@@ -1,0 +1,1872 @@
+//! Application-scoped WireGuard policy.
+//!
+//! BoringTun owns the WireGuard cryptographic state while the Tailscale Rust
+//! smoltcp netstack exposes TCP and UDP sockets over the decrypted IP packets.
+//! No host interface or route is installed.
+
+use crate::profile::{Entry, Profile};
+use crate::runtime::dns::DnsResolver;
+use crate::runtime::stream::AnyStream;
+use crate::runtime::udp_relay::{PolicyDatagram, UdpSessionPacket};
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use boringtun::noise::{Tunn, TunnResult};
+use boringtun::x25519;
+use bytes::Bytes;
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::UdpSocket;
+use tokio::sync::{RwLock, mpsc};
+use tokio::task::JoinHandle;
+use ts_netstack_smoltcp::netcore::smoltcp::phy::Medium;
+use ts_netstack_smoltcp::netcore::{Channel, HasChannel, NetstackControl};
+use ts_netstack_smoltcp::{CreateSocket, Netstack, WakingPipe, WakingPipeDev};
+
+const DEFAULT_MTU: usize = 1280;
+const MIN_MTU: usize = 576;
+const MAX_MTU: usize = 1420;
+const NETWORK_PACKET_QUEUE: usize = 256;
+const MAX_POOLED_SESSIONS: usize = 128;
+const MAX_ENDPOINT_ADDRESSES: usize = 32;
+const MAX_DNS_CACHE_ENTRIES: usize = 1024;
+const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const TIMER_INTERVAL: Duration = Duration::from_millis(100);
+const EPHEMERAL_PORT_START: u16 = 49_152;
+const EPHEMERAL_PORT_COUNT: u16 = 16_384;
+const MAX_SOCKET_BIND_ATTEMPTS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AllowedIp {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl AllowedIp {
+    fn parse(value: &str) -> Result<Self> {
+        let (address, prefix) = value
+            .trim()
+            .split_once('/')
+            .with_context(|| format!("WireGuard allowed-ips `{value}` is not a CIDR"))?;
+        let address = address
+            .parse::<IpAddr>()
+            .with_context(|| format!("invalid WireGuard allowed-ips address `{address}`"))?;
+        let prefix = prefix
+            .parse::<u8>()
+            .with_context(|| format!("invalid WireGuard allowed-ips prefix `{prefix}`"))?;
+        let max = if address.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            bail!("WireGuard allowed-ips prefix {prefix} exceeds {max}");
+        }
+        Ok(Self {
+            network: mask_ip(address, prefix),
+            prefix,
+        })
+    }
+
+    fn contains(self, address: IpAddr) -> bool {
+        address.is_ipv4() == self.network.is_ipv4() && mask_ip(address, self.prefix) == self.network
+    }
+}
+
+fn mask_ip(address: IpAddr, prefix: u8) -> IpAddr {
+    match address {
+        IpAddr::V4(address) => {
+            let bits = u32::from(address);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            IpAddr::V4(Ipv4Addr::from(bits & mask))
+        }
+        IpAddr::V6(address) => {
+            let bits = u128::from(address);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            IpAddr::V6(Ipv6Addr::from(bits & mask))
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WireGuardPeerConfig {
+    public_key: [u8; 32],
+    preshared_key: Option<[u8; 32]>,
+    allowed_ips: Vec<AllowedIp>,
+    endpoint_host: String,
+    endpoint_port: u16,
+    keepalive: Option<u16>,
+    client_id: Option<[u8; 3]>,
+}
+
+impl fmt::Debug for WireGuardPeerConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WireGuardPeerConfig")
+            .field("public_key", &"<redacted>")
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("allowed_ips", &self.allowed_ips)
+            .field("endpoint_host", &self.endpoint_host)
+            .field("endpoint_port", &self.endpoint_port)
+            .field("keepalive", &self.keepalive)
+            .field("client_id", &self.client_id)
+            .finish()
+    }
+}
+
+impl WireGuardPeerConfig {
+    pub(crate) fn endpoint_host(&self) -> &str {
+        &self.endpoint_host
+    }
+
+    pub(crate) fn endpoint_port(&self) -> u16 {
+        self.endpoint_port
+    }
+
+    fn allows(&self, address: IpAddr) -> bool {
+        self.allowed_ips
+            .iter()
+            .any(|allowed| allowed.contains(address))
+    }
+}
+
+#[derive(Clone)]
+pub struct WireGuardConfig {
+    private_key: [u8; 32],
+    self_ipv4: Option<Ipv4Addr>,
+    self_ipv6: Option<Ipv6Addr>,
+    dns_servers: Vec<DnsServer>,
+    prefer_ipv6: bool,
+    mtu: usize,
+    peers: Vec<WireGuardPeerConfig>,
+    identity_digest: [u8; 32],
+}
+
+impl fmt::Debug for WireGuardConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WireGuardConfig")
+            .field("private_key", &"<redacted>")
+            .field("self_ipv4", &self.self_ipv4)
+            .field("self_ipv6", &self.self_ipv6)
+            .field("dns_servers", &self.dns_servers)
+            .field("prefer_ipv6", &self.prefer_ipv6)
+            .field("mtu", &self.mtu)
+            .field("peers", &self.peers)
+            .finish()
+    }
+}
+
+impl WireGuardConfig {
+    pub(crate) fn peers(&self) -> &[WireGuardPeerConfig] {
+        &self.peers
+    }
+
+    fn local_ip_for(&self, remote: IpAddr) -> Option<IpAddr> {
+        match remote {
+            IpAddr::V4(_) => self.self_ipv4.map(IpAddr::V4),
+            IpAddr::V6(_) => self.self_ipv6.map(IpAddr::V6),
+        }
+    }
+
+    fn peer_for(&self, address: IpAddr) -> Option<usize> {
+        self.peers
+            .iter()
+            .enumerate()
+            .flat_map(|(peer, config)| {
+                config
+                    .allowed_ips
+                    .iter()
+                    .filter(move |allowed| allowed.contains(address))
+                    .map(move |allowed| (peer, allowed.prefix))
+            })
+            .max_by_key(|(_, prefix)| *prefix)
+            .map(|(peer, _)| peer)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DnsServer {
+    Address(SocketAddr),
+    System,
+}
+
+/// Compile one Surge `[WireGuard name]` section into a runtime configuration.
+pub(crate) fn config_from_profile(
+    profile: &Profile,
+    section_name: &str,
+) -> Result<Arc<WireGuardConfig>> {
+    let section = profile
+        .sections_named("WireGuard")
+        .find(|section| section.arg.as_deref() == Some(section_name))
+        .with_context(|| format!("missing [WireGuard {section_name}]"))?;
+
+    let mut private_key = None;
+    let mut self_ipv4 = None;
+    let mut self_ipv6 = None;
+    let mut dns_servers = Vec::new();
+    let mut prefer_ipv6 = false;
+    let mut mtu = DEFAULT_MTU;
+    let mut peers = Vec::new();
+
+    for entry in &section.entries {
+        let Entry::KeyValue { key, value, .. } = entry else {
+            continue;
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "private-key" => {
+                set_once(
+                    &mut private_key,
+                    parse_key(value, "WireGuard private-key")?,
+                    "private-key",
+                )?;
+            }
+            "self-ip" => {
+                let address = value
+                    .trim()
+                    .parse::<Ipv4Addr>()
+                    .with_context(|| format!("invalid WireGuard self-ip `{value}`"))?;
+                set_once(&mut self_ipv4, address, "self-ip")?;
+            }
+            "self-ip-v6" => {
+                let address = value
+                    .trim()
+                    .parse::<Ipv6Addr>()
+                    .with_context(|| format!("invalid WireGuard self-ip-v6 `{value}`"))?;
+                set_once(&mut self_ipv6, address, "self-ip-v6")?;
+            }
+            "dns-server" => {
+                for value in split_quoted_csv(value)? {
+                    dns_servers.push(parse_dns_server(&value)?);
+                }
+            }
+            "prefer-ipv6" => prefer_ipv6 = parse_bool(value, "prefer-ipv6")?,
+            "mtu" => {
+                mtu = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("invalid WireGuard mtu `{value}`"))?;
+                if !(MIN_MTU..=MAX_MTU).contains(&mtu) {
+                    bail!("WireGuard mtu must be between {MIN_MTU} and {MAX_MTU}, got {mtu}");
+                }
+            }
+            "peer" => {
+                for peer in split_peer_groups(value)? {
+                    peers.push(parse_peer(&peer)?);
+                }
+            }
+            other => bail!("unsupported [WireGuard {section_name}] key `{other}`"),
+        }
+    }
+
+    let private_key = private_key.context("WireGuard section is missing private-key")?;
+    if private_key == [0; 32] {
+        bail!("WireGuard private-key must not be all zeroes");
+    }
+    if self_ipv4.is_none() && self_ipv6.is_none() {
+        bail!("WireGuard section requires self-ip or self-ip-v6");
+    }
+    if peers.is_empty() {
+        bail!("WireGuard section requires at least one peer");
+    }
+    for server in &dns_servers {
+        let DnsServer::Address(server) = server else {
+            continue;
+        };
+        if match server.ip() {
+            IpAddr::V4(_) => self_ipv4.is_none(),
+            IpAddr::V6(_) => self_ipv6.is_none(),
+        } {
+            bail!(
+                "WireGuard dns-server {} has no matching local tunnel address",
+                server.ip()
+            );
+        }
+        if !peers.iter().any(|peer| peer.allows(server.ip())) {
+            bail!(
+                "WireGuard dns-server {} is not covered by any peer allowed-ips route",
+                server.ip()
+            );
+        }
+    }
+
+    let identity_digest = config_digest(
+        &private_key,
+        self_ipv4,
+        self_ipv6,
+        &dns_servers,
+        prefer_ipv6,
+        mtu,
+        &peers,
+    );
+    Ok(Arc::new(WireGuardConfig {
+        private_key,
+        self_ipv4,
+        self_ipv6,
+        dns_servers,
+        prefer_ipv6,
+        mtu,
+        peers,
+        identity_digest,
+    }))
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<()> {
+    if slot.replace(value).is_some() {
+        bail!("duplicate WireGuard {name}");
+    }
+    Ok(())
+}
+
+fn parse_bool(value: &str, name: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => bail!("WireGuard {name} expects a Boolean, got `{value}`"),
+    }
+}
+
+fn parse_key(value: &str, label: &str) -> Result<[u8; 32]> {
+    let value = value.trim().trim_matches('"');
+    let decoded = if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut bytes = [0; 32];
+        for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+            let pair = std::str::from_utf8(pair).expect("ASCII hex pair");
+            bytes[index] = u8::from_str_radix(pair, 16)
+                .with_context(|| format!("invalid hexadecimal {label}"))?;
+        }
+        bytes.to_vec()
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .with_context(|| format!("invalid Base64 {label}"))?
+    };
+    decoded
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{label} must decode to exactly 32 bytes"))
+}
+
+fn parse_dns_server(value: &str) -> Result<DnsServer> {
+    let value = value.trim().trim_matches('"');
+    if value.eq_ignore_ascii_case("system") {
+        return Ok(DnsServer::System);
+    }
+    let address = if let Ok(address) = value.parse::<SocketAddr>() {
+        address
+    } else {
+        SocketAddr::new(
+            value
+                .parse::<IpAddr>()
+                .with_context(|| format!("invalid WireGuard dns-server `{value}`"))?,
+            53,
+        )
+    };
+    if address.port() == 0 || address.ip().is_unspecified() || address.ip().is_multicast() {
+        bail!("WireGuard dns-server `{value}` must be a unicast address with a nonzero port");
+    }
+    Ok(DnsServer::Address(address))
+}
+
+fn split_quoted_csv(value: &str) -> Result<Vec<String>> {
+    let mut values = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for character in value.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                if !current.trim().is_empty() {
+                    values.push(current.trim().to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    if quoted {
+        bail!("unterminated quoted WireGuard value");
+    }
+    if !current.trim().is_empty() {
+        values.push(current.trim().to_string());
+    }
+    Ok(values)
+}
+
+fn split_peer_groups(value: &str) -> Result<Vec<String>> {
+    let mut groups = Vec::new();
+    let mut start = None;
+    let mut depth = 0u32;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, character) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '(' if !quoted => {
+                if depth == 0 {
+                    start = Some(index + 1);
+                }
+                depth += 1;
+            }
+            ')' if !quoted => {
+                if depth == 0 {
+                    bail!("WireGuard peer has an unmatched closing parenthesis");
+                }
+                depth -= 1;
+                if depth == 0 {
+                    let start = start.take().expect("peer group start");
+                    groups.push(value[start..index].trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if quoted || depth != 0 {
+        bail!("WireGuard peer definition is unterminated");
+    }
+    if groups.is_empty() || value.replace(',', "").trim().is_empty() {
+        bail!("WireGuard peer definition must be parenthesized");
+    }
+    let mut outside = String::new();
+    let mut depth = 0u32;
+    let mut quoted = false;
+    for character in value.chars() {
+        match character {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth = depth.saturating_sub(1),
+            ',' if depth == 0 && !quoted => {}
+            character if depth == 0 && !character.is_whitespace() => outside.push(character),
+            _ => {}
+        }
+    }
+    if !outside.is_empty() {
+        bail!("unexpected text outside WireGuard peer parentheses: `{outside}`");
+    }
+    Ok(groups)
+}
+
+fn parse_peer(value: &str) -> Result<WireGuardPeerConfig> {
+    let synthetic = format!("wireguard,{value}");
+    let parsed = crate::profile::parse_proxy_body(&synthetic).map_err(anyhow::Error::msg)?;
+    if !parsed.positional.is_empty() {
+        bail!("WireGuard peer contains an unkeyed value; quote comma-separated allowed-ips");
+    }
+    for key in parsed.params.keys() {
+        if ![
+            "public-key",
+            "preshared-key",
+            "allowed-ips",
+            "endpoint",
+            "keepalive",
+            "client-id",
+        ]
+        .iter()
+        .any(|allowed| key.eq_ignore_ascii_case(allowed))
+        {
+            bail!("unsupported WireGuard peer field `{key}`");
+        }
+    }
+    let param = |name: &str| {
+        parsed
+            .params
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    let public_key = parse_key(
+        param("public-key").context("WireGuard peer is missing public-key")?,
+        "WireGuard peer public-key",
+    )?;
+    if public_key == [0; 32] {
+        bail!("WireGuard peer public-key must not be all zeroes");
+    }
+    let preshared_key = param("preshared-key")
+        .map(|value| parse_key(value, "WireGuard peer preshared-key"))
+        .transpose()?;
+    let allowed_ips =
+        split_quoted_csv(param("allowed-ips").context("WireGuard peer is missing allowed-ips")?)?
+            .into_iter()
+            .map(|value| AllowedIp::parse(&value))
+            .collect::<Result<Vec<_>>>()?;
+    if allowed_ips.is_empty() {
+        bail!("WireGuard peer allowed-ips must not be empty");
+    }
+    let (endpoint_host, endpoint_port) =
+        parse_endpoint(param("endpoint").context("WireGuard peer is missing endpoint")?)?;
+    let keepalive = param("keepalive")
+        .map(|value| {
+            value
+                .trim()
+                .parse::<u16>()
+                .with_context(|| format!("invalid WireGuard peer keepalive `{value}`"))
+        })
+        .transpose()?
+        .filter(|value| *value != 0);
+    let client_id = param("client-id").map(parse_client_id).transpose()?;
+    Ok(WireGuardPeerConfig {
+        public_key,
+        preshared_key,
+        allowed_ips,
+        endpoint_host,
+        endpoint_port,
+        keepalive,
+        client_id,
+    })
+}
+
+fn parse_endpoint(value: &str) -> Result<(String, u16)> {
+    let value = value.trim().trim_matches('"');
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        if address.port() == 0 {
+            bail!("WireGuard peer endpoint port must not be zero");
+        }
+        return Ok((address.ip().to_string(), address.port()));
+    }
+    let (host, port) = value
+        .rsplit_once(':')
+        .with_context(|| format!("WireGuard peer endpoint `{value}` must include a port"))?;
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || host.contains(':') {
+        bail!("invalid WireGuard peer endpoint host `{host}`");
+    }
+    let port = port
+        .trim()
+        .parse::<u16>()
+        .with_context(|| format!("invalid WireGuard peer endpoint port `{port}`"))?;
+    if port == 0 {
+        bail!("WireGuard peer endpoint port must not be zero");
+    }
+    Ok((host.to_string(), port))
+}
+
+fn parse_client_id(value: &str) -> Result<[u8; 3]> {
+    let value = value.trim().trim_matches('"');
+    if value.contains('/') {
+        let values = value
+            .split('/')
+            .map(|part| {
+                part.parse::<u8>()
+                    .with_context(|| format!("invalid WireGuard peer client-id `{value}`"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return values
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("WireGuard peer client-id requires three decimal bytes"));
+    }
+    let hex = value.strip_prefix("0x").unwrap_or(value);
+    if hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut output = [0; 3];
+        for (index, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+            output[index] =
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII client-id hex"), 16)?;
+        }
+        return Ok(output);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .with_context(|| format!("invalid WireGuard peer client-id `{value}`"))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("WireGuard peer client-id Base64 must decode to three bytes"))
+}
+
+fn config_digest(
+    private_key: &[u8; 32],
+    self_ipv4: Option<Ipv4Addr>,
+    self_ipv6: Option<Ipv6Addr>,
+    dns_servers: &[DnsServer],
+    prefer_ipv6: bool,
+    mtu: usize,
+    peers: &[WireGuardPeerConfig],
+) -> [u8; 32] {
+    let mut digest = blake3::Hasher::new();
+    digest.update(private_key);
+    digest.update(self_ipv4.map_or([0; 4], |ip| ip.octets()).as_slice());
+    digest.update(self_ipv6.map_or([0; 16], |ip| ip.octets()).as_slice());
+    digest.update(&[u8::from(prefer_ipv6)]);
+    digest.update(&mtu.to_le_bytes());
+    for server in dns_servers {
+        digest.update(format!("{server:?}\0").as_bytes());
+    }
+    for peer in peers {
+        digest.update(&peer.public_key);
+        digest.update(peer.preshared_key.as_ref().map_or(&[0; 32], |key| key));
+        digest.update(peer.endpoint_host.as_bytes());
+        digest.update(&peer.endpoint_port.to_le_bytes());
+        digest.update(&peer.keepalive.unwrap_or(0).to_le_bytes());
+        digest.update(&peer.client_id.unwrap_or([0; 3]));
+        for allowed in &peer.allowed_ips {
+            digest.update(format!("{allowed:?}\0").as_bytes());
+        }
+    }
+    *digest.finalize().as_bytes()
+}
+
+pub(crate) enum PeerTransport {
+    Direct(Arc<UdpSocket>),
+    Policy(PolicyDatagram),
+}
+
+pub(crate) async fn prepare_direct_transports(
+    config: &WireGuardConfig,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<Vec<PeerTransport>> {
+    let mut transports = Vec::with_capacity(config.peers.len());
+    for peer in &config.peers {
+        let addresses = resolve_endpoint_addresses(peer, resolver.as_deref()).await?;
+        let mut last_error = None;
+        let mut connected = None;
+        for address in addresses {
+            let bind = if address.is_ipv4() {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            } else {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            };
+            match UdpSocket::bind(bind).await {
+                Ok(socket) => match socket.connect(address).await {
+                    Ok(()) => {
+                        connected = Some(socket);
+                        break;
+                    }
+                    Err(error) => last_error = Some(error),
+                },
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let socket = connected.with_context(|| {
+            format!(
+                "connect WireGuard endpoint {}:{}{}",
+                peer.endpoint_host,
+                peer.endpoint_port,
+                last_error
+                    .as_ref()
+                    .map(|error| format!(": {error}"))
+                    .unwrap_or_default()
+            )
+        })?;
+        transports.push(PeerTransport::Direct(Arc::new(socket)));
+    }
+    Ok(transports)
+}
+
+async fn resolve_endpoint_addresses(
+    peer: &WireGuardPeerConfig,
+    resolver: Option<&DnsResolver>,
+) -> Result<Vec<SocketAddr>> {
+    if let Ok(address) = peer.endpoint_host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, peer.endpoint_port)]);
+    }
+    let mut addresses = if let Some(resolver) = resolver {
+        resolver
+            .resolve(&peer.endpoint_host)
+            .await
+            .into_iter()
+            .map(|address| SocketAddr::new(address, peer.endpoint_port))
+            .collect::<Vec<_>>()
+    } else {
+        tokio::net::lookup_host((peer.endpoint_host.as_str(), peer.endpoint_port))
+            .await
+            .with_context(|| {
+                format!(
+                    "resolve WireGuard endpoint {}:{}",
+                    peer.endpoint_host, peer.endpoint_port
+                )
+            })?
+            .collect::<Vec<_>>()
+    };
+    addresses.sort();
+    addresses.dedup();
+    addresses.truncate(MAX_ENDPOINT_ADDRESSES);
+    if addresses.is_empty() {
+        bail!(
+            "WireGuard endpoint {}:{} resolved to no addresses",
+            peer.endpoint_host,
+            peer.endpoint_port
+        );
+    }
+    Ok(addresses)
+}
+
+enum PeerEvent {
+    Packet { peer: usize, packet: Vec<u8> },
+    Error { peer: usize, reason: String },
+}
+
+async fn run_direct_peer(
+    peer: usize,
+    socket: Arc<UdpSocket>,
+    mut outgoing: mpsc::Receiver<Vec<u8>>,
+    incoming: mpsc::Sender<PeerEvent>,
+) {
+    let mut buffer = vec![0; 65_535];
+    loop {
+        tokio::select! {
+            packet = outgoing.recv() => {
+                let Some(packet) = packet else {
+                    return;
+                };
+                if let Err(error) = socket.send(&packet).await {
+                    let _ = incoming.send(PeerEvent::Error {
+                        peer,
+                        reason: format!("send WireGuard endpoint datagram: {error}"),
+                    }).await;
+                    return;
+                }
+            }
+            received = socket.recv(&mut buffer) => {
+                match received {
+                    Ok(length) => {
+                        if incoming.send(PeerEvent::Packet {
+                            peer,
+                            packet: buffer[..length].to_vec(),
+                        }).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = incoming.send(PeerEvent::Error {
+                            peer,
+                            reason: format!("receive WireGuard endpoint datagram: {error}"),
+                        }).await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_policy_peer(
+    peer: usize,
+    endpoint_host: String,
+    endpoint_port: u16,
+    mut datagram: PolicyDatagram,
+    mut outgoing: mpsc::Receiver<Vec<u8>>,
+    incoming: mpsc::Sender<PeerEvent>,
+) {
+    loop {
+        tokio::select! {
+            packet = outgoing.recv() => {
+                let Some(packet) = packet else {
+                    return;
+                };
+                if let Err(error) = datagram
+                    .send(endpoint_host.clone(), endpoint_port, packet)
+                    .await
+                {
+                    let _ = incoming.send(PeerEvent::Error {
+                        peer,
+                        reason: format!("send WireGuard underlying datagram: {error:#}"),
+                    }).await;
+                    return;
+                }
+            }
+            received = datagram.recv() => {
+                match received {
+                    Ok((_, _, packet)) => {
+                        if incoming.send(PeerEvent::Packet { peer, packet }).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = incoming.send(PeerEvent::Error {
+                            peer,
+                            reason: format!("receive WireGuard underlying datagram: {error:#}"),
+                        }).await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct TunnelPeer {
+    config: WireGuardPeerConfig,
+    tunnel: Tunn,
+}
+
+enum OwnedTunnResult {
+    Done,
+    Network(Vec<u8>),
+    Tunnel(Vec<u8>, IpAddr),
+    Error(String),
+}
+
+fn own_tunn_result(result: TunnResult<'_>) -> OwnedTunnResult {
+    match result {
+        TunnResult::Done => OwnedTunnResult::Done,
+        TunnResult::Err(error) => OwnedTunnResult::Error(format!("{error:?}")),
+        TunnResult::WriteToNetwork(packet) => OwnedTunnResult::Network(packet.to_vec()),
+        TunnResult::WriteToTunnelV4(packet, source) => {
+            OwnedTunnResult::Tunnel(packet.to_vec(), IpAddr::V4(source))
+        }
+        TunnResult::WriteToTunnelV6(packet, source) => {
+            OwnedTunnResult::Tunnel(packet.to_vec(), IpAddr::V6(source))
+        }
+    }
+}
+
+async fn send_peer_packet(
+    peer: usize,
+    mut packet: Vec<u8>,
+    peers: &[TunnelPeer],
+    transports: &[mpsc::Sender<Vec<u8>>],
+) -> Result<()> {
+    if let Some(client_id) = peers[peer].config.client_id {
+        if packet.len() < 4 {
+            bail!("WireGuard produced a packet shorter than its message header");
+        }
+        packet[1..4].copy_from_slice(&client_id);
+    }
+    transports[peer]
+        .send(packet)
+        .await
+        .map_err(|_| anyhow::anyhow!("WireGuard peer transport {peer} stopped"))
+}
+
+async fn run_wireguard_driver(
+    config: Arc<WireGuardConfig>,
+    mut pipe: WakingPipe,
+    mut peers: Vec<TunnelPeer>,
+    peer_transports: Vec<mpsc::Sender<Vec<u8>>>,
+    mut peer_events: mpsc::Receiver<PeerEvent>,
+    healthy: Arc<AtomicBool>,
+) {
+    let mut timer = tokio::time::interval(TIMER_INTERVAL);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let result = async {
+        loop {
+            tokio::select! {
+                packet = pipe.rx.recv_async() => {
+                    let Some(packet) = packet else {
+                        return Ok(());
+                    };
+                    let destination = Tunn::dst_address(&packet)
+                        .context("WireGuard netstack emitted a malformed IP packet")?;
+                    let peer = config.peer_for(destination).with_context(|| {
+                        format!("no WireGuard peer allowed-ips route for {destination}")
+                    })?;
+                    let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
+                    let result = peers[peer].tunnel.encapsulate(&packet, &mut output);
+                    match own_tunn_result(result) {
+                        OwnedTunnResult::Network(packet) => {
+                            send_peer_packet(peer, packet, &peers, &peer_transports).await?;
+                        }
+                        OwnedTunnResult::Done => {}
+                        OwnedTunnResult::Error(error) => {
+                            bail!("WireGuard encapsulation failed for peer {peer}: {error}");
+                        }
+                        OwnedTunnResult::Tunnel(_, _) => {
+                            bail!("WireGuard encapsulation returned an inbound tunnel packet");
+                        }
+                    }
+                }
+                event = peer_events.recv() => {
+                    let Some(event) = event else {
+                        bail!("all WireGuard peer transports stopped");
+                    };
+                    match event {
+                        PeerEvent::Error { peer, reason } => {
+                            bail!("WireGuard peer {peer} transport failed: {reason}");
+                        }
+                        PeerEvent::Packet { peer, mut packet } => {
+                            if peers[peer].config.client_id.is_some() && packet.len() >= 4 {
+                                packet[1..4].fill(0);
+                            }
+                            let mut input = packet.as_slice();
+                            loop {
+                                let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
+                                let result = peers[peer]
+                                    .tunnel
+                                    .decapsulate(None, input, &mut output);
+                                input = &[];
+                                match own_tunn_result(result) {
+                                    OwnedTunnResult::Done => break,
+                                    OwnedTunnResult::Network(packet) => {
+                                        send_peer_packet(peer, packet, &peers, &peer_transports).await?;
+                                    }
+                                    OwnedTunnResult::Tunnel(packet, source) => {
+                                        if peers[peer].config.allows(source) {
+                                            pipe.tx.send_async(&packet).await;
+                                        } else {
+                                            tracing::warn!(peer, %source, "dropping WireGuard packet outside peer allowed-ips");
+                                        }
+                                    }
+                                    OwnedTunnResult::Error(error) => {
+                                        tracing::debug!(peer, %error, "dropping invalid WireGuard datagram");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = timer.tick() => {
+                    for peer in 0..peers.len() {
+                        let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
+                        let result = peers[peer].tunnel.update_timers(&mut output);
+                        match own_tunn_result(result) {
+                            OwnedTunnResult::Network(packet) => {
+                                send_peer_packet(peer, packet, &peers, &peer_transports).await?;
+                            }
+                            OwnedTunnResult::Done => {}
+                            OwnedTunnResult::Error(error) => {
+                                tracing::trace!(peer, %error, "WireGuard timer event");
+                            }
+                            OwnedTunnResult::Tunnel(_, _) => {
+                                bail!("WireGuard timer returned an inbound tunnel packet");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .await;
+    if let Err(error) = result {
+        healthy.store(false, Ordering::Release);
+        tracing::warn!(error = %format_args!("{error:#}"), "WireGuard session stopped");
+    }
+}
+
+pub(crate) struct WireGuardSession {
+    config: Arc<WireGuardConfig>,
+    command: Channel,
+    healthy: Arc<AtomicBool>,
+    next_port: AtomicU16,
+    dns_cache: RwLock<HashMap<String, DnsCacheEntry>>,
+    stack_task: JoinHandle<()>,
+    driver_task: JoinHandle<()>,
+    peer_tasks: Vec<JoinHandle<()>>,
+}
+
+impl fmt::Debug for WireGuardSession {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WireGuardSession")
+            .field("config", &self.config)
+            .field("healthy", &self.healthy.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for WireGuardSession {
+    fn drop(&mut self) {
+        self.driver_task.abort();
+        self.stack_task.abort();
+        for task in &self.peer_tasks {
+            task.abort();
+        }
+    }
+}
+
+impl WireGuardSession {
+    async fn start(
+        config: Arc<WireGuardConfig>,
+        transports: Vec<PeerTransport>,
+    ) -> Result<Arc<Self>> {
+        if transports.len() != config.peers.len() {
+            bail!(
+                "WireGuard transport count {} does not match peer count {}",
+                transports.len(),
+                config.peers.len()
+            );
+        }
+
+        let mut netstack_config = ts_netstack_smoltcp::netcore::Config {
+            mtu: config.mtu,
+            udp_buffer_size: 65_535,
+            udp_message_count: 64,
+            tcp_buffer_size: 64 * 1024,
+            command_channel_capacity: Some(256),
+            ..Default::default()
+        };
+        netstack_config.mtu = config.mtu;
+        let (stack_pipe, network_pipe) = WakingPipe::bounded(NETWORK_PACKET_QUEUE);
+        let device = WakingPipeDev {
+            pipe: stack_pipe,
+            medium: Medium::Ip,
+            mtu: config.mtu,
+        };
+        let stack = Netstack::new(device, netstack_config);
+        let command = stack.command_channel();
+        let stack_task = stack.spawn_tokio();
+        let addresses = config
+            .self_ipv4
+            .map(IpAddr::V4)
+            .into_iter()
+            .chain(config.self_ipv6.map(IpAddr::V6));
+        if let Err(error) = command.set_ips(addresses).await {
+            stack_task.abort();
+            return Err(anyhow::anyhow!(error)).context("configure WireGuard userspace netstack");
+        }
+
+        let (peer_event_tx, peer_events) = mpsc::channel(NETWORK_PACKET_QUEUE);
+        let mut peer_senders = Vec::with_capacity(transports.len());
+        let mut peer_tasks = Vec::with_capacity(transports.len());
+        for (index, transport) in transports.into_iter().enumerate() {
+            let (sender, receiver) = mpsc::channel(NETWORK_PACKET_QUEUE);
+            peer_senders.push(sender);
+            let events = peer_event_tx.clone();
+            let endpoint_host = config.peers[index].endpoint_host.clone();
+            let endpoint_port = config.peers[index].endpoint_port;
+            peer_tasks.push(match transport {
+                PeerTransport::Direct(socket) => {
+                    tokio::spawn(run_direct_peer(index, socket, receiver, events))
+                }
+                PeerTransport::Policy(datagram) => tokio::spawn(run_policy_peer(
+                    index,
+                    endpoint_host,
+                    endpoint_port,
+                    datagram,
+                    receiver,
+                    events,
+                )),
+            });
+        }
+        drop(peer_event_tx);
+
+        let private = x25519::StaticSecret::from(config.private_key);
+        let peers = config
+            .peers
+            .iter()
+            .enumerate()
+            .map(|(index, peer)| TunnelPeer {
+                config: peer.clone(),
+                tunnel: Tunn::new(
+                    private.clone(),
+                    x25519::PublicKey::from(peer.public_key),
+                    peer.preshared_key,
+                    peer.keepalive,
+                    u32::try_from(index + 1).expect("bounded WireGuard peer count"),
+                    None,
+                ),
+            })
+            .collect();
+        let healthy = Arc::new(AtomicBool::new(true));
+        let driver_task = tokio::spawn(run_wireguard_driver(
+            Arc::clone(&config),
+            network_pipe,
+            peers,
+            peer_senders,
+            peer_events,
+            Arc::clone(&healthy),
+        ));
+        Ok(Arc::new(Self {
+            config,
+            command,
+            healthy,
+            next_port: AtomicU16::new(rand::random()),
+            dns_cache: RwLock::new(HashMap::new()),
+            stack_task,
+            driver_task,
+            peer_tasks,
+        }))
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+            && !self.stack_task.is_finished()
+            && !self.driver_task.is_finished()
+            && self.peer_tasks.iter().all(|task| !task.is_finished())
+    }
+
+    fn allocate_port(&self) -> u16 {
+        EPHEMERAL_PORT_START + self.next_port.fetch_add(1, Ordering::Relaxed) % EPHEMERAL_PORT_COUNT
+    }
+
+    fn route_for(&self, address: IpAddr) -> Result<()> {
+        if self.config.local_ip_for(address).is_none() {
+            bail!(
+                "WireGuard has no local {} tunnel address",
+                if address.is_ipv4() { "IPv4" } else { "IPv6" }
+            );
+        }
+        if self.config.peer_for(address).is_none() {
+            bail!("no WireGuard peer allowed-ips route for {address}");
+        }
+        Ok(())
+    }
+
+    async fn connect_ip(
+        self: &Arc<Self>,
+        remote: SocketAddr,
+        timeout: Duration,
+    ) -> Result<OwnedWireGuardStream> {
+        self.route_for(remote.ip())?;
+        let local_ip = self
+            .config
+            .local_ip_for(remote.ip())
+            .expect("route_for checked local family");
+        let mut last_error = None;
+        for _ in 0..MAX_SOCKET_BIND_ATTEMPTS {
+            let local = SocketAddr::new(local_ip, self.allocate_port());
+            match tokio::time::timeout(timeout, self.command.tcp_connect(local, remote)).await {
+                Ok(Ok(stream)) => {
+                    return Ok(OwnedWireGuardStream {
+                        inner: stream,
+                        session: Arc::clone(self),
+                    });
+                }
+                Ok(Err(error)) => last_error = Some(anyhow::anyhow!(error)),
+                Err(_) => bail!("WireGuard TCP connect to {remote} timed out after {timeout:?}"),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no WireGuard local TCP port available")))
+            .with_context(|| format!("WireGuard TCP connect to {remote}"))
+    }
+
+    pub(crate) async fn connect(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<AnyStream> {
+        let operation = async {
+            let addresses = self.resolve_target(host).await?;
+            let mut last_error = None;
+            for address in addresses {
+                match self
+                    .connect_ip(SocketAddr::new(address, port), timeout)
+                    .await
+                {
+                    Ok(stream) => return Ok(AnyStream::new(stream)),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            Err(last_error.unwrap_or_else(|| {
+                anyhow::anyhow!("WireGuard resolved `{host}` to no usable addresses")
+            }))
+        };
+        tokio::time::timeout(timeout, operation)
+            .await
+            .with_context(|| {
+                format!("WireGuard connect to {host}:{port} timed out after {timeout:?}")
+            })?
+    }
+
+    async fn bind_udp(
+        self: &Arc<Self>,
+        local_ip: IpAddr,
+    ) -> Result<Arc<ts_netstack_smoltcp::netsock::UdpSocket>> {
+        let mut last_error = None;
+        for _ in 0..MAX_SOCKET_BIND_ATTEMPTS {
+            let endpoint = SocketAddr::new(local_ip, self.allocate_port());
+            match self.command.udp_bind(endpoint).await {
+                Ok(socket) => return Ok(Arc::new(socket)),
+                Err(error) => last_error = Some(anyhow::anyhow!(error)),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no WireGuard local UDP port available")))
+            .context("bind WireGuard UDP socket")
+    }
+
+    pub(crate) async fn open_udp(self: &Arc<Self>) -> Result<WireGuardUdp> {
+        WireGuardUdp::new(Arc::clone(self)).await
+    }
+}
+
+struct OwnedWireGuardStream {
+    inner: ts_netstack_smoltcp::netsock::TcpStream,
+    #[allow(dead_code)]
+    session: Arc<WireGuardSession>,
+}
+
+impl AsyncRead for OwnedWireGuardStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for OwnedWireGuardStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(context, buffer)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct PoolKey {
+    scope: String,
+    identity_digest: [u8; 32],
+}
+
+static SESSION_POOL: OnceLock<Mutex<HashMap<PoolKey, Arc<WireGuardSession>>>> = OnceLock::new();
+static SESSION_LOCKS: OnceLock<Mutex<HashMap<PoolKey, Weak<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn session_pool() -> &'static Mutex<HashMap<PoolKey, Arc<WireGuardSession>>> {
+    SESSION_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn connect_lock(key: &PoolKey) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = SESSION_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key.clone(), Arc::downgrade(&lock));
+    lock
+}
+
+fn cached_session(key: &PoolKey) -> Option<Arc<WireGuardSession>> {
+    let mut pool = session_pool().lock().unwrap();
+    if pool.get(key).is_some_and(|session| !session.is_healthy()) {
+        pool.remove(key);
+    }
+    pool.get(key).cloned()
+}
+
+fn store_session(key: PoolKey, session: Arc<WireGuardSession>) {
+    let mut pool = session_pool().lock().unwrap();
+    pool.retain(|_, session| session.is_healthy());
+    if pool.len() >= MAX_POOLED_SESSIONS
+        && let Some(evicted) = pool
+            .iter()
+            .find(|(_, session)| Arc::strong_count(session) == 1)
+            .map(|(key, _)| key.clone())
+    {
+        pool.remove(&evicted);
+    }
+    pool.insert(key, session);
+}
+
+pub(crate) async fn session_reused<F, Fut>(
+    scope: String,
+    config: Arc<WireGuardConfig>,
+    make_transports: F,
+) -> Result<Arc<WireGuardSession>>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<Vec<PeerTransport>>> + Send,
+{
+    let key = PoolKey {
+        scope,
+        identity_digest: config.identity_digest,
+    };
+    if let Some(session) = cached_session(&key) {
+        return Ok(session);
+    }
+    let lock = connect_lock(&key);
+    let _guard = lock.lock().await;
+    if let Some(session) = cached_session(&key) {
+        return Ok(session);
+    }
+    let transports = make_transports().await?;
+    let session = WireGuardSession::start(config, transports).await?;
+    store_session(key, Arc::clone(&session));
+    Ok(session)
+}
+
+pub(crate) fn clear_session_scopes(prefix: &str) {
+    session_pool()
+        .lock()
+        .unwrap()
+        .retain(|key, _| !key.scope.starts_with(prefix));
+    if let Some(locks) = SESSION_LOCKS.get() {
+        locks
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.scope.starts_with(prefix));
+    }
+}
+
+enum UdpReceive {
+    Packet(SocketAddr, Bytes),
+    Error(String),
+}
+
+pub(crate) struct WireGuardUdp {
+    session: Arc<WireGuardSession>,
+    ipv4: Option<Arc<ts_netstack_smoltcp::netsock::UdpSocket>>,
+    ipv6: Option<Arc<ts_netstack_smoltcp::netsock::UdpSocket>>,
+    incoming: mpsc::Receiver<UdpReceive>,
+    tasks: Vec<JoinHandle<()>>,
+    names: HashMap<SocketAddr, String>,
+}
+
+impl WireGuardUdp {
+    async fn new(session: Arc<WireGuardSession>) -> Result<Self> {
+        let ipv4 = match session.config.self_ipv4 {
+            Some(address) => Some(session.bind_udp(IpAddr::V4(address)).await?),
+            None => None,
+        };
+        let ipv6 = match session.config.self_ipv6 {
+            Some(address) => Some(session.bind_udp(IpAddr::V6(address)).await?),
+            None => None,
+        };
+        let (sender, incoming) = mpsc::channel(NETWORK_PACKET_QUEUE);
+        let mut tasks = Vec::new();
+        for socket in ipv4.iter().chain(ipv6.iter()) {
+            let socket = Arc::clone(socket);
+            let sender = sender.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    match socket.recv_from_bytes().await {
+                        Ok((remote, packet)) => {
+                            if sender
+                                .send(UdpReceive::Packet(remote, packet))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = sender
+                                .send(UdpReceive::Error(format!(
+                                    "WireGuard UDP receive failed: {error}"
+                                )))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+            }));
+        }
+        drop(sender);
+        Ok(Self {
+            session,
+            ipv4,
+            ipv6,
+            incoming,
+            tasks,
+            names: HashMap::new(),
+        })
+    }
+
+    pub(crate) async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
+        let addresses = self.session.resolve_target(host).await?;
+        let mut last_error = None;
+        for address in addresses {
+            if let Err(error) = self.session.route_for(address) {
+                last_error = Some(error);
+                continue;
+            }
+            let socket = match address {
+                IpAddr::V4(_) => self.ipv4.as_ref(),
+                IpAddr::V6(_) => self.ipv6.as_ref(),
+            };
+            let Some(socket) = socket else {
+                continue;
+            };
+            let remote = SocketAddr::new(address, port);
+            match socket.send_to(remote, payload).await {
+                Ok(()) => {
+                    self.names.insert(remote, host.to_string());
+                    return Ok(());
+                }
+                Err(error) => last_error = Some(anyhow::anyhow!(error)),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!("WireGuard resolved `{host}` to no usable UDP destination")
+        }))
+    }
+
+    pub(crate) async fn recv(&mut self) -> Result<UdpSessionPacket> {
+        match self.incoming.recv().await {
+            Some(UdpReceive::Packet(remote, packet)) => Ok((
+                self.names
+                    .get(&remote)
+                    .cloned()
+                    .unwrap_or_else(|| remote.ip().to_string()),
+                remote.port(),
+                packet.to_vec(),
+            )),
+            Some(UdpReceive::Error(error)) => bail!(error),
+            None => bail!("WireGuard UDP receive tasks stopped"),
+        }
+    }
+}
+
+impl Drop for WireGuardUdp {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DnsCacheEntry {
+    addresses: Vec<IpAddr>,
+    expires: Instant,
+}
+
+impl WireGuardSession {
+    async fn resolve_target(self: &Arc<Self>, host: &str) -> Result<Vec<IpAddr>> {
+        let host = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
+        if let Ok(address) = host.parse::<IpAddr>() {
+            return Ok(vec![address]);
+        }
+        if host.is_empty() {
+            bail!("WireGuard destination host is empty");
+        }
+        let cache_key = host.to_ascii_lowercase();
+        if let Some(entry) = self.dns_cache.read().await.get(&cache_key)
+            && entry.expires > Instant::now()
+        {
+            return Ok(entry.addresses.clone());
+        }
+
+        let servers = self.effective_dns_servers()?;
+        if servers.is_empty() {
+            bail!(
+                "WireGuard policy has no dns-server; hostname destination `{host}` is unavailable"
+            );
+        }
+        let mut query_types = Vec::new();
+        if self.config.prefer_ipv6 && self.config.self_ipv6.is_some() {
+            query_types.push(28);
+        }
+        if self.config.self_ipv4.is_some() {
+            query_types.push(1);
+        }
+        if !self.config.prefer_ipv6 && self.config.self_ipv6.is_some() {
+            query_types.push(28);
+        }
+
+        let mut addresses = Vec::new();
+        let mut errors = Vec::new();
+        for query_type in query_types {
+            for server in &servers {
+                match self.query_dns(*server, host, query_type).await {
+                    Ok(found) => {
+                        addresses.extend(found);
+                        break;
+                    }
+                    Err(error) => errors.push(format!("{server}: {error:#}")),
+                }
+            }
+        }
+        addresses.retain(|address| {
+            self.config.local_ip_for(*address).is_some() && self.config.peer_for(*address).is_some()
+        });
+        addresses.sort_by_key(|address| {
+            if address.is_ipv6() == self.config.prefer_ipv6 {
+                0
+            } else {
+                1
+            }
+        });
+        addresses.dedup();
+        if addresses.is_empty() {
+            let detail = if errors.is_empty() {
+                "no matching A/AAAA answers".to_string()
+            } else {
+                errors.join("; ")
+            };
+            bail!("WireGuard DNS resolution of `{host}` failed: {detail}");
+        }
+
+        let mut cache = self.dns_cache.write().await;
+        cache.retain(|_, entry| entry.expires > Instant::now());
+        if cache.len() >= MAX_DNS_CACHE_ENTRIES
+            && let Some(evicted) = cache.keys().next().cloned()
+        {
+            cache.remove(&evicted);
+        }
+        cache.insert(
+            cache_key,
+            DnsCacheEntry {
+                addresses: addresses.clone(),
+                expires: Instant::now() + DNS_CACHE_TTL,
+            },
+        );
+        Ok(addresses)
+    }
+
+    fn effective_dns_servers(&self) -> Result<Vec<SocketAddr>> {
+        let mut servers = Vec::new();
+        let include_system = self.config.dns_servers.contains(&DnsServer::System);
+        servers.extend(
+            self.config
+                .dns_servers
+                .iter()
+                .filter_map(|server| match server {
+                    DnsServer::Address(address) => Some(*address),
+                    DnsServer::System => None,
+                }),
+        );
+        if include_system {
+            servers.extend(system_dns_servers()?);
+        }
+        servers.retain(|server| {
+            self.config.local_ip_for(server.ip()).is_some()
+                && self.config.peer_for(server.ip()).is_some()
+        });
+        servers.sort();
+        servers.dedup();
+        Ok(servers)
+    }
+
+    async fn query_dns(
+        self: &Arc<Self>,
+        server: SocketAddr,
+        host: &str,
+        query_type: u16,
+    ) -> Result<Vec<IpAddr>> {
+        self.route_for(server.ip())?;
+        let id = rand::random::<u16>();
+        let query = build_dns_query(id, host, query_type)?;
+        let local_ip = self
+            .config
+            .local_ip_for(server.ip())
+            .expect("route_for checked DNS family");
+        let socket = self.bind_udp(local_ip).await?;
+        socket
+            .send_to(server, &query)
+            .await
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("send tunneled DNS query to {server}"))?;
+        let received = tokio::time::timeout(DNS_QUERY_TIMEOUT, socket.recv_from_bytes())
+            .await
+            .with_context(|| format!("tunneled DNS query to {server} timed out"))?
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("receive tunneled DNS response from {server}"))?;
+        if received.0 != server {
+            bail!(
+                "tunneled DNS response came from {}, expected {server}",
+                received.0
+            );
+        }
+        let parsed = parse_dns_response(&received.1, id, query_type)?;
+        if !parsed.truncated {
+            return Ok(parsed.addresses);
+        }
+
+        let mut stream = self.connect_ip(server, DNS_QUERY_TIMEOUT).await?;
+        let length = u16::try_from(query.len()).context("WireGuard DNS query is too large")?;
+        stream.inner.write_all(&length.to_be_bytes()).await?;
+        stream.inner.write_all(&query).await?;
+        let response_length = stream.inner.read_u16().await?;
+        let mut response = vec![0; usize::from(response_length)];
+        stream.inner.read_exact(&mut response).await?;
+        Ok(parse_dns_response(&response, id, query_type)?.addresses)
+    }
+}
+
+fn system_dns_servers() -> Result<Vec<SocketAddr>> {
+    let contents = std::fs::read_to_string("/etc/resolv.conf")
+        .context("read /etc/resolv.conf for WireGuard dns-server=system")?;
+    let servers = contents
+        .lines()
+        .filter_map(|line| {
+            let line = line.split('#').next()?.trim();
+            let address = line.strip_prefix("nameserver")?.trim();
+            address
+                .split_whitespace()
+                .next()?
+                .parse::<IpAddr>()
+                .ok()
+                .map(|address| SocketAddr::new(address, 53))
+        })
+        .collect::<Vec<_>>();
+    if servers.is_empty() {
+        bail!("/etc/resolv.conf contains no usable nameserver for WireGuard");
+    }
+    Ok(servers)
+}
+
+fn build_dns_query(id: u16, host: &str, query_type: u16) -> Result<Vec<u8>> {
+    let mut query = Vec::with_capacity(host.len() + 32);
+    query.extend_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&0x0100u16.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    query.extend_from_slice(&[0; 6]);
+    let mut encoded_name_length = 1usize;
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            bail!("invalid DNS label in WireGuard destination `{host}`");
+        }
+        encoded_name_length += label.len() + 1;
+        if encoded_name_length > 255 {
+            bail!("WireGuard destination name `{host}` is longer than 255 DNS octets");
+        }
+        query.push(u8::try_from(label.len()).expect("DNS label checked at 63 bytes"));
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&query_type.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    Ok(query)
+}
+
+struct ParsedDnsResponse {
+    addresses: Vec<IpAddr>,
+    truncated: bool,
+}
+
+fn parse_dns_response(message: &[u8], id: u16, query_type: u16) -> Result<ParsedDnsResponse> {
+    if message.len() < 12 {
+        bail!("short WireGuard DNS response");
+    }
+    if u16::from_be_bytes([message[0], message[1]]) != id {
+        bail!("WireGuard DNS response ID does not match its query");
+    }
+    let flags = u16::from_be_bytes([message[2], message[3]]);
+    if flags & 0x8000 == 0 {
+        bail!("WireGuard DNS packet is not a response");
+    }
+    if flags & 0x000f != 0 {
+        bail!("WireGuard DNS response returned rcode {}", flags & 0x000f);
+    }
+    let questions = usize::from(u16::from_be_bytes([message[4], message[5]]));
+    let answers = usize::from(u16::from_be_bytes([message[6], message[7]]));
+    let mut offset = 12;
+    for _ in 0..questions {
+        offset = skip_dns_name(message, offset)?;
+        if offset + 4 > message.len() {
+            bail!("truncated WireGuard DNS question");
+        }
+        offset += 4;
+    }
+    let mut addresses = Vec::new();
+    for _ in 0..answers {
+        offset = skip_dns_name(message, offset)?;
+        if offset + 10 > message.len() {
+            bail!("truncated WireGuard DNS answer header");
+        }
+        let record_type = u16::from_be_bytes([message[offset], message[offset + 1]]);
+        let class = u16::from_be_bytes([message[offset + 2], message[offset + 3]]);
+        let length = usize::from(u16::from_be_bytes([
+            message[offset + 8],
+            message[offset + 9],
+        ]));
+        offset += 10;
+        let end = offset
+            .checked_add(length)
+            .context("WireGuard DNS answer length overflow")?;
+        if end > message.len() {
+            bail!("truncated WireGuard DNS answer data");
+        }
+        if class == 1 && record_type == query_type {
+            match (record_type, length) {
+                (1, 4) => addresses.push(IpAddr::V4(Ipv4Addr::new(
+                    message[offset],
+                    message[offset + 1],
+                    message[offset + 2],
+                    message[offset + 3],
+                ))),
+                (28, 16) => {
+                    let octets: [u8; 16] = message[offset..end]
+                        .try_into()
+                        .expect("AAAA record length checked");
+                    addresses.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                }
+                _ => {}
+            }
+        }
+        offset = end;
+    }
+    Ok(ParsedDnsResponse {
+        addresses,
+        truncated: flags & 0x0200 != 0,
+    })
+}
+
+fn skip_dns_name(message: &[u8], mut offset: usize) -> Result<usize> {
+    loop {
+        let length = *message
+            .get(offset)
+            .context("truncated WireGuard DNS name")?;
+        if length & 0xc0 == 0xc0 {
+            if offset + 2 > message.len() {
+                bail!("truncated WireGuard DNS name pointer");
+            }
+            return Ok(offset + 2);
+        }
+        if length & 0xc0 != 0 {
+            bail!("invalid WireGuard DNS name label");
+        }
+        offset += 1;
+        if length == 0 {
+            return Ok(offset);
+        }
+        offset = offset
+            .checked_add(usize::from(length))
+            .context("WireGuard DNS name length overflow")?;
+        if offset > message.len() {
+            bail!("truncated WireGuard DNS name label");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    fn key(byte: u8) -> String {
+        base64::engine::general_purpose::STANDARD.encode([byte; 32])
+    }
+
+    fn profile(section: &str) -> Profile {
+        parse_str(
+            &format!(
+                "[Proxy]\nTunnel = wireguard, section-name=test\n[WireGuard test]\n{section}\n"
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compiles_multi_peer_routes_keys_dns_and_client_id() {
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 10.0.0.2\n\
+             self-ip-v6 = fd00::2\n\
+             dns-server = 10.0.0.1, [fd00::1]:5353\n\
+             prefer-ipv6 = true\n\
+             mtu = 1400\n\
+             peer = (public-key = {}, allowed-ips = \"0.0.0.0/0, ::/0\", endpoint = gateway.example.test:51820, keepalive = 25, client-id = 83/12/235), (public-key = {}, preshared-key = {}, allowed-ips = 10.0.0.0/8, endpoint = 203.0.113.2:51821, client-id = 0xaabbcc)",
+            key(1),
+            key(2),
+            key(3),
+            key(4),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+        assert_eq!(config.self_ipv4, Some("10.0.0.2".parse().unwrap()));
+        assert_eq!(config.self_ipv6, Some("fd00::2".parse().unwrap()));
+        assert_eq!(config.mtu, 1400);
+        assert!(config.prefer_ipv6);
+        assert_eq!(config.peers.len(), 2);
+        assert_eq!(config.peer_for("8.8.8.8".parse().unwrap()), Some(0));
+        assert_eq!(config.peer_for("10.1.2.3".parse().unwrap()), Some(1));
+        assert_eq!(config.peers[0].client_id, Some([83, 12, 235]));
+        assert_eq!(config.peers[1].client_id, Some([0xaa, 0xbb, 0xcc]));
+        let debug = format!("{config:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&key(1)));
+        assert!(!debug.contains(&key(2)));
+        assert!(!debug.contains(&key(4)));
+    }
+
+    #[test]
+    fn accepts_hex_keys_and_base64_client_id() {
+        let source = profile(&format!(
+            "private-key = {}\nself-ip = 192.0.2.2\npeer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = [2001:db8::1]:51820, client-id = AQID)",
+            "01".repeat(32),
+            "02".repeat(32),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+        assert_eq!(config.peers[0].client_id, Some([1, 2, 3]));
+        assert_eq!(config.peers[0].endpoint_host, "2001:db8::1");
+    }
+
+    #[test]
+    fn rejects_incomplete_or_unroutable_sections() {
+        for (section, expected) in [
+            (
+                format!(
+                    "private-key = {}\npeer = (public-key = {}, allowed-ips = 0.0.0.0/0, endpoint = proxy.example.test:51820)",
+                    key(1),
+                    key(2)
+                ),
+                "requires self-ip",
+            ),
+            (
+                format!(
+                    "private-key = {}\nself-ip = 10.0.0.2\nmtu = 1500\npeer = (public-key = {}, allowed-ips = 0.0.0.0/0, endpoint = proxy.example.test:51820)",
+                    key(1),
+                    key(2)
+                ),
+                "mtu must be between",
+            ),
+            (
+                format!(
+                    "private-key = {}\nself-ip = 10.0.0.2\ndns-server = 192.0.2.53\npeer = (public-key = {}, allowed-ips = 10.0.0.0/8, endpoint = proxy.example.test:51820)",
+                    key(1),
+                    key(2)
+                ),
+                "not covered",
+            ),
+        ] {
+            let error = config_from_profile(&profile(&section), "test").unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "unexpected error: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_dns_answer_and_truncation() {
+        let id = 0x1234;
+        let query = build_dns_query(id, "origin.example.test", 1).unwrap();
+        let mut response = query.clone();
+        response[2..4].copy_from_slice(&0x8380u16.to_be_bytes());
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[0xc0, 0x0c]);
+        response.extend_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&60u32.to_be_bytes());
+        response.extend_from_slice(&4u16.to_be_bytes());
+        response.extend_from_slice(&[203, 0, 113, 9]);
+        let parsed = parse_dns_response(&response, id, 1).unwrap();
+        assert_eq!(
+            parsed.addresses,
+            vec!["203.0.113.9".parse::<IpAddr>().unwrap()]
+        );
+        assert!(parsed.truncated);
+    }
+}

@@ -219,6 +219,9 @@ pub struct DockerServiceSpec {
     ports: Vec<PublishedPort>,
     environment: Vec<(String, String)>,
     read_only_mounts: Vec<(PathBuf, String)>,
+    read_write_mounts: Vec<(PathBuf, String)>,
+    capabilities: Vec<String>,
+    sysctls: Vec<(String, String)>,
     command: Vec<String>,
     network: Option<String>,
     network_aliases: Vec<String>,
@@ -233,6 +236,9 @@ impl DockerServiceSpec {
             ports: Vec::new(),
             environment: Vec::new(),
             read_only_mounts: Vec::new(),
+            read_write_mounts: Vec::new(),
+            capabilities: Vec::new(),
+            sysctls: Vec::new(),
             command: Vec::new(),
             network: None,
             network_aliases: Vec::new(),
@@ -256,6 +262,25 @@ impl DockerServiceSpec {
         container: impl Into<String>,
     ) -> Self {
         self.read_only_mounts.push((host.into(), container.into()));
+        self
+    }
+
+    pub fn mount_read_write(
+        mut self,
+        host: impl Into<PathBuf>,
+        container: impl Into<String>,
+    ) -> Self {
+        self.read_write_mounts.push((host.into(), container.into()));
+        self
+    }
+
+    pub fn capability(mut self, capability: impl Into<String>) -> Self {
+        self.capabilities.push(capability.into());
+        self
+    }
+
+    pub fn sysctl(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.sysctls.push((name.into(), value.into()));
         self
     }
 
@@ -374,6 +399,21 @@ impl DockerService {
                 "--mount",
                 &format!("type=bind,src={},dst={container},readonly", host.display()),
             ]);
+        }
+        for (host, container) in &spec.read_write_mounts {
+            let host = host
+                .canonicalize()
+                .with_context(|| format!("canonicalize interop mount {}", host.display()))?;
+            command.args([
+                "--mount",
+                &format!("type=bind,src={},dst={container}", host.display()),
+            ]);
+        }
+        for capability in &spec.capabilities {
+            command.args(["--cap-add", capability]);
+        }
+        for (name, value) in &spec.sysctls {
+            command.args(["--sysctl", &format!("{name}={value}")]);
         }
         command.arg(&spec.image.reference).args(&spec.command);
 

@@ -264,7 +264,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("anytls", CapabilityStatus::Partial),
     registered("trust-tunnel", CapabilityStatus::Partial),
     registered("ssh", CapabilityStatus::Partial),
-    registered("wireguard", CapabilityStatus::ParseOnly),
+    registered("wireguard", CapabilityStatus::Partial),
     registered("tailscale", CapabilityStatus::ParseOnly),
     registered("direct", CapabilityStatus::Active),
     registered("external", CapabilityStatus::ParseOnly),
@@ -330,7 +330,7 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("private-key", CapabilityStatus::Active),
     registered("idle-timeout", CapabilityStatus::Active),
     registered("server-fingerprint", CapabilityStatus::Active),
-    registered("section-name", CapabilityStatus::ParseOnly),
+    registered("section-name", CapabilityStatus::Partial),
     registered("exec", CapabilityStatus::ParseOnly),
     registered("local-port", CapabilityStatus::ParseOnly),
     registered("addresses", CapabilityStatus::ParseOnly),
@@ -671,10 +671,11 @@ fn scan_proxy_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry, profil
     let type_name = parsed.type_name.to_ascii_lowercase();
     let base = proxy_type_classification(&type_name);
     let mut type_was_reported = false;
-    let runtime_result = if parsed.params.iter().any(|(parameter, _)| {
-        parameter.eq_ignore_ascii_case("client-cert")
-            || parameter.eq_ignore_ascii_case("private-key")
-    }) {
+    let runtime_result = if parsed.type_name.eq_ignore_ascii_case("wireguard")
+        || parsed.params.iter().any(|(parameter, _)| {
+            parameter.eq_ignore_ascii_case("client-cert")
+                || parameter.eq_ignore_ascii_case("private-key")
+        }) {
         outbound_from_proxy_body_with_profile(body, profile)
     } else {
         outbound_from_proxy_body(body)
@@ -914,8 +915,12 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             CapabilityStatus::Partial,
             "PKCS#12 entries provide TLS client certificates and OpenSSH keys authenticate SSH policies",
         ),
+        "wireguard" => classified(
+            CapabilityStatus::Partial,
+            "WireGuard sections configure the userspace TCP/UDP policy runtime",
+        ),
         "url rewrite" | "header rewrite" | "body rewrite" | "map local" | "mitm" | "panel"
-        | "wireguard" | "ssid setting" | "replica" => classified(
+        | "ssid setting" | "replica" => classified(
             CapabilityStatus::ParseOnly,
             "section is preserved but has no runtime executor",
         ),
@@ -1150,13 +1155,12 @@ fn proxy_type_classification(name: &str) -> Classification {
             "direct TCP and UDP forwarding are implemented",
         ),
         "http" | "https" | "socks5" | "socks5-tls" | "ss" | "trojan" | "snell" | "anytls"
-        | "hysteria2" | "tuic" | "tuic-v5" | "vmess" | "h2-connect" | "trust-tunnel" | "ssh" => {
-            classified(
-                CapabilityStatus::Partial,
-                "runtime dialer exists with documented protocol and parameter limits",
-            )
-        }
-        "wireguard" | "tailscale" | "external" => classified(
+        | "hysteria2" | "tuic" | "tuic-v5" | "vmess" | "h2-connect" | "trust-tunnel" | "ssh"
+        | "wireguard" => classified(
+            CapabilityStatus::Partial,
+            "runtime dialer exists with documented protocol and parameter limits",
+        ),
+        "tailscale" | "external" => classified(
             CapabilityStatus::ParseOnly,
             "proxy schema is accepted but no runtime dialer exists",
         ),
@@ -1238,6 +1242,10 @@ fn proxy_parameter_classification(
         "test-url" | "test-timeout" => classified(
             CapabilityStatus::Active,
             "configures health probing for this proxy policy",
+        ),
+        "section-name" if proxy_type == "wireguard" => classified(
+            CapabilityStatus::Active,
+            "selects the [WireGuard name] section used by the userspace tunnel",
         ),
         "underlying-proxy" if proxy_type == "direct" || value.trim().is_empty() => classified(
             CapabilityStatus::Unsupported,

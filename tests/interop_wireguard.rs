@@ -1,0 +1,555 @@
+#![cfg(feature = "interop-wireguard")]
+
+#[path = "support/interop.rs"]
+mod interop;
+
+use base64::Engine as _;
+use boringtun::x25519;
+use interop::{DockerNetwork, DockerService, DockerServiceSpec, IpFamily, PublishedPort};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+
+const TUNNEL_SERVER: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+const TUNNEL_CLIENT: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+const WG_PORT: u16 = 51_820;
+const DNS_PORT: u16 = 5_353;
+const ORIGIN_NAME: &str = "origin.example.test";
+const WG_ENDPOINT_NAME: &str = "wireguard.example.test";
+const SS_PASSWORD: &str = "interop-password";
+
+struct KeyPair {
+    private: [u8; 32],
+    public: [u8; 32],
+}
+
+impl KeyPair {
+    fn generate() -> Self {
+        loop {
+            let private = rand::random::<[u8; 32]>();
+            if private == [0; 32] {
+                continue;
+            }
+            let secret = x25519::StaticSecret::from(private);
+            let public = x25519::PublicKey::from(&secret).to_bytes();
+            return Self { private, public };
+        }
+    }
+}
+
+struct TestFiles {
+    directory: PathBuf,
+    wg_confs: PathBuf,
+}
+
+impl TestFiles {
+    fn new(server: &KeyPair, client: &KeyPair, preshared_key: &[u8; 32]) -> Self {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-interop-wireguard-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let wg_confs = directory.join("wg_confs");
+        std::fs::create_dir_all(&wg_confs).unwrap();
+        let encode = |key: &[u8; 32]| base64::engine::general_purpose::STANDARD.encode(key);
+        std::fs::write(
+            wg_confs.join("wg0.conf"),
+            format!(
+                "[Interface]\n\
+                 Address = {TUNNEL_SERVER}/24\n\
+                 ListenPort = {WG_PORT}\n\
+                 PrivateKey = {}\n\
+                 PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth+ -j MASQUERADE\n\
+                 PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o eth+ -j MASQUERADE\n\
+                 \n\
+                 [Peer]\n\
+                 PublicKey = {}\n\
+                 PresharedKey = {}\n\
+                 AllowedIPs = {TUNNEL_CLIENT}/32\n",
+                encode(&server.private),
+                encode(&client.public),
+                encode(preshared_key),
+            ),
+        )
+        .unwrap();
+        Self {
+            directory,
+            wg_confs,
+        }
+    }
+
+    fn profile(
+        &self,
+        name: &str,
+        client_private: &[u8; 32],
+        server_public: &[u8; 32],
+        preshared_key: &[u8; 32],
+        endpoint_host: &str,
+        endpoint_port: u16,
+        dns_server: Ipv4Addr,
+        underlying: bool,
+    ) -> PathBuf {
+        let profile = self.directory.join(format!("{name}.conf"));
+        let encode = |key: &[u8; 32]| base64::engine::general_purpose::STANDARD.encode(key);
+        let underlay = if underlying {
+            format!(
+                "Underlay = ss, 127.0.0.1, {SS_PORT_PLACEHOLDER}, encrypt-method=aes-128-gcm, password={SS_PASSWORD}, udp-relay=true\n"
+            )
+        } else {
+            String::new()
+        };
+        let underlying_parameter = if underlying {
+            ", underlying-proxy=Underlay"
+        } else {
+            ""
+        };
+        std::fs::write(
+            &profile,
+            format!(
+                "[Proxy]\n\
+                 {underlay}\
+                 Reference = wireguard, section-name=reference{underlying_parameter}\n\
+                 \n\
+                 [WireGuard reference]\n\
+                 private-key = {}\n\
+                 self-ip = {TUNNEL_CLIENT}\n\
+                 dns-server = {dns_server}:{DNS_PORT}\n\
+                 mtu = 1280\n\
+                 peer = (public-key = {}, preshared-key = {}, allowed-ips = 0.0.0.0/0, endpoint = {endpoint_host}:{endpoint_port}, keepalive = 5)\n\
+                 \n\
+                 [Rule]\n\
+                 FINAL,Reference\n",
+                encode(client_private),
+                encode(server_public),
+                encode(preshared_key),
+            ),
+        )
+        .unwrap();
+        profile
+    }
+}
+
+impl Drop for TestFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+const SS_PORT_PLACEHOLDER: &str = "__SS_PORT__";
+
+struct SpikeProcess {
+    child: Child,
+    profile: PathBuf,
+    http_port: u16,
+    socks_port: u16,
+}
+
+impl SpikeProcess {
+    async fn start(profile: PathBuf, ss_port: Option<u16>) -> Self {
+        if let Some(ss_port) = ss_port {
+            let source = std::fs::read_to_string(&profile).unwrap();
+            std::fs::write(
+                &profile,
+                source.replace(SS_PORT_PLACEHOLDER, &ss_port.to_string()),
+            )
+            .unwrap();
+        }
+        let http_port = reserve_tcp_port();
+        let mut socks_port = reserve_tcp_port();
+        while socks_port == http_port {
+            socks_port = reserve_tcp_port();
+        }
+        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args([
+                "run",
+                "--file",
+                profile.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1",
+                "--http-port",
+                &http_port.to_string(),
+                "--socks-port",
+                &socks_port.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut process = Self {
+            child,
+            profile,
+            http_port,
+            socks_port,
+        };
+        process.wait_until_ready().await;
+        process
+    }
+
+    async fn wait_until_ready(&mut self) {
+        for address in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, self.http_port)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, self.socks_port)),
+        ] {
+            for _ in 0..200 {
+                if TcpStream::connect(address).await.is_ok() {
+                    break;
+                }
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    panic!("Spike exited before WireGuard interop startup: {status}");
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                TcpStream::connect(address).await.is_ok(),
+                "Spike listener on {address} did not become ready"
+            );
+        }
+    }
+}
+
+impl Drop for SpikeProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.profile);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker NET_ADMIN; run only in the dedicated WireGuard interop job"]
+async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
+    let network = DockerNetwork::start("wireguard", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "wireguard-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_NAME)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let origin_ip = match origin.network_address(&network, IpFamily::Ipv4).unwrap() {
+        IpAddr::V4(address) => address,
+        IpAddr::V6(_) => unreachable!(),
+    };
+
+    let upstream = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        let mut packet = [0u8; 4096];
+        while let Ok((length, peer)) = upstream.recv_from(&mut packet).await {
+            let response = a_response(&packet[..length], origin_ip);
+            if upstream.send_to(&response, peer).await.is_err() {
+                return;
+            }
+        }
+    });
+    let dns = DockerService::start(
+        DockerServiceSpec::new(
+            "wireguard-dns",
+            interop::reference_image("dnsproxy").unwrap(),
+        )
+        .network(&network)
+        .network_alias("dns.example.test")
+        .extra_host("upstream.example.test", "host-gateway")
+        .command([
+            "-l".to_string(),
+            "0.0.0.0".to_string(),
+            "-p".to_string(),
+            DNS_PORT.to_string(),
+            "-u".to_string(),
+            format!("upstream.example.test:{upstream_port}"),
+        ]),
+    )
+    .unwrap();
+    let dns_ip = match dns.network_address(&network, IpFamily::Ipv4).unwrap() {
+        IpAddr::V4(address) => address,
+        IpAddr::V6(_) => unreachable!(),
+    };
+
+    let server_key = KeyPair::generate();
+    let client_key = KeyPair::generate();
+    let preshared_key = rand::random::<[u8; 32]>();
+    let files = TestFiles::new(&server_key, &client_key, &preshared_key);
+    let wireguard = DockerService::start(
+        DockerServiceSpec::new(
+            "wireguard-server",
+            interop::reference_image("wireguard-server").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::udp(WG_PORT))
+        .environment("PUID", "1000")
+        .environment("PGID", "1000")
+        .environment("TZ", "Etc/UTC")
+        .environment("LOG_CONFS", "false")
+        .mount_read_write(&files.wg_confs, "/config/wg_confs")
+        .capability("NET_ADMIN")
+        .sysctl("net.ipv4.conf.all.src_valid_mark", "1"),
+    )
+    .unwrap();
+    let wireguard_endpoint = wireguard
+        .wait_for_udp(WG_PORT, Duration::from_secs(30))
+        .unwrap();
+    wait_for_wireguard(&wireguard);
+
+    let shadowsocks = DockerService::start(
+        DockerServiceSpec::new(
+            "wireguard-underlying",
+            interop::reference_image("shadowsocks-rust").unwrap(),
+        )
+        .network(&network)
+        .extra_host(WG_ENDPOINT_NAME, "host-gateway")
+        .publish(PublishedPort::udp(8388))
+        .mount_read_only(
+            root.join("testdata/interop/shadowsocks-rust.json"),
+            "/etc/shadowsocks-rust/config.json",
+        ),
+    )
+    .unwrap();
+    let shadowsocks_port = shadowsocks
+        .wait_for_udp(8388, Duration::from_secs(20))
+        .unwrap()
+        .port();
+
+    let direct_profile = files.profile(
+        "direct",
+        &client_key.private,
+        &server_key.public,
+        &preshared_key,
+        "127.0.0.1",
+        wireguard_endpoint.port(),
+        dns_ip,
+        false,
+    );
+    let direct = SpikeProcess::start(direct_profile, None).await;
+    assert_http_round_trip(direct.http_port, ORIGIN_NAME).await;
+    assert_http_round_trip(direct.http_port, &origin_ip.to_string()).await;
+    assert_socks_udp_dns(direct.socks_port, dns_ip, origin_ip).await;
+    drop(direct);
+
+    let wrong_client = KeyPair::generate();
+    let wrong_profile = files.profile(
+        "wrong-key",
+        &wrong_client.private,
+        &server_key.public,
+        &preshared_key,
+        "127.0.0.1",
+        wireguard_endpoint.port(),
+        dns_ip,
+        false,
+    );
+    let wrong = SpikeProcess::start(wrong_profile, None).await;
+    assert_proxy_failure(wrong.http_port, &origin_ip.to_string()).await;
+    drop(wrong);
+
+    let chained_profile = files.profile(
+        "chained",
+        &client_key.private,
+        &server_key.public,
+        &preshared_key,
+        WG_ENDPOINT_NAME,
+        wireguard_endpoint.port(),
+        dns_ip,
+        true,
+    );
+    let chained = SpikeProcess::start(chained_profile, Some(shadowsocks_port)).await;
+    assert_http_round_trip(chained.http_port, ORIGIN_NAME).await;
+    assert_socks_udp_dns(chained.socks_port, dns_ip, origin_ip).await;
+    drop(chained);
+
+    let show = Command::new("docker")
+        .args(["exec", wireguard.container_id(), "wg", "show", "wg0"])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let show = String::from_utf8(show.stdout).unwrap();
+    assert!(show.contains("latest handshake"), "{show}");
+    assert!(show.contains("transfer:"), "{show}");
+
+    let shadowsocks_log = std::fs::read_to_string(shadowsocks.stop().unwrap()).unwrap();
+    assert!(
+        shadowsocks_log.contains("ssserver-rust:v1.24.0@sha256:"),
+        "{shadowsocks_log}"
+    );
+    let wireguard_log = std::fs::read_to_string(wireguard.stop().unwrap()).unwrap();
+    assert!(
+        wireguard_log.contains("wireguard:1.0.20260223-r0-ls120@sha256:"),
+        "{wireguard_log}"
+    );
+    let dns_log = std::fs::read_to_string(dns.stop().unwrap()).unwrap();
+    assert!(
+        dns_log.contains("adguard/dnsproxy:v0.83.2@sha256:"),
+        "{dns_log}"
+    );
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(
+        origin_log.matches("GET / HTTP/1.1").count() >= 3,
+        "{origin_log}"
+    );
+    upstream_task.abort();
+    network.stop().unwrap();
+}
+
+fn wait_for_wireguard(service: &DockerService) {
+    for _ in 0..200 {
+        let output = Command::new("docker")
+            .args(["exec", service.container_id(), "wg", "show", "wg0"])
+            .output()
+            .unwrap();
+        if output.status.success() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("WireGuard reference interface did not become ready");
+}
+
+async fn assert_http_round_trip(spike_port: u16, target: &str) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    stream
+        .write_all(format!("CONNECT {target}:80 HTTP/1.1\r\nHost: {target}:80\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let head = read_http_head(&mut stream).await;
+    assert!(
+        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    stream
+        .write_all(
+            format!("GET / HTTP/1.1\r\nHost: {ORIGIN_NAME}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+async fn assert_proxy_failure(spike_port: u16, target: &str) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    stream
+        .write_all(format!("CONNECT {target}:80 HTTP/1.1\r\nHost: {target}:80\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let head = tokio::time::timeout(Duration::from_secs(15), read_http_head(&mut stream))
+        .await
+        .expect("wrong WireGuard key did not fail within the dial timeout");
+    assert!(
+        !head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+        "wrong WireGuard key unexpectedly established a tunnel"
+    );
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    loop {
+        let mut byte = [0; 1];
+        let read = stream.read(&mut byte).await.unwrap();
+        if read == 0 {
+            return head;
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            return head;
+        }
+    }
+}
+
+async fn assert_socks_udp_dns(socks_port: u16, target: Ipv4Addr, answer: Ipv4Addr) {
+    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))
+        .await
+        .unwrap();
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    control.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 0]);
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut response = [0; 10];
+    control.read_exact(&mut response).await.unwrap();
+    assert_eq!(&response[..4], &[5, 0, 0, 1]);
+    let relay = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        u16::from_be_bytes([response[8], response[9]]),
+    );
+    let query = dns_query(0x5152, ORIGIN_NAME);
+    let mut packet = vec![0, 0, 0, 1];
+    packet.extend_from_slice(&target.octets());
+    packet.extend_from_slice(&DNS_PORT.to_be_bytes());
+    packet.extend_from_slice(&query);
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    socket.send_to(&packet, relay).await.unwrap();
+    let mut received = [0; 4096];
+    let (length, _) =
+        tokio::time::timeout(Duration::from_secs(10), socket.recv_from(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(length >= 10 + query.len());
+    assert_eq!(&received[length - 4..length], &answer.octets());
+}
+
+fn dns_query(id: u16, name: &str) -> Vec<u8> {
+    let mut query = Vec::new();
+    query.extend_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    query
+}
+
+fn a_response(query: &[u8], answer: Ipv4Addr) -> Vec<u8> {
+    let mut response = query.to_vec();
+    response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    response[6..8].copy_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&[0xc0, 0x0c]);
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&60u32.to_be_bytes());
+    response.extend_from_slice(&4u16.to_be_bytes());
+    response.extend_from_slice(&answer.octets());
+    response
+}
+
+fn reserve_tcp_port() -> u16 {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}

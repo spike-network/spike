@@ -837,6 +837,7 @@ impl PolicyEngine {
         crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::wireguard::clear_session_scopes(&format!("{:p}:", self));
         Ok((group, member))
     }
 
@@ -865,6 +866,7 @@ impl PolicyEngine {
         crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::wireguard::clear_session_scopes(&format!("{:p}:", self));
         Ok(group)
     }
 
@@ -1421,6 +1423,7 @@ impl PolicyEngine {
             crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
             crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
             crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
+            crate::runtime::outbound::wireguard::clear_session_scopes(&format!("{:p}:", self));
         }
     }
 
@@ -2251,6 +2254,66 @@ impl PolicyEngine {
                 policy,
                 route_chain,
             );
+        }
+        if let Outbound::WireGuard(config) = &leaf.outbound {
+            let underlying = leaf.underlying.clone();
+            let scope = format!(
+                "{:p}:{policy}:{}",
+                Arc::as_ptr(self),
+                underlying.as_deref().unwrap_or("DIRECT")
+            );
+            let route_chain = chain.clone();
+            let config = Arc::clone(config);
+            let session = crate::runtime::outbound::wireguard::session_reused(
+                scope,
+                Arc::clone(&config),
+                || async {
+                    if let Some(underlying) = underlying.as_deref() {
+                        let mut transports = Vec::with_capacity(config.peers().len());
+                        for peer in config.peers() {
+                            let datagram = crate::runtime::udp_relay::open_policy_datagram(
+                                self,
+                                underlying,
+                                peer.endpoint_host(),
+                                chain.clone(),
+                                crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                                self.dial_opts,
+                                dial_context.probe_resolver.clone(),
+                            )
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "WireGuard underlying-proxy `{underlying}` to {}:{}",
+                                    peer.endpoint_host(),
+                                    peer.endpoint_port()
+                                )
+                            })?;
+                            transports.push(
+                                crate::runtime::outbound::wireguard::PeerTransport::Policy(
+                                    datagram,
+                                ),
+                            );
+                        }
+                        Ok(transports)
+                    } else {
+                        crate::runtime::outbound::wireguard::prepare_direct_transports(
+                            &config,
+                            dial_context.probe_resolver.clone(),
+                        )
+                        .await
+                    }
+                },
+            )
+            .await;
+            let result = match session {
+                Ok(session) => {
+                    session
+                        .connect(target_host, target_port, self.dial_opts.timeout)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            return finish_outbound_route(result, policy, route_chain);
         }
         if let Outbound::AnyTls {
             server,
@@ -3336,6 +3399,7 @@ impl PolicyEngine {
             crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
             crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
             crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
+            crate::runtime::outbound::wireguard::clear_session_scopes(&format!("{:p}:", self));
         }
     }
 

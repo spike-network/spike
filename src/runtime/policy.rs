@@ -404,7 +404,7 @@ impl PolicyTable {
             for entry in &section.entries {
                 if let Entry::Named { name, body, .. } = entry {
                     register_policy_name(&mut policy_names, name, PolicyNameKind::Proxy)?;
-                    let leaf = leaf_from_proxy_body_with_keystore(body, &keystore)
+                    let leaf = leaf_from_proxy_body_with_keystore(body, &keystore, Some(profile))
                         .with_context(|| format!("proxy `{name}`"))?;
                     leaves.insert(name.clone(), leaf);
                 }
@@ -589,7 +589,7 @@ impl PolicyTable {
                                 scoped
                             };
                         }
-                        match leaf_from_proxy_body_with_keystore(&body, &self.keystore) {
+                        match leaf_from_proxy_body_with_keystore(&body, &self.keystore, None) {
                             Ok(ob) => {
                                 self.leaves.insert(name.clone(), ob);
                                 known_names.insert(name.to_ascii_lowercase());
@@ -980,10 +980,14 @@ fn simple_regex_match(pattern: &str, text: &str) -> bool {
 
 /// Parse proxy body into leaf (outbound + optional underlying-proxy).
 pub fn leaf_from_proxy_body(body: &str) -> Result<LeafPolicy> {
-    leaf_from_proxy_body_with_keystore(body, &KeystoreStore::default())
+    leaf_from_proxy_body_with_keystore(body, &KeystoreStore::default(), None)
 }
 
-fn leaf_from_proxy_body_with_keystore(body: &str, keystore: &KeystoreStore) -> Result<LeafPolicy> {
+fn leaf_from_proxy_body_with_keystore(
+    body: &str,
+    keystore: &KeystoreStore,
+    profile: Option<&Profile>,
+) -> Result<LeafPolicy> {
     let p = parse_proxy_body(body).map_err(|e| anyhow::anyhow!(e))?;
     let underlying = p
         .params
@@ -1011,7 +1015,7 @@ fn leaf_from_proxy_body_with_keystore(body: &str, keystore: &KeystoreStore) -> R
         ),
         None => None,
     };
-    let outbound = outbound_from_parsed(&p, keystore)?;
+    let outbound = outbound_from_parsed(&p, keystore, profile)?;
     let shadow_tls = shadow_tls_from_parsed(&p, &outbound)?;
     Ok(LeafPolicy {
         outbound,
@@ -1036,7 +1040,7 @@ pub(crate) fn outbound_from_proxy_body_with_profile(
     profile: &Profile,
 ) -> Result<Outbound> {
     let keystore = KeystoreStore::from_profile(profile)?;
-    Ok(leaf_from_proxy_body_with_keystore(body, &keystore)?.outbound)
+    Ok(leaf_from_proxy_body_with_keystore(body, &keystore, Some(profile))?.outbound)
 }
 
 #[cfg(test)]
@@ -1174,6 +1178,7 @@ fn shadow_tls_from_parsed(
 fn outbound_from_parsed(
     p: &crate::profile::ParsedProxy,
     keystore: &KeystoreStore,
+    profile: Option<&Profile>,
 ) -> Result<Outbound> {
     let t = p.type_name.to_ascii_lowercase();
     let uses_tls = match t.as_str() {
@@ -1629,6 +1634,17 @@ fn outbound_from_parsed(
                     param_str(p, "server-fingerprint").as_deref(),
                 )?,
             }))
+        }
+        "wireguard" => {
+            let section_name = param_str(p, "section-name")
+                .filter(|value| !value.is_empty())
+                .context("wireguard missing section-name")?;
+            let profile = profile.context(
+                "wireguard runtime construction requires its referenced profile section",
+            )?;
+            Ok(Outbound::WireGuard(
+                crate::runtime::outbound::wireguard::config_from_profile(profile, &section_name)?,
+            ))
         }
         other => bail!("runtime does not support proxy type `{other}` yet"),
     }
