@@ -6,6 +6,7 @@ use crate::profile::{
 };
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Context, Result, bail};
+use futures_util::stream::{self, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,6 +14,7 @@ use std::time::Duration;
 const REMOTE_INCLUDE_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_REMOTE_INCLUDE_DOCUMENTS: usize = 128;
 const MAX_REMOTE_INCLUDE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const REMOTE_INCLUDE_LOAD_CONCURRENCY: usize = 8;
 
 #[derive(Debug)]
 struct PendingInclude {
@@ -99,29 +101,43 @@ pub(crate) async fn load_profile_with_cache_mode(
     let mut processed = HashSet::<(String, IncludeSection)>::new();
     let mut total_bytes = 0_usize;
 
-    while let Some(next) = pending.pop() {
-        if next.depth > options.max_include_depth {
-            bail!(
-                "remote include depth exceeded (max {}) at {}",
-                options.max_include_depth,
-                display_url(&next.url)
-            );
-        }
-        if next.ancestors.iter().any(|ancestor| ancestor == &next.url) {
-            let mut chain: Vec<_> = next.ancestors.iter().map(|url| display_url(url)).collect();
-            chain.push(display_url(&next.url));
-            bail!("cyclic remote include: {}", chain.join(" -> "));
-        }
-        if processed.contains(&(next.url.clone(), next.section.clone())) {
-            continue;
-        }
-        if !loaded.contains_key(&next.url) {
-            if loaded.len() >= MAX_REMOTE_INCLUDE_DOCUMENTS {
-                bail!("remote include document limit exceeded ({MAX_REMOTE_INCLUDE_DOCUMENTS})");
+    while !pending.is_empty() {
+        let mut ready = Vec::new();
+        let mut scheduled = HashSet::new();
+        while let Some(next) = pending.pop() {
+            if next.depth > options.max_include_depth {
+                bail!(
+                    "remote include depth exceeded (max {}) at {}",
+                    options.max_include_depth,
+                    display_url(&next.url)
+                );
             }
+            if next.ancestors.iter().any(|ancestor| ancestor == &next.url) {
+                let mut chain: Vec<_> = next.ancestors.iter().map(|url| display_url(url)).collect();
+                chain.push(display_url(&next.url));
+                bail!("cyclic remote include: {}", chain.join(" -> "));
+            }
+            let key = (next.url.clone(), next.section.clone());
+            if processed.contains(&key) || !scheduled.insert(key) {
+                continue;
+            }
+            ready.push(next);
+        }
 
-            let (text, cache_path) = remote_cache::load_text_with_policy(
-                &next.url,
+        let mut new_urls = HashSet::new();
+        let fetch_urls: Vec<String> = ready
+            .iter()
+            .filter(|next| !loaded.contains_key(&next.url))
+            .filter(|next| new_urls.insert(next.url.clone()))
+            .map(|next| next.url.clone())
+            .collect();
+        if loaded.len().saturating_add(fetch_urls.len()) > MAX_REMOTE_INCLUDE_DOCUMENTS {
+            bail!("remote include document limit exceeded ({MAX_REMOTE_INCLUDE_DOCUMENTS})");
+        }
+
+        let mut fetches = stream::iter(fetch_urls.into_iter().map(|url| async {
+            let result = remote_cache::load_text_with_policy(
+                &url,
                 base_dir,
                 "include",
                 "include",
@@ -130,7 +146,13 @@ pub(crate) async fn load_profile_with_cache_mode(
                 fetch_policy,
             )
             .await
-            .with_context(|| format!("load remote include {}", display_url(&next.url)))?;
+            .with_context(|| format!("load remote include {}", display_url(&url)));
+            (url, result)
+        }))
+        .buffered(REMOTE_INCLUDE_LOAD_CONCURRENCY);
+
+        while let Some((url, result)) = fetches.next().await {
+            let (text, cache_path) = result?;
             total_bytes = total_bytes
                 .checked_add(text.len())
                 .context("remote include total size overflow")?;
@@ -156,42 +178,46 @@ pub(crate) async fn load_profile_with_cache_mode(
                 }
                 anyhow::anyhow!(
                     "parse remote include {}: {}",
-                    display_url(&next.url),
+                    display_url(&url),
                     remote_parse_error_kind(&error)
                 )
             })?;
             loaded.insert(
-                next.url.clone(),
+                url.clone(),
                 LoadedDocument {
                     document: RemoteIncludeDocument {
-                        source: PathBuf::from(display_url(&next.url)),
+                        source: PathBuf::from(display_url(&url)),
                         text,
                     },
                     discovery,
                 },
             );
         }
-        processed.insert((next.url.clone(), next.section.clone()));
 
-        let mut ancestors = next.ancestors;
-        ancestors.push(next.url.clone());
-        let nested = include_references(&loaded[&next.url].discovery)
-            .into_iter()
-            .filter(|include| include.section == next.section);
-        for include in nested {
-            let url =
-                resolve_remote_include_url(Some(&next.url), &include.path).map_err(|error| {
-                    anyhow::anyhow!(
-                        "invalid nested remote include in {}: {error}",
-                        display_url(&next.url)
-                    )
-                })?;
-            pending.push(PendingInclude {
-                url,
-                depth: next.depth + 1,
-                ancestors: ancestors.clone(),
-                section: next.section.clone(),
-            });
+        for next in ready {
+            processed.insert((next.url.clone(), next.section.clone()));
+
+            let mut ancestors = next.ancestors;
+            ancestors.push(next.url.clone());
+            let nested = include_references(&loaded[&next.url].discovery)
+                .into_iter()
+                .filter(|include| include.section == next.section);
+            for include in nested {
+                let url = resolve_remote_include_url(Some(&next.url), &include.path).map_err(
+                    |error| {
+                        anyhow::anyhow!(
+                            "invalid nested remote include in {}: {error}",
+                            display_url(&next.url)
+                        )
+                    },
+                )?;
+                pending.push(PendingInclude {
+                    url,
+                    depth: next.depth + 1,
+                    ancestors: ancestors.clone(),
+                    section: next.section.clone(),
+                });
+            }
         }
     }
 
@@ -271,6 +297,100 @@ mod tests {
             .unwrap(),
             "https://example.test/shared/proxies.conf"
         );
+    }
+
+    #[tokio::test]
+    async fn independent_remote_includes_load_concurrently() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        tokio::spawn({
+            let arrived = arrived.clone();
+            let notify = notify.clone();
+            async move {
+                for index in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let arrived = arrived.clone();
+                    let notify = notify.clone();
+                    tokio::spawn(async move {
+                        let mut request = [0u8; 1024];
+                        assert!(socket.read(&mut request).await.unwrap() > 0);
+                        arrived.fetch_add(1, Ordering::SeqCst);
+                        notify.notify_waiters();
+                        loop {
+                            let notified = notify.notified();
+                            if arrived.load(Ordering::SeqCst) == 2 {
+                                break;
+                            }
+                            notified.await;
+                        }
+                        let body = format!(
+                            "[Proxy]\nMock {index} = http, proxy-{index}.example.test, 8080\n"
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    });
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "spike-remote-include-parallel-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile_path = root.join("profile.conf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            &profile_path,
+            format!(
+                "[Proxy]\n#!include http://{address}/one.conf\n\
+                 #!include http://{address}/two.conf\n\
+                 [Proxy Group]\nMain = select, Mock 0, Mock 1\n"
+            ),
+        )
+        .unwrap();
+
+        let profile = tokio::time::timeout(
+            Duration::from_secs(3),
+            load_profile_with_cache_mode(
+                &profile_path,
+                &ParseOptions {
+                    expand_includes: true,
+                    ..Default::default()
+                },
+                &root.join("cache"),
+                false,
+                false,
+                &remote_cache::RemoteFetchPolicy::default(),
+            ),
+        )
+        .await
+        .expect("parallel remote include loading stalled")
+        .unwrap();
+        assert_eq!(arrived.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            profile
+                .sections_named("Proxy")
+                .flat_map(|section| section.entries.iter())
+                .filter(|entry| matches!(entry, Entry::Named { .. }))
+                .count(),
+            2
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
