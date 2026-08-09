@@ -937,16 +937,17 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "configures plain UDP DNS upstreams",
         ),
-        "encrypted-dns-server" | "doh-server" => {
-            classified(CapabilityStatus::Active, "configures DoH or DoT upstreams")
-        }
+        "encrypted-dns-server" | "doh-server" => classified(
+            CapabilityStatus::Active,
+            "configures DoH, DoT, or DoQ upstreams",
+        ),
         "encrypted-dns-skip-cert-verification" => classified(
             CapabilityStatus::Active,
             "controls certificate verification for encrypted DNS",
         ),
         "encrypted-dns-follow-outbound-mode" => classified(
             CapabilityStatus::Active,
-            "routes DoH and DoT endpoint connections through ordered rules and policies",
+            "routes DoH, DoT, and DoQ endpoint connections through ordered rules and policies",
         ),
         "always-real-ip" => classified(
             CapabilityStatus::Active,

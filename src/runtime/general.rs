@@ -341,7 +341,7 @@ pub struct GeneralSettings {
     pub dns_server: Option<String>,
     pub encrypted_dns_server: Option<String>,
     pub encrypted_dns_follow_outbound_mode: bool,
-    /// Skip TLS cert verify for DoH/DoT.
+    /// Skip TLS certificate verification for DoH/DoT/DoQ.
     pub encrypted_dns_skip_cert_verify: bool,
     pub hijack_dns: Option<String>,
     pub bypass_tun: Option<String>,

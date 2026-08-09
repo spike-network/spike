@@ -7,7 +7,7 @@ pub(crate) mod h2_connect;
 pub(crate) mod hysteria2;
 pub(crate) mod port_hopping;
 pub(crate) mod proxy_headers;
-mod quic_session;
+pub(crate) mod quic_session;
 pub(crate) mod quinn_datagram;
 mod salamander;
 mod simple_obfs;

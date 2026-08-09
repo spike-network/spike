@@ -1,11 +1,11 @@
-//! DNS resolution: plain UDP with TCP fallback, DoH, DoT, policies, optional hijack listener.
+//! DNS resolution: plain UDP with TCP fallback, DoH, DoT, DoQ, policies, optional hijack listener.
 //!
 //! Resolve order:
 //! 1. Literal IP
 //! 2. `[Host]` static A/AAAA
 //! 3. `/etc/hosts` when enabled
 //! 4. Per-domain `server:` from `[Host]`
-//! 5. Encrypted DNS (DoH / DoT) when configured
+//! 5. Encrypted DNS (DoH / DoT / DoQ) when configured
 //! 6. Plain `dns-server=` UDP (only when encrypted DNS is not configured)
 //! 7. System resolver (only when encrypted DNS is not configured)
 //!
@@ -13,13 +13,17 @@
 //! `hijack-dns`: serve UDP/TCP DNS and intercept matching captured flows.
 
 use crate::profile::{Entry, Profile};
+use crate::runtime::DEFAULT_UDP_SESSION_IDLE_TIMEOUT;
 use crate::runtime::control::client::ControlDnsStep;
 use crate::runtime::general::{GeneralSettings, HostList};
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::outbound::quic_session::SessionCache;
+use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::outbound::{DialOptions, ResolvedAddresses, tcp_connect_with_addresses};
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stream::AnyStream;
+use crate::runtime::udp_relay::open_policy_datagram;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -84,6 +88,8 @@ pub enum EncryptedUpstream {
     Doh { url: String },
     /// DNS-over-TLS on port 853 (default)
     Dot { addr: SocketAddr, sni: String },
+    /// RFC 9250 DNS-over-QUIC on UDP port 853 (default)
+    Doq { host: String, port: u16 },
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +100,7 @@ pub struct DnsConfig {
     /// uses a transport this build cannot execute (for example DoQ/DoH3).
     pub encrypted_configured: bool,
     pub skip_cert_verify: bool,
-    /// When true, DoH/DoT endpoint connections follow rules and policy selection.
+    /// When true, DoH/DoT/DoQ endpoint connections follow rules and policy selection.
     pub follow_outbound: bool,
     pub read_etc_hosts: bool,
     pub ipv6: bool,
@@ -207,6 +213,7 @@ fn parse_plain_dns_list(raw: Option<&str>) -> Vec<SocketAddr> {
 /// Accepts:
 /// - `https://cloudflare-dns.com/dns-query`
 /// - `tls://1.1.1.1` / `tls://dns.google:853`
+/// - `quic://dns.example:853`
 /// - bare `https://…` comma-separated
 pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
     let mut out = Vec::new();
@@ -244,8 +251,27 @@ pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
                     sni: host.to_string(),
                 });
             }
-        } else if lower.starts_with("quic://") || lower.starts_with("h3://") {
-            // DoQ / DoH3 are intentionally outside the current transport set.
+        } else if lower.starts_with("quic://") {
+            match reqwest::Url::parse(t) {
+                Ok(url)
+                    if url.host_str().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && matches!(url.path(), "" | "/")
+                        && url.query().is_none()
+                        && url.fragment().is_none() =>
+                {
+                    out.push(EncryptedUpstream::Doq {
+                        host: normalize_name(url.host_str().unwrap()),
+                        port: url.port().unwrap_or(853),
+                    });
+                }
+                Ok(_) | Err(_) => {
+                    warn!(endpoint = %t, "dns: invalid DoQ endpoint ignored");
+                }
+            }
+        } else if lower.starts_with("h3://") {
+            // DoH3 is intentionally outside the current transport set.
             warn!(endpoint = %t, "dns: encrypted DNS transport not implemented, retaining fail-closed intent");
         } else {
             // bare host: try as DoT IP
@@ -607,6 +633,7 @@ pub struct DnsResolver {
     flight_ids: AtomicU64,
     http: reqwest::Client,
     dot_pool: DotPool,
+    doq_pool: SessionCache<DoqSessionKey, DoqSession>,
     outbound_dns_pool: OutboundDnsConnPool,
     /// Last authoritative bootstrap result per encrypted endpoint, so the
     /// bootstrap-free pool lookup routes IP rules the same way as the
@@ -688,6 +715,7 @@ impl DnsResolver {
             flight_ids: AtomicU64::new(0),
             http,
             dot_pool: DotPool::default(),
+            doq_pool: SessionCache::new(DOQ_POOL_CAPACITY),
             outbound_dns_pool: OutboundDnsConnPool::default(),
             bootstrap_addresses: std::sync::Mutex::new(HashMap::new()),
             outbound,
@@ -1284,6 +1312,11 @@ impl DnsResolver {
                 )
                 .await
             }
+            EncryptedUpstream::Doq { host, port } => {
+                tokio::time::timeout(QUERY_TIMEOUT, self.doq_exchange_direct(host, *port, query))
+                    .await
+                    .context("DoQ exchange timed out")?
+            }
         }
     }
 
@@ -1304,6 +1337,10 @@ impl DnsResolver {
                 }
                 EncryptedUpstream::Dot { addr, sni } => {
                     self.dot_exchange_pooled_over_outbound(*addr, sni, query)
+                        .await
+                }
+                EncryptedUpstream::Doq { host, port } => {
+                    self.doq_exchange_pooled_over_outbound(host, *port, query)
                         .await
                 }
             }
@@ -1423,6 +1460,161 @@ impl DnsResolver {
         self.outbound_dns_pool
             .put(key, OutboundDnsConn::Dot(tls), route.policy, generation);
         Ok(response)
+    }
+
+    async fn doq_exchange_direct(&self, host: &str, port: u16, query: &[u8]) -> Result<Vec<u8>> {
+        let key = DoqSessionKey {
+            host: normalize_name(host),
+            port,
+            skip_cert_verify: self.cfg.skip_cert_verify,
+            route: DoqRouteKey::Direct,
+        };
+        self.doq_exchange_cached(key, query, || async {
+            let resolved_addresses = self.bootstrap_endpoint_addresses(host, port).await;
+            connect_doq_direct(host, port, self.cfg.skip_cert_verify, resolved_addresses).await
+        })
+        .await
+    }
+
+    async fn doq_exchange_pooled_over_outbound(
+        &self,
+        host: &str,
+        port: u16,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        // As with the stream pools, avoid plaintext bootstrap work while a
+        // live session can be validated from the previously recorded route.
+        let lookup = self.route_encrypted_endpoint_unresolved(host, port, "DOQ", None)?;
+        let lookup_key = DoqSessionKey {
+            host: normalize_name(host),
+            port,
+            skip_cert_verify: self.cfg.skip_cert_verify,
+            route: DoqRouteKey::Policy {
+                name: lookup.policy.clone(),
+                generation: self.policy_generation_of(&lookup.policy),
+            },
+        };
+        if let Some((cell, session)) = self.doq_pool.get(&lookup_key) {
+            if session.connection.close_reason().is_none() {
+                match doq_exchange(&session.connection, query).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) => {
+                        debug!(%error, "pooled DoQ outbound exchange failed; redialing");
+                    }
+                }
+            }
+            self.doq_pool.remove_if(&lookup_key, &cell);
+        }
+
+        let route = self
+            .route_encrypted_endpoint(host, port, "DOQ", None)
+            .await?;
+        let key = DoqSessionKey {
+            host: normalize_name(host),
+            port,
+            skip_cert_verify: self.cfg.skip_cert_verify,
+            route: DoqRouteKey::Policy {
+                name: route.policy.clone(),
+                generation: self.policy_generation_of(&route.policy),
+            },
+        };
+        self.doq_exchange_cached(key, query, || {
+            self.connect_doq_via_outbound(host, port, &route)
+        })
+        .await
+    }
+
+    async fn doq_exchange_cached<F, Fut>(
+        &self,
+        key: DoqSessionKey,
+        query: &[u8],
+        connect: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<DoqSession>>>,
+    {
+        for attempt in 0..2 {
+            let cached = self
+                .doq_pool
+                .get(&key)
+                .filter(|(_, session)| session.connection.close_reason().is_none());
+            let (cell, session) = if let Some(cached) = cached {
+                cached
+            } else {
+                if let Some((cell, _)) = self.doq_pool.get(&key) {
+                    self.doq_pool.remove_if(&key, &cell);
+                }
+                self.doq_pool.get_or_try_init(key.clone(), &connect).await?
+            };
+            match doq_exchange(&session.connection, query).await {
+                Ok(response) => return Ok(response),
+                Err(error) if attempt == 0 => {
+                    debug!(%error, "DoQ exchange failed; replacing session once");
+                    self.doq_pool.remove_if(&key, &cell);
+                }
+                Err(error) => {
+                    self.doq_pool.remove_if(&key, &cell);
+                    return Err(error);
+                }
+            }
+        }
+        unreachable!("DoQ retry loop always returns")
+    }
+
+    async fn connect_doq_via_outbound(
+        &self,
+        host: &str,
+        port: u16,
+        route: &EncryptedEndpointRoute,
+    ) -> Result<Arc<DoqSession>> {
+        let outbound = self
+            .outbound
+            .as_ref()
+            .context("encrypted DNS outbound routing is unavailable")?;
+        let addresses = route
+            .resolved_addresses
+            .addresses()
+            .context("DoQ endpoint has no resolved addresses")?;
+        if addresses.is_empty() {
+            bail!("DoQ endpoint {host}:{port} resolved to no usable addresses");
+        }
+
+        let mut last_error = None;
+        for address in addresses {
+            let peer = SocketAddr::new(*address, port);
+            let datagram = match open_policy_datagram(
+                &outbound.engine,
+                &route.policy,
+                host,
+                Vec::new(),
+                DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                DialOptions {
+                    ipv6: self.cfg.ipv6,
+                    read_etc_hosts: self.cfg.read_etc_hosts,
+                    timeout: QUERY_TIMEOUT,
+                },
+                None,
+            )
+            .await
+            {
+                Ok(datagram) => datagram,
+                Err(error) => {
+                    last_error = Some(
+                        error.context(format!("open DoQ policy datagram via `{}`", route.policy)),
+                    );
+                    continue;
+                }
+            };
+            let socket: Arc<dyn quinn::AsyncUdpSocket> =
+                PolicyUdpSocket::new(datagram, address.to_string(), peer);
+            match connect_doq_session(host, peer, self.cfg.skip_cert_verify, Some(socket)).await {
+                Ok(session) => return Ok(Arc::new(session)),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DoQ endpoint candidate was tried")))
+            .with_context(|| format!("DoQ endpoint {host}:{port} via policy `{}`", route.policy))
     }
 
     /// Bootstrap-free route used only to validate pool entries on lookup.
@@ -1798,6 +1990,152 @@ fn format_http_host(host: &str, port: u16, scheme: &str) -> String {
 
 type DotStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 type DotKey = (SocketAddr, String, bool);
+
+const DOQ_POOL_CAPACITY: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DoqSessionKey {
+    host: String,
+    port: u16,
+    skip_cert_verify: bool,
+    route: DoqRouteKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DoqRouteKey {
+    Direct,
+    Policy { name: String, generation: u64 },
+}
+
+struct DoqSession {
+    connection: quinn::Connection,
+    _endpoint: quinn::Endpoint,
+}
+
+async fn connect_doq_direct(
+    host: &str,
+    port: u16,
+    skip_cert_verify: bool,
+    resolved_addresses: ResolvedAddresses,
+) -> Result<Arc<DoqSession>> {
+    let addresses = resolved_addresses
+        .addresses()
+        .context("DoQ endpoint has no resolved addresses")?;
+    if addresses.is_empty() {
+        bail!("DoQ endpoint {host}:{port} resolved to no usable addresses");
+    }
+
+    let mut last_error = None;
+    for address in addresses {
+        let peer = SocketAddr::new(*address, port);
+        match connect_doq_session(host, peer, skip_cert_verify, None).await {
+            Ok(session) => return Ok(Arc::new(session)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DoQ endpoint candidate was tried")))
+        .with_context(|| format!("connect DoQ endpoint {host}:{port}"))
+}
+
+async fn connect_doq_session(
+    server_name: &str,
+    peer: SocketAddr,
+    skip_cert_verify: bool,
+    socket: Option<Arc<dyn quinn::AsyncUdpSocket>>,
+) -> Result<DoqSession> {
+    use quinn::crypto::rustls::QuicClientConfig;
+
+    let runtime = quinn::default_runtime().context("no async runtime for DoQ")?;
+    let socket = match socket {
+        Some(socket) => socket,
+        None => {
+            let bind = if peer.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            let socket = std::net::UdpSocket::bind(bind).context("bind UDP socket for DoQ")?;
+            socket.set_nonblocking(true)?;
+            runtime
+                .wrap_udp_socket(socket)
+                .context("wrap UDP socket for DoQ")?
+        }
+    };
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        runtime,
+    )
+    .context("create DoQ endpoint")?;
+    let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn(
+        skip_cert_verify,
+        None,
+        &[b"doq".to_vec()],
+        None,
+        false,
+    )?;
+    let quic_tls = QuicClientConfig::try_from((*tls).clone())
+        .map_err(|error| anyhow::anyhow!("DoQ TLS config: {error}"))?;
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_tls)));
+    let connection = endpoint
+        .connect(peer, server_name)
+        .with_context(|| format!("set up DoQ connection to {peer}"))?
+        .await
+        .with_context(|| format!("DoQ QUIC handshake with {server_name} at {peer}"))?;
+    Ok(DoqSession {
+        connection,
+        _endpoint: endpoint,
+    })
+}
+
+async fn doq_exchange(connection: &quinn::Connection, query: &[u8]) -> Result<Vec<u8>> {
+    if query.len() < 12 {
+        bail!("DoQ query is too short");
+    }
+    let length = u16::try_from(query.len()).context("DoQ query exceeds 65535 bytes")?;
+    let mut wire_query = query.to_vec();
+    wire_query[0..2].fill(0);
+
+    let (mut send, mut receive) = connection
+        .open_bi()
+        .await
+        .context("open DoQ query stream")?;
+    send.write_all(&length.to_be_bytes())
+        .await
+        .context("write DoQ query length")?;
+    send.write_all(&wire_query)
+        .await
+        .context("write DoQ query")?;
+    send.finish().context("finish DoQ query stream")?;
+
+    let response_length = receive
+        .read_u16()
+        .await
+        .context("read DoQ response length")? as usize;
+    if response_length < 12 {
+        bail!("DoQ response is too short");
+    }
+    let mut response = vec![0; response_length];
+    receive
+        .read_exact(&mut response)
+        .await
+        .context("read DoQ response")?;
+    let trailing = receive
+        .read_to_end(1)
+        .await
+        .context("read DoQ response stream finish")?;
+    if !trailing.is_empty() {
+        bail!("DoQ response stream contains trailing bytes");
+    }
+    if response[0..2] != [0, 0] {
+        bail!("DoQ response transaction ID must be zero");
+    }
+    // The common DNS validator compares transaction IDs. DoQ owns the zero
+    // ID only on its wire, so restore the caller's ID after enforcing RFC 9250.
+    response[0..2].copy_from_slice(&query[0..2]);
+    Ok(response)
+}
 
 struct DotConn {
     tls: DotStream,
@@ -2914,6 +3252,51 @@ mod tests {
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
 
+    fn doq_test_endpoint() -> quinn::Endpoint {
+        use quinn::crypto::rustls::QuicServerConfig;
+
+        let certified = rcgen::generate_simple_self_signed(vec!["doq.test".into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        tls.alpn_protocols = vec![b"doq".to_vec()];
+        let server =
+            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap()
+    }
+
+    async fn serve_doq_queries(endpoint: quinn::Endpoint, count: usize) -> Vec<String> {
+        let incoming = endpoint.accept().await.expect("DoQ client did not connect");
+        let connection = incoming.await.expect("DoQ handshake failed");
+        let mut names = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (mut send, mut receive) = connection.accept_bi().await.unwrap();
+            let length = receive.read_u16().await.unwrap() as usize;
+            let mut query = vec![0; length];
+            receive.read_exact(&mut query).await.unwrap();
+            assert!(receive.read_to_end(1).await.unwrap().is_empty());
+            assert_eq!(&query[0..2], &[0, 0], "DoQ query ID must be zero");
+            names.push(parse_dns_question(&query).unwrap().name);
+
+            let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 54));
+            send.write_all(&(response.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            send.write_all(&response).await.unwrap();
+            send.finish().unwrap();
+            send.stopped().await.unwrap();
+        }
+        names
+    }
+
     async fn read_dot_query<S>(stream: &mut S) -> Vec<u8>
     where
         S: AsyncRead + Unpin,
@@ -3035,14 +3418,130 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_parse_doh_and_dot() {
+    fn encrypted_parse_doh_dot_and_doq() {
         let list = parse_encrypted_list(Some(
-            "https://cloudflare-dns.com/dns-query, tls://1.1.1.1, 8.8.8.8",
+            "https://cloudflare-dns.com/dns-query, tls://1.1.1.1, 8.8.8.8, quic://dns.example:8853",
         ));
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.len(), 4);
         assert!(matches!(list[0], EncryptedUpstream::Doh { .. }));
         assert!(matches!(list[1], EncryptedUpstream::Dot { .. }));
         assert!(matches!(list[2], EncryptedUpstream::Dot { .. }));
+        assert!(matches!(
+            &list[3],
+            EncryptedUpstream::Doq { host, port }
+                if host == "dns.example" && *port == 8853
+        ));
+        assert!(matches!(
+            parse_encrypted_list(Some("quic://[2001:db8::53]"))[0],
+            EncryptedUpstream::Doq { ref host, port }
+                if host == "2001:db8::53" && port == 853
+        ));
+        assert!(parse_encrypted_list(Some("quic://dns.example/path")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn doq_uses_rfc_framing_and_reuses_one_connection() {
+        let endpoint = doq_test_endpoint();
+        let port = endpoint.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_doq_queries(endpoint, 2));
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted: vec![EncryptedUpstream::Doq {
+                host: "doq.test".into(),
+                port,
+            }],
+            encrypted_configured: true,
+            skip_cert_verify: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([("doq.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+            ..Default::default()
+        });
+
+        for name in ["doq-first.test", "doq-second.test"] {
+            let query = build_query(name, 1).unwrap();
+            let addresses = resolver
+                .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+                .await
+                .unwrap();
+            assert_eq!(addresses, vec!["203.0.113.54".parse::<IpAddr>().unwrap()]);
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap(),
+            ["doq-first.test", "doq-second.test"]
+        );
+    }
+
+    #[tokio::test]
+    async fn doq_rejects_an_untrusted_certificate() {
+        let endpoint = doq_test_endpoint();
+        let port = endpoint.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.unwrap();
+            incoming.await
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted: vec![EncryptedUpstream::Doq {
+                host: "doq.test".into(),
+                port,
+            }],
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([("doq.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+            ..Default::default()
+        });
+        let query = build_query("doq-cert.test", 1).unwrap();
+        let error = resolver
+            .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("DoQ QUIC handshake"),
+            "{error:#}"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn doq_follow_outbound_uses_doq_protocol_rule() {
+        let endpoint = doq_test_endpoint();
+        let port = endpoint.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_doq_queries(endpoint, 1));
+        let resolver = outbound_resolver(
+            DnsConfig {
+                encrypted: vec![EncryptedUpstream::Doq {
+                    host: "doq.test".into(),
+                    port,
+                }],
+                encrypted_configured: true,
+                follow_outbound: true,
+                skip_cert_verify: true,
+                read_etc_hosts: false,
+                static_hosts: HashMap::from([(
+                    "doq.test".into(),
+                    vec![Ipv4Addr::LOCALHOST.into()],
+                )]),
+                ..Default::default()
+            },
+            "[Rule]\nPROTOCOL,DOQ,DIRECT\nFINAL,REJECT\n",
+            None,
+        )
+        .await;
+        let query = build_query("doq-policy.test", 1).unwrap();
+        let addresses = resolver
+            .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+            .await
+            .unwrap();
+        assert_eq!(addresses, vec!["203.0.113.54".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap(),
+            ["doq-policy.test"]
+        );
     }
 
     #[test]

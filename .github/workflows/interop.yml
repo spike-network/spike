@@ -530,3 +530,54 @@ jobs:
           path: target/interop-logs/anytls
           if-no-files-found: warn
           retention-days: 7
+
+  encrypted-dns:
+    name: DNS-over-QUIC reference server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SPIKE_INTEROP_ALLOW_PULL: "1"
+      SPIKE_INTEROP_LOG_DIR: target/interop-logs/dns
+      SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-dns
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Validate encrypted-DNS suite without Docker startup
+        run: cargo test --features interop-dns --test interop_dns
+
+      - name: Run DNS-over-QUIC reference suite
+        run: >-
+          cargo test --features interop-dns --test interop_dns
+          doq_reference_server_interoperates
+          -- --ignored --exact --nocapture
+
+      - name: Remove leaked interop resources
+        if: always()
+        shell: bash
+        run: |
+          containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${containers}" ]]; then
+            docker rm --force ${containers}
+          fi
+
+          networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${networks}" ]]; then
+            docker network rm ${networks}
+          fi
+
+      - name: Upload encrypted-DNS service logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: interop-dns-logs
+          path: target/interop-logs/dns
+          if-no-files-found: warn
+          retention-days: 7

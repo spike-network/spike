@@ -317,6 +317,10 @@ fn effective_dns(config: &DnsConfig) -> EffectiveDns {
                     format_host_port(&redact_endpoint(sni), addr.port())
                 ),
             },
+            EncryptedUpstream::Doq { host, port } => EffectiveEncryptedDns {
+                kind: "doq".into(),
+                endpoint: format!("quic://{}", format_host_port(&redact_endpoint(host), *port)),
+            },
         })
         .collect();
     let static_hosts = config
@@ -874,6 +878,24 @@ mod tests {
         assert_eq!(
             redact_parameter("ws-path", "/socket?token=top-secret"),
             REDACTED
+        );
+    }
+
+    #[test]
+    fn effective_dns_reports_doq_endpoint() {
+        let config = DnsConfig {
+            encrypted: vec![EncryptedUpstream::Doq {
+                host: "2001:db8::53".into(),
+                port: 8853,
+            }],
+            ..Default::default()
+        };
+        let effective = effective_dns(&config);
+        assert_eq!(effective.encrypted_servers.len(), 1);
+        assert_eq!(effective.encrypted_servers[0].kind, "doq");
+        assert_eq!(
+            effective.encrypted_servers[0].endpoint,
+            "quic://[2001:db8::53]:8853"
         );
     }
 

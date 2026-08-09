@@ -28,6 +28,7 @@ interop-tuic = ["interop-tests"]
 interop-anytls = ["interop-tests"]
 interop-snell = ["interop-tests"]
 interop-trust-tunnel = ["interop-tests"]
+interop-dns = ["interop-tests"]
 
 [dependencies]
 anyhow = "1"
@@ -140,6 +141,7 @@ criterion = "0.8"
 pretty_assertions = "1"
 rcgen = { version = "0.14", default-features = false, features = [
   "crypto",
+  "pem",
   "ring",
 ] }
 

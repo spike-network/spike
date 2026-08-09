@@ -65,6 +65,11 @@
             "version": "v1.13.12",
             "platform": "linux/amd64",
             "reference": "ghcr.io/sagernet/sing-box:v1.13.12@sha256:e0c003adc2c47be205519215b3c9ec7aee63f6b00a6e15a6358e9ec0013f87a1"
+        },
+        "dnsproxy": {
+            "version": "v0.83.2",
+            "platform": "linux/amd64",
+            "reference": "docker.io/adguard/dnsproxy:v0.83.2@sha256:162e00ed1abc83e1c0b9c027d57854d7fd1696167af6c27622ca1fdf486525ac"
         }
     }
 }
