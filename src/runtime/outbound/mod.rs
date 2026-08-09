@@ -417,8 +417,10 @@ pub enum Outbound {
     Snell {
         server: String,
         port: u16,
+        /// Optional UDP-only server port (`udp-port=`).
+        udp_port: Option<u16>,
         psk: String,
-        /// version 4 or 5 (wire format same for TCP).
+        /// Version 1 through 5.
         version: u8,
         reuse: bool,
         /// simple-obfs: `http` | `tls`
@@ -429,6 +431,8 @@ pub enum Outbound {
     SnellV6 {
         server: String,
         port: u16,
+        /// Optional UDP-only server port (`udp-port=`).
+        udp_port: Option<u16>,
         psk: String,
         user_key: String,
         mode: snellv6::Mode,
@@ -869,6 +873,7 @@ pub async fn dial_with_transport(
             user_key,
             mode,
             reuse,
+            ..
         } => {
             let client = snellv6::client::SnellV6Client::new(
                 psk.as_bytes().to_vec(),

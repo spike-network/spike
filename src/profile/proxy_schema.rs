@@ -151,7 +151,15 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         name: "snell",
         layout: ProxyLayout::ServerPort,
         required_params: &["psk", "version"],
-        optional_params: &["reuse", "obfs", "obfs-host", "obfs-uri", "mode", "user-key"],
+        optional_params: &[
+            "reuse",
+            "obfs",
+            "obfs-host",
+            "obfs-uri",
+            "udp-port",
+            "mode",
+            "user-key",
+        ],
         supports_udp_flag: true,
     },
     ProxyTypeSchema {

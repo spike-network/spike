@@ -1992,6 +1992,7 @@ async fn run_outbound_session(
         Outbound::Snell {
             server,
             port: sport,
+            udp_port,
             psk,
             version,
             ..
@@ -2012,7 +2013,7 @@ async fn run_outbound_session(
             session_snell(
                 reply_sink,
                 &server,
-                sport,
+                udp_port.unwrap_or(sport),
                 &psk,
                 version,
                 transport.take(),
@@ -2025,6 +2026,7 @@ async fn run_outbound_session(
         Outbound::SnellV6 {
             server,
             port: sport,
+            udp_port,
             psk,
             user_key,
             mode,
@@ -2042,7 +2044,7 @@ async fn run_outbound_session(
                 reply_sink,
                 client,
                 server.as_str(),
-                sport,
+                udp_port.unwrap_or(sport),
                 opts,
                 rx,
                 idle_timeout,

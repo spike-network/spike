@@ -50,3 +50,17 @@ listeners:
     obfs-opts:
       mode: http
       host: snell.example
+  - name: snell-v4-tcp-only
+    type: snell
+    port: 8392
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 4
+    udp: false
+  - name: snell-v4-udp-override
+    type: snell
+    port: 8393
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 4
+    udp: true

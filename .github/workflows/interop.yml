@@ -125,7 +125,7 @@ jobs:
           retention-days: 7
 
   snell:
-    name: Snell v1-v5 TCP/UDP/obfs/auth
+    name: Snell v1-v5 TCP/UDP/udp-port/obfs/auth
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -149,7 +149,7 @@ jobs:
       - name: Run Snell reference suite
         run: >-
           cargo test --features interop-snell --test interop_snell
-          snell_v1_v5_tcp_udp_reuse_http_obfs_and_auth_interoperate
+          snell_v1_v5_tcp_udp_port_reuse_http_obfs_and_auth_interoperate
           -- --ignored --exact --nocapture
 
       - name: Remove leaked interop resources

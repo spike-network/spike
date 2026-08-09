@@ -1359,10 +1359,23 @@ fn proxy_parameter_classification(
             }
         }
         "udp-port" => {
-            if proxy_param_truthy(proxy, "udp-relay") {
+            if proxy_type == "snell"
+                && proxy_param(proxy, "version")
+                    .is_some_and(|version| matches!(version, "3" | "4" | "5" | "6"))
+            {
+                classified(
+                    CapabilityStatus::Active,
+                    "overrides the Snell UDP relay server port",
+                )
+            } else if proxy_type == "ss" && proxy_param_truthy(proxy, "udp-relay") {
                 classified(
                     CapabilityStatus::Active,
                     "overrides the enabled Shadowsocks UDP relay server port",
+                )
+            } else if proxy_type == "snell" {
+                classified(
+                    CapabilityStatus::Unsupported,
+                    "Snell versions 1 and 2 do not support UDP relay",
                 )
             } else {
                 classified(
@@ -2039,7 +2052,7 @@ enabled = true
              SsHttpObfs = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, obfs=http, obfs-host=http.example, obfs-uri=/active\n\
              Trojan = trojan, proxy.example, 443, password=secret, udp-relay=true, ws-path=/unused, ws-headers=Host:unused.example\n\
              TrojanWs = trojan, proxy.example, 443, password=secret, ws=true, ws-path=/active, ws-headers=Host:active.example\n\
-             Snell = snell, proxy.example, 443, psk=secret, version=4, obfs=http\n\
+             Snell = snell, proxy.example, 443, psk=secret, version=4, obfs=http, udp-port=444\n\
              Vmess = vmess, proxy.example, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, encrypt-method=auto, vmess-aead=true\n\
              VmessPlain = vmess, proxy.example, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, skip-cert-verify=true, server-cert-fingerprint-sha256=0000000000000000000000000000000000000000000000000000000000000000, alpn=h2, ws-path=/unused, ws-headers=Host:unused.example\n\
              VmessTls = vmess, proxy.example, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, tls=true, skip-cert-verify=true, server-cert-fingerprint-sha256=0000000000000000000000000000000000000000000000000000000000000000, alpn=h2\n\
@@ -2163,6 +2176,7 @@ enabled = true
             ("obfs-uri", "SsHttpObfs"),
             ("port-hopping-interval", "HyHop"),
             ("udp-port", "Ss"),
+            ("udp-port", "Snell"),
         ] {
             assert_subject_finding_status(
                 &findings,

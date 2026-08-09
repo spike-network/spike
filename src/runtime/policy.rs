@@ -1014,6 +1014,19 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("missing server"))?;
             let port = p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?;
+            let udp_port = param_str(p, "udp-port")
+                .map(|value| {
+                    value
+                        .parse::<u16>()
+                        .with_context(|| format!("invalid Snell udp-port `{value}`"))
+                        .and_then(|port| {
+                            if port == 0 {
+                                bail!("Snell udp-port must be between 1 and 65535");
+                            }
+                            Ok(port)
+                        })
+                })
+                .transpose()?;
             let user_key = param_str(p, "user-key").unwrap_or_default();
             match version {
                 1..=3 => {
@@ -1027,6 +1040,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     Ok(Outbound::Snell {
                         server,
                         port,
+                        udp_port,
                         psk,
                         version,
                         reuse,
@@ -1055,6 +1069,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     Ok(Outbound::Snell {
                         server,
                         port,
+                        udp_port,
                         psk,
                         version,
                         reuse,
@@ -1074,6 +1089,7 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
                     Ok(Outbound::SnellV6 {
                         server,
                         port,
+                        udp_port,
                         psk,
                         user_key,
                         mode,
@@ -1505,13 +1521,14 @@ mod tests {
     #[test]
     fn snell_parsed() {
         let leaf = leaf_from_proxy_body(
-            "snell, 1.2.3.4, 11280, psk=secret, version=4, reuse=true, obfs=http, obfs-host=cdn.example.com, obfs-uri=/camouflage",
+            "snell, 1.2.3.4, 11280, psk=secret, version=4, reuse=true, obfs=http, obfs-host=cdn.example.com, obfs-uri=/camouflage, udp-port=11281",
         )
         .unwrap();
         match leaf.outbound {
             Outbound::Snell {
                 server,
                 port,
+                udp_port,
                 psk,
                 version,
                 reuse,
@@ -1521,6 +1538,7 @@ mod tests {
             } => {
                 assert_eq!(server, "1.2.3.4");
                 assert_eq!(port, 11280);
+                assert_eq!(udp_port, Some(11281));
                 assert_eq!(psk, "secret");
                 assert_eq!(version, 4);
                 assert!(reuse);
@@ -1553,13 +1571,15 @@ mod tests {
         ));
 
         // v6 resolves to the SnellV6 outbound with mode/user-key.
-        let v6 =
-            outbound_from_proxy_body("snell, 1.2.3.4, 11280, psk=secret, version=6, mode=unshaped")
-                .unwrap();
+        let v6 = outbound_from_proxy_body(
+            "snell, 1.2.3.4, 11280, psk=secret, version=6, mode=unshaped, udp-port=11281",
+        )
+        .unwrap();
         assert!(matches!(
             v6,
             Outbound::SnellV6 {
                 mode: crate::runtime::outbound::snellv6::Mode::Unshaped,
+                udp_port: Some(11281),
                 ..
             }
         ));
@@ -1573,6 +1593,10 @@ mod tests {
             (
                 "snell, 1.2.3.4, 11280, psk=secret, version=6, mode=bogus",
                 "must be `default`, `unshaped` or `unsafe-raw`",
+            ),
+            (
+                "snell, 1.2.3.4, 11280, psk=secret, version=4, udp-port=0",
+                "must be between 1 and 65535",
             ),
             (
                 "snell, 1.2.3.4, 11280, psk=secret, version=4, obfs=tls",

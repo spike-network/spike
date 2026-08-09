@@ -21,6 +21,8 @@ const SNELL_V4_PORT: u16 = 8388;
 const SNELL_V5_PORT: u16 = 8389;
 const SNELL_V4_OBFS_PORT: u16 = 8390;
 const SNELL_V5_OBFS_PORT: u16 = 8391;
+const SNELL_V4_TCP_ONLY_PORT: u16 = 8392;
+const SNELL_V4_UDP_OVERRIDE_PORT: u16 = 8393;
 
 #[derive(Clone, Copy)]
 enum SnellCase {
@@ -33,6 +35,7 @@ enum SnellCase {
     V5Reuse,
     V4HttpObfs,
     V5HttpObfs,
+    V4UdpPort(u16),
     WrongPsk,
 }
 
@@ -147,7 +150,7 @@ impl Drop for SpikeProcess {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker; run only in the dedicated Snell interop job"]
-async fn snell_v1_v5_tcp_udp_reuse_http_obfs_and_auth_interoperate() {
+async fn snell_v1_v5_tcp_udp_port_reuse_http_obfs_and_auth_interoperate() {
     let network = DockerNetwork::start("snell", false).unwrap();
     let udp_echo = UdpEcho::start().await;
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -178,6 +181,8 @@ async fn snell_v1_v5_tcp_udp_reuse_http_obfs_and_auth_interoperate() {
             .publish(PublishedPort::tcp(SNELL_V5_PORT))
             .publish(PublishedPort::tcp(SNELL_V4_OBFS_PORT))
             .publish(PublishedPort::tcp(SNELL_V5_OBFS_PORT))
+            .publish(PublishedPort::tcp(SNELL_V4_TCP_ONLY_PORT))
+            .publish(PublishedPort::tcp(SNELL_V4_UDP_OVERRIDE_PORT))
             .mount_read_only(
                 fixture("mihomo-snell.yaml"),
                 "/root/.config/mihomo/config.yaml",
@@ -193,6 +198,8 @@ async fn snell_v1_v5_tcp_udp_reuse_http_obfs_and_auth_interoperate() {
         SNELL_V5_PORT,
         SNELL_V4_OBFS_PORT,
         SNELL_V5_OBFS_PORT,
+        SNELL_V4_TCP_ONLY_PORT,
+        SNELL_V4_UDP_OVERRIDE_PORT,
     ] {
         snell.wait_for_tcp(port, Duration::from_secs(30)).unwrap();
     }
@@ -230,6 +237,22 @@ async fn snell_v1_v5_tcp_udp_reuse_http_obfs_and_auth_interoperate() {
         }
     }
 
+    let tcp_only_port = snell
+        .host_port(PublishedPort::tcp(SNELL_V4_TCP_ONLY_PORT))
+        .unwrap();
+    let udp_override_port = snell
+        .host_port(PublishedPort::tcp(SNELL_V4_UDP_OVERRIDE_PORT))
+        .unwrap();
+    let spike = SpikeProcess::start(tcp_only_port, SnellCase::V4UdpPort(udp_override_port)).await;
+    assert_tcp_round_trip(spike.http_port, "Snell v4 udp-port TCP", false).await;
+    assert_udp_round_trip(
+        spike.socks_port,
+        host_echo_address,
+        udp_echo.port,
+        "Snell v4 udp-port",
+    )
+    .await;
+
     let server_port = snell.host_port(PublishedPort::tcp(SNELL_V4_PORT)).unwrap();
     let spike = SpikeProcess::start(server_port, SnellCase::WrongPsk).await;
     assert_proxy_failure(spike.http_port, "Snell wrong PSK").await;
@@ -242,8 +265,8 @@ async fn snell_v1_v5_tcp_udp_reuse_http_obfs_and_auth_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     let origin_requests = origin_log.matches("GET / HTTP/1.1").count();
     assert!(
-        (9..=16).contains(&origin_requests),
-        "expected nine cases plus at most one retry per retryable case: {origin_log}"
+        (10..=17).contains(&origin_requests),
+        "expected ten cases plus at most one retry per retryable case: {origin_log}"
     );
     network.stop().unwrap();
 }
@@ -294,6 +317,10 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
         SnellCase::V5HttpObfs => format!(
             "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=5, \
              obfs=http, obfs-host=snell.example, obfs-uri=/snell"
+        ),
+        SnellCase::V4UdpPort(udp_port) => format!(
+            "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=4, \
+             udp-port={udp_port}"
         ),
         SnellCase::WrongPsk => {
             format!("Reference = snell, 127.0.0.1, {server_port}, psk=wrong-password, version=4")
