@@ -12,6 +12,7 @@ use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
 use crate::runtime::outbound::hysteria2::{Hy2Config, Hy2UdpConn};
+use crate::runtime::outbound::shadow_tls::ShadowTlsConfig;
 use crate::runtime::outbound::ss::{
     Ss2022UdpSession, SsAead2017Udp, SsMethod, SsStreamUdp, encode_addr, parse_addr,
 };
@@ -645,6 +646,36 @@ impl StreamUnderlying {
                     self.policy, self.server, self.port
                 )
             })
+    }
+}
+
+async fn dial_shadowable_stream(
+    underlying: Option<&StreamUnderlying>,
+    server: &str,
+    port: u16,
+    shadow_tls: Option<&ShadowTlsConfig>,
+    opts: DialOptions,
+) -> Result<AnyStream> {
+    let stream = match underlying {
+        Some(underlying) => underlying.dial().await?,
+        None => AnyStream::new(
+            crate::runtime::outbound::tcp_connect(server, port, opts)
+                .await
+                .with_context(|| format!("connect stream proxy {server}:{port}"))?,
+        ),
+    };
+    match shadow_tls {
+        Some(config) => {
+            crate::runtime::outbound::shadow_tls::wrap(stream, server, config, opts.timeout)
+                .await
+                .with_context(|| {
+                    format!(
+                        "ShadowTLS v{} UDP transport to {server}:{port}",
+                        config.version().as_u8()
+                    )
+                })
+        }
+        None => Ok(stream),
     }
 }
 
@@ -1852,17 +1883,17 @@ async fn open_leaf_datagram(
     let (tx, rx) = mpsc::channel::<UdpSessionPacket>(256);
     let (reply_tx, reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
     let (done_tx, done) = oneshot::channel();
+    let session = PreparedOutboundSession {
+        outbound: leaf.outbound,
+        shadow_tls: leaf.shadow_tls,
+        underlying: prepared,
+        reuse_scope: format!("{:p}:{leaf_name}", Arc::as_ptr(engine)),
+        idle_timeout,
+        opts: dial_options,
+        resolver: resolvers.target,
+    };
     let task = tokio::spawn(async move {
-        let result = run_outbound_session(
-            leaf.outbound,
-            prepared,
-            UdpReplySink::Channel(reply_tx),
-            rx,
-            idle_timeout,
-            dial_options,
-            resolvers.target,
-        )
-        .await;
+        let result = run_outbound_session(session, UdpReplySink::Channel(reply_tx), rx).await;
         let _ = done_tx.send(result);
     });
     Ok(PolicyDatagram {
@@ -1882,15 +1913,30 @@ async fn open_leaf_datagram(
     })
 }
 
-async fn run_outbound_session(
+struct PreparedOutboundSession {
     outbound: Outbound,
+    shadow_tls: Option<ShadowTlsConfig>,
     underlying: PreparedUnderlying,
-    reply_sink: UdpReplySink,
-    rx: mpsc::Receiver<UdpSessionPacket>,
+    reuse_scope: String,
     idle_timeout: Duration,
     opts: DialOptions,
     resolver: Option<Arc<DnsResolver>>,
+}
+
+async fn run_outbound_session(
+    session: PreparedOutboundSession,
+    reply_sink: UdpReplySink,
+    rx: mpsc::Receiver<UdpSessionPacket>,
 ) -> Result<()> {
+    let PreparedOutboundSession {
+        outbound,
+        shadow_tls,
+        underlying,
+        reuse_scope,
+        idle_timeout,
+        opts,
+        resolver,
+    } = session;
     match outbound {
         Outbound::Direct => match underlying {
             PreparedUnderlying::None => {
@@ -1974,6 +2020,7 @@ async fn run_outbound_session(
                 &alpn,
                 server_cert_verify_name.as_deref(),
                 client_identity.as_deref(),
+                shadow_tls.as_ref(),
                 control,
                 datagram,
                 opts,
@@ -1998,11 +2045,21 @@ async fn run_outbound_session(
         } => {
             let transport = match underlying {
                 PreparedUnderlying::None => None,
-                PreparedUnderlying::Stream(underlying) => Some(underlying.dial().await?),
+                PreparedUnderlying::Stream(underlying) => Some(underlying),
                 PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid datagram transport prepared for Trojan")
                 }
             };
+            let transport = Some(
+                dial_shadowable_stream(
+                    transport.as_ref(),
+                    &server,
+                    sport,
+                    shadow_tls.as_ref(),
+                    opts,
+                )
+                .await?,
+            );
             session_trojan(
                 reply_sink,
                 &server,
@@ -2133,6 +2190,7 @@ async fn run_outbound_session(
                 udp_port.unwrap_or(sport),
                 &psk,
                 version,
+                shadow_tls,
                 transport,
                 opts,
                 rx,
@@ -2151,11 +2209,21 @@ async fn run_outbound_session(
         } => {
             let transport = match underlying {
                 PreparedUnderlying::None => None,
-                PreparedUnderlying::Stream(stream) => Some(stream.dial().await?),
+                PreparedUnderlying::Stream(stream) => Some(stream),
                 PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid datagram transport prepared for Snell v6")
                 }
             };
+            let transport = Some(
+                dial_shadowable_stream(
+                    transport.as_ref(),
+                    &server,
+                    udp_port.unwrap_or(sport),
+                    shadow_tls.as_ref(),
+                    opts,
+                )
+                .await?,
+            );
             let client = crate::runtime::outbound::snellv6::client::SnellV6Client::new(
                 psk.as_bytes().to_vec(),
                 user_key.as_bytes().to_vec(),
@@ -2204,6 +2272,8 @@ async fn run_outbound_session(
                 server_cert_verify_name.as_deref(),
                 client_identity.as_deref(),
                 reuse,
+                shadow_tls,
+                reuse_scope,
                 transport,
                 opts,
                 rx,
@@ -2252,6 +2322,7 @@ async fn run_outbound_session(
                 ws,
                 ws_path.as_deref(),
                 ws_headers.as_deref(),
+                shadow_tls,
                 transport,
                 opts,
                 rx,
@@ -2279,47 +2350,41 @@ async fn session_anytls(
     verify_name: Option<&str>,
     client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
     reuse: bool,
+    shadow_tls: Option<ShadowTlsConfig>,
+    reuse_scope: String,
     transport: Option<StreamUnderlying>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let stream = match transport {
-        Some(transport) if reuse => {
-            let reuse_scope = transport.reuse_scope.clone();
-            crate::runtime::outbound::anytls::dial_anytls_udp_over_reused(
-                reuse_scope,
-                server,
-                sport,
-                password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                verify_name,
-                client_identity,
-                || async move {
-                    let stream = transport.dial().await?;
-                    crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
-                        stream,
-                        server,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        verify_name,
-                        client_identity,
-                    )
-                    .await
-                    .context("AnyTLS UDP TLS over underlying-proxy")
-                },
-            )
-            .await?
-        }
-        Some(transport) => {
-            let stream =
+    let custom_transport = transport.is_some() || shadow_tls.is_some();
+    let stream = if custom_transport && reuse {
+        let reuse_scope = transport
+            .as_ref()
+            .map(|transport| transport.reuse_scope.clone())
+            .unwrap_or(reuse_scope);
+        crate::runtime::outbound::anytls::dial_anytls_udp_over_reused(
+            reuse_scope,
+            server,
+            sport,
+            password,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            verify_name,
+            client_identity,
+            || async move {
+                let stream = dial_shadowable_stream(
+                    transport.as_ref(),
+                    server,
+                    sport,
+                    shadow_tls.as_ref(),
+                    opts,
+                )
+                .await?;
                 crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
-                    transport.dial().await?,
+                    stream,
                     server,
                     sni,
                     skip_cert_verify,
@@ -2329,25 +2394,43 @@ async fn session_anytls(
                     client_identity,
                 )
                 .await
-                .context("AnyTLS UDP TLS over underlying-proxy")?;
-            crate::runtime::outbound::anytls::dial_anytls_udp_over(stream, password).await?
-        }
-        None => {
-            crate::runtime::outbound::anytls::dial_anytls_udp(
+                .context("AnyTLS UDP TLS over underlying-proxy")
+            },
+        )
+        .await?
+    } else if custom_transport {
+        let stream =
+            dial_shadowable_stream(transport.as_ref(), server, sport, shadow_tls.as_ref(), opts)
+                .await?;
+        let stream =
+            crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
+                stream,
                 server,
-                sport,
-                password,
                 sni,
                 skip_cert_verify,
                 server_cert_fingerprint_sha256,
                 alpn,
                 verify_name,
                 client_identity,
-                reuse,
-                opts,
             )
-            .await?
-        }
+            .await
+            .context("AnyTLS UDP TLS over underlying-proxy")?;
+        crate::runtime::outbound::anytls::dial_anytls_udp_over(stream, password).await?
+    } else {
+        crate::runtime::outbound::anytls::dial_anytls_udp(
+            server,
+            sport,
+            password,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            verify_name,
+            client_identity,
+            reuse,
+            opts,
+        )
+        .await?
     };
 
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -2436,6 +2519,7 @@ async fn session_vmess(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    shadow_tls: Option<ShadowTlsConfig>,
     transport: Option<StreamUnderlying>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
@@ -2454,10 +2538,17 @@ async fn session_vmess(
                 let Some((host, port, payload)) = msg else { break; };
                 let key = (host.clone(), port);
                 if !tunnels.contains_key(&key) {
-                    let t = match transport.as_ref() {
-                        Some(transport) => {
+                    let t = if transport.is_some() || shadow_tls.is_some() {
+                            let stream = dial_shadowable_stream(
+                                transport.as_ref(),
+                                server,
+                                sport,
+                                shadow_tls.as_ref(),
+                                opts,
+                            )
+                            .await?;
                             crate::runtime::outbound::vmess::dial_vmess_udp_over(
-                                transport.dial().await?,
+                                stream,
                                 server,
                                 sport,
                                 uuid,
@@ -2477,8 +2568,7 @@ async fn session_vmess(
                                 port,
                             )
                             .await?
-                        }
-                        None => {
+                        } else {
                             crate::runtime::outbound::vmess::dial_vmess_udp(
                                 server,
                                 sport,
@@ -2500,7 +2590,6 @@ async fn session_vmess(
                                 opts,
                             )
                             .await?
-                        }
                     };
                     tunnels.insert(key.clone(), t);
                 }
@@ -2773,6 +2862,7 @@ async fn session_socks5(
     alpn: &[String],
     verify_name: Option<&str>,
     client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    shadow_tls: Option<&ShadowTlsConfig>,
     control: Option<AnyStream>,
     datagram: Option<PolicyDatagram>,
     opts: DialOptions,
@@ -2787,6 +2877,11 @@ async fn session_socks5(
                 .context("socks5 UDP control connect")?,
         ),
     };
+    if let Some(config) = shadow_tls {
+        control = crate::runtime::outbound::shadow_tls::wrap(control, server, config, opts.timeout)
+            .await
+            .context("SOCKS5 UDP control over ShadowTLS")?;
+    }
     if tls {
         control = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
             control,
@@ -2946,6 +3041,7 @@ async fn session_snell(
     sport: u16,
     psk: &str,
     version: u8,
+    shadow_tls: Option<ShadowTlsConfig>,
     transport: Option<StreamUnderlying>,
     opts: DialOptions,
     rx: mpsc::Receiver<UdpSessionPacket>,
@@ -2966,6 +3062,7 @@ async fn session_snell(
             server,
             sport,
             psk,
+            shadow_tls,
             transport,
             quic_transport,
             opts,
@@ -2980,6 +3077,7 @@ async fn session_snell(
         sport,
         psk,
         version,
+        shadow_tls.as_ref(),
         transport,
         opts,
         rx,
@@ -3010,6 +3108,7 @@ async fn session_snell_v5_auto_quic_proxy(
     server: &str,
     sport: u16,
     psk: &str,
+    shadow_tls: Option<ShadowTlsConfig>,
     stream_underlying: Option<StreamUnderlying>,
     quic_transport: Option<SnellV5QuicTransport>,
     opts: DialOptions,
@@ -3074,6 +3173,7 @@ async fn session_snell_v5_auto_quic_proxy(
                             let (sender, transport_rx) = mpsc::channel(256);
                             let server = server.to_string();
                             let psk = psk.to_string();
+                            let shadow_tls = shadow_tls.clone();
                             let transport_replies = transport_reply_tx.clone();
                             let stream_underlying = stream_underlying.clone();
                             transports.spawn(async move {
@@ -3083,6 +3183,7 @@ async fn session_snell_v5_auto_quic_proxy(
                                     sport,
                                     &psk,
                                     5,
+                                    shadow_tls.as_ref(),
                                     stream_underlying,
                                     opts,
                                     transport_rx,
@@ -3260,6 +3361,7 @@ async fn session_snell_udp_over_tcp(
     sport: u16,
     psk: &str,
     version: u8,
+    shadow_tls: Option<&ShadowTlsConfig>,
     transport: Option<StreamUnderlying>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
@@ -3268,15 +3370,8 @@ async fn session_snell_udp_over_tcp(
     use crate::runtime::outbound::snell::{SnellConn, SnellLegacyConn};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let stream = match transport {
-        Some(stream) => stream.dial().await?,
-        None => {
-            let tcp = crate::runtime::outbound::tcp_connect(server, sport, opts)
-                .await
-                .with_context(|| format!("snell udp connect {server}:{sport}"))?;
-            AnyStream::new(tcp)
-        }
-    };
+    let stream =
+        dial_shadowable_stream(transport.as_ref(), server, sport, shadow_tls, opts).await?;
     // The UDP command must be the first encrypted payload. Sending a CONNECT
     // first makes the reference server enter TCP tunnel mode permanently.
     let snell_stream: AnyStream = if version >= 4 {

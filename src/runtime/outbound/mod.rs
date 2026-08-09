@@ -10,6 +10,7 @@ pub(crate) mod proxy_headers;
 pub(crate) mod quic_session;
 pub(crate) mod quinn_datagram;
 mod salamander;
+pub(crate) mod shadow_tls;
 mod simple_obfs;
 mod sip003;
 pub(crate) mod snell;

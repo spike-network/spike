@@ -16,6 +16,11 @@
             "platform": "linux/amd64",
             "reference": "ghcr.io/shadowsocks/ssserver-rust:v1.24.0@sha256:b450e1a60b2f308e74a1d4c7863df6c31a1815d046fc32b35fdf94e2f6fb30a9"
         },
+        "shadow-tls": {
+            "version": "v0.2.25",
+            "platform": "linux/amd64",
+            "reference": "ghcr.io/ihciah/shadow-tls:v0.2.25@sha256:6c3284695af4b9ec83ec0eafe67a55d7f22af95cef943617728ea252759b5a19"
+        },
         "shadowsocks-libev": {
             "version": "v3.3.5",
             "platform": "linux/amd64",

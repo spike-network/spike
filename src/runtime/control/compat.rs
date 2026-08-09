@@ -292,9 +292,9 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("server-cert-verify-name", CapabilityStatus::Active),
     registered("alpn", CapabilityStatus::Partial),
     registered("client-cert", CapabilityStatus::Partial),
-    registered("shadow-tls-password", CapabilityStatus::Unsupported),
-    registered("shadow-tls-sni", CapabilityStatus::Unsupported),
-    registered("shadow-tls-version", CapabilityStatus::Unsupported),
+    registered("shadow-tls-password", CapabilityStatus::Partial),
+    registered("shadow-tls-sni", CapabilityStatus::Partial),
+    registered("shadow-tls-version", CapabilityStatus::Partial),
     registered("always-use-connect", CapabilityStatus::Active),
     registered("headers", CapabilityStatus::Active),
     registered("max-streams", CapabilityStatus::Active),
@@ -1290,6 +1290,10 @@ fn proxy_parameter_classification(
                 )
             }
         }
+        "shadow-tls-password" | "shadow-tls-sni" | "shadow-tls-version" => classified(
+            CapabilityStatus::Active,
+            "configures the ShadowTLS v2/v3 wrapper for this TCP proxy policy",
+        ),
         "username" => {
             if matches!(
                 proxy_type,
@@ -2084,6 +2088,30 @@ enabled = true
             "Mtls",
             CapabilityStatus::Active,
         );
+    }
+
+    #[test]
+    fn shadow_tls_parameters_are_reported_as_active() {
+        let profile = parse_str(
+            "[Proxy]\nShadow = snell, proxy.example.test, 443, psk=mock-secret, version=4, shadow-tls-password=mock-shadow-secret, shadow-tls-version=3, shadow-tls-sni=camouflage.example.test\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        for parameter in [
+            "shadow-tls-password",
+            "shadow-tls-version",
+            "shadow-tls-sni",
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                "Shadow",
+                CapabilityStatus::Active,
+            );
+        }
     }
 
     #[test]

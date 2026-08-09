@@ -124,6 +124,57 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  shadow-tls:
+    name: ShadowTLS v2/v3 auth/TCP
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SPIKE_INTEROP_ALLOW_PULL: "1"
+      SPIKE_INTEROP_LOG_DIR: target/interop-logs/shadow-tls
+      SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-shadow-tls
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Validate ShadowTLS suite without Docker startup
+        run: cargo test --features interop-shadow-tls --test interop_shadow_tls
+
+      - name: Run ShadowTLS reference suite
+        run: >-
+          cargo test --features interop-shadow-tls --test interop_shadow_tls
+          shadow_tls_v2_v3_auth_and_tcp_interoperate
+          -- --ignored --exact --nocapture
+
+      - name: Remove leaked interop resources
+        if: always()
+        shell: bash
+        run: |
+          containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${containers}" ]]; then
+            docker rm --force ${containers}
+          fi
+
+          networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${networks}" ]]; then
+            docker network rm ${networks}
+          fi
+
+      - name: Upload ShadowTLS service logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: interop-shadow-tls-logs
+          path: target/interop-logs/shadow-tls
+          if-no-files-found: warn
+          retention-days: 7
+
   snell:
     name: Snell v1-v5 TCP/UDP/QPM/chain/udp-port/obfs/auth
     runs-on: ubuntu-24.04

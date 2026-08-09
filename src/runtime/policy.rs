@@ -4,6 +4,7 @@ use crate::profile::{
     BUILTIN_POLICIES, Entry, Profile, is_builtin_reject_policy, parse_group_body, parse_proxy_body,
 };
 use crate::runtime::outbound::Outbound;
+use crate::runtime::outbound::shadow_tls::{ShadowTlsConfig, ShadowTlsVersion};
 use crate::runtime::outbound::ss::SsMethod;
 use crate::runtime::outbound::trojan::TlsClientIdentity;
 use crate::runtime::provider::remote_cache;
@@ -112,6 +113,8 @@ impl GroupDef {
 #[derive(Debug, Clone)]
 pub struct LeafPolicy {
     pub outbound: Outbound,
+    /// Optional ShadowTLS v2/v3 camouflage layer around this TCP policy.
+    pub shadow_tls: Option<ShadowTlsConfig>,
     /// Dial the proxy server via this policy name first (Surge `underlying-proxy`).
     pub underlying: Option<String>,
     /// Optional per-policy probe URL (`test-url`).
@@ -124,6 +127,7 @@ impl From<Outbound> for LeafPolicy {
     fn from(outbound: Outbound) -> Self {
         Self {
             outbound,
+            shadow_tls: None,
             underlying: None,
             test_url: None,
             test_timeout: None,
@@ -972,8 +976,10 @@ fn leaf_from_proxy_body_with_keystore(body: &str, keystore: &KeystoreStore) -> R
         None => None,
     };
     let outbound = outbound_from_parsed(&p, keystore)?;
+    let shadow_tls = shadow_tls_from_parsed(&p, &outbound)?;
     Ok(LeafPolicy {
         outbound,
+        shadow_tls,
         underlying,
         test_url,
         test_timeout,
@@ -1076,23 +1082,63 @@ fn tls_fingerprint(p: &crate::profile::ParsedProxy) -> Result<Option<[u8; 32]>> 
     Ok(Some(fingerprint))
 }
 
-fn reject_unimplemented_tls_wrappers(p: &crate::profile::ParsedProxy) -> Result<()> {
-    if param_str(p, "shadow-tls-password").is_some()
-        || param_str(p, "shadow-tls-sni").is_some()
-        || param_str(p, "shadow-tls-version").is_some()
+fn shadow_tls_from_parsed(
+    p: &crate::profile::ParsedProxy,
+    outbound: &Outbound,
+) -> Result<Option<ShadowTlsConfig>> {
+    let password = param_str(p, "shadow-tls-password");
+    let sni = param_str(p, "shadow-tls-sni")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let version = param_str(p, "shadow-tls-version");
+    if password.is_none() && sni.is_none() && version.is_none() {
+        return Ok(None);
+    }
+    let password = password
+        .filter(|value| !value.is_empty())
+        .context("ShadowTLS requires a non-empty shadow-tls-password")?;
+    let version = match version.as_deref().map(str::trim).unwrap_or("2") {
+        "2" => ShadowTlsVersion::V2,
+        "3" => ShadowTlsVersion::V3,
+        value => bail!("unsupported shadow-tls-version `{value}`; expected 2 or 3"),
+    };
+    if version == ShadowTlsVersion::V3
+        && sni
+            .as_deref()
+            .is_none_or(|value| value.eq_ignore_ascii_case("off"))
     {
+        bail!("ShadowTLS v3 requires a hostname in shadow-tls-sni");
+    }
+    if outbound.proxy_endpoint().is_none() {
         bail!(
-            "ShadowTLS is not implemented; refusing to start instead of sending unobfuscated traffic"
+            "ShadowTLS cannot wrap `{}` because it has no TCP proxy endpoint",
+            p.type_name
         );
     }
-    Ok(())
+    if matches!(
+        outbound,
+        Outbound::Shadowsocks {
+            plugin: Some(_),
+            ..
+        }
+    ) {
+        bail!("ShadowTLS cannot be combined with a Shadowsocks SIP003 plugin");
+    }
+    Ok(Some(ShadowTlsConfig::new(
+        password,
+        sni,
+        version,
+        param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
+        tls_fingerprint(p)?,
+        tls_alpn(p),
+        param_str(p, "server-cert-verify-name"),
+    )))
 }
 
 fn outbound_from_parsed(
     p: &crate::profile::ParsedProxy,
     keystore: &KeystoreStore,
 ) -> Result<Outbound> {
-    reject_unimplemented_tls_wrappers(p)?;
     let t = p.type_name.to_ascii_lowercase();
     let uses_tls = match t.as_str() {
         "https" | "socks5-tls" | "trojan" | "anytls" | "hysteria2" | "tuic" | "tuic-v5"
@@ -1664,13 +1710,32 @@ mod tests {
                 .to_string()
                 .contains("client-cert")
         );
+        let shadow = leaf_from_proxy_body(
+            "snell, proxy.example, 443, psk=mock-secret, version=4, shadow-tls-password=mock-shadow-secret, shadow-tls-version=3, shadow-tls-sni=camouflage.example.test",
+        )
+        .unwrap();
+        assert_eq!(
+            shadow.shadow_tls.as_ref().unwrap().version(),
+            ShadowTlsVersion::V3
+        );
+        let debug = format!("{:?}", shadow.shadow_tls);
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("mock-shadow-secret"));
         assert!(
-            outbound_from_proxy_body(
-                "snell, proxy.example, 443, psk=secret, version=4, shadow-tls-password=secret"
+            leaf_from_proxy_body(
+                "snell, proxy.example, 443, psk=mock-secret, version=4, shadow-tls-password=mock-shadow-secret, shadow-tls-version=3"
             )
             .unwrap_err()
             .to_string()
-            .contains("ShadowTLS")
+            .contains("requires a hostname")
+        );
+        assert!(
+            leaf_from_proxy_body(
+                "hysteria2, proxy.example, 443, password=mock-secret, shadow-tls-password=mock-shadow-secret"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("no TCP proxy endpoint")
         );
     }
 

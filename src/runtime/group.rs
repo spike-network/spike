@@ -2182,23 +2182,30 @@ impl PolicyEngine {
                 );
             }
         }
-        if let (
-            Some(underlying),
-            Outbound::AnyTls {
-                server,
-                port,
-                password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
-                reuse: true,
-            },
-        ) = (&leaf.underlying, &leaf.outbound)
+        if let Outbound::AnyTls {
+            server,
+            port,
+            password,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            client_identity,
+            server_cert_verify_name,
+            reuse: true,
+        } = &leaf.outbound
+            && (leaf.underlying.is_some() || leaf.shadow_tls.is_some())
         {
-            let transport_scope = format!("{:p}:{policy}:{underlying}", Arc::as_ptr(self));
+            let underlying = leaf.underlying.clone();
+            let shadow_tls = leaf.shadow_tls.clone();
+            let transport_scope = format!(
+                "{:p}:{policy}:{}:shadow={}",
+                Arc::as_ptr(self),
+                underlying.as_deref().unwrap_or("DIRECT"),
+                shadow_tls
+                    .as_ref()
+                    .map_or(0, |config| config.version().as_u8())
+            );
             let route_chain = chain.clone();
             return finish_outbound_route(
                 crate::runtime::outbound::anytls::dial_anytls_over_reused(
@@ -2215,8 +2222,8 @@ impl PolicyEngine {
                     target_host,
                     target_port,
                     || async {
-                        let transport = self
-                            .dial_inner(
+                        let transport = if let Some(underlying) = underlying.as_deref() {
+                            self.dial_inner(
                                 underlying,
                                 server,
                                 *port,
@@ -2226,7 +2233,32 @@ impl PolicyEngine {
                             .await
                             .with_context(|| {
                                 format!("underlying-proxy `{underlying}` to {server}:{port}")
-                            })?;
+                            })?
+                        } else {
+                            AnyStream::new(
+                                crate::runtime::outbound::tcp_connect(
+                                    server,
+                                    *port,
+                                    self.dial_opts,
+                                )
+                                .await
+                                .with_context(|| {
+                                    format!("ShadowTLS connect {server}:{port}")
+                                })?,
+                            )
+                        };
+                        let transport = if let Some(config) = shadow_tls.as_ref() {
+                            crate::runtime::outbound::shadow_tls::wrap(
+                                transport,
+                                server,
+                                config,
+                                self.dial_opts.timeout,
+                            )
+                            .await
+                            .context("AnyTLS over ShadowTLS")?
+                        } else {
+                            transport
+                        };
                         crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
                             transport,
                             server,
@@ -2247,7 +2279,7 @@ impl PolicyEngine {
             );
         }
         // underlying-proxy: first reach the proxy server via another policy.
-        let (transport, route_chain) = if let Some(und) = &leaf.underlying {
+        let (mut transport, route_chain) = if let Some(und) = &leaf.underlying {
             let (srv, port) = leaf.outbound.proxy_endpoint().with_context(|| {
                 "underlying-proxy set but outbound has no remote endpoint".to_string()
             })?;
@@ -2275,6 +2307,31 @@ impl PolicyEngine {
         } else {
             (None, chain)
         };
+        if let Some(config) = leaf.shadow_tls.as_ref() {
+            let (server, port) = leaf.outbound.proxy_endpoint().with_context(|| {
+                "ShadowTLS configured but outbound has no TCP proxy endpoint".to_string()
+            })?;
+            let raw = match transport.take() {
+                Some(stream) => stream,
+                None => AnyStream::new(
+                    crate::runtime::outbound::tcp_connect(server, port, self.dial_opts)
+                        .await
+                        .with_context(|| format!("ShadowTLS connect {server}:{port}"))?,
+                ),
+            };
+            transport = Some(
+                crate::runtime::outbound::shadow_tls::wrap(
+                    raw,
+                    server,
+                    config,
+                    self.dial_opts.timeout,
+                )
+                .await
+                .with_context(|| {
+                    format!("ShadowTLS v{} for `{policy}`", config.version().as_u8())
+                })?,
+            );
+        }
         finish_outbound_route(
             outbound::dial_with_transport(
                 &leaf.outbound,
