@@ -7,9 +7,12 @@ use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::ss::SsMethod;
 use crate::runtime::provider::remote_cache;
 use anyhow::{Context, Result, bail};
+use futures_util::stream::{self, StreamExt};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
+
+const POLICY_PATH_LOAD_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupKind {
@@ -327,23 +330,31 @@ impl PolicyTable {
             .map(|(n, g)| (n.clone(), g.clone()))
             .collect();
 
-        for (group_name, gdef) in to_load {
-            let Some(path) = gdef.policy_path.clone() else {
-                continue;
-            };
-            let display_path = if remote_cache::looks_like_url(&path) {
-                remote_cache::redact_remote_url(&path)
-            } else {
-                path.clone()
-            };
-            match load_policy_path_text_with_policy(
-                &path,
-                gdef.policy_path_update_interval,
-                &opts,
-                fetch_policy,
-            )
-            .await
-            {
+        let load_opts = &opts;
+        let loads = stream::iter(to_load.into_iter().filter_map(move |(group_name, gdef)| {
+            let path = gdef.policy_path.clone()?;
+            Some(async move {
+                let display_path = if remote_cache::looks_like_url(&path) {
+                    remote_cache::redact_remote_url(&path)
+                } else {
+                    path.clone()
+                };
+                let result = load_policy_path_text_with_policy(
+                    &path,
+                    gdef.policy_path_update_interval,
+                    load_opts,
+                    fetch_policy,
+                )
+                .await;
+                (group_name, gdef, display_path, result)
+            })
+        }))
+        .buffered(POLICY_PATH_LOAD_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+
+        for (group_name, gdef, display_path, result) in loads {
+            match result {
                 Ok((text, source)) => {
                     let list = parse_policy_list(&text);
                     let mut added = 0usize;
@@ -1833,6 +1844,87 @@ Provider = select, policy-path=policy-path/nodes.list
         assert!(report.ok());
         assert_eq!(report.proxies_added, 2);
         assert_eq!(table.find_group("Filtered").unwrap().members, ["NodeA"]);
+    }
+
+    #[tokio::test]
+    async fn policy_paths_load_concurrently_before_ordered_injection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        tokio::spawn({
+            let arrived = arrived.clone();
+            let notify = notify.clone();
+            async move {
+                for index in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let arrived = arrived.clone();
+                    let notify = notify.clone();
+                    tokio::spawn(async move {
+                        let mut request = [0u8; 1024];
+                        assert!(socket.read(&mut request).await.unwrap() > 0);
+                        arrived.fetch_add(1, Ordering::SeqCst);
+                        notify.notify_waiters();
+                        loop {
+                            let notified = notify.notified();
+                            if arrived.load(Ordering::SeqCst) == 2 {
+                                break;
+                            }
+                            notified.await;
+                        }
+                        let body =
+                            format!("Mock Node {index} = http, proxy-{index}.example.test, 8080\n");
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    });
+                }
+            }
+        });
+
+        let profile = parse_str(
+            &format!(
+                "[Proxy Group]\nOne = select, policy-path=http://{address}/one.list\n\
+                 Two = select, policy-path=http://{address}/two.list\n"
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut table = PolicyTable::from_profile(&profile).unwrap();
+        let opts = crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+            cache_dir: std::env::temp_dir().join(format!(
+                "spike-policy-path-parallel-{}",
+                rand::random::<u64>()
+            )),
+            force_refresh: true,
+            allow_stale_on_error: false,
+            timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(3),
+            table.load_policy_paths(&profile, opts),
+        )
+        .await
+        .expect("parallel policy-path loading stalled")
+        .unwrap();
+        assert!(report.ok());
+        assert_eq!(report.groups_loaded, 2);
+        assert_eq!(report.proxies_added, 2);
+        assert_eq!(arrived.load(Ordering::SeqCst), 2);
+        assert!(table.find_leaf("Mock Node 0").is_some());
+        assert!(table.find_leaf("Mock Node 1").is_some());
     }
 
     #[tokio::test]
