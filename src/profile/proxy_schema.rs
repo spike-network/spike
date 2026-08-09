@@ -201,7 +201,7 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         supports_udp_flag: true,
     },
     ProxyTypeSchema {
-        // Spike extension. Surge's `tuic` policy is token-only.
+        // Surge's official TUIC v5 policy type uses UUID/password auth.
         name: "tuic-v5",
         layout: ProxyLayout::ServerPort,
         required_params: &["uuid", "password"],

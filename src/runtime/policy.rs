@@ -1268,8 +1268,8 @@ fn outbound_from_parsed(p: &crate::profile::ParsedProxy) -> Result<Outbound> {
             })
         }
         "tuic" | "tuic-v5" => {
-            let is_v5_extension = t == "tuic-v5";
-            let (token, uuid, password) = if is_v5_extension {
+            let is_v5 = t == "tuic-v5";
+            let (token, uuid, password) = if is_v5 {
                 (
                     None,
                     Some(
@@ -1515,7 +1515,7 @@ mod tests {
                 assert!(uuid.is_some());
                 assert_eq!(password.as_deref(), Some("secret"));
             }
-            _ => panic!("expected tuic-v5 extension"),
+            _ => panic!("expected tuic-v5"),
         }
     }
 
