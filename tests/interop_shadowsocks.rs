@@ -54,6 +54,67 @@ const CIPHERS: [CipherCase; 6] = [
     },
 ];
 
+const LEGACY_RUST_CIPHERS: [CipherCase; 9] = [
+    CipherCase {
+        method: "rc4",
+        password: "interop-password",
+        port: 8395,
+    },
+    CipherCase {
+        method: "rc4-md5",
+        password: "interop-password",
+        port: 8396,
+    },
+    CipherCase {
+        method: "aes-128-cfb",
+        password: "interop-password",
+        port: 8397,
+    },
+    CipherCase {
+        method: "aes-192-cfb",
+        password: "interop-password",
+        port: 8398,
+    },
+    CipherCase {
+        method: "aes-256-cfb",
+        password: "interop-password",
+        port: 8399,
+    },
+    CipherCase {
+        method: "aes-128-ctr",
+        password: "interop-password",
+        port: 8400,
+    },
+    CipherCase {
+        method: "aes-192-ctr",
+        password: "interop-password",
+        port: 8401,
+    },
+    CipherCase {
+        method: "aes-256-ctr",
+        password: "interop-password",
+        port: 8402,
+    },
+    CipherCase {
+        method: "chacha20-ietf",
+        password: "interop-password",
+        port: 8403,
+    },
+];
+
+const LEGACY_LIBEV_CIPHERS: [CipherCase; 2] = [
+    CipherCase {
+        method: "salsa20",
+        password: "interop-password",
+        port: 8404,
+    },
+    CipherCase {
+        method: "chacha20",
+        password: "interop-password",
+        port: 8405,
+    },
+];
+
 struct SpikeProcess {
     child: Child,
     profile: PathBuf,
@@ -181,13 +242,13 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     .network_alias("shadowsocks.test")
     .extra_host(HOST_ECHO_NAME, "host-gateway")
     .mount_read_only(shadowsocks_config, "/etc/shadowsocks-rust/config.json");
-    for case in CIPHERS {
+    for case in CIPHERS.into_iter().chain(LEGACY_RUST_CIPHERS) {
         server_spec = server_spec
             .publish(PublishedPort::tcp(case.port))
             .publish(PublishedPort::udp(case.port));
     }
     let shadowsocks = DockerService::start(server_spec).unwrap();
-    for case in CIPHERS {
+    for case in CIPHERS.into_iter().chain(LEGACY_RUST_CIPHERS) {
         shadowsocks
             .wait_for_tcp(case.port, Duration::from_secs(20))
             .unwrap();
@@ -210,6 +271,14 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     )
     .unwrap();
     singbox.wait_for_tcp(8394, Duration::from_secs(20)).unwrap();
+
+    let legacy_libev = LEGACY_LIBEV_CIPHERS.map(|case| {
+        let service = start_legacy_libev(&network, case);
+        service
+            .wait_for_tcp(case.port, Duration::from_secs(20))
+            .unwrap();
+        service
+    });
 
     let obfs_http = start_simple_obfs(&network, "http", 9000);
     let obfs_tls = start_simple_obfs(&network, "tls", 9001);
@@ -247,6 +316,30 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         assert_udp_round_trip(udp_spike.socks_port, udp_echo.port, case.method).await;
     }
 
+    for case in LEGACY_RUST_CIPHERS {
+        let server_port = shadowsocks
+            .host_port(PublishedPort::tcp(case.port))
+            .unwrap();
+        let spike = SpikeProcess::start(case, server_port, None).await;
+        assert_tcp_round_trip(spike.http_port, case.method).await;
+
+        let udp_server_port = shadowsocks
+            .host_port(PublishedPort::udp(case.port))
+            .unwrap();
+        let udp_spike = SpikeProcess::start(case, udp_server_port, None).await;
+        assert_udp_round_trip(udp_spike.socks_port, udp_echo.port, case.method).await;
+    }
+
+    for (case, service) in LEGACY_LIBEV_CIPHERS.into_iter().zip(&legacy_libev) {
+        let server_port = service.host_port(PublishedPort::tcp(case.port)).unwrap();
+        let spike = SpikeProcess::start(case, server_port, None).await;
+        assert_tcp_round_trip(spike.http_port, case.method).await;
+
+        let udp_server_port = service.host_port(PublishedPort::udp(case.port)).unwrap();
+        let udp_spike = SpikeProcess::start(case, udp_server_port, None).await;
+        assert_udp_round_trip(udp_spike.socks_port, udp_echo.port, case.method).await;
+    }
+
     let obfs_cipher = CIPHERS[0];
     for (mode, service, port) in [("http", &obfs_http, 9000), ("tls", &obfs_tls, 9001)] {
         let server_port = service.host_port(PublishedPort::tcp(port)).unwrap();
@@ -266,6 +359,13 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     );
     let shadowsocks_log = std::fs::read_to_string(shadowsocks.stop().unwrap()).unwrap();
     assert!(shadowsocks_log.contains("ssserver-rust:v1.24.0@sha256:"));
+    for service in legacy_libev {
+        let log = std::fs::read_to_string(service.stop().unwrap()).unwrap();
+        assert!(
+            log.contains("shadowsocks/shadowsocks-libev:v3.3.5@sha256:"),
+            "{log}"
+        );
+    }
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert!(origin_log.contains("GET / HTTP/1.1"), "{origin_log}");
     network.stop().unwrap();
@@ -289,6 +389,33 @@ fn start_simple_obfs(network: &DockerNetwork, mode: &str, port: u16) -> DockerSe
             mode.to_string(),
             "-r".to_string(),
             "shadowsocks.test:8388".to_string(),
+            "-v".to_string(),
+        ]),
+    )
+    .unwrap()
+}
+
+fn start_legacy_libev(network: &DockerNetwork, case: CipherCase) -> DockerService {
+    DockerService::start(
+        DockerServiceSpec::new(
+            format!("shadowsocks-libev-{}", case.method),
+            interop::reference_image("shadowsocks-libev").unwrap(),
+        )
+        .network(network)
+        .extra_host(HOST_ECHO_NAME, "host-gateway")
+        .publish(PublishedPort::tcp(case.port))
+        .publish(PublishedPort::udp(case.port))
+        .command([
+            "ss-server".to_string(),
+            "-s".to_string(),
+            "0.0.0.0".to_string(),
+            "-p".to_string(),
+            case.port.to_string(),
+            "-k".to_string(),
+            case.password.to_string(),
+            "-m".to_string(),
+            case.method.to_string(),
+            "-u".to_string(),
             "-v".to_string(),
         ]),
     )

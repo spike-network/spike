@@ -77,7 +77,20 @@ impl SsMethod {
     }
 
     pub fn is_stream(self) -> bool {
-        matches!(self, Self::Rc4 | Self::Rc4Md5 | Self::Aes128Cfb)
+        matches!(
+            self,
+            Self::Rc4
+                | Self::Rc4Md5
+                | Self::Aes128Cfb
+                | Self::Aes192Cfb
+                | Self::Aes256Cfb
+                | Self::Aes128Ctr
+                | Self::Aes192Ctr
+                | Self::Aes256Ctr
+                | Self::Salsa20
+                | Self::Chacha20
+                | Self::Chacha20Ietf
+        )
     }
 
     pub fn key_len(self) -> usize {
@@ -199,9 +212,8 @@ async fn dial_ss_aead2017_over(
 }
 
 /// Shadowsocks legacy stream-cipher client (`rc4`, `rc4-md5`, and the rest of
-/// the pre-AEAD methods). The whole TCP byte stream is a single continuous
-/// keystream; each frame is a 2-byte big-endian length followed by payload,
-/// all encrypted with the same cipher state.
+/// the pre-AEAD methods). The whole TCP connection is one continuous
+/// keystream: `IV || encrypted(target address || application bytes)`.
 async fn dial_ss_stream_over(
     mut stream: AnyStream,
     method: SsMethod,
@@ -210,16 +222,14 @@ async fn dial_ss_stream_over(
     target_port: u16,
 ) -> Result<AnyStream> {
     let key = stream_key(method, password)?;
-    let salt_len = stream_salt_len(method);
-    // Client direction: random salt (IV) is written for ciphers that need
-    // one; rc4/rc4-md5 have no IV and use the same key both ways.
-    let mut salt = vec![0u8; salt_len];
-    if salt_len > 0 {
-        rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
-        stream.write_all(&salt).await?;
+    let iv_len = stream_iv_len(method);
+    let mut iv = vec![0u8; iv_len];
+    if iv_len > 0 {
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut iv);
+        stream.write_all(&iv).await?;
     }
-    let enc = StreamCipher::new(method, &key, &salt, Direction::Encrypt)?;
-    let dec = if salt_len == 0 {
+    let enc = StreamCipher::new(method, &key, &iv, Direction::Encrypt)?;
+    let dec = if iv_len == 0 {
         Some(StreamCipher::new(method, &key, &[], Direction::Decrypt)?)
     } else {
         None
@@ -235,9 +245,8 @@ async fn dial_ss_stream_over(
         enc: enc_guard,
         dec_key: key,
         dec,
-        dec_salt_len: salt_len,
-        rx_raw: BytesMut::new(),
-        pending_payload_len: None,
+        dec_iv_len: iv_len,
+        rx_iv: BytesMut::with_capacity(iv_len),
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_accepted: 0,
@@ -246,36 +255,29 @@ async fn dial_ss_stream_over(
 
 fn stream_key(method: SsMethod, password: &str) -> Result<Vec<u8>> {
     match method {
-        SsMethod::Rc4 => Ok(evp_bytes_to_key(password.as_bytes(), 16)),
-        SsMethod::Rc4Md5 => {
-            use md5::{Digest, Md5};
-            Ok(Md5::digest(password.as_bytes()).to_vec())
-        }
-        SsMethod::Aes128Cfb | SsMethod::Aes128Ctr => Ok(evp_bytes_to_key(password.as_bytes(), 16)),
-        SsMethod::Aes192Cfb | SsMethod::Aes192Ctr => Ok(evp_bytes_to_key(password.as_bytes(), 24)),
-        SsMethod::Aes256Cfb | SsMethod::Aes256Ctr | SsMethod::Salsa20 => {
-            Ok(evp_bytes_to_key(password.as_bytes(), 32))
-        }
+        method if method.is_stream() => Ok(evp_bytes_to_key(password.as_bytes(), method.key_len())),
         _ => bail!("stream method {method:?} key not implemented"),
     }
 }
 
-fn stream_salt_len(method: SsMethod) -> usize {
+fn stream_iv_len(method: SsMethod) -> usize {
     match method {
-        SsMethod::Rc4 | SsMethod::Rc4Md5 => 0,
+        SsMethod::Rc4 => 0,
+        SsMethod::Rc4Md5 => 16,
         SsMethod::Aes128Cfb
         | SsMethod::Aes192Cfb
         | SsMethod::Aes256Cfb
         | SsMethod::Aes128Ctr
         | SsMethod::Aes192Ctr
         | SsMethod::Aes256Ctr => 16,
-        SsMethod::Salsa20 => 8,
-        _ => bail_unreachable_salt(method),
+        SsMethod::Salsa20 | SsMethod::Chacha20 => 8,
+        SsMethod::Chacha20Ietf => 12,
+        _ => bail_unreachable_iv(method),
     }
 }
 
-fn bail_unreachable_salt(method: SsMethod) -> usize {
-    unreachable!("stream salt for {method:?}")
+fn bail_unreachable_iv(method: SsMethod) -> usize {
+    unreachable!("stream IV for {method:?}")
 }
 
 /// Stream-cipher state for legacy Shadowsocks methods.
@@ -360,7 +362,8 @@ impl StreamCipher {
                 rc4::Rc4::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid RC4 key"))?,
             )),
             SsMethod::Rc4Md5 => Ok(Self::Rc4Md5(
-                rc4::Rc4::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid RC4 key"))?,
+                rc4::Rc4::new_from_slice(&rc4_md5_session_key(key, iv))
+                    .map_err(|_| anyhow::anyhow!("invalid RC4-MD5 key"))?,
             )),
             SsMethod::Aes128Cfb => {
                 let (k, v) = (key.to_vec(), iv.to_vec());
@@ -481,57 +484,76 @@ impl StreamCipher {
     }
 }
 
-/// Legacy stream-cipher tunnel: continuous keystream, 2-byte framed lengths.
+fn rc4_md5_session_key(key: &[u8], iv: &[u8]) -> [u8; 16] {
+    use md5::{Digest, Md5};
+    let mut hasher = Md5::new();
+    hasher.update(key);
+    hasher.update(iv);
+    hasher.finalize().into()
+}
+
+/// Legacy Shadowsocks UDP packets use a fresh IV and independent stream
+/// cipher for every datagram: `IV || encrypted(target address || payload)`.
+pub(crate) struct SsStreamUdp {
+    method: SsMethod,
+    key: Vec<u8>,
+}
+
+impl SsStreamUdp {
+    pub(crate) fn new(method: SsMethod, password: &str) -> Result<Self> {
+        if !method.is_stream() {
+            bail!("{method:?} is not a Shadowsocks stream cipher");
+        }
+        Ok(Self {
+            method,
+            key: stream_key(method, password)?,
+        })
+    }
+
+    pub(crate) fn seal(&self, host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
+        let iv_len = stream_iv_len(self.method);
+        let mut iv = vec![0u8; iv_len];
+        if iv_len > 0 {
+            rand::Rng::fill_bytes(&mut rand::rng(), &mut iv);
+        }
+        let mut body = encode_addr(host, port)?;
+        body.extend_from_slice(payload);
+        let mut cipher = StreamCipher::new(self.method, &self.key, &iv, Direction::Encrypt)?;
+        cipher.apply_keystream(&mut body);
+        iv.extend_from_slice(&body);
+        Ok(iv)
+    }
+
+    pub(crate) fn open(&self, packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
+        let iv_len = stream_iv_len(self.method);
+        if packet.len() < iv_len {
+            bail!("Shadowsocks stream-cipher UDP packet is shorter than its IV");
+        }
+        let (iv, encrypted) = packet.split_at(iv_len);
+        let mut plain = encrypted.to_vec();
+        let mut cipher = StreamCipher::new(self.method, &self.key, iv, Direction::Decrypt)?;
+        cipher.apply_keystream(&mut plain);
+        let (host, port, used) = parse_addr(&plain)?;
+        Ok((host, port, plain[used..].to_vec()))
+    }
+}
+
+/// Legacy stream-cipher tunnel: continuous keystream after one IV per
+/// direction. There are no payload length frames.
 struct SsStreamLegacy {
     stream: AnyStream,
     method: SsMethod,
     enc: StreamCipher,
     dec_key: Vec<u8>,
     dec: Option<StreamCipher>,
-    dec_salt_len: usize,
-    rx_raw: BytesMut,
-    pending_payload_len: Option<usize>,
+    dec_iv_len: usize,
+    rx_iv: BytesMut,
     tx_cipher: Vec<u8>,
     tx_pos: usize,
     tx_accepted: usize,
 }
 
 impl SsStreamLegacy {
-    fn decrypt_available(&mut self) -> usize {
-        let n = self.rx_raw.len();
-        if n == 0 {
-            return 0;
-        }
-        // Ensure the decrypt cipher is initialized (server salt consumed).
-        if self.dec.is_none() {
-            if self.dec_salt_len > 0 {
-                if self.rx_raw.len() < self.dec_salt_len {
-                    return 0;
-                }
-                let salt = self.rx_raw.split_to(self.dec_salt_len).to_vec();
-                let dec =
-                    StreamCipher::new(self.method, &self.dec_key, &salt, Direction::Decrypt).ok();
-                let Some(dec) = dec else {
-                    return 0;
-                };
-                self.dec = Some(dec);
-            } else {
-                let dec =
-                    StreamCipher::new(self.method, &self.dec_key, &[], Direction::Decrypt).ok();
-                let Some(dec) = dec else {
-                    return 0;
-                };
-                self.dec = Some(dec);
-            }
-        }
-        let Some(dec) = self.dec.as_mut() else {
-            return 0;
-        };
-        let slice = &mut self.rx_raw[..];
-        dec.apply_keystream(slice);
-        n
-    }
-
     fn poll_fill_tx(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         loop {
             if self.tx_pos < self.tx_cipher.len() {
@@ -557,39 +579,55 @@ impl AsyncRead for SsStreamLegacy {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
-            if self.decrypt_available() > 0 {
-                let available = self.rx_raw.len();
-                if let Some(need) = self.pending_payload_len {
-                    let take = need.min(available).min(buf.remaining());
-                    buf.put_slice(&self.rx_raw[..take]);
-                    self.rx_raw.advance(take);
-                    if take == need {
-                        self.pending_payload_len = None;
-                    }
-                    return Poll::Ready(Ok(()));
-                }
-                if available >= 2 {
-                    let len = u16::from_be_bytes([self.rx_raw[0], self.rx_raw[1]]) as usize;
-                    self.rx_raw.advance(2);
-                    self.pending_payload_len = Some(len);
+            if self.dec.is_none() {
+                let remaining = self.dec_iv_len.saturating_sub(self.rx_iv.len());
+                if remaining == 0 {
+                    let iv = self.rx_iv.split().freeze();
+                    self.dec = Some(
+                        StreamCipher::new(self.method, &self.dec_key, &iv, Direction::Decrypt)
+                            .map_err(invalid_data)?,
+                    );
                     continue;
                 }
-            }
-            // Need more ciphertext.
-            let stream = Pin::new(&mut self.stream);
-            let mut chunk = [0u8; 8192];
-            let mut rb = ReadBuf::new(&mut chunk);
-            match stream.poll_read(cx, &mut rb) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    let n = rb.filled().len();
-                    if n == 0 {
-                        // EOF: serve any remaining buffered plaintext, else done.
-                        return Poll::Ready(Ok(()));
+                let mut iv_chunk = [0u8; 16];
+                let mut iv_buf = ReadBuf::new(&mut iv_chunk[..remaining]);
+                match Pin::new(&mut self.stream).poll_read(cx, &mut iv_buf) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) => {
+                        let read = iv_buf.filled().len();
+                        if read == 0 {
+                            if self.rx_iv.is_empty() {
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated Shadowsocks stream-cipher response IV",
+                            )));
+                        }
+                        self.rx_iv.extend_from_slice(&iv_chunk[..read]);
                     }
-                    self.rx_raw.extend_from_slice(&chunk[..n]);
+                }
+                continue;
+            }
+
+            let before = buf.filled().len();
+            match Pin::new(&mut self.stream).poll_read(cx, buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {
+                    let after = buf.filled().len();
+                    if after > before {
+                        self.dec
+                            .as_mut()
+                            .expect("legacy response cipher initialized")
+                            .apply_keystream(&mut buf.filled_mut()[before..after]);
+                    }
+                    return Poll::Ready(Ok(()));
                 }
             }
         }
@@ -612,12 +650,10 @@ impl AsyncWrite for SsStreamLegacy {
                 Poll::Ready(Ok(())) => {}
             }
         }
-        let len = buf.len().min(0xFFFF);
-        let mut frame = Vec::with_capacity(2 + len);
-        frame.extend_from_slice(&(len as u16).to_be_bytes());
-        frame.extend_from_slice(&buf[..len]);
-        self.enc.apply_keystream(&mut frame);
-        self.tx_cipher = frame;
+        let len = buf.len().min(MAX_PAYLOAD);
+        let mut encrypted = buf[..len].to_vec();
+        self.enc.apply_keystream(&mut encrypted);
+        self.tx_cipher = encrypted;
         self.tx_pos = 0;
         self.tx_accepted = len;
         match self.poll_fill_tx(cx) {
@@ -1958,6 +1994,20 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
+    const LEGACY_STREAM_METHODS: [SsMethod; 11] = [
+        SsMethod::Rc4,
+        SsMethod::Rc4Md5,
+        SsMethod::Aes128Cfb,
+        SsMethod::Aes192Cfb,
+        SsMethod::Aes256Cfb,
+        SsMethod::Aes128Ctr,
+        SsMethod::Aes192Ctr,
+        SsMethod::Aes256Ctr,
+        SsMethod::Salsa20,
+        SsMethod::Chacha20,
+        SsMethod::Chacha20Ietf,
+    ];
+
     #[test]
     fn method_parse() {
         assert_eq!(
@@ -1969,6 +2019,84 @@ mod tests {
         assert_eq!(SsMethod::parse("none").unwrap(), SsMethod::None);
         assert_eq!(SsMethod::None.key_len(), 0);
         assert_eq!(SsMethod::None.salt_len(), 0);
+    }
+
+    #[test]
+    fn all_surge_legacy_methods_are_classified_as_stream_ciphers() {
+        for method in LEGACY_STREAM_METHODS {
+            assert!(method.is_stream(), "{method:?}");
+            assert!(stream_iv_len(method) <= 16, "{method:?}");
+            assert_eq!(
+                stream_key(method, "mock-secret").unwrap().len(),
+                method.key_len(),
+                "{method:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_stream_udp_roundtrips_every_supported_method() {
+        for method in LEGACY_STREAM_METHODS {
+            let crypto = SsStreamUdp::new(method, "mock-secret").unwrap();
+            let packet = crypto
+                .seal("origin.example.test", 5353, b"legacy-udp")
+                .unwrap();
+            let (host, port, payload) = crypto.open(&packet).unwrap();
+            assert_eq!(host, "origin.example.test", "{method:?}");
+            assert_eq!(port, 5353, "{method:?}");
+            assert_eq!(payload, b"legacy-udp", "{method:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_stream_tcp_is_continuous_and_reads_fragmented_response_iv() {
+        for method in LEGACY_STREAM_METHODS {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let client_task = tokio::spawn(async move {
+                dial_ss_over(
+                    AnyStream::new(client),
+                    method,
+                    "mock-secret",
+                    "origin.example.test",
+                    443,
+                )
+                .await
+                .unwrap()
+            });
+
+            let key = stream_key(method, "mock-secret").unwrap();
+            let iv_len = stream_iv_len(method);
+            let mut request_iv = vec![0u8; iv_len];
+            server.read_exact(&mut request_iv).await.unwrap();
+            let expected_address = encode_addr("origin.example.test", 443).unwrap();
+            let mut encrypted_address = vec![0u8; expected_address.len()];
+            server.read_exact(&mut encrypted_address).await.unwrap();
+            let mut request_cipher =
+                StreamCipher::new(method, &key, &request_iv, Direction::Decrypt).unwrap();
+            request_cipher.apply_keystream(&mut encrypted_address);
+            assert_eq!(encrypted_address, expected_address, "{method:?}");
+
+            let mut tunnel = client_task.await.unwrap();
+            tunnel.write_all(b"PING").await.unwrap();
+            tunnel.flush().await.unwrap();
+            let mut encrypted_ping = [0u8; 4];
+            server.read_exact(&mut encrypted_ping).await.unwrap();
+            request_cipher.apply_keystream(&mut encrypted_ping);
+            assert_eq!(&encrypted_ping, b"PING", "{method:?}");
+
+            let response_iv = vec![0x5a; iv_len];
+            let mut encrypted_pong = b"PONG".to_vec();
+            StreamCipher::new(method, &key, &response_iv, Direction::Encrypt)
+                .unwrap()
+                .apply_keystream(&mut encrypted_pong);
+            for byte in response_iv.into_iter().chain(encrypted_pong) {
+                server.write_all(&[byte]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            let mut pong = [0u8; 4];
+            tunnel.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"PONG", "{method:?}");
+        }
     }
 
     #[tokio::test]
@@ -2000,15 +2128,10 @@ mod tests {
     #[test]
     fn stream_cipher_roundtrip() {
         for method in [SsMethod::Rc4, SsMethod::Rc4Md5] {
-            let key = match method {
-                SsMethod::Rc4 => evp_bytes_to_key(b"password", 16),
-                _ => {
-                    use md5::{Digest, Md5};
-                    Md5::digest(b"password").to_vec()
-                }
-            };
-            let mut enc = StreamCipher::new(method, &key, &[], Direction::Encrypt).unwrap();
-            let mut dec = StreamCipher::new(method, &key, &[], Direction::Decrypt).unwrap();
+            let key = stream_key(method, "password").unwrap();
+            let iv = vec![1u8; stream_iv_len(method)];
+            let mut enc = StreamCipher::new(method, &key, &iv, Direction::Encrypt).unwrap();
+            let mut dec = StreamCipher::new(method, &key, &iv, Direction::Decrypt).unwrap();
             let plaintext = b"the quick brown fox jumps over the lazy dog";
             let mut ciphertext = plaintext.to_vec();
             enc.apply_keystream(&mut ciphertext);

@@ -16,6 +16,11 @@
             "platform": "linux/amd64",
             "reference": "ghcr.io/shadowsocks/ssserver-rust:v1.24.0@sha256:b450e1a60b2f308e74a1d4c7863df6c31a1815d046fc32b35fdf94e2f6fb30a9"
         },
+        "shadowsocks-libev": {
+            "version": "v3.3.5",
+            "platform": "linux/amd64",
+            "reference": "docker.io/shadowsocks/shadowsocks-libev:v3.3.5@sha256:bb426d2054973eac440ee09d94de4f1b0fd2aa5615a1e50ba73a0c8534e2bda5"
+        },
         "simple-obfs": {
             "version": "0.0.2",
             "platform": "linux/amd64",
@@ -59,7 +64,7 @@
         "sing-box": {
             "version": "v1.13.12",
             "platform": "linux/amd64",
-            "reference": "ghcr.io/sagernet/sing-box:v1.13.12@sha256:da0e2331395c9025a85fa58892772b4cdbe5f2e530e93defeec3968175d06c6d"
+            "reference": "ghcr.io/sagernet/sing-box:v1.13.12@sha256:e0c003adc2c47be205519215b3c9ec7aee63f6b00a6e15a6358e9ec0013f87a1"
         }
     }
 }

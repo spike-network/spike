@@ -1430,6 +1430,17 @@ fn encrypt_method_classification(proxy_type: &str, value: &str) -> Classificatio
                 | "2022-blake3-aes-128-gcm"
                 | "2022-blake3-aes-256-gcm"
                 | "2022-blake3-chacha20-poly1305"
+                | "rc4"
+                | "rc4-md5"
+                | "aes-128-cfb"
+                | "aes-192-cfb"
+                | "aes-256-cfb"
+                | "aes-128-ctr"
+                | "aes-192-ctr"
+                | "aes-256-ctr"
+                | "salsa20"
+                | "chacha20"
+                | "chacha20-ietf"
                 | "none"
         ),
         "vmess" => matches!(
@@ -1914,6 +1925,7 @@ enabled = true
              Aes192 = ss, proxy.example.test, 8388, encrypt-method=aes-192-gcm, password=mock-secret\n\
              Xchacha = ss, proxy.example.test, 8389, encrypt-method=xchacha20-ietf-poly1305, password=mock-secret\n\
              Plain = ss, proxy.example.test, 8390, encrypt-method=none, password=mock-secret\n\
+             Legacy = ss, proxy.example.test, 8391, encrypt-method=chacha20-ietf, password=mock-secret\n\
              Snell1 = snell, proxy.example.test, 442, psk=mock-secret, version=1, obfs=tls\n\
              Snell6 = snell, proxy.example.test, 443, psk=mock-secret, version=6\n\
              VmessLegacy = vmess, proxy.example.test, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, vmess-aead=false\n",
@@ -1922,7 +1934,7 @@ enabled = true
         .unwrap();
         let findings = capability_registry(&profile);
 
-        for subject in ["Aes192", "Xchacha", "Plain"] {
+        for subject in ["Aes192", "Xchacha", "Plain", "Legacy"] {
             assert_subject_finding_status(
                 &findings,
                 CapabilityCategory::ProxyParameter,

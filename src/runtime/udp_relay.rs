@@ -13,7 +13,7 @@ use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
 use crate::runtime::outbound::hysteria2::{Hy2Config, Hy2UdpConn};
 use crate::runtime::outbound::ss::{
-    Ss2022UdpSession, SsAead2017Udp, SsMethod, encode_addr, parse_addr,
+    Ss2022UdpSession, SsAead2017Udp, SsMethod, SsStreamUdp, encode_addr, parse_addr,
 };
 use crate::runtime::outbound::tuic::{TuicConfig, TuicUdpConn};
 use crate::runtime::outbound::{DialOptions, Outbound};
@@ -2335,6 +2335,7 @@ async fn recv_optional_udp(
 enum SsUdpCrypto {
     Ss2022(Box<Ss2022UdpSession>),
     Aead2017(SsAead2017Udp),
+    Stream(SsStreamUdp),
     /// `none` method: plaintext `addr || payload` datagrams.
     Plaintext,
 }
@@ -2348,6 +2349,8 @@ impl SsUdpCrypto {
             Ok(Self::Ss2022(Box::new(Ss2022UdpSession::new(
                 method, password,
             )?)))
+        } else if method.is_stream() {
+            Ok(Self::Stream(SsStreamUdp::new(method, password)?))
         } else {
             Ok(Self::Aead2017(SsAead2017Udp::new(method, password)))
         }
@@ -2357,6 +2360,7 @@ impl SsUdpCrypto {
         match self {
             Self::Ss2022(session) => session.seal(host, port, payload),
             Self::Aead2017(crypto) => crypto.seal(host, port, payload),
+            Self::Stream(crypto) => crypto.seal(host, port, payload),
             Self::Plaintext => {
                 let mut packet = encode_addr(host, port)?;
                 packet.extend_from_slice(payload);
@@ -2369,6 +2373,7 @@ impl SsUdpCrypto {
         match self {
             Self::Ss2022(session) => session.open(packet),
             Self::Aead2017(crypto) => crypto.open(packet),
+            Self::Stream(crypto) => crypto.open(packet),
             Self::Plaintext => {
                 let (host, port, used) = parse_addr(packet)?;
                 Ok((host, port, packet[used..].to_vec()))
