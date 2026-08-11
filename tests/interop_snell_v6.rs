@@ -295,9 +295,12 @@ async fn echo_round_trip(spike_http_port: u16, echo_port: u16) {
 async fn snell_v6_three_modes_interoperate() {
     let network = DockerNetwork::start("snell-v6", false).unwrap();
     // Bind on the host gateway so the reference server container can dial it.
-    let echo = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
-        .await
-        .unwrap();
+    let echo = TcpListener::bind(SocketAddr::from((
+        Ipv4Addr::UNSPECIFIED,
+        interop::host_tcp_bind_port(),
+    )))
+    .await
+    .unwrap();
     let echo_port = echo.local_addr().unwrap().port();
     let echo_task = tokio::spawn(async move {
         loop {

@@ -77,14 +77,25 @@ pub fn all_reference_images() -> Result<Vec<ReferenceImage>> {
 /// narrowest possible bridge-to-host exception. Normal CI keeps requesting an
 /// ephemeral port by leaving the variable unset.
 pub fn host_udp_bind_port() -> u16 {
-    std::env::var("SPIKE_INTEROP_HOST_UDP_PORT")
+    host_bind_port("SPIKE_INTEROP_HOST_UDP_PORT")
+}
+
+/// Host TCP port used by container-to-host interop fixtures.
+///
+/// This is the TCP counterpart to [`host_udp_bind_port`].
+pub fn host_tcp_bind_port() -> u16 {
+    host_bind_port("SPIKE_INTEROP_HOST_TCP_PORT")
+}
+
+fn host_bind_port(variable: &str) -> u16 {
+    std::env::var(variable)
         .ok()
         .map(|value| {
             value
                 .parse::<u16>()
                 .ok()
                 .filter(|port| *port != 0)
-                .expect("SPIKE_INTEROP_HOST_UDP_PORT must be a non-zero UDP port")
+                .unwrap_or_else(|| panic!("{variable} must be a non-zero port"))
         })
         .unwrap_or(0)
 }
