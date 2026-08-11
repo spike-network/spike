@@ -64,25 +64,46 @@ impl SpikeProcess {
         } else {
             Some(false)
         };
-        Self::start_configured(server_port, transport, VMESS_UUID, aead).await
+        Self::start_configured("127.0.0.1", server_port, transport, VMESS_UUID, aead, None).await
     }
 
     async fn start_with_uuid(server_port: u16, transport: Transport, uuid: &str) -> Self {
-        Self::start_configured(server_port, transport, uuid, Some(true)).await
+        Self::start_configured("127.0.0.1", server_port, transport, uuid, Some(true), None).await
+    }
+
+    async fn start_chained(server_port: u16, transport: Transport, underlying_port: u16) -> Self {
+        Self::start_configured(
+            VMESS_HOST,
+            server_port,
+            transport,
+            VMESS_UUID,
+            Some(true),
+            Some(underlying_port),
+        )
+        .await
     }
 
     async fn start_configured(
+        server_host: &str,
         server_port: u16,
         transport: Transport,
         uuid: &str,
         aead: Option<bool>,
+        underlying_port: Option<u16>,
     ) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
-        let profile = write_profile(server_port, transport, uuid, aead);
+        let profile = write_profile(
+            server_host,
+            server_port,
+            transport,
+            uuid,
+            aead,
+            underlying_port,
+        );
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -220,6 +241,20 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
         .wait_for_tcp(VMESS_TLS_PORT, Duration::from_secs(20))
         .unwrap();
 
+    let underlying = DockerService::start(
+        DockerServiceSpec::new(
+            "vmess-underlying",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(8080))
+        .command(["-L", "http://:8080"]),
+    )
+    .unwrap();
+    underlying
+        .wait_for_tcp(8080, Duration::from_secs(20))
+        .unwrap();
+
     let udp_echo = UdpEcho::start().await;
     for (transport, port) in [
         (Transport::Tcp, VMESS_TCP_PORT),
@@ -245,6 +280,18 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
         assert_tcp_round_trip(spike.http_port, &case).await;
         assert_udp_round_trip(spike.socks_port, udp_echo.port, &case).await;
     }
+
+    let underlying_port = underlying.host_port(PublishedPort::tcp(8080)).unwrap();
+    let chained =
+        SpikeProcess::start_chained(VMESS_TCP_PORT, Transport::Tcp, underlying_port).await;
+    assert_tcp_round_trip(chained.http_port, "VMess over HTTP underlying").await;
+    assert_udp_round_trip(
+        chained.socks_port,
+        udp_echo.port,
+        "VMess UDP-over-TCP over HTTP underlying",
+    )
+    .await;
+    drop(chained);
     drop(udp_echo);
 
     let tcp_port = v2ray.host_port(PublishedPort::tcp(VMESS_TCP_PORT)).unwrap();
@@ -261,10 +308,15 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
         v2ray_log.contains("v2fly/v2fly-core:v5.41.0@sha256:"),
         "{v2ray_log}"
     );
+    let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
+    assert!(
+        underlying_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{underlying_log}"
+    );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        7,
+        8,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -279,10 +331,12 @@ fn reserve_tcp_port() -> u16 {
 }
 
 fn write_profile(
+    server_host: &str,
     server_port: u16,
     transport: Transport,
     uuid: &str,
     aead: Option<bool>,
+    underlying_port: Option<u16>,
 ) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-vmess-{}-{}.conf",
@@ -292,12 +346,18 @@ fn write_profile(
             .unwrap()
             .as_nanos()
     ));
+    let underlay = underlying_port.map_or_else(String::new, |port| {
+        format!("Underlay = http, 127.0.0.1, {port}\n")
+    });
+    let underlying =
+        underlying_port.map_or_else(String::new, |_| ", underlying-proxy=Underlay".to_string());
     std::fs::write(
         &path,
         format!(
             "[Proxy]\n\
-             Reference = vmess, 127.0.0.1, {server_port}, username={uuid}, \
-             encrypt-method=aes-128-gcm{}{}\n\
+             {underlay}\
+             Reference = vmess, {server_host}, {server_port}, username={uuid}, \
+             encrypt-method=aes-128-gcm{}{}{underlying}\n\
              [Rule]\n\
              FINAL,Reference\n",
             aead.map_or_else(String::new, |value| format!(", vmess-aead={value}")),
