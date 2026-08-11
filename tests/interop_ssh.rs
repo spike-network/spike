@@ -211,6 +211,14 @@ async fn ssh_password_key_pin_reuse_idle_and_underlying_interoperate() {
         1,
         "SSH channels did not reuse one session"
     );
+    restart_ssh_daemon(&ssh);
+    ssh.wait_for_tcp(2222, Duration::from_secs(20)).unwrap();
+    assert_tcp_round_trip(password.http_port, "SSH after reference server restart").await;
+    assert_eq!(
+        bridge.accepted(),
+        2,
+        "SSH did not rebuild its session after the reference server restarted"
+    );
     drop(password);
 
     let wrong_password_line = ssh_line(
@@ -383,6 +391,18 @@ fn read_server_fingerprint(service: &DockerService) -> String {
         .take(2)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn restart_ssh_daemon(service: &DockerService) {
+    let output = Command::new("docker")
+        .args(["exec", service.container_id(), "pkill", "sshd"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stopping the reference sshd failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn reserve_tcp_port() -> u16 {

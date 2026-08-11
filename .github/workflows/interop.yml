@@ -176,7 +176,7 @@ jobs:
           retention-days: 7
 
   ssh:
-    name: SSH auth/pin/reuse/idle/chain
+    name: SSH auth/pin/reuse/restart/idle/chain
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
