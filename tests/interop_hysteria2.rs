@@ -295,7 +295,6 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
         "Hysteria2 UDP through Shadowsocks UDP underlying",
     )
     .await;
-    drop(udp_echo);
 
     // Keep the client-facing endpoint stable while the Hysteria container
     // restarts. A private UDP relay avoids Docker's published-port conntrack
@@ -351,7 +350,9 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
         Some((hop_a, hop_b)),
     )
     .await;
-    assert_port_hopping_round_trip(hopping.http_port).await;
+    let hopping_requests =
+        assert_port_hopping_round_trip(hopping.http_port, hopping.socks_port, udp_echo.port).await;
+    drop(udp_echo);
     let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
     assert!(
         relay_log.contains("gogost/gost:3.2.6@sha256:"),
@@ -371,8 +372,8 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     );
     assert_eq!(
         plain_log.matches("client connected").count(),
-        8,
-        "successive TCP flows should reuse one authenticated Hysteria2 session and rebuild it after restart: {plain_log}"
+        8 + hopping_requests,
+        "successive TCP flows should reuse one authenticated Hysteria2 session, each UDP association should have one session, and restart should rebuild the cache: {plain_log}"
     );
     let salamander_log = std::fs::read_to_string(salamander.stop().unwrap()).unwrap();
     assert!(
@@ -382,7 +383,7 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        10,
+        8 + hopping_requests,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -432,6 +433,14 @@ fn reserve_tcp_port() -> u16 {
         .local_addr()
         .unwrap()
         .port()
+}
+
+fn port_hopping_cycles() -> usize {
+    std::env::var("SPIKE_INTEROP_HYSTERIA2_HOP_CYCLES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|cycles| *cycles >= 2)
+        .unwrap_or(2)
 }
 
 fn write_profile(
@@ -513,7 +522,7 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
     );
 }
 
-async fn assert_port_hopping_round_trip(spike_port: u16) {
+async fn assert_port_hopping_round_trip(spike_port: u16, socks_port: u16, echo_port: u16) -> usize {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
@@ -531,17 +540,32 @@ async fn assert_port_hopping_round_trip(spike_port: u16) {
         String::from_utf8_lossy(&head)
     );
 
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n")
-        .await
-        .unwrap();
-    read_origin_response(&mut stream, "port hopping before rotation").await;
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    read_origin_response(&mut stream, "port hopping after rotation").await;
+    let cycles = port_hopping_cycles();
+    for cycle in 0..cycles {
+        let connection = if cycle + 1 == cycles {
+            "close"
+        } else {
+            "keep-alive"
+        };
+        stream
+            .write_all(
+                format!("GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: {connection}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        read_origin_response(&mut stream, &format!("port hopping TCP cycle {cycle}")).await;
+        assert_udp_round_trip(
+            socks_port,
+            echo_port,
+            &format!("port hopping UDP cycle {cycle}"),
+        )
+        .await;
+        if cycle + 1 < cycles {
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+        }
+    }
+    cycles
 }
 
 async fn read_origin_response(stream: &mut TcpStream, case: &str) {
