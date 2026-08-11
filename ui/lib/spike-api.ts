@@ -67,6 +67,9 @@ export interface GroupMemberInfo {
 	name: string;
 	type: string;
 	udp?: boolean;
+	last_test_ok?: boolean | null;
+	last_test_ms?: number | null;
+	last_test_at_unix_ms?: number | null;
 }
 
 export interface Group {

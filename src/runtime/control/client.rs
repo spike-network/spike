@@ -376,6 +376,15 @@ pub struct ControlGroupMemberInfo {
     /// Whether this member can carry UDP when used as a leaf (or nested group).
     #[serde(default)]
     pub udp: bool,
+    /// Outcome of the most recent explicit latency probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_ok: Option<bool>,
+    /// Reported probe latency, or elapsed time before the last failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_ms: Option<u64>,
+    /// Wall-clock time of the most recent explicit probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_at_unix_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

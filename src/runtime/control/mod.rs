@@ -717,6 +717,9 @@ impl ControlPlane {
                 .reconcile(&snap.profile, gateway.plan())
                 .context("apply reloaded Linux TPROXY plan")?;
         }
+        snap.engine
+            .inherit_compatible_group_state(&current.engine)
+            .await;
         // Provider downloads are intentionally complete before taking this
         // short lock. Re-apply the latest persisted choices under the same
         // lock as the snapshot swap so a selection made while the candidate
@@ -839,10 +842,11 @@ impl ControlPlane {
             let selected = snap.engine.current_selection(name).await;
             let override_member = snap.engine.current_override(name).await;
             let smart = snap.engine.smart_group_report(g).await;
+            let probe_snapshots = snap.engine.group_probe_snapshots(g).await;
             let member_info = g
                 .members
                 .iter()
-                .map(|member| control_group_member_info(table, member))
+                .map(|member| control_group_member_info(table, member, probe_snapshots.get(member)))
                 .collect();
             out.push(crate::runtime::ControlGroup {
                 name: name.clone(),
@@ -945,44 +949,34 @@ impl ControlPlane {
 fn control_group_member_info(
     table: &PolicyTable,
     member: &str,
+    last_test: Option<&crate::runtime::group::GroupProbeSnapshot>,
 ) -> crate::runtime::ControlGroupMemberInfo {
-    if member.eq_ignore_ascii_case("DIRECT") {
-        return crate::runtime::ControlGroupMemberInfo {
-            name: member.to_string(),
-            r#type: "direct".into(),
-            udp: true,
-        };
-    }
-    if member.eq_ignore_ascii_case("REJECT")
+    let (member_type, udp) = if member.eq_ignore_ascii_case("DIRECT") {
+        ("direct", true)
+    } else if member.eq_ignore_ascii_case("REJECT")
         || member.eq_ignore_ascii_case("REJECT-TINYGIF")
         || member.eq_ignore_ascii_case("REJECT-DROP")
     {
-        return crate::runtime::ControlGroupMemberInfo {
-            name: member.to_string(),
-            r#type: "reject".into(),
-            udp: false,
-        };
-    }
-    if let Some(leaf) = table.find_leaf(member) {
-        return crate::runtime::ControlGroupMemberInfo {
-            name: member.to_string(),
-            r#type: leaf.outbound.kind().into(),
-            udp: leaf.outbound.udp_capable(),
-        };
-    }
-    if let Some(group) = table.find_group(member) {
-        return crate::runtime::ControlGroupMemberInfo {
-            name: member.to_string(),
-            r#type: group.kind.as_str().into(),
+        ("reject", false)
+    } else if let Some(leaf) = table.find_leaf(member) {
+        (leaf.outbound.kind(), leaf.outbound.udp_capable())
+    } else if let Some(group) = table.find_group(member) {
+        (
+            group.kind.as_str(),
             // Nested groups may resolve to UDP-capable leaves; keep the label
             // conservative and omit UDP unless every expanded leaf is known.
-            udp: false,
-        };
-    }
+            false,
+        )
+    } else {
+        ("unknown", false)
+    };
     crate::runtime::ControlGroupMemberInfo {
         name: member.to_string(),
-        r#type: "unknown".into(),
-        udp: false,
+        r#type: member_type.into(),
+        udp,
+        last_test_ok: last_test.map(|snapshot| snapshot.ok),
+        last_test_ms: last_test.and_then(|snapshot| snapshot.latency_ms),
+        last_test_at_unix_ms: last_test.map(|snapshot| snapshot.checked_at_unix_ms),
     }
 }
 

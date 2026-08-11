@@ -20,6 +20,7 @@ import {
 	ControlGroupTestResult,
 	ControlGroupTestStatus,
 	ControlGroupTestTask,
+	ControlGroupTestTasks,
 	ControlLogEntry,
 	ControlLogs,
 	ControlProvider,
@@ -168,6 +169,31 @@ function mergeProbeResultsByMember(
 	return Array.from(map.values());
 }
 
+/** Restore the core's in-memory probe snapshots after a page reconnect. */
+function mergePersistedProbeResults(
+	current: Record<string, ProbeResult[]>,
+	groups: Group[],
+): Record<string, ProbeResult[]> {
+	let next = current;
+	for (const group of groups) {
+		const persisted = (group.member_info ?? [])
+			.filter((info) => typeof info.last_test_ok === "boolean")
+			.map((info) => ({
+				member: info.name,
+				ok: info.last_test_ok === true,
+				latency_ms: info.last_test_ms ?? null,
+				error: null,
+			}));
+		if (!persisted.length) continue;
+		if (next === current) next = { ...current };
+		next[group.name] = mergeProbeResultsByMember(
+			next[group.name] ?? [],
+			persisted,
+		);
+	}
+	return next;
+}
+
 /**
  * Apply probe results to every group that lists those members (leaf policies).
  * Nested-group Test all expands to leaves in the core; this fans the leaf RTT
@@ -311,6 +337,9 @@ export function Dashboard() {
 					);
 				}
 				setOverview(payload);
+				setProbeResults((current) =>
+					mergePersistedProbeResults(current, payload.groups.groups),
+				);
 				setError("");
 			} catch (loadError) {
 				setError(
@@ -417,6 +446,28 @@ export function Dashboard() {
 		[groupTasks],
 	);
 	const activeGroupTaskKey = activeGroupTaskIds.join(",");
+
+	// The core retains recent task results for its process lifetime. Rehydrate
+	// them once on connect so refresh/reconnect also covers tasks completed just
+	// before a runtime reload swapped the policy engine.
+	useEffect(() => {
+		if (phase !== "connected" || !connection) return;
+		let cancelled = false;
+		void apiFetch<ControlGroupTestTasks>(connection, "/group-tests?limit=100")
+			.then((response) => {
+				if (cancelled) return;
+				for (const task of response.tasks.slice().sort((a, b) => a.id - b.id)) {
+					recordGroupTask(task);
+				}
+			})
+			.catch(() => {
+				// Legacy cores have no asynchronous task history; /groups remains
+				// the authoritative hydration source when probe snapshots exist.
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [phase, connection, recordGroupTask]);
 
 	// Boot: read the stored connection (client-only, after SSR for
 	// deterministic HTML) and handshake when one exists.
@@ -2204,6 +2255,9 @@ function GroupGrid({
 										group.member_info?.find((entry) => entry.name === member) ??
 										group.member_info?.[memberIndex];
 									const typeLabel = memberTypeLabel(info);
+									const testedAt = info?.last_test_at_unix_ms
+										? dateTime(info.last_test_at_unix_ms, true)
+										: null;
 									const overridden = group.override_member === member;
 									const active = group.selected === member;
 									const testing = busy === `test:${group.name}:${member}`;
@@ -2214,6 +2268,10 @@ function GroupGrid({
 											: result?.latency_ms != null
 												? `${result.latency_ms}`
 												: null;
+									const lastResultTitle =
+										latencyLabel != null
+											? `Last result: ${latencyLabel}${result?.ok === false ? "" : " ms"}${testedAt ? ` · ${testedAt}` : ""} — click to retest`
+											: "Test latency";
 									return (
 										<div
 											className={`member-row ${active ? "selected" : ""} ${overridden ? "overridden" : ""} ${canSelect && !selectionBusy ? "clickable" : ""}`}
@@ -2298,12 +2356,7 @@ function GroupGrid({
 																? `Retest ${member} (last ${latencyLabel}${result?.ok === false ? "" : " ms"})`
 																: `Test ${member}`
 														}
-														title={
-															result?.error ??
-															(latencyLabel != null
-																? `Last result: ${latencyLabel}${result?.ok === false ? "" : " ms"} — click to retest`
-																: "Test latency")
-														}
+														title={result?.error ?? lastResultTitle}
 													>
 														{testing
 															? "…"

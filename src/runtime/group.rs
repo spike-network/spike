@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 // AsyncReadExt used by probe HTTP header reads
 use tokio::sync::{RwLock, watch};
@@ -98,12 +98,22 @@ pub(crate) struct GroupProbeResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupProbeSnapshot {
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub checked_at_unix_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 struct MemberHealth {
     /// Last successful probe RTT in ms.
     rtt_ms: Option<u64>,
     /// Last probe time (success or fail).
     checked_at: Option<Instant>,
+    /// Last explicit latency probe, kept separately from dial health so
+    /// successful real traffic cannot overwrite the controller result.
+    last_probe: Option<GroupProbeSnapshot>,
     alive: bool,
     /// Consecutive failures (probe or dial).
     fail_streak: u32,
@@ -123,6 +133,7 @@ impl Default for MemberHealth {
         Self {
             rtt_ms: None,
             checked_at: None,
+            last_probe: None,
             alive: true, // optimistic until proven dead
             fail_streak: 0,
             first_data_delay_ms: None,
@@ -751,6 +762,79 @@ impl PolicyEngine {
             metrics,
             connection_log: StdMutex::new(None),
         })
+    }
+
+    /// Carry volatile group health across an in-process profile reload.
+    ///
+    /// Only groups of the same kind and members still present in the new
+    /// profile are copied. Persisted manual selections are applied separately
+    /// by the control plane after this migration.
+    pub(crate) async fn inherit_compatible_group_state(&self, previous: &PolicyEngine) {
+        let previous_state = previous.state.read().await;
+        let mut state = self.state.write().await;
+
+        for group in self.table.groups.values() {
+            let Some(previous_group) = previous.table.find_group(&group.name) else {
+                continue;
+            };
+            if previous_group.kind != group.kind {
+                continue;
+            }
+
+            for member in group.members.iter().chain(group.default_member.iter()) {
+                let Some(previous_member) = previous_group
+                    .members
+                    .iter()
+                    .chain(previous_group.default_member.iter())
+                    .find(|candidate| candidate.eq_ignore_ascii_case(member))
+                else {
+                    continue;
+                };
+                let Some(health) = previous_state
+                    .health
+                    .get(&health_key(&previous_group.name, previous_member))
+                else {
+                    continue;
+                };
+                state
+                    .health
+                    .insert(health_key(&group.name, member), health.clone());
+            }
+
+            if let Some(last_eval) = previous_state.last_eval.get(&previous_group.name) {
+                state.last_eval.insert(group.name.clone(), *last_eval);
+            }
+            migrate_group_choice(
+                &previous_state.url_test_winner,
+                &mut state.url_test_winner,
+                previous_group,
+                group,
+            );
+            migrate_group_choice(
+                &previous_state.smart_last_selected,
+                &mut state.smart_last_selected,
+                previous_group,
+                group,
+            );
+        }
+    }
+
+    pub(crate) async fn group_probe_snapshots(
+        &self,
+        group: &GroupDef,
+    ) -> HashMap<String, GroupProbeSnapshot> {
+        let state = self.state.read().await;
+        group
+            .members
+            .iter()
+            .filter_map(|member| {
+                state
+                    .health
+                    .get(&health_key(&group.name, member))
+                    .and_then(|health| health.last_probe.clone())
+                    .map(|snapshot| (member.clone(), snapshot))
+            })
+            .collect()
     }
 
     /// Attach the runtime connection table (once after engine construction/reload).
@@ -3509,8 +3593,52 @@ impl PolicyEngine {
     ) -> Result<u64> {
         let started = Instant::now();
         let result = self.probe_member_inner(group, member, resolver).await;
-        self.metrics.observe_group_probe(started.elapsed());
+        let elapsed = started.elapsed();
+        self.metrics.observe_group_probe(elapsed);
+        let snapshot = match &result {
+            Ok(latency_ms) => GroupProbeSnapshot {
+                ok: true,
+                latency_ms: Some(*latency_ms),
+                checked_at_unix_ms: unix_time_ms(),
+            },
+            Err(_) => GroupProbeSnapshot {
+                ok: false,
+                latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
+                checked_at_unix_ms: unix_time_ms(),
+            },
+        };
+        self.record_probe_snapshot(group, member, snapshot).await;
         result
+    }
+
+    async fn record_probe_snapshot(
+        &self,
+        group: &GroupDef,
+        member: &str,
+        snapshot: GroupProbeSnapshot,
+    ) {
+        let owners = self
+            .table
+            .groups
+            .values()
+            .filter(|candidate| {
+                candidate.name.eq_ignore_ascii_case(&group.name)
+                    || candidate
+                        .members
+                        .iter()
+                        .chain(candidate.default_member.iter())
+                        .any(|configured| configured.eq_ignore_ascii_case(member))
+            })
+            .map(|candidate| candidate.name.clone())
+            .collect::<Vec<_>>();
+        let mut state = self.state.write().await;
+        for owner in owners {
+            state
+                .health
+                .entry(health_key(&owner, member))
+                .or_default()
+                .last_probe = Some(snapshot.clone());
+        }
     }
 
     async fn probe_member_inner(
@@ -4097,8 +4225,35 @@ fn probe_error_detail(error: &anyhow::Error) -> String {
         .collect()
 }
 
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 fn health_key(group: &str, member: &str) -> String {
     format!("{group}\\0{member}")
+}
+
+fn migrate_group_choice(
+    previous_choices: &HashMap<String, String>,
+    choices: &mut HashMap<String, String>,
+    previous_group: &GroupDef,
+    group: &GroupDef,
+) {
+    let Some(previous_choice) = previous_choices.get(&previous_group.name) else {
+        return;
+    };
+    let Some(choice) = group
+        .members
+        .iter()
+        .chain(group.default_member.iter())
+        .find(|candidate| candidate.eq_ignore_ascii_case(previous_choice))
+    else {
+        return;
+    };
+    choices.insert(group.name.clone(), choice.clone());
 }
 
 fn probe_test_url<'a>(leaf: &'a LeafPolicy, group: &'a GroupDef, global: &'a str) -> &'a str {
@@ -4407,6 +4562,74 @@ mod tests {
         )
         .unwrap();
         PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    }
+
+    #[tokio::test]
+    async fn compatible_probe_state_survives_engine_reload() {
+        let previous = engine_from_profile(
+            "[Proxy]\n\
+             Keep = direct\n\
+             Remove = direct\n\
+             [Proxy Group]\n\
+             Auto = url-test, Keep, Remove\n",
+        );
+        let previous_group = previous.table().find_group("Auto").unwrap().clone();
+        previous.mark_alive("Auto", "Keep", Some(42)).await;
+        previous
+            .record_probe_snapshot(
+                &previous_group,
+                "Keep",
+                GroupProbeSnapshot {
+                    ok: true,
+                    latency_ms: Some(42),
+                    checked_at_unix_ms: 123,
+                },
+            )
+            .await;
+        previous.set_url_test_winner("Auto", "Keep").await;
+        previous
+            .state
+            .write()
+            .await
+            .last_eval
+            .insert("Auto".into(), Instant::now());
+
+        let current = engine_from_profile(
+            "[Proxy]\n\
+             Keep = direct\n\
+             New = direct\n\
+             [Proxy Group]\n\
+             Auto = url-test, Keep, New\n",
+        );
+        current
+            .inherit_compatible_group_state(previous.as_ref())
+            .await;
+
+        let current_group = current.table().find_group("Auto").unwrap();
+        let snapshots = current.group_probe_snapshots(current_group).await;
+        assert_eq!(
+            snapshots.get("Keep"),
+            Some(&GroupProbeSnapshot {
+                ok: true,
+                latency_ms: Some(42),
+                checked_at_unix_ms: 123,
+            })
+        );
+        assert!(!snapshots.contains_key("New"));
+        assert_eq!(
+            current.current_selection("Auto").await.as_deref(),
+            Some("Keep")
+        );
+        let state = current.state.read().await;
+        assert!(state.last_eval.contains_key("Auto"));
+        assert_eq!(
+            state
+                .health
+                .get(&health_key("Auto", "Keep"))
+                .and_then(|health| health.rtt_ms),
+            Some(42)
+        );
+        assert!(!state.health.contains_key(&health_key("Auto", "Remove")));
     }
 
     #[test]
