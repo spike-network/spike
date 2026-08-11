@@ -121,6 +121,10 @@ impl CapturePlanReport {
             &mut excluded,
             parse_route_setting(profile, "tun-excluded-routes", &mut issues),
         );
+        merge_routes(
+            &mut excluded,
+            parse_external_address_routes(profile, &mut issues),
+        );
 
         if ipv6_mode == CaptureIpv6Mode::Off {
             for (prefix, origin) in included.iter().chain(&excluded) {
@@ -379,6 +383,51 @@ fn parse_route_setting(
     routes
 }
 
+fn parse_external_address_routes(
+    profile: &Profile,
+    issues: &mut Vec<CapturePlanIssue>,
+) -> BTreeMap<RoutePrefix, RouteOrigin> {
+    let mut routes = BTreeMap::new();
+    for section in profile.sections_named("Proxy") {
+        for entry in &section.entries {
+            let Entry::Named { body, line, .. } = entry else {
+                continue;
+            };
+            let Ok(parsed) = crate::profile::parse_proxy_body(body) else {
+                continue;
+            };
+            if !parsed.type_name.eq_ignore_ascii_case("external") {
+                continue;
+            }
+            for (_, value) in parsed
+                .ordered_params
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("addresses"))
+            {
+                match value.parse::<IpAddr>() {
+                    Ok(address) => {
+                        let prefix = RoutePrefix {
+                            network: address,
+                            prefix: if address.is_ipv4() { 32 } else { 128 },
+                        };
+                        routes.entry(prefix).or_insert(RouteOrigin {
+                            key: "external.addresses",
+                            line: *line,
+                        });
+                    }
+                    Err(_) => issues.push(CapturePlanIssue {
+                        key: "external.addresses".into(),
+                        line: *line,
+                        value: bounded_value(value),
+                        message: "value is not an IPv4 or IPv6 address".into(),
+                    }),
+                }
+            }
+        }
+    }
+    routes
+}
+
 fn merge_routes(
     target: &mut BTreeMap<RoutePrefix, RouteOrigin>,
     routes: BTreeMap<RoutePrefix, RouteOrigin>,
@@ -487,6 +536,21 @@ mod tests {
         assert!(plan.network_scope.include_all_networks);
         assert!(plan.network_scope.include_local_networks);
         assert!(plan.gateway.restricted_to_lan);
+    }
+
+    #[test]
+    fn external_addresses_are_excluded_from_linux_capture_routes() {
+        let report = compile(
+            "[General]\n\
+             ipv6-vif = always\n\
+             [Proxy]\n\
+             Helper = external, exec=/opt/mock-helper, local-port=1080, addresses=203.0.113.10, addresses=2001:db8::10\n\
+             [Rule]\nFINAL,Helper\n",
+        );
+        assert!(report.ok, "{:?}", report.issues);
+        let plan = report.plan.unwrap();
+        assert_eq!(plan.ipv4.excluded_routes, ["203.0.113.10/32"]);
+        assert_eq!(plan.ipv6.excluded_routes, ["2001:db8::10/128"]);
     }
 
     #[test]

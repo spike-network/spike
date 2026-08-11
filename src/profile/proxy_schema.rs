@@ -272,9 +272,9 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
     ProxyTypeSchema {
         name: "external",
         layout: ProxyLayout::ParamsOnly,
-        required_params: &["exec"],
-        optional_params: &["local-port", "addresses", "args"],
-        supports_udp_flag: false,
+        required_params: &["exec", "local-port"],
+        optional_params: &["addresses", "args"],
+        supports_udp_flag: true,
     },
 ];
 
@@ -286,6 +286,9 @@ pub struct ParsedProxy {
     pub port: Option<u16>,
     /// Positional username/password when not written as k=v.
     pub positional: Vec<String>,
+    /// Every explicit `key=value` parameter in declaration order. Unlike
+    /// `params`, this preserves repeated fields such as external `args`.
+    pub ordered_params: Vec<(String, String)>,
     pub params: BTreeMap<String, String>,
 }
 
@@ -310,6 +313,7 @@ pub fn parse_proxy_body(body: &str) -> Result<ParsedProxy, String> {
     let mut server = None;
     let mut port = None;
     let mut positional = Vec::new();
+    let mut ordered_params = Vec::new();
     let mut params = BTreeMap::new();
 
     let layout = schema.map(|s| s.layout).unwrap_or(ProxyLayout::ServerPort);
@@ -351,6 +355,7 @@ pub fn parse_proxy_body(body: &str) -> Result<ParsedProxy, String> {
             if key.is_empty() {
                 return Err(format!("empty parameter name in `{part}`"));
             }
+            ordered_params.push((key.clone(), val.clone()));
             params.insert(key, val);
         } else {
             // stray positional after kv — keep as positional for diagnostics
@@ -370,6 +375,7 @@ pub fn parse_proxy_body(body: &str) -> Result<ParsedProxy, String> {
         server,
         port,
         positional,
+        ordered_params,
         params,
     })
 }
@@ -697,6 +703,48 @@ fn validate_one_proxy(
         }
     }
 
+    if schema.name == "external" {
+        for scalar in ["exec", "local-port", "udp-relay"] {
+            if parsed
+                .ordered_params
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(scalar))
+                .count()
+                > 1
+            {
+                diags.push(err(format!(
+                    "proxy `{name}` (external): parameter `{scalar}` cannot be repeated"
+                )));
+            }
+        }
+        if let Some(value) = parsed
+            .params
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("local-port"))
+            .map(|(_, value)| value)
+            && value
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .is_none()
+        {
+            diags.push(err(format!(
+                "proxy `{name}` (external): `local-port` must be an integer from 1 to 65535"
+            )));
+        }
+        for (_, value) in parsed
+            .ordered_params
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("addresses"))
+        {
+            if value.parse::<std::net::IpAddr>().is_err() {
+                diags.push(err(format!(
+                    "proxy `{name}` (external): `addresses` expects an IPv4 or IPv6 address, got `{value}`"
+                )));
+            }
+        }
+    }
+
     if schema.name == "hysteria2" {
         let has_parameter = |name: &str| {
             parsed
@@ -988,6 +1036,24 @@ mod tests {
             Some("office-wg")
         );
         assert!(p.server.is_none());
+    }
+
+    #[test]
+    fn external_preserves_repeated_arguments_and_addresses() {
+        let parsed = parse_proxy_body(
+            "external, exec=/opt/mock-helper, args=-c, args=/tmp/mock.conf, local-port=1080, addresses=203.0.113.10, addresses=2001:db8::10, udp-relay=true",
+        )
+        .unwrap();
+        let values = |name: &str| {
+            parsed
+                .ordered_params
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("args"), ["-c", "/tmp/mock.conf"]);
+        assert_eq!(values("addresses"), ["203.0.113.10", "2001:db8::10"]);
     }
 
     #[test]

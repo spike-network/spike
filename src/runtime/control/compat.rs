@@ -267,7 +267,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("wireguard", CapabilityStatus::Partial),
     registered("tailscale", CapabilityStatus::Partial),
     registered("direct", CapabilityStatus::Active),
-    registered("external", CapabilityStatus::ParseOnly),
+    registered("external", CapabilityStatus::Partial),
 ];
 
 const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
@@ -331,10 +331,10 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("idle-timeout", CapabilityStatus::Active),
     registered("server-fingerprint", CapabilityStatus::Active),
     registered("section-name", CapabilityStatus::Partial),
-    registered("exec", CapabilityStatus::ParseOnly),
-    registered("local-port", CapabilityStatus::ParseOnly),
-    registered("addresses", CapabilityStatus::ParseOnly),
-    registered("args", CapabilityStatus::ParseOnly),
+    registered("exec", CapabilityStatus::Active),
+    registered("local-port", CapabilityStatus::Active),
+    registered("addresses", CapabilityStatus::Active),
+    registered("args", CapabilityStatus::Active),
 ];
 
 const GROUP_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
@@ -1161,13 +1161,9 @@ fn proxy_type_classification(name: &str) -> Classification {
         ),
         "http" | "https" | "socks5" | "socks5-tls" | "ss" | "trojan" | "snell" | "anytls"
         | "hysteria2" | "tuic" | "tuic-v5" | "vmess" | "h2-connect" | "trust-tunnel" | "ssh"
-        | "wireguard" | "tailscale" => classified(
+        | "wireguard" | "tailscale" | "external" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
-        ),
-        "external" => classified(
-            CapabilityStatus::ParseOnly,
-            "proxy schema is accepted but no runtime dialer exists",
         ),
         _ if lookup_proxy_type(name).is_some() => {
             classified(CapabilityStatus::Unsupported, MISSING_REGISTRY_ENTRY)
@@ -1255,6 +1251,18 @@ fn proxy_parameter_classification(
         "section-name" if proxy_type == "tailscale" => classified(
             CapabilityStatus::Active,
             "selects the [Tailscale name] section used by the isolated userspace daemon",
+        ),
+        "exec" | "local-port" | "args" if proxy_type == "external" => classified(
+            CapabilityStatus::Active,
+            "configures the policy-scoped external SOCKS5 process lifecycle",
+        ),
+        "addresses" if proxy_type == "external" => classified(
+            CapabilityStatus::Active,
+            "adds exact IPv4/IPv6 bypass routes to the Linux capture plan",
+        ),
+        "underlying-proxy" if proxy_type == "external" => classified(
+            CapabilityStatus::Unsupported,
+            "external processes always originate outside the recursive policy chain",
         ),
         "underlying-proxy" if proxy_type == "direct" || value.trim().is_empty() => classified(
             CapabilityStatus::Unsupported,
@@ -1363,7 +1371,7 @@ fn proxy_parameter_classification(
                     CapabilityStatus::Unsupported,
                     "classic SIP003 plugins carry TCP only",
                 )
-            } else if matches!(proxy_type, "socks5" | "socks5-tls" | "ss") {
+            } else if matches!(proxy_type, "socks5" | "socks5-tls" | "ss" | "external") {
                 classified(
                     CapabilityStatus::Active,
                     "flag enables this proxy dialer's datagram relay path",

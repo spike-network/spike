@@ -1820,7 +1820,32 @@ async fn open_leaf_datagram(
         None
     };
 
-    let prepared = if wireguard_session.is_some() || tailscale_session.is_some() {
+    let external_process = if let Outbound::External(config) = &leaf.outbound {
+        if !config.udp_relay() {
+            bail!("external policy `{leaf_name}` requires udp-relay=true for UDP");
+        }
+        if leaf.underlying.is_some() {
+            bail!("external policy `{leaf_name}` cannot use underlying-proxy");
+        }
+        if leaf.shadow_tls.is_some() {
+            bail!("external policy `{leaf_name}` cannot use ShadowTLS");
+        }
+        Some(
+            crate::runtime::outbound::external::process_reused(
+                format!("{:p}:{leaf_name}", Arc::as_ptr(engine)),
+                Arc::clone(config),
+                engine.runtime_directories(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let prepared = if wireguard_session.is_some()
+        || tailscale_session.is_some()
+        || external_process.is_some()
+    {
         PreparedUnderlying::None
     } else if let Some(underlying) = leaf.underlying.as_deref() {
         if let Some(cycle_start) = chain
@@ -2020,6 +2045,7 @@ async fn open_leaf_datagram(
         resolver: resolvers.target,
         wireguard_session,
         tailscale_session,
+        external_process,
     };
     let task = tokio::spawn(async move {
         let result = run_outbound_session(session, UdpReplySink::Channel(reply_tx), rx).await;
@@ -2052,6 +2078,7 @@ struct PreparedOutboundSession {
     resolver: Option<Arc<DnsResolver>>,
     wireguard_session: Option<Arc<crate::runtime::outbound::wireguard::WireGuardSession>>,
     tailscale_session: Option<Arc<crate::runtime::outbound::tailscale::TailscaleSession>>,
+    external_process: Option<Arc<crate::runtime::outbound::external::ExternalProcess>>,
 }
 
 async fn run_outbound_session(
@@ -2069,6 +2096,7 @@ async fn run_outbound_session(
         resolver,
         wireguard_session,
         tailscale_session,
+        external_process,
     } = session;
     match outbound {
         Outbound::Direct => match underlying {
@@ -2516,6 +2544,40 @@ async fn run_outbound_session(
                 None,
                 None,
                 None,
+                None,
+                opts,
+                rx,
+                idle_timeout,
+            )
+            .await
+        }
+        Outbound::External(_) => {
+            let process = external_process
+                .context("external UDP process was not prepared by the policy engine")?;
+            match underlying {
+                PreparedUnderlying::None => {}
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::Stream(_)
+                | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("external received an unexpected prepared underlying transport")
+                }
+            }
+            let control = process.connect_local(opts.timeout).await?;
+            session_socks5(
+                reply_sink,
+                &std::net::Ipv4Addr::LOCALHOST.to_string(),
+                0,
+                None,
+                None,
+                false,
+                None,
+                false,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                Some(control),
                 None,
                 opts,
                 rx,

@@ -781,6 +781,7 @@ impl PolicyEngine {
         crate::runtime::outbound::ssh::clear_session_scopes(&prefix);
         crate::runtime::outbound::wireguard::clear_session_scopes(&prefix);
         crate::runtime::outbound::tailscale::clear_session_scopes(&prefix);
+        crate::runtime::outbound::external::clear_process_scopes(&prefix);
     }
 
     fn bump_policy_generation(&self, group: &str) {
@@ -2378,6 +2379,28 @@ impl PolicyEngine {
                     target_port,
                     self.dial_opts,
                     underlying_dial,
+                )
+                .await,
+                policy,
+                route_chain,
+            );
+        }
+        if let Outbound::External(config) = &leaf.outbound {
+            if leaf.underlying.is_some() {
+                bail!("external policy `{policy}` cannot use underlying-proxy");
+            }
+            if leaf.shadow_tls.is_some() {
+                bail!("external policy `{policy}` cannot use ShadowTLS");
+            }
+            let route_chain = chain.clone();
+            return finish_outbound_route(
+                crate::runtime::outbound::external::dial_reused(
+                    format!("{:p}:{policy}", Arc::as_ptr(self)),
+                    Arc::clone(config),
+                    &self.directories,
+                    target_host,
+                    target_port,
+                    self.dial_opts.timeout,
                 )
                 .await,
                 policy,

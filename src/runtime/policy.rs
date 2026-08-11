@@ -1657,6 +1657,9 @@ fn outbound_from_parsed(
                 crate::runtime::outbound::tailscale::config_from_profile(profile, &section_name)?,
             ))
         }
+        "external" => Ok(Outbound::External(
+            crate::runtime::outbound::external::ExternalConfig::from_parsed(p)?,
+        )),
         other => bail!("runtime does not support proxy type `{other}` yet"),
     }
 }

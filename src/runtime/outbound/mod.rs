@@ -2,6 +2,7 @@
 
 pub(crate) mod anytls;
 pub(crate) mod brutal;
+pub(crate) mod external;
 mod gecko;
 pub(crate) mod h2_connect;
 pub(crate) mod hysteria2;
@@ -529,6 +530,7 @@ pub enum Outbound {
     Ssh(ssh::SshConfig),
     WireGuard(Arc<wireguard::WireGuardConfig>),
     Tailscale(Arc<tailscale::TailscaleConfig>),
+    External(Arc<external::ExternalConfig>),
 }
 
 impl Outbound {
@@ -553,6 +555,7 @@ impl Outbound {
             Self::Ssh(_) => "ssh",
             Self::WireGuard(_) => "wireguard",
             Self::Tailscale(_) => "tailscale",
+            Self::External(_) => "external",
         }
     }
 
@@ -570,7 +573,7 @@ impl Outbound {
             | Outbound::Vmess { server, port, .. }
             | Outbound::H2Connect { server, port, .. } => Some((server.as_str(), *port)),
             Outbound::Ssh(config) => Some((config.server.as_str(), config.port)),
-            Outbound::WireGuard(_) | Outbound::Tailscale(_) => None,
+            Outbound::WireGuard(_) | Outbound::Tailscale(_) | Outbound::External(_) => None,
             Outbound::Hysteria2 { .. }
             | Outbound::Tuic { .. }
             | Outbound::Direct
@@ -589,6 +592,7 @@ impl Outbound {
             Self::Direct => true,
             Self::Reject | Self::Http { .. } | Self::H2Connect { .. } | Self::Ssh(_) => false,
             Self::WireGuard(_) | Self::Tailscale(_) => true,
+            Self::External(config) => config.udp_relay(),
             Self::Socks5 { udp_relay, .. } => *udp_relay,
             Self::Shadowsocks {
                 udp_relay, plugin, ..
@@ -781,6 +785,9 @@ pub async fn dial_with_transport(
         }
         Outbound::Tailscale(_) => {
             bail!("Tailscale requires a policy-engine scoped userspace network session")
+        }
+        Outbound::External(_) => {
+            bail!("external requires a policy-engine scoped process lifecycle")
         }
         Outbound::Shadowsocks {
             server,
