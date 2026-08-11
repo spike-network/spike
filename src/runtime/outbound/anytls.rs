@@ -633,7 +633,7 @@ impl Session {
             loop {
                 match read_frame(&mut rd).await {
                     Ok((cmd, sid, data)) => {
-                        if let Err(e) = dispatch(cmd, sid, data, &dispatch_state) {
+                        if let Err(e) = dispatch(cmd, sid, data, &dispatch_state).await {
                             debug!(error = %e, "anytls dispatch");
                             if e.to_string().contains("alert") {
                                 break;
@@ -830,7 +830,7 @@ struct DispatchState<'a> {
     write: &'a WritePipe,
 }
 
-fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Result<()> {
+async fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Result<()> {
     match cmd {
         CMD_WASTE => Ok(()),
         CMD_HEART_REQ => {
@@ -880,33 +880,27 @@ fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Resu
             else {
                 return Ok(());
             };
-            let permit = match state.read_permits.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    fail_stream(
-                        sid,
-                        "anytls inbound session queue full",
-                        state.streams,
-                        state.pending,
-                        state.write,
-                    );
-                    return Ok(());
-                }
-            };
+            // AnyTLS has no per-stream receive window. Dropping a frame when
+            // either bounded queue fills corrupts the logical byte stream, so
+            // apply backpressure to the shared TLS transport until consumers
+            // release capacity. This can introduce head-of-line blocking, but
+            // that is the only lossless bounded-memory behaviour the wire
+            // protocol permits.
+            let permit = state
+                .read_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .context("anytls inbound session queue closed")?;
             if tx
-                .try_send(StreamMsg::Data(InboundFrame {
+                .send(StreamMsg::Data(InboundFrame {
                     data,
                     _session_permit: permit,
                 }))
+                .await
                 .is_err()
             {
-                fail_stream(
-                    sid,
-                    "anytls inbound stream queue full",
-                    state.streams,
-                    state.pending,
-                    state.write,
-                );
+                close_stream(sid, None, state.streams, state.pending);
             }
             Ok(())
         }
@@ -917,7 +911,7 @@ fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Resu
                 .ok()
                 .and_then(|s| s.get(&sid).map(|entry| entry.tx.clone()));
             if let Some(tx) = tx
-                && tx.try_send(StreamMsg::Fin).is_err()
+                && tx.send(StreamMsg::Fin).await.is_err()
             {
                 close_stream(sid, None, state.streams, state.pending);
             }
@@ -925,17 +919,6 @@ fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Resu
         }
         _ => Ok(()),
     }
-}
-
-fn fail_stream(
-    sid: u32,
-    reason: &str,
-    streams: &Mutex<HashMap<u32, StreamEntry>>,
-    pending: &Mutex<HashMap<u32, PendingOpen>>,
-    write: &WritePipe,
-) {
-    close_stream(sid, Some(reason), streams, pending);
-    let _ = write.try_control_frame(CMD_FIN, sid, &[]);
 }
 
 fn close_stream(
@@ -1496,8 +1479,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbound_stream_overflow_closes_only_the_slow_stream() {
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
+    async fn inbound_backpressure_preserves_large_response_and_fin() {
+        const FRAME_COUNT: usize = READ_QUEUE_FRAMES_PER_STREAM + 8;
+        const FRAME_BYTES: usize = 1024;
+
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut authentication = [0_u8; 64];
+            server.read_exact(&mut authentication).await.unwrap();
+            let (command, _, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(command, CMD_SETTINGS);
+            let (command, sid, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(command, CMD_SYN);
+            let (command, data_sid, data) = read_frame(&mut server).await.unwrap();
+            assert_eq!(command, CMD_PSH);
+            assert_eq!(data_sid, sid);
+            assert!(!data.is_empty());
+
+            server
+                .write_all(&build_frame(CMD_SYNACK, sid, &[]))
+                .await
+                .unwrap();
+            for index in 0..FRAME_COUNT {
+                let payload = vec![index as u8; FRAME_BYTES];
+                server
+                    .write_all(&build_frame(CMD_PSH, sid, &payload))
+                    .await
+                    .unwrap();
+            }
+            server
+                .write_all(&build_frame(CMD_FIN, sid, &[]))
+                .await
+                .unwrap();
+        });
+
+        let session = Session::from_raw(AnyStream::new(client), "secret")
+            .await
+            .unwrap();
+        let reservation = session.try_reserve_stream().unwrap();
+        let mut stream = session
+            .open_stream("large-response.example.test", 443, reservation)
+            .await
+            .unwrap();
+
+        // Let the server outrun the consumer and fill the per-stream queue.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut received))
+            .await
+            .expect("backpressured response must finish")
+            .unwrap();
+        server_task.await.unwrap();
+
+        let expected = (0..FRAME_COUNT)
+            .flat_map(|index| std::iter::repeat_n(index as u8, FRAME_BYTES))
+            .collect::<Vec<_>>();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn inbound_stream_limit_backpressures_without_dropping_frames() {
+        let (write_tx, _write_rx) = mpsc::unbounded_channel();
         let write = WritePipe {
             tx: write_tx,
             permits: Arc::new(Semaphore::new(4)),
@@ -1506,29 +1548,16 @@ mod tests {
         };
         let streams = Mutex::new(HashMap::new());
         let pending = Mutex::new(HashMap::new());
-        let active = Arc::new(AtomicUsize::new(2));
+        let active = Arc::new(AtomicUsize::new(1));
         let last_used = Arc::new(Mutex::new(Instant::now()));
         let read_permits = Arc::new(Semaphore::new(4));
-        let slow_reason = Arc::new(Mutex::new(None));
-        let fast_reason = Arc::new(Mutex::new(None));
-        let (slow_tx, mut slow_rx) = mpsc::channel(1);
-        let (fast_tx, mut fast_rx) = mpsc::channel(1);
+        let close_reason = Arc::new(Mutex::new(None));
+        let (tx, mut rx) = mpsc::channel(1);
         streams.lock().unwrap().insert(
             1,
             StreamEntry {
-                tx: slow_tx,
-                close_reason: slow_reason.clone(),
-                _reservation: StreamReservation {
-                    active: Arc::clone(&active),
-                    last_used: Arc::clone(&last_used),
-                },
-            },
-        );
-        streams.lock().unwrap().insert(
-            2,
-            StreamEntry {
-                tx: fast_tx,
-                close_reason: fast_reason,
+                tx,
+                close_reason: close_reason.clone(),
                 _reservation: StreamReservation {
                     active: Arc::clone(&active),
                     last_used: Arc::clone(&last_used),
@@ -1542,35 +1571,52 @@ mod tests {
             write: &write,
         };
 
-        dispatch(CMD_PSH, 1, vec![1], &state).unwrap();
-        dispatch(CMD_PSH, 1, vec![2], &state).unwrap();
-        dispatch(CMD_PSH, 2, vec![3], &state).unwrap();
-
-        assert!(!streams.lock().unwrap().contains_key(&1));
-        assert!(streams.lock().unwrap().contains_key(&2));
-        assert_eq!(active.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            slow_reason.lock().unwrap().as_deref(),
-            Some("anytls inbound stream queue full")
+        dispatch(CMD_PSH, 1, vec![1], &state).await.unwrap();
+        let mut second = Box::pin(dispatch(CMD_PSH, 1, vec![2], &state));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut second)
+                .await
+                .is_err(),
+            "a full per-stream queue must apply backpressure"
         );
-        let StreamMsg::Data(slow) = slow_rx.recv().await.unwrap() else {
-            panic!("expected queued slow-stream data");
-        };
-        assert_eq!(slow.data, [1]);
-        assert!(slow_rx.recv().await.is_none());
-        let StreamMsg::Data(fast) = fast_rx.recv().await.unwrap() else {
-            panic!("expected fast-stream data");
-        };
-        assert_eq!(fast.data, [3]);
+        assert!(streams.lock().unwrap().contains_key(&1));
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+        assert!(close_reason.lock().unwrap().is_none());
 
-        let (_permit, fin) = write_rx.recv().await.unwrap();
-        assert_eq!(fin[0], CMD_FIN);
-        assert_eq!(u32::from_be_bytes(fin[1..5].try_into().unwrap()), 1);
+        let StreamMsg::Data(first) = rx.recv().await.unwrap() else {
+            panic!("expected first queued frame");
+        };
+        assert_eq!(first.data, [1]);
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(1), &mut second)
+            .await
+            .expect("second frame must resume after capacity is released")
+            .unwrap();
+        drop(second);
+
+        let mut fin = Box::pin(dispatch(CMD_FIN, 1, Vec::new(), &state));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut fin)
+                .await
+                .is_err(),
+            "FIN must wait behind queued data"
+        );
+        let StreamMsg::Data(second) = rx.recv().await.unwrap() else {
+            panic!("expected second queued frame");
+        };
+        assert_eq!(second.data, [2]);
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(1), &mut fin)
+            .await
+            .expect("FIN must resume after queued data is consumed")
+            .unwrap();
+        drop(fin);
+        assert!(matches!(rx.recv().await, Some(StreamMsg::Fin)));
     }
 
     #[tokio::test]
-    async fn inbound_session_limit_rejects_one_stream_without_blocking_dispatch() {
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
+    async fn inbound_session_limit_backpressures_without_dropping_other_streams() {
+        let (write_tx, _write_rx) = mpsc::unbounded_channel();
         let write = WritePipe {
             tx: write_tx,
             permits: Arc::new(Semaphore::new(4)),
@@ -1615,23 +1661,33 @@ mod tests {
             write: &write,
         };
 
-        dispatch(CMD_PSH, 1, vec![1], &state).unwrap();
-        dispatch(CMD_PSH, 2, vec![2], &state).unwrap();
+        dispatch(CMD_PSH, 1, vec![1], &state).await.unwrap();
+        let mut second = Box::pin(dispatch(CMD_PSH, 2, vec![2], &state));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut second)
+                .await
+                .is_err(),
+            "a full session queue must apply backpressure"
+        );
 
         assert!(streams.lock().unwrap().contains_key(&1));
-        assert!(!streams.lock().unwrap().contains_key(&2));
-        assert_eq!(active.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            second_reason.lock().unwrap().as_deref(),
-            Some("anytls inbound session queue full")
-        );
-        assert!(second_rx.recv().await.is_none());
+        assert!(streams.lock().unwrap().contains_key(&2));
+        assert_eq!(active.load(Ordering::Relaxed), 2);
+        assert!(second_reason.lock().unwrap().is_none());
         let StreamMsg::Data(first) = first_rx.recv().await.unwrap() else {
             panic!("expected first-stream data");
         };
         assert_eq!(first.data, [1]);
-        let (_permit, fin) = write_rx.recv().await.unwrap();
-        assert_eq!(u32::from_be_bytes(fin[1..5].try_into().unwrap()), 2);
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(1), &mut second)
+            .await
+            .expect("second stream must resume after session capacity is released")
+            .unwrap();
+        drop(second);
+        let StreamMsg::Data(second) = second_rx.recv().await.unwrap() else {
+            panic!("expected second-stream data");
+        };
+        assert_eq!(second.data, [2]);
     }
 
     #[tokio::test]
