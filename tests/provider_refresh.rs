@@ -11,6 +11,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CONTROL_PASSWORD: &str = "control-secret";
+static PROVIDER_REFRESH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_provider_refresh_test() -> std::sync::MutexGuard<'static, ()> {
+    PROVIDER_REFRESH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[derive(Debug)]
 struct ProviderResponse {
@@ -407,6 +414,7 @@ fn wait_for_member(runtime: &mut RunningSpike, server: &ProviderServer, member: 
 
 #[test]
 fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
+    let _test_guard = lock_provider_refresh_test();
     let server = ProviderServer::start("Node-A");
     let mut runtime = RunningSpike::start_with_interval(&server, 60);
     wait_for_member(&mut runtime, &server, "Node-A");
@@ -451,6 +459,7 @@ fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
 
 #[test]
 fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
+    let _test_guard = lock_provider_refresh_test();
     let server = ProviderServer::start("Node-A");
     let mut runtime = RunningSpike::start(&server);
     wait_for_member(&mut runtime, &server, "Node-A");
@@ -524,6 +533,7 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
 
 #[test]
 fn provider_refresh_does_not_block_or_overwrite_group_selection() {
+    let _test_guard = lock_provider_refresh_test();
     let server = ProviderServer::start("Node-A");
     server.set_policy_fetch_blocked(true);
     let mut runtime = RunningSpike::start_with_interval(&server, 60);
