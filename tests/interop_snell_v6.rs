@@ -4,6 +4,10 @@
 //! (https://dl.nssurge.com, SHA-256 pinned, running in a Debian container).
 //! Covers the three transport modes: default (shaped), unshaped, unsafe-raw.
 
+#[path = "support/interop.rs"]
+mod interop;
+
+use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,22 +18,27 @@ use tokio::net::{TcpListener, TcpStream};
 const PASSWORD: &str = "interop-password";
 const SERVER_VERSION: &str = "v6.0.0rc";
 const SERVER_BIN_SHA256: &str = "02fa15ac1e18cde6a3e072eeb5d15328c7fd759dbefb1e77e33891a71a1202ae";
-const SERVER_PORT_BASE: u16 = 8392; // v4/v5 tests use 8388-8391
+const SERVER_PORT: u16 = 8392; // v4/v5 tests use 8388-8391
 const DOWNLOAD_URL: &str = "https://dl.nssurge.com/snell/snell-server-v6.0.0rc-linux-amd64.zip";
 
-const ECHO_HOST: &str = "127.0.0.1";
+const ECHO_HOST: &str = "host.test";
 
 /// Fetch (and cache) the pinned snell-server binary.
 fn snell_server_bin() -> PathBuf {
     let cache = std::env::temp_dir().join(format!("spike-snell-{SERVER_VERSION}"));
     let bin = cache.join("snell-server");
     if bin.exists() {
+        assert_eq!(
+            sha256_of(&bin),
+            SERVER_BIN_SHA256,
+            "cached snell-server binary digest mismatch"
+        );
         return bin;
     }
     std::fs::create_dir_all(&cache).unwrap();
     let zip_path = cache.join("snell-server.zip");
     let status = Command::new("curl")
-        .args(["-sSL", "-o"])
+        .args(["--fail", "--show-error", "--silent", "--location", "-o"])
         .arg(&zip_path)
         .arg(DOWNLOAD_URL)
         .status()
@@ -46,12 +55,12 @@ fn snell_server_bin() -> PathBuf {
         .expect("unzip snell-server");
     assert!(status.success(), "unzip failed");
     let extracted_bin = extracted.join("snell-server");
-    std::fs::rename(&extracted_bin, &bin).unwrap();
-    let digest = sha256_of(&bin);
+    let digest = sha256_of(&extracted_bin);
     assert_eq!(
         digest, SERVER_BIN_SHA256,
         "snell-server binary digest mismatch"
     );
+    std::fs::rename(&extracted_bin, &bin).unwrap();
     std::fs::remove_file(&zip_path).ok();
     std::fs::remove_dir_all(&extracted).ok();
     bin
@@ -72,86 +81,68 @@ fn sha256_of(path: &Path) -> String {
 }
 
 struct SnellServer {
-    container: String,
+    service: Option<DockerService>,
     conf: PathBuf,
 }
 
 impl SnellServer {
-    fn start(mode: &str, port: u16) -> Self {
+    fn start(network: &DockerNetwork, mode: &str) -> Self {
         let bin = snell_server_bin();
-        let conf =
-            std::env::temp_dir().join(format!("spike-snell-v6-{}-{mode}.conf", std::process::id()));
-        std::fs::write(
-            &conf,
-            format!("[snell-server]\nlisten = 0.0.0.0:{port}\npsk = {PASSWORD}\nmode = {mode}\n"),
-        )
-        .unwrap();
-        let name = format!(
-            "spike-snell-v6-{}-{}",
+        let conf = std::env::temp_dir().join(format!(
+            "spike-snell-v6-{}-{mode}-{}.conf",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        );
-        let bin_host = bin.to_str().unwrap();
-        let conf_host = conf.to_str().unwrap();
-        let status = Command::new("docker")
-            .args([
-                "run",
-                "--rm",
-                "-d",
-                "--platform",
-                "linux/amd64",
-                "--network",
-                "host",
-                "--name",
-                &name,
-                "-v",
-                &format!("{bin_host}:/snell/snell-server:ro"),
-                "-v",
-                &format!("{conf_host}:/conf/snell.conf:ro"),
-                "docker.io/library/debian:bookworm-slim",
+        ));
+        std::fs::write(
+            &conf,
+            format!(
+                "[snell-server]\nlisten = 0.0.0.0:{SERVER_PORT}\npsk = {PASSWORD}\nmode = {mode}\n"
+            ),
+        )
+        .unwrap();
+        let service = DockerService::start(
+            DockerServiceSpec::new(
+                format!("snell-v6-{mode}"),
+                interop::reference_image("debian-snell-runtime").unwrap(),
+            )
+            .network(network)
+            .extra_host(ECHO_HOST, "host-gateway")
+            .publish(PublishedPort::tcp(SERVER_PORT))
+            .mount_read_only(&bin, "/snell/snell-server")
+            .mount_read_only(&conf, "/conf/snell.conf")
+            .command([
                 "/snell/snell-server",
                 "-l",
                 "info",
                 "-c",
                 "/conf/snell.conf",
-            ])
-            .status()
-            .expect("docker run snell-server");
-        assert!(status.success(), "docker run snell-server failed");
-        // Keep the conf file alive: the container reads its bind-mounted
-        // config at startup, and deleting the host inode makes it vanish.
+            ]),
+        )
+        .unwrap();
+        service
+            .wait_for_tcp(SERVER_PORT, Duration::from_secs(30))
+            .unwrap();
         Self {
-            container: name,
+            service: Some(service),
             conf,
         }
     }
 
-    async fn wait_ready(&self, port: u16) {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let start = std::time::Instant::now();
-        loop {
-            if TcpStream::connect(address).await.is_ok() {
-                return;
-            }
-            if start.elapsed() > Duration::from_secs(30) {
-                panic!(
-                    "snell-server on {address} not ready after {:?}",
-                    start.elapsed()
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    fn host_port(&self) -> u16 {
+        self.service
+            .as_ref()
+            .unwrap()
+            .host_port(PublishedPort::tcp(SERVER_PORT))
+            .unwrap()
     }
 }
 
 impl Drop for SnellServer {
     fn drop(&mut self) {
-        let _ = Command::new("docker")
-            .args(["rm", "-f", &self.container])
-            .status();
+        drop(self.service.take());
         let _ = std::fs::remove_file(&self.conf);
     }
 }
@@ -166,9 +157,18 @@ struct SpikeProcess {
 impl SpikeProcess {
     async fn start(server_port: u16, mode: &str, reuse: bool) -> Self {
         let http_port = reserve_tcp_port();
-        let socks_port = reserve_tcp_port();
-        let profile =
-            std::env::temp_dir().join(format!("spike-snell-v6-{}-{mode}.conf", std::process::id()));
+        let mut socks_port = reserve_tcp_port();
+        while socks_port == http_port {
+            socks_port = reserve_tcp_port();
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let profile = std::env::temp_dir().join(format!(
+            "spike-snell-v6-{}-{mode}-{nonce}.conf",
+            std::process::id()
+        ));
         let reuse_param = if reuse { ", reuse=true" } else { "" };
         std::fs::write(
             &profile,
@@ -179,9 +179,13 @@ impl SpikeProcess {
             ),
         )
         .unwrap();
-        let tag = "plain";
-        let log_path = std::env::temp_dir().join(format!(
-            "spike-snell-v6-{}-{mode}-{tag}.stderr.log",
+        let tag = if reuse { "reuse" } else { "plain" };
+        let log_dir = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join(format!(
+            "spike-snell-v6-{}-{mode}-{tag}-{nonce}.stdout.log",
             std::process::id()
         ));
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
@@ -289,8 +293,9 @@ async fn echo_round_trip(spike_http_port: u16, echo_port: u16) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker + network; run only in the dedicated Snell interop job"]
 async fn snell_v6_three_modes_interoperate() {
-    // Local echo server on the docker network alias used by CONNECT.
-    let echo = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    let network = DockerNetwork::start("snell-v6", false).unwrap();
+    // Bind on the host gateway so the reference server container can dial it.
+    let echo = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
         .await
         .unwrap();
     let echo_port = echo.local_addr().unwrap().port();
@@ -314,24 +319,19 @@ async fn snell_v6_three_modes_interoperate() {
     });
 
     for mode in ["default", "unshaped", "unsafe-raw"] {
-        let port = SERVER_PORT_BASE
-            + match mode {
-                "default" => 0,
-                "unshaped" => 1,
-                _ => 2,
-            };
-        let server = SnellServer::start(mode, port);
-        server.wait_ready(port).await;
-        let spike = SpikeProcess::start(port, mode, false).await;
+        let server = SnellServer::start(&network, mode);
+        let server_port = server.host_port();
+        let spike = SpikeProcess::start(server_port, mode, false).await;
         echo_round_trip(spike.http_port, echo_port).await;
         udp_round_trip(spike.socks_port).await;
         // reuse=true: two sequential TCP echoes share one session.
-        let spike_reuse = SpikeProcess::start(port, mode, true).await;
+        let spike_reuse = SpikeProcess::start(server_port, mode, true).await;
         echo_round_trip(spike_reuse.http_port, echo_port).await;
         echo_round_trip(spike_reuse.http_port, echo_port).await;
     }
 
     echo_task.abort();
+    network.stop().unwrap();
 }
 
 /// UDP datagram echo through spike's SOCKS5 UDP relay into snell v6.
@@ -339,7 +339,7 @@ async fn udp_round_trip(socks_port: u16) {
     use tokio::net::UdpSocket;
 
     // Local datagram echo.
-    let echo = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    let echo = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
         .await
         .unwrap();
     let echo_port = echo.local_addr().unwrap().port();
@@ -379,9 +379,10 @@ async fn udp_round_trip(socks_port: u16) {
     let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
         .unwrap();
-    // Relay expects datagrams addressed to the SOCKS5 session peer; we send to
-    // the echo target through the relay: 0,0,0, atyp(1), addr, port, payload.
-    let mut packet = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+    // Relay expects datagrams addressed to the SOCKS5 session peer; send the
+    // host-gateway domain through the relay: 0,0,0, atyp(3), name, port, payload.
+    let mut packet = vec![0x00, 0x00, 0x00, 0x03, ECHO_HOST.len() as u8];
+    packet.extend_from_slice(ECHO_HOST.as_bytes());
     packet.extend_from_slice(&echo_port.to_be_bytes());
     let payload: Vec<u8> = (0..1200).map(|i| (i % 251) as u8).collect();
     packet.extend_from_slice(&payload);
