@@ -233,33 +233,51 @@ function fanOutProbeResults(
 }
 
 /**
- * Resolve the probe row for a member. If the member is itself a group name
- * (Netflix → 🇸🇬 SG), use that group's selected leaf result, else the best
- * successful leaf result among its members.
+ * Resolve the probe row for a member through arbitrarily nested groups. Use
+ * each group's selected route first, then its best successful descendant.
  */
 function resolveMemberProbeResult(
 	member: string,
 	resultMap: Map<string, ProbeResult>,
 	groups: Group[],
 	probeResults: Record<string, ProbeResult[]>,
+	visited: ReadonlySet<string> = new Set(),
 ): ProbeResult | undefined {
 	const direct = resultMap.get(member);
 	if (direct) return direct;
 
-	const nested = groups.find((group) => group.name === member);
+	const nested = groups.find(
+		(group) => group.name.toLocaleLowerCase() === member.toLocaleLowerCase(),
+	);
 	if (!nested) return undefined;
+	const identity = nested.name.toLocaleLowerCase();
+	if (visited.has(identity)) return undefined;
+	const nextVisited = new Set(visited);
+	nextVisited.add(identity);
 
 	const nestedMap = new Map(
 		(probeResults[nested.name] ?? []).map((result) => [result.member, result]),
 	);
 	if (nested.selected) {
-		const selected = nestedMap.get(nested.selected);
+		const selected = resolveMemberProbeResult(
+			nested.selected,
+			nestedMap,
+			groups,
+			probeResults,
+			nextVisited,
+		);
 		if (selected) return selected;
 	}
 
 	let best: ProbeResult | undefined;
 	for (const name of nested.members) {
-		const result = nestedMap.get(name);
+		const result = resolveMemberProbeResult(
+			name,
+			nestedMap,
+			groups,
+			probeResults,
+			nextVisited,
+		);
 		if (!result) continue;
 		if (result.ok && result.latency_ms != null) {
 			if (

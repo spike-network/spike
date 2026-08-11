@@ -828,11 +828,15 @@ impl PolicyEngine {
             .members
             .iter()
             .filter_map(|member| {
-                state
-                    .health
-                    .get(&health_key(&group.name, member))
-                    .and_then(|health| health.last_probe.clone())
-                    .map(|snapshot| (member.clone(), snapshot))
+                resolve_member_probe_snapshot(
+                    &self.table,
+                    &state,
+                    group,
+                    member,
+                    &mut HashSet::new(),
+                    0,
+                )
+                .map(|snapshot| (member.clone(), snapshot))
             })
             .collect()
     }
@@ -4236,6 +4240,117 @@ fn health_key(group: &str, member: &str) -> String {
     format!("{group}\\0{member}")
 }
 
+fn resolve_member_probe_snapshot(
+    table: &PolicyTable,
+    state: &GroupRuntimeState,
+    group: &GroupDef,
+    member: &str,
+    visited: &mut HashSet<String>,
+    depth: u8,
+) -> Option<GroupProbeSnapshot> {
+    if let Some(snapshot) = state
+        .health
+        .get(&health_key(&group.name, member))
+        .and_then(|health| health.last_probe.clone())
+    {
+        return Some(snapshot);
+    }
+    if depth >= MAX_POLICY_CHAIN_HOPS {
+        return None;
+    }
+
+    let nested = table.find_group(member)?;
+    let identity = policy_identity_key(&nested.name);
+    if !visited.insert(identity.clone()) {
+        return None;
+    }
+
+    if let Some(selected) = current_probe_choice(nested, state)
+        && let Some(snapshot) = resolve_member_probe_snapshot(
+            table,
+            state,
+            nested,
+            &selected,
+            visited,
+            depth.saturating_add(1),
+        )
+    {
+        visited.remove(&identity);
+        return Some(snapshot);
+    }
+
+    let mut best = None;
+    for candidate in nested.members.iter().chain(nested.default_member.iter()) {
+        let Some(snapshot) = resolve_member_probe_snapshot(
+            table,
+            state,
+            nested,
+            candidate,
+            visited,
+            depth.saturating_add(1),
+        ) else {
+            continue;
+        };
+        if probe_snapshot_is_better(best.as_ref(), &snapshot) {
+            best = Some(snapshot);
+        }
+    }
+    visited.remove(&identity);
+    best
+}
+
+fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<String> {
+    if let Some(selected) = state.selected.get(&group.name) {
+        return Some(selected.clone());
+    }
+    match group.kind {
+        GroupKind::Select | GroupKind::Other => group
+            .default_member
+            .clone()
+            .or_else(|| group.members.first().cloned()),
+        GroupKind::Fallback => group
+            .members
+            .iter()
+            .find(|member| {
+                state
+                    .health
+                    .get(&health_key(&group.name, member))
+                    .is_none_or(|health| health.alive)
+            })
+            .cloned()
+            .or_else(|| group.members.first().cloned())
+            .or_else(|| group.default_member.clone()),
+        GroupKind::UrlTest => url_test_order(group, state)
+            .into_iter()
+            .next()
+            .or_else(|| group.default_member.clone()),
+        GroupKind::Smart => state
+            .smart_last_selected
+            .get(&group.name)
+            .cloned()
+            .or_else(|| group.members.first().cloned())
+            .or_else(|| group.default_member.clone()),
+        GroupKind::LoadBalance => None,
+    }
+}
+
+fn probe_snapshot_is_better(
+    current: Option<&GroupProbeSnapshot>,
+    candidate: &GroupProbeSnapshot,
+) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    match (current.ok, candidate.ok) {
+        (false, true) => true,
+        (true, false) => false,
+        (true, true) => {
+            candidate.latency_ms.unwrap_or(u64::MAX) < current.latency_ms.unwrap_or(u64::MAX)
+        }
+        (false, false) => candidate.checked_at_unix_ms > current.checked_at_unix_ms,
+    }
+}
+
 fn migrate_group_choice(
     previous_choices: &HashMap<String, String>,
     choices: &mut HashMap<String, String>,
@@ -4630,6 +4745,50 @@ mod tests {
             Some(42)
         );
         assert!(!state.health.contains_key(&health_key("Auto", "Remove")));
+    }
+
+    #[tokio::test]
+    async fn nested_group_probe_snapshot_resolves_through_multiple_groups() {
+        let engine = engine_from_profile(
+            "[Proxy]\n\
+             LeafA = direct\n\
+             LeafB = direct\n\
+             [Proxy Group]\n\
+             Bottom = select, LeafA, LeafB\n\
+             Middle = select, Bottom\n\
+             Top = select, Middle\n",
+        );
+        let top = engine.table().find_group("Top").unwrap().clone();
+        engine
+            .record_probe_snapshot(
+                &top,
+                "LeafA",
+                GroupProbeSnapshot {
+                    ok: true,
+                    latency_ms: Some(17),
+                    checked_at_unix_ms: 456,
+                },
+            )
+            .await;
+
+        let top_snapshots = engine.group_probe_snapshots(&top).await;
+        assert_eq!(
+            top_snapshots.get("Middle"),
+            Some(&GroupProbeSnapshot {
+                ok: true,
+                latency_ms: Some(17),
+                checked_at_unix_ms: 456,
+            })
+        );
+        let middle = engine.table().find_group("Middle").unwrap();
+        assert_eq!(
+            engine
+                .group_probe_snapshots(middle)
+                .await
+                .get("Bottom")
+                .and_then(|snapshot| snapshot.latency_ms),
+            Some(17)
+        );
     }
 
     #[test]
