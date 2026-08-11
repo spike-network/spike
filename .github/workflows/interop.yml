@@ -554,11 +554,12 @@ jobs:
           retention-days: 7
 
   trojan:
-    name: Trojan TLS/UDP/WebSocket
+    name: Trojan TLS/UDP/WebSocket/concurrency/idle/recovery
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
+      SPIKE_INTEROP_TROJAN_IDLE_SECONDS: "30"
       SPIKE_INTEROP_LOG_DIR: target/interop-logs/trojan
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-trojan
 

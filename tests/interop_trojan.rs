@@ -16,6 +16,8 @@ const TROJAN_HOST: &str = "trojan.test";
 const HOST_ECHO_NAME: &str = "host.test";
 const PASSWORD: &str = "interop-password";
 const WRONG_PASSWORD: &str = "wrong-password";
+const CONCURRENT_TCP_STREAMS: usize = 16;
+const CONCURRENT_UDP_STREAMS: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 enum Transport {
@@ -53,12 +55,50 @@ impl SpikeProcess {
         skip_cert_verify: bool,
         transport: Transport,
     ) -> Self {
+        Self::start_configured(
+            "127.0.0.1",
+            server_port,
+            password,
+            skip_cert_verify,
+            transport,
+            None,
+        )
+        .await
+    }
+
+    async fn start_chained(underlying_port: u16) -> Self {
+        Self::start_configured(
+            TROJAN_HOST,
+            443,
+            PASSWORD,
+            true,
+            Transport::Tls,
+            Some(underlying_port),
+        )
+        .await
+    }
+
+    async fn start_configured(
+        server_host: &str,
+        server_port: u16,
+        password: &str,
+        skip_cert_verify: bool,
+        transport: Transport,
+        underlying_port: Option<u16>,
+    ) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
-        let profile = write_profile(server_port, password, skip_cert_verify, transport);
+        let profile = write_profile(
+            server_host,
+            server_port,
+            password,
+            skip_cert_verify,
+            transport,
+            underlying_port,
+        );
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -169,17 +209,30 @@ async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
         fixture("trojan-go-websocket.json"),
         &fixture,
     );
+    let underlying = DockerService::start(
+        DockerServiceSpec::new(
+            "trojan-underlying",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(8080))
+        .command(["-L", "http://:8080"]),
+    )
+    .unwrap();
     plain.wait_for_tcp(443, Duration::from_secs(20)).unwrap();
     websocket
         .wait_for_tcp(443, Duration::from_secs(20))
+        .unwrap();
+    underlying
+        .wait_for_tcp(8080, Duration::from_secs(20))
         .unwrap();
 
     let udp_echo = UdpEcho::start().await;
     for (transport, service) in [(Transport::Tls, &plain), (Transport::WebSocket, &websocket)] {
         let server_port = service.host_port(PublishedPort::tcp(443)).unwrap();
         let spike = SpikeProcess::start(server_port, PASSWORD, true, transport).await;
-        assert_tcp_round_trip(spike.http_port, transport).await;
-        assert_udp_round_trip(spike.socks_port, udp_echo.port, transport).await;
+        assert_tcp_round_trip(spike.http_port, transport.label()).await;
+        assert_udp_round_trip(spike.socks_port, udp_echo.port, transport.label()).await;
     }
 
     let plain_port = plain.host_port(PublishedPort::tcp(443)).unwrap();
@@ -191,6 +244,59 @@ async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
     let verified = SpikeProcess::start(plain_port, PASSWORD, false, Transport::Tls).await;
     assert_connect_status(verified.http_port, 502, "untrusted certificate").await;
     drop(verified);
+
+    let underlying_port = underlying.host_port(PublishedPort::tcp(8080)).unwrap();
+    let resilient = SpikeProcess::start_chained(underlying_port).await;
+    let mut tcp_tasks = tokio::task::JoinSet::new();
+    for index in 0..CONCURRENT_TCP_STREAMS {
+        let spike_port = resilient.http_port;
+        tcp_tasks.spawn(async move {
+            let tunnel =
+                open_tcp_tunnel(spike_port, &format!("concurrent Trojan TCP {index}")).await;
+            (index, tunnel)
+        });
+    }
+    let mut concurrent_tunnels = Vec::with_capacity(CONCURRENT_TCP_STREAMS);
+    while let Some(result) = tcp_tasks.join_next().await {
+        concurrent_tunnels.push(result.unwrap());
+    }
+    concurrent_tunnels.sort_by_key(|(index, _)| *index);
+
+    let mut udp_tasks = tokio::task::JoinSet::new();
+    for index in 0..CONCURRENT_UDP_STREAMS {
+        let socks_port = resilient.socks_port;
+        let echo_port = udp_echo.port;
+        udp_tasks.spawn(async move {
+            assert_udp_round_trip(
+                socks_port,
+                echo_port,
+                &format!("concurrent Trojan UDP {index}"),
+            )
+            .await;
+        });
+    }
+    while let Some(result) = udp_tasks.join_next().await {
+        result.unwrap();
+    }
+
+    let ((_, long_lived), remaining_tunnels) = concurrent_tunnels.split_first_mut().unwrap();
+    assert_tcp_keepalive_round_trip(long_lived, "long-lived Trojan before idle").await;
+    for (index, tunnel) in remaining_tunnels {
+        assert_tcp_tunnel_round_trip(tunnel, &format!("concurrent Trojan TCP {index}")).await;
+    }
+    tokio::time::sleep(long_lived_idle()).await;
+    assert_tcp_tunnel_round_trip(long_lived, "long-lived Trojan after idle").await;
+
+    restart_service(&plain);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_tcp_round_trip(resilient.http_port, "Trojan after server restart").await;
+    assert_udp_round_trip(
+        resilient.socks_port,
+        udp_echo.port,
+        "Trojan UDP after server restart",
+    )
+    .await;
+    drop(resilient);
     drop(udp_echo);
 
     let plain_log = std::fs::read_to_string(plain.stop().unwrap()).unwrap();
@@ -202,6 +308,11 @@ async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
     assert!(
         websocket_log.contains("p4gefau1t/trojan-go:v0.10.6@sha256:"),
         "{websocket_log}"
+    );
+    let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
+    assert!(
+        underlying_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{underlying_log}"
     );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert!(origin_log.contains("GET / HTTP/1.1"), "{origin_log}");
@@ -235,11 +346,34 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
+fn long_lived_idle() -> Duration {
+    std::env::var("SPIKE_INTEROP_TROJAN_IDLE_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(1))
+}
+
+fn restart_service(service: &DockerService) {
+    let output = Command::new("docker")
+        .args(["restart", service.container_id()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "docker restart failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn write_profile(
+    server_host: &str,
     server_port: u16,
     password: &str,
     skip_cert_verify: bool,
     transport: Transport,
+    underlying_port: Option<u16>,
 ) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-trojan-{}-{}-{}.conf",
@@ -250,13 +384,19 @@ fn write_profile(
             .unwrap()
             .as_nanos()
     ));
+    let underlay = underlying_port.map_or_else(String::new, |port| {
+        format!("Underlay = http, 127.0.0.1, {port}\n")
+    });
+    let underlying =
+        underlying_port.map_or_else(String::new, |_| ", underlying-proxy=Underlay".to_string());
     std::fs::write(
         &path,
         format!(
             "[General]\n\
              loglevel = error\n\
              [Proxy]\n\
-             Reference = trojan, 127.0.0.1, {server_port}, password={password}, sni={TROJAN_HOST}, skip-cert-verify={skip_cert_verify}{}\n\
+             {underlay}\
+             Reference = trojan, {server_host}, {server_port}, password={password}, sni={TROJAN_HOST}, skip-cert-verify={skip_cert_verify}{}{underlying}\n\
              [Rule]\n\
              FINAL,Reference\n",
             transport.profile_options()
@@ -266,9 +406,18 @@ fn write_profile(
     path
 }
 
-async fn assert_tcp_round_trip(spike_port: u16, transport: Transport) {
-    let (mut stream, head) = connect_response(spike_port).await;
-    assert_status(&head, 200, transport.label());
+async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
+    let mut stream = open_tcp_tunnel(spike_port, case).await;
+    assert_tcp_tunnel_round_trip(&mut stream, case).await;
+}
+
+async fn open_tcp_tunnel(spike_port: u16, case: &str) -> TcpStream {
+    let (stream, head) = connect_response(spike_port).await;
+    assert_status(&head, 200, case);
+    stream
+}
+
+async fn assert_tcp_tunnel_round_trip(stream: &mut TcpStream, case: &str) {
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
         .await
@@ -276,15 +425,43 @@ async fn assert_tcp_round_trip(spike_port: u16, transport: Transport) {
     let mut response = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
         .await
-        .unwrap_or_else(|_| panic!("{} origin response timed out", transport.label()))
+        .unwrap_or_else(|_| panic!("{case}: origin response timed out"))
         .unwrap();
     assert!(
         response.starts_with(b"HTTP/1.1 200 OK\r\n")
             && response
                 .windows(b"spike-interop\n".len())
                 .any(|window| window == b"spike-interop\n"),
-        "{}: {}",
-        transport.label(),
+        "{case}: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+async fn assert_tcp_keepalive_round_trip(stream: &mut TcpStream, case: &str) {
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut chunk = [0_u8; 4096];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "{case}: origin closed before the response body");
+            response.extend_from_slice(&chunk[..read]);
+            if response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case}: origin response timed out"));
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "{case}: {}",
         String::from_utf8_lossy(&response)
     );
 }
@@ -365,23 +542,23 @@ fn assert_status(head: &[u8], expected: u16, case: &str) {
     assert_eq!(status, Some(expected), "{case}: {head}");
 }
 
-async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, transport: Transport) {
+async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
     let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
     control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
     let mut greeting = [0u8; 2];
     control.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [0x05, 0x00], "{} greeting", transport.label());
+    assert_eq!(greeting, [0x05, 0x00], "{case}: greeting");
 
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let client_port = client.local_addr().unwrap().port();
     let mut associate = vec![0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1];
     associate.extend_from_slice(&client_port.to_be_bytes());
     control.write_all(&associate).await.unwrap();
-    let relay_port = read_socks5_reply_port(&mut control, transport.label()).await;
+    let relay_port = read_socks5_reply_port(&mut control, case).await;
 
-    let payload = format!("spike-trojan-udp-{}", transport.label()).into_bytes();
+    let payload = format!("spike-trojan-udp-{case}").into_bytes();
     let mut packet = vec![0x00, 0x00, 0x00, 0x03, HOST_ECHO_NAME.len() as u8];
     packet.extend_from_slice(HOST_ECHO_NAME.as_bytes());
     packet.extend_from_slice(&echo_port.to_be_bytes());
@@ -394,14 +571,13 @@ async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, transport: Trans
     let mut response = vec![0u8; 65_535];
     let len = tokio::time::timeout(Duration::from_secs(10), client.recv(&mut response))
         .await
-        .unwrap_or_else(|_| panic!("{} UDP response timed out", transport.label()))
+        .unwrap_or_else(|_| panic!("{case}: UDP response timed out"))
         .unwrap();
     response.truncate(len);
     assert_eq!(
         socks5_udp_payload(&response),
         payload,
-        "{} UDP payload",
-        transport.label()
+        "{case}: UDP payload"
     );
 }
 
