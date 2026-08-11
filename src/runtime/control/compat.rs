@@ -265,7 +265,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("trust-tunnel", CapabilityStatus::Partial),
     registered("ssh", CapabilityStatus::Partial),
     registered("wireguard", CapabilityStatus::Partial),
-    registered("tailscale", CapabilityStatus::ParseOnly),
+    registered("tailscale", CapabilityStatus::Partial),
     registered("direct", CapabilityStatus::Active),
     registered("external", CapabilityStatus::ParseOnly),
 ];
@@ -672,6 +672,7 @@ fn scan_proxy_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry, profil
     let base = proxy_type_classification(&type_name);
     let mut type_was_reported = false;
     let runtime_result = if parsed.type_name.eq_ignore_ascii_case("wireguard")
+        || parsed.type_name.eq_ignore_ascii_case("tailscale")
         || parsed.params.iter().any(|(parameter, _)| {
             parameter.eq_ignore_ascii_case("client-cert")
                 || parameter.eq_ignore_ascii_case("private-key")
@@ -919,6 +920,10 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             CapabilityStatus::Partial,
             "WireGuard sections configure the userspace TCP/UDP policy runtime",
         ),
+        "tailscale" => classified(
+            CapabilityStatus::Partial,
+            "Tailscale sections configure an isolated official userspace daemon for TCP/UDP policies",
+        ),
         "url rewrite" | "header rewrite" | "body rewrite" | "map local" | "mitm" | "panel"
         | "ssid setting" | "replica" => classified(
             CapabilityStatus::ParseOnly,
@@ -1156,11 +1161,11 @@ fn proxy_type_classification(name: &str) -> Classification {
         ),
         "http" | "https" | "socks5" | "socks5-tls" | "ss" | "trojan" | "snell" | "anytls"
         | "hysteria2" | "tuic" | "tuic-v5" | "vmess" | "h2-connect" | "trust-tunnel" | "ssh"
-        | "wireguard" => classified(
+        | "wireguard" | "tailscale" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
         ),
-        "tailscale" | "external" => classified(
+        "external" => classified(
             CapabilityStatus::ParseOnly,
             "proxy schema is accepted but no runtime dialer exists",
         ),
@@ -1246,6 +1251,10 @@ fn proxy_parameter_classification(
         "section-name" if proxy_type == "wireguard" => classified(
             CapabilityStatus::Active,
             "selects the [WireGuard name] section used by the userspace tunnel",
+        ),
+        "section-name" if proxy_type == "tailscale" => classified(
+            CapabilityStatus::Active,
+            "selects the [Tailscale name] section used by the isolated userspace daemon",
         ),
         "underlying-proxy" if proxy_type == "direct" || value.trim().is_empty() => classified(
             CapabilityStatus::Unsupported,

@@ -226,7 +226,7 @@ pub fn classify_section(name: &str) -> SectionKind {
         "proxy" | "proxy group" | "host" | "script" | "panel" | "keystore" => SectionKind::Named,
         "rule" | "url rewrite" | "header rewrite" | "body rewrite" | "map local"
         | "ssid setting" | "ruleset" => SectionKind::Ordered,
-        "wireguard" => SectionKind::KeyValue,
+        "wireguard" | "tailscale" => SectionKind::KeyValue,
         _ => SectionKind::Unknown,
     }
 }
@@ -250,6 +250,7 @@ pub fn normalize_section_name(name: &str) -> String {
         "script" => "Script".into(),
         "keystore" => "Keystore".into(),
         "wireguard" => "WireGuard".into(),
+        "tailscale" => "Tailscale".into(),
         "ruleset" => "Ruleset".into(),
         _ => name.trim().to_string(),
     }

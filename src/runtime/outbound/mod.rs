@@ -17,6 +17,7 @@ pub(crate) mod snell;
 pub mod snellv6;
 pub(crate) mod ss;
 pub(crate) mod ssh;
+pub(crate) mod tailscale;
 pub(crate) mod trojan;
 pub(crate) mod tuic;
 pub(crate) mod vmess;
@@ -527,6 +528,7 @@ pub enum Outbound {
     },
     Ssh(ssh::SshConfig),
     WireGuard(Arc<wireguard::WireGuardConfig>),
+    Tailscale(Arc<tailscale::TailscaleConfig>),
 }
 
 impl Outbound {
@@ -550,6 +552,7 @@ impl Outbound {
             Self::H2Connect { .. } => "h2-connect",
             Self::Ssh(_) => "ssh",
             Self::WireGuard(_) => "wireguard",
+            Self::Tailscale(_) => "tailscale",
         }
     }
 
@@ -567,7 +570,7 @@ impl Outbound {
             | Outbound::Vmess { server, port, .. }
             | Outbound::H2Connect { server, port, .. } => Some((server.as_str(), *port)),
             Outbound::Ssh(config) => Some((config.server.as_str(), config.port)),
-            Outbound::WireGuard(_) => None,
+            Outbound::WireGuard(_) | Outbound::Tailscale(_) => None,
             Outbound::Hysteria2 { .. }
             | Outbound::Tuic { .. }
             | Outbound::Direct
@@ -585,7 +588,7 @@ impl Outbound {
         match self {
             Self::Direct => true,
             Self::Reject | Self::Http { .. } | Self::H2Connect { .. } | Self::Ssh(_) => false,
-            Self::WireGuard(_) => true,
+            Self::WireGuard(_) | Self::Tailscale(_) => true,
             Self::Socks5 { udp_relay, .. } => *udp_relay,
             Self::Shadowsocks {
                 udp_relay, plugin, ..
@@ -775,6 +778,9 @@ pub async fn dial_with_transport(
         }
         Outbound::WireGuard(_) => {
             bail!("WireGuard requires a policy-engine scoped userspace network session")
+        }
+        Outbound::Tailscale(_) => {
+            bail!("Tailscale requires a policy-engine scoped userspace network session")
         }
         Outbound::Shadowsocks {
             server,
@@ -1304,7 +1310,7 @@ fn proxy_authority(host: &str, port: u16) -> String {
     }
 }
 
-async fn socks5_handshake<S>(
+pub(crate) async fn socks5_handshake<S>(
     stream: &mut S,
     username: Option<&str>,
     password: Option<&str>,
@@ -1349,7 +1355,7 @@ where
     }
 }
 
-async fn socks5_connect<S>(stream: &mut S, host: &str, port: u16) -> Result<()>
+pub(crate) async fn socks5_connect<S>(stream: &mut S, host: &str, port: u16) -> Result<()>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {

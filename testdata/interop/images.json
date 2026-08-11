@@ -31,6 +31,16 @@
             "platform": "linux/amd64",
             "reference": "lscr.io/linuxserver/wireguard:1.0.20260223-r0-ls120@sha256:917277d4b3f490d96120c56279c3fd2bdd1f8081e631921bb7c3fec02d3a0d1b"
         },
+        "tailscale": {
+            "version": "v1.98.8",
+            "platform": "linux/amd64",
+            "reference": "docker.io/tailscale/tailscale:v1.98.8@sha256:2f4584ddb5b8254868f1e2874efa11e7ef1fc554a824ff36e0ab538382e42a8e"
+        },
+        "headscale": {
+            "version": "0.28.0",
+            "platform": "linux/amd64",
+            "reference": "docker.io/headscale/headscale:0.28.0@sha256:f66e9e3dfb3e795f1bf6ea28b0b7eddc1f803e54342fc089af0880b374503cae"
+        },
         "shadowsocks-libev": {
             "version": "v3.3.5",
             "platform": "linux/amd64",

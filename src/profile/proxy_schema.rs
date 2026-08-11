@@ -518,6 +518,10 @@ pub fn validate_proxies(
         .sections_named("WireGuard")
         .filter_map(|s| s.arg.clone())
         .collect();
+    let tailscale_sections: BTreeSet<String> = profile
+        .sections_named("Tailscale")
+        .filter_map(|s| s.arg.clone())
+        .collect();
 
     for section in profile.sections_named("Proxy") {
         for entry in &section.entries {
@@ -535,6 +539,7 @@ pub fn validate_proxies(
                         *line,
                         file,
                         &wg_sections,
+                        &tailscale_sections,
                         unknown_type_as_error,
                         schema_errors_as_error,
                         &mut diags,
@@ -567,6 +572,7 @@ fn validate_one_proxy(
     line: usize,
     file: &Option<PathBuf>,
     wg_sections: &BTreeSet<String>,
+    tailscale_sections: &BTreeSet<String>,
     unknown_type_as_error: bool,
     schema_errors_as_error: bool,
     diags: &mut Vec<Diagnostic>,
@@ -810,6 +816,23 @@ fn validate_one_proxy(
         diags.push(Diagnostic {
             severity: Severity::Error,
             message: format!("proxy `{name}` references missing [WireGuard {sec}]"),
+            line: Some(line),
+            file: file.clone(),
+            section: Some("Proxy".into()),
+        });
+    }
+
+    if schema.name == "tailscale"
+        && let Some(sec) = parsed
+            .params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("section-name"))
+            .map(|(_, v)| v.as_str())
+        && !tailscale_sections.contains(sec)
+    {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!("proxy `{name}` references missing [Tailscale {sec}]"),
             line: Some(line),
             file: file.clone(),
             section: Some("Proxy".into()),

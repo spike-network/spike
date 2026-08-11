@@ -1646,6 +1646,17 @@ fn outbound_from_parsed(
                 crate::runtime::outbound::wireguard::config_from_profile(profile, &section_name)?,
             ))
         }
+        "tailscale" => {
+            let section_name = param_str(p, "section-name")
+                .filter(|value| !value.is_empty())
+                .context("tailscale missing section-name")?;
+            let profile = profile.context(
+                "tailscale runtime construction requires its referenced profile section",
+            )?;
+            Ok(Outbound::Tailscale(
+                crate::runtime::outbound::tailscale::config_from_profile(profile, &section_name)?,
+            ))
+        }
         other => bail!("runtime does not support proxy type `{other}` yet"),
     }
 }

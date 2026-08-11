@@ -698,6 +698,7 @@ pub struct PolicyEngine {
     group_dependents: HashMap<String, Vec<String>>,
     underlying_dependents: HashMap<String, Vec<String>>,
     dial_opts: outbound::DialOptions,
+    directories: crate::runtime::RuntimeDirectories,
     metrics: Arc<RuntimeMetrics>,
     /// Optional live connection table for Surge-style mismatch kills on select.
     connection_log: StdMutex<Option<Arc<ConnectionLog>>>,
@@ -717,6 +718,20 @@ impl PolicyEngine {
         dial_opts: outbound::DialOptions,
         metrics: Arc<RuntimeMetrics>,
     ) -> Arc<Self> {
+        Self::with_runtime_context(
+            table,
+            dial_opts,
+            metrics,
+            crate::runtime::RuntimeDirectories::default(),
+        )
+    }
+
+    pub(crate) fn with_runtime_context(
+        table: PolicyTable,
+        dial_opts: outbound::DialOptions,
+        metrics: Arc<RuntimeMetrics>,
+        directories: crate::runtime::RuntimeDirectories,
+    ) -> Arc<Self> {
         let PolicyGenerationIndex {
             generations: policy_generations,
             group_dependents,
@@ -732,6 +747,7 @@ impl PolicyEngine {
             group_dependents,
             underlying_dependents,
             dial_opts,
+            directories,
             metrics,
             connection_log: StdMutex::new(None),
         })
@@ -750,6 +766,10 @@ impl PolicyEngine {
 
     pub(crate) fn dial_options(&self) -> outbound::DialOptions {
         self.dial_opts
+    }
+
+    pub(crate) fn runtime_directories(&self) -> &crate::runtime::RuntimeDirectories {
+        &self.directories
     }
 
     fn bump_policy_generation(&self, group: &str) {
@@ -838,6 +858,7 @@ impl PolicyEngine {
         crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
         crate::runtime::outbound::wireguard::clear_session_scopes(&format!("{:p}:", self));
+        crate::runtime::outbound::tailscale::clear_session_scopes(&format!("{:p}:", self));
         Ok((group, member))
     }
 
@@ -2314,6 +2335,59 @@ impl PolicyEngine {
                 Err(error) => Err(error),
             };
             return finish_outbound_route(result, policy, route_chain);
+        }
+        if let Outbound::Tailscale(config) = &leaf.outbound {
+            if leaf.shadow_tls.is_some() {
+                bail!("Tailscale policy `{policy}` cannot use ShadowTLS");
+            }
+            let underlying = leaf
+                .underlying
+                .as_deref()
+                .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
+                .map(str::to_string);
+            let scope = format!(
+                "{:p}:{policy}:{}",
+                Arc::as_ptr(self),
+                underlying.as_deref().unwrap_or("DIRECT")
+            );
+            let underlying_dial = underlying.map(|underlying| {
+                let engine = Arc::clone(self);
+                let chain = chain.clone();
+                let probe_resolver = dial_context.probe_resolver.clone();
+                Arc::new(move |host: String, port: u16| {
+                    let engine = Arc::clone(&engine);
+                    let underlying = underlying.clone();
+                    let chain = chain.clone();
+                    let probe_resolver = probe_resolver.clone();
+                    Box::pin(async move {
+                        engine
+                            .dial_chained(&underlying, &host, port, chain, probe_resolver)
+                            .await
+                    })
+                        as std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<Output = Result<AnyStream>>
+                                    + Send
+                                    + 'static,
+                            >,
+                        >
+                }) as crate::runtime::outbound::tailscale::UnderlyingDial
+            });
+            let route_chain = chain.clone();
+            return finish_outbound_route(
+                crate::runtime::outbound::tailscale::dial_reused(
+                    scope,
+                    Arc::clone(config),
+                    &self.directories,
+                    target_host,
+                    target_port,
+                    self.dial_opts,
+                    underlying_dial,
+                )
+                .await,
+                policy,
+                route_chain,
+            );
         }
         if let Outbound::AnyTls {
             server,

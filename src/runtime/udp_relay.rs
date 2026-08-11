@@ -1765,7 +1765,59 @@ async fn open_leaf_datagram(
         None
     };
 
-    let prepared = if wireguard_session.is_some() {
+    let tailscale_session = if let Outbound::Tailscale(config) = &leaf.outbound {
+        if leaf.shadow_tls.is_some() {
+            bail!("Tailscale policy `{leaf_name}` cannot use ShadowTLS");
+        }
+        let underlying = leaf
+            .underlying
+            .as_deref()
+            .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
+            .map(str::to_string);
+        let scope = format!(
+            "{:p}:{leaf_name}:{}",
+            Arc::as_ptr(engine),
+            underlying.as_deref().unwrap_or("DIRECT")
+        );
+        let underlying_dial = underlying.map(|underlying| {
+            let engine = Arc::clone(engine);
+            let chain = chain.clone();
+            let probe_resolver = resolvers.probe.clone();
+            Arc::new(move |host: String, port: u16| {
+                let engine = Arc::clone(&engine);
+                let underlying = underlying.clone();
+                let chain = chain.clone();
+                let probe_resolver = probe_resolver.clone();
+                Box::pin(async move {
+                    engine
+                        .dial_chained(&underlying, &host, port, chain, probe_resolver)
+                        .await
+                })
+                    as std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = Result<crate::runtime::stream::AnyStream>,
+                                > + Send
+                                + 'static,
+                        >,
+                    >
+            }) as crate::runtime::outbound::tailscale::UnderlyingDial
+        });
+        Some(
+            crate::runtime::outbound::tailscale::session_reused(
+                scope,
+                Arc::clone(config),
+                engine.runtime_directories(),
+                dial_options,
+                underlying_dial,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let prepared = if wireguard_session.is_some() || tailscale_session.is_some() {
         PreparedUnderlying::None
     } else if let Some(underlying) = leaf.underlying.as_deref() {
         if let Some(cycle_start) = chain
@@ -1964,6 +2016,7 @@ async fn open_leaf_datagram(
         opts: dial_options,
         resolver: resolvers.target,
         wireguard_session,
+        tailscale_session,
     };
     let task = tokio::spawn(async move {
         let result = run_outbound_session(session, UdpReplySink::Channel(reply_tx), rx).await;
@@ -1995,6 +2048,7 @@ struct PreparedOutboundSession {
     opts: DialOptions,
     resolver: Option<Arc<DnsResolver>>,
     wireguard_session: Option<Arc<crate::runtime::outbound::wireguard::WireGuardSession>>,
+    tailscale_session: Option<Arc<crate::runtime::outbound::tailscale::TailscaleSession>>,
 }
 
 async fn run_outbound_session(
@@ -2011,6 +2065,7 @@ async fn run_outbound_session(
         opts,
         resolver,
         wireguard_session,
+        tailscale_session,
     } = session;
     match outbound {
         Outbound::Direct => match underlying {
@@ -2429,6 +2484,41 @@ async fn run_outbound_session(
                     }
                 }
             }
+        }
+        Outbound::Tailscale(_) => {
+            let session = tailscale_session
+                .context("Tailscale UDP session was not prepared by the policy engine")?;
+            let _lease = session.lease();
+            match underlying {
+                PreparedUnderlying::None => {}
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::Stream(_)
+                | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("Tailscale received an unexpected prepared underlying transport")
+                }
+            }
+            let address = session.socks_address();
+            session_socks5(
+                reply_sink,
+                &address.ip().to_string(),
+                address.port(),
+                None,
+                None,
+                false,
+                None,
+                false,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                None,
+                None,
+                opts,
+                rx,
+                idle_timeout,
+            )
+            .await
         }
         other => bail!(
             "udp relay not implemented for {:?}",
@@ -2949,7 +3039,7 @@ async fn session_ss_over_policy(
 }
 
 #[allow(clippy::too_many_arguments)] // per-destination session params
-async fn session_socks5(
+pub(crate) async fn session_socks5(
     reply_sink: UdpReplySink,
     server: &str,
     sport: u16,
@@ -3039,7 +3129,6 @@ async fn session_socks5(
     } else {
         bnd_host
     };
-
     if let Some(datagram) = datagram {
         return session_socks5_over_policy(
             reply_sink,

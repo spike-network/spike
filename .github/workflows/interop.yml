@@ -277,6 +277,62 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  tailscale:
+    name: Tailscale TCP/UDP/MagicDNS/auth/restart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SPIKE_INTEROP_ALLOW_PULL: "1"
+      SPIKE_INTEROP_LOG_DIR: target/interop-logs/tailscale
+      SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-tailscale
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js for the embedded web dashboard
+        uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
+        with:
+          node-version: 26
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Validate Tailscale suite without Docker startup
+        run: cargo test --features interop-tailscale --test interop_tailscale
+
+      - name: Run Tailscale and Headscale reference suite
+        run: >-
+          cargo test --features interop-tailscale --test interop_tailscale
+          tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate
+          -- --ignored --exact --nocapture
+
+      - name: Remove leaked interop resources
+        if: always()
+        shell: bash
+        run: |
+          containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${containers}" ]]; then
+            docker rm --force ${containers}
+          fi
+
+          networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${networks}" ]]; then
+            docker network rm ${networks}
+          fi
+
+      - name: Upload Tailscale service logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: interop-tailscale-logs
+          path: target/interop-logs/tailscale
+          if-no-files-found: warn
+          retention-days: 7
+
   snell:
     name: Snell v1-v5 TCP/UDP/QPM/chain/udp-port/obfs/auth
     runs-on: ubuntu-24.04

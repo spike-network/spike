@@ -1,0 +1,1481 @@
+//! Application-scoped Tailscale policy backed by the official userspace daemon.
+//!
+//! Spike owns a private `tailscaled --tun=userspace-networking` instance for
+//! each policy configuration and sends TCP/UDP through its loopback SOCKS5
+//! listener. This keeps the policy out of the host routing table while using
+//! Tailscale's official control, WireGuard, DERP, route and MagicDNS stacks.
+
+use crate::profile::{Entry, Profile};
+use crate::runtime::RuntimeDirectories;
+use crate::runtime::directories::ensure_private_directory;
+use crate::runtime::stream::AnyStream;
+use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, ChildStderr, Command};
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
+const DEFAULT_MTU: u16 = 1280;
+const MIN_MTU: u16 = 576;
+const MAX_MTU: u16 = 1420;
+const MAX_POOLED_SESSIONS: usize = 64;
+const INITIALIZATION_ALLOWANCE: Duration = Duration::from_secs(10);
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const POLICY_PROXY_HEADER_LIMIT: usize = 16 * 1024;
+
+pub(crate) type UnderlyingDial = Arc<
+    dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = Result<AnyStream>> + Send + 'static>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct TailscaleConfig {
+    section_name: String,
+    auth_key: Option<String>,
+    interactive_login: bool,
+    control_url: String,
+    hostname: Option<String>,
+    derp_only: bool,
+    auto_add_magic_dns_rule: bool,
+    exit_node: ExitNodeSelector,
+    idle_keepalive: Option<Duration>,
+    prefer_ipv6: bool,
+    dns_servers: Vec<SocketAddr>,
+    mtu: u16,
+    identity_digest: [u8; 32],
+    config_digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExitNodeSelector {
+    None,
+    Auto,
+    Explicit(String),
+}
+
+impl fmt::Debug for TailscaleConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TailscaleConfig")
+            .field("section_name", &self.section_name)
+            .field("auth_key", &self.auth_key.as_ref().map(|_| "<redacted>"))
+            .field("interactive_login", &self.interactive_login)
+            .field("control_url", &self.control_url)
+            .field("hostname", &self.hostname)
+            .field("derp_only", &self.derp_only)
+            .field("auto_add_magic_dns_rule", &self.auto_add_magic_dns_rule)
+            .field("exit_node", &self.exit_node)
+            .field("idle_keepalive", &self.idle_keepalive)
+            .field("prefer_ipv6", &self.prefer_ipv6)
+            .field("dns_servers", &self.dns_servers)
+            .field("mtu", &self.mtu)
+            .finish()
+    }
+}
+
+/// Compile one Surge `[Tailscale name]` section into a runtime configuration.
+pub(crate) fn config_from_profile(
+    profile: &Profile,
+    section_name: &str,
+) -> Result<Arc<TailscaleConfig>> {
+    let section = profile
+        .sections_named("Tailscale")
+        .find(|section| section.arg.as_deref() == Some(section_name))
+        .with_context(|| format!("missing [Tailscale {section_name}]"))?;
+
+    let mut auth_key = None;
+    let mut interactive_login = false;
+    let mut control_url = DEFAULT_CONTROL_URL.to_string();
+    let mut hostname = None;
+    let mut derp_only = false;
+    let mut auto_add_magic_dns_rule = true;
+    let mut exit_node = ExitNodeSelector::None;
+    let mut idle_keepalive = None;
+    let mut prefer_ipv6 = false;
+    let mut dns_servers = Vec::new();
+    let mut mtu = DEFAULT_MTU;
+    let mut seen = HashSet::new();
+
+    for entry in &section.entries {
+        let Entry::KeyValue { key, value, .. } = entry else {
+            continue;
+        };
+        let normalized = key.to_ascii_lowercase();
+        if !seen.insert(normalized.clone()) {
+            bail!("duplicate [Tailscale {section_name}] key `{key}`");
+        }
+        match normalized.as_str() {
+            "auth-key" => {
+                let value = value.trim();
+                ensure!(
+                    !value.is_empty(),
+                    "[Tailscale {section_name}] auth-key must not be empty"
+                );
+                auth_key = Some(value.to_string());
+            }
+            "interactive-login" => interactive_login = parse_bool(value, "interactive-login")?,
+            "control-url" => control_url = validate_control_url(value)?,
+            "hostname" => {
+                let value = value.trim().to_ascii_lowercase();
+                ensure!(
+                    !value.is_empty(),
+                    "[Tailscale {section_name}] hostname must not be empty"
+                );
+                hostname = Some(value);
+            }
+            "derp-only" => derp_only = parse_bool(value, "derp-only")?,
+            "auto-add-magic-dns-rule" => {
+                auto_add_magic_dns_rule = parse_bool(value, "auto-add-magic-dns-rule")?
+            }
+            "exit-node" => {
+                let value = value.trim();
+                exit_node = match value.to_ascii_lowercase().as_str() {
+                    "" | "none" => ExitNodeSelector::None,
+                    "auto" => ExitNodeSelector::Auto,
+                    _ => ExitNodeSelector::Explicit(value.trim_end_matches('.').to_string()),
+                };
+            }
+            "idle-keepalive" => idle_keepalive = parse_idle_keepalive(value)?,
+            "prefer-ipv6" => prefer_ipv6 = parse_bool(value, "prefer-ipv6")?,
+            "dns-server" => dns_servers = parse_dns_servers(value)?,
+            "mtu" => {
+                mtu = value
+                    .trim()
+                    .parse::<u16>()
+                    .with_context(|| format!("invalid Tailscale mtu `{value}`"))?;
+                ensure!(
+                    (MIN_MTU..=MAX_MTU).contains(&mtu),
+                    "Tailscale mtu must be between {MIN_MTU} and {MAX_MTU}, got {mtu}"
+                );
+            }
+            other => bail!("unsupported [Tailscale {section_name}] key `{other}`"),
+        }
+    }
+
+    match (auth_key.is_some(), interactive_login) {
+        (true, false) | (false, true) => {}
+        (true, true) => bail!(
+            "[Tailscale {section_name}] auth-key and interactive-login are mutually exclusive"
+        ),
+        (false, false) => {
+            bail!("[Tailscale {section_name}] requires auth-key or interactive-login=true")
+        }
+    }
+
+    let identity_digest = identity_digest(section_name, auth_key.as_deref());
+    let config_digest = config_digest(
+        &identity_digest,
+        interactive_login,
+        &control_url,
+        hostname.as_deref(),
+        derp_only,
+        auto_add_magic_dns_rule,
+        &exit_node,
+        idle_keepalive,
+        prefer_ipv6,
+        &dns_servers,
+        mtu,
+    );
+    Ok(Arc::new(TailscaleConfig {
+        section_name: section_name.to_string(),
+        auth_key,
+        interactive_login,
+        control_url,
+        hostname,
+        derp_only,
+        auto_add_magic_dns_rule,
+        exit_node,
+        idle_keepalive,
+        prefer_ipv6,
+        dns_servers,
+        mtu,
+        identity_digest,
+        config_digest,
+    }))
+}
+
+fn parse_bool(value: &str, name: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => bail!("Tailscale {name} expects a Boolean, got `{value}`"),
+    }
+}
+
+fn validate_control_url(value: &str) -> Result<String> {
+    let value = value.trim().trim_end_matches('/');
+    let uri = value
+        .parse::<http::Uri>()
+        .with_context(|| format!("invalid Tailscale control-url `{value}`"))?;
+    ensure!(
+        matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some(),
+        "Tailscale control-url must be an absolute HTTP(S) URL"
+    );
+    Ok(value.to_string())
+}
+
+fn parse_idle_keepalive(value: &str) -> Result<Option<Duration>> {
+    let value = value.trim();
+    if matches!(value, "0" | "-1") {
+        return Ok(None);
+    }
+    let seconds = value
+        .parse::<u64>()
+        .with_context(|| format!("invalid Tailscale idle-keepalive `{value}`"))?;
+    ensure!(
+        seconds > 0,
+        "Tailscale idle-keepalive must be positive, 0, or -1"
+    );
+    Ok(Some(Duration::from_secs(seconds)))
+}
+
+fn parse_dns_servers(value: &str) -> Result<Vec<SocketAddr>> {
+    let mut servers = Vec::new();
+    for value in value
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let address = if let Ok(address) = value.parse::<SocketAddr>() {
+            address
+        } else {
+            SocketAddr::new(
+                value
+                    .parse::<IpAddr>()
+                    .with_context(|| format!("invalid Tailscale dns-server `{value}`"))?,
+                53,
+            )
+        };
+        ensure!(
+            address.port() != 0 && !address.ip().is_unspecified() && !address.ip().is_multicast(),
+            "Tailscale dns-server `{value}` must be a unicast address with a nonzero port"
+        );
+        servers.push(address);
+    }
+    ensure!(
+        !servers.is_empty(),
+        "Tailscale dns-server must not be empty"
+    );
+    Ok(servers)
+}
+
+fn identity_digest(section_name: &str, auth_key: Option<&str>) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    match auth_key {
+        Some(auth_key) => {
+            digest.update(b"auth-key\0");
+            digest.update(auth_key.as_bytes());
+        }
+        None => {
+            digest.update(b"interactive-login\0");
+            digest.update(section_name.as_bytes());
+        }
+    }
+    digest.finalize().into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn config_digest(
+    identity_digest: &[u8; 32],
+    interactive_login: bool,
+    control_url: &str,
+    hostname: Option<&str>,
+    derp_only: bool,
+    auto_add_magic_dns_rule: bool,
+    exit_node: &ExitNodeSelector,
+    idle_keepalive: Option<Duration>,
+    prefer_ipv6: bool,
+    dns_servers: &[SocketAddr],
+    mtu: u16,
+) -> [u8; 32] {
+    let mut digest = blake3::Hasher::new();
+    digest.update(identity_digest);
+    digest.update(&[interactive_login as u8, derp_only as u8]);
+    digest.update(&[auto_add_magic_dns_rule as u8, prefer_ipv6 as u8]);
+    digest.update(control_url.as_bytes());
+    digest.update(&[0]);
+    digest.update(hostname.unwrap_or_default().as_bytes());
+    digest.update(&[0]);
+    match exit_node {
+        ExitNodeSelector::None => {
+            digest.update(b"exit:none");
+        }
+        ExitNodeSelector::Auto => {
+            digest.update(b"exit:auto");
+        }
+        ExitNodeSelector::Explicit(selector) => {
+            digest.update(b"exit:explicit\0");
+            digest.update(selector.as_bytes());
+        }
+    }
+    digest.update(
+        &idle_keepalive
+            .map_or(0, |duration| duration.as_secs())
+            .to_le_bytes(),
+    );
+    digest.update(&mtu.to_le_bytes());
+    for server in dns_servers {
+        digest.update(server.to_string().as_bytes());
+        digest.update(&[0]);
+    }
+    *digest.finalize().as_bytes()
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct PoolKey {
+    scope: String,
+    config_digest: [u8; 32],
+    state_dir: PathBuf,
+    runtime_dir: PathBuf,
+    tailscaled: OsString,
+    tailscale: OsString,
+}
+
+#[derive(Clone, Debug)]
+struct Binaries {
+    tailscaled: OsString,
+    tailscale: OsString,
+}
+
+impl Binaries {
+    fn resolve() -> Result<Self> {
+        Ok(Self {
+            tailscaled: resolve_binary("SPIKE_TAILSCALED", "tailscaled")?,
+            tailscale: resolve_binary("SPIKE_TAILSCALE", "tailscale")?,
+        })
+    }
+}
+
+fn resolve_binary(variable: &str, fallback: &str) -> Result<OsString> {
+    match std::env::var_os(variable) {
+        Some(value) if value.is_empty() => bail!("{variable} must not be empty"),
+        Some(value) => Ok(value),
+        None => Ok(OsString::from(fallback)),
+    }
+}
+
+struct PolicyHttpProxy {
+    address: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl PolicyHttpProxy {
+    async fn start(
+        dial: UnderlyingDial,
+        control_host: String,
+        dial_options: super::DialOptions,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .context("bind Tailscale policy HTTP proxy")?;
+        let address = listener
+            .local_addr()
+            .context("read Tailscale policy proxy address")?;
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        debug!(%error, "Tailscale policy proxy accept stopped");
+                        return;
+                    }
+                };
+                let dial = Arc::clone(&dial);
+                let control_host = control_host.clone();
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        serve_policy_proxy_connection(stream, dial, &control_host, dial_options)
+                            .await
+                    {
+                        debug!(%peer, %error, "Tailscale policy proxy connection failed");
+                    }
+                });
+            }
+        });
+        Ok(Self { address, task })
+    }
+}
+
+impl Drop for PolicyHttpProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve_policy_proxy_connection(
+    mut client: TcpStream,
+    dial: UnderlyingDial,
+    control_host: &str,
+    dial_options: super::DialOptions,
+) -> Result<()> {
+    let mut request = Vec::with_capacity(1024);
+    let header_end = loop {
+        if let Some(position) = find_bytes(&request, b"\r\n\r\n") {
+            break position + 4;
+        }
+        ensure!(
+            request.len() < POLICY_PROXY_HEADER_LIMIT,
+            "Tailscale policy proxy request headers exceed {POLICY_PROXY_HEADER_LIMIT} bytes"
+        );
+        let mut chunk = [0_u8; 2048];
+        let read = client
+            .read(&mut chunk)
+            .await
+            .context("read Tailscale policy proxy request")?;
+        ensure!(
+            read != 0,
+            "Tailscale policy proxy request closed before headers"
+        );
+        request.extend_from_slice(&chunk[..read]);
+    };
+    let first_line_end = find_bytes(&request[..header_end], b"\r\n")
+        .context("Tailscale policy proxy request has no request line")?;
+    let first_line = std::str::from_utf8(&request[..first_line_end])
+        .context("Tailscale policy proxy request line is not UTF-8")?;
+    let mut fields = first_line.split_whitespace();
+    let method = fields.next().context("missing proxy request method")?;
+    let target = fields.next().context("missing proxy request target")?;
+    let version = fields.next().context("missing proxy HTTP version")?;
+    ensure!(fields.next().is_none(), "malformed proxy request line");
+
+    let connect = method.eq_ignore_ascii_case("CONNECT");
+    let (host, port, origin_target) = if connect {
+        let authority = target
+            .parse::<http::uri::Authority>()
+            .with_context(|| format!("invalid CONNECT authority `{target}`"))?;
+        (
+            authority.host().to_string(),
+            authority.port_u16().unwrap_or(443),
+            None,
+        )
+    } else {
+        let uri = target
+            .parse::<http::Uri>()
+            .with_context(|| format!("invalid absolute proxy URI `{target}`"))?;
+        let authority = uri
+            .authority()
+            .context("absolute proxy URI has no authority")?;
+        let port = authority.port_u16().unwrap_or_else(|| {
+            if uri.scheme_str() == Some("https") {
+                443
+            } else {
+                80
+            }
+        });
+        let origin = uri.path_and_query().map_or("/", |value| value.as_str());
+        (authority.host().to_string(), port, Some(origin.to_string()))
+    };
+
+    let mut remote = if host
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(control_host)
+    {
+        AnyStream::new(
+            super::tcp_connect(&host, port, dial_options)
+                .await
+                .with_context(|| format!("direct Tailscale control connection to {host}:{port}"))?,
+        )
+    } else {
+        dial(host.clone(), port)
+            .await
+            .with_context(|| format!("Tailscale DERP via underlying policy to {host}:{port}"))?
+    };
+
+    if connect {
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .context("write Tailscale policy proxy CONNECT response")?;
+        if request.len() > header_end {
+            remote
+                .write_all(&request[header_end..])
+                .await
+                .context("forward early CONNECT payload")?;
+        }
+    } else {
+        let origin_target = origin_target.context("missing origin-form request target")?;
+        let mut rewritten = Vec::with_capacity(request.len());
+        rewritten.extend_from_slice(method.as_bytes());
+        rewritten.push(b' ');
+        rewritten.extend_from_slice(origin_target.as_bytes());
+        rewritten.push(b' ');
+        rewritten.extend_from_slice(version.as_bytes());
+        rewritten.extend_from_slice(&request[first_line_end..]);
+        remote
+            .write_all(&rewritten)
+            .await
+            .context("forward Tailscale policy HTTP request")?;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+    Ok(())
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[derive(Debug)]
+struct SessionActivity {
+    last_used: Mutex<Instant>,
+    active: AtomicUsize,
+}
+
+impl SessionActivity {
+    fn new() -> Self {
+        Self {
+            last_used: Mutex::new(Instant::now()),
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_used
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .elapsed()
+    }
+}
+
+pub(crate) struct TailscaleSessionLease {
+    activity: Arc<SessionActivity>,
+}
+
+impl Drop for TailscaleSessionLease {
+    fn drop(&mut self) {
+        self.activity.active.fetch_sub(1, Ordering::AcqRel);
+        self.activity.touch();
+    }
+}
+
+pub(crate) struct TailscaleSession {
+    socks_address: SocketAddr,
+    child: Mutex<Child>,
+    runtime_socket: RuntimeSocket,
+    activity: Arc<SessionActivity>,
+    _policy_proxy: Option<PolicyHttpProxy>,
+}
+
+impl fmt::Debug for TailscaleSession {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TailscaleSession")
+            .field("socks_address", &self.socks_address)
+            .field("socket_path", &self.runtime_socket.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TailscaleSession {
+    async fn start(
+        key: &PoolKey,
+        config: &TailscaleConfig,
+        binaries: &Binaries,
+        directories: &RuntimeDirectories,
+        dial_options: super::DialOptions,
+        underlying_dial: Option<UnderlyingDial>,
+    ) -> Result<Arc<Self>> {
+        let timeout = dial_options.timeout;
+        let identity = hex_prefix(&config.identity_digest, 32);
+        let state_directory = directories.state_dir.join("tailscale").join(identity);
+        ensure_private_directory(&state_directory)?;
+        ensure_private_directory(&directories.runtime_dir)?;
+
+        let socket_id = hex_prefix(&key.config_digest, 12);
+        let runtime_socket = allocate_socket_path(&directories.runtime_dir, &socket_id)?;
+        let socket_path = &runtime_socket.path;
+
+        let control_host = config
+            .control_url
+            .parse::<http::Uri>()
+            .context("re-parse validated Tailscale control URL")?
+            .authority()
+            .context("validated Tailscale control URL has no authority")?
+            .host()
+            .to_string();
+        let policy_proxy = match underlying_dial {
+            Some(dial) => Some(PolicyHttpProxy::start(dial, control_host, dial_options).await?),
+            None => None,
+        };
+
+        let state_path = state_directory.join("tailscaled.state");
+        let mut command = Command::new(&binaries.tailscaled);
+        command
+            .arg("--tun=userspace-networking")
+            .arg("--socks5-server=127.0.0.1:0")
+            .arg(format!("--socket={}", socket_path.display()))
+            .arg(format!("--state={}", state_path.display()))
+            .arg(format!("--statedir={}", state_directory.display()))
+            .arg("--port=0")
+            .arg("--no-logs-no-support")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for variable in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            command.env_remove(variable);
+        }
+        command.env("TS_DEBUG_MTU", config.mtu.to_string());
+        if config.derp_only || policy_proxy.is_some() {
+            command.env("TS_DEBUG_ALWAYS_USE_DERP", "1");
+        }
+        if let Some(proxy) = policy_proxy.as_ref() {
+            let value = format!("http://{}", proxy.address);
+            command
+                .env("HTTP_PROXY", &value)
+                .env("http_proxy", &value)
+                .env("HTTPS_PROXY", &value)
+                .env("https_proxy", &value);
+        }
+        let mut child = command.spawn().with_context(|| {
+            format!(
+                "start official Tailscale daemon `{}`; install tailscale or set SPIKE_TAILSCALED",
+                Path::new(&binaries.tailscaled).display()
+            )
+        })?;
+
+        if let Some(stdout) = child.stdout.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    debug!(source = "tailscaled-stdout", message = %line, "Tailscale runtime log");
+                }
+            });
+        }
+        let stderr = child.stderr.take().context("capture tailscaled stderr")?;
+        let socks_address = wait_for_socks_listener(&mut child, stderr, timeout).await?;
+
+        if let Err(error) =
+            configure_daemon(binaries, config, socket_path, &state_directory, timeout).await
+        {
+            let _ = child.start_kill();
+            warn!(
+                section = %config.section_name,
+                error = %format!("{error:#}"),
+                "Tailscale session configuration failed"
+            );
+            return Err(error);
+        }
+        ensure_daemon_alive(&mut child)?;
+        tokio::time::timeout(timeout, TcpStream::connect(socks_address))
+            .await
+            .with_context(|| format!("Tailscale SOCKS5 listener {socks_address} timed out"))??;
+        debug!(
+            section = %config.section_name,
+            control_url = %config.control_url,
+            %socks_address,
+            "Tailscale policy session ready"
+        );
+        let session = Arc::new(Self {
+            socks_address,
+            child: Mutex::new(child),
+            runtime_socket,
+            activity: Arc::new(SessionActivity::new()),
+            _policy_proxy: policy_proxy,
+        });
+        session.spawn_idle_reaper(config.idle_keepalive);
+        Ok(session)
+    }
+
+    fn is_closed(&self) -> bool {
+        let Ok(mut child) = self.child.lock() else {
+            return true;
+        };
+        !matches!(child.try_wait(), Ok(None))
+    }
+
+    pub(crate) fn socks_address(&self) -> SocketAddr {
+        self.socks_address
+    }
+
+    pub(crate) fn lease(self: &Arc<Self>) -> TailscaleSessionLease {
+        self.activity.touch();
+        self.activity.active.fetch_add(1, Ordering::AcqRel);
+        TailscaleSessionLease {
+            activity: Arc::clone(&self.activity),
+        }
+    }
+
+    fn spawn_idle_reaper(self: &Arc<Self>, idle_keepalive: Option<Duration>) {
+        let Some(idle_keepalive) = idle_keepalive else {
+            return;
+        };
+        let session = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let interval = idle_keepalive.min(Duration::from_secs(1));
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(session) = session.upgrade() else {
+                    return;
+                };
+                if session.activity.active.load(Ordering::Acquire) != 0
+                    || session.activity.idle_for() < idle_keepalive
+                {
+                    continue;
+                }
+                let Ok(mut child) = session.child.lock() else {
+                    return;
+                };
+                let _ = child.start_kill();
+                debug!(
+                    idle_seconds = idle_keepalive.as_secs(),
+                    "stopped idle Tailscale policy session"
+                );
+                return;
+            }
+        });
+    }
+
+    pub(crate) async fn connect(
+        self: &Arc<Self>,
+        target_host: &str,
+        target_port: u16,
+        timeout: Duration,
+    ) -> Result<AnyStream> {
+        let lease = self.lease();
+        let connect = async {
+            let mut stream = TcpStream::connect(self.socks_address)
+                .await
+                .with_context(|| format!("connect Tailscale SOCKS5 at {}", self.socks_address))?;
+            super::socks5_handshake(&mut stream, None, None).await?;
+            super::socks5_connect(&mut stream, target_host, target_port).await?;
+            Ok(AnyStream::new(OwnedTailscaleStream {
+                stream,
+                _session: Arc::clone(self),
+                _lease: lease,
+            }))
+        };
+        tokio::time::timeout(timeout, connect)
+            .await
+            .with_context(|| format!("Tailscale dial to {target_host}:{target_port} timed out"))?
+    }
+}
+
+impl Drop for TailscaleSession {
+    fn drop(&mut self) {
+        if let Ok(child) = self.child.get_mut() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+struct OwnedTailscaleStream {
+    stream: TcpStream,
+    _session: Arc<TailscaleSession>,
+    _lease: TailscaleSessionLease,
+}
+
+impl AsyncRead for OwnedTailscaleStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for OwnedTailscaleStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(context, buffer)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(context)
+    }
+}
+
+static SESSION_POOL: OnceLock<Mutex<HashMap<PoolKey, Arc<TailscaleSession>>>> = OnceLock::new();
+static SESSION_CONNECT_LOCKS: OnceLock<Mutex<HashMap<PoolKey, Weak<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn session_pool() -> &'static Mutex<HashMap<PoolKey, Arc<TailscaleSession>>> {
+    SESSION_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_connect_lock(key: &PoolKey) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = SESSION_CONNECT_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key.clone(), Arc::downgrade(&lock));
+    lock
+}
+
+fn cached_session(key: &PoolKey) -> Option<Arc<TailscaleSession>> {
+    let mut pool = session_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pool.get(key).is_some_and(|session| session.is_closed()) {
+        pool.remove(key);
+    }
+    pool.get(key).cloned()
+}
+
+fn invalidate_session(key: &PoolKey, session: &Arc<TailscaleSession>) {
+    let mut pool = session_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pool
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, session))
+    {
+        pool.remove(key);
+    }
+}
+
+pub(crate) async fn session_reused(
+    scope: String,
+    config: Arc<TailscaleConfig>,
+    directories: &RuntimeDirectories,
+    dial_options: super::DialOptions,
+    underlying_dial: Option<UnderlyingDial>,
+) -> Result<Arc<TailscaleSession>> {
+    let binaries = Binaries::resolve()?;
+    let key = PoolKey {
+        scope,
+        config_digest: config.config_digest,
+        state_dir: directories.state_dir.clone(),
+        runtime_dir: directories.runtime_dir.clone(),
+        tailscaled: binaries.tailscaled.clone(),
+        tailscale: binaries.tailscale.clone(),
+    };
+    if let Some(session) = cached_session(&key) {
+        return Ok(session);
+    }
+    let connect_lock = session_connect_lock(&key);
+    let _guard = connect_lock.lock().await;
+    if let Some(session) = cached_session(&key) {
+        return Ok(session);
+    }
+    let session = TailscaleSession::start(
+        &key,
+        &config,
+        &binaries,
+        directories,
+        dial_options,
+        underlying_dial,
+    )
+    .await?;
+    let mut pool = session_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pool.retain(|_, candidate| !candidate.is_closed());
+    if pool.len() >= MAX_POOLED_SESSIONS
+        && let Some(candidate) = pool.keys().next().cloned()
+    {
+        pool.remove(&candidate);
+    }
+    pool.insert(key, Arc::clone(&session));
+    Ok(session)
+}
+
+pub(crate) async fn dial_reused(
+    scope: String,
+    config: Arc<TailscaleConfig>,
+    directories: &RuntimeDirectories,
+    target_host: &str,
+    target_port: u16,
+    dial_options: super::DialOptions,
+    underlying_dial: Option<UnderlyingDial>,
+) -> Result<AnyStream> {
+    let binaries = Binaries::resolve()?;
+    let key = PoolKey {
+        scope: scope.clone(),
+        config_digest: config.config_digest,
+        state_dir: directories.state_dir.clone(),
+        runtime_dir: directories.runtime_dir.clone(),
+        tailscaled: binaries.tailscaled,
+        tailscale: binaries.tailscale,
+    };
+    let session = session_reused(
+        scope.clone(),
+        Arc::clone(&config),
+        directories,
+        dial_options,
+        underlying_dial.clone(),
+    )
+    .await?;
+    match session
+        .connect(target_host, target_port, dial_options.timeout)
+        .await
+    {
+        Ok(stream) => Ok(stream),
+        Err(first_error) if session.is_closed() => {
+            warn!(
+                error = %format!("{first_error:#}"),
+                target_host,
+                target_port,
+                "Tailscale daemon exited during SOCKS5 dial; rebuilding session"
+            );
+            invalidate_session(&key, &session);
+            let retry =
+                session_reused(scope, config, directories, dial_options, underlying_dial).await?;
+            retry
+                .connect(target_host, target_port, dial_options.timeout)
+                .await
+                .with_context(|| format!("Tailscale retry after: {first_error:#}"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn clear_session_scopes(prefix: &str) {
+    let mut pool = session_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pool.retain(|key, _| !key.scope.starts_with(prefix));
+}
+
+async fn wait_for_socks_listener(
+    child: &mut Child,
+    stderr: ChildStderr,
+    timeout: Duration,
+) -> Result<SocketAddr> {
+    let deadline = tokio::time::Instant::now() + timeout + INITIALIZATION_ALLOWANCE;
+    let mut lines = BufReader::new(stderr).lines();
+    loop {
+        ensure_daemon_alive(child)?;
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Tailscale daemon did not publish its userspace SOCKS5 listener"
+        );
+        match tokio::time::timeout(DAEMON_POLL_INTERVAL, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if let Some(address) = parse_socks_listener(&line) {
+                    tokio::spawn(async move {
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            debug!(source = "tailscaled-stderr", message = %line, "Tailscale runtime log");
+                        }
+                    });
+                    return Ok(address);
+                }
+                debug!(source = "tailscaled-stderr", message = %line, "Tailscale startup log");
+            }
+            Ok(Ok(None)) => bail!("Tailscale daemon closed stderr during startup"),
+            Ok(Err(error)) => return Err(error).context("read tailscaled startup log"),
+            Err(_) => {}
+        }
+    }
+}
+
+fn parse_socks_listener(line: &str) -> Option<SocketAddr> {
+    let marker = "SOCKS5 listening on ";
+    let address = line.split_once(marker)?.1.split_whitespace().next()?;
+    address.parse().ok()
+}
+
+fn ensure_daemon_alive(child: &mut Child) -> Result<()> {
+    match child.try_wait().context("inspect Tailscale daemon")? {
+        None => Ok(()),
+        Some(status) => bail!("Tailscale daemon exited during startup with {status}"),
+    }
+}
+
+async fn configure_daemon(
+    binaries: &Binaries,
+    config: &TailscaleConfig,
+    socket_path: &Path,
+    state_directory: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let auth_file = match config.auth_key.as_deref() {
+        Some(auth_key) => Some(AuthKeyFile::create(state_directory, auth_key)?),
+        None => None,
+    };
+    let command_timeout = timeout + INITIALIZATION_ALLOWANCE;
+    let mut command = Command::new(&binaries.tailscale);
+    command
+        .arg(format!("--socket={}", socket_path.display()))
+        .arg("up")
+        .arg("--reset")
+        .arg("--json")
+        .arg(format!("--timeout={}ms", command_timeout.as_millis()))
+        .arg("--accept-dns=true")
+        .arg("--accept-routes=true")
+        .arg("--shields-up=false")
+        .arg("--report-posture=false")
+        .arg(format!("--login-server={}", config.control_url))
+        .arg(format!(
+            "--exit-node={}",
+            match &config.exit_node {
+                ExitNodeSelector::Explicit(selector) => selector.as_str(),
+                ExitNodeSelector::None | ExitNodeSelector::Auto => "",
+            }
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    command.arg("--netfilter-mode=off");
+    if let Some(hostname) = config.hostname.as_deref() {
+        command.arg(format!("--hostname={hostname}"));
+    }
+    if let Some(auth_file) = auth_file.as_ref() {
+        command.arg(format!("--auth-key=file:{}", auth_file.path.display()));
+    }
+    let output = tokio::time::timeout(command_timeout + Duration::from_secs(1), command.output())
+        .await
+        .context("Tailscale registration command timed out")?
+        .with_context(|| {
+            format!(
+                "run official Tailscale CLI `{}`; install tailscale or set SPIKE_TAILSCALE",
+                Path::new(&binaries.tailscale).display()
+            )
+        })?;
+    if !output.status.success() {
+        if config.interactive_login {
+            bail!(
+                "Tailscale interactive-login state is not authorized; complete login with the same state directory or use auth-key"
+            );
+        }
+        bail!("Tailscale registration failed with {}", output.status);
+    }
+    if config.exit_node == ExitNodeSelector::Auto {
+        configure_automatic_exit_node(binaries, socket_path, command_timeout).await?;
+    }
+    Ok(())
+}
+
+async fn configure_automatic_exit_node(
+    binaries: &Binaries,
+    socket_path: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let output = tokio::time::timeout(
+        timeout,
+        Command::new(&binaries.tailscale)
+            .arg(format!("--socket={}", socket_path.display()))
+            .arg("status")
+            .arg("--json")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .context("Tailscale exit-node status query timed out")?
+    .context("query Tailscale status for exit-node=auto")?;
+    ensure!(
+        output.status.success(),
+        "Tailscale status failed while selecting exit-node=auto with {}",
+        output.status
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("parse Tailscale status JSON")?;
+    let selected = automatic_exit_node(&value)?;
+    let output = tokio::time::timeout(
+        timeout,
+        Command::new(&binaries.tailscale)
+            .arg(format!("--socket={}", socket_path.display()))
+            .arg("set")
+            .arg(format!("--exit-node={selected}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .context("Tailscale exit-node=auto selection timed out")?
+    .context("select automatic Tailscale exit node")?;
+    ensure!(
+        output.status.success(),
+        "Tailscale failed to select automatic exit node with {}",
+        output.status
+    );
+    Ok(())
+}
+
+fn automatic_exit_node(value: &serde_json::Value) -> Result<String> {
+    let mut candidates = Vec::new();
+    if let Some(peers) = value.get("Peer").and_then(serde_json::Value::as_object) {
+        for peer in peers.values() {
+            if !peer
+                .get("ExitNodeOption")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                || !peer
+                    .get("Online")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(address) = peer
+                .get("TailscaleIPs")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|addresses| addresses.first())
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            candidates.push(address.to_string());
+        }
+    }
+    ensure!(
+        candidates.len() == 1,
+        "Tailscale exit-node=auto requires exactly one online exit node, found {}",
+        candidates.len()
+    );
+    Ok(candidates.remove(0))
+}
+
+struct AuthKeyFile {
+    path: PathBuf,
+}
+
+impl AuthKeyFile {
+    fn create(directory: &Path, auth_key: &str) -> Result<Self> {
+        let path = directory.join(format!(".auth-{:016x}", rand::random::<u64>()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        use std::io::Write;
+        let mut file = options.open(&path).with_context(|| {
+            format!(
+                "create private Tailscale auth-key file in {}",
+                directory.display()
+            )
+        })?;
+        file.write_all(auth_key.as_bytes())
+            .context("write private Tailscale auth-key file")?;
+        file.sync_all()
+            .context("sync private Tailscale auth-key file")?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for AuthKeyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct RuntimeSocket {
+    path: PathBuf,
+    fallback_directory: Option<PathBuf>,
+}
+
+impl Drop for RuntimeSocket {
+    fn drop(&mut self) {
+        remove_runtime_socket(&self.path);
+        if let Some(directory) = self.fallback_directory.as_deref() {
+            let _ = std::fs::remove_dir(directory);
+        }
+    }
+}
+
+fn allocate_socket_path(runtime_directory: &Path, socket_id: &str) -> Result<RuntimeSocket> {
+    let filename = format!("ts-{socket_id}-{:08x}.sock", rand::random::<u32>());
+    let preferred = runtime_directory.join(&filename);
+    if validate_socket_path(&preferred).is_ok() {
+        return Ok(RuntimeSocket {
+            path: preferred,
+            fallback_directory: None,
+        });
+    }
+
+    let fallback_directory = std::env::temp_dir().join(format!(
+        "spike-ts-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&fallback_directory).with_context(|| {
+        format!(
+            "create short Tailscale socket directory {}",
+            fallback_directory.display()
+        )
+    })?;
+    let fallback = fallback_directory.join("daemon.sock");
+    if let Err(error) = validate_socket_path(&fallback) {
+        let _ = std::fs::remove_dir(&fallback_directory);
+        return Err(error);
+    }
+    Ok(RuntimeSocket {
+        path: fallback,
+        fallback_directory: Some(fallback_directory),
+    })
+}
+
+fn validate_socket_path(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        ensure!(
+            path.as_os_str().as_bytes().len() < 104,
+            "Tailscale runtime socket path is too long: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn remove_runtime_socket(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if metadata.file_type().is_socket() {
+                    let _ = std::fs::remove_file(path);
+                } else {
+                    warn!(path = %path.display(), "refusing to remove non-socket Tailscale runtime path");
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = metadata;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => warn!(path = %path.display(), %error, "inspect Tailscale runtime socket"),
+    }
+}
+
+fn hex_prefix(bytes: &[u8], characters: usize) -> String {
+    let encoded = hex::encode(bytes);
+    encoded[..characters.min(encoded.len())].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    use std::sync::atomic::AtomicUsize;
+
+    fn parse_config(section: &str) -> Result<Arc<TailscaleConfig>> {
+        let profile = parse_str(
+            &format!(
+                "[Proxy]\nReference = tailscale, section-name=reference\n\n[Tailscale reference]\n{section}\n"
+            ),
+            &ParseOptions::default(),
+        )?;
+        config_from_profile(&profile, "reference")
+    }
+
+    #[test]
+    fn parses_headless_tailscale_section_without_exposing_auth_key() {
+        let config = parse_config(
+            "auth-key = mock-auth-key\ncontrol-url = https://control.example.test\nhostname = Spike-Node\nderp-only = true\nexit-node = none\nidle-keepalive = 30\nprefer-ipv6 = true\ndns-server = 100.64.0.53, [fd7a:115c:a1e0::53]:5353\nmtu = 1280",
+        )
+        .unwrap();
+        assert_eq!(config.hostname.as_deref(), Some("spike-node"));
+        assert!(config.derp_only);
+        assert_eq!(config.exit_node, ExitNodeSelector::None);
+        assert_eq!(config.idle_keepalive, Some(Duration::from_secs(30)));
+        assert!(config.prefer_ipv6);
+        assert_eq!(config.dns_servers.len(), 2);
+        assert!(!format!("{config:?}").contains("mock-auth-key"));
+    }
+
+    #[test]
+    fn login_methods_are_exclusive_and_required() {
+        let both = parse_config("auth-key = mock-auth-key\ninteractive-login = true")
+            .unwrap_err()
+            .to_string();
+        assert!(both.contains("mutually exclusive"));
+        let neither = parse_config("hostname = spike-node")
+            .unwrap_err()
+            .to_string();
+        assert!(neither.contains("requires auth-key"));
+    }
+
+    #[test]
+    fn parses_listener_address_from_official_daemon_log() {
+        let address =
+            parse_socks_listener("2026/08/10 00:00:00 SOCKS5 listening on 127.0.0.1:43123")
+                .unwrap();
+        assert_eq!(address, "127.0.0.1:43123".parse().unwrap());
+    }
+
+    #[test]
+    fn falls_back_to_a_private_short_runtime_socket_path() {
+        let long_directory = std::env::temp_dir().join("x".repeat(120));
+        let socket = allocate_socket_path(&long_directory, "0123456789ab").unwrap();
+        let fallback_directory = socket
+            .fallback_directory
+            .as_ref()
+            .expect("long path must use a fallback")
+            .clone();
+
+        assert_eq!(socket.path, fallback_directory.join("daemon.sock"));
+        assert!(socket.path.as_os_str().as_encoded_bytes().len() < 104);
+        let permissions = std::fs::metadata(&fallback_directory)
+            .unwrap()
+            .permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(permissions.mode() & 0o777, 0o700);
+        }
+
+        drop(socket);
+        assert!(!fallback_directory.exists());
+    }
+
+    #[test]
+    fn automatic_exit_node_requires_exactly_one_online_candidate() {
+        let one = serde_json::json!({
+            "Peer": {
+                "nodekey:one": {
+                    "Online": true,
+                    "ExitNodeOption": true,
+                    "TailscaleIPs": ["100.64.0.9"]
+                },
+                "nodekey:offline": {
+                    "Online": false,
+                    "ExitNodeOption": true,
+                    "TailscaleIPs": ["100.64.0.10"]
+                }
+            }
+        });
+        assert_eq!(automatic_exit_node(&one).unwrap(), "100.64.0.9");
+        assert!(automatic_exit_node(&serde_json::json!({"Peer": {}})).is_err());
+        let ambiguous = serde_json::json!({
+            "Peer": {
+                "nodekey:one": {
+                    "Online": true,
+                    "ExitNodeOption": true,
+                    "TailscaleIPs": ["100.64.0.9"]
+                },
+                "nodekey:two": {
+                    "Online": true,
+                    "ExitNodeOption": true,
+                    "TailscaleIPs": ["100.64.0.10"]
+                }
+            }
+        });
+        assert!(automatic_exit_node(&ambiguous).is_err());
+    }
+
+    #[tokio::test]
+    async fn policy_http_proxy_keeps_control_direct_and_routes_derp_underlying() {
+        let control = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let control_address = control.local_addr().unwrap();
+        let derp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let derp_address = derp.local_addr().unwrap();
+        let control_task = tokio::spawn(echo_once(control));
+        let derp_task = tokio::spawn(echo_once(derp));
+        let underlying_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&underlying_calls);
+        let dial: UnderlyingDial = Arc::new(move |_host, _port| {
+            calls.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async move {
+                Ok(AnyStream::new(
+                    TcpStream::connect(derp_address)
+                        .await
+                        .context("connect test DERP")?,
+                ))
+            })
+        });
+        let proxy = PolicyHttpProxy::start(
+            dial,
+            std::net::Ipv4Addr::LOCALHOST.to_string(),
+            super::super::DialOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_proxy_echo(
+            proxy.address,
+            &control_address.to_string(),
+            b"control-direct",
+        )
+        .await;
+        assert_eq!(underlying_calls.load(Ordering::Acquire), 0);
+        assert_proxy_echo(proxy.address, "derp.example.test:443", b"derp-underlying").await;
+        assert_eq!(underlying_calls.load(Ordering::Acquire), 1);
+        control_task.await.unwrap();
+        derp_task.await.unwrap();
+    }
+
+    async fn echo_once(listener: TcpListener) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut payload = [0_u8; 64];
+        let length = stream.read(&mut payload).await.unwrap();
+        stream.write_all(&payload[..length]).await.unwrap();
+    }
+
+    async fn assert_proxy_echo(proxy: SocketAddr, authority: &str, payload: &[u8]) {
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        stream
+            .write_all(
+                format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            response.push(stream.read_u8().await.unwrap());
+        }
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        stream.write_all(payload).await.unwrap();
+        let mut echoed = vec![0_u8; payload.len()];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+    }
+}

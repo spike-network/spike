@@ -1615,7 +1615,7 @@ async fn load_snapshot_at_revision(
         );
     }
 
-    let engine = PolicyEngine::with_dial_opts_and_metrics(
+    let engine = PolicyEngine::with_runtime_context(
         table,
         crate::runtime::outbound::DialOptions {
             ipv6: general.ipv6,
@@ -1623,6 +1623,7 @@ async fn load_snapshot_at_revision(
             ..Default::default()
         },
         Arc::clone(options.runtime_metrics),
+        directories.clone(),
     );
 
     let remote_opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {

@@ -221,6 +221,7 @@ pub struct DockerServiceSpec {
     read_only_mounts: Vec<(PathBuf, String)>,
     read_write_mounts: Vec<(PathBuf, String)>,
     capabilities: Vec<String>,
+    devices: Vec<String>,
     sysctls: Vec<(String, String)>,
     command: Vec<String>,
     network: Option<String>,
@@ -238,6 +239,7 @@ impl DockerServiceSpec {
             read_only_mounts: Vec::new(),
             read_write_mounts: Vec::new(),
             capabilities: Vec::new(),
+            devices: Vec::new(),
             sysctls: Vec::new(),
             command: Vec::new(),
             network: None,
@@ -276,6 +278,11 @@ impl DockerServiceSpec {
 
     pub fn capability(mut self, capability: impl Into<String>) -> Self {
         self.capabilities.push(capability.into());
+        self
+    }
+
+    pub fn device(mut self, device: impl Into<String>) -> Self {
+        self.devices.push(device.into());
         self
     }
 
@@ -411,6 +418,9 @@ impl DockerService {
         }
         for capability in &spec.capabilities {
             command.args(["--cap-add", capability]);
+        }
+        for device in &spec.devices {
+            command.args(["--device", device]);
         }
         for (name, value) in &spec.sysctls {
             command.args(["--sysctl", &format!("{name}={value}")]);
