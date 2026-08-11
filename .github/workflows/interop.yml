@@ -493,13 +493,14 @@ jobs:
           retention-days: 7
 
   trust-tunnel:
-    name: Trust Tunnel TLS/auth/cert/concurrency/rebuild/chaining
+    name: Trust Tunnel TLS/auth/cert/concurrency/idle/rebuild/chaining
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: target/interop-logs/trust-tunnel
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-trust-tunnel
+      SPIKE_INTEROP_TRUST_TUNNEL_IDLE_SECONDS: "30"
 
     steps:
       - name: Check out repository
