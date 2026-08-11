@@ -87,6 +87,7 @@ readonly cases=(
     "tuic-v4|tuic|interop-tuic|interop_tuic|tuic_v4_token_tcp_and_udp_interoperate"
     "tuic-v5|tuic|interop-tuic|interop_tuic|tuic_v5_quic_tcp_and_udp_interoperate"
     "anytls|anytls|interop-anytls|interop_anytls|anytls_tls_reuse_tcp_and_udp_interoperate"
+    "dns-udp|dns|interop-dns|interop_dns|dns_over_udp_reference_server_interoperates"
     "dns-tcp|dns|interop-dns|interop_dns|dns_over_tcp_reference_server_interoperates"
     "doh|dns|interop-dns|interop_dns|doh_reference_server_interoperates"
     "dot|dns|interop-dns|interop_dns|dot_reference_server_interoperates"

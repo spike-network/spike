@@ -20,6 +20,7 @@ const ANSWER_ADDRESS: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 77);
 
 #[derive(Clone, Copy)]
 enum DedicatedDnsTransport {
+    PlainUdp,
     PlainTcp,
     Doh,
     Doh3,
@@ -30,6 +31,7 @@ enum DedicatedDnsTransport {
 impl DedicatedDnsTransport {
     fn label(self) -> &'static str {
         match self {
+            Self::PlainUdp => "udp",
             Self::PlainTcp => "tcp",
             Self::Doh => "doh",
             Self::Doh3 => "doh3",
@@ -40,7 +42,7 @@ impl DedicatedDnsTransport {
 
     fn port(self) -> u16 {
         match self {
-            Self::PlainTcp => TCP_PORT,
+            Self::PlainUdp | Self::PlainTcp => TCP_PORT,
             Self::Doh => DOH_PORT,
             Self::Doh3 => DOH3_PORT,
             Self::Dot => DOT_PORT,
@@ -50,6 +52,7 @@ impl DedicatedDnsTransport {
 
     fn endpoint(self, host_port: u16) -> String {
         match self {
+            Self::PlainUdp => format!("127.0.0.1:{host_port}"),
             Self::PlainTcp => format!("tcp://127.0.0.1:{host_port}"),
             Self::Doh => format!("https://127.0.0.1:{host_port}/dns-query"),
             Self::Doh3 => format!("h3://127.0.0.1:{host_port}/dns-query"),
@@ -62,7 +65,7 @@ impl DedicatedDnsTransport {
         let mut command = vec!["-l".into(), "0.0.0.0".into()];
         command.extend([
             match self {
-                Self::PlainTcp => "-p".into(),
+                Self::PlainUdp | Self::PlainTcp => "-p".into(),
                 Self::Doh | Self::Doh3 => "--https-port".into(),
                 Self::Dot => "--tls-port".into(),
                 Self::Doq => "--quic-port".into(),
@@ -72,7 +75,7 @@ impl DedicatedDnsTransport {
         if matches!(self, Self::Doh3) {
             command.push("--http3".into());
         }
-        if !matches!(self, Self::PlainTcp) {
+        if !matches!(self, Self::PlainUdp | Self::PlainTcp) {
             command.extend([
                 "--tls-crt".into(),
                 "/config/server.crt".into(),
@@ -89,13 +92,13 @@ impl DedicatedDnsTransport {
     fn published_port(self) -> PublishedPort {
         match self {
             Self::PlainTcp | Self::Doh | Self::Dot => PublishedPort::tcp(self.port()),
-            Self::Doh3 | Self::Doq => PublishedPort::udp(self.port()),
+            Self::PlainUdp | Self::Doh3 | Self::Doq => PublishedPort::udp(self.port()),
         }
     }
 
     fn profile_setting(self, endpoint: &str) -> String {
         match self {
-            Self::PlainTcp => format!("dns-server = {endpoint}"),
+            Self::PlainUdp | Self::PlainTcp => format!("dns-server = {endpoint}"),
             Self::Doh | Self::Doh3 | Self::Dot | Self::Doq => {
                 format!("encrypted-dns-server = {endpoint}")
             }
@@ -228,6 +231,12 @@ async fn doh_reference_server_interoperates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker; run only in the dedicated DNS interop job"]
+async fn dns_over_udp_reference_server_interoperates() {
+    reference_server_interoperates(DedicatedDnsTransport::PlainUdp).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker; run only in the dedicated DNS interop job"]
 async fn dns_over_tcp_reference_server_interoperates() {
     reference_server_interoperates(DedicatedDnsTransport::PlainTcp).await;
 }
@@ -264,7 +273,9 @@ async fn reference_server_interoperates(transport: DedicatedDnsTransport) {
         | DedicatedDnsTransport::Dot => service
             .wait_for_tcp(transport.port(), Duration::from_secs(30))
             .unwrap(),
-        DedicatedDnsTransport::Doh3 | DedicatedDnsTransport::Doq => service
+        DedicatedDnsTransport::PlainUdp
+        | DedicatedDnsTransport::Doh3
+        | DedicatedDnsTransport::Doq => service
             .wait_for_udp(transport.port(), Duration::from_secs(30))
             .unwrap(),
     };

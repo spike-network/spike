@@ -834,6 +834,12 @@ jobs:
       - name: Validate dedicated-DNS suite without Docker startup
         run: cargo test --features interop-dns --test interop_dns
 
+      - name: Run DNS-over-UDP reference suite
+        run: >-
+          cargo test --features interop-dns --test interop_dns
+          dns_over_udp_reference_server_interoperates
+          -- --ignored --exact --nocapture
+
       - name: Run DNS-over-TCP reference suite
         run: >-
           cargo test --features interop-dns --test interop_dns
