@@ -317,6 +317,45 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     .await;
     assert_proxy_failure(untrusted.http_port, "TUIC v5 untrusted certificate").await;
 
+    let hopping_relay = DockerService::start(
+        DockerServiceSpec::new(
+            "tuic-v5-port-hopping",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::udp(HOP_PORT_A))
+        .publish(PublishedPort::udp(HOP_PORT_B))
+        .command([
+            "-D",
+            "-L",
+            "udp://:10000/tuic.test:8443?keepAlive=true&ttl=30s&readBufferSize=65535",
+            "-L",
+            "udp://:10001/tuic.test:8443?keepAlive=true&ttl=30s&readBufferSize=65535",
+        ]),
+    )
+    .unwrap();
+    for port in [HOP_PORT_A, HOP_PORT_B] {
+        hopping_relay
+            .wait_for_udp(port, Duration::from_secs(20))
+            .unwrap();
+    }
+    let hop_a = hopping_relay
+        .host_port(PublishedPort::udp(HOP_PORT_A))
+        .unwrap();
+    let hop_b = hopping_relay
+        .host_port(PublishedPort::udp(HOP_PORT_B))
+        .unwrap();
+    let hopping = SpikeProcess::start_with_options(
+        hop_a,
+        TuicVersion::V5,
+        TOKEN,
+        PASSWORD,
+        true,
+        Some((hop_a, hop_b)),
+    )
+    .await;
+    assert_port_hopping_round_trip(hopping.http_port).await;
+
     let tuic_log = std::fs::read_to_string(tuic.stop().unwrap()).unwrap();
     assert!(
         tuic_log.contains("itsusinn/tuic-server:2.0.0-dev1@sha256:"),
@@ -324,8 +363,8 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     );
     assert_eq!(
         tuic_log.matches(": authenticated ").count(),
-        5,
-        "concurrent and successive TCP dials should share one authenticated TUIC v5 session; direct UDP, chained TCP/UDP, and restart use four additional sessions: {tuic_log}"
+        6,
+        "concurrent and successive TCP dials should share one authenticated TUIC v5 session; direct UDP, chained TCP/UDP, restart, and hopping use five additional sessions: {tuic_log}"
     );
     let datagram_relay_log = std::fs::read_to_string(datagram_relay.stop().unwrap()).unwrap();
     assert!(
@@ -338,10 +377,23 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
         restart_relay_log.contains("gogost/gost:3.2.6@sha256:"),
         "{restart_relay_log}"
     );
+    let hopping_relay_log = std::fs::read_to_string(hopping_relay.stop().unwrap()).unwrap();
+    assert!(
+        hopping_relay_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{hopping_relay_log}"
+    );
+    for service in ["service-0", "service-1"] {
+        assert!(
+            hopping_relay_log.lines().any(|line| {
+                line.contains("\"client\":") && line.contains(&format!("\"service\":\"{service}\""))
+            }),
+            "TUIC v5 port hopping did not send traffic through {service}: {hopping_relay_log}"
+        );
+    }
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        5,
+        7,
         "{origin_log}"
     );
     network.stop().unwrap();
