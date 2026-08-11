@@ -16,6 +16,7 @@ const H2_HOST: &str = "h2.test";
 const PASSWORD: &str = "interop-password";
 const H2_PORT: u16 = 8443;
 const RESTART_RELAY_PORT: u16 = 8081;
+const CONCURRENT_TUNNELS: usize = 8;
 
 struct SpikeProcess {
     child: Child,
@@ -201,6 +202,29 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
     );
     assert_origin_round_trip(&mut recovered, "h2 after server restart").await;
 
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..CONCURRENT_TUNNELS {
+        let spike_port = spike.http_port;
+        tasks.spawn(async move {
+            let mut tunnel = open_connect(spike_port).await;
+            let head = read_http_head(&mut tunnel).await;
+            assert!(
+                head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+                "concurrent h2 tunnel {index}: {}",
+                String::from_utf8_lossy(&head)
+            );
+            (index, tunnel)
+        });
+    }
+    let mut concurrent_tunnels = Vec::with_capacity(CONCURRENT_TUNNELS);
+    while let Some(result) = tasks.join_next().await {
+        concurrent_tunnels.push(result.unwrap());
+    }
+    concurrent_tunnels.sort_by_key(|(index, _)| *index);
+    for (index, tunnel) in &mut concurrent_tunnels {
+        assert_origin_round_trip(tunnel, &format!("concurrent h2 tunnel {index}")).await;
+    }
+
     let wrong_auth = SpikeProcess::start(server_port, "wrong-password").await;
     assert_connect_failure(wrong_auth.http_port, "wrong h2 credentials").await;
     let untrusted = SpikeProcess::start_untrusted(server_port).await;
@@ -237,7 +261,7 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
     let clients = successful_h2_clients(&proxy_log);
     assert_eq!(
         clients.len(),
-        5,
+        8,
         "direct pool, replacement, or intentionally unpooled chained sessions behaved unexpectedly: {proxy_log}"
     );
     let restart_relay_log = std::fs::read_to_string(restart_relay.stop().unwrap()).unwrap();
@@ -253,7 +277,7 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        6,
+        14,
         "{origin_log}"
     );
     network.stop().unwrap();

@@ -13,7 +13,7 @@ use http::{Method, Request};
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
@@ -47,13 +47,16 @@ pub async fn dial_h2_connect(
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let session = get_or_create_session(cfg, opts).await?;
-    match session.open_tunnel(target_host, target_port).await {
+    let (session, reservation) = get_or_create_session(cfg, opts).await?;
+    match session
+        .open_tunnel(target_host, target_port, reservation)
+        .await
+    {
         Ok(tunnel) => Ok(tunnel),
         Err(error) if !session.alive() => {
-            let replacement = get_or_create_session(cfg, opts).await?;
+            let (replacement, reservation) = get_or_create_session(cfg, opts).await?;
             replacement
-                .open_tunnel(target_host, target_port)
+                .open_tunnel(target_host, target_port, reservation)
                 .await
                 .with_context(|| format!("h2 session replacement after: {error:#}"))
         }
@@ -73,7 +76,12 @@ pub async fn dial_h2_connect_over(
     target_port: u16,
 ) -> Result<AnyStream> {
     let session = H2Session::connect_over(cfg, stream).await?;
-    session.open_tunnel(target_host, target_port).await
+    let reservation = session
+        .try_reserve(cfg.max_streams.max(1))
+        .context("reserve h2 stream capacity")?;
+    session
+        .open_tunnel(target_host, target_port, reservation)
+        .await
 }
 
 // --- session pool ---
@@ -91,6 +99,7 @@ struct PoolKey {
     client_identity: Option<[u8; 32]>,
     headers: String,
     trust: bool,
+    max_streams: usize,
 }
 
 struct PoolEntry {
@@ -99,15 +108,53 @@ struct PoolEntry {
 
 static POOL: std::sync::OnceLock<Mutex<std::collections::HashMap<PoolKey, VecDeque<PoolEntry>>>> =
     std::sync::OnceLock::new();
+static CREATION_GATES: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<PoolKey, Weak<AsyncMutex<()>>>>,
+> = std::sync::OnceLock::new();
 
 fn pool() -> &'static Mutex<std::collections::HashMap<PoolKey, VecDeque<PoolEntry>>> {
     POOL.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+fn creation_gate(key: &PoolKey) -> Arc<AsyncMutex<()>> {
+    let gates = CREATION_GATES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut gates = gates.lock().unwrap();
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    if let Some(gate) = gates.get(key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(AsyncMutex::new(()));
+    gates.insert(key.clone(), Arc::downgrade(&gate));
+    gate
+}
+
+fn pooled_session_with_capacity(
+    key: &PoolKey,
+    max_streams: usize,
+) -> Option<(Arc<H2Session>, H2StreamReservation)> {
+    let mut map = pool().lock().unwrap();
+    let queue = map.get_mut(key)?;
+    let entries = queue.len();
+    for _ in 0..entries {
+        let entry = queue.pop_front()?;
+        if !entry.session.alive() {
+            continue;
+        }
+        let reservation = entry.session.try_reserve(max_streams);
+        let session = Arc::clone(&entry.session);
+        queue.push_back(entry);
+        if let Some(reservation) = reservation {
+            return Some((session, reservation));
+        }
+    }
+    None
+}
+
 async fn get_or_create_session(
     cfg: &H2ConnectConfig,
     opts: crate::runtime::outbound::DialOptions,
-) -> Result<Arc<H2Session>> {
+) -> Result<(Arc<H2Session>, H2StreamReservation)> {
+    let max_streams = cfg.max_streams.max(1);
     let key = PoolKey {
         server: cfg.server.clone(),
         port: cfg.port,
@@ -123,32 +170,30 @@ async fn get_or_create_session(
             .map(crate::runtime::outbound::trojan::TlsClientIdentity::cache_key),
         headers: cfg.headers.clone().unwrap_or_default(),
         trust: cfg.trust_tunnel,
+        max_streams,
     };
 
-    // Try reuse a session with free capacity
-    {
-        let mut map = pool().lock().unwrap();
-        if let Some(q) = map.get_mut(&key) {
-            while let Some(entry) = q.pop_front() {
-                if entry.session.alive() && entry.session.active_streams() < cfg.max_streams.max(1)
-                {
-                    let s = entry.session.clone();
-                    q.push_back(entry);
-                    return Ok(s);
-                }
-            }
-        }
+    if let Some(session) = pooled_session_with_capacity(&key, max_streams) {
+        return Ok(session);
     }
 
+    let gate = creation_gate(&key);
+    let _guard = gate.lock().await;
+    if let Some(session) = pooled_session_with_capacity(&key, max_streams) {
+        return Ok(session);
+    }
     let session = H2Session::connect(cfg, opts).await?;
     let session = Arc::new(session);
+    let reservation = session
+        .try_reserve(max_streams)
+        .context("reserve new h2 session capacity")?;
     {
         let mut map = pool().lock().unwrap();
         map.entry(key).or_default().push_back(PoolEntry {
             session: session.clone(),
         });
     }
-    Ok(session)
+    Ok((session, reservation))
 }
 
 struct H2Session {
@@ -223,11 +268,34 @@ impl H2Session {
         self.dead.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    fn active_streams(&self) -> usize {
-        self.active.load(std::sync::atomic::Ordering::Relaxed)
+    fn try_reserve(&self, max_streams: usize) -> Option<H2StreamReservation> {
+        let mut active = self.active.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if active >= max_streams {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                active,
+                active + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(H2StreamReservation {
+                        active: Arc::clone(&self.active),
+                    });
+                }
+                Err(current) => active = current,
+            }
+        }
     }
 
-    async fn open_tunnel(&self, host: &str, port: u16) -> Result<AnyStream> {
+    async fn open_tunnel(
+        &self,
+        host: &str,
+        port: u16,
+        reservation: H2StreamReservation,
+    ) -> Result<AnyStream> {
         let authority = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
@@ -284,15 +352,13 @@ impl H2Session {
             bail!("h2 CONNECT failed: {}", resp.status());
         }
 
-        self.active
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let recv = resp.into_body();
         Ok(AnyStream::new(H2Tunnel {
             send: Some(send),
             recv,
             read_buf: bytes::Bytes::new(),
             read_pos: 0,
-            active: self.active.clone(),
+            _reservation: reservation,
         }))
     }
 }
@@ -327,18 +393,27 @@ fn base64_basic(s: &str) -> String {
     out
 }
 
+struct H2StreamReservation {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for H2StreamReservation {
+    fn drop(&mut self) {
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 struct H2Tunnel {
     send: Option<h2::SendStream<bytes::Bytes>>,
     recv: h2::RecvStream,
     read_buf: bytes::Bytes,
     read_pos: usize,
-    active: Arc<std::sync::atomic::AtomicUsize>,
+    _reservation: H2StreamReservation,
 }
 
 impl Drop for H2Tunnel {
     fn drop(&mut self) {
-        self.active
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(mut s) = self.send.take() {
             let _ = s.send_data(bytes::Bytes::new(), true);
         }
