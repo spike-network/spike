@@ -1,0 +1,22 @@
+[profile.ci]
+test-threads = "num-cpus"
+
+# These integration targets use process-local mutexes to protect listener
+# handoff or shared runtime state. Nextest runs each test in its own process,
+# so preserve the same exclusion with runner-level groups.
+[test-groups]
+control-ui = { max-threads = 1 }
+provider-refresh = { max-threads = 1 }
+runtime-boundaries = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary_id(spike-core::control_ui)"
+test-group = "control-ui"
+
+[[profile.default.overrides]]
+filter = "binary_id(spike-core::provider_refresh)"
+test-group = "provider-refresh"
+
+[[profile.default.overrides]]
+filter = "binary_id(spike-core::runtime_boundaries)"
+test-group = "runtime-boundaries"
