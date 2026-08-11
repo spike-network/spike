@@ -4,6 +4,7 @@
 mod interop;
 
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -22,6 +23,7 @@ const TUIC_PORT: u16 = 8443;
 const UDP_ECHO_PORT: u16 = 9000;
 const HOP_PORT_A: u16 = 10_000;
 const HOP_PORT_B: u16 = 10_001;
+const REUSE_RELAY_PORT: u16 = 10_002;
 
 #[derive(Clone, Copy)]
 enum TuicVersion {
@@ -186,9 +188,12 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     let udp_echo = UdpEcho::start().await;
     let server_port = tuic.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
     let spike = SpikeProcess::start(server_port, TuicVersion::V5).await;
-    assert_tcp_round_trip(spike.http_port, "TUIC v5").await;
+    tokio::join!(
+        assert_tcp_round_trip(spike.http_port, "TUIC v5 concurrent stream 1"),
+        assert_tcp_round_trip(spike.http_port, "TUIC v5 concurrent stream 2"),
+    );
     assert_udp_round_trip(spike.socks_port, udp_echo.port, "TUIC v5").await;
-    assert_tcp_round_trip(spike.http_port, "TUIC v5 fresh session after close").await;
+    assert_tcp_round_trip(spike.http_port, "TUIC v5 reused session after close").await;
     drop(udp_echo);
 
     let wrong_auth = SpikeProcess::start_with_options(
@@ -218,10 +223,15 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
         tuic_log.contains("itsusinn/tuic-server:2.0.0-dev1@sha256:"),
         "{tuic_log}"
     );
+    assert_eq!(
+        tuic_log.matches(": authenticated ").count(),
+        2,
+        "concurrent and successive TCP dials should share one authenticated TUIC v5 session; UDP uses a second session: {tuic_log}"
+    );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        2,
+        3,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -273,8 +283,31 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
         .unwrap();
 
     let server_port = tuic.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
-    let spike = SpikeProcess::start(server_port, TuicVersion::V4).await;
-    assert_tcp_round_trip(spike.http_port, "TUIC v4 token").await;
+    let reuse_relay = DockerService::start(
+        DockerServiceSpec::new(
+            "tuic-v4-reuse-relay",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::udp(REUSE_RELAY_PORT))
+        .command([
+            "-D",
+            "-L",
+            "udp://:10002/tuic.test:8443?keepAlive=true&ttl=30s&readBufferSize=65535",
+        ]),
+    )
+    .unwrap();
+    reuse_relay
+        .wait_for_udp(REUSE_RELAY_PORT, Duration::from_secs(20))
+        .unwrap();
+    let reuse_relay_port = reuse_relay
+        .host_port(PublishedPort::udp(REUSE_RELAY_PORT))
+        .unwrap();
+    let spike = SpikeProcess::start(reuse_relay_port, TuicVersion::V4).await;
+    tokio::join!(
+        assert_tcp_round_trip(spike.http_port, "TUIC v4 concurrent stream 1"),
+        assert_tcp_round_trip(spike.http_port, "TUIC v4 concurrent stream 2"),
+    );
     assert_udp_round_trip_to(
         spike.socks_port,
         UDP_ECHO_HOST,
@@ -282,7 +315,7 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
         "TUIC v4 token",
     )
     .await;
-    assert_tcp_round_trip(spike.http_port, "TUIC v4 fresh session after close").await;
+    assert_tcp_round_trip(spike.http_port, "TUIC v4 reused session after close").await;
 
     let wrong_auth = SpikeProcess::start_with_options(
         server_port,
@@ -345,6 +378,18 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
         "{tuic_log}"
     );
 
+    let reuse_relay_log = std::fs::read_to_string(reuse_relay.stop().unwrap()).unwrap();
+    assert!(
+        reuse_relay_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{reuse_relay_log}"
+    );
+    let reuse_clients = udp_relay_clients(&reuse_relay_log, "service-0");
+    assert_eq!(
+        reuse_clients.len(),
+        2,
+        "concurrent and successive TCP dials should share one TUIC v4 QUIC client, while UDP uses a second: {reuse_relay_log}"
+    );
+
     let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
     assert!(
         relay_log.contains("gogost/gost:3.2.6@sha256:"),
@@ -363,10 +408,20 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        4,
+        5,
         "{origin_log}"
     );
     network.stop().unwrap();
+}
+
+fn udp_relay_clients(log: &str, service: &str) -> HashSet<String> {
+    log.lines()
+        .filter_map(|line| {
+            let value: serde_json::Value = serde_json::from_str(&line[line.find('{')?..]).ok()?;
+            (value.get("service")?.as_str()? == service)
+                .then(|| value.get("client")?.as_str().map(str::to_string))?
+        })
+        .collect()
 }
 
 fn start_tuic_v4_service(

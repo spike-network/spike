@@ -696,7 +696,7 @@ jobs:
           retention-days: 7
 
   tuic:
-    name: TUIC v4/v5 TCP/UDP/failures/hopping
+    name: TUIC v4/v5 TCP/UDP/reuse/failures/hopping
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
