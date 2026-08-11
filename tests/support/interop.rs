@@ -96,6 +96,15 @@ pub fn host_udp_forward_port() -> u16 {
     host_bind_port("SPIKE_INTEROP_HOST_UDP_FORWARD_PORT")
 }
 
+/// Global Spike TCP idle timeout used by long-lived interop cases.
+///
+/// The default matches the runtime. Soak campaigns raise it above their
+/// protocol-specific idle window so the generic inbound timeout does not mask
+/// the transport under test.
+pub fn tcp_idle_timeout_seconds() -> String {
+    std::env::var("SPIKE_INTEROP_TCP_IDLE_TIMEOUT_SECONDS").unwrap_or_else(|_| "300".to_string())
+}
+
 fn host_bind_port(variable: &str) -> u16 {
     std::env::var(variable)
         .ok()

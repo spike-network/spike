@@ -60,6 +60,7 @@ impl SpikeProcess {
     async fn start_with_profile(profile: PathBuf) -> Self {
         let http_port = reserve_tcp_port();
         let socks_port = reserve_tcp_port();
+        let tcp_idle_timeout = interop::tcp_idle_timeout_seconds();
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -71,6 +72,8 @@ impl SpikeProcess {
                 &http_port.to_string(),
                 "--socks-port",
                 &socks_port.to_string(),
+                "--tcp-idle-timeout",
+                &tcp_idle_timeout,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

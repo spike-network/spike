@@ -7,6 +7,7 @@ readonly duration_seconds="${SPIKE_SOAK_DURATION_SECONDS:-0}"
 readonly case_timeout_seconds="${SPIKE_SOAK_CASE_TIMEOUT_SECONDS:-1800}"
 readonly idle_seconds="${SPIKE_SOAK_IDLE_SECONDS:-30}"
 readonly hop_cycles="${SPIKE_SOAK_HOP_CYCLES:-30}"
+readonly tcp_idle_timeout_seconds="${SPIKE_SOAK_TCP_IDLE_TIMEOUT_SECONDS:-$((idle_seconds + 60))}"
 readonly log_root="${SPIKE_SOAK_LOG_DIR:-target/interop-soak}"
 readonly toolchain="${SPIKE_SOAK_TOOLCHAIN:-}"
 protocols="${SPIKE_SOAK_PROTOCOLS:-all}"
@@ -36,6 +37,7 @@ require_non_negative_integer SPIKE_SOAK_DURATION_SECONDS "${duration_seconds}"
 require_positive_integer SPIKE_SOAK_CASE_TIMEOUT_SECONDS "${case_timeout_seconds}"
 require_positive_integer SPIKE_SOAK_IDLE_SECONDS "${idle_seconds}"
 require_positive_integer SPIKE_SOAK_HOP_CYCLES "${hop_cycles}"
+require_positive_integer SPIKE_SOAK_TCP_IDLE_TIMEOUT_SECONDS "${tcp_idle_timeout_seconds}"
 
 for command in cargo docker timeout tee; do
     if ! command -v "${command}" >/dev/null 2>&1; then
@@ -61,6 +63,7 @@ export SPIKE_INTEROP_VMESS_IDLE_SECONDS="${idle_seconds}"
 export SPIKE_INTEROP_ANYTLS_IDLE_SECONDS="${idle_seconds}"
 export SPIKE_INTEROP_HYSTERIA2_HOP_CYCLES="${hop_cycles}"
 export SPIKE_INTEROP_TUIC_HOP_CYCLES="${hop_cycles}"
+export SPIKE_INTEROP_TCP_IDLE_TIMEOUT_SECONDS="${tcp_idle_timeout_seconds}"
 
 if [[ -n "${toolchain}" ]]; then
     cargo_command=(cargo "+${toolchain}")
