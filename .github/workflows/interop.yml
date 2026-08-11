@@ -645,7 +645,7 @@ jobs:
           retention-days: 7
 
   hysteria2:
-    name: Hysteria2 TCP/UDP/reuse/failures/hopping
+    name: Hysteria2 TCP/UDP/reuse/restart/failures/hopping
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

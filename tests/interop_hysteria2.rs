@@ -211,19 +211,9 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     }
     drop(udp_echo);
 
-    let plain_port = plain.host_port(PublishedPort::udp(HYSTERIA_PORT)).unwrap();
-    let recovered = SpikeProcess::start(plain_port, Variant::Plain).await;
-    assert_tcp_round_trip(recovered.http_port, "plain new session").await;
-
-    let wrong_auth =
-        SpikeProcess::start_with_options(plain_port, Variant::Plain, "wrong-password", true, None)
-            .await;
-    assert_connect_failure(wrong_auth.http_port, "wrong Hysteria2 password").await;
-
-    let untrusted =
-        SpikeProcess::start_with_options(plain_port, Variant::Plain, PASSWORD, false, None).await;
-    assert_connect_failure(untrusted.http_port, "untrusted Hysteria2 certificate").await;
-
+    // Keep the client-facing endpoint stable while the Hysteria container
+    // restarts. A private UDP relay avoids Docker's published-port conntrack
+    // becoming part of the recovery behavior under test.
     let relay = DockerService::start(
         DockerServiceSpec::new(
             "hysteria2-port-hopping",
@@ -246,6 +236,27 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     }
     let hop_a = relay.host_port(PublishedPort::udp(HOP_PORT_A)).unwrap();
     let hop_b = relay.host_port(PublishedPort::udp(HOP_PORT_B)).unwrap();
+    let restart_recovery = SpikeProcess::start(hop_a, Variant::Plain).await;
+    assert_tcp_round_trip(restart_recovery.http_port, "plain before server restart").await;
+    restart_service(&plain);
+    plain
+        .wait_for_udp(HYSTERIA_PORT, Duration::from_secs(30))
+        .unwrap();
+    assert_tcp_round_trip(restart_recovery.http_port, "plain after server restart").await;
+
+    let plain_port = hop_a;
+    let recovered = SpikeProcess::start(plain_port, Variant::Plain).await;
+    assert_tcp_round_trip(recovered.http_port, "plain new session").await;
+
+    let wrong_auth =
+        SpikeProcess::start_with_options(plain_port, Variant::Plain, "wrong-password", true, None)
+            .await;
+    assert_connect_failure(wrong_auth.http_port, "wrong Hysteria2 password").await;
+
+    let untrusted =
+        SpikeProcess::start_with_options(plain_port, Variant::Plain, PASSWORD, false, None).await;
+    assert_connect_failure(untrusted.http_port, "untrusted Hysteria2 certificate").await;
+
     let hopping = SpikeProcess::start_with_options(
         hop_a,
         Variant::Plain,
@@ -268,8 +279,8 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     );
     assert_eq!(
         plain_log.matches("client connected").count(),
-        4,
-        "three successive TCP flows should reuse one authenticated Hysteria2 session: {plain_log}"
+        6,
+        "successive TCP flows should reuse one authenticated Hysteria2 session and rebuild it after restart: {plain_log}"
     );
     let salamander_log = std::fs::read_to_string(salamander.stop().unwrap()).unwrap();
     assert!(
@@ -279,10 +290,23 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        7,
+        9,
         "{origin_log}"
     );
     network.stop().unwrap();
+}
+
+fn restart_service(service: &DockerService) {
+    let output = Command::new("docker")
+        .args(["restart", service.container_id()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "docker restart failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn start_hysteria_service(

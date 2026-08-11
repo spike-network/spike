@@ -76,6 +76,11 @@ struct Hy2Session {
     _endpoint: Endpoint,
 }
 
+enum Hy2TcpOpen {
+    Connected(AnyStream),
+    Rejected(String),
+}
+
 static SESSION_CACHE: OnceLock<SessionCache<Hy2SessionKey, Hy2Session>> = OnceLock::new();
 
 fn session_cache() -> &'static SessionCache<Hy2SessionKey, Hy2Session> {
@@ -132,33 +137,71 @@ async fn dial_hysteria2_inner(
         policy_transport: datagram.is_some(),
     };
     let cache = session_cache();
+    let mut datagram = datagram;
     let cached = cache
         .get(&key)
         .filter(|(_, session)| session.conn.close_reason().is_none());
-    let (cell, session) = if let Some(cached) = cached {
-        cached
-    } else {
-        if let Some((cell, _)) = cache.get(&key) {
-            cache.remove_if(&key, &cell);
+    if let Some((cell, session)) = cached {
+        // A restarted server may silently discard packets for an old QUIC
+        // connection until its idle timeout expires. Give a reused session
+        // a bounded slice of the configured dial budget (at most half and
+        // capped at two seconds), then rebuild it once so one stale cache
+        // entry cannot consume the entire caller deadline.
+        let retry_timeout = (dial_opts.timeout / 2)
+            .min(std::time::Duration::from_secs(2))
+            .max(std::time::Duration::from_millis(1));
+        match tokio::time::timeout(
+            retry_timeout,
+            open_tcp_stream(session, target_host, target_port),
+        )
+        .await
+        {
+            Ok(Ok(Hy2TcpOpen::Connected(stream))) => return Ok(stream),
+            Ok(Ok(Hy2TcpOpen::Rejected(message))) => {
+                bail!("hysteria2 TCP dial rejected: {message}")
+            }
+            Ok(Err(error)) => {
+                debug!(%error, "hysteria2 cached session failed; rebuilding");
+            }
+            Err(_) => {
+                debug!(
+                    timeout_ms = retry_timeout.as_millis(),
+                    "hysteria2 cached session timed out; rebuilding"
+                );
+            }
         }
-        let config = cfg.clone();
-        cache
-            .get_or_try_init(key.clone(), || async move {
-                connect_session(&config, dial_opts, datagram)
-                    .await
-                    .map(Arc::new)
-            })
-            .await?
-    };
+        cache.remove_if(&key, &cell);
+    }
 
-    // Open proxy stream on the shared authenticated connection.
-    let (mut send, mut recv) = match session.conn.open_bi().await {
-        Ok(streams) => streams,
+    if let Some((cell, _)) = cache.get(&key) {
+        cache.remove_if(&key, &cell);
+    }
+    let config = cfg.clone();
+    let (cell, session) = cache
+        .get_or_try_init(key.clone(), || async move {
+            connect_session(&config, dial_opts, datagram.take())
+                .await
+                .map(Arc::new)
+        })
+        .await?;
+
+    match open_tcp_stream(session, target_host, target_port).await {
+        Ok(Hy2TcpOpen::Connected(stream)) => Ok(stream),
+        Ok(Hy2TcpOpen::Rejected(message)) => bail!("hysteria2 TCP dial rejected: {message}"),
         Err(error) => {
             cache.remove_if(&key, &cell);
-            return Err(error).context("hysteria2 open_bi");
+            Err(error)
         }
-    };
+    }
+}
+
+async fn open_tcp_stream(
+    session: Arc<Hy2Session>,
+    target_host: &str,
+    target_port: u16,
+) -> Result<Hy2TcpOpen> {
+    // Open proxy stream on the shared authenticated connection.
+    let (mut send, mut recv) = session.conn.open_bi().await.context("hysteria2 open_bi")?;
 
     let addr_str = format!("{target_host}:{target_port}");
     let req = encode_tcp_request(&addr_str);
@@ -167,16 +210,18 @@ async fn dial_hysteria2_inner(
         .context("hysteria2 write TCPRequest")?;
 
     // Read TCPResponse
-    let (ok, msg) = read_tcp_response(&mut recv).await?;
+    let (ok, msg) = read_tcp_response(&mut recv)
+        .await
+        .context("hysteria2 read TCPResponse")?;
     if !ok {
-        bail!("hysteria2 TCP dial rejected: {msg}");
+        return Ok(Hy2TcpOpen::Rejected(msg));
     }
 
-    Ok(AnyStream::new(Hy2Stream {
+    Ok(Hy2TcpOpen::Connected(AnyStream::new(Hy2Stream {
         send,
         recv,
         _session: session,
-    }))
+    })))
 }
 
 async fn connect_session(
