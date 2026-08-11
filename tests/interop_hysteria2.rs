@@ -18,6 +18,7 @@ const PASSWORD: &str = "interop-password";
 const HYSTERIA_PORT: u16 = 8443;
 const HOP_PORT_A: u16 = 10_000;
 const HOP_PORT_B: u16 = 10_001;
+const SS_RELAY_PORT: u16 = 8488;
 
 #[derive(Clone, Copy, Debug)]
 enum Variant {
@@ -53,6 +54,19 @@ impl SpikeProcess {
         Self::start_with_options(server_port, variant, PASSWORD, true, None).await
     }
 
+    async fn start_chained(server_host: &str, server_port: u16, relay_port: u16) -> Self {
+        Self::start_configured(
+            server_host,
+            server_port,
+            Variant::Plain,
+            PASSWORD,
+            true,
+            None,
+            Some(relay_port),
+        )
+        .await
+    }
+
     async fn start_with_options(
         server_port: u16,
         variant: Variant,
@@ -60,17 +74,41 @@ impl SpikeProcess {
         skip_cert_verify: bool,
         port_hopping: Option<(u16, u16)>,
     ) -> Self {
+        Self::start_configured(
+            "127.0.0.1",
+            server_port,
+            variant,
+            password,
+            skip_cert_verify,
+            port_hopping,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // arguments map directly to the generated proxy fixture
+    async fn start_configured(
+        server_host: &str,
+        server_port: u16,
+        variant: Variant,
+        password: &str,
+        skip_cert_verify: bool,
+        port_hopping: Option<(u16, u16)>,
+        underlying_port: Option<u16>,
+    ) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
         let profile = write_profile(
+            server_host,
             server_port,
             variant,
             password,
             skip_cert_verify,
             port_hopping,
+            underlying_port,
         );
         let log_dir = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
             .map(PathBuf::from)
@@ -209,6 +247,54 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
         }
         assert_udp_round_trip(spike.socks_port, udp_echo.port, variant.label()).await;
     }
+
+    let datagram_relay = DockerService::start(
+        DockerServiceSpec::new(
+            "hysteria2-ss-relay",
+            interop::reference_image("shadowsocks-libev").unwrap(),
+        )
+        .network(&network)
+        .extra_host(HOST_ECHO_NAME, "host-gateway")
+        .publish(PublishedPort::tcp(SS_RELAY_PORT))
+        .publish(PublishedPort::udp(SS_RELAY_PORT))
+        .command([
+            "ss-server".to_string(),
+            "-s".to_string(),
+            "0.0.0.0".to_string(),
+            "-p".to_string(),
+            SS_RELAY_PORT.to_string(),
+            "-k".to_string(),
+            PASSWORD.to_string(),
+            "-m".to_string(),
+            "chacha20-ietf-poly1305".to_string(),
+            "-u".to_string(),
+            "-v".to_string(),
+        ]),
+    )
+    .unwrap();
+    datagram_relay
+        .wait_for_tcp(SS_RELAY_PORT, Duration::from_secs(30))
+        .unwrap();
+    let relay_port = datagram_relay
+        .host_port(PublishedPort::udp(SS_RELAY_PORT))
+        .unwrap();
+    let server_host = datagram_relay
+        .host_entry_address(HOST_ECHO_NAME)
+        .unwrap()
+        .to_string();
+    let server_port = plain.host_port(PublishedPort::udp(HYSTERIA_PORT)).unwrap();
+    let chained = SpikeProcess::start_chained(&server_host, server_port, relay_port).await;
+    assert_tcp_round_trip(
+        chained.http_port,
+        "Hysteria2 TCP through Shadowsocks UDP underlying",
+    )
+    .await;
+    assert_udp_round_trip(
+        chained.socks_port,
+        udp_echo.port,
+        "Hysteria2 UDP through Shadowsocks UDP underlying",
+    )
+    .await;
     drop(udp_echo);
 
     // Keep the client-facing endpoint stable while the Hysteria container
@@ -271,6 +357,12 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
         relay_log.contains("gogost/gost:3.2.6@sha256:"),
         "{relay_log}"
     );
+    let datagram_relay_log = std::fs::read_to_string(datagram_relay.stop().unwrap()).unwrap();
+    assert!(
+        datagram_relay_log.contains("shadowsocks/shadowsocks-libev:v3.3.5@sha256:")
+            && datagram_relay_log.contains("[udp] server receive a packet"),
+        "{datagram_relay_log}"
+    );
 
     let plain_log = std::fs::read_to_string(plain.stop().unwrap()).unwrap();
     assert!(
@@ -279,7 +371,7 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     );
     assert_eq!(
         plain_log.matches("client connected").count(),
-        6,
+        8,
         "successive TCP flows should reuse one authenticated Hysteria2 session and rebuild it after restart: {plain_log}"
     );
     let salamander_log = std::fs::read_to_string(salamander.stop().unwrap()).unwrap();
@@ -290,7 +382,7 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        9,
+        10,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -343,11 +435,13 @@ fn reserve_tcp_port() -> u16 {
 }
 
 fn write_profile(
+    server_host: &str,
     server_port: u16,
     variant: Variant,
     password: &str,
     skip_cert_verify: bool,
     port_hopping: Option<(u16, u16)>,
+    underlying_port: Option<u16>,
 ) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-hysteria2-{}-{}.conf",
@@ -360,16 +454,24 @@ fn write_profile(
     let hopping = port_hopping.map_or_else(String::new, |(first, second)| {
         format!(", port-hopping={first};{second}, port-hopping-interval=1")
     });
+    let underlay = underlying_port.map_or_else(String::new, |port| {
+        format!(
+            "Underlay = ss, 127.0.0.1, {port}, encrypt-method=chacha20-ietf-poly1305, \
+             password={PASSWORD}, udp-relay=true\n"
+        )
+    });
+    let underlying = underlying_port.map_or("", |_| ", underlying-proxy=Underlay");
     std::fs::write(
         &path,
         format!(
             "[General]\nloglevel = verbose\n[Proxy]\n\
-             Reference = hysteria2, 127.0.0.1, {server_port}, password={password}, \
-             download-bandwidth=100, sni={HYSTERIA_HOST}, skip-cert-verify={skip_cert_verify}{}{}\n\
+             {underlay}Reference = hysteria2, {server_host}, {server_port}, password={password}, \
+             download-bandwidth=100, sni={HYSTERIA_HOST}, skip-cert-verify={skip_cert_verify}{}{}{}\n\
              [Rule]\n\
              FINAL,Reference\n",
             variant.profile_options(),
             hopping,
+            underlying,
         ),
     )
     .unwrap();
