@@ -354,7 +354,7 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
         Some((hop_a, hop_b)),
     )
     .await;
-    assert_port_hopping_round_trip(hopping.http_port).await;
+    let hopping_requests = assert_port_hopping_round_trip(hopping.http_port).await;
 
     let tuic_log = std::fs::read_to_string(tuic.stop().unwrap()).unwrap();
     assert!(
@@ -393,7 +393,7 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        7,
+        5 + hopping_requests,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -582,7 +582,7 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
         Some((hop_a, hop_b)),
     )
     .await;
-    assert_port_hopping_round_trip(hopping.http_port).await;
+    let hopping_requests = assert_port_hopping_round_trip(hopping.http_port).await;
 
     let tuic_log = std::fs::read_to_string(tuic.stop().unwrap()).unwrap();
     assert!(
@@ -620,7 +620,7 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        8,
+        6 + hopping_requests,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -712,6 +712,14 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
+fn port_hopping_cycles() -> usize {
+    std::env::var("SPIKE_INTEROP_TUIC_HOP_CYCLES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|cycles| *cycles >= 2)
+        .unwrap_or(2)
+}
+
 #[allow(clippy::too_many_arguments)] // arguments map directly to the generated proxy fixture
 fn write_profile(
     server_host: &str,
@@ -796,7 +804,7 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
     );
 }
 
-async fn assert_port_hopping_round_trip(spike_port: u16) {
+async fn assert_port_hopping_round_trip(spike_port: u16) -> usize {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
@@ -814,17 +822,26 @@ async fn assert_port_hopping_round_trip(spike_port: u16) {
         String::from_utf8_lossy(&head)
     );
 
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n")
-        .await
-        .unwrap();
-    read_origin_response(&mut stream, "TUIC hopping before rotation").await;
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    read_origin_response(&mut stream, "TUIC hopping after rotation").await;
+    let cycles = port_hopping_cycles();
+    for cycle in 0..cycles {
+        let connection = if cycle + 1 == cycles {
+            "close"
+        } else {
+            "keep-alive"
+        };
+        stream
+            .write_all(
+                format!("GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: {connection}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        read_origin_response(&mut stream, &format!("TUIC hopping cycle {cycle}")).await;
+        if cycle + 1 < cycles {
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+        }
+    }
+    cycles
 }
 
 async fn read_origin_response(stream: &mut TcpStream, case: &str) {
