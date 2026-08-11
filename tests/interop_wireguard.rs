@@ -6,12 +6,16 @@ mod interop;
 use base64::Engine as _;
 use boringtun::x25519;
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, IpFamily, PublishedPort};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 const TUNNEL_SERVER: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 const TUNNEL_CLIENT: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
@@ -19,6 +23,7 @@ const WG_PORT: u16 = 51_820;
 const DNS_PORT: u16 = 5_353;
 const ORIGIN_NAME: &str = "origin.example.test";
 const WG_ENDPOINT_NAME: &str = "wireguard.example.test";
+const WG_REFRESH_NAME: &str = "refresh.example.test";
 const SS_PASSWORD: &str = "interop-password";
 
 struct KeyPair {
@@ -95,6 +100,7 @@ impl TestFiles {
         endpoint_port: u16,
         dns_server: Ipv4Addr,
         underlying: bool,
+        endpoint_dns: Option<SocketAddr>,
     ) -> PathBuf {
         let profile = self.directory.join(format!("{name}.conf"));
         let encode = |key: &[u8; 32]| base64::engine::general_purpose::STANDARD.encode(key);
@@ -110,10 +116,13 @@ impl TestFiles {
         } else {
             ""
         };
+        let general = endpoint_dns.map_or_else(String::new, |server| {
+            format!("[General]\nencrypted-dns-server = tcp://{server}\nipv6 = true\n\n")
+        });
         std::fs::write(
             &profile,
             format!(
-                "[Proxy]\n\
+                "{general}[Proxy]\n\
                  {underlay}\
                  Reference = wireguard, section-name=reference{underlying_parameter}\n\
                  \n\
@@ -167,6 +176,7 @@ impl SpikeProcess {
             socks_port = reserve_tcp_port();
         }
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .env("SPIKE_INTEROP_WIREGUARD_REFRESH_MS", "200")
             .args([
                 "run",
                 "--file",
@@ -212,6 +222,131 @@ impl SpikeProcess {
                 "Spike listener on {address} did not become ready"
             );
         }
+    }
+}
+
+struct EndpointDns {
+    address: SocketAddr,
+    switched: Arc<AtomicBool>,
+    queries: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl EndpointDns {
+    async fn start(initial: Ipv4Addr, refreshed: Ipv6Addr) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let switched = Arc::new(AtomicBool::new(false));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let task = {
+            let switched = Arc::clone(&switched);
+            let queries = Arc::clone(&queries);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let switched = Arc::clone(&switched);
+                    let queries = Arc::clone(&queries);
+                    tokio::spawn(async move {
+                        loop {
+                            let Ok(length) = stream.read_u16().await else {
+                                return;
+                            };
+                            let mut query = vec![0; usize::from(length)];
+                            if stream.read_exact(&mut query).await.is_err() {
+                                return;
+                            }
+                            let query_type = query
+                                .len()
+                                .checked_sub(4)
+                                .map(|index| u16::from_be_bytes([query[index], query[index + 1]]));
+                            let switched = switched.load(Ordering::Acquire);
+                            let response = match (switched, query_type) {
+                                (false, Some(1)) => a_response(&query, initial),
+                                (true, Some(28)) => aaaa_response(&query, refreshed),
+                                _ => empty_dns_response(&query),
+                            };
+                            if matches!(query_type, Some(1 | 28)) {
+                                queries.fetch_add(1, Ordering::Relaxed);
+                            };
+                            if stream.write_u16(response.len() as u16).await.is_err()
+                                || stream.write_all(&response).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    });
+                }
+            })
+        };
+        Self {
+            address,
+            switched,
+            queries,
+            task,
+        }
+    }
+
+    fn switch(&self) {
+        self.switched.store(true, Ordering::Release);
+    }
+
+    fn query_count(&self) -> usize {
+        self.queries.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for EndpointDns {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct EndpointRelay {
+    forwarded: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl EndpointRelay {
+    async fn start(port: u16, target: SocketAddr) -> Self {
+        let socket = Arc::new(UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).await.unwrap());
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let task = {
+            let socket = Arc::clone(&socket);
+            let forwarded = Arc::clone(&forwarded);
+            tokio::spawn(async move {
+                let mut packet = vec![0; 65_535];
+                while let Ok((length, client)) = socket.recv_from(&mut packet).await {
+                    forwarded.fetch_add(1, Ordering::Relaxed);
+                    let request = packet[..length].to_vec();
+                    let socket = Arc::clone(&socket);
+                    tokio::spawn(async move {
+                        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                        if upstream.send_to(&request, target).await.is_err() {
+                            return;
+                        }
+                        let mut response = vec![0; 65_535];
+                        if let Ok(Ok((length, _))) = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            upstream.recv_from(&mut response),
+                        )
+                        .await
+                        {
+                            let _ = socket.send_to(&response[..length], client).await;
+                        }
+                    });
+                }
+            })
+        };
+        Self { forwarded, task }
+    }
+
+    fn forwarded(&self) -> usize {
+        self.forwarded.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for EndpointRelay {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -333,12 +468,53 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
         wireguard_endpoint.port(),
         dns_ip,
         false,
+        None,
     );
     let direct = SpikeProcess::start(direct_profile, None).await;
     assert_http_round_trip(direct.http_port, ORIGIN_NAME).await;
     assert_http_round_trip(direct.http_port, &origin_ip.to_string()).await;
     assert_socks_udp_dns(direct.socks_port, dns_ip, origin_ip).await;
     drop(direct);
+
+    let endpoint_dns = EndpointDns::start(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST).await;
+    let endpoint_relay = EndpointRelay::start(
+        wireguard_endpoint.port(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, wireguard_endpoint.port())),
+    )
+    .await;
+    let refresh_profile = files.profile(
+        "endpoint-refresh",
+        &client_key.private,
+        &server_key.public,
+        &preshared_key,
+        WG_REFRESH_NAME,
+        wireguard_endpoint.port(),
+        dns_ip,
+        false,
+        Some(endpoint_dns.address),
+    );
+    let refreshing = SpikeProcess::start(refresh_profile, None).await;
+    assert_http_round_trip(refreshing.http_port, &origin_ip.to_string()).await;
+    assert_eq!(endpoint_relay.forwarded(), 0);
+    let initial_queries = endpoint_dns.query_count();
+    endpoint_dns.switch();
+    for _ in 0..100 {
+        if endpoint_dns.query_count() > initial_queries {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        endpoint_dns.query_count() > initial_queries,
+        "WireGuard endpoint was not re-resolved"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_http_round_trip(refreshing.http_port, &origin_ip.to_string()).await;
+    assert!(
+        endpoint_relay.forwarded() > 0,
+        "WireGuard did not move encrypted datagrams to the refreshed endpoint"
+    );
+    drop(refreshing);
 
     let wrong_client = KeyPair::generate();
     let wrong_profile = files.profile(
@@ -350,6 +526,7 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
         wireguard_endpoint.port(),
         dns_ip,
         false,
+        None,
     );
     let wrong = SpikeProcess::start(wrong_profile, None).await;
     assert_proxy_failure(wrong.http_port, &origin_ip.to_string()).await;
@@ -364,6 +541,7 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
         wireguard_endpoint.port(),
         dns_ip,
         true,
+        None,
     );
     let chained = SpikeProcess::start(chained_profile, Some(shadowsocks_port)).await;
     assert_http_round_trip(chained.http_port, ORIGIN_NAME).await;
@@ -544,6 +722,26 @@ fn a_response(query: &[u8], answer: Ipv4Addr) -> Vec<u8> {
     response.extend_from_slice(&60u32.to_be_bytes());
     response.extend_from_slice(&4u16.to_be_bytes());
     response.extend_from_slice(&answer.octets());
+    response
+}
+
+fn aaaa_response(query: &[u8], answer: Ipv6Addr) -> Vec<u8> {
+    let mut response = query.to_vec();
+    response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    response[6..8].copy_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&[0xc0, 0x0c]);
+    response.extend_from_slice(&28u16.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&60u32.to_be_bytes());
+    response.extend_from_slice(&16u16.to_be_bytes());
+    response.extend_from_slice(&answer.octets());
+    response
+}
+
+fn empty_dns_response(query: &[u8]) -> Vec<u8> {
+    let mut response = query.to_vec();
+    response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    response[6..8].fill(0);
     response
 }
 

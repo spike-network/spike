@@ -41,6 +41,7 @@ const MAX_DNS_CACHE_ENTRIES: usize = 1024;
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const TIMER_INTERVAL: Duration = Duration::from_millis(100);
+const ENDPOINT_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const EPHEMERAL_PORT_START: u16 = 49_152;
 const EPHEMERAL_PORT_COUNT: u16 = 16_384;
 const MAX_SOCKET_BIND_ATTEMPTS: usize = 32;
@@ -630,7 +631,10 @@ fn config_digest(
 }
 
 pub(crate) enum PeerTransport {
-    Direct(Arc<UdpSocket>),
+    Direct {
+        socket: Arc<UdpSocket>,
+        resolver: Option<Arc<DnsResolver>>,
+    },
     Policy(PolicyDatagram),
 }
 
@@ -640,53 +644,61 @@ pub(crate) async fn prepare_direct_transports(
 ) -> Result<Vec<PeerTransport>> {
     let mut transports = Vec::with_capacity(config.peers.len());
     for peer in &config.peers {
-        let addresses = resolve_endpoint_addresses(peer, resolver.as_deref()).await?;
-        let mut last_error = None;
-        let mut connected = None;
-        for address in addresses {
-            let bind = if address.is_ipv4() {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-            } else {
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-            };
-            match UdpSocket::bind(bind).await {
-                Ok(socket) => match socket.connect(address).await {
-                    Ok(()) => {
-                        connected = Some(socket);
-                        break;
-                    }
-                    Err(error) => last_error = Some(error),
-                },
-                Err(error) => last_error = Some(error),
-            }
-        }
-        let socket = connected.with_context(|| {
-            format!(
-                "connect WireGuard endpoint {}:{}{}",
-                peer.endpoint_host,
-                peer.endpoint_port,
-                last_error
-                    .as_ref()
-                    .map(|error| format!(": {error}"))
-                    .unwrap_or_default()
-            )
-        })?;
-        transports.push(PeerTransport::Direct(Arc::new(socket)));
+        let addresses = resolve_endpoint_addresses(peer, resolver.as_deref(), false).await?;
+        let socket = connect_direct_endpoint(peer, &addresses).await?;
+        transports.push(PeerTransport::Direct {
+            socket,
+            resolver: resolver.clone(),
+        });
     }
     Ok(transports)
+}
+
+async fn connect_direct_endpoint(
+    peer: &WireGuardPeerConfig,
+    addresses: &[SocketAddr],
+) -> Result<Arc<UdpSocket>> {
+    let mut last_error = None;
+    for address in addresses {
+        let bind = if address.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        };
+        match UdpSocket::bind(bind).await {
+            Ok(socket) => match socket.connect(address).await {
+                Ok(()) => return Ok(Arc::new(socket)),
+                Err(error) => last_error = Some(error),
+            },
+            Err(error) => last_error = Some(error),
+        }
+    }
+    bail!(
+        "connect WireGuard endpoint {}:{}{}",
+        peer.endpoint_host,
+        peer.endpoint_port,
+        last_error
+            .as_ref()
+            .map(|error| format!(": {error}"))
+            .unwrap_or_default()
+    )
 }
 
 async fn resolve_endpoint_addresses(
     peer: &WireGuardPeerConfig,
     resolver: Option<&DnsResolver>,
+    fresh: bool,
 ) -> Result<Vec<SocketAddr>> {
     if let Ok(address) = peer.endpoint_host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, peer.endpoint_port)]);
     }
     let mut addresses = if let Some(resolver) = resolver {
-        resolver
-            .resolve(&peer.endpoint_host)
-            .await
+        let resolved = if fresh {
+            resolver.resolve_fresh(&peer.endpoint_host).await
+        } else {
+            resolver.resolve(&peer.endpoint_host).await
+        };
+        resolved
             .into_iter()
             .map(|address| SocketAddr::new(address, peer.endpoint_port))
             .collect::<Vec<_>>()
@@ -714,6 +726,17 @@ async fn resolve_endpoint_addresses(
     Ok(addresses)
 }
 
+fn endpoint_refresh_interval() -> Duration {
+    #[cfg(feature = "interop-wireguard")]
+    if let Some(milliseconds) = std::env::var_os("SPIKE_INTEROP_WIREGUARD_REFRESH_MS")
+        .and_then(|value| value.to_str().and_then(|value| value.parse::<u64>().ok()))
+        .filter(|milliseconds| *milliseconds > 0)
+    {
+        return Duration::from_millis(milliseconds);
+    }
+    ENDPOINT_REFRESH_INTERVAL
+}
+
 enum PeerEvent {
     Packet { peer: usize, packet: Vec<u8> },
     Error { peer: usize, reason: String },
@@ -721,11 +744,20 @@ enum PeerEvent {
 
 async fn run_direct_peer(
     peer: usize,
-    socket: Arc<UdpSocket>,
+    config: WireGuardPeerConfig,
+    mut socket: Arc<UdpSocket>,
+    resolver: Option<Arc<DnsResolver>>,
     mut outgoing: mpsc::Receiver<Vec<u8>>,
     incoming: mpsc::Sender<PeerEvent>,
 ) {
     let mut buffer = vec![0; 65_535];
+    let refresh_enabled = config.endpoint_host.parse::<IpAddr>().is_err();
+    let refresh_interval = endpoint_refresh_interval();
+    let mut refresh = tokio::time::interval_at(
+        tokio::time::Instant::now() + refresh_interval,
+        refresh_interval,
+    );
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             packet = outgoing.recv() => {
@@ -756,6 +788,28 @@ async fn run_direct_peer(
                             reason: format!("receive WireGuard endpoint datagram: {error}"),
                         }).await;
                         return;
+                    }
+                }
+            }
+            _ = refresh.tick(), if refresh_enabled => {
+                match resolve_endpoint_addresses(&config, resolver.as_deref(), true).await {
+                    Ok(addresses) => {
+                        let current = socket.peer_addr().ok();
+                        if current.is_none_or(|current| !addresses.contains(&current)) {
+                            match connect_direct_endpoint(&config, &addresses).await {
+                                Ok(refreshed) => {
+                                    let updated = refreshed.peer_addr().ok();
+                                    tracing::info!(peer, ?current, ?updated, "updated WireGuard endpoint transport");
+                                    socket = refreshed;
+                                }
+                                Err(error) => {
+                                    tracing::warn!(peer, error = %format_args!("{error:#}"), "failed to rebuild refreshed WireGuard endpoint transport");
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(peer, error = %format_args!("{error:#}"), "failed to refresh WireGuard endpoint");
                     }
                 }
             }
@@ -1039,9 +1093,14 @@ impl WireGuardSession {
             let endpoint_host = config.peers[index].endpoint_host.clone();
             let endpoint_port = config.peers[index].endpoint_port;
             peer_tasks.push(match transport {
-                PeerTransport::Direct(socket) => {
-                    tokio::spawn(run_direct_peer(index, socket, receiver, events))
-                }
+                PeerTransport::Direct { socket, resolver } => tokio::spawn(run_direct_peer(
+                    index,
+                    config.peers[index].clone(),
+                    socket,
+                    resolver,
+                    receiver,
+                    events,
+                )),
                 PeerTransport::Policy(datagram) => tokio::spawn(run_policy_peer(
                     index,
                     endpoint_host,

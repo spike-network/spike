@@ -855,6 +855,14 @@ impl DnsResolver {
         self.resolve_inner(host, /*allow_fake*/ false).await
     }
 
+    /// Resolve a long-lived transport endpoint without reusing an older
+    /// positive answer from Spike's shared DNS cache.
+    pub(crate) async fn resolve_fresh(&self, host: &str) -> Vec<IpAddr> {
+        let host = normalize_name(host);
+        self.cache.write().await.remove(&host);
+        self.resolve_inner(&host, /*allow_fake*/ false).await
+    }
+
     /// Resolve for DNS hijack answers: may return fake-IP unless always-real-ip.
     pub async fn resolve_for_client(&self, host: &str, qtype: u16) -> Vec<IpAddr> {
         let host_l = normalize_name(host);
