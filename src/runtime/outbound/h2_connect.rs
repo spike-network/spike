@@ -48,7 +48,17 @@ pub async fn dial_h2_connect(
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
     let session = get_or_create_session(cfg, opts).await?;
-    session.open_tunnel(target_host, target_port).await
+    match session.open_tunnel(target_host, target_port).await {
+        Ok(tunnel) => Ok(tunnel),
+        Err(error) if !session.alive() => {
+            let replacement = get_or_create_session(cfg, opts).await?;
+            replacement
+                .open_tunnel(target_host, target_port)
+                .await
+                .with_context(|| format!("h2 session replacement after: {error:#}"))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Dial via HTTP/2 CONNECT over a stream that already reaches the h2 proxy.
@@ -145,7 +155,7 @@ struct H2Session {
     sender: AsyncMutex<h2::client::SendRequest<bytes::Bytes>>,
     _driver: tokio::task::JoinHandle<()>,
     active: Arc<std::sync::atomic::AtomicUsize>,
-    dead: std::sync::atomic::AtomicBool,
+    dead: Arc<std::sync::atomic::AtomicBool>,
     cfg_headers: Vec<ProxyHeader>,
     username: Option<String>,
     password: Option<String>,
@@ -183,8 +193,12 @@ impl H2Session {
         .context("h2-connect TLS")?;
 
         let (sender, conn) = h2::client::handshake(tls).await.context("h2 handshake")?;
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver_dead = Arc::clone(&dead);
         let driver = tokio::spawn(async move {
-            if let Err(e) = conn.await {
+            let result = conn.await;
+            driver_dead.store(true, std::sync::atomic::Ordering::Release);
+            if let Err(e) = result {
                 debug!(error = %e, "h2 connection closed");
             }
         });
@@ -193,7 +207,7 @@ impl H2Session {
             sender: AsyncMutex::new(sender),
             _driver: driver,
             active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            dead: std::sync::atomic::AtomicBool::new(false),
+            dead,
             cfg_headers: proxy_headers::parse_and_expand(cfg.headers.as_deref())?,
             username: cfg.username.clone(),
             password: cfg.password.clone(),
@@ -202,7 +216,11 @@ impl H2Session {
     }
 
     fn alive(&self) -> bool {
-        !self.dead.load(std::sync::atomic::Ordering::Relaxed)
+        !self.dead.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn mark_dead(&self) {
+        self.dead.store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn active_streams(&self) -> usize {
@@ -242,16 +260,27 @@ impl H2Session {
         // Wait until ready
         let mut ready = sender.clone();
         drop(sender);
-        let (response, send) = ready.send_request(req, false).context("h2 send CONNECT")?;
+        let (response, send) = match ready.send_request(req, false) {
+            Ok(request) => request,
+            Err(error) => {
+                self.mark_dead();
+                return Err(error).context("h2 send CONNECT");
+            }
+        };
         // store updated sender
         {
             let mut g = self.sender.lock().await;
             *g = ready;
         }
 
-        let resp = response.await.context("h2 CONNECT response")?;
+        let resp = match response.await {
+            Ok(response) => response,
+            Err(error) => {
+                self.mark_dead();
+                return Err(error).context("h2 CONNECT response");
+            }
+        };
         if !resp.status().is_success() {
-            self.dead.store(true, std::sync::atomic::Ordering::Relaxed);
             bail!("h2 CONNECT failed: {}", resp.status());
         }
 

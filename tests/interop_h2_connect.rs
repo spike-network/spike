@@ -7,7 +7,7 @@ use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -15,6 +15,7 @@ const ORIGIN_HOST: &str = "origin.test";
 const H2_HOST: &str = "h2.test";
 const PASSWORD: &str = "interop-password";
 const H2_PORT: u16 = 8443;
+const RESTART_RELAY_PORT: u16 = 8081;
 
 struct SpikeProcess {
     child: Child,
@@ -135,6 +136,20 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
         .wait_for_tcp(H2_PORT, Duration::from_secs(30))
         .unwrap();
 
+    let restart_relay = DockerService::start(
+        DockerServiceSpec::new(
+            "h2-connect-restart-relay",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(RESTART_RELAY_PORT))
+        .command(["-L", "tcp://:8081/h2.test:8443"]),
+    )
+    .unwrap();
+    restart_relay
+        .wait_for_tcp(RESTART_RELAY_PORT, Duration::from_secs(20))
+        .unwrap();
+
     let underlying = DockerService::start(
         DockerServiceSpec::new(
             "h2-connect-underlying",
@@ -149,7 +164,9 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
         .wait_for_tcp(8080, Duration::from_secs(20))
         .unwrap();
 
-    let server_port = proxy.host_port(PublishedPort::tcp(H2_PORT)).unwrap();
+    let server_port = restart_relay
+        .host_port(PublishedPort::tcp(RESTART_RELAY_PORT))
+        .unwrap();
     let spike = SpikeProcess::start(server_port, PASSWORD).await;
 
     let mut tunnels = Vec::new();
@@ -166,6 +183,23 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
     for (index, tunnel) in tunnels.iter_mut().enumerate() {
         assert_origin_round_trip(tunnel, &format!("h2 tunnel {index}")).await;
     }
+    drop(tunnels);
+
+    restart_service(&proxy);
+    wait_for_service_log(
+        &proxy,
+        "listening on [::]:8443/tcp",
+        2,
+        Duration::from_secs(30),
+    );
+    let mut recovered = open_connect(spike.http_port).await;
+    let head = read_http_head(&mut recovered).await;
+    assert!(
+        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+        "h2 after server restart: {}",
+        String::from_utf8_lossy(&head)
+    );
+    assert_origin_round_trip(&mut recovered, "h2 after server restart").await;
 
     let wrong_auth = SpikeProcess::start(server_port, "wrong-password").await;
     assert_connect_failure(wrong_auth.http_port, "wrong h2 credentials").await;
@@ -203,8 +237,13 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
     let clients = successful_h2_clients(&proxy_log);
     assert_eq!(
         clients.len(),
-        4,
-        "direct pool or intentionally unpooled chained sessions behaved unexpectedly: {proxy_log}"
+        5,
+        "direct pool, replacement, or intentionally unpooled chained sessions behaved unexpectedly: {proxy_log}"
+    );
+    let restart_relay_log = std::fs::read_to_string(restart_relay.stop().unwrap()).unwrap();
+    assert!(
+        restart_relay_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{restart_relay_log}"
     );
     let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
     assert!(
@@ -214,10 +253,59 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        5,
+        6,
         "{origin_log}"
     );
     network.stop().unwrap();
+}
+
+fn restart_service(service: &DockerService) {
+    let output = Command::new("docker")
+        .args(["restart", service.container_id()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "docker restart failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn wait_for_service_log(
+    service: &DockerService,
+    needle: &str,
+    minimum_occurrences: usize,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let output = Command::new("docker")
+            .args(["logs", service.container_id()])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "docker logs failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let occurrences = String::from_utf8_lossy(&output.stdout)
+            .matches(needle)
+            .count()
+            + String::from_utf8_lossy(&output.stderr)
+                .matches(needle)
+                .count();
+        if occurrences >= minimum_occurrences {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for `{needle}` in `{}` logs",
+            service.container_id()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn reserve_tcp_port() -> u16 {

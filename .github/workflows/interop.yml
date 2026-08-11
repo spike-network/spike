@@ -441,7 +441,7 @@ jobs:
           retention-days: 7
 
   h2-connect:
-    name: HTTP/2 CONNECT TLS/auth/cert/pool/chaining
+    name: HTTP/2 CONNECT TLS/auth/cert/pool/rebuild/chaining
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
