@@ -17,6 +17,7 @@ const TRUST_TUNNEL_HOST: &str = "trust-tunnel.test";
 const PASSWORD: &str = "interop-password";
 const TRUST_TUNNEL_PORT: u16 = 8443;
 const RESTART_RELAY_PORT: u16 = 8081;
+const CONCURRENT_TUNNELS: usize = 9;
 
 struct SpikeProcess {
     child: Child,
@@ -221,6 +222,29 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     );
     assert_origin_round_trip(&mut recovered, "Trust Tunnel after server restart").await;
 
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..CONCURRENT_TUNNELS {
+        let spike_port = spike.http_port;
+        tasks.spawn(async move {
+            let mut tunnel = open_connect(spike_port).await;
+            let head = read_http_head(&mut tunnel).await;
+            assert!(
+                head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+                "concurrent Trust Tunnel {index}: {}",
+                String::from_utf8_lossy(&head)
+            );
+            (index, tunnel)
+        });
+    }
+    let mut concurrent_tunnels = Vec::with_capacity(CONCURRENT_TUNNELS);
+    while let Some(result) = tasks.join_next().await {
+        concurrent_tunnels.push(result.unwrap());
+    }
+    concurrent_tunnels.sort_by_key(|(index, _)| *index);
+    for (index, tunnel) in &mut concurrent_tunnels {
+        assert_origin_round_trip(tunnel, &format!("concurrent Trust Tunnel {index}")).await;
+    }
+
     let wrong_auth = SpikeProcess::start(server_port, "wrong-password").await;
     assert_connect_failure(wrong_auth.http_port, "wrong Trust Tunnel credentials").await;
     let untrusted = SpikeProcess::start_untrusted(server_port).await;
@@ -251,7 +275,7 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     let clients = successful_clients(&proxy_log);
     assert_eq!(
         clients.len(),
-        4,
+        6,
         "direct pool, replacement, or intentionally unpooled chained sessions behaved unexpectedly: {proxy_log}"
     );
     assert!(
@@ -271,7 +295,7 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        5,
+        14,
         "{origin_log}"
     );
     network.stop().unwrap();
