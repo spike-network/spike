@@ -23,6 +23,7 @@ const VMESS_TLS_PORT: u16 = 10088;
 enum Transport {
     Tcp,
     TcpTls,
+    TcpTlsVerify,
     WebSocket,
 }
 
@@ -31,6 +32,7 @@ impl Transport {
         match self {
             Self::Tcp => "TCP",
             Self::TcpTls => "TCP over TLS",
+            Self::TcpTlsVerify => "TCP over verified TLS",
             Self::WebSocket => "WebSocket",
         }
     }
@@ -40,6 +42,7 @@ impl Transport {
             // No sni: spike treats a vmess with sni as TLS-wrapped.
             Self::Tcp => "",
             Self::TcpTls => ", sni=vmess.test, skip-cert-verify=true",
+            Self::TcpTlsVerify => ", sni=vmess.test",
             // ws=true forces TLS in spike; v2ray serves the WS inbound over TLS.
             Self::WebSocket => ", ws=true, ws-path=/ws, sni=vmess.test, skip-cert-verify=true",
         }
@@ -269,6 +272,11 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
     .await;
     assert_proxy_failure(wrong_uuid.http_port, "wrong VMess UUID").await;
     drop(wrong_uuid);
+
+    let tls_port = v2ray.host_port(PublishedPort::tcp(VMESS_TLS_PORT)).unwrap();
+    let untrusted = SpikeProcess::start(tls_port, Transport::TcpTlsVerify).await;
+    assert_proxy_failure(untrusted.http_port, "untrusted VMess certificate").await;
+    drop(untrusted);
 
     let v2ray_log = std::fs::read_to_string(v2ray.stop().unwrap()).unwrap();
     assert!(
