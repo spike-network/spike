@@ -390,7 +390,7 @@ jobs:
           retention-days: 7
 
   snell:
-    name: Snell v1-v5 TCP/UDP/QPM/chain/udp-port/obfs/auth
+    name: Snell v1-v6 TCP/UDP/QPM/chain/reuse/modes/obfs/auth
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -408,13 +408,22 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.97.1
 
-      - name: Validate Snell suite without Docker startup
+      - name: Validate Snell v1-v5 suite without Docker startup
         run: cargo test --features interop-snell --test interop_snell
 
-      - name: Run Snell reference suite
+      - name: Validate Snell v6 suite without Docker startup
+        run: cargo test --features interop-snell --test interop_snell_v6
+
+      - name: Run Snell v1-v5 reference suite
         run: >-
           cargo test --features interop-snell --test interop_snell
           snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate
+          -- --ignored --exact --nocapture
+
+      - name: Run official Snell v6 reference suite
+        run: >-
+          cargo test --features interop-snell --test interop_snell_v6
+          snell_v6_three_modes_interoperate
           -- --ignored --exact --nocapture
 
       - name: Remove leaked interop resources
