@@ -191,7 +191,6 @@ impl Drop for UdpEcho {
 async fn vmess_tcp_websocket_and_udp_interoperate() {
     let network = DockerNetwork::start("vmess", false).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let v2ray_config = root.join("testdata/interop/v2ray-vmess.json");
 
     let origin = DockerService::start(
         DockerServiceSpec::new(
@@ -207,39 +206,8 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
     )
     .unwrap();
 
-    let v2ray = DockerService::start(
-        DockerServiceSpec::new(
-            "v2ray-vmess",
-            interop::reference_image("v2fly-core").unwrap(),
-        )
-        .network(&network)
-        .network_alias(VMESS_HOST)
-        .extra_host(HOST_ECHO_NAME, "host-gateway")
-        .publish(PublishedPort::tcp(VMESS_TCP_PORT))
-        .publish(PublishedPort::tcp(VMESS_WS_PORT))
-        .publish(PublishedPort::tcp(VMESS_TLS_PORT))
-        .environment("v2ray.vmess.aead.forced", "false")
-        .mount_read_only(v2ray_config, "/etc/v2ray/config.json")
-        .mount_read_only(
-            root.join("testdata/interop/trojan-server.crt"),
-            "/etc/v2ray/server.crt",
-        )
-        .mount_read_only(
-            root.join("testdata/interop/trojan-server.key"),
-            "/etc/v2ray/server.key",
-        )
-        .command(["run", "-c", "/etc/v2ray/config.json"]),
-    )
-    .unwrap();
-    v2ray
-        .wait_for_tcp(VMESS_TCP_PORT, Duration::from_secs(20))
-        .unwrap();
-    v2ray
-        .wait_for_tcp(VMESS_WS_PORT, Duration::from_secs(20))
-        .unwrap();
-    v2ray
-        .wait_for_tcp(VMESS_TLS_PORT, Duration::from_secs(20))
-        .unwrap();
+    let v2ray = start_v2ray_service(&network, "v2ray-vmess", root);
+    wait_for_v2ray(&v2ray);
 
     let underlying = DockerService::start(
         DockerServiceSpec::new(
@@ -291,8 +259,6 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
         "VMess UDP-over-TCP over HTTP underlying",
     )
     .await;
-    drop(chained);
-    drop(udp_echo);
 
     let tcp_port = v2ray.host_port(PublishedPort::tcp(VMESS_TCP_PORT)).unwrap();
     let wrong_uuid = SpikeProcess::start_with_uuid(
@@ -302,11 +268,29 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
     )
     .await;
     assert_proxy_failure(wrong_uuid.http_port, "wrong VMess UUID").await;
+    drop(wrong_uuid);
 
     let v2ray_log = std::fs::read_to_string(v2ray.stop().unwrap()).unwrap();
     assert!(
         v2ray_log.contains("v2fly/v2fly-core:v5.41.0@sha256:"),
         "{v2ray_log}"
+    );
+    let restarted = start_v2ray_service(&network, "v2ray-vmess-restarted", root);
+    wait_for_v2ray(&restarted);
+    assert_tcp_round_trip(chained.http_port, "VMess after server restart").await;
+    assert_udp_round_trip(
+        chained.socks_port,
+        udp_echo.port,
+        "VMess UDP after server restart",
+    )
+    .await;
+    drop(chained);
+    drop(udp_echo);
+
+    let restarted_log = std::fs::read_to_string(restarted.stop().unwrap()).unwrap();
+    assert!(
+        restarted_log.contains("v2fly/v2fly-core:v5.41.0@sha256:"),
+        "{restarted_log}"
     );
     let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
     assert!(
@@ -316,10 +300,49 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        8,
+        9,
         "{origin_log}"
     );
     network.stop().unwrap();
+}
+
+fn start_v2ray_service(network: &DockerNetwork, name: &str, root: &Path) -> DockerService {
+    DockerService::start(
+        DockerServiceSpec::new(name, interop::reference_image("v2fly-core").unwrap())
+            .network(network)
+            .network_alias(VMESS_HOST)
+            .extra_host(HOST_ECHO_NAME, "host-gateway")
+            .publish(PublishedPort::tcp(VMESS_TCP_PORT))
+            .publish(PublishedPort::tcp(VMESS_WS_PORT))
+            .publish(PublishedPort::tcp(VMESS_TLS_PORT))
+            .environment("v2ray.vmess.aead.forced", "false")
+            .mount_read_only(
+                root.join("testdata/interop/v2ray-vmess.json"),
+                "/etc/v2ray/config.json",
+            )
+            .mount_read_only(
+                root.join("testdata/interop/trojan-server.crt"),
+                "/etc/v2ray/server.crt",
+            )
+            .mount_read_only(
+                root.join("testdata/interop/trojan-server.key"),
+                "/etc/v2ray/server.key",
+            )
+            .command(["run", "-c", "/etc/v2ray/config.json"]),
+    )
+    .unwrap()
+}
+
+fn wait_for_v2ray(v2ray: &DockerService) {
+    v2ray
+        .wait_for_tcp(VMESS_TCP_PORT, Duration::from_secs(20))
+        .unwrap();
+    v2ray
+        .wait_for_tcp(VMESS_WS_PORT, Duration::from_secs(20))
+        .unwrap();
+    v2ray
+        .wait_for_tcp(VMESS_TLS_PORT, Duration::from_secs(20))
+        .unwrap();
 }
 
 fn reserve_tcp_port() -> u16 {
