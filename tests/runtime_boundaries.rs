@@ -5,6 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+static RUNTIME_BOUNDARIES_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct ChildGuard {
     child: Child,
     profile: PathBuf,
@@ -186,6 +188,7 @@ async fn assert_socks_in_port_rejected(listener_port: u16, upstream_port: u16) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_policy_path_fetch_does_not_block_startup_and_fails_closed() {
+    let _test_guard = RUNTIME_BOUNDARIES_TEST_LOCK.lock().await;
     let ports = reserve_ports(2);
     let [http_port, api_port] = ports.as_slice() else {
         unreachable!();
@@ -251,6 +254,7 @@ async fn remote_policy_path_fetch_does_not_block_startup_and_fails_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_port_matches_every_explicit_listener_kind() {
+    let _test_guard = RUNTIME_BOUNDARIES_TEST_LOCK.lock().await;
     let ports = reserve_ports(5);
     let [
         http_port,
@@ -323,6 +327,7 @@ async fn in_port_matches_every_explicit_listener_kind() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_enforces_inbound_and_control_boundaries() {
+    let _test_guard = RUNTIME_BOUNDARIES_TEST_LOCK.lock().await;
     let ports = reserve_ports(3);
     let [http_port, socks_port, api_port] = ports.as_slice() else {
         unreachable!();
