@@ -208,7 +208,9 @@ async fn dns_over_tcp_reference_server_interoperates() {
 }
 
 async fn reference_server_interoperates(transport: DedicatedDnsTransport) {
-    let origin = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    let origin = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
+        .await
+        .unwrap();
     let origin_port = origin.local_addr().unwrap().port();
     let origin_task = tokio::spawn(async move {
         let mut packet = [0u8; 4096];

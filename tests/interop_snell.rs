@@ -141,7 +141,9 @@ struct UdpEcho {
 
 impl UdpEcho {
     async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
+            .await
+            .unwrap();
         let port = socket.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
@@ -195,7 +197,7 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
         DockerServiceSpec::new("snell-server", interop::reference_image("mihomo").unwrap())
             .network(&network)
             .network_alias(SNELL_HOST)
-            .extra_host(HOST_ECHO_NAME, "host-gateway")
+            .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
             .publish(PublishedPort::tcp(SNELL_V1_PORT))
             .publish(PublishedPort::tcp(SNELL_V2_PORT))
             .publish(PublishedPort::tcp(SNELL_V3_PORT))
@@ -246,7 +248,7 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
         )
         .network(&network)
         .network_alias(SNELL_QPM_HOST)
-        .extra_host(HOST_ECHO_NAME, "host-gateway")
+        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
         .publish(PublishedPort::udp(SNELL_V5_QUIC_PROXY_PORT))
         .environment(
             "SNELL_LISTEN",

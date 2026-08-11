@@ -172,7 +172,9 @@ struct UdpEcho {
 
 impl UdpEcho {
     async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
+            .await
+            .unwrap();
         let port = socket.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
@@ -220,7 +222,7 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
         )
         .network(&network)
         .network_alias(TUIC_HOST)
-        .extra_host(HOST_ECHO_NAME, "host-gateway")
+        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
         .publish(PublishedPort::udp(TUIC_PORT))
         .mount_read_only(fixture("tuic.toml"), "/etc/tuic/config.toml")
         .mount_read_only(fixture("trojan-server.crt"), "/etc/tuic/server.crt")
@@ -653,7 +655,7 @@ fn start_ss_datagram_relay(network: &DockerNetwork, name: &str) -> DockerService
     let relay = DockerService::start(
         DockerServiceSpec::new(name, interop::reference_image("shadowsocks-libev").unwrap())
             .network(network)
-            .extra_host(HOST_ECHO_NAME, "host-gateway")
+            .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
             .publish(PublishedPort::tcp(SS_RELAY_PORT))
             .publish(PublishedPort::udp(SS_RELAY_PORT))
             .command([

@@ -221,7 +221,9 @@ struct UdpEcho {
 
 impl UdpEcho {
     async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
+            .await
+            .unwrap();
         let port = socket.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
@@ -266,7 +268,7 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     )
     .network(&network)
     .network_alias("shadowsocks.test")
-    .extra_host(HOST_ECHO_NAME, "host-gateway")
+    .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
     .mount_read_only(shadowsocks_config, "/etc/shadowsocks-rust/config.json");
     for case in CIPHERS.into_iter().chain(LEGACY_RUST_CIPHERS) {
         server_spec = server_spec
@@ -292,7 +294,7 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         DockerServiceSpec::new("singbox-ss", interop::reference_image("sing-box").unwrap())
             .network(&network)
             .network_alias("singbox.test")
-            .extra_host(HOST_ECHO_NAME, "host-gateway")
+            .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
             .publish(PublishedPort::tcp(8394))
             .publish(PublishedPort::udp(8394))
             .mount_read_only(
@@ -494,7 +496,7 @@ fn start_legacy_libev(network: &DockerNetwork, case: CipherCase) -> DockerServic
             interop::reference_image("shadowsocks-libev").unwrap(),
         )
         .network(network)
-        .extra_host(HOST_ECHO_NAME, "host-gateway")
+        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
         .publish(PublishedPort::tcp(case.port))
         .publish(PublishedPort::udp(case.port))
         .command([

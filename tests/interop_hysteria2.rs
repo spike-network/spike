@@ -184,7 +184,9 @@ struct UdpEcho {
 
 impl UdpEcho {
     async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
+            .await
+            .unwrap();
         let port = socket.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
@@ -254,7 +256,7 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
             interop::reference_image("shadowsocks-libev").unwrap(),
         )
         .network(&network)
-        .extra_host(HOST_ECHO_NAME, "host-gateway")
+        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
         .publish(PublishedPort::tcp(SS_RELAY_PORT))
         .publish(PublishedPort::udp(SS_RELAY_PORT))
         .command([
@@ -417,7 +419,7 @@ fn start_hysteria_service(
         DockerServiceSpec::new(name, interop::reference_image("hysteria").unwrap())
             .network(network)
             .network_alias(name)
-            .extra_host(HOST_ECHO_NAME, "host-gateway")
+            .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
             .publish(PublishedPort::udp(HYSTERIA_PORT))
             .mount_read_only(config, "/etc/hysteria/config.yaml")
             .mount_read_only(fixture("hy2-server.crt"), "/etc/hysteria/server.crt")

@@ -71,6 +71,24 @@ pub fn all_reference_images() -> Result<Vec<ReferenceImage>> {
         .collect()
 }
 
+/// Host UDP port used by container-to-host interop fixtures.
+///
+/// Dedicated soak hosts may set a fixed port so their firewall can grant the
+/// narrowest possible bridge-to-host exception. Normal CI keeps requesting an
+/// ephemeral port by leaving the variable unset.
+pub fn host_udp_bind_port() -> u16 {
+    std::env::var("SPIKE_INTEROP_HOST_UDP_PORT")
+        .ok()
+        .map(|value| {
+            value
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .expect("SPIKE_INTEROP_HOST_UDP_PORT must be a non-zero UDP port")
+        })
+        .unwrap_or(0)
+}
+
 fn load_image_manifest() -> Result<ImageManifest> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/interop/images.json");
     let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
@@ -189,6 +207,30 @@ impl DockerNetwork {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Return the host-side IPv4 gateway for this specific bridge network.
+    ///
+    /// Docker's `host-gateway` token resolves to the default bridge gateway,
+    /// which is not necessarily reachable from a user-defined bridge when the
+    /// host enables strict reverse-path filtering. Interop services that need
+    /// to reach a test server bound on the host should use their own network's
+    /// gateway instead.
+    pub fn host_gateway(&self) -> Result<String> {
+        let output = docker_output([
+            "network",
+            "inspect",
+            "--format",
+            "{{range .IPAM.Config}}{{println .Gateway}}{{end}}",
+            self.name.as_str(),
+        ])?;
+        ensure_command_success("docker network inspect", &output)?;
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|gateway| gateway.trim().parse::<IpAddr>().ok())
+            .find(IpAddr::is_ipv4)
+            .map(|gateway| gateway.to_string())
+            .with_context(|| format!("Docker network `{}` has no IPv4 gateway", self.name))
     }
 
     pub fn stop(mut self) -> Result<()> {

@@ -112,7 +112,9 @@ struct UdpEcho {
 
 impl UdpEcho {
     async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
+            .await
+            .unwrap();
         let port = socket.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             let mut buffer = [0_u8; 65_535];
@@ -343,7 +345,7 @@ fn start_anytls_service(network: &DockerNetwork, name: &str) -> DockerService {
             .network(network)
             .network_alias(ANYTLS_HOST)
             .publish(PublishedPort::tcp(ANYTLS_PORT))
-            .extra_host(UDP_ECHO_HOST, "host-gateway")
+            .extra_host(UDP_ECHO_HOST, network.host_gateway().unwrap())
             .environment("PSK", PASSWORD)
             .environment("LISTEN_ADDR", format!("0.0.0.0:{ANYTLS_PORT}")),
     )

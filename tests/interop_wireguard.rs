@@ -381,7 +381,9 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
         IpAddr::V6(_) => unreachable!(),
     };
 
-    let upstream = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    let upstream = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
+        .await
+        .unwrap();
     let upstream_port = upstream.local_addr().unwrap().port();
     let upstream_task = tokio::spawn(async move {
         let mut packet = [0u8; 4096];
@@ -399,7 +401,7 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
         )
         .network(&network)
         .network_alias("dns.example.test")
-        .extra_host("upstream.example.test", "host-gateway")
+        .extra_host("upstream.example.test", network.host_gateway().unwrap())
         .command([
             "-l".to_string(),
             "0.0.0.0".to_string(),
@@ -446,7 +448,7 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
             interop::reference_image("shadowsocks-rust").unwrap(),
         )
         .network(&network)
-        .extra_host(WG_ENDPOINT_NAME, "host-gateway")
+        .extra_host(WG_ENDPOINT_NAME, network.host_gateway().unwrap())
         .publish(PublishedPort::udp(8388))
         .mount_read_only(
             root.join("testdata/interop/shadowsocks-rust.json"),

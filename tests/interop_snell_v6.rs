@@ -109,7 +109,7 @@ impl SnellServer {
                 interop::reference_image("debian-snell-runtime").unwrap(),
             )
             .network(network)
-            .extra_host(ECHO_HOST, "host-gateway")
+            .extra_host(ECHO_HOST, network.host_gateway().unwrap())
             .publish(PublishedPort::tcp(SERVER_PORT))
             .mount_read_only(&bin, "/snell/snell-server")
             .mount_read_only(&conf, "/conf/snell.conf")
@@ -339,9 +339,12 @@ async fn udp_round_trip(socks_port: u16) {
     use tokio::net::UdpSocket;
 
     // Local datagram echo.
-    let echo = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
-        .await
-        .unwrap();
+    let echo = UdpSocket::bind(SocketAddr::from((
+        Ipv4Addr::UNSPECIFIED,
+        interop::host_udp_bind_port(),
+    )))
+    .await
+    .unwrap();
     let echo_port = echo.local_addr().unwrap().port();
     let echo_task = tokio::spawn(async move {
         let mut buf = [0u8; 2048];
@@ -380,7 +383,7 @@ async fn udp_round_trip(socks_port: u16) {
         .await
         .unwrap();
     // Relay expects datagrams addressed to the SOCKS5 session peer; send the
-    // host-gateway domain through the relay: 0,0,0, atyp(3), name, port, payload.
+    // Host-reachable domain through the relay: 0,0,0, atyp(3), name, port, payload.
     let mut packet = vec![0x00, 0x00, 0x00, 0x03, ECHO_HOST.len() as u8];
     packet.extend_from_slice(ECHO_HOST.as_bytes());
     packet.extend_from_slice(&echo_port.to_be_bytes());

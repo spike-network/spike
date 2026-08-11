@@ -161,7 +161,9 @@ struct UdpEcho {
 
 impl UdpEcho {
     async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
+            .await
+            .unwrap();
         let port = socket.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
@@ -329,7 +331,7 @@ fn start_trojan_service(
         DockerServiceSpec::new(name, interop::reference_image("trojan-go").unwrap())
             .network(network)
             .network_alias(TROJAN_HOST)
-            .extra_host(HOST_ECHO_NAME, "host-gateway")
+            .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
             .publish(PublishedPort::tcp(443))
             .mount_read_only(config, "/etc/trojan-go/config.json")
             .mount_read_only(fixture("trojan-server.crt"), "/etc/trojan-go/server.crt")
