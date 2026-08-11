@@ -84,6 +84,7 @@ impl TestFiles {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // arguments mirror the WireGuard reference profile
     fn profile(
         &self,
         name: &str,
