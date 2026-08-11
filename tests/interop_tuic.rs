@@ -14,17 +14,16 @@ use tokio::net::{TcpStream, UdpSocket};
 
 const ORIGIN_HOST: &str = "origin.test";
 const TUIC_HOST: &str = "tuic.test";
-const UDP_ECHO_HOST: &str = "udp-echo.test";
 const HOST_ECHO_NAME: &str = "host.test";
 const TUIC_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const PASSWORD: &str = "interop-password";
 const TOKEN: &str = "spike-tuic-v4-token";
 const TUIC_PORT: u16 = 8443;
-const UDP_ECHO_PORT: u16 = 9000;
 const HOP_PORT_A: u16 = 10_000;
 const HOP_PORT_B: u16 = 10_001;
 const REUSE_RELAY_PORT: u16 = 10_002;
 const RESTART_RELAY_PORT: u16 = 10_003;
+const SS_RELAY_PORT: u16 = 8488;
 const SESSION_RECOVERY_WAIT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy)]
@@ -45,6 +44,25 @@ impl SpikeProcess {
         Self::start_with_options(server_port, version, TOKEN, PASSWORD, true, None).await
     }
 
+    async fn start_chained(
+        server_host: &str,
+        server_port: u16,
+        relay_port: u16,
+        version: TuicVersion,
+    ) -> Self {
+        Self::start_configured(
+            server_host,
+            server_port,
+            version,
+            TOKEN,
+            PASSWORD,
+            true,
+            None,
+            Some(relay_port),
+        )
+        .await
+    }
+
     async fn start_with_options(
         server_port: u16,
         version: TuicVersion,
@@ -53,18 +71,44 @@ impl SpikeProcess {
         skip_cert_verify: bool,
         port_hopping: Option<(u16, u16)>,
     ) -> Self {
-        let http_port = reserve_tcp_port();
-        let mut socks_port = reserve_tcp_port();
-        while socks_port == http_port {
-            socks_port = reserve_tcp_port();
-        }
-        let profile = write_profile(
+        Self::start_configured(
+            "127.0.0.1",
             server_port,
             version,
             token,
             password,
             skip_cert_verify,
             port_hopping,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // arguments map directly to the generated proxy fixture
+    async fn start_configured(
+        server_host: &str,
+        server_port: u16,
+        version: TuicVersion,
+        token: &str,
+        password: &str,
+        skip_cert_verify: bool,
+        port_hopping: Option<(u16, u16)>,
+        underlying_port: Option<u16>,
+    ) -> Self {
+        let http_port = reserve_tcp_port();
+        let mut socks_port = reserve_tcp_port();
+        while socks_port == http_port {
+            socks_port = reserve_tcp_port();
+        }
+        let profile = write_profile(
+            server_host,
+            server_port,
+            version,
+            token,
+            password,
+            skip_cert_verify,
+            port_hopping,
+            underlying_port,
         );
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
@@ -186,6 +230,7 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     .unwrap();
     tuic.wait_for_udp(TUIC_PORT, Duration::from_secs(30))
         .unwrap();
+    let datagram_relay = start_ss_datagram_relay(&network, "tuic-v5-ss-relay");
 
     let restart_relay = DockerService::start(
         DockerServiceSpec::new(
@@ -215,6 +260,34 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     );
     assert_udp_round_trip(spike.socks_port, udp_echo.port, "TUIC v5").await;
     assert_tcp_round_trip(spike.http_port, "TUIC v5 reused session after close").await;
+
+    let relay_port = datagram_relay
+        .host_port(PublishedPort::udp(SS_RELAY_PORT))
+        .unwrap();
+    let server_host = datagram_relay
+        .host_entry_address(HOST_ECHO_NAME)
+        .unwrap()
+        .to_string();
+    let direct_server_port = tuic.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
+    let chained = SpikeProcess::start_chained(
+        &server_host,
+        direct_server_port,
+        relay_port,
+        TuicVersion::V5,
+    )
+    .await;
+    assert_tcp_round_trip(
+        chained.http_port,
+        "TUIC v5 TCP through Shadowsocks UDP underlying",
+    )
+    .await;
+    assert_udp_round_trip(
+        chained.socks_port,
+        udp_echo.port,
+        "TUIC v5 UDP through Shadowsocks UDP underlying",
+    )
+    .await;
+
     restart_service(&tuic);
     tuic.wait_for_udp(TUIC_PORT, Duration::from_secs(30))
         .unwrap();
@@ -251,8 +324,14 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     );
     assert_eq!(
         tuic_log.matches(": authenticated ").count(),
-        3,
-        "concurrent and successive TCP dials should share one authenticated TUIC v5 session, UDP uses a second, and restart creates one replacement: {tuic_log}"
+        5,
+        "concurrent and successive TCP dials should share one authenticated TUIC v5 session; direct UDP, chained TCP/UDP, and restart use four additional sessions: {tuic_log}"
+    );
+    let datagram_relay_log = std::fs::read_to_string(datagram_relay.stop().unwrap()).unwrap();
+    assert!(
+        datagram_relay_log.contains("shadowsocks/shadowsocks-libev:v3.3.5@sha256:")
+            && datagram_relay_log.contains("[udp] server receive a packet"),
+        "{datagram_relay_log}"
     );
     let restart_relay_log = std::fs::read_to_string(restart_relay.stop().unwrap()).unwrap();
     assert!(
@@ -262,7 +341,7 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        4,
+        5,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -289,29 +368,14 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
     )
     .unwrap();
 
-    let udp_origin = DockerService::start(
-        DockerServiceSpec::new(
-            "tuic-v4-udp-origin",
-            interop::reference_image("nginx-smoke").unwrap(),
-        )
-        .network(&network)
-        .network_alias(UDP_ECHO_HOST)
-        .command([
-            "nc",
-            "-u",
-            "-l",
-            "-k",
-            "-p",
-            &UDP_ECHO_PORT.to_string(),
-            "-e",
-            "cat",
-        ]),
-    )
-    .unwrap();
-
     let tuic = start_tuic_v4_service(&network, "tuic-v4-server", &fixture);
     tuic.wait_for_udp(TUIC_PORT, Duration::from_secs(30))
         .unwrap();
+    let datagram_relay = start_ss_datagram_relay(&network, "tuic-v4-ss-relay");
+    let host_gateway = datagram_relay
+        .host_entry_address(HOST_ECHO_NAME)
+        .unwrap()
+        .to_string();
 
     let reuse_relay = DockerService::start(
         DockerServiceSpec::new(
@@ -333,6 +397,7 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
     let reuse_relay_port = reuse_relay
         .host_port(PublishedPort::udp(REUSE_RELAY_PORT))
         .unwrap();
+    let udp_echo = UdpEcho::start().await;
     let spike = SpikeProcess::start(reuse_relay_port, TuicVersion::V4).await;
     tokio::join!(
         assert_tcp_round_trip(spike.http_port, "TUIC v4 concurrent stream 1"),
@@ -340,8 +405,8 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
     );
     assert_udp_round_trip_to(
         spike.socks_port,
-        UDP_ECHO_HOST,
-        UDP_ECHO_PORT,
+        &host_gateway,
+        udp_echo.port,
         "TUIC v4 token",
     )
     .await;
@@ -359,6 +424,30 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
         2,
         "concurrent and successive TCP dials should share one TUIC v4 QUIC client, while UDP uses a second: {reuse_relay_log}"
     );
+
+    let relay_port = datagram_relay
+        .host_port(PublishedPort::udp(SS_RELAY_PORT))
+        .unwrap();
+    let direct_server_port = tuic.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
+    let chained = SpikeProcess::start_chained(
+        &host_gateway,
+        direct_server_port,
+        relay_port,
+        TuicVersion::V4,
+    )
+    .await;
+    assert_udp_round_trip_to(
+        chained.socks_port,
+        &host_gateway,
+        udp_echo.port,
+        "TUIC v4 UDP through Shadowsocks UDP underlying",
+    )
+    .await;
+    assert_tcp_round_trip(
+        chained.http_port,
+        "TUIC v4 TCP through Shadowsocks UDP underlying",
+    )
+    .await;
 
     let restart_relay = DockerService::start(
         DockerServiceSpec::new(
@@ -454,6 +543,12 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
         restart_relay_log.contains("gogost/gost:3.2.6@sha256:"),
         "{restart_relay_log}"
     );
+    let datagram_relay_log = std::fs::read_to_string(datagram_relay.stop().unwrap()).unwrap();
+    assert!(
+        datagram_relay_log.contains("shadowsocks/shadowsocks-libev:v3.3.5@sha256:")
+            && datagram_relay_log.contains("[udp] server receive a packet"),
+        "{datagram_relay_log}"
+    );
 
     let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
     assert!(
@@ -469,11 +564,11 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
         );
     }
 
-    udp_origin.stop().unwrap();
+    drop(udp_echo);
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        7,
+        8,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -500,6 +595,34 @@ fn restart_service(service: &DockerService) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn start_ss_datagram_relay(network: &DockerNetwork, name: &str) -> DockerService {
+    let relay = DockerService::start(
+        DockerServiceSpec::new(name, interop::reference_image("shadowsocks-libev").unwrap())
+            .network(network)
+            .extra_host(HOST_ECHO_NAME, "host-gateway")
+            .publish(PublishedPort::tcp(SS_RELAY_PORT))
+            .publish(PublishedPort::udp(SS_RELAY_PORT))
+            .command([
+                "ss-server".to_string(),
+                "-s".to_string(),
+                "0.0.0.0".to_string(),
+                "-p".to_string(),
+                SS_RELAY_PORT.to_string(),
+                "-k".to_string(),
+                PASSWORD.to_string(),
+                "-m".to_string(),
+                "chacha20-ietf-poly1305".to_string(),
+                "-u".to_string(),
+                "-v".to_string(),
+            ]),
+    )
+    .unwrap();
+    relay
+        .wait_for_tcp(SS_RELAY_PORT, Duration::from_secs(30))
+        .unwrap();
+    relay
 }
 
 fn start_tuic_v4_service(
@@ -537,13 +660,16 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
+#[allow(clippy::too_many_arguments)] // arguments map directly to the generated proxy fixture
 fn write_profile(
+    server_host: &str,
     server_port: u16,
     version: TuicVersion,
     token: &str,
     password: &str,
     skip_cert_verify: bool,
     port_hopping: Option<(u16, u16)>,
+    underlying_port: Option<u16>,
 ) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-tuic-{}-{}.conf",
@@ -556,19 +682,28 @@ fn write_profile(
     let hopping = port_hopping.map_or_else(String::new, |(first, second)| {
         format!(", port-hopping={first};{second}, port-hopping-interval=1")
     });
+    let underlay = underlying_port.map_or_else(String::new, |port| {
+        format!(
+            "Underlay = ss, 127.0.0.1, {port}, encrypt-method=chacha20-ietf-poly1305, \
+             password={PASSWORD}, udp-relay=true\n"
+        )
+    });
+    let underlying = underlying_port.map_or("", |_| ", underlying-proxy=Underlay");
     let proxy = match version {
         TuicVersion::V4 => format!(
-            "Reference = tuic, 127.0.0.1, {server_port}, token={token}, \
-             sni={TUIC_HOST}, skip-cert-verify={skip_cert_verify}{hopping}"
+            "Reference = tuic, {server_host}, {server_port}, token={token}, \
+             sni={TUIC_HOST}, skip-cert-verify={skip_cert_verify}{hopping}{underlying}"
         ),
         TuicVersion::V5 => format!(
-            "Reference = tuic-v5, 127.0.0.1, {server_port}, uuid={TUIC_UUID}, password={password}, \
-             sni={TUIC_HOST}, skip-cert-verify={skip_cert_verify}{hopping}"
+            "Reference = tuic-v5, {server_host}, {server_port}, uuid={TUIC_UUID}, password={password}, \
+             sni={TUIC_HOST}, skip-cert-verify={skip_cert_verify}{hopping}{underlying}"
         ),
     };
     std::fs::write(
         &path,
-        format!("[Proxy]\n{proxy}\n[Rule]\nFINAL,Reference\n"),
+        format!(
+            "[General]\nloglevel = verbose\n[Proxy]\n{underlay}{proxy}\n[Rule]\nFINAL,Reference\n"
+        ),
     )
     .unwrap();
     path

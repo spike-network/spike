@@ -32,6 +32,7 @@ const ADDR_IPV4: u8 = 0x01;
 const ADDR_IPV6: u8 = 0x02;
 const ADDR_DOMAIN: u8 = 0x00; // tuic-core: Domain=0, IPv4=1, IPv6=2
 const MAX_CACHED_SESSIONS: usize = 128;
+const POLICY_QUIC_MTU: u16 = 1200;
 // TUIC v5 has no CONNECT acknowledgement, so transport liveness must expire a
 // cached session after a server or network restart.
 const SESSION_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
@@ -198,6 +199,7 @@ async fn connect_session(
         crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
     debug!(%addr, sni = %server_name, "tuic quic dial");
 
+    let policy_transport = datagram.is_some();
     let socket = datagram.map(|datagram| {
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
             PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
@@ -216,6 +218,7 @@ async fn connect_session(
         disable_sni,
         cfg.server_cert_verify_name.as_deref(),
         cfg.client_identity.as_deref(),
+        policy_transport,
     )?);
 
     let conn = endpoint
@@ -294,6 +297,7 @@ impl TuicUdpConn {
         let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
         let (server_name, disable_sni) =
             crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
+        let policy_transport = datagram.is_some();
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
                 PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
@@ -312,6 +316,7 @@ impl TuicUdpConn {
             disable_sni,
             cfg.server_cert_verify_name.as_deref(),
             cfg.client_identity.as_deref(),
+            policy_transport,
         )?);
         let conn = endpoint
             .connect(addr, server_name)
@@ -386,6 +391,7 @@ fn make_endpoint(
     hopping: Option<PortHoppingSchedule>,
 ) -> Result<Endpoint> {
     let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
+    let policy_transport = socket.is_some();
     let socket = match socket {
         Some(socket) => socket,
         None => {
@@ -397,7 +403,13 @@ fn make_endpoint(
         }
     };
     let socket = PortHoppingUdp::wrap(socket, peer, hopping);
-    Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), None, socket, runtime)
+    let mut endpoint_config = quinn::EndpointConfig::default();
+    if policy_transport {
+        endpoint_config
+            .max_udp_payload_size(POLICY_QUIC_MTU)
+            .context("configure TUIC policy datagram receive MTU")?;
+    }
+    Endpoint::new_with_abstract_socket(endpoint_config, None, socket, runtime)
         .context("create TUIC quinn endpoint")
 }
 
@@ -569,6 +581,7 @@ fn make_client_config(
     disable_sni: bool,
     verify_name: Option<&str>,
     client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    policy_transport: bool,
 ) -> Result<ClientConfig> {
     let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn_with_identity(
         skip_cert_verify,
@@ -588,6 +601,15 @@ fn make_client_config(
             .try_into()
             .context("TUIC session idle timeout is out of range")?,
     ));
+    if policy_transport {
+        // The abstract socket cannot discover the physical path after the
+        // lower policy adds its own envelope, so advertise and retain QUIC's
+        // universally safe minimum instead of probing the inner path MTU.
+        transport
+            .initial_mtu(POLICY_QUIC_MTU)
+            .min_mtu(POLICY_QUIC_MTU)
+            .mtu_discovery_config(None);
+    }
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
