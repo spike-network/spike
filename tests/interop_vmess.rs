@@ -18,6 +18,8 @@ const VMESS_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const VMESS_TCP_PORT: u16 = 10086;
 const VMESS_WS_PORT: u16 = 10087;
 const VMESS_TLS_PORT: u16 = 10088;
+const CONCURRENT_TCP_STREAMS: usize = 16;
+const CONCURRENT_UDP_STREAMS: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 enum Transport {
@@ -264,6 +266,48 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
     .await;
 
     let tcp_port = v2ray.host_port(PublishedPort::tcp(VMESS_TCP_PORT)).unwrap();
+    let concurrent = SpikeProcess::start(tcp_port, Transport::Tcp).await;
+    let mut tcp_tasks = tokio::task::JoinSet::new();
+    for index in 0..CONCURRENT_TCP_STREAMS {
+        let spike_port = concurrent.http_port;
+        tcp_tasks.spawn(async move {
+            let tunnel =
+                open_tcp_tunnel(spike_port, &format!("concurrent VMess TCP {index}")).await;
+            (index, tunnel)
+        });
+    }
+    let mut concurrent_tunnels = Vec::with_capacity(CONCURRENT_TCP_STREAMS);
+    while let Some(result) = tcp_tasks.join_next().await {
+        concurrent_tunnels.push(result.unwrap());
+    }
+    concurrent_tunnels.sort_by_key(|(index, _)| *index);
+
+    let mut udp_tasks = tokio::task::JoinSet::new();
+    for index in 0..CONCURRENT_UDP_STREAMS {
+        let socks_port = concurrent.socks_port;
+        let echo_port = udp_echo.port;
+        udp_tasks.spawn(async move {
+            assert_udp_round_trip(
+                socks_port,
+                echo_port,
+                &format!("concurrent VMess UDP {index}"),
+            )
+            .await;
+        });
+    }
+    while let Some(result) = udp_tasks.join_next().await {
+        result.unwrap();
+    }
+
+    let ((_, long_lived), remaining_tunnels) = concurrent_tunnels.split_first_mut().unwrap();
+    assert_tcp_keepalive_round_trip(long_lived, "long-lived VMess before idle").await;
+    for (index, tunnel) in remaining_tunnels {
+        assert_tcp_tunnel_round_trip(tunnel, &format!("concurrent VMess TCP {index}")).await;
+    }
+    tokio::time::sleep(long_lived_idle()).await;
+    assert_tcp_tunnel_round_trip(long_lived, "long-lived VMess after idle").await;
+    drop(concurrent);
+
     let wrong_uuid = SpikeProcess::start_with_uuid(
         tcp_port,
         Transport::Tcp,
@@ -308,7 +352,7 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        9,
+        26,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -361,6 +405,14 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
+fn long_lived_idle() -> Duration {
+    std::env::var("SPIKE_INTEROP_VMESS_IDLE_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(1))
+}
+
 fn write_profile(
     server_host: &str,
     server_port: u16,
@@ -400,6 +452,11 @@ fn write_profile(
 }
 
 async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
+    let mut stream = open_tcp_tunnel(spike_port, case).await;
+    assert_tcp_tunnel_round_trip(&mut stream, case).await;
+}
+
+async fn open_tcp_tunnel(spike_port: u16, case: &str) -> TcpStream {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, spike_port));
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream
@@ -416,6 +473,10 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
         String::from_utf8_lossy(&head)
     );
     stream
+}
+
+async fn assert_tcp_tunnel_round_trip(stream: &mut TcpStream, case: &str) {
+    stream
         .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
@@ -429,6 +490,35 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
             && response
                 .windows(b"spike-interop\n".len())
                 .any(|window| window == b"spike-interop\n"),
+        "{case}: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+async fn assert_tcp_keepalive_round_trip(stream: &mut TcpStream, case: &str) {
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut chunk = [0_u8; 4096];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "{case}: origin closed before the response body");
+            response.extend_from_slice(&chunk[..read]);
+            if response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case}: origin response timed out"));
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
         "{case}: {}",
         String::from_utf8_lossy(&response)
     );
