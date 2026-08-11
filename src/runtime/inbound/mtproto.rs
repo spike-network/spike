@@ -977,7 +977,7 @@ fn is_valid_nonce(nonce: &[u8; HANDSHAKE_LEN]) -> bool {
 }
 
 /// Obfuscated init for a direct Telegram DC connection (no proxy secret).
-fn build_tg_handshake(proto: ProtoTag, dc_idx: i16) -> (Vec<u8>, AesCtr, AesCtr) {
+fn build_tg_handshake(proto: ProtoTag) -> (Vec<u8>, AesCtr, AesCtr) {
     let mut nonce = [0u8; HANDSHAKE_LEN];
     loop {
         rand::rng().fill_bytes(&mut nonce);
@@ -985,8 +985,18 @@ fn build_tg_handshake(proto: ProtoTag, dc_idx: i16) -> (Vec<u8>, AesCtr, AesCtr)
             break;
         }
     }
+    build_tg_handshake_from_nonce(proto, nonce)
+}
+
+fn build_tg_handshake_from_nonce(
+    proto: ProtoTag,
+    mut nonce: [u8; HANDSHAKE_LEN],
+) -> (Vec<u8>, AesCtr, AesCtr) {
+    debug_assert!(is_valid_nonce(&nonce));
     nonce[PROTO_TAG_POS..PROTO_TAG_POS + 4].copy_from_slice(&proto.bytes());
-    nonce[DC_IDX_POS..DC_IDX_POS + 2].copy_from_slice(&dc_idx.to_le_bytes());
+
+    // The signed DC selector belongs only to the client-to-proxy handshake.
+    // A direct DC handshake carries the transport tag and keeps its tail random.
 
     let enc_key: [u8; 32] = nonce[SKIP_LEN..SKIP_LEN + PREKEY_LEN].try_into().unwrap();
     let enc_iv: [u8; 16] = nonce[SKIP_LEN + PREKEY_LEN..SKIP_LEN + PREKEY_LEN + IV_LEN]
@@ -1241,7 +1251,6 @@ pub async fn handle_connection(
 
     let ClientHandshake {
         proto,
-        dc_idx,
         decrypt: client_decrypt,
         encrypt: client_encrypt,
         ..
@@ -1283,7 +1292,7 @@ pub async fn handle_connection(
                 "MTProto client"
             );
 
-            let (tg_init, tg_decrypt, tg_encrypt) = build_tg_handshake(proto, dc_idx);
+            let (tg_init, tg_decrypt, tg_encrypt) = build_tg_handshake(proto);
             let mut remote = remote;
             if let Err(e) = remote.write_all(&tg_init).await {
                 runtime.mark_endpoint_failed(signed_dc, target);
@@ -1384,6 +1393,26 @@ mod tests {
         let other = parse_secret("ffffffffffffffffffffffffffffffff").unwrap();
         let (wire, _, _) = craft_client_init(&secret, ProtoTag::Secure, -4);
         assert!(accept_client_handshake(&wire, &other).is_none());
+    }
+
+    #[test]
+    fn direct_dc_handshake_preserves_random_tail() {
+        let mut nonce = [0x42; HANDSHAKE_LEN];
+        nonce[DC_IDX_POS..HANDSHAKE_LEN].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+
+        let mut expected = nonce;
+        expected[PROTO_TAG_POS..PROTO_TAG_POS + 4].copy_from_slice(&ProtoTag::Secure.bytes());
+        let enc_key: [u8; 32] = expected[SKIP_LEN..SKIP_LEN + PREKEY_LEN]
+            .try_into()
+            .unwrap();
+        let enc_iv: [u8; 16] = expected[SKIP_LEN + PREKEY_LEN..SKIP_LEN + PREKEY_LEN + IV_LEN]
+            .try_into()
+            .unwrap();
+        let encrypted = AesCtr::new(&enc_key, &enc_iv).apply_copy(&expected);
+
+        let (wire, _, _) = build_tg_handshake_from_nonce(ProtoTag::Secure, nonce);
+        assert_eq!(&wire[..PROTO_TAG_POS], &expected[..PROTO_TAG_POS]);
+        assert_eq!(&wire[PROTO_TAG_POS..], &encrypted[PROTO_TAG_POS..]);
     }
 
     #[test]
