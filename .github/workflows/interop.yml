@@ -746,7 +746,7 @@ jobs:
           retention-days: 7
 
   anytls:
-    name: AnyTLS TLS/TCP/UDP/reuse/failures/rebuild
+    name: AnyTLS TLS/TCP/UDP/reuse/chaining/failures/rebuild
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

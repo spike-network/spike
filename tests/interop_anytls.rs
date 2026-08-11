@@ -50,6 +50,10 @@ impl SpikeProcess {
         Self::start_with_profile(write_pool_isolation_profile(server_port)).await
     }
 
+    async fn start_chained(underlying_port: u16) -> Self {
+        Self::start_with_profile(write_chained_profile(underlying_port)).await
+    }
+
     async fn start_with_profile(profile: PathBuf) -> Self {
         let http_port = reserve_tcp_port();
         let socks_port = reserve_tcp_port();
@@ -175,6 +179,20 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
         .unwrap();
     let server_port = relay.host_port(PublishedPort::tcp(RELAY_PORT)).unwrap();
 
+    let underlying = DockerService::start(
+        DockerServiceSpec::new(
+            "anytls-underlying",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(8080))
+        .command(["-L", "http://:8080"]),
+    )
+    .unwrap();
+    underlying
+        .wait_for_tcp(8080, Duration::from_secs(20))
+        .unwrap();
+
     let non_reuse = SpikeProcess::start_with_reuse(server_port, "false").await;
     assert_tcp_round_trip(non_reuse.http_port, "reuse=false").await;
     assert_udp_round_trip(non_reuse.socks_port, echo.port, "reuse=false").await;
@@ -201,6 +219,17 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
     )
     .await;
 
+    let underlying_port = underlying.host_port(PublishedPort::tcp(8080)).unwrap();
+    let chained = SpikeProcess::start_chained(underlying_port).await;
+    assert_tcp_round_trip(chained.http_port, "AnyTLS over HTTP underlying").await;
+    assert_udp_round_trip(
+        chained.socks_port,
+        echo.port,
+        "AnyTLS UoT over HTTP underlying",
+    )
+    .await;
+    drop(chained);
+
     let anytls_log = std::fs::read_to_string(anytls.stop().unwrap()).unwrap();
     assert!(
         anytls_log.contains("domizhang/anytls:0.0.13@sha256:"),
@@ -223,10 +252,15 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
         relay_log.contains("gogost/gost:3.2.6@sha256:"),
         "{relay_log}"
     );
+    let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
+    assert!(
+        underlying_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{underlying_log}"
+    );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        5,
+        6,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -296,6 +330,30 @@ fn write_pool_isolation_profile(server_port: u16) -> PathBuf {
              [Rule]\n\
              DOMAIN,{BAD_ORIGIN_HOST},Bad\n\
              FINAL,Good\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn write_chained_profile(underlying_port: u16) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "spike-interop-anytls-chained-{}-{}.conf",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(
+        &path,
+        format!(
+            "[Proxy]\n\
+             Underlay = http, 127.0.0.1, {underlying_port}\n\
+             Reference = anytls, {ANYTLS_HOST}, {ANYTLS_PORT}, password={PASSWORD}, reuse=true, \
+             sni={ANYTLS_HOST}, skip-cert-verify=true, underlying-proxy=Underlay\n\
+             [Rule]\n\
+             FINAL,Reference\n"
         ),
     )
     .unwrap();
