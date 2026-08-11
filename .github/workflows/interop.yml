@@ -492,7 +492,7 @@ jobs:
           retention-days: 7
 
   trust-tunnel:
-    name: Trust Tunnel TLS/auth/reuse
+    name: Trust Tunnel TLS/auth/reuse/chaining
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

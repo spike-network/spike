@@ -13,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const ORIGIN_HOST: &str = "origin.test";
+const TRUST_TUNNEL_HOST: &str = "trust-tunnel.test";
 const PASSWORD: &str = "interop-password";
 const TRUST_TUNNEL_PORT: u16 = 8443;
 
@@ -24,8 +25,27 @@ struct SpikeProcess {
 
 impl SpikeProcess {
     async fn start(server_port: u16, password: &str) -> Self {
+        Self::start_configured("127.0.0.1", server_port, password, None).await
+    }
+
+    async fn start_chained(underlying_port: u16) -> Self {
+        Self::start_configured(
+            TRUST_TUNNEL_HOST,
+            TRUST_TUNNEL_PORT,
+            PASSWORD,
+            Some(underlying_port),
+        )
+        .await
+    }
+
+    async fn start_configured(
+        server_host: &str,
+        server_port: u16,
+        password: &str,
+        underlying_port: Option<u16>,
+    ) -> Self {
         let http_port = reserve_tcp_port();
-        let profile = write_profile(server_port, password);
+        let profile = write_profile(server_host, server_port, password, underlying_port);
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -103,6 +123,7 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
             interop::reference_image("mihomo").unwrap(),
         )
         .network(&network)
+        .network_alias(TRUST_TUNNEL_HOST)
         .publish(PublishedPort::tcp(TRUST_TUNNEL_PORT))
         .mount_read_only(
             fixture("mihomo-trust-tunnel.yaml"),
@@ -121,6 +142,20 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     .unwrap();
     proxy
         .wait_for_tcp(TRUST_TUNNEL_PORT, Duration::from_secs(30))
+        .unwrap();
+
+    let underlying = DockerService::start(
+        DockerServiceSpec::new(
+            "trust-tunnel-underlying",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(8080))
+        .command(["-L", "http://:8080"]),
+    )
+    .unwrap();
+    underlying
+        .wait_for_tcp(8080, Duration::from_secs(20))
         .unwrap();
 
     let server_port = proxy
@@ -145,6 +180,23 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     let wrong_auth = SpikeProcess::start(server_port, "wrong-password").await;
     assert_connect_failure(wrong_auth.http_port, "wrong Trust Tunnel credentials").await;
 
+    let underlying_port = underlying.host_port(PublishedPort::tcp(8080)).unwrap();
+    let chained = SpikeProcess::start_chained(underlying_port).await;
+    let mut chained_tunnels = Vec::new();
+    for _ in 0..2 {
+        let mut tunnel = open_connect(chained.http_port).await;
+        let head = read_http_head(&mut tunnel).await;
+        assert!(
+            head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+        chained_tunnels.push(tunnel);
+    }
+    for (index, tunnel) in chained_tunnels.iter_mut().enumerate() {
+        assert_origin_round_trip(tunnel, &format!("chained Trust Tunnel {index}")).await;
+    }
+
     let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
     assert!(
         proxy_log.contains("metacubex/mihomo:v1.19.29@sha256:"),
@@ -153,17 +205,22 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     let clients = successful_clients(&proxy_log);
     assert_eq!(
         clients.len(),
-        1,
-        "two live Trust Tunnel streams should reuse one h2 session: {proxy_log}"
+        3,
+        "direct pool or intentionally unpooled chained sessions behaved unexpectedly: {proxy_log}"
     );
     assert!(
         proxy_log.contains("authorization failed"),
         "wrong credentials were not rejected: {proxy_log}"
     );
+    let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
+    assert!(
+        underlying_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{underlying_log}"
+    );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        2,
+        4,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -177,7 +234,12 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
-fn write_profile(server_port: u16, password: &str) -> PathBuf {
+fn write_profile(
+    server_host: &str,
+    server_port: u16,
+    password: &str,
+    underlying_port: Option<u16>,
+) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-trust-tunnel-{}-{}.conf",
         std::process::id(),
@@ -186,13 +248,19 @@ fn write_profile(server_port: u16, password: &str) -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
+    let underlay = underlying_port.map_or_else(String::new, |port| {
+        format!("Underlay = http, 127.0.0.1, {port}\n")
+    });
+    let underlying =
+        underlying_port.map_or_else(String::new, |_| ", underlying-proxy=Underlay".to_string());
     std::fs::write(
         &path,
         format!(
             "[Proxy]\n\
-             Reference = trust-tunnel, 127.0.0.1, {server_port}, username=spike, \
-             password={password}, sni=trust-tunnel.test, skip-cert-verify=true, \
-             headers=X-Spike-Interop:trust-tunnel, max-streams=3\n\
+             {underlay}\
+             Reference = trust-tunnel, {server_host}, {server_port}, username=spike, \
+             password={password}, sni={TRUST_TUNNEL_HOST}, skip-cert-verify=true, \
+             headers=X-Spike-Interop:trust-tunnel, max-streams=3{underlying}\n\
              [Rule]\n\
              FINAL,Reference\n"
         ),
