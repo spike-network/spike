@@ -772,6 +772,17 @@ impl PolicyEngine {
         &self.directories
     }
 
+    fn clear_policy_scoped_sessions(&self) {
+        let prefix = format!("{:p}:", self);
+        crate::runtime::outbound::anytls::clear_reused_transport_scopes(&prefix);
+        crate::runtime::outbound::snellv6::reuse::clear_scope(&prefix);
+        crate::runtime::outbound::hysteria2::clear_session_scopes(&prefix);
+        crate::runtime::outbound::tuic::clear_session_scopes(&prefix);
+        crate::runtime::outbound::ssh::clear_session_scopes(&prefix);
+        crate::runtime::outbound::wireguard::clear_session_scopes(&prefix);
+        crate::runtime::outbound::tailscale::clear_session_scopes(&prefix);
+    }
+
     fn bump_policy_generation(&self, group: &str) {
         let root = policy_identity_key(group);
         if !self.policy_generations.contains_key(&root) {
@@ -852,13 +863,7 @@ impl PolicyEngine {
             self.retest_active_connection_policy_and_kill_mismatch()
                 .await;
         }
-        crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
-        crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
-        crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
-        crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
-        crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
-        crate::runtime::outbound::wireguard::clear_session_scopes(&format!("{:p}:", self));
-        crate::runtime::outbound::tailscale::clear_session_scopes(&format!("{:p}:", self));
+        self.clear_policy_scoped_sessions();
         Ok((group, member))
     }
 
@@ -882,12 +887,7 @@ impl PolicyEngine {
             self.retest_active_connection_policy_and_kill_mismatch()
                 .await;
         }
-        crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!("{:p}:", self));
-        crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
-        crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
-        crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
-        crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
-        crate::runtime::outbound::wireguard::clear_session_scopes(&format!("{:p}:", self));
+        self.clear_policy_scoped_sessions();
         Ok(group)
     }
 
@@ -1436,15 +1436,7 @@ impl PolicyEngine {
         }
 
         if route_changed {
-            crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!(
-                "{:p}:",
-                self
-            ));
-            crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
-            crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
-            crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
-            crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
-            crate::runtime::outbound::wireguard::clear_session_scopes(&format!("{:p}:", self));
+            self.clear_policy_scoped_sessions();
         }
     }
 
@@ -2351,15 +2343,18 @@ impl PolicyEngine {
                 underlying.as_deref().unwrap_or("DIRECT")
             );
             let underlying_dial = underlying.map(|underlying| {
-                let engine = Arc::clone(self);
+                let engine = Arc::downgrade(self);
                 let chain = chain.clone();
                 let probe_resolver = dial_context.probe_resolver.clone();
                 Arc::new(move |host: String, port: u16| {
-                    let engine = Arc::clone(&engine);
+                    let engine = engine.clone();
                     let underlying = underlying.clone();
                     let chain = chain.clone();
                     let probe_resolver = probe_resolver.clone();
                     Box::pin(async move {
+                        let engine = engine
+                            .upgrade()
+                            .context("Tailscale policy engine stopped")?;
                         engine
                             .dial_chained(&underlying, &host, port, chain, probe_resolver)
                             .await
@@ -3465,15 +3460,7 @@ impl PolicyEngine {
         state.last_eval.insert(group.name.clone(), Instant::now());
         drop(state);
         if self.finalize_auto_group_selection(group.as_ref()).await {
-            crate::runtime::outbound::anytls::clear_reused_transport_scopes(&format!(
-                "{:p}:",
-                self
-            ));
-            crate::runtime::outbound::snellv6::reuse::clear_scope(&format!("{:p}:", self));
-            crate::runtime::outbound::hysteria2::clear_session_scopes(&format!("{:p}:", self));
-            crate::runtime::outbound::tuic::clear_session_scopes(&format!("{:p}:", self));
-            crate::runtime::outbound::ssh::clear_session_scopes(&format!("{:p}:", self));
-            crate::runtime::outbound::wireguard::clear_session_scopes(&format!("{:p}:", self));
+            self.clear_policy_scoped_sessions();
         }
     }
 
@@ -3638,6 +3625,12 @@ impl PolicyEngine {
     #[cfg(test)]
     pub(crate) async fn mark_member_dead_for_test(&self, group: &str, member: &str) {
         self.mark_dead(group, member).await;
+    }
+}
+
+impl Drop for PolicyEngine {
+    fn drop(&mut self) {
+        self.clear_policy_scoped_sessions();
     }
 }
 
