@@ -58,13 +58,31 @@ impl SpikeProcess {
         Self::start_with_uuid(server_port, transport, VMESS_UUID).await
     }
 
+    async fn start_legacy(server_port: u16, transport: Transport) -> Self {
+        let aead = if matches!(transport, Transport::Tcp) {
+            None
+        } else {
+            Some(false)
+        };
+        Self::start_configured(server_port, transport, VMESS_UUID, aead).await
+    }
+
     async fn start_with_uuid(server_port: u16, transport: Transport, uuid: &str) -> Self {
+        Self::start_configured(server_port, transport, uuid, Some(true)).await
+    }
+
+    async fn start_configured(
+        server_port: u16,
+        transport: Transport,
+        uuid: &str,
+        aead: Option<bool>,
+    ) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
-        let profile = write_profile(server_port, transport, uuid, true);
+        let profile = write_profile(server_port, transport, uuid, aead);
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -179,6 +197,7 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
         .publish(PublishedPort::tcp(VMESS_TCP_PORT))
         .publish(PublishedPort::tcp(VMESS_WS_PORT))
         .publish(PublishedPort::tcp(VMESS_TLS_PORT))
+        .environment("v2ray.vmess.aead.forced", "false")
         .mount_read_only(v2ray_config, "/etc/v2ray/config.json")
         .mount_read_only(
             root.join("testdata/interop/trojan-server.crt"),
@@ -215,6 +234,17 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
             assert_tcp_round_trip(spike.http_port, "TCP new connection").await;
         }
     }
+    for (transport, port) in [
+        (Transport::Tcp, VMESS_TCP_PORT),
+        (Transport::TcpTls, VMESS_TLS_PORT),
+        (Transport::WebSocket, VMESS_WS_PORT),
+    ] {
+        let server_port = v2ray.host_port(PublishedPort::tcp(port)).unwrap();
+        let spike = SpikeProcess::start_legacy(server_port, transport).await;
+        let case = format!("legacy {}", transport.label());
+        assert_tcp_round_trip(spike.http_port, &case).await;
+        assert_udp_round_trip(spike.socks_port, udp_echo.port, &case).await;
+    }
     drop(udp_echo);
 
     let tcp_port = v2ray.host_port(PublishedPort::tcp(VMESS_TCP_PORT)).unwrap();
@@ -234,7 +264,7 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        4,
+        7,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -248,7 +278,12 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
-fn write_profile(server_port: u16, transport: Transport, uuid: &str, aead: bool) -> PathBuf {
+fn write_profile(
+    server_port: u16,
+    transport: Transport,
+    uuid: &str,
+    aead: Option<bool>,
+) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-vmess-{}-{}.conf",
         std::process::id(),
@@ -262,9 +297,10 @@ fn write_profile(server_port: u16, transport: Transport, uuid: &str, aead: bool)
         format!(
             "[Proxy]\n\
              Reference = vmess, 127.0.0.1, {server_port}, username={uuid}, \
-             encrypt-method=aes-128-gcm, vmess-aead={aead}{}\n\
+             encrypt-method=aes-128-gcm{}{}\n\
              [Rule]\n\
              FINAL,Reference\n",
+            aead.map_or_else(String::new, |value| format!(", vmess-aead={value}")),
             transport.profile_options()
         ),
     )

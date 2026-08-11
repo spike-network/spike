@@ -594,7 +594,7 @@ jobs:
           retention-days: 7
 
   vmess:
-    name: VMess TCP/TLS/WebSocket/UDP/failures
+    name: VMess AEAD/legacy TCP/TLS/WebSocket/UDP/failures
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

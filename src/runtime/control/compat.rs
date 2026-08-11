@@ -1513,7 +1513,7 @@ fn proxy_parameter_classification(
             ),
             "false" | "0" | "no" | "off" => classified(
                 CapabilityStatus::Active,
-                "selects the implemented legacy VMess alterId wire format",
+                "selects the implemented legacy VMess MD5/AES-CFB wire format",
             ),
             _ => classified(
                 CapabilityStatus::Unsupported,

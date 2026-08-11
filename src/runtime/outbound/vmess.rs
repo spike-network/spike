@@ -26,10 +26,9 @@ const ADDR_IPV6: u8 = 0x03;
 const SEC_LEGACY: u8 = 0x01;
 const SEC_AES128_GCM: u8 = 0x03;
 const SEC_CHACHA20: u8 = 0x04;
-/// Salt for the legacy alter-id key derivation (v2ray `AlterId`).
-const ALTER_ID_SALT: &[u8] = b"16167dc8-16b6-4e6d-b8bb-65dd68113a81";
 const OPT_S: u8 = 0x01; // standard format
 const MAX_BODY_PLAINTEXT: usize = 0x3fff - 16;
+const MAX_LEGACY_BODY_PLAINTEXT: usize = 0x3fff - 4;
 
 const KDF_SALT: &[u8] = b"VMess AEAD KDF";
 
@@ -515,11 +514,11 @@ impl Cfb128 {
     }
 }
 
-/// Legacy alter-id: HMAC-MD5(alter_key, timestamp_be64).
-fn legacy_alter_id(alter_key: &[u8; 16], timestamp: u64) -> [u8; 16] {
+/// Legacy authentication ID: HMAC-MD5(user-id, timestamp_be64).
+fn legacy_auth_id(user_id: &[u8; 16], timestamp: u64) -> [u8; 16] {
     use hmac::{Hmac, Mac};
     type HmacMd5 = Hmac<Md5>;
-    let mut mac = <HmacMd5 as hmac::KeyInit>::new_from_slice(alter_key).expect("hmac key");
+    let mut mac = <HmacMd5 as hmac::KeyInit>::new_from_slice(user_id).expect("hmac key");
     Mac::update(&mut mac, &timestamp.to_be_bytes());
     let out = Mac::finalize(mac).into_bytes();
     let mut id = [0u8; 16];
@@ -527,16 +526,9 @@ fn legacy_alter_id(alter_key: &[u8; 16], timestamp: u64) -> [u8; 16] {
     id
 }
 
-fn legacy_alter_key(uuid: &[u8; 16]) -> [u8; 16] {
-    let mut h = Md5::new();
-    h.update(uuid);
-    h.update(ALTER_ID_SALT);
-    h.finalize().into()
-}
-
-/// Legacy (alterId) VMess handshake: plaintext alter-id + AES-128-CFB
+/// Legacy VMess handshake: HMAC-MD5 authentication + AES-128-CFB
 /// encrypted instruction header, then CFB chunked body with fnv1a checksums
-/// on the request direction and plain length-prefixed chunks on the response.
+/// in both directions.
 async fn dial_vmess_legacy_over_cmd(
     mut stream: AnyStream,
     uuid: &[u8; 16],
@@ -544,12 +536,11 @@ async fn dial_vmess_legacy_over_cmd(
     target_port: u16,
     cmd: u8,
 ) -> Result<AnyStream> {
-    let alter_key = legacy_alter_key(uuid);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let alter_id = legacy_alter_id(&alter_key, timestamp);
+    let auth_id = legacy_auth_id(uuid, timestamp);
 
     let mut req_iv = [0u8; 16];
     let mut req_key = [0u8; 16];
@@ -578,10 +569,10 @@ async fn dial_vmess_legacy_over_cmd(
     let checksum = fnv1a32(&header);
     header.extend_from_slice(&checksum.to_be_bytes());
 
-    // Header encryption: key = MD5(uuid || AEAD salt), iv = MD5(ts||ts||ts).
+    // Header encryption: key = CmdKey(uuid), iv = MD5(ts||ts||ts||ts).
     let cmd_key = cmd_key(uuid);
     let mut time_hash = Md5::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         time_hash.update(timestamp.to_be_bytes());
     }
     let header_iv: [u8; 16] = time_hash.finalize().into();
@@ -589,7 +580,7 @@ async fn dial_vmess_legacy_over_cmd(
     Cfb128::new(&cmd_key, &header_iv).apply(&mut enc_header, true);
 
     let mut req = Vec::with_capacity(16 + enc_header.len());
-    req.extend_from_slice(&alter_id);
+    req.extend_from_slice(&auth_id);
     req.extend_from_slice(&enc_header);
     stream.write_all(&req).await?;
 
@@ -614,24 +605,53 @@ async fn dial_vmess_legacy_over_cmd(
             buf: [0u8; 4],
             filled: 0,
         },
-        packet_mode: cmd == CMD_UDP,
         read_buf: Vec::new(),
         read_pos: 0,
-        read_waker: None,
-        write_waker: None,
+        pending_frame: None,
+        write_poison: None,
+        shutdown_state: LegacyShutdownState::Open,
     }))
 }
 
 /// Incremental read state for the legacy response stream.
 enum LegacyReadState {
-    /// 4-byte response header: resp-header(1) | reserved(1) | cmd-len(2).
-    RespHeader { buf: [u8; 4], filled: usize },
+    /// 4-byte response header: response-auth | option | command | command-len.
+    RespHeader {
+        buf: [u8; 4],
+        filled: usize,
+    },
     /// Dropping the command payload the server attached to the response.
-    CmdData { remaining: usize },
+    CmdData {
+        remaining: usize,
+    },
     /// 2-byte big-endian chunk length.
-    ChunkLen { buf: [u8; 2], filled: usize },
-    /// Payload of a response chunk.
-    Payload { remaining: usize },
+    ChunkLen {
+        buf: [u8; 2],
+        filled: usize,
+    },
+    /// Encrypted-body packet: FNV-1a checksum followed by plaintext.
+    ChunkBody {
+        buf: Vec<u8>,
+        filled: usize,
+    },
+    Eof,
+}
+
+struct LegacyPendingFrame {
+    wire: Vec<u8>,
+    offset: usize,
+    payload_len: usize,
+    eof: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LegacyShutdownState {
+    Open,
+    DrainData,
+    WriteEof,
+    Flush,
+    Shutdown,
+    Done,
 }
 
 /// Legacy (alterId) VMess stream with CFB body encryption.
@@ -641,19 +661,15 @@ struct VmessStreamLegacy {
     dec: Option<Cfb128>,
     resp_header: u8,
     state: LegacyReadState,
-    packet_mode: bool,
     read_buf: Vec<u8>,
     read_pos: usize,
-    read_waker: Option<std::task::Waker>,
-    write_waker: Option<std::task::Waker>,
+    pending_frame: Option<LegacyPendingFrame>,
+    write_poison: Option<StoredIoError>,
+    shutdown_state: LegacyShutdownState,
 }
 
 impl VmessStreamLegacy {
-    fn finish_read(
-        &mut self,
-        _cx: &mut TaskContext<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn finish_read(&mut self, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if self.read_pos < self.read_buf.len() {
             let n = out.remaining().min(self.read_buf.len() - self.read_pos);
             out.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
@@ -662,19 +678,11 @@ impl VmessStreamLegacy {
                 self.read_buf.clear();
                 self.read_pos = 0;
             }
-            if let Some(waker) = self.write_waker.take() {
-                waker.wake();
-            }
             return Poll::Ready(Ok(()));
-        }
-        if let Some(waker) = self.read_waker.take() {
-            waker.wake();
         }
         Poll::Pending
     }
-}
 
-impl VmessStreamLegacy {
     /// Read exactly `want` bytes into `buf[filled..]`, applying the CFB
     /// decrypt stream. Works on field borrows so it can run inside a
     /// `match &mut self.state` arm.
@@ -701,14 +709,57 @@ impl VmessStreamLegacy {
                             "vmess legacy stream closed mid-frame",
                         )));
                     }
-                    let mut data = slice_buf[..got].to_vec();
-                    dec.apply(&mut data, false);
-                    buf[*filled..*filled + got].copy_from_slice(&data);
+                    dec.apply(&mut slice_buf[..got], false);
+                    buf[*filled..*filled + got].copy_from_slice(&slice_buf[..got]);
                     *filled += got;
                 }
             }
         }
         Poll::Ready(Ok(()))
+    }
+
+    fn encode_frame(&mut self, payload: &[u8], eof: bool) -> LegacyPendingFrame {
+        let checksum = fnv1a32(payload);
+        let mut wire = Vec::with_capacity(6 + payload.len());
+        wire.extend_from_slice(&((4 + payload.len()) as u16).to_be_bytes());
+        wire.extend_from_slice(&checksum.to_be_bytes());
+        wire.extend_from_slice(payload);
+        self.enc.apply(&mut wire, true);
+        LegacyPendingFrame {
+            wire,
+            offset: 0,
+            payload_len: payload.len(),
+            eof,
+        }
+    }
+
+    fn poison_write(&mut self, error: io::Error) -> io::Error {
+        self.pending_frame = None;
+        self.write_poison = Some(StoredIoError::from_error(&error));
+        error
+    }
+
+    fn poll_pending_frame(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<Option<LegacyPendingFrame>>> {
+        let Some(pending) = self.pending_frame.as_mut() else {
+            return Poll::Ready(Ok(None));
+        };
+        while pending.offset < pending.wire.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &pending.wire[pending.offset..]) {
+                Poll::Ready(Ok(0)) => {
+                    let error = io::Error::new(io::ErrorKind::WriteZero, "vmess legacy write zero");
+                    return Poll::Ready(Err(self.poison_write(error)));
+                }
+                Poll::Ready(Ok(written)) => pending.offset += written,
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(self.poison_write(error)));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(self.pending_frame.take()))
     }
 }
 
@@ -721,19 +772,14 @@ impl AsyncRead for VmessStreamLegacy {
         let this = &mut *self;
         loop {
             if this.read_pos < this.read_buf.len() {
-                return this.finish_read(cx, out);
+                return this.finish_read(out);
             }
             match &mut this.state {
                 LegacyReadState::RespHeader { buf, filled } => {
                     let dec = this.dec.as_mut().expect("legacy dec initialized");
                     let inner = &mut this.inner;
                     match Self::poll_read_exact_cfb(inner, dec, cx, buf, filled, 4) {
-                        Poll::Pending => {
-                            if let Some(waker) = this.read_waker.take() {
-                                waker.wake();
-                            }
-                            return Poll::Pending;
-                        }
+                        Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => {
                             if buf[0] != this.resp_header {
@@ -741,7 +787,7 @@ impl AsyncRead for VmessStreamLegacy {
                                     "bad vmess legacy response header",
                                 )));
                             }
-                            let cmd_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                            let cmd_len = usize::from(buf[3]);
                             if cmd_len > 0 {
                                 this.state = LegacyReadState::CmdData { remaining: cmd_len };
                             } else {
@@ -758,12 +804,7 @@ impl AsyncRead for VmessStreamLegacy {
                     let mut discard = [0u8; 512];
                     let mut rb = ReadBuf::new(&mut discard[..want]);
                     match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                        Poll::Pending => {
-                            if let Some(waker) = this.read_waker.take() {
-                                waker.wake();
-                            }
-                            return Poll::Pending;
-                        }
+                        Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => {
                             let got = rb.filled().len();
@@ -789,72 +830,59 @@ impl AsyncRead for VmessStreamLegacy {
                     let dec = this.dec.as_mut().expect("legacy dec initialized");
                     let inner = &mut this.inner;
                     match Self::poll_read_exact_cfb(inner, dec, cx, buf, filled, 2) {
-                        Poll::Pending => {
-                            if let Some(waker) = this.read_waker.take() {
-                                waker.wake();
-                            }
-                            return Poll::Pending;
-                        }
+                        Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => {
                             let len = u16::from_be_bytes(*buf) as usize;
                             if len == 0 {
+                                this.state = LegacyReadState::Eof;
+                                continue;
+                            }
+                            if !(4..=0x4000).contains(&len) {
                                 return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "vmess legacy zero-length chunk",
+                                    io::ErrorKind::InvalidData,
+                                    format!("invalid vmess legacy chunk length {len}"),
                                 )));
                             }
-                            this.read_buf.resize(len, 0);
-                            // Skip the top-of-loop finish_read so the zeroed
-                            // buffer is not returned before payload arrives.
-                            this.read_pos = len;
-                            this.state = LegacyReadState::Payload { remaining: len };
+                            this.state = LegacyReadState::ChunkBody {
+                                buf: vec![0u8; len],
+                                filled: 0,
+                            };
                         }
                     }
                 }
-                LegacyReadState::Payload { remaining } => {
-                    let want = (*remaining).min(512);
-                    let mut chunk = [0u8; 512];
-                    let mut rb = ReadBuf::new(&mut chunk[..want]);
-                    match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                        Poll::Pending => {
-                            if let Some(waker) = this.read_waker.take() {
-                                waker.wake();
-                            }
-                            return Poll::Pending;
-                        }
+                LegacyReadState::ChunkBody { buf, filled } => {
+                    let dec = this.dec.as_mut().expect("legacy dec initialized");
+                    let inner = &mut this.inner;
+                    let want = buf.len();
+                    match Self::poll_read_exact_cfb(inner, dec, cx, buf, filled, want) {
+                        Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => {
-                            let got = rb.filled().len();
-                            if got == 0 {
+                            let stored = u32::from_be_bytes(buf[..4].try_into().expect("4 bytes"));
+                            let payload = &buf[4..];
+                            if stored != fnv1a32(payload) {
                                 return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "vmess legacy payload truncated",
+                                    io::ErrorKind::InvalidData,
+                                    "vmess legacy chunk checksum mismatch",
                                 )));
                             }
-                            let dec = this.dec.as_mut().expect("legacy dec initialized");
-                            let start = this.read_buf.len() - *remaining;
-                            dec.apply(&mut chunk[..got], false);
-                            this.read_buf[start..start + got].copy_from_slice(&chunk[..got]);
-                            *remaining -= got;
-                            if *remaining == 0 {
-                                if this.packet_mode {
-                                    // Each response chunk is one UDP datagram.
-                                    this.state = LegacyReadState::ChunkLen {
-                                        buf: [0u8; 2],
-                                        filled: 0,
-                                    };
-                                } else {
-                                    this.state = LegacyReadState::Payload { remaining: 0 };
-                                    // Stream mode: emit this chunk, keep reading more.
-                                }
+                            if payload.is_empty() {
+                                this.state = LegacyReadState::Eof;
+                                continue;
                             }
-                            // Fall through to finish_read with data available.
+                            this.read_buf.clear();
+                            this.read_buf.extend_from_slice(payload);
                             this.read_pos = 0;
-                            return this.finish_read(cx, out);
+                            this.state = LegacyReadState::ChunkLen {
+                                buf: [0u8; 2],
+                                filled: 0,
+                            };
+                            return this.finish_read(out);
                         }
                     }
                 }
+                LegacyReadState::Eof => return Poll::Ready(Ok(())),
             }
         }
     }
@@ -870,38 +898,93 @@ impl AsyncWrite for VmessStreamLegacy {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        // Request chunk: len(2B, = 4 + payload) | fnv1a32(payload)(4B) | payload.
-        let checksum = fnv1a32(buf);
-        let mut chunk = Vec::with_capacity(6 + buf.len());
-        chunk.extend_from_slice(&((4 + buf.len()) as u16).to_be_bytes());
-        chunk.extend_from_slice(&checksum.to_be_bytes());
-        chunk.extend_from_slice(buf);
-        this.enc.apply(&mut chunk, true);
-        match Pin::new(&mut this.inner).poll_write(cx, &chunk) {
-            Poll::Ready(Ok(n)) => {
-                // Only report the payload bytes as written.
-                if n >= 6 {
-                    Poll::Ready(Ok(buf.len()))
-                } else {
-                    Poll::Ready(Ok(0))
-                }
+        if this.shutdown_state != LegacyShutdownState::Open {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "vmess legacy stream is shutting down",
+            )));
+        }
+        if let Some(error) = &this.write_poison {
+            return Poll::Ready(Err(error.to_error()));
+        }
+        if this.pending_frame.is_none() {
+            let payload_len = buf.len().min(MAX_LEGACY_BODY_PLAINTEXT);
+            this.pending_frame = Some(this.encode_frame(&buf[..payload_len], false));
+        }
+        match this.poll_pending_frame(cx) {
+            Poll::Ready(Ok(Some(frame))) => {
+                debug_assert!(!frame.eof);
+                Poll::Ready(Ok(frame.payload_len))
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => {
-                if let Some(waker) = this.write_waker.take() {
-                    waker.wake();
-                }
-                Poll::Pending
-            }
+            Poll::Ready(Ok(None)) => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        if let Some(error) = &self.write_poison {
+            return Poll::Ready(Err(error.to_error()));
+        }
+        match self.poll_pending_frame(cx) {
+            Poll::Ready(Ok(_)) => Pin::new(&mut self.inner).poll_flush(cx),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        if let Some(error) = &self.write_poison {
+            return Poll::Ready(Err(error.to_error()));
+        }
+        loop {
+            match self.shutdown_state {
+                LegacyShutdownState::Open => {
+                    self.shutdown_state = if self.pending_frame.is_some() {
+                        LegacyShutdownState::DrainData
+                    } else {
+                        LegacyShutdownState::WriteEof
+                    };
+                }
+                LegacyShutdownState::DrainData => match self.poll_pending_frame(cx) {
+                    Poll::Ready(Ok(_)) => {
+                        self.shutdown_state = LegacyShutdownState::WriteEof;
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                },
+                LegacyShutdownState::WriteEof => {
+                    if self.pending_frame.is_none() {
+                        self.pending_frame = Some(self.encode_frame(&[], true));
+                    }
+                    match self.poll_pending_frame(cx) {
+                        Poll::Ready(Ok(Some(frame))) => {
+                            debug_assert!(frame.eof);
+                            self.shutdown_state = LegacyShutdownState::Flush;
+                        }
+                        Poll::Ready(Ok(None)) => {}
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                LegacyShutdownState::Flush => match Pin::new(&mut self.inner).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.shutdown_state = LegacyShutdownState::Shutdown;
+                    }
+                    other => return other,
+                },
+                LegacyShutdownState::Shutdown => {
+                    return match Pin::new(&mut self.inner).poll_shutdown(cx) {
+                        Poll::Ready(Ok(())) => {
+                            self.shutdown_state = LegacyShutdownState::Done;
+                            Poll::Ready(Ok(()))
+                        }
+                        other => other,
+                    };
+                }
+                LegacyShutdownState::Done => return Poll::Ready(Ok(())),
+            }
+        }
     }
 }
 
@@ -2531,7 +2614,9 @@ mod tests {
     #[tokio::test]
     async fn legacy_handshake_and_response_flow() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (client, mut server) = tokio::io::duplex(8192);
+        // A tiny transport forces both the request and response through
+        // partial reads/writes instead of hiding state-machine bugs.
+        let (client, mut server) = tokio::io::duplex(8);
         let uuid = [0x02u8, 0x33, 0xd1, 0x1c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let client_task = tokio::spawn(async move {
             let mut stream = dial_vmess_legacy_over_cmd(
@@ -2551,9 +2636,9 @@ mod tests {
             (out[..n].to_vec(), n)
         });
 
-        // 1. Read the 16-byte plaintext alter-id and the CFB-encrypted header.
-        let mut alter_id = [0u8; 16];
-        server.read_exact(&mut alter_id).await.unwrap();
+        // 1. Read the 16-byte authentication ID and CFB-encrypted header/body.
+        let mut auth_id = [0u8; 16];
+        server.read_exact(&mut auth_id).await.unwrap();
         let mut enc = Vec::new();
         let mut chunk = [0u8; 512];
         loop {
@@ -2576,9 +2661,18 @@ mod tests {
             .map(|d| d.as_secs())
             .unwrap();
         let mut header = None;
-        for candidate in [ts, ts.saturating_sub(1), ts.saturating_sub(2)] {
+        for candidate in [
+            ts.saturating_sub(2),
+            ts.saturating_sub(1),
+            ts,
+            ts.saturating_add(1),
+            ts.saturating_add(2),
+        ] {
+            if auth_id != legacy_auth_id(&uuid, candidate) {
+                continue;
+            }
             let mut h = Md5::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 h.update(candidate.to_be_bytes());
             }
             let iv: [u8; 16] = h.finalize().into();
@@ -2610,10 +2704,20 @@ mod tests {
         assert_eq!(header[41], 11); // domain length
         assert_eq!(&header[42..42 + 11], b"origin.test");
 
-        // 2. Write a response: CFB(resp_key=md5(req_key), resp_iv=md5(req_iv))
-        //    with the 4B header then a chunk (2B len + payload).
+        let mut request_body = enc[header.len()..].to_vec();
         let req_key: [u8; 16] = header[17..33].try_into().unwrap();
         let req_iv: [u8; 16] = header[1..17].try_into().unwrap();
+        let mut request_cfb = Cfb128::new(&req_key, &req_iv);
+        request_cfb.apply(&mut request_body, false);
+        assert_eq!(u16::from_be_bytes(request_body[..2].try_into().unwrap()), 8);
+        assert_eq!(
+            u32::from_be_bytes(request_body[2..6].try_into().unwrap()),
+            fnv1a32(b"ping")
+        );
+        assert_eq!(&request_body[6..10], b"ping");
+
+        // 2. Write a response: CFB(resp_key=md5(req_key), resp_iv=md5(req_iv))
+        //    with the 4B header then a checksummed standard-format chunk.
         let mut resp_key = Md5::new();
         resp_key.update(req_key);
         let resp_key: [u8; 16] = resp_key.finalize().into();
@@ -2626,15 +2730,28 @@ mod tests {
         resp_cfb.apply(&mut hdr, true);
         wire.extend_from_slice(&hdr);
         let mut body = Vec::new();
-        body.extend_from_slice(&4u16.to_be_bytes()); // response chunk: 2B len
+        body.extend_from_slice(&8u16.to_be_bytes());
+        body.extend_from_slice(&fnv1a32(b"pong").to_be_bytes());
         body.extend_from_slice(b"pong");
         resp_cfb.apply(&mut body, true);
         wire.extend_from_slice(&body);
-        server.write_all(&wire).await.unwrap();
+        for byte in wire {
+            server.write_all(&[byte]).await.unwrap();
+            tokio::task::yield_now().await;
+        }
 
         let (out, n) = client_task.await.unwrap();
         assert_eq!(n, 4);
         assert_eq!(out, b"pong");
+
+        let mut eof = [0u8; 6];
+        server.read_exact(&mut eof).await.unwrap();
+        request_cfb.apply(&mut eof, false);
+        assert_eq!(u16::from_be_bytes(eof[..2].try_into().unwrap()), 4);
+        assert_eq!(
+            u32::from_be_bytes(eof[2..].try_into().unwrap()),
+            fnv1a32(&[])
+        );
     }
 
     #[tokio::test]
