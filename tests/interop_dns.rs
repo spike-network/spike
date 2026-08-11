@@ -12,6 +12,8 @@ use tokio::net::UdpSocket;
 
 const DOQ_PORT: u16 = 8853;
 const DOH3_PORT: u16 = 8443;
+const DOH_PORT: u16 = 8444;
+const DOT_PORT: u16 = 8854;
 const TCP_PORT: u16 = 5353;
 const ANSWER_NAME: &str = "encrypted-dns-answer.example.test";
 const ANSWER_ADDRESS: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 77);
@@ -19,7 +21,9 @@ const ANSWER_ADDRESS: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 77);
 #[derive(Clone, Copy)]
 enum DedicatedDnsTransport {
     PlainTcp,
+    Doh,
     Doh3,
+    Dot,
     Doq,
 }
 
@@ -27,7 +31,9 @@ impl DedicatedDnsTransport {
     fn label(self) -> &'static str {
         match self {
             Self::PlainTcp => "tcp",
+            Self::Doh => "doh",
             Self::Doh3 => "doh3",
+            Self::Dot => "dot",
             Self::Doq => "doq",
         }
     }
@@ -35,7 +41,9 @@ impl DedicatedDnsTransport {
     fn port(self) -> u16 {
         match self {
             Self::PlainTcp => TCP_PORT,
+            Self::Doh => DOH_PORT,
             Self::Doh3 => DOH3_PORT,
+            Self::Dot => DOT_PORT,
             Self::Doq => DOQ_PORT,
         }
     }
@@ -43,7 +51,9 @@ impl DedicatedDnsTransport {
     fn endpoint(self, host_port: u16) -> String {
         match self {
             Self::PlainTcp => format!("tcp://127.0.0.1:{host_port}"),
+            Self::Doh => format!("https://127.0.0.1:{host_port}/dns-query"),
             Self::Doh3 => format!("h3://127.0.0.1:{host_port}/dns-query"),
+            Self::Dot => format!("tls://127.0.0.1:{host_port}"),
             Self::Doq => format!("quic://127.0.0.1:{host_port}"),
         }
     }
@@ -53,7 +63,8 @@ impl DedicatedDnsTransport {
         command.extend([
             match self {
                 Self::PlainTcp => "-p".into(),
-                Self::Doh3 => "--https-port".into(),
+                Self::Doh | Self::Doh3 => "--https-port".into(),
+                Self::Dot => "--tls-port".into(),
                 Self::Doq => "--quic-port".into(),
             },
             self.port().to_string(),
@@ -77,7 +88,7 @@ impl DedicatedDnsTransport {
 
     fn published_port(self) -> PublishedPort {
         match self {
-            Self::PlainTcp => PublishedPort::tcp(self.port()),
+            Self::PlainTcp | Self::Doh | Self::Dot => PublishedPort::tcp(self.port()),
             Self::Doh3 | Self::Doq => PublishedPort::udp(self.port()),
         }
     }
@@ -85,7 +96,9 @@ impl DedicatedDnsTransport {
     fn profile_setting(self, endpoint: &str) -> String {
         match self {
             Self::PlainTcp => format!("dns-server = {endpoint}"),
-            Self::Doh3 | Self::Doq => format!("encrypted-dns-server = {endpoint}"),
+            Self::Doh | Self::Doh3 | Self::Dot | Self::Doq => {
+                format!("encrypted-dns-server = {endpoint}")
+            }
         }
     }
 }
@@ -197,8 +210,20 @@ async fn doq_reference_server_interoperates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker; run only in the dedicated DNS interop job"]
+async fn dot_reference_server_interoperates() {
+    reference_server_interoperates(DedicatedDnsTransport::Dot).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker; run only in the dedicated DNS interop job"]
 async fn doh3_reference_server_interoperates() {
     reference_server_interoperates(DedicatedDnsTransport::Doh3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker; run only in the dedicated DNS interop job"]
+async fn doh_reference_server_interoperates() {
+    reference_server_interoperates(DedicatedDnsTransport::Doh).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -234,7 +259,9 @@ async fn reference_server_interoperates(transport: DedicatedDnsTransport) {
     )
     .unwrap();
     let endpoint_address = match transport {
-        DedicatedDnsTransport::PlainTcp => service
+        DedicatedDnsTransport::PlainTcp
+        | DedicatedDnsTransport::Doh
+        | DedicatedDnsTransport::Dot => service
             .wait_for_tcp(transport.port(), Duration::from_secs(30))
             .unwrap(),
         DedicatedDnsTransport::Doh3 | DedicatedDnsTransport::Doq => service

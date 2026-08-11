@@ -813,7 +813,7 @@ jobs:
           retention-days: 7
 
   encrypted-dns:
-    name: TCP/DoQ/DoH3 reference server
+    name: TCP/DoH/DoT/DoQ/DoH3 reference server
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -838,6 +838,18 @@ jobs:
         run: >-
           cargo test --features interop-dns --test interop_dns
           dns_over_tcp_reference_server_interoperates
+          -- --ignored --exact --nocapture
+
+      - name: Run DNS-over-HTTPS reference suite
+        run: >-
+          cargo test --features interop-dns --test interop_dns
+          doh_reference_server_interoperates
+          -- --ignored --exact --nocapture
+
+      - name: Run DNS-over-TLS reference suite
+        run: >-
+          cargo test --features interop-dns --test interop_dns
+          dot_reference_server_interoperates
           -- --ignored --exact --nocapture
 
       - name: Run DNS-over-QUIC reference suite
