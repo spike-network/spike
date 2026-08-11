@@ -373,8 +373,8 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     );
     assert_eq!(
         plain_log.matches("client connected").count(),
-        8 + hopping_requests,
-        "successive TCP flows should reuse one authenticated Hysteria2 session, each UDP association should have one session, and restart should rebuild the cache: {plain_log}"
+        9,
+        "successive TCP flows and port-hopping UDP packets should reuse their authenticated Hysteria2 sessions, and restart should rebuild the cache: {plain_log}"
     );
     let salamander_log = std::fs::read_to_string(salamander.stop().unwrap()).unwrap();
     assert!(
@@ -547,6 +547,7 @@ async fn assert_port_hopping_round_trip(spike_port: u16, socks_port: u16, echo_p
     );
 
     let cycles = port_hopping_cycles();
+    let udp = Socks5UdpAssociation::connect(socks_port, "port hopping UDP").await;
     for cycle in 0..cycles {
         let connection = if cycle + 1 == cycles {
             "close"
@@ -561,12 +562,8 @@ async fn assert_port_hopping_round_trip(spike_port: u16, socks_port: u16, echo_p
             .await
             .unwrap();
         read_origin_response(&mut stream, &format!("port hopping TCP cycle {cycle}")).await;
-        assert_udp_round_trip(
-            socks_port,
-            echo_port,
-            &format!("port hopping UDP cycle {cycle}"),
-        )
-        .await;
+        udp.round_trip(echo_port, &format!("port hopping UDP cycle {cycle}"))
+            .await;
         if cycle + 1 < cycles {
             tokio::time::sleep(Duration::from_millis(1_100)).await;
         }
@@ -640,42 +637,63 @@ async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
-    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-    let mut greeting = [0u8; 2];
-    control.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [0x05, 0x00], "{case}: SOCKS5 greeting");
+    let udp = Socks5UdpAssociation::connect(spike_port, case).await;
+    udp.round_trip(echo_port, case).await;
+}
 
-    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let client_port = client.local_addr().unwrap().port();
-    let mut associate = vec![0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1];
-    associate.extend_from_slice(&client_port.to_be_bytes());
-    control.write_all(&associate).await.unwrap();
-    let relay_port = read_socks5_reply_port(&mut control, case).await;
+struct Socks5UdpAssociation {
+    _control: TcpStream,
+    client: UdpSocket,
+    relay_port: u16,
+}
 
-    let payload = format!("spike-udp-{case}").into_bytes();
-    let mut packet = vec![0x00, 0x00, 0x00, 0x03, HOST_ECHO_NAME.len() as u8];
-    packet.extend_from_slice(HOST_ECHO_NAME.as_bytes());
-    packet.extend_from_slice(&echo_port.to_be_bytes());
-    packet.extend_from_slice(&payload);
-    client
-        .send_to(&packet, (Ipv4Addr::LOCALHOST, relay_port))
-        .await
-        .unwrap();
+impl Socks5UdpAssociation {
+    async fn connect(spike_port: u16, case: &str) -> Self {
+        let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+            .await
+            .unwrap();
+        control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greeting = [0u8; 2];
+        control.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [0x05, 0x00], "{case}: SOCKS5 greeting");
 
-    let mut response = vec![0u8; 65_535];
-    let len = tokio::time::timeout(Duration::from_secs(10), client.recv(&mut response))
-        .await
-        .unwrap_or_else(|_| panic!("{case}: UDP response timed out"))
-        .unwrap();
-    response.truncate(len);
-    assert_eq!(
-        socks5_udp_payload(&response),
-        payload,
-        "{case}: UDP payload"
-    );
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client_port = client.local_addr().unwrap().port();
+        let mut associate = vec![0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1];
+        associate.extend_from_slice(&client_port.to_be_bytes());
+        control.write_all(&associate).await.unwrap();
+        let relay_port = read_socks5_reply_port(&mut control, case).await;
+
+        Self {
+            _control: control,
+            client,
+            relay_port,
+        }
+    }
+
+    async fn round_trip(&self, echo_port: u16, case: &str) {
+        let payload = format!("spike-udp-{case}").into_bytes();
+        let mut packet = vec![0x00, 0x00, 0x00, 0x03, HOST_ECHO_NAME.len() as u8];
+        packet.extend_from_slice(HOST_ECHO_NAME.as_bytes());
+        packet.extend_from_slice(&echo_port.to_be_bytes());
+        packet.extend_from_slice(&payload);
+        self.client
+            .send_to(&packet, (Ipv4Addr::LOCALHOST, self.relay_port))
+            .await
+            .unwrap();
+
+        let mut response = vec![0u8; 65_535];
+        let len = tokio::time::timeout(Duration::from_secs(10), self.client.recv(&mut response))
+            .await
+            .unwrap_or_else(|_| panic!("{case}: UDP response timed out"))
+            .unwrap();
+        response.truncate(len);
+        assert_eq!(
+            socks5_udp_payload(&response),
+            payload,
+            "{case}: UDP payload"
+        );
+    }
 }
 
 async fn read_socks5_reply_port(control: &mut TcpStream, case: &str) -> u16 {

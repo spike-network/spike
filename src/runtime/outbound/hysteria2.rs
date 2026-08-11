@@ -838,7 +838,7 @@ async fn auth_h3(conn: &Connection, password: &str, download_bps: Option<u64>) -
     let h3_conn = h3_quinn::Connection::new(conn.clone());
     let (mut driver, mut send_request) = h3::client::new(h3_conn).await.context("h3 client new")?;
 
-    let drive = tokio::spawn(async move {
+    let driver = tokio::spawn(async move {
         // Drive the connection until closed/error
         std::future::poll_fn(|cx| match driver.poll_close(cx) {
             Poll::Ready(_) => Poll::Ready(()),
@@ -884,7 +884,12 @@ async fn auth_h3(conn: &Connection, password: &str, download_bps: Option<u64>) -
         .is_some()
     {}
 
-    drive.abort();
+    // Hysteria uses HTTP/3 only for authentication, then switches to its own
+    // QUIC streams and datagrams. Stop the H3 driver so it cannot consume
+    // those streams, and wait for cancellation before `send_request` drops:
+    // the last request handle wakes a live driver to close the connection.
+    driver.abort();
+    let _ = driver.await;
 
     if status.as_u16() != AUTH_STATUS_OK {
         // Also accept as StatusCode if somehow mapped
