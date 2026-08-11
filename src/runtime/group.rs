@@ -2565,7 +2565,7 @@ impl PolicyEngine {
                 target_port,
                 self.dial_opts,
                 dial_context.target_addresses,
-                &format!("{:p}:", self),
+                &format!("{:p}:", Arc::as_ptr(self)),
             )
             .await,
             policy,

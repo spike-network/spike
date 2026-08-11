@@ -203,6 +203,10 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
             .unwrap();
         let spike = SpikeProcess::start(server_port, variant).await;
         assert_tcp_round_trip(spike.http_port, variant.label()).await;
+        if matches!(variant, Variant::Plain) {
+            assert_tcp_round_trip(spike.http_port, "plain reused session 2").await;
+            assert_tcp_round_trip(spike.http_port, "plain reused session 3").await;
+        }
         assert_udp_round_trip(spike.socks_port, udp_echo.port, variant.label()).await;
     }
     drop(udp_echo);
@@ -262,6 +266,11 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
         plain_log.contains("tobyxdd/hysteria:v2.11.0@sha256:"),
         "{plain_log}"
     );
+    assert_eq!(
+        plain_log.matches("client connected").count(),
+        4,
+        "three successive TCP flows should reuse one authenticated Hysteria2 session: {plain_log}"
+    );
     let salamander_log = std::fs::read_to_string(salamander.stop().unwrap()).unwrap();
     assert!(
         salamander_log.contains("tobyxdd/hysteria:v2.11.0@sha256:"),
@@ -270,7 +279,7 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        5,
+        7,
         "{origin_log}"
     );
     network.stop().unwrap();
