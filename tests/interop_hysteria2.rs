@@ -280,11 +280,10 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     let relay_port = datagram_relay
         .host_port(PublishedPort::udp(SS_RELAY_PORT))
         .unwrap();
-    let server_host = datagram_relay
-        .host_entry_address(HOST_ECHO_NAME)
-        .unwrap()
-        .to_string();
-    let server_port = plain.host_port(PublishedPort::udp(HYSTERIA_PORT)).unwrap();
+    let server_host = network.host_gateway().unwrap();
+    let server_port = plain
+        .host_port_at(PublishedPort::udp(HYSTERIA_PORT), &server_host)
+        .unwrap();
     let chained = SpikeProcess::start_chained(&server_host, server_port, relay_port).await;
     assert_tcp_round_trip(
         chained.http_port,
@@ -415,18 +414,23 @@ fn start_hysteria_service(
     } else {
         fixture("hysteria2.yaml")
     };
-    DockerService::start(
-        DockerServiceSpec::new(name, interop::reference_image("hysteria").unwrap())
-            .network(network)
-            .network_alias(name)
-            .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
-            .publish(PublishedPort::udp(HYSTERIA_PORT))
-            .mount_read_only(config, "/etc/hysteria/config.yaml")
-            .mount_read_only(fixture("hy2-server.crt"), "/etc/hysteria/server.crt")
-            .mount_read_only(fixture("hy2-server.key"), "/etc/hysteria/server.key")
-            .command(["server", "-c", "/etc/hysteria/config.yaml"]),
-    )
-    .unwrap()
+    let mut spec = DockerServiceSpec::new(name, interop::reference_image("hysteria").unwrap())
+        .network(network)
+        .network_alias(name)
+        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
+        .publish(PublishedPort::udp(HYSTERIA_PORT))
+        .mount_read_only(config, "/etc/hysteria/config.yaml")
+        .mount_read_only(fixture("hy2-server.crt"), "/etc/hysteria/server.crt")
+        .mount_read_only(fixture("hy2-server.key"), "/etc/hysteria/server.key")
+        .command(["server", "-c", "/etc/hysteria/config.yaml"]);
+    if !salamander {
+        spec = spec.publish_host(
+            PublishedPort::udp(HYSTERIA_PORT),
+            network.host_gateway().unwrap(),
+            interop::host_udp_forward_port(),
+        );
+    }
+    DockerService::start(spec).unwrap()
 }
 
 fn reserve_tcp_port() -> u16 {

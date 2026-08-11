@@ -421,6 +421,7 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
     let client_key = KeyPair::generate();
     let preshared_key = rand::random::<[u8; 32]>();
     let files = TestFiles::new(&server_key, &client_key, &preshared_key);
+    let bridge_gateway = network.host_gateway().unwrap();
     let wireguard = DockerService::start(
         DockerServiceSpec::new(
             "wireguard-server",
@@ -428,6 +429,11 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
         )
         .network(&network)
         .publish(PublishedPort::udp(WG_PORT))
+        .publish_host(
+            PublishedPort::udp(WG_PORT),
+            bridge_gateway.clone(),
+            interop::host_udp_forward_port(),
+        )
         .environment("PUID", "1000")
         .environment("PGID", "1000")
         .environment("TZ", "Etc/UTC")
@@ -534,13 +540,16 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
     assert_proxy_failure(wrong.http_port, &origin_ip.to_string()).await;
     drop(wrong);
 
+    let chained_endpoint_port = wireguard
+        .host_port_at(PublishedPort::udp(WG_PORT), &bridge_gateway)
+        .unwrap();
     let chained_profile = files.profile(
         "chained",
         &client_key.private,
         &server_key.public,
         &preshared_key,
         WG_ENDPOINT_NAME,
-        wireguard_endpoint.port(),
+        chained_endpoint_port,
         dns_ip,
         true,
         None,

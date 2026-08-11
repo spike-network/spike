@@ -87,6 +87,15 @@ pub fn host_tcp_bind_port() -> u16 {
     host_bind_port("SPIKE_INTEROP_HOST_TCP_PORT")
 }
 
+/// Host UDP port used to expose one container service to sibling containers.
+///
+/// The mapping binds only to the private bridge gateway. Dedicated soak hosts
+/// may choose a fixed port for a narrow firewall exception; normal CI asks
+/// Docker for an ephemeral port.
+pub fn host_udp_forward_port() -> u16 {
+    host_bind_port("SPIKE_INTEROP_HOST_UDP_FORWARD_PORT")
+}
+
 fn host_bind_port(variable: &str) -> u16 {
     std::env::var(variable)
         .ok()
@@ -270,6 +279,7 @@ pub struct DockerServiceSpec {
     name: String,
     image: ReferenceImage,
     ports: Vec<PublishedPort>,
+    host_ports: Vec<(PublishedPort, String, u16)>,
     environment: Vec<(String, String)>,
     read_only_mounts: Vec<(PathBuf, String)>,
     read_write_mounts: Vec<(PathBuf, String)>,
@@ -288,6 +298,7 @@ impl DockerServiceSpec {
             name: name.into(),
             image,
             ports: Vec::new(),
+            host_ports: Vec::new(),
             environment: Vec::new(),
             read_only_mounts: Vec::new(),
             read_write_mounts: Vec::new(),
@@ -303,6 +314,16 @@ impl DockerServiceSpec {
 
     pub fn publish(mut self, port: PublishedPort) -> Self {
         self.ports.push(port);
+        self
+    }
+
+    pub fn publish_host(
+        mut self,
+        port: PublishedPort,
+        address: impl Into<String>,
+        host_port: u16,
+    ) -> Self {
+        self.host_ports.push((port, address.into(), host_port));
         self
     }
 
@@ -387,8 +408,16 @@ impl DockerService {
             "interop service name is empty"
         );
         ensure!(
-            !spec.ports.is_empty() || spec.network.is_some(),
+            !spec.ports.is_empty() || !spec.host_ports.is_empty() || spec.network.is_some(),
             "interop service needs a published port or private network"
+        );
+        ensure!(
+            spec.host_ports.iter().all(|(_, address, _)| {
+                address
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| !address.is_unspecified())
+            }),
+            "interop service has an invalid host publish address"
         );
         ensure!(
             spec.network.is_some() || spec.network_aliases.is_empty(),
@@ -443,6 +472,21 @@ impl DockerService {
             command.args([
                 "--publish",
                 &format!("127.0.0.1::{}/{}", port.container, port.transport.as_str()),
+            ]);
+        }
+        for (port, address, host_port) in &spec.host_ports {
+            let host_port = if *host_port == 0 {
+                String::new()
+            } else {
+                host_port.to_string()
+            };
+            command.args([
+                "--publish",
+                &format!(
+                    "{address}:{host_port}:{}/{}",
+                    port.container,
+                    port.transport.as_str()
+                ),
             ]);
         }
         for (name, value) in &spec.environment {
@@ -536,6 +580,10 @@ impl DockerService {
             .get(&port)
             .copied()
             .with_context(|| format!("service `{}` does not publish {port:?}", self.name))
+    }
+
+    pub fn host_port_at(&self, port: PublishedPort, address: &str) -> Result<u16> {
+        self.resolve_host_port_at(port, address)
     }
 
     pub fn network_address(&self, network: &DockerNetwork, family: IpFamily) -> Result<IpAddr> {
@@ -643,16 +691,20 @@ impl DockerService {
     }
 
     fn resolve_host_port(&self, port: PublishedPort) -> Result<u16> {
+        self.resolve_host_port_at(port, "127.0.0.1")
+    }
+
+    fn resolve_host_port_at(&self, port: PublishedPort, address: &str) -> Result<u16> {
         let key = port.docker_key();
         let output = docker_output(["port", self.container_id.as_str(), key.as_str()])?;
         ensure_command_success("docker port", &output)?;
         let mappings =
             String::from_utf8(output.stdout).context("docker port output is not UTF-8")?;
+        let prefix = format!("{address}:");
         let mapping = mappings
             .lines()
-            .find(|line| line.starts_with("127.0.0.1:"))
-            .or_else(|| mappings.lines().next())
-            .context("docker port returned no mappings")?;
+            .find(|line| line.starts_with(&prefix))
+            .with_context(|| format!("docker port returned no mapping for {address}"))?;
         let (_, host_port) = mapping
             .rsplit_once(':')
             .with_context(|| format!("unexpected docker port mapping `{mapping}`"))?;

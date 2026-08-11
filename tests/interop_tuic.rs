@@ -215,6 +215,7 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     )
     .unwrap();
 
+    let bridge_gateway = network.host_gateway().unwrap();
     let tuic = DockerService::start(
         DockerServiceSpec::new(
             "tuic-server",
@@ -224,6 +225,11 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
         .network_alias(TUIC_HOST)
         .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
         .publish(PublishedPort::udp(TUIC_PORT))
+        .publish_host(
+            PublishedPort::udp(TUIC_PORT),
+            bridge_gateway.clone(),
+            interop::host_udp_forward_port(),
+        )
         .mount_read_only(fixture("tuic.toml"), "/etc/tuic/config.toml")
         .mount_read_only(fixture("trojan-server.crt"), "/etc/tuic/server.crt")
         .mount_read_only(fixture("trojan-server.key"), "/etc/tuic/server.key")
@@ -266,11 +272,10 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     let relay_port = datagram_relay
         .host_port(PublishedPort::udp(SS_RELAY_PORT))
         .unwrap();
-    let server_host = datagram_relay
-        .host_entry_address(HOST_ECHO_NAME)
-        .unwrap()
-        .to_string();
-    let direct_server_port = tuic.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
+    let server_host = bridge_gateway;
+    let direct_server_port = tuic
+        .host_port_at(PublishedPort::udp(TUIC_PORT), &server_host)
+        .unwrap();
     let chained = SpikeProcess::start_chained(
         &server_host,
         direct_server_port,
@@ -426,10 +431,7 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
     tuic.wait_for_udp(TUIC_PORT, Duration::from_secs(30))
         .unwrap();
     let datagram_relay = start_ss_datagram_relay(&network, "tuic-v4-ss-relay");
-    let host_gateway = datagram_relay
-        .host_entry_address(HOST_ECHO_NAME)
-        .unwrap()
-        .to_string();
+    let host_gateway = network.host_gateway().unwrap();
 
     let reuse_relay = DockerService::start(
         DockerServiceSpec::new(
@@ -482,7 +484,9 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
     let relay_port = datagram_relay
         .host_port(PublishedPort::udp(SS_RELAY_PORT))
         .unwrap();
-    let direct_server_port = tuic.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
+    let direct_server_port = tuic
+        .host_port_at(PublishedPort::udp(TUIC_PORT), &host_gateway)
+        .unwrap();
     let chained = SpikeProcess::start_chained(
         &host_gateway,
         direct_server_port,
@@ -689,6 +693,11 @@ fn start_tuic_v4_service(
             .network(network)
             .network_alias(TUIC_HOST)
             .publish(PublishedPort::udp(TUIC_PORT))
+            .publish_host(
+                PublishedPort::udp(TUIC_PORT),
+                network.host_gateway().unwrap(),
+                interop::host_udp_forward_port(),
+            )
             .mount_read_only(
                 fixture("mihomo-tuic-v4.yaml"),
                 "/root/.config/mihomo/config.yaml",
