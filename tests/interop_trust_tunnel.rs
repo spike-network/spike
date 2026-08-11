@@ -25,7 +25,11 @@ struct SpikeProcess {
 
 impl SpikeProcess {
     async fn start(server_port: u16, password: &str) -> Self {
-        Self::start_configured("127.0.0.1", server_port, password, None).await
+        Self::start_configured("127.0.0.1", server_port, password, true, None).await
+    }
+
+    async fn start_untrusted(server_port: u16) -> Self {
+        Self::start_configured("127.0.0.1", server_port, PASSWORD, false, None).await
     }
 
     async fn start_chained(underlying_port: u16) -> Self {
@@ -33,6 +37,7 @@ impl SpikeProcess {
             TRUST_TUNNEL_HOST,
             TRUST_TUNNEL_PORT,
             PASSWORD,
+            true,
             Some(underlying_port),
         )
         .await
@@ -42,10 +47,17 @@ impl SpikeProcess {
         server_host: &str,
         server_port: u16,
         password: &str,
+        skip_cert_verify: bool,
         underlying_port: Option<u16>,
     ) -> Self {
         let http_port = reserve_tcp_port();
-        let profile = write_profile(server_host, server_port, password, underlying_port);
+        let profile = write_profile(
+            server_host,
+            server_port,
+            password,
+            skip_cert_verify,
+            underlying_port,
+        );
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -179,6 +191,8 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
 
     let wrong_auth = SpikeProcess::start(server_port, "wrong-password").await;
     assert_connect_failure(wrong_auth.http_port, "wrong Trust Tunnel credentials").await;
+    let untrusted = SpikeProcess::start_untrusted(server_port).await;
+    assert_connect_failure(untrusted.http_port, "untrusted Trust Tunnel certificate").await;
 
     let underlying_port = underlying.host_port(PublishedPort::tcp(8080)).unwrap();
     let chained = SpikeProcess::start_chained(underlying_port).await;
@@ -238,6 +252,7 @@ fn write_profile(
     server_host: &str,
     server_port: u16,
     password: &str,
+    skip_cert_verify: bool,
     underlying_port: Option<u16>,
 ) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -253,13 +268,14 @@ fn write_profile(
     });
     let underlying =
         underlying_port.map_or_else(String::new, |_| ", underlying-proxy=Underlay".to_string());
+    let skip_cert_verify = if skip_cert_verify { "true" } else { "false" };
     std::fs::write(
         &path,
         format!(
             "[Proxy]\n\
              {underlay}\
              Reference = trust-tunnel, {server_host}, {server_port}, username=spike, \
-             password={password}, sni={TRUST_TUNNEL_HOST}, skip-cert-verify=true, \
+             password={password}, sni={TRUST_TUNNEL_HOST}, skip-cert-verify={skip_cert_verify}, \
              headers=X-Spike-Interop:trust-tunnel, max-streams=3{underlying}\n\
              [Rule]\n\
              FINAL,Reference\n"
