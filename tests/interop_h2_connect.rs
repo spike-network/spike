@@ -221,9 +221,13 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
         concurrent_tunnels.push(result.unwrap());
     }
     concurrent_tunnels.sort_by_key(|(index, _)| *index);
-    for (index, tunnel) in &mut concurrent_tunnels {
+    let ((_, long_lived), remaining_tunnels) = concurrent_tunnels.split_first_mut().unwrap();
+    assert_origin_keepalive_round_trip(long_lived, "long-lived h2 tunnel before idle").await;
+    for (index, tunnel) in remaining_tunnels {
         assert_origin_round_trip(tunnel, &format!("concurrent h2 tunnel {index}")).await;
     }
+    tokio::time::sleep(long_lived_idle()).await;
+    assert_origin_round_trip(long_lived, "long-lived h2 tunnel after idle").await;
 
     let wrong_auth = SpikeProcess::start(server_port, "wrong-password").await;
     assert_connect_failure(wrong_auth.http_port, "wrong h2 credentials").await;
@@ -277,7 +281,7 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
-        14,
+        15,
         "{origin_log}"
     );
     network.stop().unwrap();
@@ -340,6 +344,14 @@ fn reserve_tcp_port() -> u16 {
         .port()
 }
 
+fn long_lived_idle() -> Duration {
+    std::env::var("SPIKE_INTEROP_H2_IDLE_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(1))
+}
+
 fn write_profile(
     server_host: &str,
     server_port: u16,
@@ -393,6 +405,38 @@ async fn open_connect(spike_port: u16) -> TcpStream {
 async fn assert_origin_round_trip(stream: &mut TcpStream, case: &str) {
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut chunk = [0_u8; 4096];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "{case}: origin closed before the response body");
+            response.extend_from_slice(&chunk[..read]);
+            if response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case}: origin response timed out"));
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n")
+            && response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n"),
+        "{case}: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+async fn assert_origin_keepalive_round_trip(stream: &mut TcpStream, case: &str) {
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n")
         .await
         .unwrap();
     let mut response = Vec::new();
