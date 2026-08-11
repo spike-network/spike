@@ -18,8 +18,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::debug;
 
 const CMD_WASTE: u8 = 0;
@@ -34,7 +35,7 @@ const CMD_HEART_RESP: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 
 const MAX_STREAMS_PER_SESSION: usize = 64;
-const MAX_SESSIONS_PER_KEY: usize = 4;
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
 /// Cap on queued wire frames per session. A slow upstream must not let a
 /// fast client buffer without bound; data writers wait for permits while
 /// control frames fall back to a non-blocking send.
@@ -84,10 +85,10 @@ pub async fn dial_anytls(
         client_identity: client_identity.cloned().map(Arc::new),
     };
 
-    let session = if reuse {
+    let (session, reservation) = if reuse {
         get_or_create_session(&key, opts).await?
     } else {
-        Session::connect(
+        let session = Session::connect(
             &key.server,
             key.port,
             &key.password,
@@ -99,10 +100,16 @@ pub async fn dial_anytls(
             key.client_identity.as_deref(),
             opts,
         )
-        .await?
+        .await?;
+        let reservation = session
+            .try_reserve_stream()
+            .context("reserve AnyTLS stream capacity")?;
+        (session, reservation)
     };
 
-    let stream = session.open_stream(target_host, target_port).await?;
+    let stream = session
+        .open_stream(target_host, target_port, reservation)
+        .await?;
     Ok(AnyStream::new(stream))
 }
 
@@ -138,10 +145,10 @@ pub(crate) async fn dial_anytls_udp(
         client_identity: client_identity.cloned().map(Arc::new),
     };
 
-    let session = if reuse {
+    let (session, reservation) = if reuse {
         get_or_create_session(&key, opts).await?
     } else {
-        Session::connect(
+        let session = Session::connect(
             &key.server,
             key.port,
             &key.password,
@@ -153,10 +160,14 @@ pub(crate) async fn dial_anytls_udp(
             key.client_identity.as_deref(),
             opts,
         )
-        .await?
+        .await?;
+        let reservation = session
+            .try_reserve_stream()
+            .context("reserve AnyTLS UoT stream capacity")?;
+        (session, reservation)
     };
 
-    Ok(AnyStream::new(session.open_uot_stream().await?))
+    Ok(AnyStream::new(session.open_uot_stream(reservation).await?))
 }
 
 /// Dial over an already-connected transport (underlying-proxy). No pooling.
@@ -167,14 +178,22 @@ pub async fn dial_anytls_over(
     target_port: u16,
 ) -> Result<AnyStream> {
     let session = Session::from_raw(stream, password).await?;
-    let s = session.open_stream(target_host, target_port).await?;
+    let reservation = session
+        .try_reserve_stream()
+        .context("reserve AnyTLS stream capacity")?;
+    let s = session
+        .open_stream(target_host, target_port, reservation)
+        .await?;
     Ok(AnyStream::new(s))
 }
 
 /// Open a UoT v2 packet stream over an already TLS-wrapped transport.
 pub(crate) async fn dial_anytls_udp_over(stream: AnyStream, password: &str) -> Result<AnyStream> {
     let session = Session::from_raw(stream, password).await?;
-    Ok(AnyStream::new(session.open_uot_stream().await?))
+    let reservation = session
+        .try_reserve_stream()
+        .context("reserve AnyTLS UoT stream capacity")?;
+    Ok(AnyStream::new(session.open_uot_stream(reservation).await?))
 }
 
 /// Reuse an AnyTLS session established through an arbitrary underlying
@@ -212,15 +231,11 @@ where
         verify_name: verify_name.map(str::to_string),
         client_identity: client_identity.cloned().map(Arc::new),
     };
-    let session = if let Some(session) = find_reusable_session(&key) {
-        session
-    } else {
-        let session = Session::from_raw(connect().await?, password).await?;
-        store_session(key, &session);
-        session
-    };
+    let (session, reservation) = get_or_create_raw_session(key, password, connect).await?;
     Ok(AnyStream::new(
-        session.open_stream(target_host, target_port).await?,
+        session
+            .open_stream(target_host, target_port, reservation)
+            .await?,
     ))
 }
 
@@ -256,14 +271,8 @@ where
         verify_name: verify_name.map(str::to_string),
         client_identity: client_identity.cloned().map(Arc::new),
     };
-    let session = if let Some(session) = find_reusable_session(&key) {
-        session
-    } else {
-        let session = Session::from_raw(connect().await?, password).await?;
-        store_session(key, &session);
-        session
-    };
-    Ok(AnyStream::new(session.open_uot_stream().await?))
+    let (session, reservation) = get_or_create_raw_session(key, password, connect).await?;
+    Ok(AnyStream::new(session.open_uot_stream(reservation).await?))
 }
 
 // ---------------------------------------------------------------------------
@@ -284,21 +293,44 @@ struct PoolKey {
     client_identity: Option<Arc<TlsClientIdentity>>,
 }
 
-static SESSION_POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<Weak<Session>>>>> =
+struct PooledSession {
+    session: Arc<Session>,
+}
+
+static SESSION_POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<PooledSession>>>> =
+    std::sync::OnceLock::new();
+static SESSION_CREATION_GATES: std::sync::OnceLock<Mutex<HashMap<PoolKey, Weak<AsyncMutex<()>>>>> =
     std::sync::OnceLock::new();
 
-fn session_pool() -> &'static Mutex<HashMap<PoolKey, Vec<Weak<Session>>>> {
+fn session_pool() -> &'static Mutex<HashMap<PoolKey, Vec<PooledSession>>> {
     SESSION_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_creation_gate(key: &PoolKey) -> Arc<AsyncMutex<()>> {
+    let gates = SESSION_CREATION_GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut gates = gates.lock().unwrap();
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    if let Some(gate) = gates.get(key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(AsyncMutex::new(()));
+    gates.insert(key.clone(), Arc::downgrade(&gate));
+    gate
 }
 
 async fn get_or_create_session(
     key: &PoolKey,
     opts: crate::runtime::outbound::DialOptions,
-) -> Result<Arc<Session>> {
+) -> Result<(Arc<Session>, StreamReservation)> {
     if let Some(session) = find_reusable_session(key) {
         return Ok(session);
     }
 
+    let gate = session_creation_gate(key);
+    let _guard = gate.lock().await;
+    if let Some(session) = find_reusable_session(key) {
+        return Ok(session);
+    }
     let session = Session::connect(
         &key.server,
         key.port,
@@ -312,28 +344,54 @@ async fn get_or_create_session(
         opts,
     )
     .await?;
+    let reservation = session
+        .try_reserve_stream()
+        .context("reserve new AnyTLS session capacity")?;
     store_session(key.clone(), &session);
-    Ok(session)
+    Ok((session, reservation))
 }
 
-fn find_reusable_session(key: &PoolKey) -> Option<Arc<Session>> {
-    let mut map = session_pool().lock().unwrap();
-    let list = map.entry(key.clone()).or_default();
-    list.retain(|weak| weak.strong_count() > 0);
-    if let Some(session) = list
-        .iter()
-        .rev()
-        .filter_map(Weak::upgrade)
-        .find(|session| session.alive() && session.stream_count() < MAX_STREAMS_PER_SESSION)
-    {
-        return Some(session);
+async fn get_or_create_raw_session<F, Fut>(
+    key: PoolKey,
+    password: &str,
+    connect: F,
+) -> Result<(Arc<Session>, StreamReservation)>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<AnyStream>> + Send,
+{
+    if let Some(session) = find_reusable_session(&key) {
+        return Ok(session);
     }
-    if list.len() >= MAX_SESSIONS_PER_KEY {
-        return list
-            .iter()
-            .rev()
-            .filter_map(Weak::upgrade)
-            .find(|session| session.alive());
+
+    let gate = session_creation_gate(&key);
+    let _guard = gate.lock().await;
+    if let Some(session) = find_reusable_session(&key) {
+        return Ok(session);
+    }
+    let session = Session::from_raw(connect().await?, password).await?;
+    let reservation = session
+        .try_reserve_stream()
+        .context("reserve new chained AnyTLS session capacity")?;
+    store_session(key, &session);
+    Ok((session, reservation))
+}
+
+fn find_reusable_session(key: &PoolKey) -> Option<(Arc<Session>, StreamReservation)> {
+    let mut map = session_pool().lock().unwrap();
+    map.retain(|_, sessions| {
+        sessions.retain(|pooled| {
+            pooled.session.alive()
+                && (pooled.session.stream_count() > 0
+                    || pooled.session.idle_for() <= SESSION_IDLE_TTL)
+        });
+        !sessions.is_empty()
+    });
+    let list = map.entry(key.clone()).or_default();
+    for pooled in list.iter_mut().rev() {
+        if let Some(reservation) = pooled.session.try_reserve_stream() {
+            return Some((Arc::clone(&pooled.session), reservation));
+        }
     }
     None
 }
@@ -344,7 +402,9 @@ fn store_session(key: PoolKey, session: &Arc<Session>) {
         .unwrap()
         .entry(key)
         .or_default()
-        .push(Arc::downgrade(session));
+        .push(PooledSession {
+            session: Arc::clone(session),
+        });
 }
 
 pub(crate) fn clear_reused_transport_scopes(prefix: &str) {
@@ -369,9 +429,24 @@ struct InboundFrame {
     _session_permit: OwnedSemaphorePermit,
 }
 
+struct StreamReservation {
+    active: Arc<AtomicUsize>,
+    last_used: Arc<Mutex<Instant>>,
+}
+
+impl Drop for StreamReservation {
+    fn drop(&mut self) {
+        if let Ok(mut last_used) = self.last_used.lock() {
+            *last_used = Instant::now();
+        }
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct StreamEntry {
     tx: mpsc::Sender<StreamMsg>,
     close_reason: Arc<Mutex<Option<String>>>,
+    _reservation: StreamReservation,
 }
 
 struct PendingOpen {
@@ -463,6 +538,7 @@ struct Session {
     write: WritePipe,
     next_sid: AtomicU32,
     active: Arc<AtomicUsize>,
+    last_used: Arc<Mutex<Instant>>,
     dead: Arc<AtomicBool>,
     streams: Arc<Mutex<HashMap<u32, StreamEntry>>>,
     pending: Arc<Mutex<HashMap<u32, PendingOpen>>>,
@@ -537,12 +613,12 @@ impl Session {
         let streams = Arc::new(Mutex::new(HashMap::new()));
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let active = Arc::new(AtomicUsize::new(0));
+        let last_used = Arc::new(Mutex::new(Instant::now()));
         let read_permits = Arc::new(Semaphore::new(READ_QUEUE_FRAMES_PER_SESSION));
         let dead = Arc::new(AtomicBool::new(false));
 
         let streams_r = streams.clone();
         let pending_r = pending.clone();
-        let active_r = active.clone();
         let read_permits_r = read_permits.clone();
         let dead_r = dead.clone();
         let write_r = write.clone();
@@ -551,7 +627,6 @@ impl Session {
             let dispatch_state = DispatchState {
                 streams: &streams_r,
                 pending: &pending_r,
-                active: &active_r,
                 read_permits: &read_permits_r,
                 write: &write_r,
             };
@@ -584,7 +659,6 @@ impl Session {
                     }
                     let _ = ent.tx.try_send(StreamMsg::Err("session closed".into()));
                 }
-                active_r.store(0, Ordering::Relaxed);
             }
         });
 
@@ -592,6 +666,7 @@ impl Session {
             write,
             next_sid: AtomicU32::new(1),
             active,
+            last_used,
             dead,
             streams,
             pending,
@@ -604,16 +679,55 @@ impl Session {
     }
 
     fn stream_count(&self) -> usize {
-        self.active.load(Ordering::Relaxed)
+        self.active.load(Ordering::Acquire)
     }
 
-    async fn open_stream(self: &Arc<Self>, host: &str, port: u16) -> Result<MuxStream> {
-        self.open_stream_with_early_data(host, port, &[]).await
+    fn idle_for(&self) -> Duration {
+        self.last_used
+            .lock()
+            .map(|last_used| last_used.elapsed())
+            .unwrap_or(SESSION_IDLE_TTL)
     }
 
-    async fn open_uot_stream(self: &Arc<Self>) -> Result<MuxStream> {
+    fn try_reserve_stream(&self) -> Option<StreamReservation> {
+        let mut active = self.active.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_STREAMS_PER_SESSION {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(StreamReservation {
+                        active: Arc::clone(&self.active),
+                        last_used: Arc::clone(&self.last_used),
+                    });
+                }
+                Err(current) => active = current,
+            }
+        }
+    }
+
+    async fn open_stream(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        reservation: StreamReservation,
+    ) -> Result<MuxStream> {
+        self.open_stream_with_early_data(host, port, &[], reservation)
+            .await
+    }
+
+    async fn open_uot_stream(
+        self: &Arc<Self>,
+        reservation: StreamReservation,
+    ) -> Result<MuxStream> {
         let request = encode_uot_request();
-        self.open_stream_with_early_data(UOT_V2_MAGIC_HOST, 0, &request)
+        self.open_stream_with_early_data(UOT_V2_MAGIC_HOST, 0, &request, reservation)
             .await
     }
 
@@ -622,10 +736,15 @@ impl Session {
         host: &str,
         port: u16,
         early_data: &[u8],
+        reservation: StreamReservation,
     ) -> Result<MuxStream> {
         if !self.alive() {
             bail!("anytls session dead");
         }
+
+        let mut addr = Vec::new();
+        append_socks_addr(&mut addr, host, port)?;
+        addr.extend_from_slice(early_data);
 
         // Allocate stream id (skip 0)
         let sid = loop {
@@ -646,6 +765,7 @@ impl Session {
                 StreamEntry {
                     tx: data_tx,
                     close_reason: close_reason.clone(),
+                    _reservation: reservation,
                 },
             );
         }
@@ -653,18 +773,18 @@ impl Session {
             let mut pending = self.pending.lock().unwrap();
             pending.insert(sid, PendingOpen { tx: ack_tx });
         }
-        self.active.fetch_add(1, Ordering::Relaxed);
-
         // v2 servers only send SYNACK after reading the SocksAddr and dialing
         // the target (HandshakeSuccess). Waiting for SYNACK before the address
         // deadlocks for ~8s and makes probes always hit the test timeout.
         // Order must match anytls-go: SYN → PSH(SocksAddr) → wait SYNACK.
-        self.write.send_frame(CMD_SYN, sid, &[]).await?;
-
-        let mut addr = Vec::new();
-        append_socks_addr(&mut addr, host, port)?;
-        addr.extend_from_slice(early_data);
-        self.write.send_frame(CMD_PSH, sid, &addr).await?;
+        if let Err(error) = self.write.send_frame(CMD_SYN, sid, &[]).await {
+            self.unregister(sid);
+            return Err(error);
+        }
+        if let Err(error) = self.write.send_frame(CMD_PSH, sid, &addr).await {
+            self.unregister(sid);
+            return Err(error);
+        }
 
         // Wait for SYNACK (v2) with timeout; v1 servers may never send one.
         // Early PSH from the remote also completes this wait (see dispatch).
@@ -698,18 +818,14 @@ impl Session {
     }
 
     fn unregister(&self, sid: u32) {
-        let removed = self.streams.lock().unwrap().remove(&sid).is_some();
+        let _ = self.streams.lock().unwrap().remove(&sid);
         let _ = self.pending.lock().unwrap().remove(&sid);
-        if removed {
-            self.active.fetch_sub(1, Ordering::Relaxed);
-        }
     }
 }
 
 struct DispatchState<'a> {
     streams: &'a Mutex<HashMap<u32, StreamEntry>>,
     pending: &'a Mutex<HashMap<u32, PendingOpen>>,
-    active: &'a AtomicUsize,
     read_permits: &'a Arc<Semaphore>,
     write: &'a WritePipe,
 }
@@ -724,14 +840,12 @@ fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Resu
         CMD_ALERT => {
             let msg = String::from_utf8_lossy(&data).into_owned();
             if let Ok(mut s) = state.streams.lock() {
-                let removed = s.len();
                 for (_, ent) in s.drain() {
                     if let Ok(mut reason) = ent.close_reason.lock() {
                         *reason = Some(msg.clone());
                     }
                     let _ = ent.tx.try_send(StreamMsg::Err(msg.clone()));
                 }
-                decrement_active(state.active, removed);
             }
             bail!("anytls alert: {msg}");
         }
@@ -774,7 +888,6 @@ fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Resu
                         "anytls inbound session queue full",
                         state.streams,
                         state.pending,
-                        state.active,
                         state.write,
                     );
                     return Ok(());
@@ -792,7 +905,6 @@ fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Resu
                     "anytls inbound stream queue full",
                     state.streams,
                     state.pending,
-                    state.active,
                     state.write,
                 );
             }
@@ -807,7 +919,7 @@ fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Resu
             if let Some(tx) = tx
                 && tx.try_send(StreamMsg::Fin).is_err()
             {
-                close_stream(sid, None, state.streams, state.pending, state.active);
+                close_stream(sid, None, state.streams, state.pending);
             }
             Ok(())
         }
@@ -820,10 +932,9 @@ fn fail_stream(
     reason: &str,
     streams: &Mutex<HashMap<u32, StreamEntry>>,
     pending: &Mutex<HashMap<u32, PendingOpen>>,
-    active: &AtomicUsize,
     write: &WritePipe,
 ) {
-    close_stream(sid, Some(reason), streams, pending, active);
+    close_stream(sid, Some(reason), streams, pending);
     let _ = write.try_control_frame(CMD_FIN, sid, &[]);
 }
 
@@ -832,16 +943,13 @@ fn close_stream(
     reason: Option<&str>,
     streams: &Mutex<HashMap<u32, StreamEntry>>,
     pending: &Mutex<HashMap<u32, PendingOpen>>,
-    active: &AtomicUsize,
 ) {
     let entry = streams.lock().ok().and_then(|mut s| s.remove(&sid));
-    if let Some(entry) = entry {
-        if let Some(reason) = reason
-            && let Ok(mut close_reason) = entry.close_reason.lock()
-        {
-            *close_reason = Some(reason.to_string());
-        }
-        decrement_active(active, 1);
+    if let Some(entry) = entry
+        && let Some(reason) = reason
+        && let Ok(mut close_reason) = entry.close_reason.lock()
+    {
+        *close_reason = Some(reason.to_string());
     }
     if let Ok(mut pending) = pending.lock()
         && let Some(open) = pending.remove(&sid)
@@ -849,12 +957,6 @@ fn close_stream(
         let message = reason.unwrap_or("anytls stream closed");
         let _ = open.tx.send(Err(anyhow::anyhow!(message.to_string())));
     }
-}
-
-fn decrement_active(active: &AtomicUsize, count: usize) {
-    let _ = active.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_sub(count))
-    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,10 +1310,11 @@ mod tests {
         let session = Session::from_raw(AnyStream::new(client), "secret")
             .await
             .unwrap();
+        let reservation = session.try_reserve_stream().unwrap();
         let started = std::time::Instant::now();
         let stream = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            session.open_stream("example.com", 443),
+            session.open_stream("example.com", 443, reservation),
         )
         .await
         .expect("open_stream must not deadlock waiting for SYNACK before SocksAddr")
@@ -1248,9 +1351,10 @@ mod tests {
         let session = Session::from_raw(AnyStream::new(client), "secret")
             .await
             .unwrap();
+        let reservation = session.try_reserve_stream().unwrap();
         tokio::time::timeout(
             std::time::Duration::from_millis(500),
-            session.open_uot_stream(),
+            session.open_uot_stream(reservation),
         )
         .await
         .expect("UoT open must not wait for the optimistic SYNACK timeout")
@@ -1334,7 +1438,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chained_reuse_invokes_the_transport_factory_once() {
+    async fn chained_reuse_keeps_an_idle_session() {
         let connects = Arc::new(AtomicUsize::new(0));
         let scope = format!("test-{}", rand::random::<u64>());
         let first_connects = Arc::clone(&connects);
@@ -1360,6 +1464,8 @@ mod tests {
         )
         .await
         .unwrap();
+        drop(first);
+        tokio::task::yield_now().await;
 
         let second_connects = Arc::clone(&connects);
         let second = dial_anytls_over_reused(
@@ -1386,7 +1492,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(connects.load(Ordering::Relaxed), 1);
-        drop((first, second));
+        drop(second);
     }
 
     #[tokio::test]
@@ -1400,7 +1506,8 @@ mod tests {
         };
         let streams = Mutex::new(HashMap::new());
         let pending = Mutex::new(HashMap::new());
-        let active = AtomicUsize::new(2);
+        let active = Arc::new(AtomicUsize::new(2));
+        let last_used = Arc::new(Mutex::new(Instant::now()));
         let read_permits = Arc::new(Semaphore::new(4));
         let slow_reason = Arc::new(Mutex::new(None));
         let fast_reason = Arc::new(Mutex::new(None));
@@ -1411,6 +1518,10 @@ mod tests {
             StreamEntry {
                 tx: slow_tx,
                 close_reason: slow_reason.clone(),
+                _reservation: StreamReservation {
+                    active: Arc::clone(&active),
+                    last_used: Arc::clone(&last_used),
+                },
             },
         );
         streams.lock().unwrap().insert(
@@ -1418,12 +1529,15 @@ mod tests {
             StreamEntry {
                 tx: fast_tx,
                 close_reason: fast_reason,
+                _reservation: StreamReservation {
+                    active: Arc::clone(&active),
+                    last_used: Arc::clone(&last_used),
+                },
             },
         );
         let state = DispatchState {
             streams: &streams,
             pending: &pending,
-            active: &active,
             read_permits: &read_permits,
             write: &write,
         };
@@ -1465,7 +1579,8 @@ mod tests {
         };
         let streams = Mutex::new(HashMap::new());
         let pending = Mutex::new(HashMap::new());
-        let active = AtomicUsize::new(2);
+        let active = Arc::new(AtomicUsize::new(2));
+        let last_used = Arc::new(Mutex::new(Instant::now()));
         let read_permits = Arc::new(Semaphore::new(1));
         let first_reason = Arc::new(Mutex::new(None));
         let second_reason = Arc::new(Mutex::new(None));
@@ -1476,6 +1591,10 @@ mod tests {
             StreamEntry {
                 tx: first_tx,
                 close_reason: first_reason,
+                _reservation: StreamReservation {
+                    active: Arc::clone(&active),
+                    last_used: Arc::clone(&last_used),
+                },
             },
         );
         streams.lock().unwrap().insert(
@@ -1483,12 +1602,15 @@ mod tests {
             StreamEntry {
                 tx: second_tx,
                 close_reason: second_reason.clone(),
+                _reservation: StreamReservation {
+                    active: Arc::clone(&active),
+                    last_used: Arc::clone(&last_used),
+                },
             },
         );
         let state = DispatchState {
             streams: &streams,
             pending: &pending,
-            active: &active,
             read_permits: &read_permits,
             write: &write,
         };

@@ -748,11 +748,12 @@ jobs:
           retention-days: 7
 
   anytls:
-    name: AnyTLS TLS/TCP/UDP/reuse/chaining/failures/rebuild
+    name: AnyTLS TLS/TCP/UDP/concurrency/idle/chaining/failures/rebuild
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
+      SPIKE_INTEROP_ANYTLS_IDLE_SECONDS: "30"
       SPIKE_INTEROP_LOG_DIR: target/interop-logs/anytls
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-anytls
 
