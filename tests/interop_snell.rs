@@ -26,6 +26,12 @@ const SNELL_V5_OBFS_PORT: u16 = 8391;
 const SNELL_V4_TCP_ONLY_PORT: u16 = 8392;
 const SNELL_V4_UDP_OVERRIDE_PORT: u16 = 8393;
 const SNELL_V5_QUIC_PROXY_PORT: u16 = 8394;
+const SNELL_V1_HTTP_OBFS_PORT: u16 = 8395;
+const SNELL_V1_TLS_OBFS_PORT: u16 = 8396;
+const SNELL_V2_HTTP_OBFS_PORT: u16 = 8397;
+const SNELL_V2_TLS_OBFS_PORT: u16 = 8398;
+const SNELL_V3_HTTP_OBFS_PORT: u16 = 8399;
+const SNELL_V3_TLS_OBFS_PORT: u16 = 8400;
 const HTTP_RELAY_PORT: u16 = 8080;
 const SS_RELAY_PORT: u16 = 8488;
 
@@ -38,6 +44,12 @@ enum SnellCase {
     V5,
     V4Reuse,
     V5Reuse,
+    V1HttpObfs,
+    V1TlsObfs,
+    V2HttpObfs,
+    V2TlsObfs,
+    V3HttpObfs,
+    V3TlsObfs,
     V4HttpObfs,
     V5HttpObfs,
     V4UdpPort(u16),
@@ -193,6 +205,12 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
             .publish(PublishedPort::tcp(SNELL_V5_OBFS_PORT))
             .publish(PublishedPort::tcp(SNELL_V4_TCP_ONLY_PORT))
             .publish(PublishedPort::tcp(SNELL_V4_UDP_OVERRIDE_PORT))
+            .publish(PublishedPort::tcp(SNELL_V1_HTTP_OBFS_PORT))
+            .publish(PublishedPort::tcp(SNELL_V1_TLS_OBFS_PORT))
+            .publish(PublishedPort::tcp(SNELL_V2_HTTP_OBFS_PORT))
+            .publish(PublishedPort::tcp(SNELL_V2_TLS_OBFS_PORT))
+            .publish(PublishedPort::tcp(SNELL_V3_HTTP_OBFS_PORT))
+            .publish(PublishedPort::tcp(SNELL_V3_TLS_OBFS_PORT))
             .mount_read_only(
                 fixture("mihomo-snell.yaml"),
                 "/root/.config/mihomo/config.yaml",
@@ -210,6 +228,12 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
         SNELL_V5_OBFS_PORT,
         SNELL_V4_TCP_ONLY_PORT,
         SNELL_V4_UDP_OVERRIDE_PORT,
+        SNELL_V1_HTTP_OBFS_PORT,
+        SNELL_V1_TLS_OBFS_PORT,
+        SNELL_V2_HTTP_OBFS_PORT,
+        SNELL_V2_TLS_OBFS_PORT,
+        SNELL_V3_HTTP_OBFS_PORT,
+        SNELL_V3_TLS_OBFS_PORT,
     ] {
         snell.wait_for_tcp(port, Duration::from_secs(30)).unwrap();
     }
@@ -295,6 +319,42 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
         ),
         (SNELL_V2_PORT, SnellCase::V2, "Snell v2", true),
         (SNELL_V3_PORT, SnellCase::V3, "Snell v3", true),
+        (
+            SNELL_V1_HTTP_OBFS_PORT,
+            SnellCase::V1HttpObfs,
+            "Snell v1 HTTP obfs",
+            true,
+        ),
+        (
+            SNELL_V1_TLS_OBFS_PORT,
+            SnellCase::V1TlsObfs,
+            "Snell v1 TLS obfs",
+            true,
+        ),
+        (
+            SNELL_V2_HTTP_OBFS_PORT,
+            SnellCase::V2HttpObfs,
+            "Snell v2 HTTP obfs",
+            true,
+        ),
+        (
+            SNELL_V2_TLS_OBFS_PORT,
+            SnellCase::V2TlsObfs,
+            "Snell v2 TLS obfs",
+            true,
+        ),
+        (
+            SNELL_V3_HTTP_OBFS_PORT,
+            SnellCase::V3HttpObfs,
+            "Snell v3 HTTP obfs",
+            true,
+        ),
+        (
+            SNELL_V3_TLS_OBFS_PORT,
+            SnellCase::V3TlsObfs,
+            "Snell v3 TLS obfs",
+            true,
+        ),
         (SNELL_V4_PORT, SnellCase::V4, "Snell v4", false),
         (SNELL_V5_PORT, SnellCase::V5, "Snell v5", false),
         (SNELL_V4_PORT, SnellCase::V4Reuse, "Snell v4 reuse", true),
@@ -409,8 +469,8 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     let origin_requests = origin_log.matches("GET / HTTP/1.1").count();
     assert!(
-        (11..=18).contains(&origin_requests),
-        "expected eleven cases plus at most one retry per retryable case: {origin_log}"
+        (17..=30).contains(&origin_requests),
+        "expected seventeen cases plus at most one retry per retryable case: {origin_log}"
     );
     network.stop().unwrap();
 }
@@ -442,6 +502,30 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
         SnellCase::V3 => {
             format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=3")
         }
+        SnellCase::V1HttpObfs => format!(
+            "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=1, \
+             obfs=http, obfs-host=snell.example, obfs-uri=/snell"
+        ),
+        SnellCase::V1TlsObfs => format!(
+            "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=1, \
+             obfs=tls, obfs-host=snell.example"
+        ),
+        SnellCase::V2HttpObfs => format!(
+            "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=2, \
+             obfs=http, obfs-host=snell.example, obfs-uri=/snell"
+        ),
+        SnellCase::V2TlsObfs => format!(
+            "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=2, \
+             obfs=tls, obfs-host=snell.example"
+        ),
+        SnellCase::V3HttpObfs => format!(
+            "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=3, \
+             obfs=http, obfs-host=snell.example, obfs-uri=/snell"
+        ),
+        SnellCase::V3TlsObfs => format!(
+            "Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=3, \
+             obfs=tls, obfs-host=snell.example"
+        ),
         SnellCase::V4 => {
             format!("Reference = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=4")
         }

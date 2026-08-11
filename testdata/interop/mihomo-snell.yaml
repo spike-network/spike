@@ -20,6 +20,60 @@ listeners:
     listen: 0.0.0.0
     psk: interop-password
     version: 3
+  - name: snell-v1-http-obfs
+    type: snell
+    port: 8395
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 1
+    obfs-opts:
+      mode: http
+      host: snell.example
+  - name: snell-v1-tls-obfs
+    type: snell
+    port: 8396
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 1
+    obfs-opts:
+      mode: tls
+      host: snell.example
+  - name: snell-v2-http-obfs
+    type: snell
+    port: 8397
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 2
+    obfs-opts:
+      mode: http
+      host: snell.example
+  - name: snell-v2-tls-obfs
+    type: snell
+    port: 8398
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 2
+    obfs-opts:
+      mode: tls
+      host: snell.example
+  - name: snell-v3-http-obfs
+    type: snell
+    port: 8399
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 3
+    obfs-opts:
+      mode: http
+      host: snell.example
+  - name: snell-v3-tls-obfs
+    type: snell
+    port: 8400
+    listen: 0.0.0.0
+    psk: interop-password
+    version: 3
+    obfs-opts:
+      mode: tls
+      host: snell.example
   - name: snell-v4
     type: snell
     port: 8388
