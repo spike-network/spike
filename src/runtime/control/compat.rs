@@ -283,7 +283,7 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("allow-other-interface", CapabilityStatus::Active),
     registered("dns-follow-interface", CapabilityStatus::Active),
     registered("no-error-alert", CapabilityStatus::ParseOnly),
-    registered("ip-version", CapabilityStatus::ParseOnly),
+    registered("ip-version", CapabilityStatus::Active),
     registered("hybrid", CapabilityStatus::ParseOnly),
     registered("tfo", CapabilityStatus::ParseOnly),
     registered("tos", CapabilityStatus::ParseOnly),
@@ -1280,11 +1280,20 @@ fn proxy_parameter_classification(
             CapabilityStatus::Active,
             "binds proxy endpoint DNS queries to the policy interface",
         ),
-        "no-error-alert" | "ip-version" | "hybrid" | "tfo" | "tos" | "ecn" | "block-quic"
-        | "test-udp" => classified(
-            CapabilityStatus::ParseOnly,
-            "parameter is accepted by the proxy schema but not consumed by the runtime",
+        "ip-version" if proxy_param_nonempty(proxy, "underlying-proxy") => classified(
+            CapabilityStatus::Active,
+            "accepted but intentionally inactive because the underlying policy owns endpoint resolution",
         ),
+        "ip-version" => classified(
+            CapabilityStatus::Active,
+            "controls address-family filtering and preferred-family connection racing for this policy",
+        ),
+        "no-error-alert" | "hybrid" | "tfo" | "tos" | "ecn" | "block-quic" | "test-udp" => {
+            classified(
+                CapabilityStatus::ParseOnly,
+                "parameter is accepted by the proxy schema but not consumed by the runtime",
+            )
+        }
         "test-url" | "test-timeout" => classified(
             CapabilityStatus::Active,
             "configures health probing for this proxy policy",
@@ -2268,7 +2277,7 @@ enabled = true
         .unwrap();
         let findings = capability_registry(&profile);
 
-        for parameter in ["ip-version", "tfo", "tos", "ecn", "block-quic", "test-udp"] {
+        for parameter in ["tfo", "tos", "ecn", "block-quic", "test-udp"] {
             assert_finding_status(
                 &findings,
                 CapabilityCategory::ProxyParameter,
@@ -2280,6 +2289,12 @@ enabled = true
             &findings,
             CapabilityCategory::ProxyParameter,
             "interface",
+            CapabilityStatus::Active,
+        );
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "ip-version",
             CapabilityStatus::Active,
         );
         for parameter in ["test-url", "underlying-proxy"] {

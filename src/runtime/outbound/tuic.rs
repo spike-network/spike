@@ -62,6 +62,7 @@ struct TuicSessionKey {
     scope: String,
     config: TuicConfig,
     ipv6: bool,
+    ip_version: crate::runtime::outbound::IpVersion,
     interface: Option<crate::runtime::outbound::InterfaceBinding>,
     policy_transport: bool,
 }
@@ -123,6 +124,7 @@ async fn dial_tuic_inner(
         scope: scope.to_string(),
         config: cfg.clone(),
         ipv6: dial_opts.ipv6,
+        ip_version: dial_opts.ip_version,
         interface: dial_opts.interface,
         policy_transport: datagram.is_some(),
     };
@@ -196,7 +198,11 @@ async fn connect_session(
         .map(PortHoppingSchedule::current_port)
         .unwrap_or(cfg.port);
 
-    let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
+    let addr = if datagram.is_some() {
+        policy_peer(&cfg.server, port)
+    } else {
+        resolve_addr(&cfg.server, port, dial_opts).await?
+    };
     let (server_name, disable_sni) =
         crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
     debug!(%addr, sni = %server_name, "tuic quic dial");
@@ -296,7 +302,11 @@ impl TuicUdpConn {
             .as_ref()
             .map(PortHoppingSchedule::current_port)
             .unwrap_or(cfg.port);
-        let addr = resolve_addr(&cfg.server, port, dial_opts).await?;
+        let addr = if datagram.is_some() {
+            policy_peer(&cfg.server, port)
+        } else {
+            resolve_addr(&cfg.server, port, dial_opts).await?
+        };
         let (server_name, disable_sni) =
             crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
         let policy_transport = datagram.is_some();
@@ -559,17 +569,17 @@ async fn resolve_addr(
     port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<SocketAddr> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if !opts.ipv6 && ip.is_ipv6() {
-            bail!("IPv6 blocked");
-        }
-        return Ok(SocketAddr::new(ip, port));
-    }
     crate::runtime::outbound::resolve_addresses(host, port, opts)
         .await?
         .into_iter()
         .next()
         .with_context(|| format!("no address for {host}:{port}"))
+}
+
+fn policy_peer(host: &str, port: u16) -> SocketAddr {
+    host.parse::<std::net::IpAddr>()
+        .map(|address| SocketAddr::new(address, port))
+        .unwrap_or_else(|_| SocketAddr::from(([192, 0, 2, 1], port)))
 }
 
 fn make_client_config(

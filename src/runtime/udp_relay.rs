@@ -264,19 +264,21 @@ impl DirectAddressCache {
 
         let addresses = tokio::time::timeout(opts.timeout, async {
             if let Some(binding) = opts.interface.filter(|binding| binding.dns_follow()) {
-                Ok(
-                    crate::runtime::dns::resolve_system_on_interface(host, opts.ipv6, binding)
-                        .await?
-                        .into_iter()
-                        .map(|address| SocketAddr::new(address, port))
-                        .collect::<Vec<_>>(),
+                Ok(crate::runtime::dns::resolve_system_on_interface(
+                    host,
+                    opts.ipv6_enabled(),
+                    binding,
                 )
+                .await?
+                .into_iter()
+                .map(|address| SocketAddr::new(address, port))
+                .collect::<Vec<_>>())
             } else if let Some(resolver) = resolver {
                 Ok(resolver
                     .resolve(host)
                     .await
                     .into_iter()
-                    .filter(|address| opts.ipv6 || address.is_ipv4())
+                    .filter(|address| opts.ip_version.allows(*address, opts.ipv6))
                     .map(|address| SocketAddr::new(address, port))
                     .collect::<Vec<_>>())
             } else {
@@ -2140,6 +2142,7 @@ async fn open_leaf_datagram(
     let session = PreparedOutboundSession {
         outbound: leaf.outbound,
         interface: leaf.interface,
+        ip_version: leaf.ip_version,
         shadow_tls: leaf.shadow_tls,
         underlying: prepared,
         reuse_scope: format!("{:p}:{leaf_name}", Arc::as_ptr(engine)),
@@ -2174,6 +2177,7 @@ async fn open_leaf_datagram(
 struct PreparedOutboundSession {
     outbound: Outbound,
     interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    ip_version: crate::runtime::outbound::IpVersion,
     shadow_tls: Option<ShadowTlsConfig>,
     underlying: PreparedUnderlying,
     reuse_scope: String,
@@ -2193,6 +2197,7 @@ async fn run_outbound_session(
     let PreparedOutboundSession {
         outbound,
         interface,
+        ip_version,
         shadow_tls,
         underlying,
         reuse_scope,
@@ -2203,7 +2208,7 @@ async fn run_outbound_session(
         tailscale_session,
         external_process,
     } = session;
-    let opts = opts.with_interface(interface);
+    let opts = opts.with_interface(interface).with_ip_version(ip_version);
     match outbound {
         Outbound::Direct => match underlying {
             PreparedUnderlying::None => {
@@ -3354,7 +3359,7 @@ async fn session_direct(
     resolver: Option<Arc<DnsResolver>>,
 ) -> Result<()> {
     let ipv4 = crate::runtime::outbound::bind_udp_socket(false, opts)?;
-    let ipv6 = if opts.ipv6 {
+    let ipv6 = if opts.ipv6_enabled() {
         Some(crate::runtime::outbound::bind_udp_socket(true, opts)?)
     } else {
         None

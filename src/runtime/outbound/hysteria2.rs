@@ -68,6 +68,7 @@ struct Hy2SessionKey {
     scope: String,
     config: Hy2Config,
     ipv6: bool,
+    ip_version: crate::runtime::outbound::IpVersion,
     interface: Option<crate::runtime::outbound::InterfaceBinding>,
     policy_transport: bool,
 }
@@ -135,6 +136,7 @@ async fn dial_hysteria2_inner(
         scope: scope.to_string(),
         config: cfg.clone(),
         ipv6: dial_opts.ipv6,
+        ip_version: dial_opts.ip_version,
         interface: dial_opts.interface,
         policy_transport: datagram.is_some(),
     };
@@ -239,8 +241,14 @@ async fn connect_session(
     let (server_name, disable_sni) =
         crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
 
-    // Resolve server (respect ipv6 / etc hosts via shared helper logic)
-    let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
+    // A policy-backed datagram resolves the outer endpoint remotely. Use a
+    // documentation-only peer identity for domain names so the outer leaf's
+    // ip-version cannot leak a redundant local lookup.
+    let addr = if datagram.is_some() {
+        policy_peer(&cfg.server, port)
+    } else {
+        resolve_udp_addr(&cfg.server, port, dial_opts).await?
+    };
     debug!(%addr, sni = %server_name, "hysteria2 quic dial");
 
     let socket = datagram.map(|datagram| {
@@ -340,7 +348,11 @@ impl Hy2UdpConn {
             .unwrap_or(cfg.port);
         let (server_name, disable_sni) =
             crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
-        let addr = resolve_udp_addr(&cfg.server, port, dial_opts).await?;
+        let addr = if datagram.is_some() {
+            policy_peer(&cfg.server, port)
+        } else {
+            resolve_udp_addr(&cfg.server, port, dial_opts).await?
+        };
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
                 PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
@@ -482,17 +494,17 @@ async fn resolve_udp_addr(
     port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<SocketAddr> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if !opts.ipv6 && ip.is_ipv6() {
-            bail!("IPv6 address blocked (ipv6=false)");
-        }
-        return Ok(SocketAddr::new(ip, port));
-    }
     crate::runtime::outbound::resolve_addresses(host, port, opts)
         .await?
         .into_iter()
         .next()
         .with_context(|| format!("no usable address for {host}:{port}"))
+}
+
+fn policy_peer(host: &str, port: u16) -> SocketAddr {
+    host.parse::<std::net::IpAddr>()
+        .map(|address| SocketAddr::new(address, port))
+        .unwrap_or_else(|_| SocketAddr::from(([192, 0, 2, 1], port)))
 }
 
 fn make_endpoint(

@@ -119,6 +119,8 @@ pub struct LeafPolicy {
     /// Optional physical network interface for sockets created by this leaf.
     /// Outer policies do not override an `underlying-proxy` leaf's binding.
     pub interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    /// Address family selection for this leaf's own physical endpoint.
+    pub ip_version: crate::runtime::outbound::IpVersion,
     /// Optional ShadowTLS v2/v3 camouflage layer around this TCP policy.
     pub shadow_tls: Option<ShadowTlsConfig>,
     /// Dial the proxy server via this policy name first (Surge `underlying-proxy`).
@@ -134,6 +136,7 @@ impl From<Outbound> for LeafPolicy {
         Self {
             outbound,
             interface: None,
+            ip_version: crate::runtime::outbound::IpVersion::Dual,
             shadow_tls: None,
             underlying: None,
             test_url: None,
@@ -1040,6 +1043,10 @@ fn leaf_from_proxy_body_with_keystore(
             None
         }
     };
+    let ip_version = param_str(&p, "ip-version")
+        .map(|value| crate::runtime::outbound::IpVersion::parse(&value))
+        .transpose()?
+        .unwrap_or_default();
     let outbound = outbound_from_parsed(&p, keystore, profile)?;
     if interface.is_some() && matches!(outbound, Outbound::WireGuard(_) | Outbound::Tailscale(_)) {
         bail!(
@@ -1062,6 +1069,7 @@ fn leaf_from_proxy_body_with_keystore(
     Ok(LeafPolicy {
         outbound,
         interface,
+        ip_version,
         shadow_tls,
         underlying,
         test_url,
@@ -2411,6 +2419,20 @@ mod tests {
 
         let error = leaf_from_proxy_body("direct, dns-follow-interface=true").unwrap_err();
         assert!(error.to_string().contains("require interface"));
+    }
+
+    #[test]
+    fn ip_version_parameter_is_compiled_per_policy() {
+        let leaf =
+            leaf_from_proxy_body("http, proxy.example.test, 8080, ip-version=prefer-v6").unwrap();
+        assert_eq!(
+            leaf.ip_version,
+            crate::runtime::outbound::IpVersion::PreferV6
+        );
+        assert_eq!(
+            leaf_from_proxy_body("direct").unwrap().ip_version,
+            crate::runtime::outbound::IpVersion::Dual
+        );
     }
 
     #[test]

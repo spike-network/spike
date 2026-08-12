@@ -74,6 +74,7 @@ struct H3SessionKey {
     scope: String,
     config: H3ConnectConfig,
     ipv6: bool,
+    ip_version: crate::runtime::outbound::IpVersion,
     interface: Option<crate::runtime::outbound::InterfaceBinding>,
     policy_transport: bool,
 }
@@ -192,6 +193,7 @@ async fn open_stream_inner(
         scope: scope.to_string(),
         config: config.clone(),
         ipv6: opts.ipv6,
+        ip_version: opts.ip_version,
         interface: opts.interface,
         policy_transport,
     };
@@ -249,6 +251,7 @@ async fn open_connect_udp_inner(
         scope: scope.to_string(),
         config: config.clone(),
         ipv6: opts.ipv6,
+        ip_version: opts.ip_version,
         interface: opts.interface,
         policy_transport,
     };
@@ -832,8 +835,8 @@ fn policy_peer(
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<SocketAddr> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if !opts.ipv6 && ip.is_ipv6() {
-            anyhow::bail!("IPv6 address blocked (ipv6=false)");
+        if !opts.ip_version.allows(ip, opts.ipv6) {
+            anyhow::bail!("address blocked by the policy IP-family setting");
         }
         return Ok(SocketAddr::new(ip, port));
     }

@@ -60,6 +60,58 @@ pub(crate) const MAX_TCP_DIAL_CANDIDATES: usize = 32;
 const MAX_RESOLVED_ADDRESSES: usize = MAX_TCP_DIAL_CANDIDATES * 2;
 
 const MAX_INTERFACE_NAME_BYTES: usize = 63;
+const PREFERRED_FAMILY_FALLBACK_DELAY: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum IpVersion {
+    #[default]
+    Dual,
+    V4Only,
+    V6Only,
+    PreferV4,
+    PreferV6,
+}
+
+impl IpVersion {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "dual" => Ok(Self::Dual),
+            "v4-only" => Ok(Self::V4Only),
+            "v6-only" => Ok(Self::V6Only),
+            "prefer-v4" => Ok(Self::PreferV4),
+            "prefer-v6" => Ok(Self::PreferV6),
+            value => bail!(
+                "invalid ip-version `{value}`; expected dual, v4-only, v6-only, prefer-v4, or prefer-v6"
+            ),
+        }
+    }
+
+    fn effective(self, global_ipv6: bool) -> Self {
+        match (self, global_ipv6) {
+            (Self::Dual, false) => Self::V4Only,
+            (Self::Dual, true) => Self::Dual,
+            (configured, _) => configured,
+        }
+    }
+
+    pub(crate) fn allows(self, address: IpAddr, global_ipv6: bool) -> bool {
+        let effective = self.effective(global_ipv6);
+        match self {
+            Self::Dual if effective == Self::V4Only => address.is_ipv4(),
+            Self::V4Only => address.is_ipv4(),
+            Self::V6Only => address.is_ipv6(),
+            Self::Dual | Self::PreferV4 | Self::PreferV6 => true,
+        }
+    }
+
+    fn preferred_ipv6(self) -> Option<bool> {
+        match self {
+            Self::PreferV4 => Some(false),
+            Self::PreferV6 => Some(true),
+            Self::Dual | Self::V4Only | Self::V6Only => None,
+        }
+    }
+}
 
 /// Per-policy physical interface binding carried to TCP, UDP, and DNS dials.
 ///
@@ -137,6 +189,8 @@ pub struct DialOptions {
     pub timeout: Duration,
     /// Optional physical interface selected by the concrete leaf policy.
     pub interface: Option<InterfaceBinding>,
+    /// Address-family behavior for sockets created by this policy leaf.
+    pub ip_version: IpVersion,
 }
 
 impl Default for DialOptions {
@@ -146,6 +200,7 @@ impl Default for DialOptions {
             read_etc_hosts: true,
             timeout: Duration::from_secs(10),
             interface: None,
+            ip_version: IpVersion::Dual,
         }
     }
 }
@@ -154,6 +209,15 @@ impl DialOptions {
     pub fn with_interface(mut self, interface: Option<InterfaceBinding>) -> Self {
         self.interface = interface;
         self
+    }
+
+    pub fn with_ip_version(mut self, ip_version: IpVersion) -> Self {
+        self.ip_version = ip_version;
+        self
+    }
+
+    pub fn ipv6_enabled(self) -> bool {
+        self.ip_version != IpVersion::V4Only && (self.ip_version != IpVersion::Dual || self.ipv6)
     }
 }
 
@@ -243,8 +307,12 @@ async fn tcp_connect_inner(
         ResolvedAddresses::Deferred(resolver) => {
             if let Some(binding) = opts.interface.filter(InterfaceBinding::dns_follow) {
                 Some(
-                    crate::runtime::dns::resolve_system_on_interface(host, opts.ipv6, binding)
-                        .await?,
+                    crate::runtime::dns::resolve_system_on_interface(
+                        host,
+                        opts.ipv6_enabled(),
+                        binding,
+                    )
+                    .await?,
                 )
             } else {
                 Some(resolver.resolve(host).await)
@@ -255,11 +323,12 @@ async fn tcp_connect_inner(
     let candidates = match authoritative {
         None => resolve_addresses(host, port, opts).await?,
         Some(addresses) => {
-            let candidates = interleave_address_families(
+            let candidates = order_dial_candidates(
                 addresses
                     .into_iter()
-                    .filter(|ip| opts.ipv6 || ip.is_ipv4())
+                    .filter(|ip| opts.ip_version.allows(*ip, opts.ipv6))
                     .map(|ip| SocketAddr::new(ip, port)),
+                opts.ip_version,
             );
             if candidates.is_empty() {
                 bail!(
@@ -282,9 +351,13 @@ async fn connect_candidates(
     if candidates.is_empty() {
         bail!("no usable addresses for {host}:{port}");
     }
-    let stream = race_candidates(candidates, |candidate| async move {
-        (candidate, connect_tcp_candidate(candidate, opts).await)
-    })
+    let stream = race_candidates(
+        candidates,
+        opts.ip_version
+            .preferred_ipv6()
+            .map(|_| PREFERRED_FAMILY_FALLBACK_DELAY),
+        |candidate| async move { (candidate, connect_tcp_candidate(candidate, opts).await) },
+    )
     .await?;
     let _ = stream.set_nodelay(true);
     tcp_retransmission::record_stream(&stream);
@@ -463,19 +536,31 @@ const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
 async fn race_candidates<T, Connect, Connecting>(
     candidates: Vec<SocketAddr>,
+    alternate_family_delay: Option<Duration>,
     connect: Connect,
 ) -> std::io::Result<T>
 where
     Connect: Fn(SocketAddr) -> Connecting,
     Connecting: Future<Output = (SocketAddr, std::io::Result<T>)>,
 {
-    let mut pending = interleave_address_families(candidates).into_iter();
+    let mut pending = candidates
+        .into_iter()
+        .take(MAX_TCP_DIAL_CANDIDATES)
+        .collect::<Vec<_>>()
+        .into_iter();
     let first = pending.next().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "no TCP candidates")
     })?;
+    let first_is_ipv6 = first.is_ipv6();
+    let started = tokio::time::Instant::now();
     let mut attempts = FuturesUnordered::new();
     attempts.push(connect(first));
-    let delay = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
+    let delay = tokio::time::sleep_until(next_candidate_deadline(
+        pending.as_slice().first(),
+        first_is_ipv6,
+        started,
+        alternate_family_delay,
+    ));
     tokio::pin!(delay);
 
     loop {
@@ -491,8 +576,12 @@ where
                         if attempts.is_empty() {
                             if let Some(next) = pending.next() {
                                 attempts.push(connect(next));
-                                delay.as_mut().reset(
-                                    tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY,
+                                reset_candidate_delay(
+                                    delay.as_mut(),
+                                    pending.as_slice().first(),
+                                    first_is_ipv6,
+                                    started,
+                                    alternate_family_delay,
                                 );
                             } else {
                                 return Err(error);
@@ -504,13 +593,44 @@ where
             _ = &mut delay, if !pending.as_slice().is_empty() => {
                 if let Some(next) = pending.next() {
                     attempts.push(connect(next));
-                    delay.as_mut().reset(
-                        tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY,
+                    reset_candidate_delay(
+                        delay.as_mut(),
+                        pending.as_slice().first(),
+                        first_is_ipv6,
+                        started,
+                        alternate_family_delay,
                     );
                 }
             }
         }
     }
+}
+
+fn reset_candidate_delay(
+    mut delay: std::pin::Pin<&mut tokio::time::Sleep>,
+    next: Option<&SocketAddr>,
+    first_is_ipv6: bool,
+    started: tokio::time::Instant,
+    alternate_family_delay: Option<Duration>,
+) {
+    delay.as_mut().reset(next_candidate_deadline(
+        next,
+        first_is_ipv6,
+        started,
+        alternate_family_delay,
+    ));
+}
+
+fn next_candidate_deadline(
+    next: Option<&SocketAddr>,
+    first_is_ipv6: bool,
+    started: tokio::time::Instant,
+    alternate_family_delay: Option<Duration>,
+) -> tokio::time::Instant {
+    alternate_family_delay
+        .filter(|_| next.is_some_and(|next| next.is_ipv6() != first_is_ipv6))
+        .map(|wait| started + wait)
+        .unwrap_or_else(|| tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY)
 }
 
 fn interleave_address_families(
@@ -522,6 +642,36 @@ fn interleave_address_families(
         MAX_TCP_DIAL_CANDIDATES,
         MAX_TCP_DIAL_CANDIDATES,
     )
+}
+
+fn order_dial_candidates(
+    candidates: impl IntoIterator<Item = SocketAddr>,
+    ip_version: IpVersion,
+) -> Vec<SocketAddr> {
+    let candidates = candidates.into_iter().collect::<Vec<_>>();
+    let Some(prefer_ipv6) = ip_version.preferred_ipv6() else {
+        return interleave_address_families(candidates);
+    };
+    let mut preferred = Vec::new();
+    let mut alternate = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        if !seen.insert(candidate) {
+            continue;
+        }
+        if candidate.is_ipv6() == prefer_ipv6 {
+            if preferred.len() < MAX_TCP_DIAL_CANDIDATES {
+                preferred.push(candidate);
+            }
+        } else if alternate.len() < MAX_TCP_DIAL_CANDIDATES {
+            alternate.push(candidate);
+        }
+    }
+    preferred
+        .into_iter()
+        .chain(alternate)
+        .take(MAX_TCP_DIAL_CANDIDATES)
+        .collect()
 }
 
 fn interleave_families_limited<T, F>(
@@ -585,36 +735,49 @@ pub(crate) async fn resolve_addresses(
 ) -> Result<Vec<SocketAddr>> {
     // Literal IPs: respect address family as written.
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if !opts.ipv6 && ip.is_ipv6() {
-            bail!("IPv6 address {host} blocked (ipv6=false)");
+        if !opts.ip_version.allows(ip, opts.ipv6) {
+            bail!(
+                "address {host} blocked by ip-version={:?} (ipv6={})",
+                opts.ip_version,
+                opts.ipv6
+            );
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
     let mut candidates = Vec::new();
     if opts.read_etc_hosts {
-        candidates = interleave_address_families(
+        candidates = order_dial_candidates(
             lookup_etc_hosts(host)
                 .await
                 .into_iter()
-                .filter(|ip| opts.ipv6 || ip.is_ipv4())
+                .filter(|ip| opts.ip_version.allows(*ip, opts.ipv6))
                 .map(|ip| SocketAddr::new(ip, port)),
+            opts.ip_version,
         );
     }
     if candidates.is_empty() {
         if let Some(binding) = opts.interface.filter(InterfaceBinding::dns_follow) {
-            candidates = interleave_address_families(
-                crate::runtime::dns::resolve_system_on_interface(host, opts.ipv6, binding)
-                    .await?
-                    .into_iter()
-                    .map(|address| SocketAddr::new(address, port)),
+            candidates = order_dial_candidates(
+                crate::runtime::dns::resolve_system_on_interface(
+                    host,
+                    opts.ipv6_enabled(),
+                    binding,
+                )
+                .await?
+                .into_iter()
+                .filter(|address| opts.ip_version.allows(*address, opts.ipv6))
+                .map(|address| SocketAddr::new(address, port)),
+                opts.ip_version,
             );
         } else {
             let addrs = lookup_host((host, port))
                 .await
                 .with_context(|| format!("resolve {host}:{port}"))?;
-            candidates =
-                interleave_address_families(addrs.filter(|address| opts.ipv6 || address.is_ipv4()));
+            candidates = order_dial_candidates(
+                addrs.filter(|address| opts.ip_version.allows(address.ip(), opts.ipv6)),
+                opts.ip_version,
+            );
         }
     }
     if candidates.is_empty() {
@@ -1921,6 +2084,41 @@ mod parse_tests {
         bind_udp_socket_std(false, DialOptions::default().with_interface(Some(fallback))).unwrap();
     }
 
+    #[test]
+    fn ip_version_filters_and_orders_candidates() {
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let candidates = [v4, v6];
+
+        assert_eq!(
+            order_dial_candidates(
+                candidates
+                    .into_iter()
+                    .filter(|address| IpVersion::PreferV6.allows(address.ip(), false)),
+                IpVersion::PreferV6,
+            ),
+            vec![v6, v4]
+        );
+        assert_eq!(
+            order_dial_candidates(
+                candidates
+                    .into_iter()
+                    .filter(|address| IpVersion::V4Only.allows(address.ip(), true)),
+                IpVersion::V4Only,
+            ),
+            vec![v4]
+        );
+        assert_eq!(
+            order_dial_candidates(
+                candidates
+                    .into_iter()
+                    .filter(|address| IpVersion::V6Only.allows(address.ip(), false)),
+                IpVersion::V6Only,
+            ),
+            vec![v6]
+        );
+    }
+
     struct AttemptDrop(Arc<std::sync::atomic::AtomicUsize>);
 
     impl Drop for AttemptDrop {
@@ -2083,7 +2281,7 @@ mod parse_tests {
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempt_count = Arc::clone(&attempts);
 
-        let error = race_candidates(candidates, move |address| {
+        let error = race_candidates(candidates, None, move |address| {
             attempt_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move {
                 (
@@ -2115,7 +2313,7 @@ mod parse_tests {
 
         let winner = tokio::time::timeout(
             Duration::from_secs(1),
-            race_candidates(vec![slow, fast], move |address| {
+            race_candidates(vec![slow, fast], None, move |address| {
                 let attempt_drops = Arc::clone(&attempt_drops);
                 async move {
                     let _drop = (address == slow).then(|| AttemptDrop(attempt_drops));
@@ -2147,6 +2345,37 @@ mod parse_tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn preferred_family_waits_three_seconds_before_alternate() {
+        let preferred = "192.0.2.1:443".parse().unwrap();
+        let alternate = "[2001:db8::1]:443".parse().unwrap();
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&attempts);
+        let dial = tokio::spawn(async move {
+            race_candidates(
+                vec![preferred, alternate],
+                Some(PREFERRED_FAMILY_FALLBACK_DELAY),
+                move |address| {
+                    recorded.lock().unwrap().push(address);
+                    async move {
+                        if address == preferred {
+                            std::future::pending::<()>().await;
+                        }
+                        (address, Ok(address))
+                    }
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.lock().unwrap().as_slice(), &[preferred]);
+        tokio::time::advance(Duration::from_millis(2_999)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.lock().unwrap().as_slice(), &[preferred]);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(dial.await.unwrap().unwrap(), alternate);
+    }
+
     #[tokio::test]
     async fn outer_deadline_drops_pending_connection_attempts() {
         let address = "192.0.2.1:443".parse().unwrap();
@@ -2155,7 +2384,7 @@ mod parse_tests {
 
         let result = tokio::time::timeout(
             Duration::from_millis(10),
-            race_candidates(vec![address], move |address| {
+            race_candidates(vec![address], None, move |address| {
                 let attempt_drops = Arc::clone(&attempt_drops);
                 async move {
                     let _drop = AttemptDrop(attempt_drops);

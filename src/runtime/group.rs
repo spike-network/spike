@@ -1920,7 +1920,10 @@ impl PolicyEngine {
         mut chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<HttpDial> {
-        let leaf_dial_opts = self.dial_opts.with_interface(leaf.interface);
+        let leaf_dial_opts = self
+            .dial_opts
+            .with_interface(leaf.interface)
+            .with_ip_version(leaf.ip_version);
         if !chain
             .last()
             .is_some_and(|policy| policy.eq_ignore_ascii_case(leaf_name))
@@ -2347,7 +2350,10 @@ impl PolicyEngine {
         chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<AnyStream> {
-        let leaf_dial_opts = self.dial_opts.with_interface(leaf.interface);
+        let leaf_dial_opts = self
+            .dial_opts
+            .with_interface(leaf.interface)
+            .with_ip_version(leaf.ip_version);
         let proxy_target = (!matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)))
             .then(|| dial_context.proxy_target.map(|address| address.to_string()))
             .flatten();
