@@ -26,7 +26,7 @@ use crate::runtime::provider::refresh::{
     find_external_provider, list_external_providers, retry_backoff, scheduled_delay,
 };
 use crate::runtime::router::Router;
-use crate::runtime::state::SelectionStore;
+use crate::runtime::state::{FakeIpStore, SelectionStore};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
@@ -194,6 +194,7 @@ pub struct ControlPlane {
     pub profile_path: PathBuf,
     directories: crate::runtime::RuntimeDirectories,
     selection_store: Arc<SelectionStore>,
+    fake_ip_store: Arc<FakeIpStore>,
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
     started_at: Instant,
@@ -207,12 +208,28 @@ pub struct ControlPlane {
     readiness: Arc<RuntimeReadiness>,
 }
 
+#[derive(Clone)]
+pub(crate) struct RuntimeStores {
+    selection: Arc<SelectionStore>,
+    fake_ip: Arc<FakeIpStore>,
+}
+
+impl RuntimeStores {
+    pub(crate) async fn open(profile: &Path, state_root: &Path) -> Self {
+        let (selection, fake_ip) = tokio::join!(
+            SelectionStore::open(profile, state_root),
+            FakeIpStore::open(profile, state_root)
+        );
+        Self { selection, fake_ip }
+    }
+}
+
 impl ControlPlane {
     pub(crate) fn new(
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         conn_log: Arc<ConnectionLog>,
         directories: crate::runtime::RuntimeDirectories,
-        selection_store: Arc<SelectionStore>,
+        stores: RuntimeStores,
         events: Arc<RuntimeEventLog>,
         transparent: TransparentControl,
         readiness: Arc<RuntimeReadiness>,
@@ -236,7 +253,8 @@ impl ControlPlane {
             conn_log,
             profile_path,
             directories,
-            selection_store,
+            selection_store: stores.selection,
+            fake_ip_store: stores.fake_ip,
             events,
             group_tests,
             started_at,
@@ -403,6 +421,7 @@ impl ControlPlane {
             Vec::new(),
             revision,
             &self.selection_store,
+            &self.fake_ip_store,
             &self.directories,
             SnapshotLoadOptions {
                 gateway_config: self.transparent.gateway_config.as_ref(),
@@ -684,6 +703,7 @@ impl ControlPlane {
             Vec::new(),
             revision,
             &self.selection_store,
+            &self.fake_ip_store,
             &self.directories,
             SnapshotLoadOptions {
                 gateway_config: self.transparent.gateway_config.as_ref(),
@@ -1504,7 +1524,7 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
 pub async fn load_snapshot(
     profile_path: &Path,
     selects: Vec<(String, String)>,
-    selection_store: &SelectionStore,
+    stores: &RuntimeStores,
     directories: &crate::runtime::RuntimeDirectories,
     gateway_config: Option<&GatewayRuntimeConfig>,
     listener_security: &ListenerSecurityConfig,
@@ -1514,7 +1534,8 @@ pub async fn load_snapshot(
         profile_path,
         selects,
         1,
-        selection_store,
+        &stores.selection,
+        &stores.fake_ip,
         directories,
         SnapshotLoadOptions {
             gateway_config,
@@ -1559,6 +1580,7 @@ async fn load_snapshot_at_revision(
     selects: Vec<(String, String)>,
     revision: u64,
     selection_store: &SelectionStore,
+    fake_ip_store: &Arc<FakeIpStore>,
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
@@ -1684,12 +1706,23 @@ async fn load_snapshot_at_revision(
     };
 
     let dns_cfg = DnsConfig::from_general(&profile, &general);
-    let dns = DnsResolver::new_with_outbound(
-        dns_cfg,
-        Arc::clone(&router),
-        Arc::clone(&engine),
-        Arc::clone(&geoip),
-    );
+    let dns = if options.activate_runtime_state {
+        DnsResolver::new_persistent_with_outbound(
+            dns_cfg,
+            Arc::clone(&router),
+            Arc::clone(&engine),
+            Arc::clone(&geoip),
+            Arc::clone(fake_ip_store),
+        )
+        .await
+    } else {
+        DnsResolver::new_with_outbound(
+            dns_cfg,
+            Arc::clone(&router),
+            Arc::clone(&engine),
+            Arc::clone(&geoip),
+        )
+    };
     // hijack-dns UDP/TCP listeners (may require CAP_NET_BIND_SERVICE for :53)
     let hijack = if options.activate_runtime_state {
         crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns))

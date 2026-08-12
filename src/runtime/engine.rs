@@ -14,7 +14,6 @@ use crate::runtime::control::{
 };
 use crate::runtime::inbound;
 use crate::runtime::listen::ListenerSecurityConfig;
-use crate::runtime::state::SelectionStore;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::{
     ControlSocketConfig, GatewayConfig, LinuxRouteConfig, ProxyAuth, RuntimeDirectories,
@@ -218,7 +217,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.proxy_auth.is_some(),
     );
     // Initial load (also sets up tracing)
-    let selection_store = SelectionStore::open(&opts.profile, &opts.directories.state_dir).await;
+    let stores = control::RuntimeStores::open(&opts.profile, &opts.directories.state_dir).await;
     let gateway_config = transparent_capture.then(|| {
         GatewayRuntimeConfig::new(
             opts.gateway.clone(),
@@ -229,7 +228,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let snap = control::load_snapshot(
         &opts.profile,
         opts.selects.clone(),
-        &selection_store,
+        &stores,
         &opts.directories,
         gateway_config.as_ref(),
         &listener_security,
@@ -436,7 +435,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         Arc::clone(&state),
         Arc::clone(&conn_log),
         opts.directories.clone(),
-        selection_store,
+        stores,
         Arc::clone(&events),
         TransparentControl::new(linux_routes, linux_tproxy, gateway_config, reload_config),
         Arc::clone(&readiness),

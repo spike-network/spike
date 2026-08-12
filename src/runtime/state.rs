@@ -4,18 +4,95 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 const SELECTION_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_SELECTION_STATE_BYTES: usize = 1024 * 1024;
+const FAKE_IP_STATE_SCHEMA_VERSION: u32 = 1;
+const MAX_FAKE_IP_STATE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FAKE_IP_STATE_ENTRIES: usize = 65_536;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SelectionStateFile {
     schema_version: u32,
     #[serde(default)]
     selections: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PersistedFakeIpLease {
+    pub name: String,
+    pub address: Ipv4Addr,
+    pub expires_at_unix: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct FakeIpStateFile {
+    schema_version: u32,
+    #[serde(default)]
+    leases: Vec<PersistedFakeIpLease>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FakeIpStore {
+    pub(crate) path: PathBuf,
+    leases: Mutex<Vec<PersistedFakeIpLease>>,
+    load_warning: StdMutex<Option<String>>,
+}
+
+impl FakeIpStore {
+    pub(crate) async fn open(profile: &Path, state_root: &Path) -> Arc<Self> {
+        let path = fake_ip_state_path(profile, state_root);
+        let (leases, load_warning) = match read_fake_ip_state(&path).await {
+            Ok(leases) => (leases, None),
+            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+        };
+        Arc::new(Self {
+            path,
+            leases: Mutex::new(leases),
+            load_warning: StdMutex::new(load_warning),
+        })
+    }
+
+    #[cfg(test)]
+    async fn open_at(profile: &Path, state_root: &Path) -> Arc<Self> {
+        Self::open(profile, state_root).await
+    }
+
+    pub(crate) fn take_load_warning(&self) -> Option<String> {
+        self.load_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    pub(crate) async fn snapshot(&self) -> Vec<PersistedFakeIpLease> {
+        self.leases.lock().await.clone()
+    }
+
+    pub(crate) async fn replace(&self, leases: &[PersistedFakeIpLease]) -> Result<()> {
+        let mut state = self.leases.lock().await;
+        write_fake_ip_state(&self.path, leases)
+            .await
+            .map(|()| *state = leases.to_vec())
+    }
+
+    pub(crate) async fn clear(&self) -> Result<()> {
+        let mut state = self.leases.lock().await;
+        let result = match tokio::fs::remove_file(&self.path).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("remove {}", self.path.display())),
+        };
+        if result.is_ok() {
+            state.clear();
+        }
+        result
+    }
 }
 
 #[derive(Debug)]
@@ -91,13 +168,23 @@ impl SelectionStore {
 }
 
 fn selection_state_path(profile: &Path, state_root: &Path) -> PathBuf {
-    let identity = std::fs::canonicalize(profile).unwrap_or_else(|_| profile.to_path_buf());
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"spike-group-selection-v1\0");
-    hasher.update(identity.to_string_lossy().as_bytes());
+    let identity = profile_state_identity(profile, b"spike-group-selection-v1\0");
     state_root
         .join("selections")
-        .join(format!("{}.json", hasher.finalize().to_hex()))
+        .join(format!("{identity}.json"))
+}
+
+fn fake_ip_state_path(profile: &Path, state_root: &Path) -> PathBuf {
+    let identity = profile_state_identity(profile, b"spike-fake-ip-v1\0");
+    state_root.join("fake-ip").join(format!("{identity}.json"))
+}
+
+fn profile_state_identity(profile: &Path, namespace: &[u8]) -> String {
+    let identity = std::fs::canonicalize(profile).unwrap_or_else(|_| profile.to_path_buf());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(namespace);
+    hasher.update(identity.to_string_lossy().as_bytes());
+    hasher.finalize().to_hex().to_string()
 }
 
 async fn read_selection_state(path: &Path) -> Result<BTreeMap<String, String>> {
@@ -140,12 +227,76 @@ async fn write_selection_state(path: &Path, selections: &BTreeMap<String, String
         .context("selection state writer task failed")?
 }
 
+async fn read_fake_ip_state(path: &Path) -> Result<Vec<PersistedFakeIpLease>> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    if bytes.len() > MAX_FAKE_IP_STATE_BYTES {
+        bail!(
+            "fake-IP state {} is too large ({} bytes, max {MAX_FAKE_IP_STATE_BYTES})",
+            path.display(),
+            bytes.len()
+        );
+    }
+    let state: FakeIpStateFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse fake-IP state {}", path.display()))?;
+    if state.schema_version != FAKE_IP_STATE_SCHEMA_VERSION {
+        bail!(
+            "fake-IP state {} has unsupported schema version {}",
+            path.display(),
+            state.schema_version
+        );
+    }
+    if state.leases.len() > MAX_FAKE_IP_STATE_ENTRIES {
+        bail!(
+            "fake-IP state {} has too many leases ({}, max {MAX_FAKE_IP_STATE_ENTRIES})",
+            path.display(),
+            state.leases.len()
+        );
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    Ok(state
+        .leases
+        .into_iter()
+        .filter(|lease| lease.expires_at_unix > now)
+        .collect())
+}
+
+async fn write_fake_ip_state(path: &Path, leases: &[PersistedFakeIpLease]) -> Result<()> {
+    if leases.len() > MAX_FAKE_IP_STATE_ENTRIES {
+        bail!("fake-IP state exceeds {MAX_FAKE_IP_STATE_ENTRIES} leases");
+    }
+    let mut leases = leases.to_vec();
+    leases.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut bytes = serde_json::to_vec_pretty(&FakeIpStateFile {
+        schema_version: FAKE_IP_STATE_SCHEMA_VERSION,
+        leases,
+    })?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_FAKE_IP_STATE_BYTES {
+        bail!("fake-IP state exceeds {MAX_FAKE_IP_STATE_BYTES} bytes");
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || write_state_file_sync(&path, &bytes, "fake-IP"))
+        .await
+        .context("fake-IP state writer task failed")?
+}
+
 fn write_selection_state_sync(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_state_file_sync(path, bytes, "selection")
+}
+
+fn write_state_file_sync(path: &Path, bytes: &[u8], kind: &str) -> Result<()> {
     let parent = path
         .parent()
-        .context("selection state path has no parent directory")?;
+        .with_context(|| format!("{kind} state path has no parent directory"))?;
     crate::runtime::directories::ensure_private_directory(parent)
-        .with_context(|| format!("create selection state directory {}", parent.display()))?;
+        .with_context(|| format!("create {kind} state directory {}", parent.display()))?;
 
     let filename = path
         .file_name()
@@ -166,14 +317,14 @@ fn write_selection_state_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut file = options
             .open(&temp)
-            .with_context(|| format!("create temporary selection state {}", temp.display()))?;
+            .with_context(|| format!("create temporary {kind} state {}", temp.display()))?;
         file.write_all(bytes)
-            .with_context(|| format!("write temporary selection state {}", temp.display()))?;
+            .with_context(|| format!("write temporary {kind} state {}", temp.display()))?;
         file.sync_all()
-            .with_context(|| format!("sync temporary selection state {}", temp.display()))?;
+            .with_context(|| format!("sync temporary {kind} state {}", temp.display()))?;
         std::fs::rename(&temp, path).with_context(|| {
             format!(
-                "replace selection state {} with {}",
+                "replace {kind} state {} with {}",
                 path.display(),
                 temp.display()
             )
@@ -263,6 +414,84 @@ mod tests {
                 .contains("unsupported schema version 99")
         );
         assert!(store.take_load_warning().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ip_state_is_atomic_private_bounded_and_clearable() {
+        let root = temp_root("fake-ip-roundtrip");
+        let profile = root.join("profile.conf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
+        let expiry = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60;
+        let leases = vec![PersistedFakeIpLease {
+            name: "persisted.example".into(),
+            address: Ipv4Addr::new(198, 18, 0, 2),
+            expires_at_unix: expiry,
+        }];
+        store.replace(&leases).await.unwrap();
+
+        assert_eq!(store.snapshot().await, leases);
+        let bytes = std::fs::read(&store.path).unwrap();
+        assert!(bytes.len() <= MAX_FAKE_IP_STATE_BYTES);
+        let leftovers: Vec<_> = std::fs::read_dir(store.path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files remain: {leftovers:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&store.path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        store.clear().await.unwrap();
+        assert!(!store.path.exists());
+        assert!(store.snapshot().await.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ip_state_rejects_corruption_version_and_excess_entries() {
+        let root = temp_root("fake-ip-invalid");
+        let profile = root.join("profile.conf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
+        std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+
+        std::fs::write(&store.path, b"not-json").unwrap();
+        let corrupt = FakeIpStore::open_at(&profile, &root.join("state")).await;
+        assert!(corrupt.take_load_warning().is_some());
+        std::fs::write(&store.path, br#"{"schema_version":99,"leases":[]}"#).unwrap();
+        let incompatible = FakeIpStore::open_at(&profile, &root.join("state")).await;
+        assert!(
+            incompatible
+                .take_load_warning()
+                .unwrap()
+                .contains("unsupported schema version 99")
+        );
+        let oversized = vec![
+            PersistedFakeIpLease {
+                name: "entry.example".into(),
+                address: Ipv4Addr::new(198, 18, 0, 2),
+                expires_at_unix: u64::MAX,
+            };
+            MAX_FAKE_IP_STATE_ENTRIES + 1
+        ];
+        assert!(store.replace(&oversized).await.is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

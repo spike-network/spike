@@ -22,6 +22,7 @@ use crate::runtime::outbound::quic_session::SessionCache;
 use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::outbound::{DialOptions, ResolvedAddresses, tcp_connect_with_addresses};
 use crate::runtime::router::{RequestMeta, Router};
+use crate::runtime::state::{FakeIpStore, PersistedFakeIpLease};
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::open_policy_datagram;
 use anyhow::{Context, Result, bail};
@@ -530,6 +531,12 @@ struct FakeIpPool {
     expires: HashMap<String, Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FakeIpAllocation {
+    Existing(IpAddr),
+    New(IpAddr),
+}
+
 impl FakeIpPool {
     fn new() -> Self {
         Self::with_limits(MAX_FAKE_IP_ENTRIES, FAKE_IP_LEASE)
@@ -546,10 +553,6 @@ impl FakeIpPool {
         }
     }
 
-    fn alloc(&mut self, name: &str) -> Option<IpAddr> {
-        self.alloc_at(name, Instant::now())
-    }
-
     fn contains_name(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
     }
@@ -563,10 +566,9 @@ impl FakeIpPool {
         removed
     }
 
-    fn alloc_at(&mut self, name: &str, now: Instant) -> Option<IpAddr> {
+    fn alloc_at(&mut self, name: &str, now: Instant) -> Option<FakeIpAllocation> {
         if let Some(ip) = self.by_name.get(name) {
-            self.expires.insert(name.to_string(), now + self.lease);
-            return Some(*ip);
+            return Some(FakeIpAllocation::Existing(*ip));
         }
         if self.by_name.len() >= self.capacity {
             self.expire_all(now);
@@ -593,9 +595,51 @@ impl FakeIpPool {
             self.by_ip.insert(addr, name.to_string());
             self.by_name.insert(name.to_string(), addr);
             self.expires.insert(name.to_string(), now + self.lease);
-            return Some(addr);
+            return Some(FakeIpAllocation::New(addr));
         }
         None
+    }
+
+    fn restore(&mut self, leases: Vec<PersistedFakeIpLease>, now: Instant, now_unix: u64) {
+        for lease in leases.into_iter().take(self.capacity) {
+            if lease.expires_at_unix <= now_unix
+                || lease.name.is_empty()
+                || lease.name.chars().any(char::is_control)
+            {
+                continue;
+            }
+            let address = IpAddr::V4(lease.address);
+            let raw = u32::from(lease.address);
+            if !(FAKE_IP_RANGE_START..=FAKE_IP_RANGE_END).contains(&raw)
+                || raw & 0xff <= 1
+                || self.by_name.contains_key(&lease.name)
+                || self.by_ip.contains_key(&address)
+            {
+                continue;
+            }
+            let remaining = Duration::from_secs(lease.expires_at_unix - now_unix);
+            self.by_ip.insert(address, lease.name.clone());
+            self.by_name.insert(lease.name.clone(), address);
+            self.expires.insert(lease.name, now + remaining);
+        }
+    }
+
+    fn persisted_leases(&mut self, now: Instant, now_unix: u64) -> Vec<PersistedFakeIpLease> {
+        self.expire_all(now);
+        self.by_name
+            .iter()
+            .filter_map(|(name, address)| {
+                let IpAddr::V4(address) = address else {
+                    return None;
+                };
+                let remaining = self.expires.get(name)?.checked_duration_since(now)?;
+                Some(PersistedFakeIpLease {
+                    name: name.clone(),
+                    address: *address,
+                    expires_at_unix: now_unix.saturating_add(remaining.as_secs()),
+                })
+            })
+            .collect()
     }
 
     fn expire_all(&mut self, now: Instant) {
@@ -740,6 +784,7 @@ pub struct DnsResolver {
     refresh_successes_total: AtomicU64,
     refresh_failures_total: AtomicU64,
     fake: RwLock<FakeIpPool>,
+    fake_store: Option<Arc<FakeIpStore>>,
     /// In-flight upstream resolutions keyed by name, for singleflight.
     inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightEntry>>>,
     /// Monotonic ids handed to singleflight flights for entry comparison.
@@ -793,19 +838,53 @@ impl DnsResolver {
         )
     }
 
+    pub(crate) async fn new_persistent_with_outbound(
+        cfg: DnsConfig,
+        router: Arc<Router>,
+        engine: Arc<PolicyEngine>,
+        geoip: Arc<GeoDb>,
+        fake_store: Arc<FakeIpStore>,
+    ) -> Arc<Self> {
+        Self::new_inner_persistent(
+            cfg,
+            Some(EncryptedDnsOutbound {
+                router,
+                engine,
+                geoip,
+            }),
+            fake_store,
+        )
+        .await
+    }
+
     fn new_inner(cfg: DnsConfig, outbound: Option<EncryptedDnsOutbound>) -> Arc<Self> {
+        Self::new_inner_with_fake_store(cfg, outbound, None)
+    }
+
+    async fn new_inner_persistent(
+        cfg: DnsConfig,
+        outbound: Option<EncryptedDnsOutbound>,
+        fake_store: Arc<FakeIpStore>,
+    ) -> Arc<Self> {
+        if let Some(error) = fake_store.take_load_warning() {
+            warn!(error = %error, "fake-IP state ignored; starting with an empty pool");
+        }
+        let leases = fake_store.snapshot().await;
+        let resolver = Self::new_inner_with_fake_store(cfg, outbound, Some(fake_store));
+        resolver
+            .fake
+            .write()
+            .await
+            .restore(leases, Instant::now(), unix_time_seconds());
+        resolver
+    }
+
+    fn new_inner_with_fake_store(
+        cfg: DnsConfig,
+        outbound: Option<EncryptedDnsOutbound>,
+        fake_store: Option<Arc<FakeIpStore>>,
+    ) -> Arc<Self> {
         crate::runtime::ensure_rustls_provider();
-        let mut builder = reqwest::Client::builder()
-            .timeout(QUERY_TIMEOUT)
-            .pool_max_idle_per_host(4);
-        // Preconfigure rustls with bundled webpki roots: reqwest's default
-        // rustls path loads the system CA store and fails where it does not
-        // exist (slim container images).
-        builder = match cached_tls_config(cfg.skip_cert_verify, true) {
-            Ok(tls) => builder.use_preconfigured_tls((*tls).clone()),
-            Err(_) => builder.use_rustls_tls(),
-        };
-        let http = builder.build().expect("DoH HTTP client must build");
         if cfg.follow_outbound {
             info!("dns: encrypted DNS follows outbound rules and policy selection");
         }
@@ -820,6 +899,17 @@ impl DnsResolver {
                 "dns: dedicated DNS was explicitly configured but no supported upstream is usable; target queries will fail closed"
             );
         }
+        let mut builder = reqwest::Client::builder()
+            .timeout(QUERY_TIMEOUT)
+            .pool_max_idle_per_host(4);
+        // Preconfigure rustls with bundled webpki roots: reqwest's default
+        // rustls path loads the system CA store and fails where it does not
+        // exist (slim container images).
+        builder = match cached_tls_config(cfg.skip_cert_verify, true) {
+            Ok(tls) => builder.use_preconfigured_tls((*tls).clone()),
+            Err(_) => builder.use_rustls_tls(),
+        };
+        let http = builder.build().expect("DoH HTTP client must build");
         Arc::new_cyclic(|weak_self| Self {
             weak_self: weak_self.clone(),
             cfg,
@@ -830,6 +920,7 @@ impl DnsResolver {
             refresh_successes_total: AtomicU64::new(0),
             refresh_failures_total: AtomicU64::new(0),
             fake: RwLock::new(FakeIpPool::new()),
+            fake_store,
             inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             flight_ids: AtomicU64::new(0),
             http,
@@ -1012,11 +1103,9 @@ impl DnsResolver {
         if qtype != 1 {
             return self.resolve_inner(&host_l, false).await;
         }
-        let mut pool = self.fake.write().await;
-        match pool.alloc(&host_l) {
+        match self.allocate_fake_ip(&host_l).await {
             Some(fake) => vec![fake],
             None => {
-                drop(pool);
                 debug!(host = %host_l, "fake-IP pool is full; returning real addresses");
                 let mut real = self.resolve_inner(&host_l, false).await;
                 real.retain(IpAddr::is_ipv4);
@@ -1051,9 +1140,8 @@ impl DnsResolver {
             }
 
             let started = Instant::now();
-            let mut fake = self.fake.write().await;
-            let existed = fake.contains_name(&name);
-            if let Some(address) = fake.alloc(&name) {
+            let existed = self.fake.read().await.contains_name(&name);
+            if let Some(address) = self.allocate_fake_ip(&name).await {
                 return Ok(DnsQueryDiagnostic {
                     name,
                     source: "fake-ip".into(),
@@ -1072,7 +1160,6 @@ impl DnsResolver {
                     }],
                 });
             }
-            drop(fake);
 
             let mut resolution = self.resolve_real_with_trace(&name, true).await;
             resolution.ips.retain(IpAddr::is_ipv4);
@@ -1122,6 +1209,30 @@ impl DnsResolver {
         })
     }
 
+    async fn allocate_fake_ip(&self, name: &str) -> Option<IpAddr> {
+        let (address, newly_allocated, leases) = {
+            let mut pool = self.fake.write().await;
+            let allocation = pool.alloc_at(name, Instant::now())?;
+            let (address, newly_allocated) = match allocation {
+                FakeIpAllocation::Existing(address) => (address, false),
+                FakeIpAllocation::New(address) => (address, true),
+            };
+            let leases = if newly_allocated && self.fake_store.is_some() {
+                pool.persisted_leases(Instant::now(), unix_time_seconds())
+            } else {
+                Vec::new()
+            };
+            (address, newly_allocated, leases)
+        };
+        if newly_allocated
+            && let Some(store) = &self.fake_store
+            && let Err(error) = store.replace(&leases).await
+        {
+            warn!(error = %error, "persist fake-IP state failed; keeping in-memory mapping");
+        }
+        Some(address)
+    }
+
     pub(crate) async fn flush(&self) -> DnsFlushResult {
         let cache_entries_removed = {
             let mut cache = self.cache.write().await;
@@ -1131,6 +1242,11 @@ impl DnsResolver {
             removed
         };
         let fake_ip_entries_removed = self.fake.write().await.clear();
+        if let Some(store) = &self.fake_store
+            && let Err(error) = store.clear().await
+        {
+            warn!(error = %error, "clear persisted fake-IP state failed");
+        }
         DnsFlushResult {
             cache_entries_removed,
             fake_ip_entries_removed,
@@ -3810,6 +3926,13 @@ fn normalize_name(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn unix_time_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs()
+}
+
 fn validate_query_name(name: &str) -> Result<String> {
     let name = normalize_name(name);
     if name.is_empty() {
@@ -6204,7 +6327,16 @@ mod tests {
         let first_again = pool.alloc_at("one.example", now).unwrap();
         let second = pool.alloc_at("two.example", now).unwrap();
 
-        assert_eq!(first, first_again);
+        assert!(matches!(first, FakeIpAllocation::New(_)));
+        assert!(matches!(first_again, FakeIpAllocation::Existing(_)));
+        assert_eq!(
+            match first {
+                FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+            },
+            match first_again {
+                FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+            }
+        );
         assert_ne!(first, second);
         assert!(pool.alloc_at("three.example", now).is_none());
         assert_eq!(pool.by_name.len(), 2);
@@ -6212,6 +6344,12 @@ mod tests {
         let later = now + lease + Duration::from_secs(1);
         let third = pool.alloc_at("three.example", later).unwrap();
         assert_eq!(pool.by_name.len(), 1);
+        let third = match third {
+            FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+        };
+        let first = match first {
+            FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+        };
         assert_eq!(pool.lookup_domain(third, later).unwrap(), "three.example");
         assert!(pool.lookup_domain(first, later).is_none());
     }
@@ -6361,6 +6499,77 @@ mod tests {
         assert_eq!(real, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 41))]);
         assert_eq!(queries.load(Ordering::Relaxed), 1);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ip_mapping_survives_resolver_restart_and_flush_removes_state() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-fake-ip-resolver-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let profile = root.join("profile.conf");
+        let state_root = root.join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let store = FakeIpStore::open(&profile, &state_root).await;
+        let config = DnsConfig {
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        };
+        let first =
+            DnsResolver::new_inner_persistent(config.clone(), None, Arc::clone(&store)).await;
+        let allocated = first.resolve_for_client("persisted.example", 1).await;
+        assert_eq!(allocated.len(), 1);
+        drop(first);
+
+        let restored = DnsResolver::new_inner_persistent(config, None, Arc::clone(&store)).await;
+        assert_eq!(
+            restored.resolve_for_client("persisted.example", 1).await,
+            allocated
+        );
+        assert_eq!(
+            restored.fake_ip_domain(allocated[0]).await.as_deref(),
+            Some("persisted.example")
+        );
+        assert_eq!(restored.flush().await.fake_ip_entries_removed, 1);
+        assert!(store.snapshot().await.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_fake_ip_state_is_discarded_safely() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-fake-ip-corrupt-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let profile = root.join("profile.conf");
+        let state_root = root.join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let store = FakeIpStore::open(&profile, &state_root).await;
+        std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+        std::fs::write(&store.path, b"corrupt").unwrap();
+        let store = FakeIpStore::open(&profile, &state_root).await;
+
+        let resolver = DnsResolver::new_inner_persistent(
+            DnsConfig {
+                read_etc_hosts: false,
+                fake_ip_enabled: true,
+                ..Default::default()
+            },
+            None,
+            store,
+        )
+        .await;
+        assert_eq!(resolver.metrics().await.fake_ip_entries, 0);
+        assert_eq!(
+            resolver.resolve_for_client("fresh.example", 1).await.len(),
+            1
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
