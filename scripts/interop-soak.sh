@@ -83,7 +83,8 @@ readonly cases=(
     "snell-v1-v5|snell|interop-snell|interop_snell|snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate"
     "snell-v6|snell|interop-snell|interop_snell_v6|snell_v6_three_modes_interoperate"
     "h2-connect|h2-connect|interop-h2-connect|interop_h2_connect|h2_connect_tls_auth_headers_pool_and_limits_interoperate"
-    "trust-tunnel|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_auth_headers_and_session_reuse_interoperate"
+    "trust-tunnel-h2|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_auth_headers_and_session_reuse_interoperate"
+    "trust-tunnel-h3|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_http3_interoperates_with_official_endpoint"
     "masque|masque|interop-masque|interop_masque|masque_connect_udp_interoperates_with_quic_go"
     "trojan|trojan|interop-trojan|interop_trojan|trojan_tls_udp_websocket_auth_and_certificate_interoperate"
     "vmess|vmess|interop-vmess|interop_vmess|vmess_tcp_websocket_and_udp_interoperate"
@@ -119,6 +120,27 @@ prepare_masque_reference() {
     mkdir -p "${tool_dir}"
     GOBIN="${tool_dir}" go install github.com/quic-go/masque-go/cmd/proxy@v0.4.0
     export SPIKE_INTEROP_MASQUE_PROXY="${tool_dir}/proxy"
+}
+
+prepare_trust_tunnel_reference() {
+    if [[ -n "${SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT:-}" ]]; then
+        return
+    fi
+    if [[ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]]; then
+        printf 'set SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT outside Linux-x86_64\n' >&2
+        exit 2
+    fi
+    local tool_dir="${log_root}/tools/trusttunnel-v1.0.33-linux-x86_64"
+    local archive="${tool_dir}.tar.gz"
+    mkdir -p "${tool_dir}"
+    curl --fail --location --retry 3 \
+        https://github.com/TrustTunnel/TrustTunnel/releases/download/v1.0.33/trusttunnel-v1.0.33-linux-x86_64.tar.gz \
+        --output "${archive}"
+    printf '%s  %s\n' \
+        48802662bc745aed60207c6ed6465d9fed428b1e53532045689d89bcad19bdd9 \
+        "${archive}" | sha256sum --check --strict
+    tar --extract --gzip --file "${archive}" --directory "${tool_dir}" --strip-components=1
+    export SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT="${tool_dir}/trusttunnel_endpoint"
 }
 
 cleanup_case() {
@@ -177,6 +199,9 @@ failure_count=0
 
 if selected "masque" "masque"; then
     prepare_masque_reference
+fi
+if selected "trust-tunnel-h3" "trust-tunnel"; then
+    prepare_trust_tunnel_reference
 fi
 
 while true; do
