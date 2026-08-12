@@ -1371,7 +1371,10 @@ fn proxy_parameter_classification(
                     CapabilityStatus::Unsupported,
                     "classic SIP003 plugins carry TCP only",
                 )
-            } else if matches!(proxy_type, "socks5" | "socks5-tls" | "ss" | "external") {
+            } else if matches!(
+                proxy_type,
+                "socks5" | "socks5-tls" | "ss" | "external" | "h2-connect"
+            ) {
                 classified(
                     CapabilityStatus::Active,
                     "flag enables this proxy dialer's datagram relay path",
@@ -2244,6 +2247,7 @@ enabled = true
             "[Proxy]\n\
              Tls = https, proxy.example, 443, sni=proxy.example, skip-cert-verify=true, skip-server-cert-verify=true, server-cert-fingerprint-sha256=0000000000000000000000000000000000000000000000000000000000000000, server-cert-verify-name=origin.example, alpn=h2\n\
              Socks = socks5, proxy.example, 1080, udp-relay=true\n\
+             H2Udp = h2-connect, proxy.example, 443, udp-relay=true\n\
              SocksTls = socks5-tls, proxy.example, 1081, skip-server-cert-verify=true\n\
              Ss = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, udp-relay=true, udp-port=8389\n\
              SsNoUdp = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, udp-port=8389\n\
@@ -2284,7 +2288,7 @@ enabled = true
                 CapabilityStatus::Active,
             );
         }
-        for subject in ["Socks", "Ss"] {
+        for subject in ["Socks", "Ss", "H2Udp"] {
             assert_subject_finding_status(
                 &findings,
                 CapabilityCategory::ProxyParameter,

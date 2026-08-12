@@ -123,8 +123,8 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         name: "h2-connect",
         layout: ProxyLayout::ServerPort,
         required_params: &[],
-        optional_params: &["headers", "max-streams"],
-        supports_udp_flag: false,
+        optional_params: &["headers", "max-streams", "udp-relay"],
+        supports_udp_flag: true,
     },
     ProxyTypeSchema {
         name: "socks5",
@@ -703,6 +703,33 @@ fn validate_one_proxy(
         }
     }
 
+    if schema.name == "h2-connect" {
+        let enabled = |parameter: &str| {
+            parsed
+                .params
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(parameter))
+                .is_some_and(|(_, value)| {
+                    matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "true" | "yes" | "on" | "1"
+                    )
+                })
+        };
+        if enabled("udp-relay")
+            && parsed.params.keys().any(|key| {
+                matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "shadow-tls-password" | "shadow-tls-sni" | "shadow-tls-version"
+                )
+            })
+        {
+            diags.push(err(format!(
+                "proxy `{name}` (h2-connect): `udp-relay` cannot be combined with ShadowTLS"
+            )));
+        }
+    }
+
     if schema.name == "external" {
         for scalar in ["exec", "local-port", "udp-relay"] {
             if parsed
@@ -1205,6 +1232,30 @@ Both = hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-s
             }),
             "expected mixed-obfuscation diagnostic: {diags:?}"
         );
+    }
+
+    #[test]
+    fn validate_h2_connect_udp_relay_rejects_shadow_tls() {
+        let profile = parse_str(
+            "[Proxy]\n\
+Plain = h2-connect, proxy.example.test, 443, udp-relay=true\n\
+Wrapped = h2-connect, proxy.example.test, 443, udp-relay=true, shadow-tls-password=mock-secret, shadow-tls-sni=cover.example.test\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let diagnostics = validate_proxies(&profile, false, true);
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("Plain")),
+            "plain h2 CONNECT-UDP should remain valid: {diagnostics:?}"
+        );
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.message.contains("Wrapped")
+                && diagnostic
+                    .message
+                    .contains("cannot be combined with ShadowTLS")
+        }));
     }
 
     #[test]

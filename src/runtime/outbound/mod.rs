@@ -492,6 +492,8 @@ pub enum Outbound {
         server_cert_verify_name: Option<String>,
         headers: Option<String>,
         max_streams: usize,
+        /// Enable RFC 9298 CONNECT-UDP over the HTTP/2 session.
+        udp_relay: bool,
         trust_tunnel: bool,
     },
     Vmess {
@@ -590,7 +592,8 @@ impl Outbound {
     pub fn udp_capable(&self) -> bool {
         match self {
             Self::Direct => true,
-            Self::Reject | Self::Http { .. } | Self::H2Connect { .. } | Self::Ssh(_) => false,
+            Self::Reject | Self::Http { .. } | Self::Ssh(_) => false,
+            Self::H2Connect { udp_relay, .. } => *udp_relay,
             Self::WireGuard(_) | Self::Tailscale(_) => true,
             Self::External(config) => config.udp_relay(),
             Self::Socks5 { udp_relay, .. } => *udp_relay,
@@ -1046,6 +1049,7 @@ pub async fn dial_with_transport(
             server_cert_verify_name,
             headers,
             max_streams,
+            udp_relay: _,
             trust_tunnel,
         } => {
             let cfg = crate::runtime::outbound::h2_connect::H2ConnectConfig {
@@ -1873,6 +1877,7 @@ mod parse_tests {
                 server_cert_verify_name: None,
                 headers: None,
                 max_streams: 3,
+                udp_relay: false,
                 trust_tunnel: false,
             },
         ];

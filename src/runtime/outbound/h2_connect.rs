@@ -9,8 +9,10 @@
 use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
-use http::{Method, Request};
+use bytes::{Buf, Bytes, BytesMut};
+use http::{Method, Request, Version};
 use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
@@ -20,6 +22,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::debug;
 
 const DEFAULT_MAX_STREAMS: usize = 3;
+const MAX_UDP_PAYLOAD: usize = 65_535;
+const MAX_CAPSULE_VALUE: usize = MAX_UDP_PAYLOAD + 1;
 
 #[derive(Debug, Clone)]
 pub struct H2ConnectConfig {
@@ -38,6 +42,90 @@ pub struct H2ConnectConfig {
     pub max_streams: usize,
     /// When true, apply Trust Tunnel style auth headers.
     pub trust_tunnel: bool,
+}
+
+pub struct H2ConnectUdp {
+    send: H2ConnectUdpSend,
+    recv: H2ConnectUdpRecv,
+}
+
+pub struct H2ConnectUdpSend {
+    send: Option<h2::SendStream<Bytes>>,
+    _reservation: Arc<H2StreamReservation>,
+}
+
+pub struct H2ConnectUdpRecv {
+    recv: h2::RecvStream,
+    buffer: BytesMut,
+    _reservation: Arc<H2StreamReservation>,
+}
+
+impl H2ConnectUdp {
+    pub fn split(self) -> (H2ConnectUdpSend, H2ConnectUdpRecv) {
+        (self.send, self.recv)
+    }
+}
+
+impl H2ConnectUdpSend {
+    pub async fn send_datagram(&mut self, payload: &[u8]) -> Result<()> {
+        let Some(send) = self.send.as_mut() else {
+            bail!("h2 CONNECT-UDP request body is closed");
+        };
+        let mut capsule = encode_datagram_capsule(payload)?;
+        while !capsule.is_empty() {
+            send.reserve_capacity(capsule.len());
+            let capacity = poll_fn(|cx| send.poll_capacity(cx))
+                .await
+                .context("h2 CONNECT-UDP request body closed")?
+                .context("h2 CONNECT-UDP flow control")?;
+            let chunk = capsule.split_to(capacity.min(capsule.len()));
+            send.send_data(chunk, false)
+                .context("write h2 CONNECT-UDP capsule")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for H2ConnectUdpSend {
+    fn drop(&mut self) {
+        if let Some(mut send) = self.send.take() {
+            let _ = send.send_data(Bytes::new(), true);
+        }
+    }
+}
+
+impl H2ConnectUdpRecv {
+    pub async fn recv_datagram(&mut self) -> Result<Vec<u8>> {
+        loop {
+            while let Some((capsule_type, value)) = decode_capsule(&mut self.buffer)? {
+                if capsule_type != 0 {
+                    continue;
+                }
+                let Some((context_id, context_len)) = decode_quic_varint(&value)? else {
+                    bail!("truncated h2 CONNECT-UDP context ID");
+                };
+                if context_id != 0 {
+                    continue;
+                }
+                return Ok(value[context_len..].to_vec());
+            }
+
+            let data = self
+                .recv
+                .data()
+                .await
+                .context("h2 CONNECT-UDP response body closed")?
+                .context("read h2 CONNECT-UDP response body")?;
+            self.recv
+                .flow_control()
+                .release_capacity(data.len())
+                .context("release h2 CONNECT-UDP receive capacity")?;
+            self.buffer.extend_from_slice(&data);
+            if self.buffer.len() > MAX_CAPSULE_VALUE + 16 {
+                bail!("h2 CONNECT-UDP capsule exceeds the supported UDP payload limit");
+            }
+        }
+    }
 }
 
 /// Dial via HTTP/2 CONNECT.
@@ -81,6 +169,46 @@ pub async fn dial_h2_connect_over(
         .context("reserve h2 stream capacity")?;
     session
         .open_tunnel(target_host, target_port, reservation)
+        .await
+}
+
+/// Open an RFC 9298 CONNECT-UDP tunnel over a pooled HTTP/2 session.
+pub async fn dial_h2_connect_udp(
+    cfg: &H2ConnectConfig,
+    target_host: &str,
+    target_port: u16,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<H2ConnectUdp> {
+    let (session, reservation) = get_or_create_session(cfg, opts).await?;
+    match session
+        .open_udp_tunnel(target_host, target_port, reservation)
+        .await
+    {
+        Ok(tunnel) => Ok(tunnel),
+        Err(error) if !session.alive() => {
+            let (replacement, reservation) = get_or_create_session(cfg, opts).await?;
+            replacement
+                .open_udp_tunnel(target_host, target_port, reservation)
+                .await
+                .with_context(|| format!("h2 session replacement after: {error:#}"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Open CONNECT-UDP over a stream which already reaches the HTTP/2 proxy.
+pub async fn dial_h2_connect_udp_over(
+    cfg: &H2ConnectConfig,
+    stream: AnyStream,
+    target_host: &str,
+    target_port: u16,
+) -> Result<H2ConnectUdp> {
+    let session = H2Session::connect_over(cfg, stream).await?;
+    let reservation = session
+        .try_reserve(cfg.max_streams.max(1))
+        .context("reserve h2 CONNECT-UDP stream capacity")?;
+    session
+        .open_udp_tunnel(target_host, target_port, reservation)
         .await
 }
 
@@ -201,6 +329,7 @@ struct H2Session {
     _driver: tokio::task::JoinHandle<()>,
     active: Arc<std::sync::atomic::AtomicUsize>,
     dead: Arc<std::sync::atomic::AtomicBool>,
+    proxy_authority: String,
     cfg_headers: Vec<ProxyHeader>,
     username: Option<String>,
     password: Option<String>,
@@ -237,7 +366,14 @@ impl H2Session {
         .await
         .context("h2-connect TLS")?;
 
-        let (sender, conn) = h2::client::handshake(tls).await.context("h2 handshake")?;
+        Self::from_h2_io(cfg, tls).await
+    }
+
+    async fn from_h2_io<T>(cfg: &H2ConnectConfig, io: T) -> Result<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (sender, conn) = h2::client::handshake(io).await.context("h2 handshake")?;
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let driver_dead = Arc::clone(&dead);
         let driver = tokio::spawn(async move {
@@ -253,6 +389,7 @@ impl H2Session {
             _driver: driver,
             active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             dead,
+            proxy_authority: endpoint_authority(&cfg.server, cfg.port),
             cfg_headers: proxy_headers::parse_and_expand(cfg.headers.as_deref())?,
             username: cfg.username.clone(),
             password: cfg.password.clone(),
@@ -361,6 +498,220 @@ impl H2Session {
             _reservation: reservation,
         }))
     }
+
+    async fn open_udp_tunnel(
+        &self,
+        host: &str,
+        port: u16,
+        reservation: H2StreamReservation,
+    ) -> Result<H2ConnectUdp> {
+        let sender = self.sender.lock().await.clone();
+        let mut sender = sender
+            .ready()
+            .await
+            .context("wait for h2 CONNECT-UDP stream capacity")?;
+        wait_for_extended_connect(&sender, self.dead.as_ref()).await?;
+
+        let target = encode_uri_path_segment(host);
+        let uri = format!(
+            "https://{}/.well-known/masque/udp/{target}/{port}/",
+            self.proxy_authority
+        );
+        let mut request = Request::builder()
+            .method(Method::CONNECT)
+            .version(Version::HTTP_2)
+            .uri(uri)
+            .header("capsule-protocol", "?1")
+            .body(())
+            .context("build h2 CONNECT-UDP request")?;
+        request
+            .extensions_mut()
+            .insert(h2::ext::Protocol::from_static("connect-udp"));
+        self.apply_request_headers(&mut request)?;
+
+        let (response, send) = match sender.send_request(request, false) {
+            Ok(request) => request,
+            Err(error) => {
+                self.mark_dead();
+                return Err(error).context("h2 send CONNECT-UDP");
+            }
+        };
+        *self.sender.lock().await = sender;
+        let response = match response.await {
+            Ok(response) => response,
+            Err(error) => {
+                self.mark_dead();
+                return Err(error).context("h2 CONNECT-UDP response");
+            }
+        };
+        if !response.status().is_success() {
+            bail!("h2 CONNECT-UDP failed: {}", response.status());
+        }
+        if response
+            .headers()
+            .get("capsule-protocol")
+            .and_then(|value| value.to_str().ok())
+            .is_none_or(|value| value.trim() != "?1")
+        {
+            bail!("h2 CONNECT-UDP response did not enable the Capsule Protocol");
+        }
+        let reservation = Arc::new(reservation);
+        Ok(H2ConnectUdp {
+            send: H2ConnectUdpSend {
+                send: Some(send),
+                _reservation: Arc::clone(&reservation),
+            },
+            recv: H2ConnectUdpRecv {
+                recv: response.into_body(),
+                buffer: BytesMut::new(),
+                _reservation: reservation,
+            },
+        })
+    }
+
+    fn apply_request_headers(&self, request: &mut Request<()>) -> Result<()> {
+        if (self.trust_tunnel || self.username.is_some())
+            && let (Some(username), password) = (
+                self.username.as_deref(),
+                self.password.as_deref().unwrap_or(""),
+            )
+        {
+            let token = base64_basic(&format!("{username}:{password}"));
+            request.headers_mut().insert(
+                http::header::PROXY_AUTHORIZATION,
+                http::header::HeaderValue::from_str(&format!("Basic {token}"))?,
+            );
+        }
+        if self.trust_tunnel {
+            request.headers_mut().insert(
+                http::header::USER_AGENT,
+                http::header::HeaderValue::from_static("spike trust-tunnel"),
+            );
+        }
+        for header in &self.cfg_headers {
+            let name = http::header::HeaderName::from_bytes(header.name.as_bytes())
+                .context("invalid configured h2 header name")?;
+            let value = http::header::HeaderValue::from_str(&header.value)
+                .context("invalid configured h2 header value")?;
+            request.headers_mut().insert(name, value);
+        }
+        Ok(())
+    }
+}
+
+async fn wait_for_extended_connect(
+    sender: &h2::client::SendRequest<Bytes>,
+    dead: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let advertised = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if sender.is_extended_connect_protocol_enabled() {
+                return true;
+            }
+            if dead.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if !advertised {
+        bail!("h2 proxy did not advertise extended CONNECT support");
+    }
+    Ok(())
+}
+
+fn endpoint_authority(host: &str, port: u16) -> String {
+    if host.starts_with('[') && host.ends_with(']') {
+        format!("{host}:{port}")
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn encode_uri_path_segment(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn encode_datagram_capsule(payload: &[u8]) -> Result<Bytes> {
+    if payload.len() > MAX_UDP_PAYLOAD {
+        bail!(
+            "h2 CONNECT-UDP payload is too large: {} bytes",
+            payload.len()
+        );
+    }
+    let mut encoded = Vec::with_capacity(payload.len() + 9);
+    encode_quic_varint(0, &mut encoded)?;
+    encode_quic_varint((payload.len() + 1) as u64, &mut encoded)?;
+    encode_quic_varint(0, &mut encoded)?;
+    encoded.extend_from_slice(payload);
+    Ok(Bytes::from(encoded))
+}
+
+fn decode_capsule(buffer: &mut BytesMut) -> Result<Option<(u64, Bytes)>> {
+    let Some((capsule_type, type_len)) = decode_quic_varint(buffer)? else {
+        return Ok(None);
+    };
+    let Some((value_len, length_len)) = decode_quic_varint(&buffer[type_len..])? else {
+        return Ok(None);
+    };
+    let value_len = usize::try_from(value_len).context("h2 capsule length does not fit usize")?;
+    if value_len > MAX_CAPSULE_VALUE {
+        bail!("h2 CONNECT-UDP capsule value is too large: {value_len} bytes");
+    }
+    let header_len = type_len + length_len;
+    let total_len = header_len
+        .checked_add(value_len)
+        .context("h2 capsule length overflow")?;
+    if buffer.len() < total_len {
+        return Ok(None);
+    }
+    buffer.advance(header_len);
+    Ok(Some((capsule_type, buffer.split_to(value_len).freeze())))
+}
+
+fn encode_quic_varint(value: u64, output: &mut Vec<u8>) -> Result<()> {
+    match value {
+        0..=63 => output.push(value as u8),
+        64..=16_383 => {
+            output.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+        }
+        16_384..=1_073_741_823 => {
+            output.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+        }
+        1_073_741_824..=4_611_686_018_427_387_903 => {
+            output.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
+        }
+        _ => bail!("QUIC variable integer is too large: {value}"),
+    }
+    Ok(())
+}
+
+fn decode_quic_varint(input: &[u8]) -> Result<Option<(u64, usize)>> {
+    let Some(first) = input.first().copied() else {
+        return Ok(None);
+    };
+    let length = 1usize << (first >> 6);
+    if input.len() < length {
+        return Ok(None);
+    }
+    let mut value = u64::from(first & 0x3f);
+    for byte in &input[1..length] {
+        value = (value << 8) | u64::from(*byte);
+    }
+    Ok(Some((value, length)))
 }
 
 fn base64_basic(s: &str) -> String {
@@ -507,4 +858,160 @@ pub fn parse_max_streams(s: Option<&str>) -> usize {
     s.and_then(|x| x.parse().ok())
         .unwrap_or(DEFAULT_MAX_STREAMS)
         .max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{Response, StatusCode};
+
+    #[test]
+    fn capsule_decoder_handles_fragmented_and_coalesced_datagrams() {
+        let first = encode_datagram_capsule(b"first").unwrap();
+        let second = encode_datagram_capsule(b"second").unwrap();
+        let mut buffer = BytesMut::new();
+
+        buffer.extend_from_slice(&first[..1]);
+        assert!(decode_capsule(&mut buffer).unwrap().is_none());
+        buffer.extend_from_slice(&first[1..]);
+        buffer.extend_from_slice(&second);
+
+        let (capsule_type, value) = decode_capsule(&mut buffer).unwrap().unwrap();
+        assert_eq!(capsule_type, 0);
+        assert_eq!(&value[..], b"\0first");
+        let (capsule_type, value) = decode_capsule(&mut buffer).unwrap().unwrap();
+        assert_eq!(capsule_type, 0);
+        assert_eq!(&value[..], b"\0second");
+        assert!(decode_capsule(&mut buffer).unwrap().is_none());
+    }
+
+    #[test]
+    fn capsule_decoder_skips_unknown_capsule_types() {
+        let mut encoded = Vec::new();
+        encode_quic_varint(0x2a, &mut encoded).unwrap();
+        encode_quic_varint(3, &mut encoded).unwrap();
+        encoded.extend_from_slice(b"ext");
+        let mut buffer = BytesMut::from(encoded.as_slice());
+        let (capsule_type, value) = decode_capsule(&mut buffer).unwrap().unwrap();
+        assert_eq!(capsule_type, 0x2a);
+        assert_eq!(&value[..], b"ext");
+    }
+
+    #[test]
+    fn uri_components_encode_ipv6_and_path_delimiters() {
+        assert_eq!(endpoint_authority("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(
+            endpoint_authority("[2001:db8::1]", 443),
+            "[2001:db8::1]:443"
+        );
+        assert_eq!(encode_uri_path_segment("2001:db8::2"), "2001%3Adb8%3A%3A2");
+        assert_eq!(
+            encode_uri_path_segment("target/name.example.test"),
+            "target%2Fname.example.test"
+        );
+    }
+
+    #[test]
+    fn quic_varint_round_trips_each_width() {
+        for value in [0, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824] {
+            let mut encoded = Vec::new();
+            encode_quic_varint(value, &mut encoded).unwrap();
+            assert_eq!(
+                decode_quic_varint(&encoded).unwrap(),
+                Some((value, encoded.len()))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn extended_connect_uses_masque_path_and_capsule_protocol() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (stop_server, wait_for_client) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut builder = h2::server::Builder::new();
+            builder.enable_connect_protocol();
+            let mut connection = builder.handshake(server_io).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            let handler = tokio::spawn(async move {
+                assert_eq!(request.method(), Method::CONNECT);
+                assert_eq!(
+                    request
+                        .extensions()
+                        .get::<h2::ext::Protocol>()
+                        .unwrap()
+                        .as_str(),
+                    "connect-udp"
+                );
+                assert_eq!(request.uri().scheme_str(), Some("https"));
+                assert_eq!(
+                    request.uri().authority().unwrap().as_str(),
+                    "proxy.example.test:443"
+                );
+                assert_eq!(
+                    request.uri().path(),
+                    "/.well-known/masque/udp/target.example.test/53/"
+                );
+                assert_eq!(request.headers()["capsule-protocol"], "?1");
+                assert_eq!(
+                    request.headers()["proxy-authorization"],
+                    "Basic bW9jay11c2VyOm1vY2stcGFzcw=="
+                );
+                assert_eq!(request.headers()["x-spike-test"], "enabled");
+
+                let mut response = Response::builder()
+                    .status(StatusCode::OK)
+                    .header("capsule-protocol", "?1")
+                    .body(())
+                    .unwrap();
+                response.version_mut().clone_from(&Version::HTTP_2);
+                let mut send = respond.send_response(response, false).unwrap();
+                let mut body = request.into_body();
+                let mut request_body = BytesMut::new();
+                while request_body.len() < 12 {
+                    let data = body.data().await.unwrap().unwrap();
+                    body.flow_control().release_capacity(data.len()).unwrap();
+                    request_body.extend_from_slice(&data);
+                }
+                send.send_data(request_body.split_to(1).freeze(), false)
+                    .unwrap();
+                send.send_data(request_body.freeze(), true).unwrap();
+            });
+
+            tokio::select! {
+                _ = wait_for_client => {}
+                request = connection.accept() => {
+                    panic!("unexpected second h2 request: {request:?}");
+                }
+            }
+            handler.await.unwrap();
+        });
+
+        let config = H2ConnectConfig {
+            server: "proxy.example.test".into(),
+            port: 443,
+            username: Some("mock-user".into()),
+            password: Some("mock-pass".into()),
+            sni: None,
+            skip_cert_verify: false,
+            server_cert_fingerprint_sha256: None,
+            alpn: vec!["h2".into()],
+            client_identity: None,
+            server_cert_verify_name: None,
+            headers: Some("X-Spike-Test:enabled".into()),
+            max_streams: 3,
+            trust_tunnel: false,
+        };
+        let session = H2Session::from_h2_io(&config, client_io).await.unwrap();
+        let reservation = session.try_reserve(3).unwrap();
+        let tunnel = session
+            .open_udp_tunnel("target.example.test", 53, reservation)
+            .await
+            .unwrap();
+        let (mut writer, mut reader) = tunnel.split();
+        writer.send_datagram(b"dns-query").await.unwrap();
+        drop(writer);
+        assert_eq!(reader.recv_datagram().await.unwrap(), b"dns-query");
+        stop_server.send(()).unwrap();
+        server.await.unwrap();
+    }
 }

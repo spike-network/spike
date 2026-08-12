@@ -1017,6 +1017,17 @@ fn leaf_from_proxy_body_with_keystore(
     };
     let outbound = outbound_from_parsed(&p, keystore, profile)?;
     let shadow_tls = shadow_tls_from_parsed(&p, &outbound)?;
+    if shadow_tls.is_some()
+        && matches!(
+            outbound,
+            Outbound::H2Connect {
+                udp_relay: true,
+                ..
+            }
+        )
+    {
+        bail!("h2-connect udp-relay cannot be combined with ShadowTLS");
+    }
     Ok(LeafPolicy {
         outbound,
         shadow_tls,
@@ -1486,6 +1497,9 @@ fn outbound_from_parsed(
         }
         "h2-connect" | "trust-tunnel" => {
             let trust = p.type_name.eq_ignore_ascii_case("trust-tunnel");
+            if trust && param_bool(p, &["udp-relay"]) {
+                bail!("trust-tunnel does not support udp-relay");
+            }
             let mut username = param_str(p, "username");
             let mut password = param_str(p, "password");
             if trust {
@@ -1518,6 +1532,7 @@ fn outbound_from_parsed(
                 max_streams: crate::runtime::outbound::h2_connect::parse_max_streams(
                     param_str(p, "max-streams").as_deref(),
                 ),
+                udp_relay: !trust && param_bool(p, &["udp-relay"]),
                 trust_tunnel: trust,
             })
         }
@@ -2317,6 +2332,35 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn h2_connect_udp_relay_is_explicit_and_excludes_trust_tunnel() {
+        assert!(matches!(
+            outbound_from_proxy_body("h2-connect, proxy.example.test, 443, udp-relay=true")
+                .unwrap(),
+            Outbound::H2Connect {
+                udp_relay: true,
+                trust_tunnel: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            outbound_from_proxy_body("h2-connect, proxy.example.test, 443").unwrap(),
+            Outbound::H2Connect {
+                udp_relay: false,
+                trust_tunnel: false,
+                ..
+            }
+        ));
+        assert!(outbound_from_proxy_body(
+            "trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, udp-relay=true"
+        )
+        .is_err());
+        assert!(leaf_from_proxy_body(
+            "h2-connect, proxy.example.test, 443, udp-relay=true, shadow-tls-password=mock-secret, shadow-tls-sni=cover.example.test"
+        )
+        .is_err());
     }
 
     #[test]

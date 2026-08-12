@@ -5,7 +5,8 @@
 //! packets (and many destinations) until the control channel closes or idle.
 //!
 //! Outbounds: DIRECT, SS AEAD-2017 / SS2022, SOCKS5 / SOCKS5-TLS, Trojan
-//! (+ optional WS), Hysteria2, TUIC, VMess, and AnyTLS UoT v2.
+//! (+ optional WS), Hysteria2, TUIC, VMess, AnyTLS UoT v2, and HTTP/2
+//! CONNECT-UDP capsules.
 
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
@@ -44,6 +45,7 @@ const DIRECT_ADDRESS_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const MAX_DIRECT_ADDRESS_CACHE_ENTRIES: usize = 512;
 const MAX_DIRECT_ADDRESSES_PER_DESTINATION: usize = 32;
 const MAX_SNELL_QPM_FLOWS_PER_SESSION: usize = 256;
+const MAX_H2_CONNECT_UDP_FLOWS_PER_SESSION: usize = 256;
 const UDP_SESSION_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1692,6 +1694,9 @@ async fn open_leaf_datagram(
         Outbound::Shadowsocks {
             udp_relay: false, ..
         } => bail!("Shadowsocks UDP relay is disabled for policy `{leaf_name}`"),
+        Outbound::H2Connect {
+            udp_relay: false, ..
+        } => bail!("h2-connect UDP relay is disabled for policy `{leaf_name}`"),
         _ => {}
     }
 
@@ -2012,7 +2017,9 @@ async fn open_leaf_datagram(
                 reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
                 datagram: None,
             }),
-            Outbound::Vmess { server, port, .. } | Outbound::AnyTls { server, port, .. } => {
+            Outbound::Vmess { server, port, .. }
+            | Outbound::AnyTls { server, port, .. }
+            | Outbound::H2Connect { server, port, .. } => {
                 PreparedUnderlying::Stream(StreamUnderlying {
                     engine: Arc::clone(engine),
                     policy: underlying.to_string(),
@@ -2241,6 +2248,52 @@ async fn run_outbound_session(
                 idle_timeout,
             )
             .await
+        }
+        Outbound::H2Connect {
+            server,
+            port: sport,
+            username,
+            password,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            client_identity,
+            server_cert_verify_name,
+            headers,
+            max_streams,
+            udp_relay,
+            trust_tunnel,
+        } => {
+            if !udp_relay || trust_tunnel {
+                bail!("h2-connect requires udp-relay=true for CONNECT-UDP");
+            }
+            if shadow_tls.is_some() {
+                bail!("h2-connect CONNECT-UDP does not support ShadowTLS");
+            }
+            let transport = match underlying {
+                PreparedUnderlying::None => None,
+                PreparedUnderlying::Stream(underlying) => Some(underlying),
+                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid datagram transport prepared for h2-connect")
+                }
+            };
+            let cfg = crate::runtime::outbound::h2_connect::H2ConnectConfig {
+                server,
+                port: sport,
+                username,
+                password,
+                sni,
+                skip_cert_verify,
+                server_cert_fingerprint_sha256,
+                alpn,
+                client_identity,
+                server_cert_verify_name,
+                headers,
+                max_streams,
+                trust_tunnel,
+            };
+            session_h2_connect_udp(reply_sink, cfg, transport, opts, rx, idle_timeout).await
         }
         Outbound::Hysteria2 {
             server,
@@ -2884,6 +2937,131 @@ async fn session_vmess(
         }
     }
     Ok(())
+}
+
+async fn session_h2_connect_udp(
+    reply_sink: UdpReplySink,
+    config: crate::runtime::outbound::h2_connect::H2ConnectConfig,
+    transport: Option<StreamUnderlying>,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    let mut destinations = HashMap::<(String, u16), mpsc::Sender<Vec<u8>>>::new();
+    let mut flows = JoinSet::<((String, u16), Result<()>)>::new();
+    let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
+
+    let result = loop {
+        tokio::select! {
+            message = rx.recv() => {
+                let Some((host, port, payload)) = message else { break Ok(()); };
+                let key = (host.clone(), port);
+                let existing = destinations.get(&key).cloned();
+                let sender = match existing {
+                    Some(sender) if !sender.is_closed() => sender,
+                    _ => {
+                        destinations.remove(&key);
+                        if destinations.len() >= MAX_H2_CONNECT_UDP_FLOWS_PER_SESSION {
+                            break Err(anyhow::anyhow!(
+                                "h2 CONNECT-UDP destination limit ({MAX_H2_CONNECT_UDP_FLOWS_PER_SESSION}) reached"
+                            ));
+                        }
+                        let (sender, flow_rx) = mpsc::channel(64);
+                        let flow_key = key.clone();
+                        let flow_config = config.clone();
+                        let flow_transport = transport.clone();
+                        let replies = flow_reply_tx.clone();
+                        flows.spawn(async move {
+                            let result = h2_connect_udp_flow(
+                                &flow_config,
+                                flow_key.0.as_str(),
+                                flow_key.1,
+                                flow_transport,
+                                opts,
+                                flow_rx,
+                                replies,
+                            )
+                            .await;
+                            (flow_key, result)
+                        });
+                        destinations.insert(key.clone(), sender.clone());
+                        sender
+                    }
+                };
+                if sender.send(payload).await.is_err() {
+                    destinations.remove(&key);
+                }
+            }
+            reply = flow_reply_rx.recv() => {
+                let Some((host, port, payload)) = reply else {
+                    break Err(anyhow::anyhow!("h2 CONNECT-UDP reply channel closed"));
+                };
+                if let Err(error) = reply_sink.send(&host, port, &payload).await {
+                    break Err(error);
+                }
+            }
+            completed = flows.join_next(), if !flows.is_empty() => {
+                match completed {
+                    Some(Ok((key, Ok(())))) => {
+                        destinations.remove(&key);
+                    }
+                    Some(Ok((key, Err(error)))) => {
+                        destinations.remove(&key);
+                        debug!(host = %key.0, port = key.1, %error, "h2 CONNECT-UDP flow closed");
+                    }
+                    Some(Err(error)) => break Err(anyhow::anyhow!(
+                        "h2 CONNECT-UDP flow task failed: {error}"
+                    )),
+                    None => break Err(anyhow::anyhow!("h2 CONNECT-UDP flow set stopped")),
+                }
+            }
+            _ = tokio::time::sleep(idle_timeout) => {
+                if rx.is_empty() { break Ok(()); }
+            }
+        }
+    };
+    flows.abort_all();
+    while flows.join_next().await.is_some() {}
+    result
+}
+
+async fn h2_connect_udp_flow(
+    config: &crate::runtime::outbound::h2_connect::H2ConnectConfig,
+    host: &str,
+    port: u16,
+    transport: Option<StreamUnderlying>,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<UdpSessionPacket>,
+) -> Result<()> {
+    let tunnel = match transport {
+        Some(transport) => {
+            let stream = transport.dial().await?;
+            crate::runtime::outbound::h2_connect::dial_h2_connect_udp_over(
+                config, stream, host, port,
+            )
+            .await?
+        }
+        None => {
+            crate::runtime::outbound::h2_connect::dial_h2_connect_udp(config, host, port, opts)
+                .await?
+        }
+    };
+    let (mut writer, mut reader) = tunnel.split();
+    loop {
+        tokio::select! {
+            payload = rx.recv() => {
+                let Some(payload) = payload else { return Ok(()); };
+                writer.send_datagram(&payload).await?;
+            }
+            payload = reader.recv_datagram() => {
+                replies
+                    .send((host.to_string(), port, payload?))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("h2 CONNECT-UDP reply receiver closed"))?;
+            }
+        }
+    }
 }
 
 async fn session_direct(
@@ -5474,6 +5652,10 @@ Transport = url-test, DIRECT, url=http://localhost:{trap_port}/probe, timeout=0.
             (
                 "Proxy = ss, 127.0.0.1, 8388, encrypt-method=aes-128-gcm, password=x",
                 "Shadowsocks UDP relay is disabled",
+            ),
+            (
+                "Proxy = h2-connect, proxy.example.test, 443",
+                "h2-connect UDP relay is disabled",
             ),
         ] {
             let engine = engine_from_profile(&format!("[Proxy]\n{policy}\n"));
