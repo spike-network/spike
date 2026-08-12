@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
 
-pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 5;
+pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 6;
 const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone)]
@@ -80,6 +80,7 @@ pub struct EffectiveListener {
 #[derive(Debug, Serialize)]
 pub struct EffectiveDns {
     pub plain_servers: Vec<String>,
+    pub failed_servers: Vec<String>,
     pub encrypted_servers: Vec<EffectiveEncryptedDns>,
     pub skip_certificate_verification: bool,
     pub follow_outbound: bool,
@@ -304,6 +305,17 @@ fn listener_authentication(kind: &str, plan: &ListenPlan, shared_auth: bool) -> 
 fn effective_dns(config: &DnsConfig) -> EffectiveDns {
     let mut plain_servers: Vec<_> = config.servers.iter().map(ToString::to_string).collect();
     plain_servers.sort();
+    let mut failed_servers = config
+        .failed_servers
+        .iter()
+        .map(|server| match server {
+            crate::runtime::dns::DnsFallbackUpstream::Udp(address) => address.to_string(),
+            crate::runtime::dns::DnsFallbackUpstream::Tcp { host, port } => {
+                format!("tcp://{}", format_host_port(&redact_endpoint(host), *port))
+            }
+        })
+        .collect::<Vec<_>>();
+    failed_servers.sort();
     let encrypted_servers = config
         .encrypted
         .iter()
@@ -360,6 +372,7 @@ fn effective_dns(config: &DnsConfig) -> EffectiveDns {
 
     EffectiveDns {
         plain_servers,
+        failed_servers,
         encrypted_servers,
         skip_certificate_verification: config.skip_cert_verify,
         follow_outbound: config.follow_outbound,

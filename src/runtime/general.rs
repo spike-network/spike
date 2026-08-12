@@ -378,6 +378,9 @@ pub struct GeneralSettings {
     pub disable_geoip_db_auto_update: bool,
     pub always_real_ip: HostList,
     pub dns_server: Option<String>,
+    /// Plain DNS endpoints tried only after the normal non-encrypted resolver
+    /// chain returns no usable address.
+    pub dns_failed_server: Option<String>,
     pub encrypted_dns_server: Option<String>,
     pub encrypted_dns_follow_outbound_mode: bool,
     /// Skip TLS certificate verification for DoH/DoT/DoQ.
@@ -429,6 +432,7 @@ impl Default for GeneralSettings {
             disable_geoip_db_auto_update: false,
             always_real_ip: HostList::default(),
             dns_server: None,
+            dns_failed_server: None,
             encrypted_dns_server: None,
             encrypted_dns_follow_outbound_mode: false,
             encrypted_dns_skip_cert_verify: false,
@@ -608,6 +612,9 @@ impl GeneralSettings {
                 "dns-server" => {
                     s.dns_server = Some(v.to_string());
                 }
+                "dns-failed-server" => {
+                    s.dns_failed_server = Some(v.to_string());
+                }
                 "encrypted-dns-server" | "doh-server" => {
                     s.encrypted_dns_server = Some(v.to_string());
                 }
@@ -661,7 +668,6 @@ impl GeneralSettings {
                 | "debug-cpu-usage"
                 | "debug-memory-usage"
                 | "ipv6-vif"
-                | "dns-failed-server"
                 | "icmp-forwarding"
                 | "udp-priority"
                 | "http-api-tls" => {
@@ -931,6 +937,30 @@ mod tests {
                 .platform_noop_keys
                 .iter()
                 .any(|key| key == "use-local-host-item-for-proxy")
+        );
+    }
+
+    #[test]
+    fn failed_dns_servers_are_active_when_configured() {
+        let profile = parse_str(
+            "[General]\ndns-failed-server = 192.0.2.53, tcp://dns.example.test:5353\n\
+             [Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let settings = GeneralSettings::from_profile(&profile);
+        assert_eq!(
+            settings.dns_failed_server.as_deref(),
+            Some("192.0.2.53, tcp://dns.example.test:5353")
+        );
+        assert!(
+            !settings
+                .platform_noop_keys
+                .iter()
+                .any(|key| key == "dns-failed-server")
         );
     }
 

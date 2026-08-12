@@ -202,7 +202,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("mixed-port", CapabilityStatus::Active),
     registered("http-listen-port", CapabilityStatus::Active),
     registered("socks-listen-port", CapabilityStatus::Active),
-    registered("dns-failed-server", CapabilityStatus::ParseOnly),
+    registered("dns-failed-server", CapabilityStatus::Active),
     registered("doh-server", CapabilityStatus::Active),
     registered("include-all-networks", CapabilityStatus::ParseOnly),
     registered("include-local-networks", CapabilityStatus::ParseOnly),
@@ -1024,6 +1024,10 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "encodes a randomly selected direct [Host] IP mapping as the final proxy target while preserving the original hostname for routing",
         ),
+        "dns-failed-server" => classified(
+            CapabilityStatus::Active,
+            "tries configured plain UDP/TCP fallback endpoints only after the normal resolver chain fails, while dedicated encrypted DNS remains fail closed",
+        ),
         "hijack-dns" => classified(
             CapabilityStatus::Active,
             "serves bounded UDP/TCP DNS and intercepts matching IPv4 TUN/TPROXY destinations",
@@ -1055,7 +1059,6 @@ fn general_key_classification(name: &str) -> Classification {
         | "replica"
         | "http-api-tls"
         | "ipv6-vif"
-        | "dns-failed-server"
         | "icmp-forwarding"
         | "udp-priority"
         | "bypass-system"

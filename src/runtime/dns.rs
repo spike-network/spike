@@ -103,6 +103,9 @@ pub enum EncryptedUpstream {
 #[derive(Debug, Clone)]
 pub struct DnsConfig {
     pub servers: Vec<SocketAddr>,
+    /// Plain UDP/TCP endpoints used only when the normal non-encrypted chain
+    /// returned no addresses.
+    pub failed_servers: Vec<DnsFallbackUpstream>,
     pub encrypted: Vec<EncryptedUpstream>,
     /// The profile explicitly enabled a dedicated upstream, even if every
     /// configured endpoint was invalid and therefore could not be parsed.
@@ -133,6 +136,7 @@ impl Default for DnsConfig {
     fn default() -> Self {
         Self {
             servers: Vec::new(),
+            failed_servers: Vec::new(),
             encrypted: Vec::new(),
             encrypted_configured: false,
             skip_cert_verify: false,
@@ -159,6 +163,7 @@ impl DnsConfig {
         let hijack = parse_hijack_config(general.hijack_dns.as_deref());
         let (servers, mut dedicated, tcp_configured) =
             parse_dns_server_list(general.dns_server.as_deref());
+        let failed_servers = parse_dns_fallback_list(general.dns_failed_server.as_deref());
         let encrypted_configured = tcp_configured
             || general
                 .encrypted_dns_server
@@ -177,6 +182,7 @@ impl DnsConfig {
             follow_outbound: general.encrypted_dns_follow_outbound_mode,
             always_real_ip: general.always_real_ip.clone(),
             servers,
+            failed_servers,
             encrypted: dedicated,
             encrypted_configured,
             static_hosts: host.static_hosts,
@@ -218,6 +224,12 @@ impl DnsConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsFallbackUpstream {
+    Udp(SocketAddr),
+    Tcp { host: String, port: u16 },
+}
+
 fn encrypted_dns_is_explicitly_enabled(raw: &str) -> bool {
     let raw = raw.trim();
     !raw.is_empty() && !raw.eq_ignore_ascii_case("off")
@@ -250,6 +262,40 @@ fn parse_dns_server_list(raw: Option<&str>) -> (Vec<SocketAddr>, Vec<EncryptedUp
         }
     }
     (plain, tcp, tcp_configured)
+}
+
+fn parse_dns_fallback_list(raw: Option<&str>) -> Vec<DnsFallbackUpstream> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .filter_map(|part| {
+            let endpoint = part.trim();
+            if endpoint.is_empty() || endpoint.eq_ignore_ascii_case("system") {
+                return None;
+            }
+            if endpoint.to_ascii_lowercase().starts_with("tcp://") {
+                return match parse_tcp_dns_endpoint(endpoint) {
+                    Some(EncryptedUpstream::Tcp { host, port }) => {
+                        Some(DnsFallbackUpstream::Tcp { host, port })
+                    }
+                    _ => None,
+                };
+            }
+            let host = endpoint.split('%').next().unwrap_or(endpoint);
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                Some(DnsFallbackUpstream::Udp(SocketAddr::new(ip, 53)))
+            } else if let Ok(address) = host.parse::<SocketAddr>() {
+                Some(DnsFallbackUpstream::Udp(address))
+            } else {
+                warn!(
+                    endpoint = %redact_dns_endpoint(endpoint),
+                    "dns: invalid failed-server endpoint ignored"
+                );
+                None
+            }
+        })
+        .collect()
 }
 
 fn parse_tcp_dns_endpoint(endpoint: &str) -> Option<EncryptedUpstream> {
@@ -1467,24 +1513,45 @@ impl DnsResolver {
             }
         }
 
-        let system_servers = match system_dns_servers() {
-            Ok(servers) => servers,
+        match system_dns_servers() {
+            Ok(system_servers) => match race_first_response(
+                system_servers
+                    .into_iter()
+                    .map(|server| udp_exchange_message(server, query)),
+            )
+            .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => last_error = Some(error.context("system DNS servers failed")),
+            },
             Err(error) => {
-                return Err(match last_error {
+                last_error = Some(match last_error {
                     Some(previous) => {
                         error.context(format!("previous DNS tier failed: {previous:#}"))
                     }
                     None => error,
-                });
+                })
             }
-        };
-        race_first_response(
-            system_servers
-                .into_iter()
-                .map(|server| udp_exchange_message(server, query)),
+        }
+
+        if self.cfg.failed_servers.is_empty() {
+            return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("DNS resolver chain failed")));
+        }
+
+        match race_first_response(
+            self.cfg
+                .failed_servers
+                .iter()
+                .map(|server| self.relay_failed_server(server, query)),
         )
         .await
-        .context("system DNS servers failed")
+        {
+            Ok(response) => Ok(response),
+            Err(error) => Err(match last_error {
+                Some(previous) => error.context(format!("previous DNS tier failed: {previous:#}")),
+                None => error.context("failed-server DNS endpoints failed"),
+            }),
+        }
     }
 
     async fn relay_host_resolvers(
@@ -1512,6 +1579,21 @@ impl DnsResolver {
             }
         }))
         .await
+    }
+
+    async fn relay_failed_server(
+        &self,
+        upstream: &DnsFallbackUpstream,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        match upstream {
+            DnsFallbackUpstream::Udp(server) => udp_exchange_message(*server, query).await,
+            DnsFallbackUpstream::Tcp { host, port } => {
+                let response = self.tcp_exchange_direct(host, *port, query).await?;
+                validate_dns_response_for_relay(query, &response, false)?;
+                Ok(response)
+            }
+        }
     }
 
     fn pre_matching_policy(&self, host: &str) -> Option<String> {
@@ -2306,12 +2388,82 @@ impl DnsResolver {
             record_dns_step(&mut steps, true, "system", "skipped", started);
         }
 
+        // A failed-server endpoint is an explicit last resort for the normal
+        // resolver chain. Dedicated encrypted DNS remains fail closed: its
+        // failure must never leak the query to a plain fallback endpoint.
+        let started = Instant::now();
+        if !ips.is_empty() {
+            record_dns_step(&mut steps, true, "failed-server", "skipped", started);
+        } else if self.encrypted_dns_enabled() {
+            record_dns_step(
+                &mut steps,
+                true,
+                "failed-server",
+                "blocked-encrypted",
+                started,
+            );
+        } else if self.cfg.failed_servers.is_empty() {
+            record_dns_step(&mut steps, true, "failed-server", "unconfigured", started);
+        } else {
+            let (found, failed) = race_first_nonempty(
+                self.cfg
+                    .failed_servers
+                    .iter()
+                    .map(|server| self.query_failed_server(server, host)),
+            )
+            .await;
+            if let Some(found) = found {
+                ips = found.ips;
+                ttl = found.ttl;
+                source = "failed-server";
+            }
+            record_dns_step(
+                &mut steps,
+                true,
+                "failed-server",
+                if !ips.is_empty() {
+                    "success"
+                } else if failed {
+                    "failed"
+                } else {
+                    "miss"
+                },
+                started,
+            );
+        }
+
         Arc::new(UpstreamOutcome {
             ips,
             ttl,
             source,
             steps,
         })
+    }
+
+    async fn query_failed_server(
+        &self,
+        upstream: &DnsFallbackUpstream,
+        host: &str,
+    ) -> Result<AddressAnswer> {
+        match upstream {
+            DnsFallbackUpstream::Udp(server) => query_udp(*server, host, self.cfg.ipv6).await,
+            DnsFallbackUpstream::Tcp { host: server, port } => {
+                let query_v4 = build_query(host, 1)?;
+                let mut v4 = self
+                    .tcp_exchange_direct(server, *port, &query_v4)
+                    .await
+                    .and_then(|response| parse_answers(&response, 1))?;
+                if self.cfg.ipv6 {
+                    let query_v6 = build_query(host, 28)?;
+                    let v6 = self
+                        .tcp_exchange_direct(server, *port, &query_v6)
+                        .await
+                        .and_then(|response| parse_answers(&response, 28))?;
+                    v4 = merge_address_answers(v4, v6)?;
+                }
+                Ok(v4)
+            }
+        }
     }
 
     async fn query_host_resolvers(
@@ -6295,6 +6447,7 @@ mod tests {
         let resolver = DnsResolver::new(DnsConfig {
             read_etc_hosts: false,
             servers: vec![plain_address],
+            failed_servers: vec![DnsFallbackUpstream::Udp(plain_address)],
             encrypted: vec![EncryptedUpstream::Doh {
                 url: format!("http://{closed_address}/dns-query"),
             }],
@@ -6312,7 +6465,7 @@ mod tests {
                 .iter()
                 .any(|step| step.stage == "encrypted" && step.status == "failed")
         );
-        for stage in ["plain", "system"] {
+        for stage in ["plain", "system", "failed-server"] {
             assert!(
                 result
                     .steps
@@ -6327,6 +6480,78 @@ mod tests {
                 .is_err(),
             "target query leaked to the configured plain DNS server"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_server_runs_after_normal_chain_and_is_diagnostic() {
+        let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_address = fallback.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (length, peer) = fallback.recv_from(&mut query).await.unwrap();
+            let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 90));
+            fallback.send_to(&response, peer).await.unwrap();
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            read_etc_hosts: false,
+            failed_servers: vec![DnsFallbackUpstream::Udp(fallback_address)],
+            ..Default::default()
+        });
+
+        let result = resolver
+            .query_diagnostic("fallback-only.invalid", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.addresses,
+            ["203.0.113.90".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(result.source, "failed-server");
+        assert!(
+            result
+                .steps
+                .iter()
+                .any(|step| { step.stage == "failed-server" && step.status == "success" })
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn normal_dns_success_skips_failed_server() {
+        let normal = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let normal_address = normal.local_addr().unwrap();
+        let normal_task = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (length, peer) = normal.recv_from(&mut query).await.unwrap();
+            let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 91));
+            normal.send_to(&response, peer).await.unwrap();
+        });
+        let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_address = fallback.local_addr().unwrap();
+        let fallback_task = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            tokio::time::timeout(Duration::from_millis(250), fallback.recv_from(&mut query)).await
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![normal_address],
+            failed_servers: vec![DnsFallbackUpstream::Udp(fallback_address)],
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+
+        let result = resolver
+            .query_diagnostic("normal-first.invalid", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(result.source, "plain");
+        assert!(
+            result
+                .steps
+                .iter()
+                .any(|step| { step.stage == "failed-server" && step.status == "skipped" })
+        );
+        normal_task.await.unwrap();
+        assert!(fallback_task.await.unwrap().is_err());
     }
 
     #[tokio::test]

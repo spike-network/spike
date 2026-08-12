@@ -1,5 +1,5 @@
 {
-  "schema_version": 4,
+  "schema_version": 6,
   "profile": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
   "directories": {
     "cache": "/var/cache/spike",
@@ -43,6 +43,7 @@
       "1.1.1.1:53",
       "8.8.8.8:53"
     ],
+    "failed_servers": [],
     "encrypted_servers": [
       {
         "kind": "doh",
@@ -253,6 +254,7 @@
     "log_level": "info",
     "ipv6": false,
     "read_etc_hosts": true,
+    "use_local_host_item_for_proxy": false,
     "max_connections": 4096,
     "max_control_connections": 64,
     "tcp_idle_timeout_ms": 300000,
