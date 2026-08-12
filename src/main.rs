@@ -769,6 +769,9 @@ enum RuleCmd {
         /// Client/source IP used by SRC-IP rules
         #[arg(long = "source", visible_alias = "client", value_name = "IP")]
         source_ip: Option<std::net::IpAddr>,
+        /// Client/source port used by SRC-PORT rules
+        #[arg(long, value_name = "PORT")]
+        source_port: Option<u16>,
         /// Inbound listener port used by IN-PORT rules
         #[arg(long, value_name = "PORT")]
         in_port: Option<u16>,
@@ -1451,6 +1454,7 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
             port,
             protocol,
             source_ip,
+            source_port,
             in_port,
             destination_ip,
             user_agent,
@@ -1463,6 +1467,7 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
                 port,
                 protocol,
                 source_ip,
+                source_port,
                 in_port,
                 destination_ip,
                 user_agent,
@@ -1497,7 +1502,12 @@ fn print_control_route_explanation(explanation: &ControlRouteExplanation) {
         context.host, context.port, context.protocol, explanation.revision
     );
     if let Some(source_ip) = context.source_ip {
-        println!("source: {source_ip}");
+        match context.source_port {
+            Some(port) => println!("source: {source_ip}:{port}"),
+            None => println!("source: {source_ip}"),
+        }
+    } else if let Some(source_port) = context.source_port {
+        println!("source-port: {source_port}");
     }
     println!(
         "rule: {}{} -> {}",

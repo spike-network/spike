@@ -479,6 +479,7 @@ async fn establish_session(
         port: destination.port(),
         ip: fake_domain.is_none().then_some(destination.ip()),
         src_ip: Some(IpAddr::V4(*source.ip())),
+        src_port: Some(source.port()),
         protocol: Some("UDP".into()),
         network_ssid: std::env::var("SPIKE_SSID")
             .ok()

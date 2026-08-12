@@ -112,6 +112,11 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
         modifiers: &[],
     },
     RuleTypeSchema {
+        name: "SRC-PORT",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
         name: "IN-PORT",
         arity: RuleArity::ValuePolicy,
         modifiers: &[],
@@ -191,6 +196,7 @@ const PRE_MATCHING_RULE_TYPES: &[&str] = &[
     "GEOIP",
     "IP-ASN",
     "SRC-IP",
+    "SRC-PORT",
     "DEST-PORT",
     "SUBNET",
     "RULE-SET",
@@ -259,7 +265,16 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
     let mut core: Vec<&str> = Vec::new();
 
     for part in parts.iter().skip(1) {
-        if let Some((k, v)) = part.split_once('=') {
+        let port_comparison =
+            matches!(
+                rtype.to_ascii_uppercase().as_str(),
+                "SRC-PORT" | "IN-PORT" | "DEST-PORT"
+            ) && matches!(part.trim().as_bytes(), [b'>', b'=', ..] | [b'<', b'=', ..]);
+        if port_comparison {
+            core.push(part);
+        } else if let Some((k, v)) = part.split_once('=')
+            && valid_parameter_key(k)
+        {
             // Could be modifier k=v or mistaken — treat as param
             params.push((k.trim().to_string(), v.trim().to_string()));
         } else if is_flag_modifier(part) {
@@ -508,11 +523,14 @@ fn validate_parsed_rule(
                     });
                 }
             }
-            "IN-PORT" | "DEST-PORT" => {
-                if val.parse::<u16>().is_err() && !val.contains('-') {
+            "IN-PORT" | "DEST-PORT" | "SRC-PORT" => {
+                if !valid_port_expression(val) {
                     diags.push(Diagnostic {
-                        severity: Severity::Warning,
-                        message: format!("{} value `{val}` is not a port number", schema.name),
+                        severity: sev(schema_as_error),
+                        message: format!(
+                            "{} value `{val}` is not a valid port expression",
+                            schema.name
+                        ),
                         line: Some(line),
                         file: file.clone(),
                         section: Some("Rule".into()),
@@ -627,6 +645,41 @@ fn validate_parsed_rule(
     }
 }
 
+fn valid_parameter_key(key: &str) -> bool {
+    let key = key.trim();
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn valid_port_expression(value: &str) -> bool {
+    let value = value.trim();
+    let (operator, value) = [">=", "<=", ">", "<"]
+        .into_iter()
+        .find_map(|operator| {
+            value
+                .strip_prefix(operator)
+                .map(|value| (Some(operator), value))
+        })
+        .unwrap_or((None, value));
+    let value = value.trim();
+    if let Ok(port) = value.parse::<u16>() {
+        return match operator {
+            Some(">") => port < u16::MAX,
+            Some("<") => port > 0,
+            _ => true,
+        };
+    }
+    if operator.is_some() {
+        return false;
+    }
+    let Some((start, end)) = value.split_once('-') else {
+        return false;
+    };
+    start.trim().parse::<u16>().is_ok() && end.trim().parse::<u16>().is_ok()
+}
+
 /// Validate `pre-matching` after RULE-SET / DOMAIN-SET expansion so every
 /// inherited child type is checked, not just the top-level set reference.
 pub(crate) fn validate_expanded_pre_matching_rule(
@@ -714,6 +767,22 @@ mod tests {
         let r = parse_rule_line("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve").unwrap();
         assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("no-resolve")));
         assert_eq!(r.policy.as_deref(), Some("DIRECT"));
+    }
+
+    #[test]
+    fn validates_port_comparison_expressions() {
+        for value in ["443", "10000-20000", ">50000", "<1024", ">=49152", "<=53"] {
+            assert!(
+                valid_port_expression(value),
+                "rejected valid expression {value}"
+            );
+        }
+        for value in ["", ">", ">65535", "<=65536", "10-", "one"] {
+            assert!(
+                !valid_port_expression(value),
+                "accepted invalid expression {value}"
+            );
+        }
     }
 
     #[test]

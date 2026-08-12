@@ -90,6 +90,7 @@ pub struct RequestMeta {
     pub port: u16,
     pub ip: Option<IpAddr>,
     pub src_ip: Option<IpAddr>,
+    pub src_port: Option<u16>,
     pub in_port: Option<u16>,
     /// Uppercase protocol tag: TCP, UDP, HTTP, HTTPS, QUIC, …
     pub protocol: Option<String>,
@@ -186,6 +187,10 @@ enum MatchRule {
         net: IpNet,
         policy: String,
     },
+    SrcPort {
+        ports: PortSet,
+        policy: String,
+    },
     InPort {
         ports: PortSet,
         policy: String,
@@ -269,6 +274,9 @@ enum MatchCond {
     },
     SrcIp {
         net: IpNet,
+    },
+    SrcPort {
+        ports: PortSet,
     },
     InPort {
         ports: PortSet,
@@ -358,6 +366,22 @@ struct PortSet {
 
 impl PortSet {
     fn parse(s: &str) -> Option<Self> {
+        let value = s.trim();
+        for operator in [">=", "<=", ">", "<"] {
+            if let Some(bound) = value.strip_prefix(operator) {
+                let bound = bound.trim().parse::<u16>().ok()?;
+                let range = match operator {
+                    ">=" => (bound, u16::MAX),
+                    "<=" => (0, bound),
+                    ">" => (bound.checked_add(1)?, u16::MAX),
+                    "<" => (0, bound.checked_sub(1)?),
+                    _ => unreachable!("known port operator"),
+                };
+                return Some(Self {
+                    ranges: vec![range],
+                });
+            }
+        }
         let mut ranges = Vec::new();
         for part in s.split([',', '/', ' ']) {
             let part = part.trim();
@@ -524,6 +548,13 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
         "SRC-IP" => {
             if let Some(net) = IpNet::parse(value) {
                 MatchRule::SrcIp { net, policy }
+            } else {
+                MatchRule::Skip
+            }
+        }
+        "SRC-PORT" => {
+            if let Some(ports) = PortSet::parse(value) {
+                MatchRule::SrcPort { ports, policy }
             } else {
                 MatchRule::Skip
             }
@@ -695,6 +726,7 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
         MatchRule::ProcessName { pattern, .. } => MatchCond::ProcessName { pattern },
         MatchRule::ProcessPath { pattern, .. } => MatchCond::ProcessPath { pattern },
         MatchRule::SrcIp { net, .. } => MatchCond::SrcIp { net },
+        MatchRule::SrcPort { ports, .. } => MatchCond::SrcPort { ports },
         MatchRule::InPort { ports, .. } => MatchCond::InPort { ports },
         MatchRule::DestPort { ports, .. } => MatchCond::DestPort { ports },
         MatchRule::Protocol { proto, .. } => MatchCond::Protocol { proto },
@@ -1062,6 +1094,9 @@ impl<'a> MatchCtx<'a> {
             MatchCond::SrcIp { net } => {
                 self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false)
             }
+            MatchCond::SrcPort { ports } => {
+                self.meta.src_port.is_some_and(|port| ports.contains(port))
+            }
             MatchCond::InPort { ports } => self
                 .meta
                 .in_port
@@ -1125,6 +1160,9 @@ impl<'a> MatchCtx<'a> {
                 .unwrap_or(false),
             MatchRule::SrcIp { net, .. } => {
                 self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false)
+            }
+            MatchRule::SrcPort { ports, .. } => {
+                self.meta.src_port.is_some_and(|port| ports.contains(port))
             }
             MatchRule::InPort { ports, .. } => self
                 .meta
@@ -1251,6 +1289,7 @@ fn rule_policy(rule: &MatchRule) -> Option<&str> {
         | MatchRule::ProcessName { policy, .. }
         | MatchRule::ProcessPath { policy, .. }
         | MatchRule::SrcIp { policy, .. }
+        | MatchRule::SrcPort { policy, .. }
         | MatchRule::InPort { policy, .. }
         | MatchRule::DestPort { policy, .. }
         | MatchRule::Protocol { policy, .. }
@@ -1278,6 +1317,7 @@ fn rule_type_name(r: &MatchRule) -> &'static str {
         MatchRule::ProcessName { .. } => "PROCESS-NAME",
         MatchRule::ProcessPath { .. } => "PROCESS-PATH",
         MatchRule::SrcIp { .. } => "SRC-IP",
+        MatchRule::SrcPort { .. } => "SRC-PORT",
         MatchRule::InPort { .. } => "IN-PORT",
         MatchRule::DestPort { .. } => "DEST-PORT",
         MatchRule::Protocol { .. } => "PROTOCOL",
@@ -2711,6 +2751,74 @@ FINAL,DIRECT
                 ..Default::default()
             }),
             "LAN"
+        );
+    }
+
+    #[test]
+    fn source_port_matches_all_supported_expressions() {
+        for (expression, source_port, expected) in [
+            ("50000", Some(50000), true),
+            ("49152-65535", Some(50000), true),
+            (">50000", Some(50001), true),
+            (">=50000", Some(50000), true),
+            ("<1024", Some(443), true),
+            ("<=443", Some(443), true),
+            (">50000", Some(50000), false),
+            ("<443", Some(443), false),
+            (">=1", None, false),
+        ] {
+            let r = router(&format!(
+                "[Rule]\nSRC-PORT,{expression},MATCH\nFINAL,DIRECT\n"
+            ));
+            assert_eq!(
+                r.match_policy(&RequestMeta {
+                    host: "example.test".into(),
+                    port: 443,
+                    src_port: source_port,
+                    ..Default::default()
+                }),
+                if expected { "MATCH" } else { "DIRECT" },
+                "expression {expression} with source port {source_port:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_port_works_in_logical_and_pre_matching_rules() {
+        let logical = router(
+            "[Rule]\n\
+             AND,((SRC-PORT,>=50000),(DEST-PORT,443)),MATCH\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            logical.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                src_port: Some(50000),
+                ..Default::default()
+            }),
+            "MATCH"
+        );
+
+        let early = router(
+            "[Rule]\n\
+             SRC-PORT,>=50000,REJECT,pre-matching\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            early
+                .match_pre_matching(
+                    &RequestMeta {
+                        host: "example.test".into(),
+                        port: 443,
+                        src_port: Some(50000),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .expect("source-port pre-matching rule should match")
+                .rule_type,
+            "SRC-PORT"
         );
     }
 

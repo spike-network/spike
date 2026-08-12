@@ -26,7 +26,7 @@ pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
-pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 2;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -642,6 +642,8 @@ pub struct ControlRouteExplainRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ip: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_ip: Option<IpAddr>,
@@ -659,6 +661,8 @@ pub struct ControlRouteContext {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

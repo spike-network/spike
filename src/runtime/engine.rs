@@ -1156,6 +1156,7 @@ where
         port: destination.port(),
         ip: fake_domain.is_none().then_some(destination.ip()),
         src_ip: Some(source.ip()),
+        src_port: Some(source.port()),
         protocol: Some("TCP".into()),
         network_ssid: std::env::var("SPIKE_SSID")
             .ok()

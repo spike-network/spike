@@ -226,6 +226,7 @@ const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("PROCESS-NAME", CapabilityStatus::ParseOnly),
     registered("PROCESS-PATH", CapabilityStatus::ParseOnly),
     registered("SRC-IP", CapabilityStatus::Active),
+    registered("SRC-PORT", CapabilityStatus::Active),
     registered("IN-PORT", CapabilityStatus::Active),
     registered("DEST-PORT", CapabilityStatus::Active),
     registered("PROTOCOL", CapabilityStatus::Active),
@@ -1094,12 +1095,11 @@ fn general_key_classification(name: &str) -> Classification {
 fn rule_classification(name: &str) -> Classification {
     match name.to_ascii_uppercase().as_str() {
         "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" | "IP-CIDR"
-        | "IP-CIDR6" | "SRC-IP" | "DEST-PORT" | "PROTOCOL" | "AND" | "OR" | "NOT" | "FINAL" => {
-            classified(
-                CapabilityStatus::Active,
-                "matched by the current ordered router",
-            )
-        }
+        | "IP-CIDR6" | "SRC-IP" | "SRC-PORT" | "DEST-PORT" | "PROTOCOL" | "AND" | "OR" | "NOT"
+        | "FINAL" => classified(
+            CapabilityStatus::Active,
+            "matched by the current ordered router",
+        ),
         "GEOIP" | "IP-ASN" => classified(
             CapabilityStatus::Partial,
             "matcher is active but requires a compatible MaxMind database",
@@ -1980,6 +1980,7 @@ fn rule_modifier_classification(rule_type: &str, name: &str) -> Classification {
                     | "GEOIP"
                     | "IP-ASN"
                     | "SRC-IP"
+                    | "SRC-PORT"
                     | "DEST-PORT"
                     | "SUBNET"
                     | "RULE-SET"

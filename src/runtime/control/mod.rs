@@ -2979,6 +2979,12 @@ async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes
     if request.in_port == Some(0) {
         return control_error(StatusCode::BAD_REQUEST, "in_port must be greater than zero");
     }
+    if request.source_port == Some(0) {
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            "source_port must be greater than zero",
+        );
+    }
 
     let snap = state.plane.current();
     let mut meta = crate::runtime::router::RequestMeta {
@@ -2986,6 +2992,7 @@ async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes
         port: request.port,
         ip: request.destination_ip,
         src_ip: request.source_ip,
+        src_port: request.source_port,
         in_port: request.in_port,
         protocol: Some(protocol.clone()),
         user_agent: request.user_agent.clone(),
@@ -3019,6 +3026,7 @@ async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes
             port: request.port,
             protocol,
             source_ip: request.source_ip,
+            source_port: request.source_port,
             in_port: request.in_port,
             destination_ip: request.destination_ip,
             user_agent: request.user_agent,

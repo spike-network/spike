@@ -133,6 +133,8 @@ fn rule_match_explains_context_groups_underlying_builtins_and_auth() {
             "service.test",
             "--source",
             "192.0.2.10",
+            "--source-port",
+            "51000",
             "--protocol",
             "https",
             "--json",
@@ -141,12 +143,13 @@ fn rule_match_explains_context_groups_underlying_builtins_and_auth() {
     );
     assert!(proxied.status.success(), "{}", stderr(&proxied));
     let proxied: Value = serde_json::from_slice(&proxied.stdout).unwrap();
-    assert_eq!(proxied["schema_version"], 1);
+    assert_eq!(proxied["schema_version"], 2);
     assert_eq!(proxied["ok"], true);
     assert_eq!(proxied["revision"], 1);
     assert_eq!(proxied["context"]["host"], "service.test");
     assert_eq!(proxied["context"]["protocol"], "HTTPS");
     assert_eq!(proxied["context"]["source_ip"], "192.0.2.10");
+    assert_eq!(proxied["context"]["source_port"], 51000);
     assert_eq!(proxied["matched_rule"]["id"], "SRC-IP#0");
     assert_eq!(proxied["matched_rule"]["value"], "192.0.2.0/24");
     assert_eq!(proxied["rule_policy"], "Nested");

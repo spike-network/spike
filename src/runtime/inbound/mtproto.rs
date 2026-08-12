@@ -1209,6 +1209,7 @@ pub async fn handle_connection(
         port,
         ip: Some(target.ip()),
         src_ip: Some(peer.ip()),
+        src_port: Some(peer.port()),
         protocol: Some("MTPROTO".into()),
         ..Default::default()
     };

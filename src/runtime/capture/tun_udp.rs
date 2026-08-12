@@ -344,6 +344,7 @@ async fn handle_datagram(
         port: destination.port(),
         ip: fake_domain.is_none().then_some((*destination.ip()).into()),
         src_ip: Some((*datagram.flow.source.ip()).into()),
+        src_port: Some(datagram.flow.source.port()),
         protocol: Some("UDP".into()),
         network_ssid: std::env::var("SPIKE_SSID")
             .ok()
