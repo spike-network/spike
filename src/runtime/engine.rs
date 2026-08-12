@@ -1180,16 +1180,25 @@ where
     inbound::record_data_plane_request(connection_id, &route, &host);
     if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
         inbound::record_data_plane_fallback_chain(&policy_name);
+        let rejection = route
+            .pre_matching_reject
+            .map_or("normal", inbound::PreMatchingReject::as_str);
         info!(
             peer = %source,
             %host,
             port = destination.port(),
             id = connection_id,
             %capture,
+            pre_matching = route.pre_matching_reject.is_some(),
+            rejection,
             "transparent TCP flow"
         );
         conn_log
-            .finish(connection_id, false, Some("rejected by policy".into()))
+            .finish(
+                connection_id,
+                false,
+                Some(format!("rejected by policy ({rejection})")),
+            )
             .await;
         return Ok(());
     }

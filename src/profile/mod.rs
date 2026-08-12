@@ -33,9 +33,10 @@ pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
     parse_proxy_body, validate_proxies,
 };
+pub(crate) use rule_schema::validate_expanded_pre_matching_rule;
 pub use rule_schema::{
     FLAG_MODIFIERS, ParsedRule, RULE_TYPES, RuleArity, RuleTypeSchema, collect_rules,
-    lookup_rule_type, parse_rule_line, split_rule_csv, validate_rules,
+    lookup_rule_type, parse_rule_line, split_rule_csv, supports_pre_matching, validate_rules,
 };
 pub use ruleset::{
     BUILTIN_RULESETS, ExpandOptions, ExpandReport, ExpandedRule, collect_remote_ruleset_urls,

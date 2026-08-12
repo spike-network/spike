@@ -2,7 +2,7 @@
 //!
 //! Sources: https://manual.nssurge.com/rule.html and subpages.
 
-use crate::profile::ast::{Entry, Profile};
+use crate::profile::ast::{Entry, Profile, is_builtin_reject_policy};
 use crate::profile::diag::{Diagnostic, Severity};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -173,6 +173,30 @@ pub fn lookup_rule_type(name: &str) -> Option<&'static RuleTypeSchema> {
     RULE_TYPES
         .iter()
         .find(|s| s.name.eq_ignore_ascii_case(name))
+}
+
+const PRE_MATCHING_RULE_TYPES: &[&str] = &[
+    "DOMAIN",
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "DOMAIN-SET",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "GEOIP",
+    "IP-ASN",
+    "SRC-IP",
+    "DEST-PORT",
+    "SUBNET",
+    "RULE-SET",
+    "AND",
+    "OR",
+    "NOT",
+];
+
+pub fn supports_pre_matching(rule_type: &str) -> bool {
+    PRE_MATCHING_RULE_TYPES
+        .iter()
+        .any(|supported| supported.eq_ignore_ascii_case(rule_type))
 }
 
 /// Split on commas not inside parentheses.
@@ -541,6 +565,34 @@ fn validate_parsed_rule(
         }
     }
 
+    if rule
+        .flags
+        .iter()
+        .any(|flag| flag.eq_ignore_ascii_case("pre-matching"))
+    {
+        if !supports_pre_matching(&rule.rtype) {
+            diags.push(Diagnostic {
+                severity: sev(schema_as_error),
+                message: format!(
+                    "`pre-matching` is not supported on rule type `{}`",
+                    rule.rtype
+                ),
+                line: Some(line),
+                file: file.clone(),
+                section: Some("Rule".into()),
+            });
+        }
+        if !rule.policy.as_deref().is_some_and(is_builtin_reject_policy) {
+            diags.push(Diagnostic {
+                severity: sev(schema_as_error),
+                message: "`pre-matching` requires a REJECT-family policy".into(),
+                line: Some(line),
+                file: file.clone(),
+                section: Some("Rule".into()),
+            });
+        }
+    }
+
     // kv params — currently none standard; warn
     for (k, _) in &rule.params {
         diags.push(Diagnostic {
@@ -564,6 +616,45 @@ fn validate_parsed_rule(
             section: Some("Rule".into()),
         });
     }
+}
+
+/// Validate `pre-matching` after RULE-SET / DOMAIN-SET expansion so every
+/// inherited child type is checked, not just the top-level set reference.
+pub(crate) fn validate_expanded_pre_matching_rule(
+    rule: &ParsedRule,
+    line: Option<usize>,
+    file: Option<PathBuf>,
+) -> Vec<Diagnostic> {
+    if !rule
+        .flags
+        .iter()
+        .any(|flag| flag.eq_ignore_ascii_case("pre-matching"))
+    {
+        return Vec::new();
+    }
+    let mut diagnostics = Vec::new();
+    if !supports_pre_matching(&rule.rtype) {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!(
+                "`pre-matching` set contains unsupported rule type `{}`",
+                rule.rtype
+            ),
+            line,
+            file: file.clone(),
+            section: Some("Rule".into()),
+        });
+    }
+    if !rule.policy.as_deref().is_some_and(is_builtin_reject_policy) {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            message: "`pre-matching` requires a REJECT-family policy".into(),
+            line,
+            file,
+            section: Some("Rule".into()),
+        });
+    }
+    diagnostics
 }
 
 /// Collect parsed rules from profile (non-include lines only).
@@ -664,5 +755,29 @@ mod tests {
         assert_eq!(r.rtype, "AND");
         assert_eq!(r.policy.as_deref(), Some("DIRECT"));
         assert!(r.value.as_ref().unwrap().contains("SRC-IP"));
+    }
+
+    #[test]
+    fn pre_matching_rejects_unsupported_types_and_non_reject_policies() {
+        let profile = crate::profile::parse_str(
+            "[Rule]\nPROTOCOL,TCP,REJECT,pre-matching\nDOMAIN,blocked.example.test,DIRECT,pre-matching\nFINAL,DIRECT\n",
+            &crate::profile::ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let policies = profile.all_policy_names();
+        let (diagnostics, _) = validate_rules(&profile, &policies, true, true, true);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("not supported on rule type"))
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("requires a REJECT-family"))
+        );
     }
 }

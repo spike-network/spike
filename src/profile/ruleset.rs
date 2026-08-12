@@ -8,7 +8,9 @@
 
 use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
-use crate::profile::rule_schema::{ParsedRule, parse_rule_line};
+use crate::profile::rule_schema::{
+    ParsedRule, parse_rule_line, validate_expanded_pre_matching_rule,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -595,7 +597,15 @@ fn is_comment_or_empty(s: &str) -> bool {
 /// Validate rulesets: expand and surface load errors.
 pub fn validate_rulesets(profile: &Profile, options: &ExpandOptions) -> Vec<Diagnostic> {
     let report = expand_profile_rules(profile, options);
-    report.diagnostics
+    let mut diagnostics = report.diagnostics;
+    for expanded in report.rules {
+        diagnostics.extend(validate_expanded_pre_matching_rule(
+            &expanded.rule,
+            expanded.line,
+            expanded.file,
+        ));
+    }
+    diagnostics
 }
 
 /// Collect remote RULE-SET / DOMAIN-SET URLs from a profile (top-level rules only).
@@ -714,6 +724,34 @@ mod tests {
                 && r.rule.policy.as_deref() == Some("REJECT")
         }));
         assert!(report.rules.iter().any(|r| r.rule.rtype == "FINAL"));
+    }
+
+    #[test]
+    fn pre_matching_ruleset_rejects_unsupported_child_types() {
+        let dir = tempfile_dir();
+        let set_path = dir.join("invalid-pre-match.list");
+        fs::write(&set_path, "DOMAIN,blocked.example.test\nPROTOCOL,TCP\n").unwrap();
+        let profile = crate::profile::parse_str(
+            "[Rule]\nRULE-SET,invalid-pre-match.list,REJECT,pre-matching\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let diagnostics = validate_rulesets(
+            &profile,
+            &ExpandOptions {
+                base_dir: dir,
+                ..Default::default()
+            },
+        );
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic
+                    .message
+                    .contains("unsupported rule type `PROTOCOL`")
+        }));
     }
 
     #[test]

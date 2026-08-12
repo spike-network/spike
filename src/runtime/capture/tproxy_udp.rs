@@ -296,7 +296,7 @@ async fn run_manager(
                             &datagram.payload,
                             u16::MAX as usize,
                         ).await {
-                            Ok(response) => {
+                            Ok(Some(response)) => {
                                 if let Err(error) = send_tproxy_udp_reply(
                                     datagram.destination,
                                     datagram.source,
@@ -305,6 +305,7 @@ async fn run_manager(
                                     tracing::debug!(error = %error, "dropping TPROXY DNS reply");
                                 }
                             }
+                            Ok(None) => {}
                             Err(error) => {
                                 tracing::debug!(error = %error, "dropping malformed TPROXY DNS query");
                             }

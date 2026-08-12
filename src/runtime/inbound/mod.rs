@@ -32,26 +32,44 @@ use tokio::time::Instant;
 pub(crate) struct ResolvedPolicy {
     pub policy: String,
     pub rule: String,
+    pub pre_matching_reject: Option<PreMatchingReject>,
     /// Complete resolution state from rule matching. `Resolved([])` means the
     /// configured resolver failed and DIRECT must not retry through system DNS.
     pub resolved_addresses: ResolvedAddresses,
 }
 
-pub(crate) async fn resolve_policy_meta(
-    general: &GeneralSettings,
-    router: &Router,
-    dns: &Arc<DnsResolver>,
-    geoip: &GeoDb,
-    meta: RequestMeta,
-) -> ResolvedPolicy {
-    if let Some(p) = general.pre_rule_policy(&meta.host) {
-        return ResolvedPolicy {
-            policy: p.to_string(),
-            rule: "PRE-RULE".into(),
-            resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
-        };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreMatchingReject {
+    Reject,
+    Drop,
+    NoDrop,
+}
+
+impl PreMatchingReject {
+    fn from_policy(policy: &str) -> Self {
+        if policy.eq_ignore_ascii_case("REJECT-DROP") {
+            Self::Drop
+        } else if policy.eq_ignore_ascii_case("REJECT-NO-DROP") {
+            Self::NoDrop
+        } else {
+            Self::Reject
+        }
     }
-    let detail = router.match_meta_async(meta, Some(dns), Some(geoip)).await;
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Drop => "drop",
+            Self::NoDrop => "no-drop",
+        }
+    }
+}
+
+fn resolved_policy_from_detail(
+    detail: crate::runtime::router::MatchDetail,
+    dns: &Arc<DnsResolver>,
+    pre_matching: bool,
+) -> ResolvedPolicy {
     let resolved_addresses = if detail.resolved_addresses.is_unresolved() {
         ResolvedAddresses::deferred(Arc::clone(dns))
     } else {
@@ -63,8 +81,31 @@ pub(crate) async fn resolve_policy_meta(
             None => detail.rule_type,
         },
         resolved_addresses,
+        pre_matching_reject: pre_matching.then(|| PreMatchingReject::from_policy(&detail.policy)),
         policy: detail.policy,
     }
+}
+
+pub(crate) async fn resolve_policy_meta(
+    general: &GeneralSettings,
+    router: &Router,
+    dns: &Arc<DnsResolver>,
+    geoip: &GeoDb,
+    meta: RequestMeta,
+) -> ResolvedPolicy {
+    if let Some(detail) = router.match_pre_matching(&meta, Some(geoip)) {
+        return resolved_policy_from_detail(detail, dns, true);
+    }
+    if let Some(p) = general.pre_rule_policy(&meta.host) {
+        return ResolvedPolicy {
+            policy: p.to_string(),
+            rule: "PRE-RULE".into(),
+            pre_matching_reject: None,
+            resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
+        };
+    }
+    let detail = router.match_meta_async(meta, Some(dns), Some(geoip)).await;
+    resolved_policy_from_detail(detail, dns, false)
 }
 
 pub(crate) fn group_for_policy(engine: &PolicyEngine, policy: &str) -> String {

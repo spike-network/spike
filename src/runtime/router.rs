@@ -29,6 +29,8 @@ const REMOTE_RULESET_LOAD_CONCURRENCY: usize = 8;
 #[derive(Debug, Clone)]
 pub struct Router {
     rules: Vec<CompiledMatchRule>,
+    /// Extracted `pre-matching` rules, kept in original declaration order.
+    pre_matching_rules: Vec<usize>,
     /// Sorted indices of rules whose result can vary by destination address.
     address_dependent_rules: Vec<usize>,
     /// Named scripts from `[Script]` (name → body) for SCRIPT rules.
@@ -118,6 +120,7 @@ pub struct MatchDetail {
 struct CompiledMatchRule {
     matcher: MatchRule,
     value: Option<String>,
+    pre_matching: bool,
 }
 
 // --- compiled rules ---
@@ -1384,6 +1387,25 @@ impl Router {
             );
         }
 
+        let pre_matching_errors: Vec<String> = report
+            .rules
+            .iter()
+            .flat_map(|expanded| {
+                crate::profile::validate_expanded_pre_matching_rule(
+                    &expanded.rule,
+                    expanded.line,
+                    expanded.file.clone(),
+                )
+            })
+            .map(|diagnostic| diagnostic.message)
+            .collect();
+        if !pre_matching_errors.is_empty() {
+            bail!(
+                "invalid expanded pre-matching rules: {}",
+                pre_matching_errors.join("; ")
+            );
+        }
+
         Ok((Self::from_expand_report(report, profile), loaded))
     }
 
@@ -1394,14 +1416,21 @@ impl Router {
             .into_iter()
             .map(|ExpandedRule { rule, .. }| CompiledMatchRule {
                 value: rule.value.clone(),
+                pre_matching: has_flag(&rule.flags, "pre-matching"),
                 matcher: compile_rule(&rule),
             })
+            .collect();
+        let pre_matching_rules = rules
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, compiled)| compiled.pre_matching.then_some(idx))
             .collect();
         let address_dependent_rules = rules
             .iter()
             .enumerate()
             .filter_map(|(idx, compiled)| {
-                rule_depends_on_destination_ip(&compiled.matcher).then_some(idx)
+                (!compiled.pre_matching && rule_depends_on_destination_ip(&compiled.matcher))
+                    .then_some(idx)
             })
             .collect();
         let mut domain_exact = HashMap::new();
@@ -1412,7 +1441,7 @@ impl Router {
                     host,
                     extended: false,
                     ..
-                } => {
+                } if !compiled.pre_matching => {
                     domain_exact
                         .entry(host.clone())
                         .and_modify(|existing: &mut usize| *existing = (*existing).min(idx))
@@ -1422,7 +1451,7 @@ impl Router {
                     suffix,
                     extended: false,
                     ..
-                } => domain_suffix.insert(suffix, idx),
+                } if !compiled.pre_matching => domain_suffix.insert(suffix, idx),
                 _ => {}
             }
         }
@@ -1430,11 +1459,13 @@ impl Router {
             .iter()
             .enumerate()
             .filter_map(|(idx, compiled)| {
-                (!is_indexed_domain_rule(&compiled.matcher)).then_some(idx)
+                (!compiled.pre_matching && !is_indexed_domain_rule(&compiled.matcher))
+                    .then_some(idx)
             })
             .collect();
         Self {
             rules,
+            pre_matching_rules,
             address_dependent_rules,
             scripts,
             domain_exact,
@@ -1455,6 +1486,33 @@ impl Router {
 
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Evaluate only extracted early-rejection rules using metadata already
+    /// known at DNS/TCP-handshake time. This method never performs DNS
+    /// resolution and never evaluates the normal rule list a second time.
+    pub fn match_pre_matching(
+        &self,
+        meta: &RequestMeta,
+        geoip: Option<&GeoDb>,
+    ) -> Option<MatchDetail> {
+        let host = normalize_host(&meta.host);
+        let ip = meta.ip.or_else(|| host.parse().ok());
+        let resolved_addresses = ip.map_or_else(
+            || ResolvedAddresses::Unresolved,
+            |address| ResolvedAddresses::resolved([address]),
+        );
+        let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host);
+        for &idx in &self.pre_matching_rules {
+            let compiled = &self.rules[idx];
+            if rule_needs_resolve(&compiled.matcher) && ip.is_none() {
+                continue;
+            }
+            if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
+                return Some(detail);
+            }
+        }
+        None
     }
 
     #[allow(dead_code)] // used by unit tests
@@ -1875,6 +1933,89 @@ mod tests {
         )
         .unwrap();
         Router::from_profile(&profile, PathBuf::from("."))
+    }
+
+    #[test]
+    fn pre_matching_is_extracted_in_order_and_skipped_by_normal_matching() {
+        let router = router(
+            "[Rule]\nDOMAIN-SUFFIX,example.test,REJECT-DROP,pre-matching\nDOMAIN,blocked.example.test,DIRECT\nFINAL,REJECT\n",
+        );
+        let meta = RequestMeta {
+            host: "blocked.example.test".into(),
+            port: 443,
+            protocol: Some("TCP".into()),
+            ..Default::default()
+        };
+
+        let early = router.match_pre_matching(&meta, None).unwrap();
+        assert_eq!(early.policy, "REJECT-DROP");
+        assert_eq!(early.rule_index, Some(0));
+        let normal = router.match_policy(&meta);
+        assert_eq!(normal, "DIRECT");
+    }
+
+    #[test]
+    fn pre_matching_uses_only_metadata_available_at_the_early_stage() {
+        let router = router(
+            "[Rule]\nIP-CIDR,203.0.113.0/24,REJECT,pre-matching\nDEST-PORT,443,REJECT-NO-DROP,pre-matching\nFINAL,DIRECT\n",
+        );
+        let unresolved = RequestMeta {
+            host: "service.example.test".into(),
+            port: 443,
+            protocol: Some("TCP".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            router.match_pre_matching(&unresolved, None).unwrap().policy,
+            "REJECT-NO-DROP"
+        );
+        let resolved = RequestMeta {
+            ip: Some("203.0.113.7".parse().unwrap()),
+            ..unresolved
+        };
+        assert_eq!(
+            router.match_pre_matching(&resolved, None).unwrap().policy,
+            "REJECT"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_policy_checks_pre_matching_before_pre_rules_without_dns() {
+        let profile = parse_str(
+            "[Rule]\nDOMAIN,blocked.example.test,REJECT,pre-matching\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let router = Router::from_profile(&profile, PathBuf::from("."));
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let general = crate::runtime::general::GeneralSettings {
+            skip_proxy: vec![crate::runtime::general::SkipPattern::Exact(
+                "blocked.example.test".into(),
+            )],
+            ..Default::default()
+        };
+        let route = crate::runtime::inbound::resolve_policy_meta(
+            &general,
+            &router,
+            &resolver,
+            &GeoDb::empty(),
+            RequestMeta {
+                host: "blocked.example.test".into(),
+                port: 443,
+                protocol: Some("TCP".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(route.policy, "REJECT");
+        assert_eq!(route.rule, "DOMAIN#0");
     }
 
     #[test]

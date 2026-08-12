@@ -106,14 +106,23 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
             record_data_plane_fallback_chain(&policy_name);
             info!(%peer, %host, port, id = cid, "HTTP CONNECT");
-            // CONNECT cannot deliver an HTML body after tunnel setup; close with 403.
-            let _ = client
-                .write_all(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
+            let rejection = route
+                .pre_matching_reject
+                .map_or("normal", super::PreMatchingReject::as_str);
+            if route.pre_matching_reject != Some(super::PreMatchingReject::Drop) {
+                // CONNECT cannot deliver an HTML body after tunnel setup; close with 403.
+                let _ = client
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
             conn_log
-                .finish(cid, false, Some("rejected by policy".into()))
+                .finish(
+                    cid,
+                    false,
+                    Some(format!("rejected by policy ({rejection})")),
+                )
                 .await;
             return Ok(());
         }
@@ -222,15 +231,24 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
         record_data_plane_fallback_chain(&policy_name);
         info!(%peer, %method, %host, port, id = cid, "HTTP request");
-        write_reject_response(
-            &mut client,
-            ctx.general.show_error_page_for_reject,
-            &host,
-            &policy_name,
-        )
-        .await?;
+        let rejection = route
+            .pre_matching_reject
+            .map_or("normal", super::PreMatchingReject::as_str);
+        if route.pre_matching_reject != Some(super::PreMatchingReject::Drop) {
+            write_reject_response(
+                &mut client,
+                ctx.general.show_error_page_for_reject,
+                &host,
+                &policy_name,
+            )
+            .await?;
+        }
         conn_log
-            .finish(cid, false, Some("rejected by policy".into()))
+            .finish(
+                cid,
+                false,
+                Some(format!("rejected by policy ({rejection})")),
+            )
             .await;
         return Ok(());
     }

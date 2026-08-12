@@ -368,7 +368,7 @@ const RULE_MODIFIER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("force-remote-dns", CapabilityStatus::ParseOnly),
     registered("dns-failed", CapabilityStatus::Active),
     registered("extended-routing", CapabilityStatus::ParseOnly),
-    registered("pre-matching", CapabilityStatus::ParseOnly),
+    registered("pre-matching", CapabilityStatus::Active),
 ];
 
 const fn classified(status: CapabilityStatus, reason: &'static str) -> Classification {
@@ -1944,7 +1944,29 @@ fn rule_modifier_classification(rule_type: &str, name: &str) -> Classification {
         }
         "extended-matching" if matches!(rule_type, "DOMAIN" | "DOMAIN-SUFFIX") => registered,
         "dns-failed" if rule_type == "FINAL" => registered,
-        "force-remote-dns" | "extended-routing" | "pre-matching" => registered,
+        "pre-matching"
+            if matches!(
+                rule_type,
+                "DOMAIN"
+                    | "DOMAIN-SUFFIX"
+                    | "DOMAIN-KEYWORD"
+                    | "IP-CIDR"
+                    | "IP-CIDR6"
+                    | "GEOIP"
+                    | "IP-ASN"
+                    | "SRC-IP"
+                    | "DEST-PORT"
+                    | "SUBNET"
+                    | "RULE-SET"
+                    | "DOMAIN-SET"
+                    | "AND"
+                    | "OR"
+                    | "NOT"
+            ) =>
+        {
+            registered
+        }
+        "force-remote-dns" | "extended-routing" => registered,
         _ => classified(
             CapabilityStatus::ParseOnly,
             "modifier is accepted on this rule line but has no runtime effect in this context",

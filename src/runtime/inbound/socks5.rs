@@ -82,6 +82,24 @@ where
             ctx.activity.bind(cid, connection.activity_marker());
             record_data_plane_request(cid, &route, &host);
 
+            if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+                record_data_plane_fallback_chain(&policy_name);
+                let rejection = route
+                    .pre_matching_reject
+                    .map_or("normal", super::PreMatchingReject::as_str);
+                if route.pre_matching_reject != Some(super::PreMatchingReject::Drop) {
+                    socks_reply(&mut client, 0x02).await?;
+                }
+                conn_log
+                    .finish(
+                        cid,
+                        false,
+                        Some(format!("rejected by policy ({rejection})")),
+                    )
+                    .await;
+                return Ok(());
+            }
+
             match connection
                 .run(engine.dial_with_resolution(
                     &policy_name,

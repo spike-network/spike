@@ -247,11 +247,12 @@ async fn run_manager(
                             &datagram.payload,
                             sink.max_udp_payload(),
                         ).await {
-                            Ok(response) => {
+                            Ok(Some(response)) => {
                                 if let Err(error) = sink.send_udp_reply(datagram.flow, &response).await {
                                     tracing::debug!(error = %error, "dropping TUN DNS reply");
                                 }
                             }
+                            Ok(None) => {}
                             Err(error) => {
                                 tracing::debug!(error = %error, "dropping malformed TUN DNS query");
                             }

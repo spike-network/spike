@@ -890,6 +890,19 @@ impl DnsResolver {
         .context("system DNS servers failed")
     }
 
+    fn pre_matching_policy(&self, host: &str) -> Option<String> {
+        let outbound = self.outbound.as_ref()?;
+        let detail = outbound.router.match_pre_matching(
+            &RequestMeta {
+                host: host.to_string(),
+                protocol: Some("DNS".into()),
+                ..Default::default()
+            },
+            Some(&outbound.geoip),
+        )?;
+        Some(detail.policy)
+    }
+
     async fn exchange_relay_message(
         &self,
         upstream: &EncryptedUpstream,
@@ -3245,9 +3258,10 @@ async fn run_hijack_udp(
                     async move {
                         let _permit = permit;
                         match answer_udp_query(&resolver, &req, MAX_UDP_DNS_PAYLOAD).await {
-                            Ok(resp) => {
+                            Ok(Some(resp)) => {
                                 let _ = sock.send_to(&resp, peer).await;
                             }
+                            Ok(None) => {}
                             Err(e) => debug!(error = %e, "hijack dns answer failed"),
                         }
                     }
@@ -3319,7 +3333,9 @@ where
             stream.shutdown().await?;
             return Ok(());
         };
-        let response = answer_query(resolver, &request).await?;
+        let Some(response) = answer_query(resolver, &request).await? else {
+            continue;
+        };
         let length =
             u16::try_from(response.len()).context("DNS TCP response exceeds 65535 bytes")?;
         tokio::time::timeout(DNS_TCP_IDLE_TIMEOUT, async {
@@ -3361,16 +3377,18 @@ pub(crate) async fn answer_udp_query(
     resolver: &DnsResolver,
     request: &[u8],
     transport_limit: usize,
-) -> Result<Vec<u8>> {
-    let response = answer_query(resolver, request).await?;
+) -> Result<Option<Vec<u8>>> {
+    let Some(response) = answer_query(resolver, request).await? else {
+        return Ok(None);
+    };
     let limit = dns_udp_payload_limit(request)?.min(transport_limit);
     if response.len() <= limit {
-        return Ok(response);
+        return Ok(Some(response));
     }
-    truncate_dns_response(&response)
+    truncate_dns_response(&response).map(Some)
 }
 
-async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
+async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Option<Vec<u8>>> {
     if req.len() < 12 {
         bail!("short query");
     }
@@ -3387,15 +3405,24 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
     if question.qclass != 1 {
         bail!("unsupported DNS question class {}", question.qclass);
     }
+    if let Some(policy) = resolver.pre_matching_policy(&question.name) {
+        if policy.eq_ignore_ascii_case("REJECT-DROP") {
+            return Ok(None);
+        }
+        if policy.eq_ignore_ascii_case("REJECT-NO-DROP") && question.qtype == 1 {
+            return Ok(Some(address_response(req, &question, [198, 18, 0, 244])?));
+        }
+        return Ok(Some(dns_error_response(req, &question, 0)?));
+    }
     if normalize_name(&question.name) == "use-application-dns.net" {
-        return dns_error_response(req, &question, 3);
+        return Ok(Some(dns_error_response(req, &question, 3)?));
     }
     if question.qtype == 65 && !resolver.cfg.allow_svcb {
-        return dns_error_response(req, &question, 4);
+        return Ok(Some(dns_error_response(req, &question, 4)?));
     }
     if !matches!(question.qtype, 1 | 28) {
         return match resolver.relay_message(req, &question.name).await {
-            Ok(response) => Ok(response),
+            Ok(response) => Ok(Some(response)),
             Err(error) => {
                 debug!(
                     host = %question.name,
@@ -3403,7 +3430,7 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
                     %error,
                     "non-address DNS relay failed; returning SERVFAIL"
                 );
-                dns_error_response(req, &question, 2)
+                Ok(Some(dns_error_response(req, &question, 2)?))
             }
         };
     }
@@ -3448,7 +3475,21 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
     if out.len() > MAX_DNS_MESSAGE_SIZE {
         bail!("DNS response exceeds 65535 bytes");
     }
-    Ok(out)
+    Ok(Some(out))
+}
+
+fn address_response(request: &[u8], question: &DnsQuestion, address: [u8; 4]) -> Result<Vec<u8>> {
+    let mut response = dns_error_response(request, question, 0)?;
+    response[6..8].copy_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&[
+        0xc0, 0x0c, // question-name pointer
+        0x00, 0x01, // A
+        0x00, 0x01, // IN
+        0x00, 0x00, 0x00, 0x3c, // 60s TTL
+        0x00, 0x04,
+    ]);
+    response.extend_from_slice(&address);
+    Ok(response)
 }
 
 fn dns_error_response(req: &[u8], question: &DnsQuestion, rcode: u16) -> Result<Vec<u8>> {
@@ -5586,6 +5627,7 @@ mod tests {
         let query = build_query("large.test", 1).unwrap();
         let truncated = answer_udp_query(&resolver, &query, MAX_UDP_DNS_PAYLOAD)
             .await
+            .unwrap()
             .unwrap();
         assert!(truncated.len() <= 512);
         assert_ne!(u16::from_be_bytes([truncated[2], truncated[3]]) & 0x0200, 0);
@@ -5594,6 +5636,7 @@ mod tests {
         let edns = add_edns(query, MAX_UDP_DNS_PAYLOAD as u16);
         let full = answer_udp_query(&resolver, &edns, MAX_UDP_DNS_PAYLOAD)
             .await
+            .unwrap()
             .unwrap();
         assert!(full.len() > 512);
         assert_eq!(u16::from_be_bytes([full[2], full[3]]) & 0x0200, 0);
@@ -5719,7 +5762,7 @@ mod tests {
         });
 
         let query = build_query("child.example.test", 16).unwrap();
-        let response = answer_query(&resolver, &query).await.unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap().unwrap();
         assert_eq!(response, domain_task.await.unwrap());
         assert!(normal_task.await.unwrap().is_err());
     }
@@ -5759,7 +5802,7 @@ mod tests {
         });
 
         let query = build_query("missing.example.test", 15).unwrap();
-        let response = answer_query(&resolver, &query).await.unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap().unwrap();
         assert_eq!(response, server.await.unwrap());
         assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 3);
         assert_eq!(u16::from_be_bytes([response[8], response[9]]), 1);
@@ -6199,7 +6242,7 @@ mod tests {
             ..Default::default()
         });
         let query = build_query("example.com", 15).unwrap();
-        let response = answer_query(&resolver, &query).await.unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap().unwrap();
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
         assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 2);
     }
@@ -6220,7 +6263,7 @@ mod tests {
         });
 
         let svcb = build_query("service.example.test", 65).unwrap();
-        let svcb_response = answer_query(&resolver, &svcb).await.unwrap();
+        let svcb_response = answer_query(&resolver, &svcb).await.unwrap().unwrap();
         assert_eq!(
             u16::from_be_bytes([svcb_response[2], svcb_response[3]]) & 0xf,
             4
@@ -6229,7 +6272,7 @@ mod tests {
 
         for qtype in [1, 28, 65] {
             let canary = build_query("USE-APPLICATION-DNS.NET.", qtype).unwrap();
-            let canary_response = answer_query(&resolver, &canary).await.unwrap();
+            let canary_response = answer_query(&resolver, &canary).await.unwrap().unwrap();
             assert_eq!(
                 u16::from_be_bytes([canary_response[2], canary_response[3]]) & 0xf,
                 3
@@ -6269,9 +6312,40 @@ mod tests {
         });
 
         let query = build_query("service.example.test", 65).unwrap();
-        let response = answer_query(&resolver, &query).await.unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap().unwrap();
         assert_eq!(response, server.await.unwrap());
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);
+    }
+
+    #[tokio::test]
+    async fn dns_pre_matching_distinguishes_reject_drop_and_no_drop() {
+        let rules = "[Rule]\nDOMAIN,no-record.example.test,REJECT,pre-matching\nDOMAIN,drop.example.test,REJECT-DROP,pre-matching\nDOMAIN,sink.example.test,REJECT-NO-DROP,pre-matching\nFINAL,DIRECT\n";
+        let resolver = outbound_resolver(
+            DnsConfig {
+                read_etc_hosts: false,
+                fake_ip_enabled: true,
+                ..Default::default()
+            },
+            rules,
+            None,
+        )
+        .await;
+
+        let no_record = build_query("no-record.example.test", 1).unwrap();
+        let response = answer_query(&resolver, &no_record).await.unwrap().unwrap();
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+
+        let dropped = build_query("drop.example.test", 1).unwrap();
+        assert!(answer_query(&resolver, &dropped).await.unwrap().is_none());
+
+        let sink = build_query("sink.example.test", 1).unwrap();
+        let response = answer_query(&resolver, &sink).await.unwrap().unwrap();
+        assert_eq!(&response[response.len() - 4..], &[198, 18, 0, 244]);
+        assert!(resolver.fake.read().await.by_name.is_empty());
+
+        let sink_txt = build_query("sink.example.test", 16).unwrap();
+        let response = answer_query(&resolver, &sink_txt).await.unwrap().unwrap();
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
     }
 
     #[test]
