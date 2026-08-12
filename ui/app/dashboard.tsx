@@ -1,5 +1,5 @@
 import {
-	FormEvent,
+	type FormEvent,
 	useCallback,
 	useEffect,
 	useMemo,
@@ -7,7 +7,7 @@ import {
 	useState,
 } from "react";
 import {
-	ConnectionConfig,
+	type ConnectionConfig,
 	DEFAULT_BASE_URL,
 	clearConnection,
 	loadConnection,
@@ -15,27 +15,27 @@ import {
 	saveConnection,
 } from "@/lib/connection";
 import {
-	ControlDnsFlush,
-	ControlDnsQuery,
-	ControlGroupTestResult,
-	ControlGroupTestStatus,
-	ControlGroupTestTask,
-	ControlGroupTestTasks,
-	ControlLogEntry,
-	ControlLogs,
-	ControlProvider,
-	ControlProviderRefreshResult,
-	ControlProviders,
-	ControlRouteContext,
-	ControlRouteExplanation,
-	Connection,
-	Group,
-	GroupMemberInfo,
+	type ControlDnsFlush,
+	type ControlDnsQuery,
+	type ControlGroupTestResult,
+	type ControlGroupTestStatus,
+	type ControlGroupTestTask,
+	type ControlGroupTestTasks,
+	type ControlLogEntry,
+	type ControlLogs,
+	type ControlProvider,
+	type ControlProviderRefreshResult,
+	type ControlProviders,
+	type ControlRouteContext,
+	type ControlRouteExplanation,
+	type Connection,
+	type Group,
+	type GroupMemberInfo,
 	LEGACY_GROUP_TEST_TIMEOUT_MS,
-	Overview,
-	ProviderRefreshStatus,
+	type Overview,
+	type ProviderRefreshStatus,
 	SpikeClientError,
-	StatusResponse,
+	type StatusResponse,
 	apiFetch,
 	consumeSse,
 	dnsQueryRequest,
@@ -97,7 +97,7 @@ function latencyClass(latency?: number | null): string {
 	return "latency-slow";
 }
 
-/** Display labels for protocol / nested-group kinds (zashboard-style casing). */
+/** Display labels for protocol / nested-group kinds (product typography, not raw slugs). */
 function formatMemberType(type: string): string {
 	switch (type.toLowerCase()) {
 		case "shadowsocks":
@@ -114,16 +114,30 @@ function formatMemberType(type: string): string {
 		case "https":
 			return "HTTPS";
 		case "socks5":
-		case "socks5-tls":
 			return "SOCKS5";
+		case "socks5-tls":
+			return "SOCKS5-TLS";
 		case "hysteria2":
 			return "Hysteria2";
 		case "tuic":
+		case "tuic-v5":
 			return "TUIC";
 		case "anytls":
 			return "AnyTLS";
 		case "h2-connect":
 			return "H2";
+		case "ssh":
+			return "SSH";
+		case "wireguard":
+			return "WireGuard";
+		case "tailscale":
+			return "Tailscale";
+		case "external":
+			return "External";
+		case "tcp":
+			return "TCP";
+		case "udp":
+			return "UDP";
 		case "direct":
 			return "DIRECT";
 		case "reject":
@@ -132,6 +146,7 @@ function formatMemberType(type: string): string {
 			return "Select";
 		case "url-test":
 		case "urltest":
+		case "url":
 			return "URL-Test";
 		case "fallback":
 			return "Fallback";
@@ -140,11 +155,22 @@ function formatMemberType(type: string): string {
 			return "Load-Balance";
 		case "smart":
 			return "Smart";
+		case "other":
+			return "Other";
 		case "unknown":
 			return "Unknown";
 		default:
-			return type;
+			return titleCaseType(type);
 	}
+}
+
+/** Title-case unknown hyphenated type slugs (`foo_bar` → `Foo-Bar`). */
+function titleCaseType(type: string): string {
+	return type
+		.split(/[-_\s]+/u)
+		.filter(Boolean)
+		.map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+		.join("-");
 }
 
 function memberTypeLabel(info?: GroupMemberInfo): string | null {
@@ -2184,7 +2210,9 @@ function GroupGrid({
 									<div className="group-title-line">
 										<h2>{group.name}</h2>
 										<div className="group-badges">
-											<span className="kind-badge">{group.kind}</span>
+											<span className="kind-badge">
+												{formatMemberType(group.kind)}
+											</span>
 											{group.override_member && (
 												<span className="override-badge">override</span>
 											)}
@@ -2497,7 +2525,7 @@ function ConnectionTable({
 									<td>
 										<span className="policy-pill">{item.policy}</span>
 									</td>
-									<td className="mono subtle">{item.kind}</td>
+									<td className="mono subtle">{formatMemberType(item.kind)}</td>
 									<td>{live ? "live" : duration(item.duration_ms)}</td>
 									<td>
 										<span
@@ -2944,9 +2972,10 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
 					</span>
 					<strong>{terminal}</strong>
 					<small>
-						{result.resolution.outbound_type ??
-							result.resolution.builtin_action ??
-							"no outbound type"}
+						{result.resolution.outbound_type
+							? formatMemberType(result.resolution.outbound_type)
+							: (result.resolution.builtin_action?.toUpperCase() ??
+								"No outbound type")}
 					</small>
 				</div>
 				<span>revision {result.revision}</span>
@@ -2998,7 +3027,7 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
 							<span className="stage-badge">{step.stage}</span>
 							<div>
 								<strong>{step.name}</strong>
-								<small>{step.kind}</small>
+								<small>{formatMemberType(step.kind)}</small>
 							</div>
 							<span className="route-arrow">→</span>
 							<div>

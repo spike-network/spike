@@ -2,7 +2,8 @@
 
 :root {
 	--font-geist-sans: "Geist", Arial, sans-serif;
-	--font-geist-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+	--font-geist-mono:
+		"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 	--ink: #171b1a;
 	--muted: #69716d;
 	--line: #dfe4df;
@@ -1135,7 +1136,9 @@ td small {
 	font:
 		8px / 1 var(--font-geist-mono),
 		monospace;
-	text-transform: uppercase;
+	letter-spacing: 0.02em;
+	/* Keep product casing from formatMemberType (Select / URL-Test / …). */
+	text-transform: none;
 }
 .group-badges {
 	display: flex;
