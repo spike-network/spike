@@ -132,6 +132,11 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
         modifiers: &[],
     },
     RuleTypeSchema {
+        name: "HOSTNAME-TYPE",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
         name: "SUBNET",
         arity: RuleArity::ValuePolicy,
         modifiers: &[],
@@ -553,6 +558,17 @@ fn validate_parsed_rule(
                     });
                 }
             }
+            "HOSTNAME-TYPE" if !matches!(val.as_str(), "IPv4" | "IPv6" | "DOMAIN" | "SIMPLE") => {
+                diags.push(Diagnostic {
+                    severity: sev(schema_as_error),
+                    message: format!(
+                        "HOSTNAME-TYPE value `{val}` must be one of IPv4, IPv6, DOMAIN, SIMPLE"
+                    ),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Rule".into()),
+                });
+            }
             _ => {}
         }
     }
@@ -781,6 +797,36 @@ mod tests {
             assert!(
                 !valid_port_expression(value),
                 "accepted invalid expression {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_hostname_type_with_exact_case() {
+        for value in ["IPv4", "IPv6", "DOMAIN", "SIMPLE"] {
+            let profile = crate::profile::parse_str(
+                &format!("[Rule]\nHOSTNAME-TYPE,{value},DIRECT\n"),
+                &crate::profile::ParseOptions::default(),
+            )
+            .unwrap();
+            let (diagnostics, _) =
+                validate_rules(&profile, &profile.all_policy_names(), true, true, true);
+            assert!(diagnostics.is_empty(), "rejected {value}: {diagnostics:?}");
+        }
+
+        for value in ["IPV4", "ipv6", "domain", "simple", "HOST"] {
+            let profile = crate::profile::parse_str(
+                &format!("[Rule]\nHOSTNAME-TYPE,{value},DIRECT\n"),
+                &crate::profile::ParseOptions::default(),
+            )
+            .unwrap();
+            let (diagnostics, _) =
+                validate_rules(&profile, &profile.all_policy_names(), true, true, true);
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains("must be one of")),
+                "accepted {value}"
             );
         }
     }

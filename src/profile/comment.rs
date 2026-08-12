@@ -209,6 +209,7 @@ fn index_config_start(s: &str) -> Option<usize> {
         "IN-PORT,",
         "DEST-PORT,",
         "PROTOCOL,",
+        "HOSTNAME-TYPE,",
         "SUBNET,",
         "SCRIPT,",
         "RULE-SET,",

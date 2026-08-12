@@ -230,6 +230,7 @@ const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("IN-PORT", CapabilityStatus::Active),
     registered("DEST-PORT", CapabilityStatus::Active),
     registered("PROTOCOL", CapabilityStatus::Active),
+    registered("HOSTNAME-TYPE", CapabilityStatus::Active),
     registered("SUBNET", CapabilityStatus::Partial),
     registered("SCRIPT", CapabilityStatus::Partial),
     registered("RULE-SET", CapabilityStatus::Partial),
@@ -1095,8 +1096,8 @@ fn general_key_classification(name: &str) -> Classification {
 fn rule_classification(name: &str) -> Classification {
     match name.to_ascii_uppercase().as_str() {
         "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" | "IP-CIDR"
-        | "IP-CIDR6" | "SRC-IP" | "SRC-PORT" | "DEST-PORT" | "PROTOCOL" | "AND" | "OR" | "NOT"
-        | "FINAL" => classified(
+        | "IP-CIDR6" | "SRC-IP" | "SRC-PORT" | "DEST-PORT" | "PROTOCOL" | "HOSTNAME-TYPE"
+        | "AND" | "OR" | "NOT" | "FINAL" => classified(
             CapabilityStatus::Active,
             "matched by the current ordered router",
         ),

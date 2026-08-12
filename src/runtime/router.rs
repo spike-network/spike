@@ -203,6 +203,10 @@ enum MatchRule {
         proto: String,
         policy: String,
     },
+    HostnameType {
+        kind: HostnameType,
+        policy: String,
+    },
     Subnet {
         expr: SubnetExpr,
         policy: String,
@@ -287,6 +291,9 @@ enum MatchCond {
     Protocol {
         proto: String,
     },
+    HostnameType {
+        kind: HostnameType,
+    },
     Subnet {
         expr: SubnetExpr,
     },
@@ -362,6 +369,36 @@ impl IpNet {
 struct PortSet {
     /// Inclusive ranges
     ranges: Vec<(u16, u16)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostnameType {
+    Ipv4,
+    Ipv6,
+    Domain,
+    Simple,
+}
+
+impl HostnameType {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "IPv4" => Some(Self::Ipv4),
+            "IPv6" => Some(Self::Ipv6),
+            "DOMAIN" => Some(Self::Domain),
+            "SIMPLE" => Some(Self::Simple),
+            _ => None,
+        }
+    }
+
+    fn matches(self, host: &str) -> bool {
+        match (self, host.parse::<IpAddr>()) {
+            (Self::Ipv4, Ok(IpAddr::V4(_))) => true,
+            (Self::Ipv6, Ok(IpAddr::V6(_))) => true,
+            (Self::Domain, Err(_)) => host.contains('.'),
+            (Self::Simple, Err(_)) => !host.contains('.'),
+            _ => false,
+        }
+    }
 }
 
 impl PortSet {
@@ -577,6 +614,9 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
             proto: value.to_ascii_uppercase(),
             policy,
         },
+        "HOSTNAME-TYPE" => HostnameType::parse(value).map_or(MatchRule::Skip, |kind| {
+            MatchRule::HostnameType { kind, policy }
+        }),
         "SUBNET" => MatchRule::Subnet {
             expr: SubnetExpr::parse(value),
             policy,
@@ -730,6 +770,7 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
         MatchRule::InPort { ports, .. } => MatchCond::InPort { ports },
         MatchRule::DestPort { ports, .. } => MatchCond::DestPort { ports },
         MatchRule::Protocol { proto, .. } => MatchCond::Protocol { proto },
+        MatchRule::HostnameType { kind, .. } => MatchCond::HostnameType { kind },
         MatchRule::Subnet { expr, .. } => MatchCond::Subnet { expr },
         MatchRule::Script { name, .. } => MatchCond::Script { name },
         MatchRule::And { children, .. } => MatchCond::And { children },
@@ -1104,6 +1145,7 @@ impl<'a> MatchCtx<'a> {
                 .unwrap_or(false),
             MatchCond::DestPort { ports } => ports.contains(self.meta.port),
             MatchCond::Protocol { proto } => protocol_match(self.meta.protocol.as_deref(), proto),
+            MatchCond::HostnameType { kind } => kind.matches(host),
             MatchCond::Subnet { expr } => subnet_match(expr, self.meta),
             MatchCond::Script { name } => script_match(self.scripts, name, self.meta),
             MatchCond::And { children } => children.iter().all(|c| self.cond(c)),
@@ -1173,6 +1215,7 @@ impl<'a> MatchCtx<'a> {
             MatchRule::Protocol { proto, .. } => {
                 protocol_match(self.meta.protocol.as_deref(), proto)
             }
+            MatchRule::HostnameType { kind, .. } => kind.matches(self.host),
             MatchRule::Subnet { expr, .. } => subnet_match(expr, self.meta),
             MatchRule::Script { name, .. } => script_match(self.scripts, name, self.meta),
             MatchRule::And { children, .. } => children.iter().all(|c| self.cond(c)),
@@ -1293,6 +1336,7 @@ fn rule_policy(rule: &MatchRule) -> Option<&str> {
         | MatchRule::InPort { policy, .. }
         | MatchRule::DestPort { policy, .. }
         | MatchRule::Protocol { policy, .. }
+        | MatchRule::HostnameType { policy, .. }
         | MatchRule::Subnet { policy, .. }
         | MatchRule::Script { policy, .. }
         | MatchRule::And { policy, .. }
@@ -1321,6 +1365,7 @@ fn rule_type_name(r: &MatchRule) -> &'static str {
         MatchRule::InPort { .. } => "IN-PORT",
         MatchRule::DestPort { .. } => "DEST-PORT",
         MatchRule::Protocol { .. } => "PROTOCOL",
+        MatchRule::HostnameType { .. } => "HOSTNAME-TYPE",
         MatchRule::Subnet { .. } => "SUBNET",
         MatchRule::Script { .. } => "SCRIPT",
         MatchRule::And { .. } => "AND",
@@ -2819,6 +2864,67 @@ FINAL,DIRECT
                 .expect("source-port pre-matching rule should match")
                 .rule_type,
             "SRC-PORT"
+        );
+    }
+
+    #[test]
+    fn hostname_type_distinguishes_literals_domains_and_simple_names() {
+        for (value, host) in [
+            ("IPv4", "192.0.2.1"),
+            ("IPv6", "[2001:db8::1]"),
+            ("DOMAIN", "service.example.test."),
+            ("SIMPLE", "localhost"),
+        ] {
+            let r = router(&format!(
+                "[Rule]\nHOSTNAME-TYPE,{value},MATCH\nFINAL,DIRECT\n"
+            ));
+            assert_eq!(
+                r.match_policy(&RequestMeta {
+                    host: host.into(),
+                    port: 443,
+                    ..Default::default()
+                }),
+                "MATCH",
+                "{value} did not match {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostname_type_uses_recovered_fake_ip_hostname() {
+        let r = router(
+            "[Rule]\n\
+             HOSTNAME-TYPE,IPv4,IP\n\
+             HOSTNAME-TYPE,DOMAIN,NAME\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "restored.example.test".into(),
+                port: 443,
+                // Transparent capture keeps the original destination address
+                // out of `ip` once fake-IP recovery supplies a hostname.
+                ip: None,
+                ..Default::default()
+            }),
+            "NAME"
+        );
+    }
+
+    #[test]
+    fn hostname_type_works_in_logical_rules() {
+        let r = router(
+            "[Rule]\n\
+             AND,((HOSTNAME-TYPE,SIMPLE),(DEST-PORT,80)),MATCH\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "localhost".into(),
+                port: 80,
+                ..Default::default()
+            }),
+            "MATCH"
         );
     }
 
