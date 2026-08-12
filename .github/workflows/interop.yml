@@ -586,11 +586,13 @@ jobs:
           retention-days: 7
 
   masque:
-    name: MASQUE CONNECT-UDP reference server
+    name: MASQUE CONNECT TCP/UDP/auth/cert/hopping/recovery/chaining
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
+      SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: target/interop-logs/masque
+      SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-masque
 
     steps:
       - name: Check out repository
@@ -624,6 +626,32 @@ jobs:
           cargo test --features interop-masque --test interop_masque
           masque_connect_udp_interoperates_with_quic_go
           -- --ignored --exact --nocapture
+
+      - name: Run MASQUE ordinary CONNECT matrix
+        run: >-
+          cargo test --features interop-masque --test interop_masque
+          masque_tcp_auth_mtls_hopping_and_recovery_interoperate
+          -- --ignored --exact --nocapture
+
+      - name: Run MASQUE CONNECT-UDP and datagram-underlying matrix
+        run: >-
+          cargo test --features interop-masque --test interop_masque
+          masque_udp_auth_recovery_and_datagram_underlying_interoperate
+          -- --ignored --exact --nocapture
+
+      - name: Remove leaked interop resources
+        if: always()
+        shell: bash
+        run: |
+          containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${containers}" ]]; then
+            docker rm --force ${containers}
+          fi
+
+          networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
+          if [[ -n "${networks}" ]]; then
+            docker network rm ${networks}
+          fi
 
       - name: Upload MASQUE service logs
         if: always()

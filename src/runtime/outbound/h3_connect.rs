@@ -282,7 +282,7 @@ impl H3SessionPool {
         let (session, permit) = self
             .reserve_or_connect(config, opts, &mut datagram, policy_transport)
             .await?;
-        match session.open_stream(request, permit).await {
+        match session.open_stream(request, permit, opts.timeout).await {
             Ok(stream) => Ok(stream),
             Err(error) if error.downcast_ref::<ConnectStatusError>().is_some() => {
                 if !session.alive() {
@@ -296,7 +296,7 @@ impl H3SessionPool {
                     .reserve_or_connect(config, opts, &mut datagram, policy_transport)
                     .await?;
                 replacement
-                    .open_stream(retry_request, permit)
+                    .open_stream(retry_request, permit, opts.timeout)
                     .await
                     .with_context(|| format!("HTTP/3 replacement after: {error:#}"))
             }
@@ -498,23 +498,27 @@ impl H3Session {
         self: &Arc<Self>,
         mut request: Request<()>,
         permit: OwnedSemaphorePermit,
+        timeout: Duration,
     ) -> Result<H3ConnectStream> {
         self.apply_request_headers(&mut request)?;
         let mut sender = self.sender.clone();
-        let mut request_stream = sender
-            .send_request(request)
-            .await
-            .context("send HTTP/3 CONNECT request")?;
-        let response = request_stream
-            .recv_response()
-            .await
-            .context("receive HTTP/3 CONNECT response")?;
+        let mut request_stream =
+            match tokio::time::timeout(timeout, sender.send_request(request)).await {
+                Ok(result) => result.context("send HTTP/3 CONNECT request")?,
+                Err(_) => {
+                    self.retire("CONNECT request timed out");
+                    anyhow::bail!("HTTP/3 CONNECT request timed out after {timeout:?}");
+                }
+            };
+        let response = match tokio::time::timeout(timeout, request_stream.recv_response()).await {
+            Ok(result) => result.context("receive HTTP/3 CONNECT response")?,
+            Err(_) => {
+                self.retire("CONNECT response timed out");
+                anyhow::bail!("HTTP/3 CONNECT response timed out after {timeout:?}");
+            }
+        };
         if response.status() == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            self.dead.store(true, Ordering::Release);
-            self.connection.close(
-                quinn::VarInt::from_u32(0x10c),
-                b"proxy authentication rejected",
-            );
+            self.retire("proxy authentication rejected");
         }
         if !response.status().is_success() {
             return Err(ConnectStatusError(response.status()).into());
@@ -534,10 +538,14 @@ impl H3Session {
     ) -> Result<H3ConnectUdp> {
         self.apply_request_headers(&mut request)?;
         let mut sender = self.sender.clone();
-        let mut request_stream = sender
-            .send_request(request)
-            .await
-            .context("send HTTP/3 CONNECT-UDP request")?;
+        let mut request_stream =
+            match tokio::time::timeout(timeout, sender.send_request(request)).await {
+                Ok(result) => result.context("send HTTP/3 CONNECT-UDP request")?,
+                Err(_) => {
+                    self.retire("CONNECT-UDP request timed out");
+                    anyhow::bail!("HTTP/3 CONNECT-UDP request timed out after {timeout:?}");
+                }
+            };
         let quarter_stream_id = request_stream.id().index();
         let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_FLOW_CHANNEL_CAPACITY);
         self.datagram_flows
@@ -545,19 +553,20 @@ impl H3Session {
             .expect("HTTP/3 datagram flow registry poisoned")
             .insert(quarter_stream_id, datagram_tx.clone());
 
-        let response = match request_stream.recv_response().await {
-            Ok(response) => response,
-            Err(error) => {
+        let response = match tokio::time::timeout(timeout, request_stream.recv_response()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
                 self.remove_datagram_flow(quarter_stream_id);
                 return Err(error).context("receive HTTP/3 CONNECT-UDP response");
             }
+            Err(_) => {
+                self.remove_datagram_flow(quarter_stream_id);
+                self.retire("CONNECT-UDP response timed out");
+                anyhow::bail!("HTTP/3 CONNECT-UDP response timed out after {timeout:?}");
+            }
         };
         if response.status() == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            self.dead.store(true, Ordering::Release);
-            self.connection.close(
-                quinn::VarInt::from_u32(0x10c),
-                b"proxy authentication rejected",
-            );
+            self.retire("proxy authentication rejected");
         }
         if !response.status().is_success() {
             self.remove_datagram_flow(quarter_stream_id);
@@ -609,6 +618,12 @@ impl H3Session {
             request.headers_mut().insert(name, value);
         }
         Ok(())
+    }
+
+    fn retire(&self, reason: &'static str) {
+        self.dead.store(true, Ordering::Release);
+        self.connection
+            .close(quinn::VarInt::from_u32(0x10c), reason.as_bytes());
     }
 
     async fn wait_for_datagram_support(&self, timeout: Duration) -> Result<()> {
