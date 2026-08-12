@@ -39,13 +39,15 @@ use crate::runtime::udp_relay::PolicyDatagram;
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashSet, VecDeque};
+use std::ffi::CString;
 use std::future::Future;
 use std::hash::Hash;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket, lookup_host};
 
 /// Defensive ceiling for addresses retained from one resolution and raced by
 /// one TCP dial. Real DNS responses are normally much smaller; bounding this
@@ -57,7 +59,74 @@ pub(crate) const MAX_TCP_DIAL_CANDIDATES: usize = 32;
 // leave only half of the IPv4 candidates from a mixed A/AAAA response.
 const MAX_RESOLVED_ADDRESSES: usize = MAX_TCP_DIAL_CANDIDATES * 2;
 
-/// Shared dial options from `[General]`.
+const MAX_INTERFACE_NAME_BYTES: usize = 63;
+
+/// Per-policy physical interface binding carried to TCP, UDP, and DNS dials.
+///
+/// A fixed-size representation keeps [`DialOptions`] cheap and `Copy`, which
+/// matters because those options cross every protocol connector. Interface
+/// availability is deliberately checked when each socket is created: links
+/// may disappear and return during a long-running process.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InterfaceBinding {
+    name: [u8; MAX_INTERFACE_NAME_BYTES],
+    len: u8,
+    allow_other: bool,
+    dns_follow: bool,
+}
+
+impl std::fmt::Debug for InterfaceBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InterfaceBinding")
+            .field("name", &self.name())
+            .field("allow_other", &self.allow_other)
+            .field("dns_follow", &self.dns_follow)
+            .finish()
+    }
+}
+
+impl InterfaceBinding {
+    pub fn new(name: &str, allow_other: bool, dns_follow: bool) -> Result<Self> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("interface must not be empty");
+        }
+        if name.as_bytes().contains(&0) {
+            bail!("interface name must not contain NUL bytes");
+        }
+        if name.len() > MAX_INTERFACE_NAME_BYTES {
+            bail!(
+                "interface name is too long ({} bytes; maximum {MAX_INTERFACE_NAME_BYTES})",
+                name.len()
+            );
+        }
+        let mut bytes = [0_u8; MAX_INTERFACE_NAME_BYTES];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(Self {
+            name: bytes,
+            len: name.len() as u8,
+            allow_other,
+            dns_follow,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        // `new` copies a Rust UTF-8 string without transformation.
+        std::str::from_utf8(&self.name[..usize::from(self.len)])
+            .expect("stored interface name must remain UTF-8")
+    }
+
+    pub fn allow_other(&self) -> bool {
+        self.allow_other
+    }
+
+    pub fn dns_follow(&self) -> bool {
+        self.dns_follow
+    }
+}
+
+/// Shared socket and connection options.
 #[derive(Debug, Clone, Copy)]
 pub struct DialOptions {
     /// When false, only connect to IPv4 addresses for hostname targets.
@@ -66,6 +135,8 @@ pub struct DialOptions {
     pub read_etc_hosts: bool,
     /// Maximum time allowed for TCP connect + handshake.
     pub timeout: Duration,
+    /// Optional physical interface selected by the concrete leaf policy.
+    pub interface: Option<InterfaceBinding>,
 }
 
 impl Default for DialOptions {
@@ -74,7 +145,15 @@ impl Default for DialOptions {
             ipv6: false,
             read_etc_hosts: true,
             timeout: Duration::from_secs(10),
+            interface: None,
         }
+    }
+}
+
+impl DialOptions {
+    pub fn with_interface(mut self, interface: Option<InterfaceBinding>) -> Self {
+        self.interface = interface;
+        self
     }
 }
 
@@ -161,7 +240,16 @@ async fn tcp_connect_inner(
 ) -> Result<TcpStream> {
     let authoritative = match resolved {
         ResolvedAddresses::Unresolved => None,
-        ResolvedAddresses::Deferred(resolver) => Some(resolver.resolve(host).await),
+        ResolvedAddresses::Deferred(resolver) => {
+            if let Some(binding) = opts.interface.filter(InterfaceBinding::dns_follow) {
+                Some(
+                    crate::runtime::dns::resolve_system_on_interface(host, opts.ipv6, binding)
+                        .await?,
+                )
+            } else {
+                Some(resolver.resolve(host).await)
+            }
+        }
         ResolvedAddresses::Resolved(addresses) => Some(addresses.to_vec()),
     };
     let candidates = match authoritative {
@@ -182,24 +270,193 @@ async fn tcp_connect_inner(
             candidates
         }
     };
-    connect_candidates(host, port, candidates).await
+    connect_candidates(host, port, candidates, opts).await
 }
 
 async fn connect_candidates(
     host: &str,
     port: u16,
     candidates: Vec<SocketAddr>,
+    opts: DialOptions,
 ) -> Result<TcpStream> {
     if candidates.is_empty() {
         bail!("no usable addresses for {host}:{port}");
     }
     let stream = race_candidates(candidates, |candidate| async move {
-        (candidate, TcpStream::connect(candidate).await)
+        (candidate, connect_tcp_candidate(candidate, opts).await)
     })
     .await?;
     let _ = stream.set_nodelay(true);
     tcp_retransmission::record_stream(&stream);
     Ok(stream)
+}
+
+async fn connect_tcp_candidate(
+    candidate: SocketAddr,
+    opts: DialOptions,
+) -> std::io::Result<TcpStream> {
+    let domain = if candidate.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    socket.set_nonblocking(true)?;
+    bind_socket_interface(&socket, candidate.is_ipv6(), opts.interface)?;
+    let socket = TcpSocket::from_std_stream(socket.into());
+    socket.connect(candidate).await
+}
+
+/// Create a nonblocking UDP socket for the requested address family and apply
+/// the leaf policy's physical interface binding before the wildcard bind.
+pub(crate) fn bind_udp_socket_std(ipv6: bool, opts: DialOptions) -> Result<std::net::UdpSocket> {
+    let domain = if ipv6 {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .context("create UDP socket")?;
+    socket
+        .set_nonblocking(true)
+        .context("set UDP socket nonblocking")?;
+    bind_socket_interface(&socket, ipv6, opts.interface)?;
+    let bind = if ipv6 {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    socket
+        .bind(&bind.into())
+        .with_context(|| format!("bind UDP socket {bind}"))?;
+    Ok(socket.into())
+}
+
+pub(crate) fn bind_udp_socket(ipv6: bool, opts: DialOptions) -> Result<UdpSocket> {
+    UdpSocket::from_std(bind_udp_socket_std(ipv6, opts)?)
+        .context("register UDP socket with async runtime")
+}
+
+fn bind_socket_interface(
+    socket: &socket2::Socket,
+    ipv6: bool,
+    binding: Option<InterfaceBinding>,
+) -> std::io::Result<()> {
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    let Some(index) = interface_index(binding)? else {
+        return Ok(());
+    };
+    bind_socket_interface_index(socket, ipv6, index).or_else(|error| {
+        if binding.allow_other() && interface_became_unavailable(&error) {
+            tracing::debug!(
+                interface = binding.name(),
+                %error,
+                "configured interface disappeared; using the default route"
+            );
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                error.kind(),
+                format!("bind socket to interface `{}`: {error}", binding.name()),
+            ))
+        }
+    })
+}
+
+fn interface_index(binding: InterfaceBinding) -> std::io::Result<Option<NonZeroU32>> {
+    #[cfg(unix)]
+    {
+        let name = CString::new(binding.name()).expect("validated interface name has no NUL");
+        // SAFETY: `name` is a live, NUL-terminated C string for the duration
+        // of the libc call.
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if let Some(index) = NonZeroU32::new(index) {
+            return Ok(Some(index));
+        }
+        let error = std::io::Error::last_os_error();
+        if binding.allow_other() {
+            tracing::debug!(
+                interface = binding.name(),
+                %error,
+                "configured interface is unavailable; using the default route"
+            );
+            return Ok(None);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "configured interface `{}` is unavailable: {error}",
+                binding.name()
+            ),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        if binding.allow_other() {
+            return Ok(None);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "interface binding for `{}` is unsupported on this platform",
+                binding.name()
+            ),
+        ))
+    }
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "solaris",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos"
+))]
+fn bind_socket_interface_index(
+    socket: &socket2::Socket,
+    ipv6: bool,
+    index: NonZeroU32,
+) -> std::io::Result<()> {
+    if ipv6 {
+        socket.bind_device_by_index_v6(Some(index))
+    } else {
+        socket.bind_device_by_index_v4(Some(index))
+    }
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "solaris",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos"
+)))]
+fn bind_socket_interface_index(
+    _socket: &socket2::Socket,
+    _ipv6: bool,
+    _index: NonZeroU32,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "interface binding is unsupported on this platform",
+    ))
+}
+
+fn interface_became_unavailable(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || error
+            .raw_os_error()
+            .is_some_and(|code| code == libc::ENODEV || code == libc::ENXIO)
 }
 
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
@@ -345,11 +602,20 @@ pub(crate) async fn resolve_addresses(
         );
     }
     if candidates.is_empty() {
-        let addrs = lookup_host((host, port))
-            .await
-            .with_context(|| format!("resolve {host}:{port}"))?;
-        candidates =
-            interleave_address_families(addrs.filter(|address| opts.ipv6 || address.is_ipv4()));
+        if let Some(binding) = opts.interface.filter(InterfaceBinding::dns_follow) {
+            candidates = interleave_address_families(
+                crate::runtime::dns::resolve_system_on_interface(host, opts.ipv6, binding)
+                    .await?
+                    .into_iter()
+                    .map(|address| SocketAddr::new(address, port)),
+            );
+        } else {
+            let addrs = lookup_host((host, port))
+                .await
+                .with_context(|| format!("resolve {host}:{port}"))?;
+            candidates =
+                interleave_address_families(addrs.filter(|address| opts.ipv6 || address.is_ipv4()));
+        }
     }
     if candidates.is_empty() {
         bail!("no usable addresses for {host}:{port} (ipv6={})", opts.ipv6);
@@ -1642,6 +1908,18 @@ fn base64_encode(input: &str) -> String {
 #[cfg(test)]
 mod parse_tests {
     use super::*;
+
+    #[test]
+    fn missing_interface_falls_back_only_when_allowed() {
+        let missing = "spike-missing-interface";
+        let strict = InterfaceBinding::new(missing, false, false).unwrap();
+        let error = bind_udp_socket_std(false, DialOptions::default().with_interface(Some(strict)))
+            .unwrap_err();
+        assert!(error.to_string().contains(missing));
+
+        let fallback = InterfaceBinding::new(missing, true, false).unwrap();
+        bind_udp_socket_std(false, DialOptions::default().with_interface(Some(fallback))).unwrap();
+    }
 
     struct AttemptDrop(Arc<std::sync::atomic::AtomicUsize>);
 

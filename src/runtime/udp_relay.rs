@@ -263,7 +263,15 @@ impl DirectAddressCache {
         }
 
         let addresses = tokio::time::timeout(opts.timeout, async {
-            if let Some(resolver) = resolver {
+            if let Some(binding) = opts.interface.filter(|binding| binding.dns_follow()) {
+                Ok(
+                    crate::runtime::dns::resolve_system_on_interface(host, opts.ipv6, binding)
+                        .await?
+                        .into_iter()
+                        .map(|address| SocketAddr::new(address, port))
+                        .collect::<Vec<_>>(),
+                )
+            } else if let Some(resolver) = resolver {
                 Ok(resolver
                     .resolve(host)
                     .await
@@ -2131,6 +2139,7 @@ async fn open_leaf_datagram(
     let (done_tx, done) = oneshot::channel();
     let session = PreparedOutboundSession {
         outbound: leaf.outbound,
+        interface: leaf.interface,
         shadow_tls: leaf.shadow_tls,
         underlying: prepared,
         reuse_scope: format!("{:p}:{leaf_name}", Arc::as_ptr(engine)),
@@ -2164,6 +2173,7 @@ async fn open_leaf_datagram(
 
 struct PreparedOutboundSession {
     outbound: Outbound,
+    interface: Option<crate::runtime::outbound::InterfaceBinding>,
     shadow_tls: Option<ShadowTlsConfig>,
     underlying: PreparedUnderlying,
     reuse_scope: String,
@@ -2182,6 +2192,7 @@ async fn run_outbound_session(
 ) -> Result<()> {
     let PreparedOutboundSession {
         outbound,
+        interface,
         shadow_tls,
         underlying,
         reuse_scope,
@@ -2192,6 +2203,7 @@ async fn run_outbound_session(
         tailscale_session,
         external_process,
     } = session;
+    let opts = opts.with_interface(interface);
     match outbound {
         Outbound::Direct => match underlying {
             PreparedUnderlying::None => {
@@ -2233,6 +2245,7 @@ async fn run_outbound_session(
                 method,
                 &password,
                 underlying,
+                opts,
                 rx,
                 idle_timeout,
             )
@@ -3340,9 +3353,9 @@ async fn session_direct(
     opts: DialOptions,
     resolver: Option<Arc<DnsResolver>>,
 ) -> Result<()> {
-    let ipv4 = UdpSocket::bind("0.0.0.0:0").await?;
+    let ipv4 = crate::runtime::outbound::bind_udp_socket(false, opts)?;
     let ipv6 = if opts.ipv6 {
-        Some(UdpSocket::bind("[::]:0").await?)
+        Some(crate::runtime::outbound::bind_udp_socket(true, opts)?)
     } else {
         None
     };
@@ -3465,6 +3478,7 @@ async fn session_ss(
     method: SsMethod,
     password: &str,
     underlying: Option<PolicyDatagram>,
+    opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
@@ -3482,8 +3496,12 @@ async fn session_ss(
         .await;
     }
 
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    let dest = format!("{server}:{sport}");
+    let destination = crate::runtime::outbound::resolve_addresses(server, sport, opts)
+        .await?
+        .into_iter()
+        .next()
+        .with_context(|| format!("no usable Shadowsocks UDP address for {server}:{sport}"))?;
+    let sock = crate::runtime::outbound::bind_udp_socket(destination.is_ipv6(), opts)?;
     let mut crypto = SsUdpCrypto::new(method, password)?;
     let mut buf = vec![0u8; 65535];
     loop {
@@ -3491,7 +3509,7 @@ async fn session_ss(
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
                 let packet = crypto.seal(&host, port, &payload)?;
-                if let Err(e) = sock.send_to(&packet, &dest).await {
+                if let Err(e) = sock.send_to(&packet, destination).await {
                     debug!(error = %e, "ss udp send");
                 }
             }
@@ -3654,8 +3672,12 @@ pub(crate) async fn session_socks5(
         .await;
     }
 
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    let udp_dst = format!("{udp_host}:{bnd_port}");
+    let udp_dst = crate::runtime::outbound::resolve_addresses(&udp_host, bnd_port, opts)
+        .await?
+        .into_iter()
+        .next()
+        .with_context(|| format!("no usable SOCKS5 UDP relay address for {udp_host}:{bnd_port}"))?;
+    let sock = crate::runtime::outbound::bind_udp_socket(udp_dst.is_ipv6(), opts)?;
     let mut buf = vec![0u8; 65535];
     let mut ctrl_buf = [0u8; 1];
     loop {
@@ -3753,7 +3775,7 @@ async fn session_snell(
             None => Some(SnellV5QuicTransport::Direct),
             Some(transport) => match transport.datagram.as_ref() {
                 Some(datagram) if datagram.udp_capable().await? => {
-                    Some(SnellV5QuicTransport::Policy(datagram.clone()))
+                    Some(SnellV5QuicTransport::Policy(Box::new(datagram.clone())))
                 }
                 Some(_) | None => None,
             },
@@ -3796,7 +3818,7 @@ enum SnellV5DestinationMode {
 #[derive(Clone)]
 enum SnellV5QuicTransport {
     Direct,
-    Policy(DatagramUnderlying),
+    Policy(Box<DatagramUnderlying>),
 }
 
 /// Snell v5 chooses QUIC Proxy Mode when a destination's first datagram is a
@@ -3999,13 +4021,7 @@ async fn snell_v5_quic_proxy_flow_direct(
         .into_iter()
         .next()
         .with_context(|| format!("no usable Snell QUIC proxy address for {server}:{sport}"))?;
-    let bind_address = if destination.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let socket = UdpSocket::bind(bind_address)
-        .await
+    let socket = crate::runtime::outbound::bind_udp_socket(destination.is_ipv6(), opts)
         .context("bind Snell QUIC proxy socket")?;
     socket
         .connect(destination)

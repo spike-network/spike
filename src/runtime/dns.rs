@@ -2544,6 +2544,7 @@ impl DnsResolver {
                         ipv6: self.cfg.ipv6,
                         read_etc_hosts: self.cfg.read_etc_hosts,
                         timeout: QUERY_TIMEOUT,
+                        ..DialOptions::default()
                     },
                     resolved_addresses,
                 )
@@ -2715,6 +2716,7 @@ impl DnsResolver {
                     ipv6: self.cfg.ipv6,
                     read_etc_hosts: self.cfg.read_etc_hosts,
                     timeout: QUERY_TIMEOUT,
+                    ..DialOptions::default()
                 },
                 resolved_addresses,
             )
@@ -2934,6 +2936,7 @@ impl DnsResolver {
                     ipv6: self.cfg.ipv6,
                     read_etc_hosts: self.cfg.read_etc_hosts,
                     timeout: QUERY_TIMEOUT,
+                    ..DialOptions::default()
                 },
                 None,
             )
@@ -3089,6 +3092,7 @@ impl DnsResolver {
                     ipv6: self.cfg.ipv6,
                     read_etc_hosts: self.cfg.read_etc_hosts,
                     timeout: QUERY_TIMEOUT,
+                    ..DialOptions::default()
                 },
                 None,
             )
@@ -4774,6 +4778,91 @@ async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Addr
     // Two serial RTTs per lookup add up; query both families concurrently.
     let (v4, v6) = tokio::join!(udp_exchange(server, &q, 1), udp_exchange(server, &q6, 28));
     merge_address_answers(v4?, v6?)
+}
+
+/// Resolve one policy endpoint using the configured system DNS servers while
+/// binding every query socket to the policy's selected interface.
+///
+/// This intentionally bypasses the shared resolver cache: answers obtained on
+/// one interface must not be reused by a policy bound to another interface.
+pub(crate) async fn resolve_system_on_interface(
+    name: &str,
+    want_v6: bool,
+    binding: crate::runtime::outbound::InterfaceBinding,
+) -> Result<Vec<IpAddr>> {
+    let servers = system_dns_servers()?;
+    let (answer, _) = race_first_nonempty(
+        servers
+            .into_iter()
+            .map(|server| query_udp_on_interface(server, name, want_v6, binding)),
+    )
+    .await;
+    answer.map(|answer| answer.ips).with_context(|| {
+        format!(
+            "DNS lookup for {name} on interface `{}` failed",
+            binding.name()
+        )
+    })
+}
+
+async fn query_udp_on_interface(
+    server: SocketAddr,
+    name: &str,
+    want_v6: bool,
+    binding: crate::runtime::outbound::InterfaceBinding,
+) -> Result<AddressAnswer> {
+    let query_v4 = build_query(name, 1)?;
+    if !want_v6 {
+        return udp_exchange_on_interface(server, &query_v4, 1, binding).await;
+    }
+    let query_v6 = build_query(name, 28)?;
+    let (v4, v6) = tokio::join!(
+        udp_exchange_on_interface(server, &query_v4, 1, binding),
+        udp_exchange_on_interface(server, &query_v6, 28, binding)
+    );
+    merge_address_answers(v4?, v6?)
+}
+
+async fn udp_exchange_on_interface(
+    server: SocketAddr,
+    query: &[u8],
+    qtype: u16,
+    binding: crate::runtime::outbound::InterfaceBinding,
+) -> Result<AddressAnswer> {
+    tokio::time::timeout(QUERY_TIMEOUT, async {
+        let options = DialOptions::default().with_interface(Some(binding));
+        let socket = crate::runtime::outbound::bind_udp_socket(server.is_ipv6(), options)?;
+        socket.connect(server).await?;
+        socket.send(query).await?;
+        let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
+        let length = socket.recv(&mut response).await?;
+        response.truncate(length);
+        if validate_dns_response_message(query, &response, true)? {
+            let mut stream = tcp_connect_with_addresses(
+                &server.ip().to_string(),
+                server.port(),
+                options,
+                ResolvedAddresses::resolved([server.ip()]),
+            )
+            .await?;
+            stream.write_u16(query.len() as u16).await?;
+            stream.write_all(query).await?;
+            stream.flush().await?;
+            let length = stream.read_u16().await? as usize;
+            let mut response = vec![0_u8; length];
+            stream.read_exact(&mut response).await?;
+            validate_dns_response(query, &response)?;
+            return parse_answers(&response, qtype);
+        }
+        parse_answers(&response, qtype)
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "DNS query to {server} on interface `{}` timed out",
+            binding.name()
+        )
+    })?
 }
 
 async fn query_system_addresses(name: &str, want_v6: bool) -> Result<AddressAnswer> {

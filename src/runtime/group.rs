@@ -1920,6 +1920,7 @@ impl PolicyEngine {
         mut chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<HttpDial> {
+        let leaf_dial_opts = self.dial_opts.with_interface(leaf.interface);
         if !chain
             .last()
             .is_some_and(|policy| policy.eq_ignore_ascii_case(leaf_name))
@@ -1966,7 +1967,7 @@ impl PolicyEngine {
                 (None, chain.clone())
             };
             let stream = finish_outbound_route(
-                outbound::dial_http_forward(&leaf.outbound, transport, self.dial_opts).await,
+                outbound::dial_http_forward(&leaf.outbound, transport, leaf_dial_opts).await,
                 leaf_name,
                 route_chain,
             )?;
@@ -2346,6 +2347,7 @@ impl PolicyEngine {
         chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<AnyStream> {
+        let leaf_dial_opts = self.dial_opts.with_interface(leaf.interface);
         let proxy_target = (!matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)))
             .then(|| dial_context.proxy_target.map(|address| address.to_string()))
             .flatten();
@@ -2372,7 +2374,7 @@ impl PolicyEngine {
                     server,
                     chain.clone(),
                     crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                    self.dial_opts,
+                    leaf_dial_opts,
                     dial_context.probe_resolver.clone(),
                 )
                 .await
@@ -2384,7 +2386,7 @@ impl PolicyEngine {
                         datagram,
                         target_host,
                         target_port,
-                        self.dial_opts,
+                        leaf_dial_opts,
                         &reuse_scope,
                     )
                     .await,
@@ -2411,7 +2413,7 @@ impl PolicyEngine {
                     config,
                     target_host,
                     target_port,
-                    self.dial_opts.timeout,
+                    leaf_dial_opts.timeout,
                     || async {
                         let transport = if let Some(underlying) = underlying.as_deref() {
                             self.dial_inner(
@@ -2433,7 +2435,7 @@ impl PolicyEngine {
                                 crate::runtime::outbound::tcp_connect(
                                     &config.server,
                                     config.port,
-                                    self.dial_opts,
+                                    leaf_dial_opts,
                                 )
                                 .await
                                 .with_context(|| {
@@ -2446,7 +2448,7 @@ impl PolicyEngine {
                                 transport,
                                 &config.server,
                                 shadow,
-                                self.dial_opts.timeout,
+                                leaf_dial_opts.timeout,
                             )
                             .await
                             .context("SSH over ShadowTLS")
@@ -2482,7 +2484,7 @@ impl PolicyEngine {
                                 peer.endpoint_host(),
                                 chain.clone(),
                                 crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                                self.dial_opts,
+                                leaf_dial_opts,
                                 dial_context.probe_resolver.clone(),
                             )
                             .await
@@ -2513,7 +2515,7 @@ impl PolicyEngine {
             let result = match session {
                 Ok(session) => {
                     session
-                        .connect(target_host, target_port, self.dial_opts.timeout)
+                        .connect(target_host, target_port, leaf_dial_opts.timeout)
                         .await
                 }
                 Err(error) => Err(error),
@@ -2568,7 +2570,7 @@ impl PolicyEngine {
                     &self.directories,
                     target_host,
                     target_port,
-                    self.dial_opts,
+                    leaf_dial_opts,
                     underlying_dial,
                 )
                 .await,
@@ -2591,7 +2593,7 @@ impl PolicyEngine {
                     &self.directories,
                     target_host,
                     target_port,
-                    self.dial_opts.timeout,
+                    leaf_dial_opts.timeout,
                 )
                 .await,
                 policy,
@@ -2655,7 +2657,7 @@ impl PolicyEngine {
                                 crate::runtime::outbound::tcp_connect(
                                     server,
                                     *port,
-                                    self.dial_opts,
+                                    leaf_dial_opts,
                                 )
                                 .await
                                 .with_context(|| {
@@ -2668,7 +2670,7 @@ impl PolicyEngine {
                                 transport,
                                 server,
                                 config,
-                                self.dial_opts.timeout,
+                                leaf_dial_opts.timeout,
                             )
                             .await
                             .context("AnyTLS over ShadowTLS")?
@@ -2730,7 +2732,7 @@ impl PolicyEngine {
             let raw = match transport.take() {
                 Some(stream) => stream,
                 None => AnyStream::new(
-                    crate::runtime::outbound::tcp_connect(server, port, self.dial_opts)
+                    crate::runtime::outbound::tcp_connect(server, port, leaf_dial_opts)
                         .await
                         .with_context(|| format!("ShadowTLS connect {server}:{port}"))?,
                 ),
@@ -2740,7 +2742,7 @@ impl PolicyEngine {
                     raw,
                     server,
                     config,
-                    self.dial_opts.timeout,
+                    leaf_dial_opts.timeout,
                 )
                 .await
                 .with_context(|| {
@@ -2754,7 +2756,7 @@ impl PolicyEngine {
                 transport,
                 target_host,
                 target_port,
-                self.dial_opts,
+                leaf_dial_opts,
                 dial_context.target_addresses,
                 &format!("{:p}:", Arc::as_ptr(self)),
             )

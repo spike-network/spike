@@ -279,9 +279,9 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
 ];
 
 const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
-    registered("interface", CapabilityStatus::ParseOnly),
-    registered("allow-other-interface", CapabilityStatus::ParseOnly),
-    registered("dns-follow-interface", CapabilityStatus::ParseOnly),
+    registered("interface", CapabilityStatus::Active),
+    registered("allow-other-interface", CapabilityStatus::Active),
+    registered("dns-follow-interface", CapabilityStatus::Active),
     registered("no-error-alert", CapabilityStatus::ParseOnly),
     registered("ip-version", CapabilityStatus::ParseOnly),
     registered("hybrid", CapabilityStatus::ParseOnly),
@@ -1256,16 +1256,31 @@ fn proxy_parameter_classification(
             CapabilityStatus::ParseOnly,
             "legacy group url is ignored; use per-policy test-url or General proxy-test-url",
         ),
-        "interface"
-        | "allow-other-interface"
-        | "dns-follow-interface"
-        | "no-error-alert"
-        | "ip-version"
-        | "hybrid"
-        | "tfo"
-        | "tos"
-        | "ecn"
-        | "block-quic"
+        "interface" if matches!(proxy_type, "wireguard" | "tailscale") => classified(
+            CapabilityStatus::Unsupported,
+            "userspace layer-3 policies do not bind their transport to a host interface",
+        ),
+        "interface" => classified(
+            CapabilityStatus::Active,
+            "binds physical TCP and UDP sockets created by this policy leaf",
+        ),
+        "allow-other-interface" | "dns-follow-interface"
+            if !proxy_param_nonempty(proxy, "interface") =>
+        {
+            classified(
+                CapabilityStatus::Unsupported,
+                "parameter requires a non-empty interface setting",
+            )
+        }
+        "allow-other-interface" => classified(
+            CapabilityStatus::Active,
+            "allows the default route only when the configured interface is unavailable",
+        ),
+        "dns-follow-interface" => classified(
+            CapabilityStatus::Active,
+            "binds proxy endpoint DNS queries to the policy interface",
+        ),
+        "no-error-alert" | "ip-version" | "hybrid" | "tfo" | "tos" | "ecn" | "block-quic"
         | "test-udp" => classified(
             CapabilityStatus::ParseOnly,
             "parameter is accepted by the proxy schema but not consumed by the runtime",
@@ -2253,15 +2268,7 @@ enabled = true
         .unwrap();
         let findings = capability_registry(&profile);
 
-        for parameter in [
-            "interface",
-            "ip-version",
-            "tfo",
-            "tos",
-            "ecn",
-            "block-quic",
-            "test-udp",
-        ] {
+        for parameter in ["ip-version", "tfo", "tos", "ecn", "block-quic", "test-udp"] {
             assert_finding_status(
                 &findings,
                 CapabilityCategory::ProxyParameter,
@@ -2269,6 +2276,12 @@ enabled = true
                 CapabilityStatus::ParseOnly,
             );
         }
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "interface",
+            CapabilityStatus::Active,
+        );
         for parameter in ["test-url", "underlying-proxy"] {
             assert_finding_status(
                 &findings,

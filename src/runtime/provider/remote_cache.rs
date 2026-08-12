@@ -595,6 +595,7 @@ async fn fetch_once(
                 ipv6: true,
                 read_etc_hosts: true,
                 timeout: opts.timeout,
+                ..crate::runtime::outbound::DialOptions::default()
             },
             resolved_addresses,
             resource_kind,

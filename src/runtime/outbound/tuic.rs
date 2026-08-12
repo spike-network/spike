@@ -62,6 +62,7 @@ struct TuicSessionKey {
     scope: String,
     config: TuicConfig,
     ipv6: bool,
+    interface: Option<crate::runtime::outbound::InterfaceBinding>,
     policy_transport: bool,
 }
 
@@ -122,6 +123,7 @@ async fn dial_tuic_inner(
         scope: scope.to_string(),
         config: cfg.clone(),
         ipv6: dial_opts.ipv6,
+        interface: dial_opts.interface,
         policy_transport: datagram.is_some(),
     };
     let cache = session_cache();
@@ -205,7 +207,7 @@ async fn connect_session(
             PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
         socket
     });
-    let mut endpoint = make_endpoint(socket, addr, hopping)?;
+    let mut endpoint = make_endpoint(socket, addr, hopping, dial_opts)?;
     let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
         vec![b"h3".to_vec()]
     } else {
@@ -303,7 +305,7 @@ impl TuicUdpConn {
                 PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
             socket
         });
-        let mut endpoint = make_endpoint(socket, addr, hopping)?;
+        let mut endpoint = make_endpoint(socket, addr, hopping, dial_opts)?;
         let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
             vec![b"h3".to_vec()]
         } else {
@@ -389,14 +391,15 @@ fn make_endpoint(
     socket: Option<Arc<dyn quinn::AsyncUdpSocket>>,
     peer: SocketAddr,
     hopping: Option<PortHoppingSchedule>,
+    dial_opts: crate::runtime::outbound::DialOptions,
 ) -> Result<Endpoint> {
     let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
     let policy_transport = socket.is_some();
     let socket = match socket {
         Some(socket) => socket,
         None => {
-            let socket = std::net::UdpSocket::bind("0.0.0.0:0").context("bind UDP for TUIC")?;
-            socket.set_nonblocking(true)?;
+            let socket = crate::runtime::outbound::bind_udp_socket_std(peer.is_ipv6(), dial_opts)
+                .context("bind UDP for TUIC")?;
             runtime
                 .wrap_udp_socket(socket)
                 .context("wrap TUIC UDP socket")?
@@ -562,13 +565,8 @@ async fn resolve_addr(
         }
         return Ok(SocketAddr::new(ip, port));
     }
-    let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
-    let filtered: Vec<_> = if opts.ipv6 {
-        addrs
-    } else {
-        addrs.into_iter().filter(|a| a.is_ipv4()).collect()
-    };
-    filtered
+    crate::runtime::outbound::resolve_addresses(host, port, opts)
+        .await?
         .into_iter()
         .next()
         .with_context(|| format!("no address for {host}:{port}"))

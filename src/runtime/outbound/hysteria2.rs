@@ -68,6 +68,7 @@ struct Hy2SessionKey {
     scope: String,
     config: Hy2Config,
     ipv6: bool,
+    interface: Option<crate::runtime::outbound::InterfaceBinding>,
     policy_transport: bool,
 }
 
@@ -134,6 +135,7 @@ async fn dial_hysteria2_inner(
         scope: scope.to_string(),
         config: cfg.clone(),
         ipv6: dial_opts.ipv6,
+        interface: dial_opts.interface,
         policy_transport: datagram.is_some(),
     };
     let cache = session_cache();
@@ -252,6 +254,7 @@ async fn connect_session(
         socket,
         addr,
         hopping,
+        dial_opts,
     )?;
     let client_cfg = make_client_config(
         cfg.skip_cert_verify,
@@ -349,6 +352,7 @@ impl Hy2UdpConn {
             socket,
             addr,
             hopping,
+            dial_opts,
         )?;
         endpoint.set_default_client_config(make_client_config(
             cfg.skip_cert_verify,
@@ -484,16 +488,8 @@ async fn resolve_udp_addr(
         }
         return Ok(SocketAddr::new(ip, port));
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("resolve {host}:{port}"))?
-        .collect();
-    let candidates: Vec<SocketAddr> = if opts.ipv6 {
-        addrs
-    } else {
-        addrs.into_iter().filter(|a| a.is_ipv4()).collect()
-    };
-    candidates
+    crate::runtime::outbound::resolve_addresses(host, port, opts)
+        .await?
         .into_iter()
         .next()
         .with_context(|| format!("no usable address for {host}:{port}"))
@@ -505,13 +501,14 @@ fn make_endpoint(
     transport: Option<Arc<dyn quinn::AsyncUdpSocket>>,
     peer: SocketAddr,
     hopping: Option<PortHoppingSchedule>,
+    dial_opts: crate::runtime::outbound::DialOptions,
 ) -> Result<Endpoint> {
     let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
     let inner = match transport {
         Some(transport) => transport,
         None => {
-            let std_sock = std::net::UdpSocket::bind("0.0.0.0:0").context("bind udp for hy2")?;
-            std_sock.set_nonblocking(true)?;
+            let std_sock = crate::runtime::outbound::bind_udp_socket_std(peer.is_ipv6(), dial_opts)
+                .context("bind udp for hy2")?;
             runtime
                 .wrap_udp_socket(std_sock)
                 .context("wrap udp socket")?

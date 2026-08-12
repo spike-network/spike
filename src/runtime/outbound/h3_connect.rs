@@ -74,6 +74,7 @@ struct H3SessionKey {
     scope: String,
     config: H3ConnectConfig,
     ipv6: bool,
+    interface: Option<crate::runtime::outbound::InterfaceBinding>,
     policy_transport: bool,
 }
 
@@ -191,6 +192,7 @@ async fn open_stream_inner(
         scope: scope.to_string(),
         config: config.clone(),
         ipv6: opts.ipv6,
+        interface: opts.interface,
         policy_transport,
     };
     let (_, pool) = session_cache()
@@ -247,6 +249,7 @@ async fn open_connect_udp_inner(
         scope: scope.to_string(),
         config: config.clone(),
         ipv6: opts.ipv6,
+        interface: opts.interface,
         policy_transport,
     };
     let (_, pool) = session_cache()
@@ -429,7 +432,7 @@ impl H3Session {
                 PolicyUdpSocket::new(datagram, config.server.clone(), peer);
             socket
         });
-        let mut endpoint = make_endpoint(socket, peer, hopping)?;
+        let mut endpoint = make_endpoint(socket, peer, hopping, opts)?;
         endpoint.set_default_client_config(make_client_config(
             config,
             disable_sni,
@@ -743,19 +746,15 @@ fn make_endpoint(
     socket: Option<Arc<dyn quinn::AsyncUdpSocket>>,
     peer: SocketAddr,
     hopping: Option<crate::runtime::outbound::port_hopping::PortHoppingSchedule>,
+    opts: crate::runtime::outbound::DialOptions,
 ) -> Result<quinn::Endpoint> {
     let runtime = quinn::default_runtime().context("no async runtime for HTTP/3")?;
     let policy_transport = socket.is_some();
     let socket = match socket {
         Some(socket) => socket,
         None => {
-            let bind = if peer.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            };
-            let socket = std::net::UdpSocket::bind(bind).context("bind UDP socket for HTTP/3")?;
-            socket.set_nonblocking(true)?;
+            let socket = crate::runtime::outbound::bind_udp_socket_std(peer.is_ipv6(), opts)
+                .context("bind UDP socket for HTTP/3")?;
             runtime
                 .wrap_udp_socket(socket)
                 .context("wrap HTTP/3 UDP socket")?

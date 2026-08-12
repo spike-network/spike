@@ -116,6 +116,9 @@ impl GroupDef {
 #[derive(Debug, Clone)]
 pub struct LeafPolicy {
     pub outbound: Outbound,
+    /// Optional physical network interface for sockets created by this leaf.
+    /// Outer policies do not override an `underlying-proxy` leaf's binding.
+    pub interface: Option<crate::runtime::outbound::InterfaceBinding>,
     /// Optional ShadowTLS v2/v3 camouflage layer around this TCP policy.
     pub shadow_tls: Option<ShadowTlsConfig>,
     /// Dial the proxy server via this policy name first (Surge `underlying-proxy`).
@@ -130,6 +133,7 @@ impl From<Outbound> for LeafPolicy {
     fn from(outbound: Outbound) -> Self {
         Self {
             outbound,
+            interface: None,
             shadow_tls: None,
             underlying: None,
             test_url: None,
@@ -1021,7 +1025,28 @@ fn leaf_from_proxy_body_with_keystore(
         ),
         None => None,
     };
+    let interface = match param_str(&p, "interface") {
+        Some(name) => Some(crate::runtime::outbound::InterfaceBinding::new(
+            name.trim().trim_matches('"'),
+            param_bool_or(&p, &["allow-other-interface"], false),
+            param_bool_or(&p, &["dns-follow-interface"], false),
+        )?),
+        None => {
+            if param_bool_or(&p, &["allow-other-interface"], false)
+                || param_bool_or(&p, &["dns-follow-interface"], false)
+            {
+                bail!("allow-other-interface and dns-follow-interface require interface");
+            }
+            None
+        }
+    };
     let outbound = outbound_from_parsed(&p, keystore, profile)?;
+    if interface.is_some() && matches!(outbound, Outbound::WireGuard(_) | Outbound::Tailscale(_)) {
+        bail!(
+            "interface binding is not supported by {} policies",
+            p.type_name
+        );
+    }
     let shadow_tls = shadow_tls_from_parsed(&p, &outbound)?;
     if shadow_tls.is_some()
         && matches!(
@@ -1036,6 +1061,7 @@ fn leaf_from_proxy_body_with_keystore(
     }
     Ok(LeafPolicy {
         outbound,
+        interface,
         shadow_tls,
         underlying,
         test_url,
@@ -2370,6 +2396,21 @@ mod tests {
             }
             _ => panic!("expected ss"),
         }
+    }
+
+    #[test]
+    fn interface_binding_parameters_are_compiled() {
+        let leaf = leaf_from_proxy_body(
+            "direct, interface=eth0, allow-other-interface=true, dns-follow-interface=true",
+        )
+        .unwrap();
+        let binding = leaf.interface.unwrap();
+        assert_eq!(binding.name(), "eth0");
+        assert!(binding.allow_other());
+        assert!(binding.dns_follow());
+
+        let error = leaf_from_proxy_body("direct, dns-follow-interface=true").unwrap_err();
+        assert!(error.to_string().contains("require interface"));
     }
 
     #[test]
