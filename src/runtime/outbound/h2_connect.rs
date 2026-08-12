@@ -6,10 +6,14 @@
 //! Sessions are pooled per (server, port, sni, auth) up to `max_streams`
 //! concurrent tunnels per underlying HTTP/2 connection.
 
+use crate::runtime::outbound::connect_udp::{
+    CapsuleDecoder, DATAGRAM_CAPSULE_TYPE, DEFAULT_CONTEXT_ID, decode_datagram_value,
+    default_connect_udp_path, encode_datagram_capsule,
+};
 use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::Bytes;
 use http::{Method, Request, Version};
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -22,8 +26,6 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::debug;
 
 const DEFAULT_MAX_STREAMS: usize = 3;
-const MAX_UDP_PAYLOAD: usize = 65_535;
-const MAX_CAPSULE_VALUE: usize = MAX_UDP_PAYLOAD + 1;
 
 #[derive(Debug, Clone)]
 pub struct H2ConnectConfig {
@@ -56,7 +58,7 @@ pub struct H2ConnectUdpSend {
 
 pub struct H2ConnectUdpRecv {
     recv: h2::RecvStream,
-    buffer: BytesMut,
+    decoder: CapsuleDecoder,
     _reservation: Arc<H2StreamReservation>,
 }
 
@@ -97,17 +99,15 @@ impl Drop for H2ConnectUdpSend {
 impl H2ConnectUdpRecv {
     pub async fn recv_datagram(&mut self) -> Result<Vec<u8>> {
         loop {
-            while let Some((capsule_type, value)) = decode_capsule(&mut self.buffer)? {
-                if capsule_type != 0 {
+            while let Some(capsule) = self.decoder.next()? {
+                if capsule.capsule_type != DATAGRAM_CAPSULE_TYPE {
                     continue;
                 }
-                let Some((context_id, context_len)) = decode_quic_varint(&value)? else {
-                    bail!("truncated h2 CONNECT-UDP context ID");
-                };
-                if context_id != 0 {
+                let (context_id, payload) = decode_datagram_value(&capsule.value)?;
+                if context_id != DEFAULT_CONTEXT_ID {
                     continue;
                 }
-                return Ok(value[context_len..].to_vec());
+                return Ok(payload.to_vec());
             }
 
             let data = self
@@ -120,10 +120,7 @@ impl H2ConnectUdpRecv {
                 .flow_control()
                 .release_capacity(data.len())
                 .context("release h2 CONNECT-UDP receive capacity")?;
-            self.buffer.extend_from_slice(&data);
-            if self.buffer.len() > MAX_CAPSULE_VALUE + 16 {
-                bail!("h2 CONNECT-UDP capsule exceeds the supported UDP payload limit");
-            }
+            self.decoder.push(&data)?;
         }
     }
 }
@@ -512,11 +509,8 @@ impl H2Session {
             .context("wait for h2 CONNECT-UDP stream capacity")?;
         wait_for_extended_connect(&sender, self.dead.as_ref()).await?;
 
-        let target = encode_uri_path_segment(host);
-        let uri = format!(
-            "https://{}/.well-known/masque/udp/{target}/{port}/",
-            self.proxy_authority
-        );
+        let path = default_connect_udp_path(host, port);
+        let uri = format!("https://{}{path}", self.proxy_authority);
         let mut request = Request::builder()
             .method(Method::CONNECT)
             .version(Version::HTTP_2)
@@ -563,7 +557,7 @@ impl H2Session {
             },
             recv: H2ConnectUdpRecv {
                 recv: response.into_body(),
-                buffer: BytesMut::new(),
+                decoder: CapsuleDecoder::default(),
                 _reservation: reservation,
             },
         })
@@ -630,88 +624,6 @@ fn endpoint_authority(host: &str, port: u16) -> String {
     } else {
         format!("{host}:{port}")
     }
-}
-
-fn encode_uri_path_segment(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
-}
-
-fn encode_datagram_capsule(payload: &[u8]) -> Result<Bytes> {
-    if payload.len() > MAX_UDP_PAYLOAD {
-        bail!(
-            "h2 CONNECT-UDP payload is too large: {} bytes",
-            payload.len()
-        );
-    }
-    let mut encoded = Vec::with_capacity(payload.len() + 9);
-    encode_quic_varint(0, &mut encoded)?;
-    encode_quic_varint((payload.len() + 1) as u64, &mut encoded)?;
-    encode_quic_varint(0, &mut encoded)?;
-    encoded.extend_from_slice(payload);
-    Ok(Bytes::from(encoded))
-}
-
-fn decode_capsule(buffer: &mut BytesMut) -> Result<Option<(u64, Bytes)>> {
-    let Some((capsule_type, type_len)) = decode_quic_varint(buffer)? else {
-        return Ok(None);
-    };
-    let Some((value_len, length_len)) = decode_quic_varint(&buffer[type_len..])? else {
-        return Ok(None);
-    };
-    let value_len = usize::try_from(value_len).context("h2 capsule length does not fit usize")?;
-    if value_len > MAX_CAPSULE_VALUE {
-        bail!("h2 CONNECT-UDP capsule value is too large: {value_len} bytes");
-    }
-    let header_len = type_len + length_len;
-    let total_len = header_len
-        .checked_add(value_len)
-        .context("h2 capsule length overflow")?;
-    if buffer.len() < total_len {
-        return Ok(None);
-    }
-    buffer.advance(header_len);
-    Ok(Some((capsule_type, buffer.split_to(value_len).freeze())))
-}
-
-fn encode_quic_varint(value: u64, output: &mut Vec<u8>) -> Result<()> {
-    match value {
-        0..=63 => output.push(value as u8),
-        64..=16_383 => {
-            output.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
-        }
-        16_384..=1_073_741_823 => {
-            output.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
-        }
-        1_073_741_824..=4_611_686_018_427_387_903 => {
-            output.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
-        }
-        _ => bail!("QUIC variable integer is too large: {value}"),
-    }
-    Ok(())
-}
-
-fn decode_quic_varint(input: &[u8]) -> Result<Option<(u64, usize)>> {
-    let Some(first) = input.first().copied() else {
-        return Ok(None);
-    };
-    let length = 1usize << (first >> 6);
-    if input.len() < length {
-        return Ok(None);
-    }
-    let mut value = u64::from(first & 0x3f);
-    for byte in &input[1..length] {
-        value = (value << 8) | u64::from(*byte);
-    }
-    Ok(Some((value, length)))
 }
 
 fn base64_basic(s: &str) -> String {
@@ -863,39 +775,8 @@ pub fn parse_max_streams(s: Option<&str>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::BytesMut;
     use http::{Response, StatusCode};
-
-    #[test]
-    fn capsule_decoder_handles_fragmented_and_coalesced_datagrams() {
-        let first = encode_datagram_capsule(b"first").unwrap();
-        let second = encode_datagram_capsule(b"second").unwrap();
-        let mut buffer = BytesMut::new();
-
-        buffer.extend_from_slice(&first[..1]);
-        assert!(decode_capsule(&mut buffer).unwrap().is_none());
-        buffer.extend_from_slice(&first[1..]);
-        buffer.extend_from_slice(&second);
-
-        let (capsule_type, value) = decode_capsule(&mut buffer).unwrap().unwrap();
-        assert_eq!(capsule_type, 0);
-        assert_eq!(&value[..], b"\0first");
-        let (capsule_type, value) = decode_capsule(&mut buffer).unwrap().unwrap();
-        assert_eq!(capsule_type, 0);
-        assert_eq!(&value[..], b"\0second");
-        assert!(decode_capsule(&mut buffer).unwrap().is_none());
-    }
-
-    #[test]
-    fn capsule_decoder_skips_unknown_capsule_types() {
-        let mut encoded = Vec::new();
-        encode_quic_varint(0x2a, &mut encoded).unwrap();
-        encode_quic_varint(3, &mut encoded).unwrap();
-        encoded.extend_from_slice(b"ext");
-        let mut buffer = BytesMut::from(encoded.as_slice());
-        let (capsule_type, value) = decode_capsule(&mut buffer).unwrap().unwrap();
-        assert_eq!(capsule_type, 0x2a);
-        assert_eq!(&value[..], b"ext");
-    }
 
     #[test]
     fn uri_components_encode_ipv6_and_path_delimiters() {
@@ -904,23 +785,6 @@ mod tests {
             endpoint_authority("[2001:db8::1]", 443),
             "[2001:db8::1]:443"
         );
-        assert_eq!(encode_uri_path_segment("2001:db8::2"), "2001%3Adb8%3A%3A2");
-        assert_eq!(
-            encode_uri_path_segment("target/name.example.test"),
-            "target%2Fname.example.test"
-        );
-    }
-
-    #[test]
-    fn quic_varint_round_trips_each_width() {
-        for value in [0, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824] {
-            let mut encoded = Vec::new();
-            encode_quic_varint(value, &mut encoded).unwrap();
-            assert_eq!(
-                decode_quic_varint(&encoded).unwrap(),
-                Some((value, encoded.len()))
-            );
-        }
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 
 pub(crate) mod anytls;
 pub(crate) mod brutal;
+pub(crate) mod connect_udp;
 pub(crate) mod external;
 mod gecko;
 pub(crate) mod h2_connect;
