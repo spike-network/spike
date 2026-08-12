@@ -121,6 +121,8 @@ pub struct LeafPolicy {
     pub interface: Option<crate::runtime::outbound::InterfaceBinding>,
     /// Address family selection for this leaf's own physical endpoint.
     pub ip_version: crate::runtime::outbound::IpVersion,
+    pub tfo: bool,
+    pub tos: Option<u8>,
     /// Optional ShadowTLS v2/v3 camouflage layer around this TCP policy.
     pub shadow_tls: Option<ShadowTlsConfig>,
     /// Dial the proxy server via this policy name first (Surge `underlying-proxy`).
@@ -137,11 +139,24 @@ impl From<Outbound> for LeafPolicy {
             outbound,
             interface: None,
             ip_version: crate::runtime::outbound::IpVersion::Dual,
+            tfo: false,
+            tos: None,
             shadow_tls: None,
             underlying: None,
             test_url: None,
             test_timeout: None,
         }
+    }
+}
+
+impl LeafPolicy {
+    pub(crate) fn physical_dial_options(
+        &self,
+        base: crate::runtime::outbound::DialOptions,
+    ) -> crate::runtime::outbound::DialOptions {
+        base.with_interface(self.interface)
+            .with_ip_version(self.ip_version)
+            .with_tcp_settings(self.tfo, self.tos)
     }
 }
 
@@ -1047,6 +1062,10 @@ fn leaf_from_proxy_body_with_keystore(
         .map(|value| crate::runtime::outbound::IpVersion::parse(&value))
         .transpose()?
         .unwrap_or_default();
+    let tfo = param_bool_or(&p, &["tfo"], false);
+    let tos = param_str(&p, "tos")
+        .map(|value| parse_tos(&value))
+        .transpose()?;
     let outbound = outbound_from_parsed(&p, keystore, profile)?;
     if interface.is_some() && matches!(outbound, Outbound::WireGuard(_) | Outbound::Tailscale(_)) {
         bail!(
@@ -1070,6 +1089,8 @@ fn leaf_from_proxy_body_with_keystore(
         outbound,
         interface,
         ip_version,
+        tfo,
+        tos,
         shadow_tls,
         underlying,
         test_url,
@@ -1113,6 +1134,20 @@ pub(crate) fn test_client_pkcs12(password: &str) -> String {
 
 fn param_bool(p: &crate::profile::ParsedProxy, keys: &[&str]) -> bool {
     param_bool_or(p, keys, false)
+}
+
+fn parse_tos(value: &str) -> Result<u8> {
+    let value = value.trim();
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        u8::from_str_radix(hex, 16).with_context(|| format!("invalid hexadecimal tos `{value}`"))
+    } else {
+        value
+            .parse::<u8>()
+            .with_context(|| format!("invalid decimal tos `{value}`; expected 0 through 255"))
+    }
 }
 
 fn param_bool_or(p: &crate::profile::ParsedProxy, keys: &[&str], default: bool) -> bool {
@@ -2433,6 +2468,36 @@ mod tests {
             leaf_from_proxy_body("direct").unwrap().ip_version,
             crate::runtime::outbound::IpVersion::Dual
         );
+    }
+
+    #[test]
+    fn tcp_socket_parameters_are_compiled() {
+        let leaf = leaf_from_proxy_body("direct, tfo=true, tos=0xb8").unwrap();
+        assert!(leaf.tfo);
+        assert_eq!(leaf.tos, Some(184));
+        assert_eq!(
+            leaf_from_proxy_body("direct, tos=255").unwrap().tos,
+            Some(255)
+        );
+        for body in ["direct, tos=256", "direct, tos=-1", "direct, tos=0x100"] {
+            assert!(leaf_from_proxy_body(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn leaf_socket_settings_apply_only_to_its_physical_dial() {
+        let outer = leaf_from_proxy_body(
+            "http, proxy.example.test, 8080, underlying-proxy=Entry, tfo=true, tos=16",
+        )
+        .unwrap();
+        let entry = leaf_from_proxy_body("direct, tfo=false, tos=32").unwrap();
+        let base = crate::runtime::outbound::DialOptions::default();
+        let outer_options = outer.physical_dial_options(base);
+        let entry_options = entry.physical_dial_options(base);
+        assert!(outer_options.tfo);
+        assert_eq!(outer_options.tos, Some(16));
+        assert!(!entry_options.tfo);
+        assert_eq!(entry_options.tos, Some(32));
     }
 
     #[test]

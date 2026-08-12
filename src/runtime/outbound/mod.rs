@@ -191,6 +191,10 @@ pub struct DialOptions {
     pub interface: Option<InterfaceBinding>,
     /// Address-family behavior for sockets created by this policy leaf.
     pub ip_version: IpVersion,
+    /// Enable client-side TCP Fast Open for newly created TCP sockets.
+    pub tfo: bool,
+    /// Optional IPv4 TOS / IPv6 traffic-class byte.
+    pub tos: Option<u8>,
 }
 
 impl Default for DialOptions {
@@ -201,6 +205,8 @@ impl Default for DialOptions {
             timeout: Duration::from_secs(10),
             interface: None,
             ip_version: IpVersion::Dual,
+            tfo: false,
+            tos: None,
         }
     }
 }
@@ -213,6 +219,12 @@ impl DialOptions {
 
     pub fn with_ip_version(mut self, ip_version: IpVersion) -> Self {
         self.ip_version = ip_version;
+        self
+    }
+
+    pub fn with_tcp_settings(mut self, tfo: bool, tos: Option<u8>) -> Self {
+        self.tfo = tfo;
+        self.tos = tos;
         self
     }
 
@@ -376,8 +388,107 @@ async fn connect_tcp_candidate(
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     socket.set_nonblocking(true)?;
     bind_socket_interface(&socket, candidate.is_ipv6(), opts.interface)?;
+    apply_tcp_socket_settings(&socket, candidate.is_ipv6(), opts)?;
     let socket = TcpSocket::from_std_stream(socket.into());
     socket.connect(candidate).await
+}
+
+fn apply_tcp_socket_settings(
+    socket: &socket2::Socket,
+    ipv6: bool,
+    opts: DialOptions,
+) -> std::io::Result<()> {
+    if let Some(tos) = opts.tos {
+        set_socket_tos(socket, ipv6, tos).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "set {} traffic class to {tos}: {error}",
+                    if ipv6 { "IPv6" } else { "IPv4" }
+                ),
+            )
+        })?;
+    }
+    if opts.tfo {
+        enable_tcp_fast_open(socket).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "enable client TCP Fast Open: {error}; verify kernel TCP_FASTOPEN_CONNECT support"
+                ),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "cygwin",
+    target_os = "illumos"
+))]
+fn set_socket_tos(socket: &socket2::Socket, ipv6: bool, tos: u8) -> std::io::Result<()> {
+    if ipv6 {
+        socket.set_tclass_v6(u32::from(tos))
+    } else {
+        socket.set_tos_v4(u32::from(tos))
+    }
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "cygwin",
+    target_os = "illumos"
+)))]
+fn set_socket_tos(_socket: &socket2::Socket, _ipv6: bool, _tos: u8) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "IP traffic class is unsupported on this platform",
+    ))
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn enable_tcp_fast_open(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let enabled: libc::c_int = 1;
+    // SAFETY: the socket descriptor is live and `enabled` has the size passed
+    // to `setsockopt` for the duration of the call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_FASTOPEN_CONNECT,
+            (&enabled as *const libc::c_int).cast(),
+            std::mem::size_of_val(&enabled) as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+fn enable_tcp_fast_open(_socket: &socket2::Socket) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "client TCP Fast Open is currently implemented only on Linux",
+    ))
 }
 
 /// Create a nonblocking UDP socket for the requested address family and apply
@@ -2117,6 +2228,37 @@ mod parse_tests {
             ),
             vec![v6]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tcp_socket_applies_tfo_and_tos() {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        let opts = DialOptions::default().with_tcp_settings(true, Some(0xb8));
+        apply_tcp_socket_settings(&socket, false, opts).unwrap();
+        assert_eq!(socket.tos_v4().unwrap(), 0xb8);
+
+        use std::os::fd::AsRawFd;
+        let mut enabled: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&enabled) as libc::socklen_t;
+        // SAFETY: the socket descriptor and output pointers remain valid for
+        // the call and `length` describes the exact destination buffer.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_FASTOPEN_CONNECT,
+                (&mut enabled as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(enabled, 1);
     }
 
     struct AttemptDrop(Arc<std::sync::atomic::AtomicUsize>);

@@ -2139,15 +2139,14 @@ async fn open_leaf_datagram(
     let (tx, rx) = mpsc::channel::<UdpSessionPacket>(256);
     let (reply_tx, reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
     let (done_tx, done) = oneshot::channel();
+    let opts = leaf.physical_dial_options(dial_options);
     let session = PreparedOutboundSession {
         outbound: leaf.outbound,
-        interface: leaf.interface,
-        ip_version: leaf.ip_version,
         shadow_tls: leaf.shadow_tls,
         underlying: prepared,
         reuse_scope: format!("{:p}:{leaf_name}", Arc::as_ptr(engine)),
         idle_timeout,
-        opts: dial_options,
+        opts,
         resolver: resolvers.target,
         wireguard_session,
         tailscale_session,
@@ -2176,8 +2175,6 @@ async fn open_leaf_datagram(
 
 struct PreparedOutboundSession {
     outbound: Outbound,
-    interface: Option<crate::runtime::outbound::InterfaceBinding>,
-    ip_version: crate::runtime::outbound::IpVersion,
     shadow_tls: Option<ShadowTlsConfig>,
     underlying: PreparedUnderlying,
     reuse_scope: String,
@@ -2196,8 +2193,6 @@ async fn run_outbound_session(
 ) -> Result<()> {
     let PreparedOutboundSession {
         outbound,
-        interface,
-        ip_version,
         shadow_tls,
         underlying,
         reuse_scope,
@@ -2208,7 +2203,6 @@ async fn run_outbound_session(
         tailscale_session,
         external_process,
     } = session;
-    let opts = opts.with_interface(interface).with_ip_version(ip_version);
     match outbound {
         Outbound::Direct => match underlying {
             PreparedUnderlying::None => {
