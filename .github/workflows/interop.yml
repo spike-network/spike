@@ -515,7 +515,7 @@ jobs:
           retention-days: 7
 
   trust-tunnel:
-    name: Trust Tunnel TLS/auth/cert/concurrency/idle/rebuild/chaining
+    name: Trust Tunnel h2/h3/auth/cert/concurrency/rebuild/chaining
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -560,6 +560,12 @@ jobs:
         run: >-
           cargo test --features interop-trust-tunnel --test interop_trust_tunnel
           trust_tunnel_http3_interoperates_with_official_endpoint
+          -- --ignored --exact --nocapture
+
+      - name: Run chained Trust Tunnel HTTP/3 suite
+        run: >-
+          cargo test --features interop-trust-tunnel --test interop_trust_tunnel
+          trust_tunnel_http3_datagram_underlying_interoperates
           -- --ignored --exact --nocapture
 
       - name: Remove leaked interop resources

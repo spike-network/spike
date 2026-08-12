@@ -14,11 +14,15 @@ use tokio::net::{TcpListener, TcpStream};
 
 const ORIGIN_HOST: &str = "origin.test";
 const TRUST_TUNNEL_HOST: &str = "trust-tunnel.test";
+const CONTAINER_ECHO_NAME: &str = "echo.test";
 const PASSWORD: &str = "interop-password";
 const TRUST_TUNNEL_PORT: u16 = 8443;
 const RESTART_RELAY_PORT: u16 = 8081;
+const SS_RELAY_PORT: u16 = 8488;
 const CONCURRENT_TUNNELS: usize = 9;
 const OFFICIAL_ENDPOINT_VERSION: &str = "1.0.33";
+const CHAINED_H3_TUNNELS: usize = 8;
+const CHAINED_H3_PAYLOAD_BYTES: usize = 256 * 1024;
 
 struct SpikeProcess {
     child: Child,
@@ -47,8 +51,28 @@ impl SpikeProcess {
     }
 
     async fn start_h3(server_port: u16, password: &str, skip_cert_verify: bool) -> Self {
+        Self::start_h3_configured("127.0.0.1", server_port, password, skip_cert_verify, None).await
+    }
+
+    async fn start_chained_h3(server_host: &str, server_port: u16, relay_port: u16) -> Self {
+        Self::start_h3_configured(server_host, server_port, PASSWORD, true, Some(relay_port)).await
+    }
+
+    async fn start_h3_configured(
+        server_host: &str,
+        server_port: u16,
+        password: &str,
+        skip_cert_verify: bool,
+        underlying_port: Option<u16>,
+    ) -> Self {
         let http_port = reserve_tcp_port();
-        let profile = write_h3_profile(server_port, password, skip_cert_verify);
+        let profile = write_h3_profile(
+            server_host,
+            server_port,
+            password,
+            skip_cert_verify,
+            underlying_port,
+        );
         let tcp_idle_timeout = interop::tcp_idle_timeout_seconds();
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
@@ -243,6 +267,108 @@ impl OfficialEndpoint {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+}
+
+struct ContainerEndpoint {
+    service: Option<DockerService>,
+    config_dir: PathBuf,
+}
+
+impl ContainerEndpoint {
+    async fn start(binary: &Path, network: &DockerNetwork) -> Self {
+        let config_dir = std::env::temp_dir().join(unique_name("trust-tunnel-h3-container"));
+        std::fs::create_dir(&config_dir).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let credentials = config_dir.join("credentials.toml");
+        let settings = config_dir.join("vpn.toml");
+        let hosts = config_dir.join("hosts.toml");
+        std::fs::write(
+            &credentials,
+            format!("[[client]]\nusername = \"spike\"\npassword = \"{PASSWORD}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &settings,
+            "listen_address = \"0.0.0.0:8443\"\n\
+             ipv6_available = false\n\
+             allow_private_network_connections = true\n\
+             credentials_file = \"/etc/trust-tunnel/credentials.toml\"\n\
+             [listen_protocols.quic]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &hosts,
+            format!(
+                "[[main_hosts]]\n\
+                 hostname = \"{TRUST_TUNNEL_HOST}\"\n\
+                 cert_chain_path = \"/etc/trust-tunnel/server.crt\"\n\
+                 private_key_path = \"/etc/trust-tunnel/server.key\"\n",
+            ),
+        )
+        .unwrap();
+
+        let service = DockerService::start(
+            DockerServiceSpec::new(
+                "trust-tunnel-h3-endpoint",
+                interop::reference_image("debian-snell-runtime").unwrap(),
+            )
+            .network(network)
+            .network_alias(TRUST_TUNNEL_HOST)
+            .publish(PublishedPort::udp(TRUST_TUNNEL_PORT))
+            .mount_read_only(binary, "/usr/local/bin/trusttunnel_endpoint")
+            .mount_read_only(&credentials, "/etc/trust-tunnel/credentials.toml")
+            .mount_read_only(&settings, "/etc/trust-tunnel/vpn.toml")
+            .mount_read_only(&hosts, "/etc/trust-tunnel/hosts.toml")
+            .mount_read_only(
+                root.join("testdata/interop/trojan-server.crt"),
+                "/etc/trust-tunnel/server.crt",
+            )
+            .mount_read_only(
+                root.join("testdata/interop/trojan-server.key"),
+                "/etc/trust-tunnel/server.key",
+            )
+            .command([
+                "/usr/local/bin/trusttunnel_endpoint",
+                "/etc/trust-tunnel/vpn.toml",
+                "/etc/trust-tunnel/hosts.toml",
+                "--loglvl",
+                "debug",
+                "--jobs",
+                "2",
+            ]),
+        )
+        .unwrap();
+        service
+            .wait_for_udp(TRUST_TUNNEL_PORT, Duration::from_secs(20))
+            .unwrap();
+        assert_container_endpoint_version(&service);
+        Self {
+            service: Some(service),
+            config_dir,
+        }
+    }
+
+    fn restart(&self) {
+        let service = self.service.as_ref().unwrap();
+        restart_service(service);
+        wait_for_service_log(
+            service,
+            "Listening to UDP 0.0.0.0:8443",
+            2,
+            Duration::from_secs(20),
+        );
+    }
+
+    fn stop(mut self) -> String {
+        let service = self.service.take().unwrap();
+        std::fs::read_to_string(service.stop().unwrap()).unwrap()
+    }
+}
+
+impl Drop for ContainerEndpoint {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.config_dir);
     }
 }
 
@@ -522,6 +648,69 @@ async fn trust_tunnel_http3_interoperates_with_official_endpoint() {
     assert_official_h3_log(&endpoint_log, echo.port);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker and the pinned official TrustTunnel endpoint"]
+async fn trust_tunnel_http3_datagram_underlying_interoperates() {
+    let binary = std::env::var_os("SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT")
+        .map(PathBuf::from)
+        .expect("SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT must point to endpoint v1.0.33");
+    let network = DockerNetwork::start("trust-tunnel-h3-chain", false).unwrap();
+    let endpoint = ContainerEndpoint::start(&binary, &network).await;
+    let echo = start_container_echo(&network);
+    let relay = start_ss_datagram_relay(&network);
+    let relay_port = relay.host_port(PublishedPort::udp(SS_RELAY_PORT)).unwrap();
+    let spike =
+        SpikeProcess::start_chained_h3(TRUST_TUNNEL_HOST, TRUST_TUNNEL_PORT, relay_port).await;
+
+    let mut tunnels = tokio::task::JoinSet::new();
+    for index in 0..CHAINED_H3_TUNNELS {
+        let spike_port = spike.http_port;
+        tunnels.spawn(async move {
+            assert_h3_large_echo_round_trip(spike_port, CONTAINER_ECHO_NAME, 7, index).await;
+        });
+    }
+    while let Some(result) = tunnels.join_next().await {
+        result.unwrap();
+    }
+
+    endpoint.restart();
+    assert_h3_large_echo_round_trip(spike.http_port, CONTAINER_ECHO_NAME, 7, CHAINED_H3_TUNNELS)
+        .await;
+
+    let wrong_auth = SpikeProcess::start_h3_configured(
+        TRUST_TUNNEL_HOST,
+        TRUST_TUNNEL_PORT,
+        "wrong-password",
+        true,
+        Some(relay_port),
+    )
+    .await;
+    assert_target_connect_failure_to(
+        wrong_auth.http_port,
+        CONTAINER_ECHO_NAME,
+        7,
+        "wrong chained H3 credentials",
+    )
+    .await;
+
+    drop(spike);
+    drop(wrong_auth);
+    let endpoint_log = endpoint.stop();
+    assert_chained_h3_log(&endpoint_log);
+    let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
+    assert!(
+        relay_log.contains("shadowsocks/shadowsocks-libev:v3.3.5@sha256:")
+            && relay_log.contains("[udp] server receive a packet"),
+        "{relay_log}"
+    );
+    let echo_log = std::fs::read_to_string(echo.stop().unwrap()).unwrap();
+    assert!(
+        echo_log.contains("library/nginx:1.27.5-alpine@sha256:"),
+        "{echo_log}"
+    );
+    network.stop().unwrap();
+}
+
 fn restart_service(service: &DockerService) {
     let output = Command::new("docker")
         .args(["restart", service.container_id()])
@@ -533,6 +722,72 @@ fn restart_service(service: &DockerService) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn assert_container_endpoint_version(service: &DockerService) {
+    let output = Command::new("docker")
+        .args([
+            "exec",
+            service.container_id(),
+            "/usr/local/bin/trusttunnel_endpoint",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "container endpoint --version failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        OFFICIAL_ENDPOINT_VERSION
+    );
+}
+
+fn start_ss_datagram_relay(network: &DockerNetwork) -> DockerService {
+    let relay = DockerService::start(
+        DockerServiceSpec::new(
+            "trust-tunnel-h3-underlying",
+            interop::reference_image("shadowsocks-libev").unwrap(),
+        )
+        .network(network)
+        .publish(PublishedPort::tcp(SS_RELAY_PORT))
+        .publish(PublishedPort::udp(SS_RELAY_PORT))
+        .command([
+            "ss-server".to_string(),
+            "-s".to_string(),
+            "0.0.0.0".to_string(),
+            "-p".to_string(),
+            SS_RELAY_PORT.to_string(),
+            "-k".to_string(),
+            PASSWORD.to_string(),
+            "-m".to_string(),
+            "chacha20-ietf-poly1305".to_string(),
+            "-u".to_string(),
+            "-v".to_string(),
+        ]),
+    )
+    .unwrap();
+    relay
+        .wait_for_tcp(SS_RELAY_PORT, Duration::from_secs(30))
+        .unwrap();
+    relay
+}
+
+fn start_container_echo(network: &DockerNetwork) -> DockerService {
+    let echo = DockerService::start(
+        DockerServiceSpec::new(
+            "trust-tunnel-h3-echo",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(network)
+        .network_alias(CONTAINER_ECHO_NAME)
+        .command(["/bin/sh", "-c", "exec busybox nc -lk -p 7 -e /bin/cat"]),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    echo
 }
 
 fn wait_for_service_log(
@@ -632,7 +887,13 @@ fn write_profile(
     path
 }
 
-fn write_h3_profile(server_port: u16, password: &str, skip_cert_verify: bool) -> PathBuf {
+fn write_h3_profile(
+    server_host: &str,
+    server_port: u16,
+    password: &str,
+    skip_cert_verify: bool,
+    underlying_port: Option<u16>,
+) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-trust-tunnel-h3-client-{}-{}.conf",
         std::process::id(),
@@ -641,13 +902,20 @@ fn write_h3_profile(server_port: u16, password: &str, skip_cert_verify: bool) ->
             .unwrap()
             .as_nanos()
     ));
+    let underlay = underlying_port.map_or_else(String::new, |port| {
+        format!(
+            "Underlay = ss, 127.0.0.1, {port}, encrypt-method=chacha20-ietf-poly1305, \
+             password={PASSWORD}, udp-relay=true\n"
+        )
+    });
+    let underlying = underlying_port.map_or("", |_| ", underlying-proxy=Underlay");
     std::fs::write(
         &path,
         format!(
             "[General]\nloglevel = verbose\n[Proxy]\n\
-             Reference = trust-tunnel, 127.0.0.1, {server_port}, username=spike, \
+             {underlay}Reference = trust-tunnel, {server_host}, {server_port}, username=spike, \
              password={password}, sni={TRUST_TUNNEL_HOST}, \
-             skip-cert-verify={skip_cert_verify}, h3=true, max-streams=4\n\
+             skip-cert-verify={skip_cert_verify}, h3=true, max-streams=4{underlying}\n\
              [Rule]\nFINAL,Reference\n"
         ),
     )
@@ -707,6 +975,41 @@ fn assert_official_h3_log(log: &str, target_port: u16) {
     );
 }
 
+fn assert_chained_h3_log(log: &str) {
+    let target = format!("destination: HostName((\"{CONTAINER_ECHO_NAME}\", 7))");
+    let successful = log
+        .lines()
+        .filter(|line| line.contains("Successfully connected") && line.contains(&target))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        successful.len(),
+        CHAINED_H3_TUNNELS + 1,
+        "unexpected successful chained H3 tunnels: {log}"
+    );
+    let initial_sessions = successful
+        .iter()
+        .take(CHAINED_H3_TUNNELS)
+        .map(|line| {
+            let marker = "/QSOCK=";
+            let start = line.find(marker).unwrap() + marker.len();
+            &line[start..line[start..].find('/').unwrap() + start]
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        initial_sessions.len(),
+        2,
+        "max-streams=4 did not spread eight concurrent streams over two sessions: {log}"
+    );
+    assert!(
+        log.matches("Listening to UDP 0.0.0.0:8443").count() >= 2,
+        "official endpoint did not restart: {log}"
+    );
+    assert!(
+        log.contains("Authentication error"),
+        "wrong chained H3 credentials were not rejected: {log}"
+    );
+}
+
 async fn open_connect(spike_port: u16) -> TcpStream {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
@@ -739,24 +1042,58 @@ async fn assert_h3_echo_round_trip(spike_port: u16, echo_port: u16, index: usize
     assert_eq!(echoed, payload);
 }
 
+async fn assert_h3_large_echo_round_trip(
+    spike_port: u16,
+    echo_host: &str,
+    echo_port: u16,
+    index: usize,
+) {
+    let mut stream = open_target_connect_to(spike_port, echo_host, echo_port).await;
+    let head = read_http_head(&mut stream).await;
+    assert!(
+        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+        "chained H3 tunnel {index}: {}",
+        String::from_utf8_lossy(&head)
+    );
+    let payload = (0..CHAINED_H3_PAYLOAD_BYTES)
+        .map(|offset| ((offset + index) % 251) as u8)
+        .collect::<Vec<_>>();
+    stream.write_all(&payload).await.unwrap();
+    let mut echoed = vec![0_u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut echoed))
+        .await
+        .unwrap_or_else(|_| panic!("chained H3 tunnel {index}: large echo timed out"))
+        .unwrap();
+    assert_eq!(echoed, payload, "chained H3 tunnel {index}");
+}
+
 async fn open_target_connect(spike_port: u16, target_port: u16) -> TcpStream {
+    open_target_connect_to(spike_port, "127.0.0.1", target_port).await
+}
+
+async fn open_target_connect_to(spike_port: u16, target_host: &str, target_port: u16) -> TcpStream {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
+    let authority = format!("{target_host}:{target_port}");
     stream
-        .write_all(
-            format!(
-                "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
-            )
-            .as_bytes(),
-        )
+        .write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
         .await
         .unwrap();
     stream
 }
 
 async fn assert_target_connect_failure(spike_port: u16, target_port: u16, case: &str) {
-    let mut stream = open_target_connect(spike_port, target_port).await;
+    assert_target_connect_failure_to(spike_port, "127.0.0.1", target_port, case).await;
+}
+
+async fn assert_target_connect_failure_to(
+    spike_port: u16,
+    target_host: &str,
+    target_port: u16,
+    case: &str,
+) {
+    let mut stream = open_target_connect_to(spike_port, target_host, target_port).await;
     let head = tokio::time::timeout(Duration::from_secs(10), read_http_head(&mut stream))
         .await
         .unwrap_or_else(|_| panic!("{case}: response timed out"));
@@ -859,4 +1196,15 @@ async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
         }
         assert!(head.len() <= 16 * 1024, "Spike response head is too large");
     }
+}
+
+fn unique_name(prefix: &str) -> String {
+    format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
 }
