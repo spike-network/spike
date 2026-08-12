@@ -819,6 +819,84 @@ impl DnsResolver {
         self.cfg.encrypted_configured || !self.cfg.encrypted.is_empty()
     }
 
+    /// Relays a DNS query whose answer cannot be represented by the address
+    /// cache. The upstream ladder mirrors real-address resolution, but keeps
+    /// the complete wire response so record types, rcodes, and every section
+    /// retain their original semantics.
+    async fn relay_message(&self, query: &[u8], host: &str) -> Result<Vec<u8>> {
+        let mut last_error = None;
+
+        if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, host) {
+            match race_first_response(
+                servers
+                    .iter()
+                    .map(|server| udp_exchange_message(*server, query)),
+            )
+            .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => last_error = Some(error.context("domain DNS servers failed")),
+            }
+        }
+
+        if self.encrypted_dns_enabled() {
+            if self.cfg.encrypted.is_empty() {
+                bail!("dedicated DNS was configured but no supported upstream is available");
+            }
+            return race_first_response(
+                self.cfg
+                    .encrypted
+                    .iter()
+                    .map(|upstream| self.exchange_relay_message(upstream, query)),
+            )
+            .await
+            .context("dedicated DNS upstreams failed");
+        }
+
+        if !self.cfg.servers.is_empty() {
+            match race_first_response(
+                self.cfg
+                    .servers
+                    .iter()
+                    .map(|server| udp_exchange_message(*server, query)),
+            )
+            .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => last_error = Some(error.context("plain DNS servers failed")),
+            }
+        }
+
+        let system_servers = match system_dns_servers() {
+            Ok(servers) => servers,
+            Err(error) => {
+                return Err(match last_error {
+                    Some(previous) => {
+                        error.context(format!("previous DNS tier failed: {previous:#}"))
+                    }
+                    None => error,
+                });
+            }
+        };
+        race_first_response(
+            system_servers
+                .into_iter()
+                .map(|server| udp_exchange_message(server, query)),
+        )
+        .await
+        .context("system DNS servers failed")
+    }
+
+    async fn exchange_relay_message(
+        &self,
+        upstream: &EncryptedUpstream,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        let response = self.exchange_encrypted(upstream, query).await?;
+        validate_dns_response_for_relay(query, &response, false)?;
+        Ok(response)
+    }
+
     pub(crate) fn should_hijack(&self, destination: SocketAddr) -> bool {
         self.cfg
             .hijack_rules
@@ -3306,13 +3384,23 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
     if question.qclass != 1 {
         bail!("unsupported DNS question class {}", question.qclass);
     }
-    let ips = if matches!(question.qtype, 1 | 28) {
-        resolver
-            .resolve_for_client(&question.name, question.qtype)
-            .await
-    } else {
-        Vec::new()
-    };
+    if !matches!(question.qtype, 1 | 28) {
+        return match resolver.relay_message(req, &question.name).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                debug!(
+                    host = %question.name,
+                    qtype = question.qtype,
+                    %error,
+                    "non-address DNS relay failed; returning SERVFAIL"
+                );
+                dns_error_response(req, &question, 2)
+            }
+        };
+    }
+    let ips = resolver
+        .resolve_for_client(&question.name, question.qtype)
+        .await;
 
     // Build response: copy question, add answers
     let mut out = Vec::with_capacity(512);
@@ -3352,6 +3440,21 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
         bail!("DNS response exceeds 65535 bytes");
     }
     Ok(out)
+}
+
+fn dns_error_response(req: &[u8], question: &DnsQuestion, rcode: u16) -> Result<Vec<u8>> {
+    if rcode > 0x0f {
+        bail!("DNS response rcode is out of range");
+    }
+    let query_flags = u16::from_be_bytes([req[2], req[3]]);
+    let response_flags = 0x8000u16 | (query_flags & 0x7900) | 0x0080 | rcode;
+    let mut response = Vec::with_capacity(question.end);
+    response.extend_from_slice(&req[0..2]);
+    response.extend_from_slice(&response_flags.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&[0; 6]);
+    response.extend_from_slice(&req[12..question.end]);
+    Ok(response)
 }
 
 fn dns_udp_payload_limit(message: &[u8]) -> Result<usize> {
@@ -3580,6 +3683,28 @@ async fn udp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<Ve
     .context("dns query timeout")?
 }
 
+async fn udp_exchange_message(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
+    tokio::time::timeout(QUERY_TIMEOUT, async {
+        let bind = if server.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        };
+        let socket = UdpSocket::bind(bind).await?;
+        socket.connect(server).await?;
+        socket.send(query).await?;
+        let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
+        let length = socket.recv(&mut response).await?;
+        response.truncate(length);
+        if validate_dns_response_for_relay(query, &response, true)? {
+            return tcp_exchange_message(server, query).await;
+        }
+        Ok(response)
+    })
+    .await
+    .with_context(|| format!("DNS query to {server} timed out"))?
+}
+
 async fn tcp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
     if query.len() > MAX_DNS_MESSAGE_SIZE {
         bail!("DNS query exceeds the TCP framing limit");
@@ -3601,6 +3726,15 @@ async fn tcp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<Ve
     parse_answers(&response, qtype)
 }
 
+async fn tcp_exchange_message(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
+    let mut stream = TcpStream::connect(server)
+        .await
+        .with_context(|| format!("connect DNS TCP upstream {server}"))?;
+    let response = dns_tcp_exchange(&mut stream, query).await?;
+    validate_dns_response_for_relay(query, &response, false)?;
+    Ok(response)
+}
+
 /// Races futures and returns the first non-empty success, dropping the rest.
 /// The second value reports whether any candidate failed.
 async fn race_first_nonempty<F>(futures: impl IntoIterator<Item = F>) -> (Option<Vec<IpAddr>>, bool)
@@ -3618,6 +3752,61 @@ where
         }
     }
     (None, failed)
+}
+
+/// Returns the first structurally valid wire response. An upstream rcode is a
+/// result, not a transport failure, so NXDOMAIN/SERVFAIL stop the race just as
+/// NOERROR does.
+async fn race_first_response<F>(futures: impl IntoIterator<Item = F>) -> Result<Vec<u8>>
+where
+    F: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    use futures_util::StreamExt;
+    let mut running: futures_util::stream::FuturesUnordered<F> = futures.into_iter().collect();
+    let mut last_error = None;
+    while let Some(result) = running.next().await {
+        match result {
+            Ok(response) => return Ok(response),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("DNS upstream list is empty")))
+}
+
+fn system_dns_servers() -> Result<Vec<SocketAddr>> {
+    let contents = std::fs::read_to_string("/etc/resolv.conf")
+        .context("read /etc/resolv.conf for raw DNS relay")?;
+    let mut servers = Vec::new();
+    for line in contents.lines() {
+        let line = line.split(['#', ';']).next().unwrap_or_default().trim();
+        let mut fields = line.split_whitespace();
+        if !fields
+            .next()
+            .is_some_and(|field| field.eq_ignore_ascii_case("nameserver"))
+        {
+            continue;
+        }
+        let Some(raw_address) = fields.next() else {
+            continue;
+        };
+        let address = raw_address
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split('%')
+            .next()
+            .unwrap_or(raw_address);
+        let Ok(address) = address.parse::<IpAddr>() else {
+            continue;
+        };
+        let server = SocketAddr::new(address, 53);
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    if servers.is_empty() {
+        bail!("/etc/resolv.conf contains no usable nameserver");
+    }
+    Ok(servers)
 }
 
 fn build_query(name: &str, qtype: u16) -> Result<Vec<u8>> {
@@ -3649,10 +3838,39 @@ fn validate_dns_response(query: &[u8], response: &[u8]) -> Result<()> {
     validate_dns_response_message(query, response, false).map(|_| ())
 }
 
+fn validate_dns_response_for_relay(
+    query: &[u8],
+    response: &[u8],
+    allow_truncated: bool,
+) -> Result<bool> {
+    let truncated = validate_dns_response_envelope(query, response, allow_truncated)?;
+    if !truncated {
+        validate_dns_message_structure(response)?;
+    }
+    Ok(truncated)
+}
+
 /// Validates the response identity and returns whether the TC bit is set.
 /// Callers may allow TC only when they immediately retry the same query over
 /// a reliable transport.
 fn validate_dns_response_message(
+    query: &[u8],
+    response: &[u8],
+    allow_truncated: bool,
+) -> Result<bool> {
+    let truncated = validate_dns_response_envelope(query, response, allow_truncated)?;
+    let response_flags = u16::from_be_bytes([response[2], response[3]]);
+    let rcode = response_flags & 0x000f;
+    if rcode != 0 {
+        bail!("DNS response error code {rcode}");
+    }
+    if !truncated {
+        validate_dns_message_structure(response)?;
+    }
+    Ok(truncated)
+}
+
+fn validate_dns_response_envelope(
     query: &[u8],
     response: &[u8],
     allow_truncated: bool,
@@ -3679,10 +3897,6 @@ fn validate_dns_response_message(
     if truncated && !allow_truncated {
         bail!("truncated DNS response is not supported");
     }
-    let rcode = response_flags & 0x000f;
-    if rcode != 0 {
-        bail!("DNS response error code {rcode}");
-    }
 
     let query_questions = u16::from_be_bytes([query[4], query[5]]);
     let response_questions = u16::from_be_bytes([response[4], response[5]]);
@@ -3698,6 +3912,35 @@ fn validate_dns_response_message(
         bail!("DNS response question mismatch");
     }
     Ok(truncated)
+}
+
+fn validate_dns_message_structure(message: &[u8]) -> Result<()> {
+    if message.len() < 12 {
+        bail!("DNS message is too short");
+    }
+    let question_count = usize::from(u16::from_be_bytes([message[4], message[5]]));
+    let answer_count = usize::from(u16::from_be_bytes([message[6], message[7]]));
+    let authority_count = usize::from(u16::from_be_bytes([message[8], message[9]]));
+    let additional_count = usize::from(u16::from_be_bytes([message[10], message[11]]));
+    let mut offset = 12;
+    for _ in 0..question_count {
+        offset = skip_name(message, offset)?;
+        if offset + 4 > message.len() {
+            bail!("truncated DNS question");
+        }
+        offset += 4;
+    }
+    let record_count = answer_count
+        .checked_add(authority_count)
+        .and_then(|count| count.checked_add(additional_count))
+        .context("DNS resource record count overflow")?;
+    for _ in 0..record_count {
+        offset = skip_dns_record(message, offset)?.0;
+    }
+    if offset != message.len() {
+        bail!("DNS message contains trailing bytes");
+    }
+    Ok(())
 }
 
 fn parse_answers(msg: &[u8], want_type: u16) -> Result<Vec<IpAddr>> {
@@ -3746,7 +3989,6 @@ fn parse_answers(msg: &[u8], want_type: u16) -> Result<Vec<IpAddr>> {
 }
 
 fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
-    let mut jumps = 0;
     loop {
         if off >= msg.len() {
             bail!("dns name overflow");
@@ -3759,6 +4001,10 @@ fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
             if off + 1 >= msg.len() {
                 bail!("truncated DNS name pointer");
             }
+            let pointer = (((len & 0x3f) as usize) << 8) | usize::from(msg[off + 1]);
+            if pointer >= msg.len() {
+                bail!("DNS name pointer exceeds message");
+            }
             return Ok(off + 2);
         }
         if len & 0xc0 != 0 {
@@ -3769,10 +4015,6 @@ fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
             bail!("DNS name exceeds message");
         }
         off = next;
-        jumps += 1;
-        if jumps > 64 {
-            bail!("dns name loop");
-        }
     }
 }
 
@@ -3818,6 +4060,23 @@ mod tests {
             0x00, 0x10,
         ]);
         response.extend_from_slice(&address.octets());
+        response
+    }
+
+    fn txt_response(query: &[u8], text: &[u8]) -> Vec<u8> {
+        assert!(text.len() <= u8::MAX as usize);
+        let mut response = empty_response(query);
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[
+            0xc0, 0x0c, // question-name pointer
+            0x00, 0x10, // TXT
+            0x00, 0x01, // IN
+            0x00, 0x00, 0x00, 0x3c, // 60s TTL
+        ]);
+        let data_length = u16::try_from(text.len() + 1).unwrap();
+        response.extend_from_slice(&data_length.to_be_bytes());
+        response.push(text.len() as u8);
+        response.extend_from_slice(text);
         response
     }
 
@@ -5385,6 +5644,118 @@ mod tests {
         upstream.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn plain_dns_retries_truncated_non_address_response_over_tcp() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(server).await.unwrap();
+        let upstream = tokio::spawn(async move {
+            let mut udp_query = [0_u8; 512];
+            let (length, peer) = udp.recv_from(&mut udp_query).await.unwrap();
+            let udp_query = udp_query[..length].to_vec();
+            let mut truncated = empty_response(&udp_query);
+            let flags = u16::from_be_bytes([truncated[2], truncated[3]]) | 0x0200;
+            truncated[2..4].copy_from_slice(&flags.to_be_bytes());
+            udp.send_to(&truncated, peer).await.unwrap();
+
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let tcp_length = stream.read_u16().await.unwrap() as usize;
+            let mut tcp_query = vec![0_u8; tcp_length];
+            stream.read_exact(&mut tcp_query).await.unwrap();
+            assert_eq!(tcp_query, udp_query);
+            let mut response = empty_response(&tcp_query);
+            response[6..8].copy_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&[
+                0xc0, 0x0c, // question-name pointer
+                0x00, 0x10, // TXT
+                0x00, 0x01, // IN
+                0x00, 0x00, 0x00, 0x3c, // 60s TTL
+                0x00, 0x04, // RDLENGTH
+                0x03, b'o', b'k', b'!',
+            ]);
+            stream.write_u16(response.len() as u16).await.unwrap();
+            stream.write_all(&response).await.unwrap();
+            response
+        });
+
+        let query = build_query("relay.test", 16).unwrap();
+        let response = udp_exchange_message(server, &query).await.unwrap();
+        assert_eq!(response, upstream.await.unwrap());
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);
+        assert_eq!(&response[response.len() - 4..], &[3, b'o', b'k', b'!']);
+    }
+
+    #[tokio::test]
+    async fn domain_server_overrides_normal_upstream_for_non_address_queries() {
+        let domain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let domain_address = domain.local_addr().unwrap();
+        let domain_task = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (length, peer) = domain.recv_from(&mut query).await.unwrap();
+            let response = txt_response(&query[..length], b"domain-server");
+            domain.send_to(&response, peer).await.unwrap();
+            response
+        });
+        let normal = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let normal_address = normal.local_addr().unwrap();
+        let normal_task = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            tokio::time::timeout(Duration::from_millis(250), normal.recv_from(&mut query)).await
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![normal_address],
+            domain_servers: HashMap::from([("example.test".into(), vec![domain_address])]),
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+
+        let query = build_query("child.example.test", 16).unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap();
+        assert_eq!(response, domain_task.await.unwrap());
+        assert!(normal_task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn encrypted_upstream_preserves_non_address_rcode_and_sections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let length = stream.read_u16().await.unwrap() as usize;
+            let mut query = vec![0; length];
+            stream.read_exact(&mut query).await.unwrap();
+            let mut response = empty_response(&query);
+            response[3] = (response[3] & 0xf0) | 3;
+            response[8..10].copy_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&[
+                0xc0, 0x0c, // question-name pointer
+                0x00, 0x02, // NS
+                0x00, 0x01, // IN
+                0x00, 0x00, 0x00, 0x3c, // 60s TTL
+                0x00, 0x02, // compressed owner target
+                0xc0, 0x0c,
+            ]);
+            stream.write_u16(response.len() as u16).await.unwrap();
+            stream.write_all(&response).await.unwrap();
+            response
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted: vec![EncryptedUpstream::Tcp {
+                host: address.ip().to_string(),
+                port: address.port(),
+            }],
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+
+        let query = build_query("missing.example.test", 15).unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap();
+        assert_eq!(response, server.await.unwrap());
+        assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 3);
+        assert_eq!(u16::from_be_bytes([response[8], response[9]]), 1);
+    }
+
     #[test]
     fn validates_dns_response_identity_and_question() {
         let query = build_query("example.com", 1).unwrap();
@@ -5813,11 +6184,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hijack_does_not_return_address_records_for_other_types() {
-        let resolver = DnsResolver::new(DnsConfig::default());
+    async fn hijack_non_address_failure_returns_servfail() {
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted_configured: true,
+            ..Default::default()
+        });
         let query = build_query("example.com", 15).unwrap();
         let response = answer_query(&resolver, &query).await.unwrap();
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+        assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 2);
     }
 
     #[test]

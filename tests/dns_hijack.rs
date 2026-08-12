@@ -39,6 +39,32 @@ impl TempProfile {
         .unwrap();
         Self(path)
     }
+
+    fn with_upstream(dns_port: u16, upstream: SocketAddr) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "spike-dns-relay-{}-{}.conf",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            format!(
+                "[General]\n\
+                 loglevel = info\n\
+                 mixed-port = 0\n\
+                 hijack-dns = 127.0.0.1:{dns_port}\n\
+                 dns-server = {upstream}\n\
+                 read-etc-hosts = false\n\
+                 [Rule]\n\
+                 FINAL,DIRECT\n"
+            ),
+        )
+        .unwrap();
+        Self(path)
+    }
 }
 
 impl Drop for TempProfile {
@@ -111,13 +137,117 @@ fn reserve_dns_port() -> u16 {
 }
 
 fn query(name: &str) -> Vec<u8> {
+    query_type(name, 1)
+}
+
+fn query_type(name: &str, qtype: u16) -> Vec<u8> {
     let mut query = vec![0x51, 0x92, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.split('.') {
         query.push(label.len() as u8);
         query.extend_from_slice(label.as_bytes());
     }
-    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    query.push(0);
+    query.extend_from_slice(&qtype.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
     query
+}
+
+fn question_end(message: &[u8]) -> usize {
+    let mut offset = 12;
+    while message[offset] != 0 {
+        offset += 1 + usize::from(message[offset]);
+    }
+    offset + 5
+}
+
+fn encoded_name(name: &str) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    for label in name.split('.') {
+        encoded.push(label.len() as u8);
+        encoded.extend_from_slice(label.as_bytes());
+    }
+    encoded.push(0);
+    encoded
+}
+
+fn append_record(message: &mut Vec<u8>, owner: &[u8], record_type: u16, data: &[u8]) {
+    message.extend_from_slice(owner);
+    message.extend_from_slice(&record_type.to_be_bytes());
+    message.extend_from_slice(&1u16.to_be_bytes());
+    message.extend_from_slice(&60u32.to_be_bytes());
+    message.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    message.extend_from_slice(data);
+}
+
+fn reference_response(query: &[u8]) -> Vec<u8> {
+    let end = question_end(query);
+    let qtype = u16::from_be_bytes([query[end - 4], query[end - 3]]);
+    let missing = query[12..end].windows(7).any(|part| part == b"missing");
+    let flags = if missing { 0x8183u16 } else { 0x8180u16 };
+    let mut response = Vec::new();
+    response.extend_from_slice(&query[0..2]);
+    response.extend_from_slice(&flags.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&u16::from(!missing).to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&query[12..end]);
+
+    if !missing {
+        let data = match qtype {
+            12 => encoded_name("target.example.test"),
+            15 => {
+                let mut data = 10u16.to_be_bytes().to_vec();
+                data.extend_from_slice(&encoded_name("mail.example.test"));
+                data
+            }
+            16 => {
+                let mut data = Vec::new();
+                for byte in *b"abc" {
+                    data.push(200);
+                    data.extend(std::iter::repeat_n(byte, 200));
+                }
+                data
+            }
+            33 => {
+                let mut data = Vec::new();
+                data.extend_from_slice(&1u16.to_be_bytes());
+                data.extend_from_slice(&5u16.to_be_bytes());
+                data.extend_from_slice(&443u16.to_be_bytes());
+                data.extend_from_slice(&encoded_name("service.example.test"));
+                data
+            }
+            other => panic!("unsupported reference query type {other}"),
+        };
+        append_record(&mut response, &[0xc0, 0x0c], qtype, &data);
+    }
+
+    let nameserver = encoded_name("ns.example.test");
+    append_record(&mut response, &[0xc0, 0x0c], 2, &nameserver);
+    append_record(
+        &mut response,
+        &encoded_name("ns.example.test"),
+        1,
+        &[192, 0, 2, 53],
+    );
+    response
+}
+
+fn spawn_reference_upstream(
+    socket: UdpSocket,
+    request_count: usize,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut query = vec![0u8; u16::MAX as usize];
+        for _ in 0..request_count {
+            let (length, peer) = socket.recv_from(&mut query).unwrap();
+            let response = reference_response(&query[..length]);
+            socket.send_to(&response, peer).unwrap();
+        }
+    })
 }
 
 fn with_edns(mut query: Vec<u8>, payload_size: u16) -> Vec<u8> {
@@ -217,6 +347,85 @@ fn udp_and_tcp_hijack_return_fake_real_and_large_answers() {
     assert!(tcp.len() > 512);
     assert_eq!(answer_count(&tcp), 80);
 
+    let output = runtime.terminate_and_wait();
+    assert!(
+        output.status.success(),
+        "Spike shutdown failed ({}): stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn udp_and_tcp_hijack_relay_non_address_dns_messages() {
+    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let upstream_task = spawn_reference_upstream(upstream, 7);
+    let dns_port = reserve_dns_port();
+    let dns_address = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_port));
+    let profile = TempProfile::with_upstream(dns_port, upstream_address);
+    let runtime = RuntimeChild::start(&profile, dns_address);
+
+    let txt = query_type("records.example.test", 16);
+    let txt_edns = with_edns(txt.clone(), 4096);
+    assert_eq!(
+        udp_exchange(dns_address, &txt_edns),
+        reference_response(&txt_edns),
+        "TXT response lost DNS sections over UDP"
+    );
+
+    let mx = query_type("records.example.test", 15);
+    assert_eq!(
+        tcp_exchange(dns_address, &mx),
+        reference_response(&mx),
+        "MX response lost DNS sections over TCP"
+    );
+
+    let srv = with_edns(query_type("records.example.test", 33), 4096);
+    assert_eq!(
+        udp_exchange(dns_address, &srv),
+        reference_response(&srv),
+        "SRV response lost its additional records"
+    );
+
+    let ptr = query_type("53.2.0.192.in-addr.arpa", 12);
+    assert_eq!(
+        tcp_exchange(dns_address, &ptr),
+        reference_response(&ptr),
+        "PTR response was not relayed"
+    );
+
+    let missing = with_edns(query_type("missing.example.test", 16), 4096);
+    let missing_response = udp_exchange(dns_address, &missing);
+    assert_eq!(missing_response, reference_response(&missing));
+    assert_eq!(
+        u16::from_be_bytes([missing_response[2], missing_response[3]]) & 0xf,
+        3
+    );
+    assert_eq!(
+        u16::from_be_bytes([missing_response[8], missing_response[9]]),
+        1
+    );
+    assert_eq!(
+        u16::from_be_bytes([missing_response[10], missing_response[11]]),
+        1
+    );
+
+    let legacy_txt = udp_exchange(dns_address, &txt);
+    assert!(legacy_txt.len() <= 512);
+    assert_ne!(
+        u16::from_be_bytes([legacy_txt[2], legacy_txt[3]]) & 0x0200,
+        0
+    );
+    assert_eq!(&legacy_txt[6..12], &[0; 6]);
+    assert_eq!(
+        tcp_exchange(dns_address, &txt),
+        reference_response(&txt),
+        "TCP listener must retain the complete large TXT response"
+    );
+
+    upstream_task.join().unwrap();
     let output = runtime.terminate_and_wait();
     assert!(
         output.status.success(),
