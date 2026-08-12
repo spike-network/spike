@@ -423,12 +423,12 @@ fn validate_one_group(
                     let valid_adjustment = adjustment
                         .trim()
                         .parse::<f64>()
-                        .is_ok_and(|value| value.is_finite() && value >= 0.0);
+                        .is_ok_and(|value| value.is_finite() && value > 0.0);
                     if !valid_pattern || !valid_adjustment {
                         diags.push(Diagnostic {
                             severity: sev(schema_as_error),
                             message: format!(
-                                "proxy group `{name}`: invalid policy-priority rule `{rule}` (regex must compile and factor must be finite and non-negative)"
+                                "proxy group `{name}`: invalid policy-priority rule `{rule}` (regex must compile and factor must be finite and positive)"
                             ),
                             line: Some(line),
                             file: file.clone(),
@@ -661,7 +661,7 @@ FINAL,G
     #[test]
     fn smart_policy_priority_is_validated() {
         let valid = parse_str(
-            "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = smart, A, policy-priority=\"^A:0.5;Premium$:0\"\n",
+            "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = smart, A, policy-priority=\"^A:0.5;Premium$:1.2\"\n",
             &ParseOptions {
                 expand_includes: false,
                 ..Default::default()
@@ -676,7 +676,7 @@ FINAL,G
             "unexpected diagnostics: {diagnostics:?}"
         );
 
-        for value in ["missing-factor", "[broken:1", "A:-1", "A:NaN"] {
+        for value in ["missing-factor", "[broken:1", "A:0", "A:-1", "A:NaN"] {
             let profile = parse_str(
                 &format!(
                     "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = smart, A, policy-priority=\"{value}\"\n"

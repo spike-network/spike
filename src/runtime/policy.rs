@@ -931,7 +931,7 @@ fn parse_smart_priorities(value: &str) -> Result<Vec<SmartPriorityRule>> {
                 .trim()
                 .parse::<f64>()
                 .with_context(|| format!("invalid policy-priority adjustment in `{rule}`"))?;
-            if pattern.is_empty() || !adjustment.is_finite() || adjustment < 0.0 {
+            if pattern.is_empty() || !adjustment.is_finite() || adjustment <= 0.0 {
                 bail!("invalid policy-priority rule `{rule}`");
             }
             let matcher = regex::RegexBuilder::new(pattern)
@@ -2615,7 +2615,7 @@ FINAL,Auto
 HK Premium = http, 127.0.0.1, 8080
 US Standard = http, 127.0.0.1, 8081
 [Proxy Group]
-Adaptive = smart, HK Premium, US Standard, policy-priority="^HK:0;Standard$:1.5"
+Adaptive = smart, HK Premium, US Standard, policy-priority="^HK:0.5;Standard$:1.5"
 "#,
             &ParseOptions {
                 expand_includes: false,
@@ -2628,7 +2628,7 @@ Adaptive = smart, HK Premium, US Standard, policy-priority="^HK:0;Standard$:1.5"
         let group = table.find_group("Adaptive").unwrap();
         assert_eq!(group.kind, GroupKind::Smart);
         assert_eq!(group.smart_priorities.len(), 2);
-        assert_eq!(group.smart_priority_adjustment("hk premium"), 0.0);
+        assert_eq!(group.smart_priority_adjustment("hk premium"), 0.5);
         assert_eq!(group.smart_priority_adjustment("US STANDARD"), 1.5);
         assert_eq!(group.smart_priority_adjustment("other"), 1.0);
 

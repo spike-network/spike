@@ -46,7 +46,7 @@ fn p0_profile_pins_confirmed_behavior_gaps() {
     assert_eq!(smart.kind, GroupKind::Smart);
     assert_eq!(smart.interval, Duration::from_secs(5 * 60));
     assert_eq!(smart.smart_priority_adjustment("EdgeA"), 1.0);
-    assert_eq!(smart.smart_priority_adjustment("EdgeB"), 0.0);
+    assert_eq!(smart.smart_priority_adjustment("EdgeB"), 0.5);
 
     let rules = collect_rules(&profile);
     assert_eq!(rules.len(), 4);

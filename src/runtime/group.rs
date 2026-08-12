@@ -163,9 +163,6 @@ impl MemberHealth {
     }
 
     fn smart_score(&self, priority_adjustment: f64) -> Option<f64> {
-        if priority_adjustment == 0.0 {
-            return Some(1.0);
-        }
         let delay = self.first_data_delay_ms.filter(|delay| *delay >= 1.0)?;
         let loss_penalty = if self.packet_loss_avg > 0.0 {
             self.packet_loss_avg * 5_000.0
@@ -306,20 +303,6 @@ fn smart_order(
 
     let mut order = Vec::with_capacity(candidates.len());
     let mut ordered_members = HashSet::with_capacity(candidates.len());
-    let mut absolute_priority = candidates
-        .iter()
-        .filter(|candidate| !candidate.cooling && candidate.priority == 0.0)
-        .cloned()
-        .collect::<Vec<_>>();
-    absolute_priority.sort_by(|left, right| {
-        left.use_score
-            .total_cmp(&right.use_score)
-            .then_with(|| left.member.cmp(&right.member))
-    });
-    for candidate in absolute_priority {
-        push_unique_member(&mut order, &mut ordered_members, candidate.member);
-    }
-
     if let Some(sticky) = sticky
         && candidates.iter().any(|candidate| {
             candidate.member.eq_ignore_ascii_case(&sticky)
@@ -4090,7 +4073,7 @@ fn group_has_probe_samples(group: &GroupDef, state: &GroupRuntimeState) -> bool 
 /// Pick the best member for smart reselection from probe health.
 /// Returns `None` when no member has a real probe sample yet.
 fn probe_based_winner(group: &GroupDef, state: &GroupRuntimeState) -> Option<String> {
-    let mut scored: Vec<(f64, u64, &str)> = Vec::new();
+    let mut scored: Vec<(u64, &str)> = Vec::new();
     let mut alive_without_rtt: Vec<&str> = Vec::new();
     let mut any_checked = false;
     for member in &group.members {
@@ -4102,14 +4085,9 @@ fn probe_based_winner(group: &GroupDef, state: &GroupRuntimeState) -> Option<Str
             Some(h) if h.checked_at.is_some() && h.rtt_ms.is_some() => {
                 any_checked = true;
                 let priority = group.smart_priority_adjustment(member);
-                let rank = if priority == 0.0 { 0.0 } else { 1.0 };
                 let rtt = h.rtt_ms.unwrap_or(u64::MAX);
-                let adjusted = if priority == 0.0 {
-                    rtt
-                } else {
-                    ((rtt as f64) * priority.max(0.01)).round() as u64
-                };
-                scored.push((rank, adjusted, member.as_str()));
+                let adjusted = ((rtt as f64) * priority).round() as u64;
+                scored.push((adjusted, member.as_str()));
             }
             Some(h) if h.checked_at.is_some() => {
                 any_checked = true;
@@ -4123,15 +4101,10 @@ fn probe_based_winner(group: &GroupDef, state: &GroupRuntimeState) -> Option<Str
     if !any_checked {
         return None;
     }
-    scored.sort_by(|left, right| {
-        left.0
-            .total_cmp(&right.0)
-            .then_with(|| left.1.cmp(&right.1))
-            .then_with(|| left.2.cmp(right.2))
-    });
+    scored.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
     scored
         .first()
-        .map(|(_, _, member)| (*member).to_string())
+        .map(|(_, member)| (*member).to_string())
         .or_else(|| {
             alive_without_rtt
                 .first()
@@ -5698,27 +5671,7 @@ Balance = load-balance, A, B
         };
         assert_eq!(health.smart_score(1.0), Some(600.0));
         assert_eq!(health.smart_score(0.5), Some(300.0));
-        assert_eq!(health.smart_score(0.0), Some(1.0));
         assert_eq!(MemberHealth::default().smart_score(1.0), None);
-    }
-
-    #[tokio::test]
-    async fn smart_zero_priority_is_always_first() {
-        let engine = engine_from_profile(
-            r#"
-[Proxy]
-A = http, 127.0.0.1, 8001
-B = http, 127.0.0.1, 8002
-[Proxy Group]
-Adaptive = smart, A, B, policy-priority="^B$:0"
-"#,
-        );
-        let group = engine.table().find_group("Adaptive").unwrap();
-        assert!(engine.state.read().await.health.is_empty());
-
-        let order = engine.smart_dial_order(group, "example.com", "TCP").await;
-        assert_eq!(order.first().map(String::as_str), Some("B"));
-        assert!(engine.state.read().await.health.is_empty());
     }
 
     #[test]
@@ -5729,7 +5682,7 @@ Adaptive = smart, A, B, policy-priority="^B$:0"
 A = http, 127.0.0.1, 8001
 B = http, 127.0.0.1, 8002
 [Proxy Group]
-Adaptive = smart, A, B, policy-priority="^B$:0"
+Adaptive = smart, A, B, policy-priority="^B$:0.5"
 "#,
         );
         let group = engine.table().find_group("Adaptive").unwrap();
