@@ -40,6 +40,6 @@ pub use rule_schema::{
 };
 pub use ruleset::{
     BUILTIN_RULESETS, ExpandOptions, ExpandReport, ExpandedRule, collect_remote_ruleset_urls,
-    expand_profile_rules, validate_rulesets,
+    expand_profile_rules, expand_set_reference, host_set_reference, validate_rulesets,
 };
 pub use validate::{ValidateOptions, validate};

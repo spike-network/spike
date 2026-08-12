@@ -12,7 +12,9 @@
 //! `always-real-ip`: hosts that must never use fake-IP answers (hijack path).
 //! `hijack-dns`: serve UDP/TCP DNS and intercept matching captured flows.
 
-use crate::profile::{Entry, Profile};
+use crate::profile::{
+    Entry, ExpandOptions, Profile, Severity, expand_set_reference, host_set_reference,
+};
 use crate::runtime::DEFAULT_UDP_SESSION_IDLE_TIMEOUT;
 use crate::runtime::control::client::ControlDnsStep;
 use crate::runtime::general::{GeneralSettings, HostList};
@@ -185,6 +187,17 @@ impl DnsConfig {
             fake_ip_enabled,
             reject_tracker: Arc::clone(&general.reject_tracker),
         }
+    }
+
+    pub(crate) fn with_host_set_mappings(
+        mut self,
+        profile: &Profile,
+        base_dir: std::path::PathBuf,
+        remote_texts: &HashMap<String, String>,
+    ) -> Result<Self> {
+        let mappings = expand_host_set_mappings(profile, base_dir, remote_texts)?;
+        self.host_mappings = mappings;
+        Ok(self)
     }
 
     /// Backward-compatible helper used by unit tests.
@@ -459,6 +472,7 @@ fn add_hijack_entry(config: &mut HijackConfig, bind: SocketAddr, rule: DnsHijack
 pub(crate) struct HostMapping {
     pattern: String,
     action: HostMappingAction,
+    resolver_parent_suffix: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -483,6 +497,16 @@ struct ParsedHostSection {
     mappings: Vec<HostMapping>,
 }
 
+#[derive(Debug, Clone)]
+struct HostSetBinding {
+    set_type: &'static str,
+    reference: String,
+    action: HostMappingAction,
+    line: usize,
+    file: Option<std::path::PathBuf>,
+    insert_at: usize,
+}
+
 fn parse_host_section(profile: &Profile) -> ParsedHostSection {
     let mut parsed = ParsedHostSection {
         static_hosts: HashMap::new(),
@@ -501,7 +525,7 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
                 _ => continue,
             };
             let host = name.trim().trim_end_matches('.').to_ascii_lowercase();
-            if host.is_empty() || host.starts_with("domain-set:") || host.starts_with("rule-set:") {
+            if host.is_empty() || host_set_reference(&host).is_some() {
                 continue;
             }
             let body = body.trim();
@@ -524,11 +548,13 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
                     parsed.mappings.push(HostMapping {
                         pattern: host,
                         action: HostMappingAction::Resolvers(resolvers),
+                        resolver_parent_suffix: true,
                     });
                 } else {
                     parsed.mappings.push(HostMapping {
                         pattern: host,
                         action: HostMappingAction::Invalid,
+                        resolver_parent_suffix: false,
                     });
                 }
                 continue;
@@ -550,6 +576,7 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
                 parsed.mappings.push(HostMapping {
                     pattern: host,
                     action: HostMappingAction::Addresses(ips),
+                    resolver_parent_suffix: false,
                 });
             } else {
                 let action = validate_query_name(body)
@@ -559,11 +586,191 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
                 parsed.mappings.push(HostMapping {
                     pattern: host,
                     action,
+                    resolver_parent_suffix: false,
                 });
             }
         }
     }
     parsed
+}
+
+fn parse_host_action(body: &str) -> HostMappingAction {
+    let body = body.trim();
+    let lower = body.to_ascii_lowercase();
+    if lower.starts_with("server:") {
+        let endpoints = body
+            .split_once(':')
+            .map(|(_, rest)| rest.trim())
+            .unwrap_or("");
+        return parse_host_resolvers(endpoints)
+            .map_or(HostMappingAction::Invalid, HostMappingAction::Resolvers);
+    }
+    let tokens = body
+        .split(',')
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>();
+    let ips = tokens
+        .iter()
+        .map(|part| part.parse::<IpAddr>())
+        .collect::<Result<Vec<_>, _>>();
+    if let Ok(ips) = ips
+        && !ips.is_empty()
+    {
+        return HostMappingAction::Addresses(ips);
+    }
+    validate_query_name(body)
+        .ok()
+        .filter(|alias| alias.parse::<IpAddr>().is_err())
+        .map_or(HostMappingAction::Invalid, HostMappingAction::Alias)
+}
+
+fn collect_host_set_bindings(profile: &Profile) -> Vec<HostSetBinding> {
+    let mut bindings = Vec::new();
+    let mut direct_mappings = 0;
+    for section in profile.sections_named("Host") {
+        for entry in &section.entries {
+            let (name, body, line, file) = match entry {
+                Entry::Named {
+                    name,
+                    body,
+                    line,
+                    file,
+                    ..
+                } => (name.as_str(), body.as_str(), *line, file.clone()),
+                Entry::KeyValue {
+                    key,
+                    value,
+                    line,
+                    file,
+                    ..
+                } => (key.as_str(), value.as_str(), *line, file.clone()),
+                _ => continue,
+            };
+            if name.trim().trim_end_matches('.').is_empty() {
+                continue;
+            }
+            let Some((set_type, reference)) = host_set_reference(name) else {
+                direct_mappings += 1;
+                continue;
+            };
+            bindings.push(HostSetBinding {
+                set_type,
+                reference: reference.to_string(),
+                action: parse_host_action(body),
+                line,
+                file,
+                insert_at: direct_mappings,
+            });
+        }
+    }
+    bindings
+}
+
+fn expand_host_set_mappings(
+    profile: &Profile,
+    base_dir: std::path::PathBuf,
+    remote_texts: &HashMap<String, String>,
+) -> Result<Vec<HostMapping>> {
+    let options = ExpandOptions {
+        base_dir,
+        expand_local: true,
+        max_depth: 16,
+        remote_texts: remote_texts.clone(),
+    };
+    let mut expanded_bindings = Vec::new();
+    for binding in collect_host_set_bindings(profile) {
+        if binding.reference.is_empty()
+            || !matches!(
+                binding.action,
+                HostMappingAction::Addresses(_) | HostMappingAction::Resolvers(_)
+            )
+        {
+            bail!("invalid [Host] {} binding", binding.set_type);
+        }
+        let report = expand_set_reference(
+            profile,
+            binding.set_type,
+            &binding.reference,
+            binding.line,
+            binding.file.as_deref(),
+            &options,
+        );
+        let safe_reference =
+            if crate::runtime::provider::remote_cache::looks_like_url(&binding.reference) {
+                crate::runtime::provider::remote_cache::redact_remote_url(&binding.reference)
+            } else {
+                binding.reference.clone()
+            };
+        let errors = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(|diagnostic| {
+                diagnostic
+                    .message
+                    .replace(&binding.reference, &safe_reference)
+            })
+            .collect::<Vec<_>>();
+        if !errors.is_empty() {
+            bail!(
+                "[Host] {} expansion failed: {}",
+                binding.set_type,
+                errors.join("; ")
+            );
+        }
+        if report
+            .remote_refs
+            .iter()
+            .any(|reference| !remote_texts.contains_key(reference))
+        {
+            bail!("[Host] {} remote source is unavailable", binding.set_type);
+        }
+        let mut set_mappings = Vec::new();
+        for expanded in report.rules {
+            let Some(value) = expanded.rule.value else {
+                continue;
+            };
+            let patterns = match expanded.rule.rtype.to_ascii_uppercase().as_str() {
+                "DOMAIN" => vec![normalize_name(&value)],
+                "DOMAIN-SUFFIX" => {
+                    let suffix = normalize_name(&value);
+                    vec![suffix.clone(), format!("*.{suffix}")]
+                }
+                "DOMAIN-KEYWORD" => vec![format!("*{}*", normalize_name(&value))],
+                "DOMAIN-WILDCARD" => vec![normalize_name(&value)],
+                // Host matching happens before address resolution. Ignore every
+                // address-, process-, and request-context-dependent child rule.
+                _ => continue,
+            };
+            for pattern in patterns {
+                if !pattern.is_empty() {
+                    set_mappings.push(HostMapping {
+                        pattern,
+                        action: binding.action.clone(),
+                        resolver_parent_suffix: false,
+                    });
+                }
+            }
+        }
+        expanded_bindings.push((binding.insert_at, set_mappings));
+    }
+
+    let direct_mappings = parse_host_section(profile).mappings;
+    let mut mappings = Vec::new();
+    let mut bindings = expanded_bindings.into_iter().peekable();
+    for index in 0..=direct_mappings.len() {
+        while bindings
+            .peek()
+            .is_some_and(|(insert_at, _)| *insert_at == index)
+        {
+            let (_, set_mappings) = bindings.next().expect("peeked host set binding");
+            mappings.extend(set_mappings);
+        }
+        if let Some(mapping) = direct_mappings.get(index) {
+            mappings.push(mapping.clone());
+        }
+    }
+    Ok(mappings)
 }
 
 fn parse_host_resolvers(raw: &str) -> Option<Vec<HostResolverEndpoint>> {
@@ -654,6 +861,7 @@ fn matching_host_mapping<'a>(mappings: &'a [HostMapping], host: &str) -> Option<
         .enumerate()
         .filter(|mapping| {
             matches!(mapping.1.action, HostMappingAction::Resolvers(_))
+                && mapping.1.resolver_parent_suffix
                 && !mapping.1.pattern.contains(['*', '?'])
                 && host
                     .strip_suffix(&mapping.1.pattern)
@@ -5231,6 +5439,104 @@ mod tests {
             config.host_mappings[3].action,
             HostMappingAction::Invalid
         ));
+    }
+
+    #[test]
+    fn host_sets_expand_domain_rules_in_declaration_order() {
+        let profile = parse_str(
+            "[Ruleset Local]\n\
+             DOMAIN,exact.set.test\n\
+             DOMAIN-SUFFIX,suffix.set.test\n\
+             DOMAIN-KEYWORD,needle\n\
+             IP-CIDR,192.0.2.0/24\n\
+             [Host]\n\
+             first.test = 192.0.2.1\n\
+             RULE-SET:Local = server:192.0.2.53\n\
+             *.suffix.set.test = 192.0.2.2\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let base = std::env::temp_dir();
+        let mappings = expand_host_set_mappings(&profile, base, &HashMap::new()).unwrap();
+
+        assert_eq!(
+            mappings
+                .iter()
+                .map(|mapping| mapping.pattern.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "first.test",
+                "exact.set.test",
+                "suffix.set.test",
+                "*.suffix.set.test",
+                "*needle*",
+                "*.suffix.set.test",
+            ]
+        );
+        let resolver = DnsResolver::new(
+            DnsConfig::from_profile(&profile, false, false, None)
+                .with_host_set_mappings(&profile, std::env::temp_dir(), &HashMap::new())
+                .unwrap(),
+        );
+        assert!(matches!(
+            resolver.host_lookup("suffix.set.test"),
+            HostLookup::Resolvers { .. }
+        ));
+        assert!(matches!(
+            resolver.host_lookup("child.suffix.set.test"),
+            HostLookup::Resolvers { .. }
+        ));
+        assert!(matches!(
+            resolver.host_lookup("child.exact.set.test"),
+            HostLookup::None { .. }
+        ));
+    }
+
+    #[test]
+    fn host_set_expansion_uses_remote_text_and_ignores_ip_rules() {
+        let profile = parse_str(
+            "[Host]\n\
+             RULE-SET:https://sets.example.test/hosts.list = 192.0.2.20\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut remote = HashMap::new();
+        remote.insert(
+            "https://sets.example.test/hosts.list".to_string(),
+            "DOMAIN,remote.set.test\nIP-CIDR,192.0.2.0/24\n".to_string(),
+        );
+
+        let mappings = expand_host_set_mappings(&profile, std::env::temp_dir(), &remote).unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].pattern, "remote.set.test");
+        assert!(matches!(
+            mappings[0].action,
+            HostMappingAction::Addresses(ref addresses)
+                if addresses == &["192.0.2.20".parse::<IpAddr>().unwrap()]
+        ));
+    }
+
+    #[test]
+    fn invalid_host_set_candidate_fails_closed() {
+        let profile = parse_str(
+            "[Host]\n\
+             DOMAIN-SET:https://sets.example.test/missing.list = 192.0.2.30\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error =
+            expand_host_set_mappings(&profile, std::env::temp_dir(), &HashMap::new()).unwrap_err();
+        assert!(error.to_string().contains("remote source is unavailable"));
+        assert!(!error.to_string().contains("https://"));
     }
 
     #[test]

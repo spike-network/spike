@@ -1678,9 +1678,9 @@ async fn load_snapshot_at_revision(
         cache_writes: options.remote_cache_writes,
         ..Default::default()
     };
-    let (router, rulesets_loaded) = Router::from_profile_async_with_policy(
+    let (router, ruleset_texts, rulesets_loaded) = Router::from_profile_async_with_resources(
         &profile,
-        base_dir,
+        base_dir.clone(),
         remote_opts,
         RULESET_REFRESH_INTERVAL,
         &fetch_policy,
@@ -1705,7 +1705,9 @@ async fn load_snapshot_at_revision(
         }
     };
 
-    let dns_cfg = DnsConfig::from_general(&profile, &general);
+    let dns_cfg = DnsConfig::from_general(&profile, &general)
+        .with_host_set_mappings(&profile, base_dir, &ruleset_texts)
+        .context("load [Host] rule-set bindings")?;
     let dns = if options.activate_runtime_state {
         DnsResolver::new_persistent_with_outbound(
             dns_cfg,

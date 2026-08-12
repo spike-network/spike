@@ -668,6 +668,36 @@ fn effective_rule_providers(profile: &Profile) -> Vec<EffectiveRuleProvider> {
             });
         }
     }
+    for section in profile.sections_named("Host") {
+        for entry in &section.entries {
+            let name = match entry {
+                Entry::Named { name, .. } | Entry::KeyValue { key: name, .. } => name,
+                _ => continue,
+            };
+            let Some((set_type, source)) = crate::profile::host_set_reference(name) else {
+                continue;
+            };
+            let (source_kind, load) = if remote_cache::looks_like_url(source) {
+                ("remote", "startup-or-reload")
+            } else if BUILTIN_RULESETS
+                .iter()
+                .any(|builtin| builtin.eq_ignore_ascii_case(source))
+            {
+                ("builtin", "builtin")
+            } else if inline_names.contains(&source.to_ascii_lowercase()) {
+                ("inline", "expanded")
+            } else {
+                ("local", "expanded")
+            };
+            providers.push(EffectiveRuleProvider {
+                type_name: format!("HOST-{set_type}"),
+                source_kind: source_kind.into(),
+                source: redact_if_url(source),
+                policy: String::new(),
+                load: load.into(),
+            });
+        }
+    }
     providers
 }
 

@@ -197,8 +197,10 @@ impl RunningSpike {
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
                  [Proxy Group]\nRemote = select, policy-path={}, update-interval={update_interval}\n\
                  Ops = select, DIRECT, REJECT\n\
+                 [Host]\nRULE-SET:{} = 192.0.2.44\n\
                  [Rule]\nDOMAIN,127.0.0.1,DIRECT\nRULE-SET,{},REJECT\nFINAL,Remote\n",
                 server.url("/policies"),
+                server.url("/rules"),
                 server.url("/rules")
             ),
         )
@@ -283,6 +285,16 @@ impl RunningSpike {
             .unwrap();
         let response: Value = serde_json::from_str(&response).unwrap();
         response["policy"].as_str().unwrap().to_string()
+    }
+
+    fn dns_addresses(&self, host: &str) -> Vec<String> {
+        let response = self.control_json(&["dns", "query", host]);
+        response["addresses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|address| address.as_str().unwrap().to_string())
+            .collect()
     }
 
     fn force_refresh(&self) -> reqwest::blocking::Response {
@@ -420,6 +432,7 @@ fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
     wait_for_member(&mut runtime, &server, "Node-A");
     let initial_revision = runtime.status()["revision"].as_u64().unwrap();
     assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
+    assert_eq!(runtime.dns_addresses("blocked.example"), ["192.0.2.44"]);
 
     server.serve_policy("Node-B");
     server.serve_rules("operator.example");
@@ -439,6 +452,7 @@ fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
     assert_eq!(refreshed["provider_refresh"]["last_result"], "success");
     assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
     assert_eq!(runtime.matched_policy("operator.example"), "REJECT");
+    assert_eq!(runtime.dns_addresses("operator.example"), ["192.0.2.44"]);
 
     server.serve_invalid_policy();
     let failed = runtime.force_refresh();
@@ -455,6 +469,7 @@ fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
     assert_eq!(status["revision"], refreshed_revision);
     assert_eq!(status["provider_refresh"]["last_result"], "error");
     assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
+    assert_eq!(runtime.dns_addresses("operator.example"), ["192.0.2.44"]);
 }
 
 #[test]
@@ -470,6 +485,7 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
     assert_eq!(initial["provider_refresh"]["ruleset_providers"], 1);
     assert_eq!(initial["provider_refresh"]["interval_seconds"], 1);
     assert_eq!(runtime.matched_policy("blocked.example"), "REJECT");
+    assert_eq!(runtime.dns_addresses("blocked.example"), ["192.0.2.44"]);
     assert_eq!(runtime.matched_policy("refreshed.example"), "Remote");
 
     runtime.expire_ruleset_cache();
@@ -485,6 +501,7 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
     assert!(server.policy_requests.load(Ordering::Relaxed) >= 2);
     assert_eq!(runtime.matched_policy("blocked.example"), "Remote");
     assert_eq!(runtime.matched_policy("refreshed.example"), "REJECT");
+    assert_eq!(runtime.dns_addresses("refreshed.example"), ["192.0.2.44"]);
 
     server.serve_invalid_policy();
     let failed = wait_for_status(

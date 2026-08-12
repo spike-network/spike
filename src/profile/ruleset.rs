@@ -120,6 +120,57 @@ pub struct ExpandReport {
     pub loaded_files: Vec<PathBuf>,
 }
 
+/// Expand one RULE-SET / DOMAIN-SET reference outside `[Rule]` while reusing
+/// the same inline, local-file, remote-cache, nesting, and validation rules.
+/// The synthetic policy is only needed by the shared expansion machinery;
+/// callers decide which expanded rule types are meaningful in their context.
+pub fn expand_set_reference(
+    profile: &Profile,
+    set_type: &str,
+    reference: &str,
+    line: usize,
+    file: Option<&Path>,
+    options: &ExpandOptions,
+) -> ExpandReport {
+    let mut report = ExpandReport::default();
+    let mut stack = HashSet::new();
+    let rule = ParsedRule {
+        rtype: set_type.to_ascii_uppercase(),
+        value: Some(reference.to_string()),
+        policy: Some("DIRECT".to_string()),
+        flags: Vec::new(),
+        params: Vec::new(),
+        raw: format!("{set_type},{reference},DIRECT"),
+    };
+    expand_one(
+        profile,
+        &rule,
+        line,
+        file,
+        options,
+        0,
+        &mut stack,
+        &mut report,
+        None,
+        &[],
+    );
+    report
+}
+
+/// Parse a `[Host]` key such as `RULE-SET:path` or `DOMAIN-SET:https://...`.
+pub fn host_set_reference(name: &str) -> Option<(&'static str, &str)> {
+    let name = name.trim();
+    for set_type in ["RULE-SET", "DOMAIN-SET"] {
+        let Some((prefix, reference)) = name.split_once(':') else {
+            continue;
+        };
+        if prefix.eq_ignore_ascii_case(set_type) {
+            return Some((set_type, reference.trim()));
+        }
+    }
+    None
+}
+
 /// Expand all `[Rule]` lines, inlining local RULE-SET / DOMAIN-SET content.
 pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> ExpandReport {
     let mut report = ExpandReport::default();
@@ -605,10 +656,31 @@ pub fn validate_rulesets(profile: &Profile, options: &ExpandOptions) -> Vec<Diag
             expanded.file,
         ));
     }
+    for section in profile.sections_named("Host") {
+        for entry in &section.entries {
+            let (name, line, file) = match entry {
+                Entry::Named {
+                    name, line, file, ..
+                }
+                | Entry::KeyValue {
+                    key: name,
+                    line,
+                    file,
+                    ..
+                } => (name.as_str(), *line, file.as_deref()),
+                _ => continue,
+            };
+            let Some((set_type, reference)) = host_set_reference(name) else {
+                continue;
+            };
+            let report = expand_set_reference(profile, set_type, reference, line, file, options);
+            diagnostics.extend(report.diagnostics);
+        }
+    }
     diagnostics
 }
 
-/// Collect remote RULE-SET / DOMAIN-SET URLs from a profile (top-level rules only).
+/// Collect remote RULE-SET / DOMAIN-SET URLs from rules and `[Host]` bindings.
 pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
     let mut urls = Vec::new();
     for section in profile.sections_named("Rule") {
@@ -629,6 +701,20 @@ pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
                 && !urls.iter().any(|u: &String| u == v)
             {
                 urls.push(v.clone());
+            }
+        }
+    }
+    for section in profile.sections_named("Host") {
+        for entry in &section.entries {
+            let name = match entry {
+                Entry::Named { name, .. } | Entry::KeyValue { key: name, .. } => name,
+                _ => continue,
+            };
+            let Some((_, reference)) = host_set_reference(name) else {
+                continue;
+            };
+            if looks_like_url(reference) && !urls.iter().any(|url| url == reference) {
+                urls.push(reference.to_string());
             }
         }
     }
@@ -674,6 +760,31 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|d| d.message.contains("remote expanded"))
+        );
+    }
+
+    #[test]
+    fn remote_inventory_includes_host_set_bindings_once() {
+        let profile = crate::profile::parse_str(
+            "[Host]\n\
+             DOMAIN-SET:https://sets.example.test/domains.list = 192.0.2.10\n\
+             RULE-SET:https://sets.example.test/rules.list = server:192.0.2.53\n\
+             [Rule]\n\
+             RULE-SET,https://sets.example.test/rules.list,DIRECT\n\
+             FINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            collect_remote_ruleset_urls(&profile),
+            [
+                "https://sets.example.test/rules.list".to_string(),
+                "https://sets.example.test/domains.list".to_string(),
+            ]
         );
     }
 

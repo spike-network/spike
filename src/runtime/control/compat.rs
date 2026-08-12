@@ -904,7 +904,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "host" => classified(
             CapabilityStatus::Partial,
-            "static addresses and per-domain DNS servers are implemented",
+            "ordered static/server mappings and domain-only RULE-SET or DOMAIN-SET bindings are implemented",
         ),
         "ruleset" => classified(
             CapabilityStatus::Active,

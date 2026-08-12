@@ -1267,23 +1267,24 @@ impl Router {
         remote_opts: RemoteCacheOptions,
         update_interval: Duration,
     ) -> Result<(Self, usize)> {
-        Self::from_profile_async_with_policy(
+        let (router, _, loaded) = Self::from_profile_async_with_resources(
             profile,
             base_dir,
             remote_opts,
             update_interval,
             &remote_cache::RemoteFetchPolicy::default(),
         )
-        .await
+        .await?;
+        Ok((router, loaded))
     }
 
-    pub(crate) async fn from_profile_async_with_policy(
+    pub(crate) async fn from_profile_async_with_resources(
         profile: &Profile,
         base_dir: PathBuf,
         remote_opts: RemoteCacheOptions,
         update_interval: Duration,
         fetch_policy: &remote_cache::RemoteFetchPolicy,
-    ) -> Result<(Self, usize)> {
+    ) -> Result<(Self, HashMap<String, String>, usize)> {
         let urls = collect_remote_ruleset_urls(profile);
         let mut remote_texts = HashMap::new();
         let mut load_errors = Vec::new();
@@ -1337,7 +1338,7 @@ impl Router {
                 base_dir,
                 expand_local: true,
                 max_depth: 16,
-                remote_texts,
+                remote_texts: remote_texts.clone(),
             },
         );
 
@@ -1406,7 +1407,11 @@ impl Router {
             );
         }
 
-        Ok((Self::from_expand_report(report, profile), loaded))
+        Ok((
+            Self::from_expand_report(report, profile),
+            remote_texts,
+            loaded,
+        ))
     }
 
     fn from_expand_report(report: crate::profile::ExpandReport, profile: &Profile) -> Self {
