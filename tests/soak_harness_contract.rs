@@ -23,6 +23,28 @@ fn readonly_value(name: &str) -> String {
 fn soak_result_schema_is_versioned_and_stable() {
     assert_eq!(readonly_value("schema_version"), "1");
     assert_eq!(
+        readonly_value("campaign_header"),
+        [
+            "schema_version",
+            "campaign_id",
+            "started_at_utc",
+            "rounds",
+            "duration_seconds",
+            "runner_concurrency",
+            "workload_concurrency",
+            "workload_iterations",
+            "case_duration_seconds",
+            "long_connection_seconds",
+            "restart_interval_seconds",
+            "restart_every",
+            "sample_interval_seconds",
+            "netem_delay_ms",
+            "netem_loss_percent",
+            "protocols",
+        ]
+        .join("\t")
+    );
+    assert_eq!(
         readonly_value("result_header"),
         [
             "schema_version",
@@ -74,8 +96,10 @@ fn soak_harness_exposes_required_endurance_controls() {
         "SPIKE_SOAK_CASE_DURATION_SECONDS",
         "SPIKE_SOAK_RUNNER_CONCURRENCY",
         "SPIKE_SOAK_WORKLOAD_CONCURRENCY",
+        "SPIKE_SOAK_WORKLOAD_ITERATIONS",
         "SPIKE_SOAK_LONG_CONNECTION_SECONDS",
         "SPIKE_SOAK_RESTART_INTERVAL_SECONDS",
+        "SPIKE_SOAK_RESTART_EVERY",
         "SPIKE_SOAK_SAMPLE_INTERVAL_SECONDS",
         "SPIKE_SOAK_NETEM_DELAY_MS",
         "SPIKE_SOAK_NETEM_LOSS_PERCENT",

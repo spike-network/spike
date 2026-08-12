@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 const PASSWORD: &str = "interop-password";
 const SERVER_VERSION: &str = "v6.0.0rc";
@@ -22,6 +22,7 @@ const SERVER_PORT: u16 = 8392; // v4/v5 tests use 8388-8391
 const DOWNLOAD_URL: &str = "https://dl.nssurge.com/snell/snell-server-v6.0.0rc-linux-amd64.zip";
 
 const ECHO_HOST: &str = "host.test";
+const ECHO_PORT: u16 = 7777;
 
 /// Fetch (and cache) the pinned snell-server binary.
 fn snell_server_bin() -> PathBuf {
@@ -109,7 +110,6 @@ impl SnellServer {
                 interop::reference_image("debian-snell-runtime").unwrap(),
             )
             .network(network)
-            .extra_host(ECHO_HOST, network.host_gateway().unwrap())
             .publish(PublishedPort::tcp(SERVER_PORT))
             .mount_read_only(&bin, "/snell/snell-server")
             .mount_read_only(&conf, "/conf/snell.conf")
@@ -137,6 +137,26 @@ impl SnellServer {
             .unwrap()
             .host_port(PublishedPort::tcp(SERVER_PORT))
             .unwrap()
+    }
+
+    fn restart(&mut self) {
+        let container_id = self.service.as_ref().unwrap().container_id().to_string();
+        let output = Command::new("docker")
+            .args(["restart", &container_id])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "docker restart failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.service.as_mut().unwrap().refresh_host_ports().unwrap();
+        self.service
+            .as_ref()
+            .unwrap()
+            .wait_for_tcp(SERVER_PORT, Duration::from_secs(30))
+            .unwrap();
     }
 }
 
@@ -294,73 +314,86 @@ async fn echo_round_trip(spike_http_port: u16, echo_port: u16) {
 #[ignore = "requires Docker + network; run only in the dedicated Snell interop job"]
 async fn snell_v6_three_modes_interoperate() {
     let network = DockerNetwork::start("snell-v6", false).unwrap();
-    // Bind on the host gateway so the reference server container can dial it.
-    let echo = TcpListener::bind(SocketAddr::from((
-        Ipv4Addr::UNSPECIFIED,
-        interop::host_tcp_bind_port(),
-    )))
-    .await
-    .unwrap();
-    let echo_port = echo.local_addr().unwrap().port();
-    let echo_task = tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = echo.accept().await.unwrap();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match socket.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if socket.write_all(&buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
+    let echo = start_echo_service(&network);
 
     for mode in ["default", "unshaped", "unsafe-raw"] {
         let server = SnellServer::start(&network, mode);
         let server_port = server.host_port();
         let spike = SpikeProcess::start(server_port, mode, false).await;
-        echo_round_trip(spike.http_port, echo_port).await;
+        echo_round_trip(spike.http_port, ECHO_PORT).await;
         udp_round_trip(spike.socks_port).await;
         // reuse=true: two sequential TCP echoes share one session.
         let spike_reuse = SpikeProcess::start(server_port, mode, true).await;
-        echo_round_trip(spike_reuse.http_port, echo_port).await;
-        echo_round_trip(spike_reuse.http_port, echo_port).await;
+        echo_round_trip(spike_reuse.http_port, ECHO_PORT).await;
+        echo_round_trip(spike_reuse.http_port, ECHO_PORT).await;
     }
 
-    echo_task.abort();
+    drop(echo);
     network.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker + network; run only through the opt-in endurance runner"]
+async fn snell_v6_endurance() {
+    let network = DockerNetwork::start("snell-v6-endurance", false).unwrap();
+    let echo = start_echo_service(&network);
+
+    let iterations = interop::soak_iterations();
+    let restart_every = interop::soak_restart_every();
+    let mut completed = 0usize;
+    for mode in ["default", "unshaped", "unsafe-raw"] {
+        let mut server = SnellServer::start(&network, mode);
+        let mut process = SpikeProcess::start(server.host_port(), mode, true).await;
+        for iteration in 0..iterations {
+            let mut operations = tokio::task::JoinSet::new();
+            for _ in 0..interop::soak_concurrency() {
+                let http_port = process.http_port;
+                operations.spawn(async move {
+                    echo_round_trip(http_port, ECHO_PORT).await;
+                });
+            }
+            let socks_port = process.socks_port;
+            operations.spawn(async move {
+                udp_round_trip(socks_port).await;
+            });
+            while let Some(result) = operations.join_next().await {
+                result.unwrap();
+            }
+            completed += 1;
+            if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+                server.restart();
+                process = SpikeProcess::start(server.host_port(), mode, true).await;
+                echo_round_trip(process.http_port, ECHO_PORT).await;
+                udp_round_trip(process.socks_port).await;
+            }
+        }
+    }
+    assert_eq!(completed, iterations * 3, "Snell v6 skipped a mode");
+
+    drop(echo);
+    network.stop().unwrap();
+}
+
+fn start_echo_service(network: &DockerNetwork) -> DockerService {
+    DockerService::start(
+        DockerServiceSpec::new(
+            "snell-v6-echo",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(network)
+        .network_alias(ECHO_HOST)
+        .command([
+            "sh",
+            "-c",
+            "socat TCP4-LISTEN:7777,fork,reuseaddr EXEC:/bin/cat & exec socat UDP4-RECVFROM:7777,fork,reuseaddr EXEC:/bin/cat",
+        ]),
+    )
+    .unwrap()
 }
 
 /// UDP datagram echo through spike's SOCKS5 UDP relay into snell v6.
 async fn udp_round_trip(socks_port: u16) {
     use tokio::net::UdpSocket;
-
-    // Local datagram echo.
-    let echo = UdpSocket::bind(SocketAddr::from((
-        Ipv4Addr::UNSPECIFIED,
-        interop::host_udp_bind_port(),
-    )))
-    .await
-    .unwrap();
-    let echo_port = echo.local_addr().unwrap().port();
-    let echo_task = tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
-        loop {
-            let (n, src) = match echo.recv_from(&mut buf).await {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            if echo.send_to(&buf[..n], src).await.is_err() {
-                break;
-            }
-        }
-    });
 
     // SOCKS5 handshake + UDP ASSOCIATE on spike's socks port.
     let mut tcp = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port)))
@@ -389,7 +422,7 @@ async fn udp_round_trip(socks_port: u16) {
     // Host-reachable domain through the relay: 0,0,0, atyp(3), name, port, payload.
     let mut packet = vec![0x00, 0x00, 0x00, 0x03, ECHO_HOST.len() as u8];
     packet.extend_from_slice(ECHO_HOST.as_bytes());
-    packet.extend_from_slice(&echo_port.to_be_bytes());
+    packet.extend_from_slice(&ECHO_PORT.to_be_bytes());
     let payload: Vec<u8> = (0..1200).map(|i| (i % 251) as u8).collect();
     packet.extend_from_slice(&payload);
     udp.send_to(&packet, SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)))
@@ -413,6 +446,4 @@ async fn udp_round_trip(socks_port: u16) {
     assert!(n >= header, "short udp reply after header: {n}");
     let data = &buf[header..n];
     assert_eq!(data, payload.as_slice(), "udp echo mismatch");
-
-    echo_task.abort();
 }

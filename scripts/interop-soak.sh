@@ -9,8 +9,10 @@ readonly case_timeout_seconds="${SPIKE_SOAK_CASE_TIMEOUT_SECONDS:-1800}"
 readonly case_duration_seconds="${SPIKE_SOAK_CASE_DURATION_SECONDS:-300}"
 readonly runner_concurrency="${SPIKE_SOAK_RUNNER_CONCURRENCY:-1}"
 readonly workload_concurrency="${SPIKE_SOAK_WORKLOAD_CONCURRENCY:-32}"
+readonly workload_iterations="${SPIKE_SOAK_WORKLOAD_ITERATIONS:-100}"
 readonly long_connection_seconds="${SPIKE_SOAK_LONG_CONNECTION_SECONDS:-${case_duration_seconds}}"
 readonly restart_interval_seconds="${SPIKE_SOAK_RESTART_INTERVAL_SECONDS:-60}"
+readonly restart_every="${SPIKE_SOAK_RESTART_EVERY:-10}"
 readonly sample_interval_seconds="${SPIKE_SOAK_SAMPLE_INTERVAL_SECONDS:-2}"
 readonly netem_delay_ms="${SPIKE_SOAK_NETEM_DELAY_MS:-0}"
 readonly netem_loss_percent="${SPIKE_SOAK_NETEM_LOSS_PERCENT:-0}"
@@ -24,7 +26,7 @@ protocols="${SPIKE_SOAK_PROTOCOLS:-all}"
 protocols="${protocols//[[:space:]]/}"
 readonly protocols
 
-readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\tsample_interval_seconds\tnetem_delay_ms\tnetem_loss_percent\tprotocols'
+readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tworkload_iterations\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\trestart_every\tsample_interval_seconds\tnetem_delay_ms\tnetem_loss_percent\tprotocols'
 readonly result_header=$'schema_version\tcampaign_id\tround\tsuite\tfamily\tworkloads\tstatus\texit_code\tstarted_at_utc\tfinished_at_utc\tduration_seconds\tsample_count\tinitial_fd_count\tfinal_fd_count\tpeak_fd_count\tinitial_rss_kib\tfinal_rss_kib\tpeak_rss_kib\tinitial_os_task_count\tfinal_os_task_count\tpeak_os_task_count\tlog_path'
 readonly sample_header=$'schema_version\tcampaign_id\tround\tsuite\tobserved_at_utc\tpid\tfd_count\trss_kib\tos_task_count'
 readonly case_header=$'suite\tfamily\tfeature\ttest_target\texact_test\tworkloads'
@@ -39,8 +41,8 @@ readonly cases=(
     "wireguard|wireguard|interop-wireguard|interop_wireguard|wireguard_tcp_udp_dns_auth_and_underlying_interoperate|tcp,udp,restart"
     "tailscale|tailscale|interop-tailscale|interop_tailscale|tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate|tcp,udp,restart"
     "external|external|interop-external|interop_external|external_tcp_udp_restart_and_shutdown_interoperate|tcp,udp,restart"
-    "snell-v1-v5|snell|interop-snell|interop_snell|snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate|tcp,udp,auth"
-    "snell-v6|snell|interop-snell|interop_snell_v6|snell_v6_three_modes_interoperate|tcp,udp,reuse"
+    "snell-v1-v5|snell|interop-snell|interop_snell|snell_v1_v5_endurance|tcp,udp,reuse,restart"
+    "snell-v6|snell|interop-snell|interop_snell_v6|snell_v6_endurance|tcp,udp,reuse,restart"
     "h2-connect|h2-connect|interop-h2-connect|interop_h2_connect|h2_connect_tls_auth_headers_pool_and_limits_interoperate|tcp,long-connection,restart"
     "trust-tunnel-h2|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_auth_headers_and_session_reuse_interoperate|tcp,long-connection,restart"
     "trust-tunnel-h3|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_http3_datagram_underlying_interoperates|tcp,chained,restart"
@@ -136,8 +138,10 @@ validate_configuration() {
     require_positive_integer SPIKE_SOAK_CASE_DURATION_SECONDS "${case_duration_seconds}"
     require_positive_integer SPIKE_SOAK_RUNNER_CONCURRENCY "${runner_concurrency}"
     require_positive_integer SPIKE_SOAK_WORKLOAD_CONCURRENCY "${workload_concurrency}"
+    require_positive_integer SPIKE_SOAK_WORKLOAD_ITERATIONS "${workload_iterations}"
     require_positive_integer SPIKE_SOAK_LONG_CONNECTION_SECONDS "${long_connection_seconds}"
     require_positive_integer SPIKE_SOAK_RESTART_INTERVAL_SECONDS "${restart_interval_seconds}"
+    require_positive_integer SPIKE_SOAK_RESTART_EVERY "${restart_every}"
     require_positive_integer SPIKE_SOAK_SAMPLE_INTERVAL_SECONDS "${sample_interval_seconds}"
     require_non_negative_integer SPIKE_SOAK_NETEM_DELAY_MS "${netem_delay_ms}"
     require_percentage SPIKE_SOAK_NETEM_LOSS_PERCENT "${netem_loss_percent}"
@@ -454,8 +458,10 @@ run_case() (
     export SPIKE_INTEROP_RUN_ID="${run_id}"
     export SPIKE_INTEROP_SOAK_DURATION_SECONDS="${case_duration_seconds}"
     export SPIKE_INTEROP_SOAK_CONCURRENCY="${workload_concurrency}"
+    export SPIKE_INTEROP_SOAK_ITERATIONS="${workload_iterations}"
     export SPIKE_INTEROP_SOAK_LONG_CONNECTION_SECONDS="${long_connection_seconds}"
     export SPIKE_INTEROP_SOAK_RESTART_INTERVAL_SECONDS="${restart_interval_seconds}"
+    export SPIKE_INTEROP_SOAK_RESTART_EVERY="${restart_every}"
 
     printf '\n[%s] round=%d suite=%s workloads=%s\n' \
         "$(date -u +%FT%TZ)" "${round}" "${suite}" "${workloads}"
@@ -614,11 +620,12 @@ mkdir -p "${campaign_dir}"
 : >"${active_run_ids}"
 
 printf '%s\n' "${campaign_header}" >"${campaign_dir}/campaign.tsv"
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${schema_version}" "${campaign_id}" "$(date -u +%FT%TZ)" "${rounds}" \
     "${duration_seconds}" "${runner_concurrency}" "${workload_concurrency}" \
-    "${case_duration_seconds}" "${long_connection_seconds}" "${restart_interval_seconds}" \
-    "${sample_interval_seconds}" "${netem_delay_ms}" "${netem_loss_percent}" \
+    "${workload_iterations}" "${case_duration_seconds}" "${long_connection_seconds}" \
+    "${restart_interval_seconds}" "${restart_every}" "${sample_interval_seconds}" \
+    "${netem_delay_ms}" "${netem_loss_percent}" \
     "${protocols}" >>"${campaign_dir}/campaign.tsv"
 print_cases >"${campaign_dir}/cases.tsv"
 

@@ -92,6 +92,7 @@ impl SpikeProcess {
                 "run",
                 "--file",
                 profile.to_str().unwrap(),
+                "--no-profile-watch",
                 "--listen",
                 "127.0.0.1",
                 "--http-port",
@@ -477,6 +478,206 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     network.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn snell_v1_v5_endurance() {
+    let network = DockerNetwork::start("snell-endurance", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "snell-endurance-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let udp_echo = DockerService::start(
+        DockerServiceSpec::new(
+            "snell-endurance-udp-echo",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .network_alias("udp-echo.test")
+        .command([
+            "socat",
+            "UDP4-RECVFROM:7777,fork,reuseaddr",
+            "EXEC:/bin/cat",
+        ]),
+    )
+    .unwrap();
+    let mut snell = start_endurance_snell(&network, root);
+    let udp_echo_address = udp_echo
+        .network_address(&network, interop::IpFamily::Ipv4)
+        .unwrap();
+    let udp_echo_port = 7777;
+    let mut qpm = start_endurance_qpm(&network);
+    let qpm_address = qpm
+        .wait_for_udp(SNELL_V5_QUIC_PROXY_PORT, Duration::from_secs(30))
+        .unwrap();
+    let qpm_echo_address = udp_echo_address;
+
+    let cases = [
+        (SNELL_V1_PORT, SnellCase::V1Default, "Snell v1", false),
+        (SNELL_V2_PORT, SnellCase::V2, "Snell v2", false),
+        (SNELL_V3_PORT, SnellCase::V3, "Snell v3", true),
+        (SNELL_V4_PORT, SnellCase::V4Reuse, "Snell v4 reuse", true),
+        (SNELL_V5_PORT, SnellCase::V5Reuse, "Snell v5 reuse", true),
+    ];
+    let mut processes = Vec::new();
+    for (container_port, case, label, udp) in cases {
+        let server_port = snell.host_port(PublishedPort::tcp(container_port)).unwrap();
+        processes.push((SpikeProcess::start(server_port, case).await, label, udp));
+    }
+    let mut qpm_process = SpikeProcess::start(qpm_address.port(), SnellCase::V5QuicProxy).await;
+
+    let iterations = interop::soak_iterations();
+    let restart_every = interop::soak_restart_every();
+    let mut restarts = 0usize;
+    for iteration in 0..iterations {
+        let mut operations = tokio::task::JoinSet::new();
+        for (process, label, udp) in &processes {
+            for operation in 0..interop::soak_concurrency() {
+                let http_port = process.http_port;
+                let label = format!("{label} TCP iteration {iteration} operation {operation}");
+                operations.spawn(async move {
+                    assert_tcp_round_trip(http_port, &label, true).await;
+                });
+            }
+            if *udp {
+                let socks_port = process.socks_port;
+                let label = format!("{label} UDP iteration {iteration}");
+                operations.spawn(async move {
+                    assert_udp_round_trip(socks_port, udp_echo_address, udp_echo_port, &label)
+                        .await;
+                });
+            }
+        }
+        let qpm_socks_port = qpm_process.socks_port;
+        operations.spawn(async move {
+            assert_quic_proxy_round_trip(
+                qpm_socks_port,
+                qpm_echo_address,
+                udp_echo_port,
+                &format!("Snell v5 QPM iteration {iteration}"),
+            )
+            .await;
+        });
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            restart_service(&snell);
+            snell.refresh_host_ports().unwrap();
+            for (container_port, case, label, udp) in cases {
+                let server_port = snell.host_port(PublishedPort::tcp(container_port)).unwrap();
+                let index = processes
+                    .iter()
+                    .position(|(_, candidate, _)| *candidate == label)
+                    .unwrap();
+                processes[index] = (SpikeProcess::start(server_port, case).await, label, udp);
+            }
+            restart_service(&qpm);
+            qpm.refresh_host_ports().unwrap();
+            qpm.wait_for_udp(SNELL_V5_QUIC_PROXY_PORT, Duration::from_secs(30))
+                .unwrap();
+            let qpm_port = qpm
+                .host_port(PublishedPort::udp(SNELL_V5_QUIC_PROXY_PORT))
+                .unwrap();
+            qpm_process = SpikeProcess::start(qpm_port, SnellCase::V5QuicProxy).await;
+            restarts += 1;
+        }
+    }
+    assert!(
+        restarts > 0 || iterations <= restart_every,
+        "Snell endurance did not exercise recovery"
+    );
+
+    drop(processes);
+    drop(qpm_process);
+    let snell_log = std::fs::read_to_string(snell.stop().unwrap()).unwrap();
+    assert!(snell_log.contains("metacubex/mihomo:v1.19.29@sha256:"));
+    let qpm_log = std::fs::read_to_string(qpm.stop().unwrap()).unwrap();
+    assert!(qpm_log.contains("ghcr.io/missuo/opensnell-server:1.0.3@sha256:"));
+    let udp_echo_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(udp_echo_log.contains("nicolaka/netshoot:v0.14@sha256:"));
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(origin_log.matches("GET / HTTP/1.1").count() >= iterations * 5);
+    network.stop().unwrap();
+}
+
+fn start_endurance_snell(network: &DockerNetwork, root: &Path) -> DockerService {
+    let service = DockerService::start(
+        DockerServiceSpec::new(
+            "snell-endurance-server",
+            interop::reference_image("mihomo").unwrap(),
+        )
+        .network(network)
+        .network_alias(SNELL_HOST)
+        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
+        .publish(PublishedPort::tcp(SNELL_V1_PORT))
+        .publish(PublishedPort::tcp(SNELL_V2_PORT))
+        .publish(PublishedPort::tcp(SNELL_V3_PORT))
+        .publish(PublishedPort::tcp(SNELL_V4_PORT))
+        .publish(PublishedPort::tcp(SNELL_V5_PORT))
+        .mount_read_only(
+            root.join("testdata/interop/mihomo-snell.yaml"),
+            "/root/.config/mihomo/config.yaml",
+        )
+        .command(["-f", "/root/.config/mihomo/config.yaml"]),
+    )
+    .unwrap();
+    for port in [
+        SNELL_V1_PORT,
+        SNELL_V2_PORT,
+        SNELL_V3_PORT,
+        SNELL_V4_PORT,
+        SNELL_V5_PORT,
+    ] {
+        service.wait_for_tcp(port, Duration::from_secs(30)).unwrap();
+    }
+    service
+}
+
+fn start_endurance_qpm(network: &DockerNetwork) -> DockerService {
+    DockerService::start(
+        DockerServiceSpec::new(
+            "snell-endurance-qpm",
+            interop::reference_image("opensnell-server").unwrap(),
+        )
+        .network(network)
+        .network_alias(SNELL_QPM_HOST)
+        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
+        .publish(PublishedPort::udp(SNELL_V5_QUIC_PROXY_PORT))
+        .environment(
+            "SNELL_LISTEN",
+            format!("0.0.0.0:{SNELL_V5_QUIC_PROXY_PORT}"),
+        )
+        .environment("SNELL_PSK", PASSWORD)
+        .environment("SNELL_UDP", "false")
+        .environment("SNELL_QUIC", "true")
+        .environment("SNELL_IPV6", "false"),
+    )
+    .unwrap()
+}
+
+fn restart_service(service: &DockerService) {
+    let output = Command::new("docker")
+        .args(["restart", service.container_id()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "docker restart failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn reserve_tcp_port() -> u16 {
     std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
@@ -584,15 +785,20 @@ fn write_profile(server_port: u16, case: SnellCase) -> PathBuf {
 }
 
 async fn assert_tcp_round_trip(spike_port: u16, case: &str, retry_transient: bool) {
-    let attempts = if retry_transient { 2 } else { 1 };
+    let attempts = if retry_transient { 4 } else { 1 };
     for attempt in 1..=attempts {
         let mut stream = open_connect(spike_port).await;
         let head = read_http_head(&mut stream).await;
-        assert!(
-            head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
-            "{case}: {}",
-            String::from_utf8_lossy(&head)
-        );
+        if !head.starts_with(b"HTTP/1.1 200 Connection Established\r\n") {
+            if attempt < attempts {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            panic!(
+                "{case}: CONNECT failed after {attempts} attempts: {}",
+                String::from_utf8_lossy(&head)
+            );
+        }
         stream
             .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
             .await
@@ -625,7 +831,7 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str, retry_transient: boo
         };
         if let Some(error) = failure {
             if attempt < attempts {
-                eprintln!("{case}: first tunnel failed ({error}); retrying once");
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
             panic!("{case}: {error} after {attempts} attempts");

@@ -105,6 +105,34 @@ pub fn tcp_idle_timeout_seconds() -> String {
     std::env::var("SPIKE_INTEROP_TCP_IDLE_TIMEOUT_SECONDS").unwrap_or_else(|_| "300".to_string())
 }
 
+/// Number of independent operations issued by each endurance workload batch.
+pub fn soak_concurrency() -> usize {
+    usize_from_env("SPIKE_INTEROP_SOAK_CONCURRENCY", 8)
+}
+
+/// Number of workload batches executed per mode/transport before advancing.
+pub fn soak_iterations() -> usize {
+    usize_from_env("SPIKE_INTEROP_SOAK_ITERATIONS", 10)
+}
+
+/// Interval between deliberate reference-service restarts in endurance cases.
+pub fn soak_restart_every() -> usize {
+    usize_from_env("SPIKE_INTEROP_SOAK_RESTART_EVERY", 5)
+}
+
+fn usize_from_env(variable: &str, default: usize) -> usize {
+    std::env::var(variable)
+        .ok()
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|value| *value > 0)
+                .unwrap_or_else(|| panic!("{variable} must be a positive integer"))
+        })
+        .unwrap_or(default)
+}
+
 fn host_bind_port(variable: &str) -> u16 {
     std::env::var(variable)
         .ok()
@@ -584,6 +612,16 @@ impl DockerService {
         &self.container_id
     }
 
+    pub fn refresh_host_ports(&mut self) -> Result<()> {
+        let published = self.ports.keys().copied().collect::<Vec<_>>();
+        let mut refreshed = BTreeMap::new();
+        for port in published {
+            refreshed.insert(port, self.resolve_host_port(port)?);
+        }
+        self.ports = refreshed;
+        Ok(())
+    }
+
     pub fn host_port(&self, port: PublishedPort) -> Result<u16> {
         self.ports
             .get(&port)
@@ -960,6 +998,13 @@ mod tests {
         let subnet = unique_ipv6_subnet("gha-123-1", 7);
         assert!(subnet.starts_with("fd"), "{subnet}");
         assert!(subnet.ends_with(":0007::/64"), "{subnet}");
+    }
+
+    #[test]
+    fn endurance_defaults_are_non_zero() {
+        assert!(soak_concurrency() > 0);
+        assert!(soak_iterations() > 0);
+        assert!(soak_restart_every() > 0);
     }
 
     #[test]
