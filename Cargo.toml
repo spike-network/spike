@@ -105,6 +105,7 @@ quinn = { version = "0.11", default-features = false, features = [
 ] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
+tokio-util = { version = "0.7", features = ["rt"] }
 http = "1"
 bytes = "1"
 blake3 = "1"

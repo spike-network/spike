@@ -6,6 +6,7 @@ pub(crate) mod connect_udp;
 pub(crate) mod external;
 mod gecko;
 pub(crate) mod h2_connect;
+pub(crate) mod h3_connect;
 pub(crate) mod hysteria2;
 pub(crate) mod port_hopping;
 pub(crate) mod proxy_headers;
