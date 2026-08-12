@@ -178,7 +178,7 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     assert_eq!(flushed["schema_version"], 1);
     assert_eq!(flushed["ok"], true);
     assert_eq!(flushed["revision"], 1);
-    assert!(flushed["cache_entries_removed"].as_u64().unwrap() >= 2);
+    assert!(flushed["cache_entries_removed"].as_u64().unwrap() >= 1);
     assert_eq!(flushed["fake_ip_entries_removed"], 1);
 
     let after_flush = query_json(&runtime, "cached.test", false);

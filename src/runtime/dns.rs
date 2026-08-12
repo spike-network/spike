@@ -882,14 +882,14 @@ impl DnsResolver {
         if qtype != 1 {
             return self.resolve_inner(&host_l, false).await;
         }
-        // Ensure we can resolve for later dial: store real in cache, answer fake
-        let mut real = self.resolve_inner(&host_l, false).await;
-        real.retain(IpAddr::is_ipv4);
         let mut pool = self.fake.write().await;
         match pool.alloc(&host_l) {
             Some(fake) => vec![fake],
             None => {
+                drop(pool);
                 debug!(host = %host_l, "fake-IP pool is full; returning real addresses");
+                let mut real = self.resolve_inner(&host_l, false).await;
+                real.retain(IpAddr::is_ipv4);
                 real
             }
         }
@@ -920,24 +920,39 @@ impl DnsResolver {
                 });
             }
 
-            let mut resolution = self.resolve_real_with_trace(&name, true).await;
-            resolution.ips.retain(IpAddr::is_ipv4);
             let started = Instant::now();
             let mut fake = self.fake.write().await;
             let existed = fake.contains_name(&name);
             if let Some(address) = fake.alloc(&name) {
-                record_dns_step(
-                    &mut resolution.steps,
-                    true,
-                    "fake-ip",
-                    if existed { "hit" } else { "allocated" },
-                    started,
-                );
-                resolution.ips = vec![address];
-                resolution.source = "fake-ip";
-            } else {
-                record_dns_step(&mut resolution.steps, true, "fake-ip", "pool-full", started);
+                return Ok(DnsQueryDiagnostic {
+                    name,
+                    source: "fake-ip".into(),
+                    cached: existed,
+                    addresses: vec![address],
+                    steps: vec![ControlDnsStep {
+                        stage: "fake-ip".into(),
+                        status: if existed {
+                            "hit-deferred"
+                        } else {
+                            "allocated-deferred"
+                        }
+                        .into(),
+                        latency_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    }],
+                });
             }
+            drop(fake);
+
+            let mut resolution = self.resolve_real_with_trace(&name, true).await;
+            resolution.ips.retain(IpAddr::is_ipv4);
+            record_dns_step(
+                &mut resolution.steps,
+                true,
+                "fake-ip",
+                "pool-full-real-fallback",
+                started,
+            );
             return Ok(DnsQueryDiagnostic {
                 name,
                 source: if resolution.ips.is_empty() {
@@ -5538,6 +5553,62 @@ mod tests {
         assert!(aaaa.addresses.is_empty());
         assert_eq!(aaaa.steps[0].stage, "fake-ip");
         assert_eq!(aaaa.steps[0].status, "aaaa-suppressed");
+    }
+
+    #[tokio::test]
+    async fn fake_ip_answer_defers_upstream_until_real_resolution_is_needed() {
+        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let queries = Arc::new(AtomicU64::new(0));
+        let server_queries = Arc::clone(&queries);
+        let server = tokio::spawn(async move {
+            let mut request = [0_u8; 512];
+            let (length, peer) = upstream.recv_from(&mut request).await.unwrap();
+            server_queries.fetch_add(1, Ordering::Relaxed);
+            let response = a_response(&request[..length], Ipv4Addr::new(203, 0, 113, 41));
+            upstream.send_to(&response, peer).await.unwrap();
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![upstream_address],
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        });
+
+        let fake = resolver.resolve_for_client("deferred.example", 1).await;
+        assert_eq!(fake, vec!["198.18.0.2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(queries.load(Ordering::Relaxed), 0);
+        assert!(resolver.cache.read().await.is_empty());
+        assert_eq!(
+            resolver.fake_ip_domain(fake[0]).await.as_deref(),
+            Some("deferred.example")
+        );
+
+        let real = resolver.resolve("deferred.example").await;
+        assert_eq!(real, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 41))]);
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ip_diagnostic_reports_deferred_resolution() {
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        });
+
+        let query = resolver
+            .query_diagnostic("deferred.example", 1, true)
+            .await
+            .unwrap();
+        assert_eq!(query.source, "fake-ip");
+        assert_eq!(query.addresses, ["198.18.0.2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(query.steps.len(), 1);
+        assert_eq!(query.steps[0].stage, "fake-ip");
+        assert_eq!(query.steps[0].status, "allocated-deferred");
+        assert!(resolver.cache.read().await.is_empty());
     }
 
     #[tokio::test]
