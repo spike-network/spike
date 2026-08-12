@@ -6,7 +6,7 @@
 //!
 //! Outbounds: DIRECT, SS AEAD-2017 / SS2022, SOCKS5 / SOCKS5-TLS, Trojan
 //! (+ optional WS), Hysteria2, TUIC, VMess, AnyTLS UoT v2, and HTTP/2
-//! CONNECT-UDP capsules.
+//! CONNECT-UDP capsules, and MASQUE CONNECT-UDP over HTTP/3 Datagrams.
 
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
@@ -46,6 +46,7 @@ const MAX_DIRECT_ADDRESS_CACHE_ENTRIES: usize = 512;
 const MAX_DIRECT_ADDRESSES_PER_DESTINATION: usize = 32;
 const MAX_SNELL_QPM_FLOWS_PER_SESSION: usize = 256;
 const MAX_H2_CONNECT_UDP_FLOWS_PER_SESSION: usize = 256;
+const MAX_MASQUE_CONNECT_UDP_FLOWS_PER_SESSION: usize = 256;
 const UDP_SESSION_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2296,6 +2297,48 @@ async fn run_outbound_session(
             };
             session_h2_connect_udp(reply_sink, cfg, transport, opts, rx, idle_timeout).await
         }
+        Outbound::Masque {
+            server,
+            port: sport,
+            username,
+            password,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            client_identity,
+            server_cert_verify_name,
+            port_hopping,
+        } => {
+            if shadow_tls.is_some() {
+                bail!("MASQUE CONNECT-UDP does not support ShadowTLS");
+            }
+            match underlying {
+                PreparedUnderlying::None => {}
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::Stream(_)
+                | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("MASQUE CONNECT-UDP requires a direct QUIC transport")
+                }
+            }
+            let config = crate::runtime::outbound::h3_connect::H3ConnectConfig {
+                server,
+                port: sport,
+                username,
+                password,
+                sni,
+                skip_cert_verify,
+                server_cert_fingerprint_sha256,
+                client_identity,
+                server_cert_verify_name,
+                headers: None,
+                max_streams: 0,
+                alpn,
+                port_hopping,
+            };
+            session_masque_connect_udp(reply_sink, config, reuse_scope, opts, rx, idle_timeout)
+                .await
+        }
         Outbound::Hysteria2 {
             server,
             port: sport,
@@ -3060,6 +3103,126 @@ async fn h2_connect_udp_flow(
                     .send((host.to_string(), port, payload?))
                     .await
                     .map_err(|_| anyhow::anyhow!("h2 CONNECT-UDP reply receiver closed"))?;
+            }
+        }
+    }
+}
+
+async fn session_masque_connect_udp(
+    reply_sink: UdpReplySink,
+    config: crate::runtime::outbound::h3_connect::H3ConnectConfig,
+    reuse_scope: String,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    let mut destinations = HashMap::<(String, u16), mpsc::Sender<Vec<u8>>>::new();
+    let mut flows = JoinSet::<((String, u16), Result<()>)>::new();
+    let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
+
+    let result = loop {
+        tokio::select! {
+            message = rx.recv() => {
+                let Some((host, port, payload)) = message else { break Ok(()); };
+                let key = (host.clone(), port);
+                let existing = destinations.get(&key).cloned();
+                let sender = match existing {
+                    Some(sender) if !sender.is_closed() => sender,
+                    _ => {
+                        destinations.remove(&key);
+                        if destinations.len() >= MAX_MASQUE_CONNECT_UDP_FLOWS_PER_SESSION {
+                            break Err(anyhow::anyhow!(
+                                "MASQUE CONNECT-UDP destination limit ({MAX_MASQUE_CONNECT_UDP_FLOWS_PER_SESSION}) reached"
+                            ));
+                        }
+                        let (sender, flow_rx) = mpsc::channel(64);
+                        let flow_key = key.clone();
+                        let flow_config = config.clone();
+                        let flow_scope = reuse_scope.clone();
+                        let replies = flow_reply_tx.clone();
+                        flows.spawn(async move {
+                            let result = masque_connect_udp_flow(
+                                &flow_config,
+                                &flow_scope,
+                                flow_key.0.as_str(),
+                                flow_key.1,
+                                opts,
+                                flow_rx,
+                                replies,
+                            )
+                            .await;
+                            (flow_key, result)
+                        });
+                        destinations.insert(key.clone(), sender.clone());
+                        sender
+                    }
+                };
+                if sender.send(payload).await.is_err() {
+                    destinations.remove(&key);
+                }
+            }
+            reply = flow_reply_rx.recv() => {
+                let Some((host, port, payload)) = reply else {
+                    break Err(anyhow::anyhow!("MASQUE CONNECT-UDP reply channel closed"));
+                };
+                if let Err(error) = reply_sink.send(&host, port, &payload).await {
+                    break Err(error);
+                }
+            }
+            completed = flows.join_next(), if !flows.is_empty() => {
+                match completed {
+                    Some(Ok((key, Ok(())))) => {
+                        destinations.remove(&key);
+                    }
+                    Some(Ok((key, Err(error)))) => {
+                        destinations.remove(&key);
+                        debug!(host = %key.0, port = key.1, %error, "MASQUE CONNECT-UDP flow closed");
+                    }
+                    Some(Err(error)) => break Err(anyhow::anyhow!(
+                        "MASQUE CONNECT-UDP flow task failed: {error}"
+                    )),
+                    None => break Err(anyhow::anyhow!("MASQUE CONNECT-UDP flow set stopped")),
+                }
+            }
+            _ = tokio::time::sleep(idle_timeout) => {
+                if rx.is_empty() { break Ok(()); }
+            }
+        }
+    };
+    flows.abort_all();
+    while flows.join_next().await.is_some() {}
+    result
+}
+
+async fn masque_connect_udp_flow(
+    config: &crate::runtime::outbound::h3_connect::H3ConnectConfig,
+    reuse_scope: &str,
+    host: &str,
+    port: u16,
+    opts: DialOptions,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<UdpSessionPacket>,
+) -> Result<()> {
+    let tunnel = crate::runtime::outbound::h3_connect::open_connect_udp(
+        config,
+        reuse_scope,
+        host,
+        port,
+        opts,
+    )
+    .await?;
+    let (writer, mut reader) = tunnel.split();
+    loop {
+        tokio::select! {
+            payload = rx.recv() => {
+                let Some(payload) = payload else { return Ok(()); };
+                writer.send_datagram(&payload)?;
+            }
+            payload = reader.recv_datagram() => {
+                replies
+                    .send((host.to_string(), port, payload?))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("MASQUE CONNECT-UDP reply receiver closed"))?;
             }
         }
     }

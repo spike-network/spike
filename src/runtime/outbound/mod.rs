@@ -622,8 +622,7 @@ impl Outbound {
             Self::Direct => true,
             Self::Reject | Self::Http { .. } | Self::Ssh(_) => false,
             Self::H2Connect { udp_relay, .. } => *udp_relay,
-            // CONNECT-UDP is wired in the next protocol-layer commit.
-            Self::Masque { .. } => false,
+            Self::Masque { .. } => true,
             Self::WireGuard(_) | Self::Tailscale(_) => true,
             Self::External(config) => config.udp_relay(),
             Self::Socks5 { udp_relay, .. } => *udp_relay,

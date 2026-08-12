@@ -2884,7 +2884,7 @@ Adaptive = smart, Child
     }
 
     #[test]
-    fn masque_parses_tcp_transport_parameters_without_claiming_udp_yet() {
+    fn masque_parses_tcp_and_udp_transport_parameters() {
         let outbound = outbound_from_proxy_body(
             "masque, proxy.example.test, 443, username=mock-user, password=mock-pass, alpn=h3, port-hopping=5443;6443, port-hopping-interval=15",
         )
@@ -2909,7 +2909,7 @@ Adaptive = smart, Child
             }
             _ => panic!("expected MASQUE outbound"),
         }
-        assert!(!outbound.udp_capable());
+        assert!(outbound.udp_capable());
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! RFC 9297 Capsule Protocol and RFC 9298 CONNECT-UDP payload framing.
 //!
 //! HTTP/2 carries CONNECT-UDP datagrams as DATAGRAM capsules on the request
-//! and response byte streams. HTTP/3 can reuse the same capsule encoding when
-//! HTTP Datagrams are unavailable or disabled.
+//! and response byte streams. HTTP/3 prefixes QUIC DATAGRAM payloads with a
+//! Quarter Stream ID and Context ID.
 
 use anyhow::{Context, Result, bail};
 use bytes::{Buf, Bytes, BytesMut};
@@ -131,6 +131,37 @@ pub(crate) fn decode_datagram_value(value: &[u8]) -> Result<(u64, &[u8])> {
         bail!("truncated CONNECT-UDP context ID");
     };
     Ok((context_id, &value[context_len..]))
+}
+
+/// Encode one RFC 9297 HTTP Datagram payload for an HTTP/3 request stream.
+pub(crate) fn encode_http_datagram(
+    quarter_stream_id: u64,
+    context_id: u64,
+    payload: &[u8],
+) -> Result<Bytes> {
+    if payload.len() > MAX_UDP_PAYLOAD {
+        bail!("CONNECT-UDP payload is too large: {} bytes", payload.len());
+    }
+    let mut encoded = Vec::with_capacity(payload.len() + 16);
+    encode_quic_varint(quarter_stream_id, &mut encoded)?;
+    encode_quic_varint(context_id, &mut encoded)?;
+    encoded.extend_from_slice(payload);
+    Ok(Bytes::from(encoded))
+}
+
+/// Decode one RFC 9297 HTTP Datagram payload.
+pub(crate) fn decode_http_datagram(input: &[u8]) -> Result<(u64, u64, &[u8])> {
+    let Some((quarter_stream_id, stream_id_len)) = decode_quic_varint(input)? else {
+        bail!("truncated HTTP Datagram Quarter Stream ID");
+    };
+    let Some((context_id, context_id_len)) = decode_quic_varint(&input[stream_id_len..])? else {
+        bail!("truncated HTTP Datagram Context ID");
+    };
+    Ok((
+        quarter_stream_id,
+        context_id,
+        &input[stream_id_len + context_id_len..],
+    ))
 }
 
 pub(crate) fn encode_quic_varint(value: u64, output: &mut Vec<u8>) -> Result<()> {
@@ -299,5 +330,16 @@ mod tests {
             );
         }
         assert!(encode_quic_varint(1 << 62, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn http_datagram_round_trips_stream_context_and_payload() {
+        let encoded = encode_http_datagram(64, 0, b"dns-query").unwrap();
+        assert_eq!(
+            decode_http_datagram(&encoded).unwrap(),
+            (64, 0, b"dns-query".as_slice())
+        );
+        assert!(decode_http_datagram(&[]).is_err());
+        assert!(decode_http_datagram(&[0]).is_err());
     }
 }

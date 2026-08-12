@@ -12,15 +12,16 @@ use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use bytes::{Buf, Bytes};
+use h3::ConnectionState as _;
 use http::Request;
 use quinn::crypto::rustls::QuicClientConfig;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -36,8 +37,13 @@ type H3RecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 const MAX_CACHED_SESSIONS: usize = 128;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_STREAM_WRITE_CHUNK: usize = 64 * 1024;
+const DATAGRAM_FLOW_CHANNEL_CAPACITY: usize = 64;
+const SETTINGS_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const SETTINGS_WAIT_LIMIT: Duration = Duration::from_secs(2);
 const SESSION_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+type DatagramFlows = Arc<RwLock<HashMap<u64, mpsc::Sender<Result<Bytes, String>>>>>;
 
 #[derive(Debug, thiserror::Error)]
 #[error("HTTP/3 CONNECT failed: {0}")]
@@ -72,6 +78,8 @@ pub(crate) struct H3Session {
     connection: quinn::Connection,
     _endpoint: quinn::Endpoint,
     driver: tokio::task::JoinHandle<()>,
+    datagram_driver: tokio::task::JoinHandle<()>,
+    datagram_flows: DatagramFlows,
     dead: Arc<AtomicBool>,
     streams: Arc<Semaphore>,
     headers: Vec<ProxyHeader>,
@@ -81,6 +89,7 @@ pub(crate) struct H3Session {
 impl Drop for H3Session {
     fn drop(&mut self) {
         self.driver.abort();
+        self.datagram_driver.abort();
     }
 }
 
@@ -105,15 +114,7 @@ pub(crate) fn tcp_connect_request(
     target_port: u16,
     user_agent: Option<&str>,
 ) -> Result<Request<()>> {
-    let host = target_host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(target_host);
-    let authority = if host.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{host}]:{target_port}")
-    } else {
-        format!("{host}:{target_port}")
-    };
+    let authority = format_authority(target_host, target_port);
     let mut request = Request::builder()
         .method(http::Method::CONNECT)
         .uri(format!("https://{authority}/"));
@@ -121,6 +122,38 @@ pub(crate) fn tcp_connect_request(
         request = request.header(http::header::USER_AGENT, user_agent);
     }
     request.body(()).context("build HTTP/3 CONNECT request")
+}
+
+fn connect_udp_request(
+    config: &H3ConnectConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<Request<()>> {
+    let authority = format_authority(&config.server, config.port);
+    let path =
+        crate::runtime::outbound::connect_udp::default_connect_udp_path(target_host, target_port);
+    let mut request = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("https://{authority}{path}"))
+        .header("capsule-protocol", "?1")
+        .body(())
+        .context("build HTTP/3 CONNECT-UDP request")?;
+    request
+        .extensions_mut()
+        .insert(h3::ext::Protocol::CONNECT_UDP);
+    Ok(request)
+}
+
+fn format_authority(host: &str, port: u16) -> String {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 pub(crate) async fn open_stream(
@@ -142,6 +175,27 @@ pub(crate) async fn open_stream(
     pool.open_stream(config, request, opts)
         .await
         .map(AnyStream::new)
+}
+
+pub(crate) async fn open_connect_udp(
+    config: &H3ConnectConfig,
+    scope: &str,
+    target_host: &str,
+    target_port: u16,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<H3ConnectUdp> {
+    let key = H3SessionKey {
+        scope: scope.to_string(),
+        config: config.clone(),
+        ipv6: opts.ipv6,
+    };
+    let (_, pool) = session_cache()
+        .get_or_try_init(key, || async {
+            Ok::<_, anyhow::Error>(Arc::new(H3SessionPool::default()))
+        })
+        .await?;
+    let request = connect_udp_request(config, target_host, target_port)?;
+    pool.open_connect_udp(config, request, opts).await
 }
 
 impl H3SessionPool {
@@ -168,6 +222,37 @@ impl H3SessionPool {
                     .open_stream(retry_request, permit)
                     .await
                     .with_context(|| format!("HTTP/3 replacement after: {error:#}"))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn open_connect_udp(
+        &self,
+        config: &H3ConnectConfig,
+        request: Request<()>,
+        opts: crate::runtime::outbound::DialOptions,
+    ) -> Result<H3ConnectUdp> {
+        let retry_request = clone_request(&request)?;
+        let (session, permit) = self.reserve_or_connect(config, opts).await?;
+        match session
+            .open_connect_udp(request, permit, opts.timeout)
+            .await
+        {
+            Ok(flow) => Ok(flow),
+            Err(error) if error.downcast_ref::<ConnectStatusError>().is_some() => {
+                if !session.alive() {
+                    self.remove(&session).await;
+                }
+                Err(error)
+            }
+            Err(error) if !session.alive() => {
+                self.remove(&session).await;
+                let (replacement, permit) = self.reserve_or_connect(config, opts).await?;
+                replacement
+                    .open_connect_udp(retry_request, permit, opts.timeout)
+                    .await
+                    .with_context(|| format!("HTTP/3 CONNECT-UDP replacement after: {error:#}"))
             }
             Err(error) => Err(error),
         }
@@ -272,11 +357,16 @@ impl H3Session {
             driver_dead.store(true, Ordering::Release);
             debug!(%error, "HTTP/3 CONNECT driver stopped");
         });
+        let datagram_flows = Arc::new(RwLock::new(HashMap::new()));
+        let datagram_driver =
+            spawn_datagram_driver(connection.clone(), Arc::clone(&datagram_flows));
         Ok(Self {
             sender,
             connection,
             _endpoint: endpoint,
             driver,
+            datagram_driver,
+            datagram_flows,
             dead,
             streams: Arc::new(Semaphore::new(if config.max_streams == 0 {
                 Semaphore::MAX_PERMITS
@@ -303,18 +393,7 @@ impl H3Session {
         mut request: Request<()>,
         permit: OwnedSemaphorePermit,
     ) -> Result<H3ConnectStream> {
-        if let Some(authorization) = &self.authorization {
-            request
-                .headers_mut()
-                .insert(http::header::PROXY_AUTHORIZATION, authorization.clone());
-        }
-        for header in &self.headers {
-            let name = http::header::HeaderName::from_bytes(header.name.as_bytes())
-                .context("invalid configured HTTP/3 header name")?;
-            let value = http::header::HeaderValue::from_str(&header.value)
-                .context("invalid configured HTTP/3 header value")?;
-            request.headers_mut().insert(name, value);
-        }
+        self.apply_request_headers(&mut request)?;
         let mut sender = self.sender.clone();
         let mut request_stream = sender
             .send_request(request)
@@ -339,6 +418,227 @@ impl H3Session {
             permit,
             Arc::clone(self),
         ))
+    }
+
+    async fn open_connect_udp(
+        self: &Arc<Self>,
+        mut request: Request<()>,
+        permit: OwnedSemaphorePermit,
+        timeout: Duration,
+    ) -> Result<H3ConnectUdp> {
+        self.apply_request_headers(&mut request)?;
+        let mut sender = self.sender.clone();
+        let mut request_stream = sender
+            .send_request(request)
+            .await
+            .context("send HTTP/3 CONNECT-UDP request")?;
+        let quarter_stream_id = request_stream.id().index();
+        let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_FLOW_CHANNEL_CAPACITY);
+        self.datagram_flows
+            .write()
+            .expect("HTTP/3 datagram flow registry poisoned")
+            .insert(quarter_stream_id, datagram_tx.clone());
+
+        let response = match request_stream.recv_response().await {
+            Ok(response) => response,
+            Err(error) => {
+                self.remove_datagram_flow(quarter_stream_id);
+                return Err(error).context("receive HTTP/3 CONNECT-UDP response");
+            }
+        };
+        if response.status() == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            self.dead.store(true, Ordering::Release);
+            self.connection.close(
+                quinn::VarInt::from_u32(0x10c),
+                b"proxy authentication rejected",
+            );
+        }
+        if !response.status().is_success() {
+            self.remove_datagram_flow(quarter_stream_id);
+            return Err(ConnectStatusError(response.status()).into());
+        }
+        if let Err(error) = self.wait_for_datagram_support(timeout).await {
+            self.remove_datagram_flow(quarter_stream_id);
+            return Err(error);
+        }
+        let control_task = tokio::spawn(async move {
+            loop {
+                match request_stream.recv_data().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        let _ = datagram_tx
+                            .send(Err("HTTP/3 CONNECT-UDP stream closed".to_string()))
+                            .await;
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = datagram_tx.send(Err(error.to_string())).await;
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(H3ConnectUdp {
+            guard: Arc::new(H3DatagramFlow {
+                quarter_stream_id,
+                session: Arc::clone(self),
+                _permit: permit,
+                control_task,
+            }),
+            receiver: datagram_rx,
+        })
+    }
+
+    fn apply_request_headers(&self, request: &mut Request<()>) -> Result<()> {
+        if let Some(authorization) = &self.authorization {
+            request
+                .headers_mut()
+                .insert(http::header::PROXY_AUTHORIZATION, authorization.clone());
+        }
+        for header in &self.headers {
+            let name = http::header::HeaderName::from_bytes(header.name.as_bytes())
+                .context("invalid configured HTTP/3 header name")?;
+            let value = http::HeaderValue::from_str(&header.value)
+                .context("invalid configured HTTP/3 header value")?;
+            request.headers_mut().insert(name, value);
+        }
+        Ok(())
+    }
+
+    async fn wait_for_datagram_support(&self, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout.min(SETTINGS_WAIT_LIMIT);
+        loop {
+            if self.sender.settings().enable_datagram() {
+                return Ok(());
+            }
+            if !self.alive() {
+                anyhow::bail!("HTTP/3 connection closed before advertising H3_DATAGRAM");
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("MASQUE server did not advertise H3_DATAGRAM support");
+            }
+            tokio::time::sleep(SETTINGS_POLL_INTERVAL).await;
+        }
+    }
+
+    fn remove_datagram_flow(&self, quarter_stream_id: u64) {
+        self.datagram_flows
+            .write()
+            .expect("HTTP/3 datagram flow registry poisoned")
+            .remove(&quarter_stream_id);
+    }
+}
+
+fn spawn_datagram_driver(
+    connection: quinn::Connection,
+    flows: DatagramFlows,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let datagram = match connection.read_datagram().await {
+                Ok(datagram) => datagram,
+                Err(error) => {
+                    let message = format!("HTTP/3 datagram connection closed: {error}");
+                    let senders = flows
+                        .write()
+                        .expect("HTTP/3 datagram flow registry poisoned")
+                        .drain()
+                        .map(|(_, sender)| sender)
+                        .collect::<Vec<_>>();
+                    for sender in senders {
+                        let _ = sender.try_send(Err(message.clone()));
+                    }
+                    return;
+                }
+            };
+            let (quarter_stream_id, context_id, payload) =
+                match crate::runtime::outbound::connect_udp::decode_http_datagram(&datagram) {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        debug!(%error, "discarding malformed HTTP/3 datagram");
+                        continue;
+                    }
+                };
+            if context_id != crate::runtime::outbound::connect_udp::DEFAULT_CONTEXT_ID {
+                debug!(context_id, "discarding unregistered CONNECT-UDP context");
+                continue;
+            }
+            let sender = flows
+                .read()
+                .expect("HTTP/3 datagram flow registry poisoned")
+                .get(&quarter_stream_id)
+                .cloned();
+            if let Some(sender) = sender {
+                let _ = sender.try_send(Ok(Bytes::copy_from_slice(payload)));
+            }
+        }
+    })
+}
+
+struct H3DatagramFlow {
+    quarter_stream_id: u64,
+    session: Arc<H3Session>,
+    _permit: OwnedSemaphorePermit,
+    control_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for H3DatagramFlow {
+    fn drop(&mut self) {
+        self.session.remove_datagram_flow(self.quarter_stream_id);
+        self.control_task.abort();
+    }
+}
+
+pub(crate) struct H3ConnectUdp {
+    guard: Arc<H3DatagramFlow>,
+    receiver: mpsc::Receiver<Result<Bytes, String>>,
+}
+
+impl H3ConnectUdp {
+    pub(crate) fn split(self) -> (H3ConnectUdpSend, H3ConnectUdpRecv) {
+        (
+            H3ConnectUdpSend {
+                guard: Arc::clone(&self.guard),
+            },
+            H3ConnectUdpRecv {
+                _guard: self.guard,
+                receiver: self.receiver,
+            },
+        )
+    }
+}
+
+pub(crate) struct H3ConnectUdpSend {
+    guard: Arc<H3DatagramFlow>,
+}
+
+impl H3ConnectUdpSend {
+    pub(crate) fn send_datagram(&self, payload: &[u8]) -> Result<()> {
+        let datagram = crate::runtime::outbound::connect_udp::encode_http_datagram(
+            self.guard.quarter_stream_id,
+            crate::runtime::outbound::connect_udp::DEFAULT_CONTEXT_ID,
+            payload,
+        )?;
+        self.guard
+            .session
+            .connection
+            .send_datagram(datagram)
+            .context("send HTTP/3 CONNECT-UDP datagram")
+    }
+}
+
+pub(crate) struct H3ConnectUdpRecv {
+    _guard: Arc<H3DatagramFlow>,
+    receiver: mpsc::Receiver<Result<Bytes, String>>,
+}
+
+impl H3ConnectUdpRecv {
+    pub(crate) async fn recv_datagram(&mut self) -> Result<Vec<u8>> {
+        match self.receiver.recv().await {
+            Some(Ok(payload)) => Ok(payload.to_vec()),
+            Some(Err(error)) => Err(anyhow::anyhow!(error)),
+            None => anyhow::bail!("HTTP/3 CONNECT-UDP datagram receiver closed"),
+        }
     }
 }
 
@@ -772,6 +1072,124 @@ mod tests {
         })
         .await
         .expect("HTTP/3 CONNECT reuse test timed out");
+    }
+
+    #[tokio::test]
+    async fn relays_connect_udp_over_http_datagrams() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let endpoint = test_endpoint();
+            let address = endpoint.local_addr().unwrap();
+            let (finished_tx, finished_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let incoming = endpoint.accept().await.expect("client did not connect");
+                let connection = incoming.await.expect("QUIC handshake failed");
+                let datagram_connection = connection.clone();
+                let mut builder = h3::server::builder();
+                builder.enable_extended_connect(true).enable_datagram(true);
+                let mut h3: h3::server::Connection<_, Bytes> = builder
+                    .build(h3_quinn::Connection::new(connection))
+                    .await
+                    .unwrap();
+                let mut streams = Vec::new();
+                for expected_path in [
+                    "/.well-known/masque/udp/dns.example.test/53/",
+                    "/.well-known/masque/udp/time.example.test/123/",
+                ] {
+                    let resolver = h3.accept().await.unwrap().expect("missing CONNECT request");
+                    let (request, mut stream) = resolver.resolve_request().await.unwrap();
+                    assert_eq!(request.method(), Method::CONNECT);
+                    assert_eq!(
+                        request.extensions().get::<h3::ext::Protocol>(),
+                        Some(&h3::ext::Protocol::CONNECT_UDP)
+                    );
+                    assert_eq!(request.uri().path(), expected_path);
+                    assert_eq!(request.headers()["capsule-protocol"], "?1");
+                    assert_eq!(
+                        request.headers()[http::header::PROXY_AUTHORIZATION],
+                        "Basic bW9jay11c2VyOm1vY2stcGFzcw=="
+                    );
+                    stream
+                        .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                        .await
+                        .unwrap();
+                    streams.push(stream);
+                }
+
+                let mut received = Vec::new();
+                for _ in 0..2 {
+                    let datagram = datagram_connection.read_datagram().await.unwrap();
+                    let (quarter_stream_id, context_id, payload) =
+                        crate::runtime::outbound::connect_udp::decode_http_datagram(&datagram)
+                            .unwrap();
+                    assert_eq!(context_id, 0);
+                    received.push((quarter_stream_id, payload.to_vec()));
+                }
+                for (quarter_stream_id, payload) in received.into_iter().rev() {
+                    let response = if payload == b"dns-query" {
+                        b"dns-response".as_slice()
+                    } else {
+                        assert_eq!(payload, b"time-query");
+                        b"time-response".as_slice()
+                    };
+                    datagram_connection
+                        .send_datagram(
+                            crate::runtime::outbound::connect_udp::encode_http_datagram(
+                                quarter_stream_id,
+                                0,
+                                response,
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                }
+                let _ = finished_rx.await;
+                (endpoint, datagram_connection, h3, streams)
+            });
+
+            let config = H3ConnectConfig {
+                server: "127.0.0.1".into(),
+                port: address.port(),
+                username: Some("mock-user".into()),
+                password: Some("mock-pass".into()),
+                sni: Some("proxy.example.test".into()),
+                skip_cert_verify: true,
+                server_cert_fingerprint_sha256: None,
+                client_identity: None,
+                server_cert_verify_name: None,
+                headers: None,
+                max_streams: 0,
+                alpn: Vec::new(),
+                port_hopping: None,
+            };
+            let dns_tunnel = open_connect_udp(
+                &config,
+                "masque-connect-udp-test",
+                "dns.example.test",
+                53,
+                crate::runtime::outbound::DialOptions::default(),
+            )
+            .await
+            .unwrap();
+            let time_tunnel = open_connect_udp(
+                &config,
+                "masque-connect-udp-test",
+                "time.example.test",
+                123,
+                crate::runtime::outbound::DialOptions::default(),
+            )
+            .await
+            .unwrap();
+            let (dns_writer, mut dns_reader) = dns_tunnel.split();
+            let (time_writer, mut time_reader) = time_tunnel.split();
+            dns_writer.send_datagram(b"dns-query").unwrap();
+            time_writer.send_datagram(b"time-query").unwrap();
+            assert_eq!(dns_reader.recv_datagram().await.unwrap(), b"dns-response");
+            assert_eq!(time_reader.recv_datagram().await.unwrap(), b"time-response");
+            let _ = finished_tx.send(());
+            server.await.unwrap();
+        })
+        .await
+        .expect("HTTP/3 CONNECT-UDP test timed out");
     }
 
     #[test]
