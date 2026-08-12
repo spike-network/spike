@@ -139,7 +139,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("hijack-dns", CapabilityStatus::Active),
     registered("always-real-ip", CapabilityStatus::Active),
     registered("allow-dns-svcb", CapabilityStatus::Active),
-    registered("use-local-host-item-for-proxy", CapabilityStatus::ParseOnly),
+    registered("use-local-host-item-for-proxy", CapabilityStatus::Active),
     registered("skip-proxy", CapabilityStatus::Active),
     registered("exclude-simple-hostnames", CapabilityStatus::Active),
     registered("bypass-system", CapabilityStatus::ParseOnly),
@@ -1020,6 +1020,10 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "consults the operating system hosts file during resolution",
         ),
+        "use-local-host-item-for-proxy" => classified(
+            CapabilityStatus::Active,
+            "encodes a randomly selected direct [Host] IP mapping as the final proxy target while preserving the original hostname for routing",
+        ),
         "hijack-dns" => classified(
             CapabilityStatus::Active,
             "serves bounded UDP/TCP DNS and intercepts matching IPv4 TUN/TPROXY destinations",
@@ -1051,7 +1055,6 @@ fn general_key_classification(name: &str) -> Classification {
         | "replica"
         | "http-api-tls"
         | "ipv6-vif"
-        | "use-local-host-item-for-proxy"
         | "dns-failed-server"
         | "icmp-forwarding"
         | "udp-priority"

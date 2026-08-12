@@ -11,7 +11,9 @@
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
-use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, resolve_policy_meta};
+use crate::runtime::inbound::{
+    InboundCtx, base_meta, group_for_policy, proxy_target_host, resolve_policy_meta,
+};
 use crate::runtime::outbound::hysteria2::{Hy2Config, Hy2UdpConn};
 use crate::runtime::outbound::shadow_tls::ShadowTlsConfig;
 use crate::runtime::outbound::ss::{
@@ -25,7 +27,7 @@ use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -75,6 +77,7 @@ struct CachedUdpRoute {
     leaf: LeafPolicy,
     smart_group: Option<String>,
     smart_target_host: Option<String>,
+    proxy_target: Option<IpAddr>,
     group_choices: Vec<UdpGroupChoice>,
     root_generation: u64,
     leaf_generation: u64,
@@ -1127,6 +1130,10 @@ async fn handle_client_udp(
             cached.policy_key = policy_identity_key(&cached.policy);
             cached.rule = matched.rule;
             cached.group = group;
+            cached.proxy_target =
+                (!matches!(cached.leaf.outbound, Outbound::Direct | Outbound::Reject(_)))
+                    .then_some(matched.proxy_target)
+                    .flatten();
             cached.resolved_at = Instant::now();
         } else {
             // Record the generation before resolving. If state changes during
@@ -1152,6 +1159,12 @@ async fn handle_client_udp(
                 .smart_group
                 .as_ref()
                 .map(|_| host.to_ascii_lowercase());
+            let proxy_target = (!matches!(
+                resolved.leaf.outbound,
+                Outbound::Direct | Outbound::Reject(_)
+            ))
+            .then_some(matched.proxy_target)
+            .flatten();
             let policy_key = policy_identity_key(&policy);
             if let Some(previous) = route_cache.get(&cache_key)
                 && previous.policy_key != policy_key
@@ -1187,6 +1200,7 @@ async fn handle_client_udp(
                     leaf: resolved.leaf,
                     smart_group: resolved.smart_group,
                     smart_target_host,
+                    proxy_target,
                     group_choices: resolved.group_choices,
                     root_generation,
                     leaf_generation,
@@ -1226,9 +1240,10 @@ async fn handle_client_udp(
 
     let route = &route_cache[&cache_key];
     let key = udp_session_key(from, route);
+    let wire_host = proxy_target_host(&host, route.proxy_target, &route.leaf.outbound);
 
     if let Some(handle) = active_udp_session(sessions, &key) {
-        return handle.try_send(host, port, payload.to_vec());
+        return handle.try_send(wire_host, port, payload.to_vec());
     }
 
     // Only the current key is checked on the packet hot path. If it closed,
@@ -1267,7 +1282,7 @@ async fn handle_client_udp(
         None,
     )
     .await?;
-    handle.try_send(host, port, payload.to_vec())?;
+    handle.try_send(wire_host, port, payload.to_vec())?;
     sessions.insert(key, handle);
     Ok(())
 }
@@ -4710,6 +4725,7 @@ mod tests {
             leaf: resolved.leaf,
             smart_group: resolved.smart_group,
             smart_target_host,
+            proxy_target: None,
             group_choices: resolved.group_choices,
             root_generation,
             leaf_generation,

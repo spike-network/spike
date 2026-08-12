@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
 
-pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 4;
+pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 5;
 const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone)]
@@ -190,6 +190,7 @@ pub struct EffectiveRuntime {
     pub log_level: String,
     pub ipv6: bool,
     pub read_etc_hosts: bool,
+    pub use_local_host_item_for_proxy: bool,
     pub max_connections: usize,
     pub max_control_connections: usize,
     pub tcp_idle_timeout_ms: u64,
@@ -707,6 +708,7 @@ fn effective_runtime(general: &GeneralSettings, limits: &RuntimeLimits) -> Effec
         log_level: log_level_name(general.loglevel).into(),
         ipv6: general.ipv6,
         read_etc_hosts: general.read_etc_hosts,
+        use_local_host_item_for_proxy: general.use_local_host_item_for_proxy,
         max_connections: limits.max_connections,
         max_control_connections: limits.max_control_connections,
         tcp_idle_timeout_ms: duration_ms(limits.tcp_idle_timeout),

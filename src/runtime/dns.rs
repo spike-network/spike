@@ -1340,6 +1340,28 @@ impl DnsResolver {
         }
     }
 
+    /// Select a direct IP mapping for a proxied request without following
+    /// aliases or invoking resolver mappings. The first matching `[Host]`
+    /// item wins, matching normal local-host lookup ordering.
+    pub(crate) fn local_proxy_target(&self, host: &str) -> Option<IpAddr> {
+        let host = normalize_name(host);
+        if host.parse::<IpAddr>().is_ok() {
+            return None;
+        }
+        let addresses = if self.cfg.host_mappings.is_empty() {
+            self.cfg.static_hosts.get(&host)?
+        } else {
+            let mapping = matching_host_mapping(&self.cfg.host_mappings, &host)?;
+            match &mapping.action {
+                HostMappingAction::Addresses(addresses) => addresses,
+                HostMappingAction::Alias(_)
+                | HostMappingAction::Resolvers(_)
+                | HostMappingAction::Invalid => return None,
+            }
+        };
+        choose_local_proxy_address(addresses, self.cfg.ipv6, |len| rand::random_range(0..len))
+    }
+
     fn encrypted_dns_enabled(&self) -> bool {
         self.cfg.encrypted_configured || !self.cfg.encrypted.is_empty()
     }
@@ -3085,6 +3107,7 @@ impl DnsResolver {
                 port,
                 route.resolved_addresses.clone(),
                 None,
+                None,
             )
             .await
             .with_context(|| {
@@ -3133,6 +3156,24 @@ impl DnsResolver {
             });
         addresses.unwrap_or_else(|| ResolvedAddresses::resolved(std::iter::empty()))
     }
+}
+
+fn choose_local_proxy_address(
+    addresses: &[IpAddr],
+    ipv6: bool,
+    mut sample_index: impl FnMut(usize) -> usize,
+) -> Option<IpAddr> {
+    let usable = addresses
+        .iter()
+        .copied()
+        .filter(|address| ipv6 || address.is_ipv4())
+        .collect::<Vec<_>>();
+    if usable.is_empty() {
+        return None;
+    }
+    let index = sample_index(usable.len());
+    debug_assert!(index < usable.len(), "random index must be in bounds");
+    usable.get(index).copied()
 }
 
 fn usable_endpoint_addresses(
@@ -5572,6 +5613,54 @@ mod tests {
         assert_eq!(
             endpoint("one.wild.test"),
             HostResolverEndpoint::Plain("192.0.2.3:53".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn proxy_target_uses_only_direct_ip_mappings() {
+        let profile = parse_str(
+            "[Host]\n\
+             multi.example.test = 192.0.2.10, 192.0.2.11, 2001:db8::10\n\
+             alias.example.test = multi.example.test\n\
+             resolver.example.test = server:192.0.2.53\n\
+             *.wild.example.test = 192.0.2.20\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
+
+        let selected = resolver.local_proxy_target("multi.example.test").unwrap();
+        assert!(
+            ["192.0.2.10", "192.0.2.11"]
+                .into_iter()
+                .any(|address| address.parse::<IpAddr>().unwrap() == selected)
+        );
+        assert_eq!(
+            resolver.local_proxy_target("one.wild.example.test"),
+            Some("192.0.2.20".parse().unwrap())
+        );
+        assert_eq!(resolver.local_proxy_target("alias.example.test"), None);
+        assert_eq!(resolver.local_proxy_target("resolver.example.test"), None);
+        assert_eq!(resolver.local_proxy_target("192.0.2.99"), None);
+    }
+
+    #[test]
+    fn proxy_target_random_choice_respects_ip_family() {
+        let addresses = [
+            "192.0.2.1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+        ];
+        assert_eq!(
+            choose_local_proxy_address(&addresses, false, |len| len - 1),
+            Some("192.0.2.2".parse().unwrap())
+        );
+        assert_eq!(
+            choose_local_proxy_address(&addresses, true, |_| 1),
+            Some("2001:db8::1".parse().unwrap())
         );
     }
 

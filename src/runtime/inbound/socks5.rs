@@ -99,6 +99,7 @@ where
                     port,
                     route.resolved_addresses,
                     Some(Arc::clone(&ctx.dns)),
+                    route.proxy_target,
                 ))
                 .await
             {

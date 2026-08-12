@@ -1271,6 +1271,7 @@ pub async fn handle_connection(
                     port,
                     ResolvedAddresses::resolved([target.ip()]),
                     Some(Arc::clone(&dns)),
+                    None,
                 )
                 .await
             {

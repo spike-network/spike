@@ -570,7 +570,14 @@ async fn fetch_once(
         } else {
             let stream = routing
                 .engine
-                .dial_with_resolution(&route.policy, host, port, route.resolved_addresses, None)
+                .dial_with_resolution(
+                    &route.policy,
+                    host,
+                    port,
+                    route.resolved_addresses,
+                    None,
+                    None,
+                )
                 .await
                 .with_context(|| {
                     format!(

@@ -10,7 +10,7 @@ use crate::runtime::capture::udp_session_table::{
 use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
-use crate::runtime::inbound::{group_for_policy, resolve_policy_meta};
+use crate::runtime::inbound::{group_for_policy, proxy_target_host, resolve_policy_meta};
 use crate::runtime::router::RequestMeta;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::udp_relay::{
@@ -493,6 +493,7 @@ async fn establish_session(
         meta,
     )
     .await;
+    let proxy_target = route.proxy_target;
     if crate::runtime::general::GeneralSettings::is_reject_policy(&route.policy) {
         bail!("udp rejected by policy `{}`", route.policy);
     }
@@ -503,9 +504,16 @@ async fn establish_session(
     if previous.as_ref().is_some_and(|previous| {
         previous.leaf_is_current(snapshot.revision, &route.policy, root_generation)
     }) {
+        let wire_host = previous
+            .as_ref()
+            .and_then(|state| snapshot.engine.table().find_leaf(&state.identity.leaf_name))
+            .map_or_else(
+                || host.clone(),
+                |leaf| proxy_target_host(&host, proxy_target, &leaf.outbound),
+            );
         return Ok(EstablishOutcome::Refresh {
             policy_key: policy_identity_key(&route.policy),
-            host,
+            host: wire_host,
         });
     }
     let group = group_for_policy(&snapshot.engine, &route.policy);
@@ -535,6 +543,7 @@ async fn establish_session(
         .engine
         .policy_generation(&resolved.leaf_name)
         .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
+    let wire_host = proxy_target_host(&host, proxy_target, &resolved.leaf.outbound);
     let smart_target_host = resolved
         .smart_group
         .as_ref()
@@ -550,7 +559,7 @@ async fn establish_session(
         },
         root_generation,
         group_choices: resolved.group_choices.clone(),
-        host: host.clone(),
+        host: wire_host,
         resolved_at: Instant::now(),
     };
     if previous

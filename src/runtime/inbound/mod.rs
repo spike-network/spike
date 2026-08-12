@@ -11,6 +11,7 @@ use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::ConnectionActivityMarker;
@@ -19,6 +20,7 @@ use crate::runtime::stream::{AnyStream, format_route_chain};
 use anyhow::Result;
 use std::fmt;
 use std::future::Future;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -36,12 +38,16 @@ pub(crate) struct ResolvedPolicy {
     /// Complete resolution state from rule matching. `Resolved([])` means the
     /// configured resolver failed and DIRECT must not retry through system DNS.
     pub resolved_addresses: ResolvedAddresses,
+    /// A direct local IP mapping to encode in the final proxy protocol while
+    /// retaining the original hostname for rule and group selection.
+    pub proxy_target: Option<IpAddr>,
 }
 
 fn resolved_policy_from_detail(
     detail: crate::runtime::router::MatchDetail,
     dns: &Arc<DnsResolver>,
     pre_matching: bool,
+    proxy_target: Option<IpAddr>,
 ) -> ResolvedPolicy {
     let resolved_addresses = if detail.resolved_addresses.is_unresolved() {
         ResolvedAddresses::deferred(Arc::clone(dns))
@@ -56,6 +62,7 @@ fn resolved_policy_from_detail(
         resolved_addresses,
         pre_matching_reject: pre_matching,
         policy: detail.policy,
+        proxy_target,
     }
 }
 
@@ -66,8 +73,12 @@ pub(crate) async fn resolve_policy_meta(
     geoip: &GeoDb,
     meta: RequestMeta,
 ) -> ResolvedPolicy {
+    let proxy_target = general
+        .use_local_host_item_for_proxy
+        .then(|| dns.local_proxy_target(&meta.host))
+        .flatten();
     if let Some(detail) = router.match_pre_matching(&meta, Some(geoip)) {
-        return resolved_policy_from_detail(detail, dns, true);
+        return resolved_policy_from_detail(detail, dns, true, proxy_target);
     }
     if let Some(p) = general.pre_rule_policy(&meta.host) {
         return ResolvedPolicy {
@@ -75,10 +86,11 @@ pub(crate) async fn resolve_policy_meta(
             rule: "PRE-RULE".into(),
             pre_matching_reject: false,
             resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
+            proxy_target,
         };
     }
     let detail = router.match_meta_async(meta, Some(dns), Some(geoip)).await;
-    resolved_policy_from_detail(detail, dns, false)
+    resolved_policy_from_detail(detail, dns, false, proxy_target)
 }
 
 pub(crate) fn group_for_policy(engine: &PolicyEngine, policy: &str) -> String {
@@ -87,6 +99,18 @@ pub(crate) fn group_for_policy(engine: &PolicyEngine, policy: &str) -> String {
         .find_group(policy)
         .map(|group| group.name.clone())
         .unwrap_or_default()
+}
+
+pub(crate) fn proxy_target_host(
+    original_host: &str,
+    proxy_target: Option<IpAddr>,
+    outbound: &Outbound,
+) -> String {
+    if matches!(outbound, Outbound::Direct | Outbound::Reject(_)) {
+        original_host.to_string()
+    } else {
+        proxy_target.map_or_else(|| original_host.to_string(), |address| address.to_string())
+    }
 }
 
 /// Seed inexpensive data-plane span fields after rule match. The real route
@@ -410,11 +434,109 @@ async fn wait_for_idle(mut signal: IdleSignal, timeout: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::dns::DnsConfig;
+    use crate::runtime::general::GeneralSettings;
+    use crate::runtime::geoip::GeoDb;
+    use crate::runtime::router::{RequestMeta, Router};
     use crate::runtime::stats::ConnectionLog;
     use std::io::Cursor;
+    use std::path::PathBuf;
     use std::sync::Mutex as StdMutex;
     use std::task::Poll;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn policy_resolution_keeps_proxy_host_rewrite_opt_in() {
+        let disabled_profile = parse_str(
+            "[Host]\norigin.example.test = 192.0.2.70\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let disabled_general = GeneralSettings::from_profile(&disabled_profile);
+        let disabled_dns = DnsResolver::new(DnsConfig::from_general(
+            &disabled_profile,
+            &disabled_general,
+        ));
+        let disabled_router = Router::from_profile(&disabled_profile, PathBuf::from("."));
+        let disabled = resolve_policy_meta(
+            &disabled_general,
+            &disabled_router,
+            &disabled_dns,
+            &GeoDb::empty(),
+            RequestMeta {
+                host: "origin.example.test".into(),
+                port: 443,
+                protocol: Some("HTTPS".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(disabled.proxy_target, None);
+
+        let enabled_profile = parse_str(
+            "[General]\nuse-local-host-item-for-proxy = true\n\
+             [Host]\norigin.example.test = 192.0.2.70\n\
+             [Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let enabled_general = GeneralSettings::from_profile(&enabled_profile);
+        let enabled_dns =
+            DnsResolver::new(DnsConfig::from_general(&enabled_profile, &enabled_general));
+        let enabled_router = Router::from_profile(&enabled_profile, PathBuf::from("."));
+        let enabled = resolve_policy_meta(
+            &enabled_general,
+            &enabled_router,
+            &enabled_dns,
+            &GeoDb::empty(),
+            RequestMeta {
+                host: "origin.example.test".into(),
+                port: 443,
+                protocol: Some("HTTPS".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(enabled.proxy_target, Some("192.0.2.70".parse().unwrap()));
+    }
+
+    #[test]
+    fn proxy_target_host_preserves_direct_destinations() {
+        let mapped = Some("192.0.2.80".parse().unwrap());
+        assert_eq!(
+            proxy_target_host("origin.example.test", mapped, &Outbound::Direct),
+            "origin.example.test"
+        );
+        assert_eq!(
+            proxy_target_host(
+                "origin.example.test",
+                mapped,
+                &Outbound::Http {
+                    server: "proxy.example.test".into(),
+                    port: 8080,
+                    username: None,
+                    password: None,
+                    tls: false,
+                    sni: None,
+                    skip_cert_verify: false,
+                    server_cert_fingerprint_sha256: None,
+                    alpn: Vec::new(),
+                    client_identity: None,
+                    server_cert_verify_name: None,
+                    always_use_connect: true,
+                    headers: None,
+                },
+            ),
+            "192.0.2.80"
+        );
+    }
 
     struct PartialIo {
         input: Cursor<Vec<u8>>,

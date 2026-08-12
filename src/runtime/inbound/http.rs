@@ -120,6 +120,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 port,
                 route.resolved_addresses,
                 Some(Arc::clone(&ctx.dns)),
+                route.proxy_target,
             ))
             .await
         {
@@ -236,6 +237,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             port,
             route.resolved_addresses,
             Some(Arc::clone(&ctx.dns)),
+            route.proxy_target,
         ))
         .await
     {
@@ -245,9 +247,22 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             info!(%peer, %method, %host, port, id = cid, "HTTP request");
             let mut remote = ActivityStream::remote(dial.stream, ctx.activity.clone());
             let out = match dial.forward {
-                Some(forward) => build_proxy_request_head(
-                    &method, &target, &version, &host, port, &headers, &forward,
-                ),
+                Some(forward) => {
+                    let proxy_target = forward
+                        .proxy_target
+                        .map(|address| absolute_target_with_host(&target, address))
+                        .transpose()?
+                        .unwrap_or_else(|| target.clone());
+                    build_proxy_request_head(
+                        &method,
+                        &proxy_target,
+                        &version,
+                        &host,
+                        port,
+                        &headers,
+                        &forward,
+                    )
+                }
                 None => build_origin_request_head(&method, &path, &version, &host, port, &headers),
             };
             let result: Result<()> = connection
@@ -638,6 +653,13 @@ fn build_proxy_request_head(
     }
     out.push_str("\r\n");
     out
+}
+
+fn absolute_target_with_host(target: &str, address: std::net::IpAddr) -> Result<String> {
+    let mut url = reqwest::Url::parse(target).context("invalid absolute HTTP target")?;
+    url.set_ip_host(address)
+        .map_err(|_| anyhow::anyhow!("cannot replace absolute HTTP target host"))?;
+    Ok(url.to_string())
 }
 
 fn host_header_value(host: &str, port: u16) -> String {
@@ -1710,6 +1732,7 @@ mod tests {
                 "Host: camouflage.example;X-Client: new;X-Padding: <random-string(16)>",
             ))
             .unwrap(),
+            proxy_target: None,
         };
         let head = build_proxy_request_head(
             "GET",
@@ -1733,6 +1756,23 @@ mod tests {
             .unwrap();
         assert_eq!(padding.len(), 16);
         assert!(!head.contains("client-credentials"));
+    }
+
+    #[test]
+    fn absolute_proxy_target_replaces_url_host_only() {
+        assert_eq!(
+            absolute_target_with_host(
+                "http://origin.example:8080/a?b=1",
+                "192.0.2.7".parse().unwrap(),
+            )
+            .unwrap(),
+            "http://192.0.2.7:8080/a?b=1"
+        );
+        assert_eq!(
+            absolute_target_with_host("https://origin.example/a", "2001:db8::7".parse().unwrap(),)
+                .unwrap(),
+            "https://[2001:db8::7]/a"
+        );
     }
 
     #[tokio::test]

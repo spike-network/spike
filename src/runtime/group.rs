@@ -14,6 +14,7 @@ use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -52,6 +53,7 @@ type HttpDialFuture<'a> =
 struct DialContext {
     target_addresses: ResolvedAddresses,
     probe_resolver: Option<Arc<DnsResolver>>,
+    proxy_target: Option<IpAddr>,
 }
 
 impl DialContext {
@@ -59,6 +61,7 @@ impl DialContext {
         Self {
             target_addresses: ResolvedAddresses::Unresolved,
             probe_resolver,
+            proxy_target: None,
         }
     }
 }
@@ -72,6 +75,7 @@ pub(crate) struct HttpForwardMetadata {
     pub username: Option<String>,
     pub password: Option<String>,
     pub headers: Vec<ProxyHeader>,
+    pub proxy_target: Option<IpAddr>,
 }
 
 pub(crate) struct ResolvedUdpLeaf {
@@ -1709,6 +1713,7 @@ impl PolicyEngine {
             target_port,
             ResolvedAddresses::Unresolved,
             None,
+            None,
         )
         .await
     }
@@ -1729,6 +1734,7 @@ impl PolicyEngine {
             target_port,
             ResolvedAddresses::resolved(resolved_ip),
             None,
+            None,
         )
         .await
     }
@@ -1740,6 +1746,7 @@ impl PolicyEngine {
         target_port: u16,
         resolved_addresses: ResolvedAddresses,
         probe_resolver: Option<Arc<DnsResolver>>,
+        proxy_target: Option<IpAddr>,
     ) -> Result<AnyStream> {
         let started = Instant::now();
         let result = self
@@ -1751,6 +1758,7 @@ impl PolicyEngine {
                 DialContext {
                     target_addresses: resolved_addresses,
                     probe_resolver,
+                    proxy_target,
                 },
             )
             .await;
@@ -1774,6 +1782,7 @@ impl PolicyEngine {
             target_port,
             ResolvedAddresses::Unresolved,
             None,
+            None,
         )
         .await
     }
@@ -1785,6 +1794,7 @@ impl PolicyEngine {
         target_port: u16,
         resolved_addresses: ResolvedAddresses,
         probe_resolver: Option<Arc<DnsResolver>>,
+        proxy_target: Option<IpAddr>,
     ) -> Result<HttpDial> {
         let started = Instant::now();
         let result = self
@@ -1796,6 +1806,7 @@ impl PolicyEngine {
                 DialContext {
                     target_addresses: resolved_addresses,
                     probe_resolver,
+                    proxy_target,
                 },
             )
             .await;
@@ -1965,6 +1976,7 @@ impl PolicyEngine {
                     username: username.clone(),
                     password: password.clone(),
                     headers,
+                    proxy_target: dial_context.proxy_target,
                 }),
             });
         }
@@ -2334,6 +2346,10 @@ impl PolicyEngine {
         chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<AnyStream> {
+        let proxy_target = (!matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)))
+            .then(|| dial_context.proxy_target.map(|address| address.to_string()))
+            .flatten();
+        let target_host = proxy_target.as_deref().unwrap_or(target_host);
         if let Some(underlying) = &leaf.underlying {
             let server = match &leaf.outbound {
                 outbound::Outbound::Hysteria2 { server, .. }
@@ -4604,14 +4620,21 @@ async fn probe_policy(
     let (mut stream, forward) = if is_https_url {
         (
             engine
-                .dial_with_resolution(policy, &host, port, resolved_addresses, resolver.clone())
+                .dial_with_resolution(
+                    policy,
+                    &host,
+                    port,
+                    resolved_addresses,
+                    resolver.clone(),
+                    None,
+                )
                 .await
                 .with_context(|| format!("probe policy `{policy}`"))?,
             None,
         )
     } else {
         let dial = engine
-            .dial_http_with_resolution(policy, &host, port, resolved_addresses, resolver)
+            .dial_http_with_resolution(policy, &host, port, resolved_addresses, resolver, None)
             .await
             .with_context(|| format!("probe policy `{policy}`"))?;
         (dial.stream, dial.forward)
@@ -5674,6 +5697,42 @@ Balance = load-balance, A, B
         (port, task)
     }
 
+    async fn start_connect_recorder() -> (
+        u16,
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (authority_tx, authority_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0u8; 1024];
+                let read = client.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "CONNECT client closed before request headers");
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let authority = String::from_utf8(request)
+                .unwrap()
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap()
+                .to_string();
+            let _ = authority_tx.send(authority);
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        (port, authority_rx, task)
+    }
+
     async fn start_http_forward_proxy() -> (u16, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -5796,6 +5855,57 @@ Automatic = {kind}, REJECT, DIRECT
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_target_override_changes_only_the_wire_destination() {
+        let (proxy_port, authority, proxy_task) = start_connect_recorder().await;
+        let engine = engine_from_profile(&format!(
+            "[Proxy]\nTunnel = http, 127.0.0.1, {proxy_port}\n"
+        ));
+
+        let stream = engine
+            .dial_with_resolution(
+                "Tunnel",
+                "origin.example.test",
+                443,
+                ResolvedAddresses::Unresolved,
+                None,
+                Some("192.0.2.44".parse().unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            authority.await.unwrap(),
+            "192.0.2.44:443",
+            "the proxy protocol must receive the mapped IP"
+        );
+        assert_eq!(stream.outbound_route().unwrap().node, "Tunnel");
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_ignores_proxy_target_override() {
+        let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let engine = engine_from_profile("");
+
+        let stream = engine
+            .dial_with_resolution(
+                "DIRECT",
+                "127.0.0.1",
+                port,
+                ResolvedAddresses::Unresolved,
+                None,
+                Some("192.0.2.45".parse().unwrap()),
+            )
+            .await
+            .unwrap();
+        let _accepted = timeout(Duration::from_secs(1), target.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream.outbound_route().unwrap().node, "DIRECT");
     }
 
     #[tokio::test]
@@ -6400,6 +6510,7 @@ Adaptive = smart, Bad, Good, timeout=1
                 "Host: camouflage.example;X-Padding:<random-string(8)>",
             ))
             .unwrap(),
+            proxy_target: None,
         };
         let request = build_probe_request(
             "http://origin.example/generate_204",
@@ -6744,6 +6855,7 @@ Transport = url-test, DIRECT, url=http://localhost:{trap_port}/probe, timeout=0.
                 443,
                 ResolvedAddresses::Unresolved,
                 Some(resolver),
+                None,
             ),
         )
         .await;

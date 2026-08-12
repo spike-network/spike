@@ -1216,6 +1216,7 @@ where
                     destination.port(),
                     route.resolved_addresses,
                     Some(Arc::clone(&dns)),
+                    route.proxy_target,
                 )
                 .await
             {

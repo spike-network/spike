@@ -358,6 +358,9 @@ pub struct GeneralSettings {
     pub wifi_access_http_auth: Option<(String, String)>,
     /// Prefer `/etc/hosts` (or Windows hosts) mappings before system DNS.
     pub read_etc_hosts: bool,
+    /// Replace proxied destination hostnames with a matching local `[Host]`
+    /// IP address. Resolver and alias mappings remain DNS-only.
+    pub use_local_host_item_for_proxy: bool,
     /// When true, keep hop-by-hop headers on absolute-form HTTP forwards.
     pub full_header_mode: bool,
     /// Disable protocol sniffing / force raw TCP for matching hosts (host list).
@@ -414,6 +417,7 @@ impl Default for GeneralSettings {
             wifi_access_socks5_port: None,
             wifi_access_http_auth: None,
             read_etc_hosts: true, // Surge Mac default is true
+            use_local_host_item_for_proxy: false,
             full_header_mode: false,
             always_raw_tcp_hosts: HostList::default(),
             always_raw_tcp_keywords: Vec::new(),
@@ -550,6 +554,11 @@ impl GeneralSettings {
                         s.read_etc_hosts = b;
                     }
                 }
+                "use-local-host-item-for-proxy" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.use_local_host_item_for_proxy = b;
+                    }
+                }
                 "full-header-mode" => {
                     if let Some(b) = parse_bool(v) {
                         s.full_header_mode = b;
@@ -652,7 +661,6 @@ impl GeneralSettings {
                 | "debug-cpu-usage"
                 | "debug-memory-usage"
                 | "ipv6-vif"
-                | "use-local-host-item-for-proxy"
                 | "dns-failed-server"
                 | "icmp-forwarding"
                 | "udp-priority"
@@ -893,6 +901,36 @@ mod tests {
                 .platform_noop_keys
                 .iter()
                 .any(|key| key == "allow-dns-svcb")
+        );
+    }
+
+    #[test]
+    fn local_host_proxy_target_is_active_and_defaults_off() {
+        let default_profile = parse_str(
+            "[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!GeneralSettings::from_profile(&default_profile).use_local_host_item_for_proxy);
+
+        let enabled_profile = parse_str(
+            "[General]\nuse-local-host-item-for-proxy = true\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let settings = GeneralSettings::from_profile(&enabled_profile);
+        assert!(settings.use_local_host_item_for_proxy);
+        assert!(
+            !settings
+                .platform_noop_keys
+                .iter()
+                .any(|key| key == "use-local-host-item-for-proxy")
         );
     }
 

@@ -8,7 +8,7 @@ use crate::runtime::capture::udp_session_table::{
 use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
-use crate::runtime::inbound::{group_for_policy, resolve_policy_meta};
+use crate::runtime::inbound::{group_for_policy, proxy_target_host, resolve_policy_meta};
 use crate::runtime::router::RequestMeta;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::udp_relay::{
@@ -358,6 +358,7 @@ async fn handle_datagram(
         meta,
     )
     .await;
+    let proxy_target = route.proxy_target;
     if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&route.policy) {
         respond_to_rejected_udp(
             &snapshot.general,
@@ -382,12 +383,20 @@ async fn handle_datagram(
         let session = sessions
             .get_mut(&datagram.flow)
             .context("matched TUN UDP session disappeared")?;
+        let wire_host = snapshot
+            .engine
+            .table()
+            .find_leaf(&session.route.identity.leaf_name)
+            .map_or_else(
+                || host.clone(),
+                |leaf| proxy_target_host(&host, proxy_target, &leaf.outbound),
+            );
         session.route.identity.policy = policy_identity_key(&route.policy);
-        session.route.host = host.clone();
+        session.route.host = wire_host.clone();
         session.route.resolved_at = Instant::now();
         return send_session_packet(
             datagram.flow,
-            host,
+            wire_host,
             destination.port(),
             datagram.payload,
             sessions,
@@ -433,6 +442,7 @@ async fn handle_datagram(
         .await?;
         return Ok(());
     }
+    let wire_host = proxy_target_host(&host, proxy_target, &resolved.leaf.outbound);
     let leaf_generation = snapshot
         .engine
         .policy_generation(&resolved.leaf_name)
@@ -452,7 +462,7 @@ async fn handle_datagram(
         },
         root_generation,
         group_choices: resolved.group_choices.clone(),
-        host: host.clone(),
+        host: wire_host.clone(),
         resolved_at: Instant::now(),
     };
 
@@ -531,7 +541,7 @@ async fn handle_datagram(
     }
     send_session_packet(
         datagram.flow,
-        host,
+        wire_host,
         destination.port(),
         datagram.payload,
         sessions,
