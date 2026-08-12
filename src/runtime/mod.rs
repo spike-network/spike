@@ -78,7 +78,7 @@ pub use control::client::{
     ControlReloadChange, ControlReloadClassification, ControlReloadIssue, ControlReloadPreview,
     ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
     ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup, ControlSmartMember,
-    ControlStatus, ControlTrafficMetrics,
+    ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTrafficMetrics,
 };
 pub use control::compat::{
     COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,

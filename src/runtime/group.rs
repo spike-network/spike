@@ -2,6 +2,9 @@
 
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
+use crate::runtime::outbound::tcp_retransmission::{
+    TcpRetransmissionObservation, TcpRetransmissionSource, TcpRetransmissionTelemetry,
+};
 use crate::runtime::outbound::{self, Outbound, ResolvedAddresses};
 use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
 use crate::runtime::stats::{ConnectionLog, RuntimeMetrics};
@@ -120,6 +123,13 @@ struct MemberHealth {
     first_data_delay_ms: Option<f64>,
     /// Smart-group loss/failure EWMA in the 0.0..=1.0 range.
     packet_loss_avg: f64,
+    /// TCP retransmission EWMA sampled from Linux TCP_INFO. Kept separate
+    /// from application failures so unsupported transports never fake loss.
+    tcp_retransmission_avg: Option<f64>,
+    tcp_retransmission_source: TcpRetransmissionSource,
+    tcp_retransmission_samples: u64,
+    tcp_retransmitted_segments: u64,
+    tcp_segments_out: u64,
     /// Smart-group EWMA of connector handshake time.
     handshake_ms: Option<f64>,
     /// Decaying recent-use counter and its update point.
@@ -137,6 +147,11 @@ impl Default for MemberHealth {
             fail_streak: 0,
             first_data_delay_ms: None,
             packet_loss_avg: 0.0,
+            tcp_retransmission_avg: None,
+            tcp_retransmission_source: TcpRetransmissionSource::NotObserved,
+            tcp_retransmission_samples: 0,
+            tcp_retransmitted_segments: 0,
+            tcp_segments_out: 0,
             handshake_ms: None,
             use_score: 0.0,
             use_score_updated_at: None,
@@ -165,12 +180,19 @@ impl MemberHealth {
 
     fn smart_score(&self, priority_adjustment: f64) -> Option<f64> {
         let delay = self.first_data_delay_ms.filter(|delay| *delay >= 1.0)?;
-        let loss_penalty = if self.packet_loss_avg > 0.0 {
-            self.packet_loss_avg * 5_000.0
+        let loss_ratio =
+            (self.packet_loss_avg + self.tcp_retransmission_avg.unwrap_or(0.0)).clamp(0.0, 1.0);
+        let loss_penalty = if loss_ratio > 0.0 {
+            // Surge documents roughly 50 ms per 1% loss: ratio * 5_000 ms.
+            loss_ratio * 5_000.0
         } else {
             0.0
         };
         Some(((delay + loss_penalty) * priority_adjustment).max(1.0))
+    }
+
+    fn score_loss_ratio(&self) -> f64 {
+        (self.packet_loss_avg + self.tcp_retransmission_avg.unwrap_or(0.0)).clamp(0.0, 1.0)
     }
 }
 
@@ -1386,7 +1408,18 @@ impl PolicyEngine {
                     priority_adjustment: round_metric(priority_adjustment),
                     score_ms: health.smart_score(priority_adjustment).map(round_metric),
                     first_data_delay_ms: health.first_data_delay_ms.map(round_metric),
-                    packet_loss_percent: round_metric(health.packet_loss_avg * 100.0),
+                    packet_loss_percent: round_metric(health.score_loss_ratio() * 100.0),
+                    application_failure_percent: round_metric(health.packet_loss_avg * 100.0),
+                    tcp_retransmission_percent: health
+                        .tcp_retransmission_avg
+                        .map(|ratio| round_metric(ratio * 100.0)),
+                    tcp_retransmission_source: health
+                        .tcp_retransmission_source
+                        .as_str()
+                        .to_string(),
+                    tcp_retransmission_samples: health.tcp_retransmission_samples,
+                    tcp_retransmitted_segments: health.tcp_retransmitted_segments,
+                    tcp_segments_out: health.tcp_segments_out,
                     handshake_ms: health.handshake_ms.map(round_metric),
                     last_test_ms: health.rtt_ms,
                     last_site_delay_ms,
@@ -2924,7 +2957,8 @@ impl PolicyEngine {
             tokio::select! {
                 attempt = attempts.join_next(), if !attempts.is_empty() => {
                     let Some(attempt) = attempt else { continue; };
-                    let (member, elapsed, result) = attempt.context("smart connector task failed")?;
+                    let (member, elapsed, result, mut telemetry) =
+                        attempt.context("smart connector task failed")?;
                     match result {
                         Ok(stream) => {
                             attempts.abort_all();
@@ -2945,6 +2979,7 @@ impl PolicyEngine {
                                 &member,
                                 target_host,
                                 "TCP",
+                                telemetry,
                             ));
                         }
                         Err(error) => {
@@ -2954,6 +2989,11 @@ impl PolicyEngine {
                                 &member,
                                 target_host,
                                 "TCP",
+                            ).await;
+                            self.record_smart_tcp_retransmission(
+                                &group.name,
+                                &member,
+                                telemetry.observe(),
                             ).await;
                             last_error = Some(error);
                             if let Some(next) = pending.next() {
@@ -3047,7 +3087,7 @@ impl PolicyEngine {
             tokio::select! {
                 attempt = attempts.join_next(), if !attempts.is_empty() => {
                     let Some(attempt) = attempt else { continue; };
-                    let (member, elapsed, result) =
+                    let (member, elapsed, result, mut telemetry) =
                         attempt.context("smart HTTP connector task failed")?;
                     match result {
                         Ok(mut dial) => {
@@ -3063,6 +3103,7 @@ impl PolicyEngine {
                                 &member,
                                 target_host,
                                 "TCP",
+                                telemetry,
                             );
                             return Ok(dial);
                         }
@@ -3072,6 +3113,11 @@ impl PolicyEngine {
                                 &member,
                                 target_host,
                                 "TCP",
+                            ).await;
+                            self.record_smart_tcp_retransmission(
+                                &group.name,
+                                &member,
+                                telemetry.observe(),
                             ).await;
                             last_error = Some(error);
                             if let Some(next) = pending.next() {
@@ -3226,6 +3272,29 @@ impl PolicyEngine {
         }
     }
 
+    pub(crate) async fn record_smart_tcp_retransmission(
+        &self,
+        group: &str,
+        member: &str,
+        observation: TcpRetransmissionObservation,
+    ) {
+        let mut state = self.state.write().await;
+        let health = state.health.entry(health_key(group, member)).or_default();
+        health.tcp_retransmission_source = observation.source;
+        self.metrics
+            .observe_smart_tcp_retransmission(observation.source, observation.sample);
+        let Some(sample) = observation.sample else {
+            return;
+        };
+        health.tcp_retransmission_avg =
+            Some(ewma(health.tcp_retransmission_avg, sample.ratio, 0.2));
+        health.tcp_retransmission_samples = health.tcp_retransmission_samples.saturating_add(1);
+        health.tcp_retransmitted_segments = health
+            .tcp_retransmitted_segments
+            .saturating_add(sample.retransmitted_segments);
+        health.tcp_segments_out = health.tcp_segments_out.saturating_add(sample.segments_out);
+    }
+
     fn observe_smart_stream(
         self: &Arc<Self>,
         stream: AnyStream,
@@ -3233,6 +3302,7 @@ impl PolicyEngine {
         member: &str,
         target_host: &str,
         protocol: &'static str,
+        telemetry: TcpRetransmissionTelemetry,
     ) -> AnyStream {
         let route = stream.outbound_route().cloned();
         let mut observed = AnyStream::new(SmartObservedStream {
@@ -3246,6 +3316,7 @@ impl PolicyEngine {
             first_write_at: None,
             silent_deadline: None,
             feedback_reported: false,
+            telemetry: Some(telemetry),
         });
         if let Some(route) = route {
             observed.set_outbound_route(route.policy_chain, route.node);
@@ -3794,8 +3865,18 @@ fn finish_outbound_route(
     }
 }
 
-type SmartDialOutcome = (String, Duration, Result<AnyStream>);
-type SmartHttpDialOutcome = (String, Duration, Result<HttpDial>);
+type SmartDialOutcome = (
+    String,
+    Duration,
+    Result<AnyStream>,
+    TcpRetransmissionTelemetry,
+);
+type SmartHttpDialOutcome = (
+    String,
+    Duration,
+    Result<HttpDial>,
+    TcpRetransmissionTelemetry,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_smart_dial(
@@ -3812,14 +3893,17 @@ fn spawn_smart_dial(
     let target_host = target_host.to_string();
     attempts.spawn(async move {
         let started = Instant::now();
-        let result = timeout(
-            attempt_timeout,
-            engine.dial_inner(&member, &target_host, target_port, chain, dial_context),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("smart connector timed out after {attempt_timeout:?}"))
-        .and_then(|result| result);
-        (member, started.elapsed(), result)
+        let (result, telemetry) = outbound::tcp_retransmission::collect(async {
+            timeout(
+                attempt_timeout,
+                engine.dial_inner(&member, &target_host, target_port, chain, dial_context),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("smart connector timed out after {attempt_timeout:?}"))
+            .and_then(|result| result)
+        })
+        .await;
+        (member, started.elapsed(), result, telemetry)
     });
 }
 
@@ -3838,28 +3922,31 @@ fn spawn_smart_http_dial(
     let target_host = target_host.to_string();
     attempts.spawn(async move {
         let started = Instant::now();
-        let result = match engine.table.find_leaf(&member).cloned() {
-            Some(leaf) => timeout(
-                attempt_timeout,
-                engine.dial_http_leaf(
-                    &member,
-                    &leaf,
-                    &target_host,
-                    target_port,
-                    chain,
-                    dial_context,
-                ),
-            )
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("smart HTTP connector timed out after {attempt_timeout:?}")
-            })
-            .and_then(|result| result),
-            None => Err(anyhow::anyhow!(
-                "smart group member `{member}` is not a leaf policy"
-            )),
-        };
-        (member, started.elapsed(), result)
+        let (result, telemetry) = outbound::tcp_retransmission::collect(async {
+            match engine.table.find_leaf(&member).cloned() {
+                Some(leaf) => timeout(
+                    attempt_timeout,
+                    engine.dial_http_leaf(
+                        &member,
+                        &leaf,
+                        &target_host,
+                        target_port,
+                        chain,
+                        dial_context,
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("smart HTTP connector timed out after {attempt_timeout:?}")
+                })
+                .and_then(|result| result),
+                None => Err(anyhow::anyhow!(
+                    "smart group member `{member}` is not a leaf policy"
+                )),
+            }
+        })
+        .await;
+        (member, started.elapsed(), result, telemetry)
     });
 }
 
@@ -3901,9 +3988,16 @@ struct SmartObservedStream {
     first_write_at: Option<Instant>,
     silent_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     feedback_reported: bool,
+    telemetry: Option<TcpRetransmissionTelemetry>,
 }
 
 impl SmartObservedStream {
+    fn take_retransmission_observation(&mut self) -> Option<TcpRetransmissionObservation> {
+        self.telemetry
+            .take()
+            .map(|mut telemetry| telemetry.observe())
+    }
+
     fn report_success(&mut self) {
         if self.feedback_reported {
             return;
@@ -3917,10 +4011,16 @@ impl SmartObservedStream {
         let member = self.member.clone();
         let target_host = self.target_host.clone();
         let protocol = self.protocol;
+        let retransmission = self.take_retransmission_observation();
         tokio::spawn(async move {
             engine
                 .record_smart_first_rx(&group, &member, &target_host, protocol, delay)
                 .await;
+            if let Some(observation) = retransmission {
+                engine
+                    .record_smart_tcp_retransmission(&group, &member, observation)
+                    .await;
+            }
         });
     }
 
@@ -3936,10 +4036,16 @@ impl SmartObservedStream {
         let member = self.member.clone();
         let target_host = self.target_host.clone();
         let protocol = self.protocol;
+        let retransmission = self.take_retransmission_observation();
         tokio::spawn(async move {
             engine
                 .record_smart_failure(&group, &member, &target_host, protocol)
                 .await;
+            if let Some(observation) = retransmission {
+                engine
+                    .record_smart_tcp_retransmission(&group, &member, observation)
+                    .await;
+            }
         });
     }
 }
@@ -5688,6 +5794,18 @@ Balance = load-balance, A, B
     }
 
     #[test]
+    fn smart_score_penalizes_tcp_retransmissions_like_surge() {
+        let health = MemberHealth {
+            first_data_delay_ms: Some(100.0),
+            tcp_retransmission_avg: Some(0.01),
+            tcp_retransmission_source: TcpRetransmissionSource::LinuxTcpInfo,
+            ..Default::default()
+        };
+        assert_eq!(health.smart_score(1.0), Some(150.0));
+        assert_eq!(health.score_loss_ratio(), 0.01);
+    }
+
+    #[test]
     fn smart_order_deduplicates_priority_and_sticky_members() {
         let engine = engine_from_profile(
             r#"
@@ -5964,6 +6082,7 @@ Adaptive = smart, A, B
             "A",
             "silent.example",
             "TCP",
+            TcpRetransmissionTelemetry::unavailable_for_test(),
         );
 
         stream.write_all(b"request").await.unwrap();
@@ -6016,6 +6135,7 @@ Adaptive = smart, A, B
             "A",
             "idle.example",
             "TCP",
+            TcpRetransmissionTelemetry::unavailable_for_test(),
         );
         let read_task = tokio::spawn(async move {
             let mut byte = [0_u8; 1];

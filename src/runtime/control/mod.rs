@@ -308,6 +308,7 @@ impl ControlPlane {
         let runtime_metrics = self.conn_log.runtime_metrics();
         let traffic = runtime_metrics.traffic_snapshot();
         let latency = runtime_metrics.latency_snapshot();
+        let smart_tcp_retransmissions = runtime_metrics.smart_tcp_retransmission_snapshot();
         let dns = snap.dns.metrics().await;
         let (event_sequence, retained_events) = self.events.metrics();
         let group_tests = self.group_tests.metrics();
@@ -336,6 +337,15 @@ impl ControlPlane {
                 outbound_connect: control_latency_histogram(latency.outbound_connect),
                 first_remote_byte: control_latency_histogram(latency.first_remote_byte),
                 group_probe: control_latency_histogram(latency.group_probe),
+            },
+            smart_tcp_retransmissions: crate::runtime::ControlSmartTcpRetransmissionMetrics {
+                samples_total: smart_tcp_retransmissions.samples_total,
+                retransmitted_segments_total: smart_tcp_retransmissions
+                    .retransmitted_segments_total,
+                segments_out_total: smart_tcp_retransmissions.segments_out_total,
+                unsupported_platform_total: smart_tcp_retransmissions.unsupported_platform_total,
+                unsupported_transport_total: smart_tcp_retransmissions.unsupported_transport_total,
+                sampling_errors_total: smart_tcp_retransmissions.sampling_errors_total,
             },
             dns: crate::runtime::ControlDnsMetrics {
                 cache_entries: dns.cache_entries,
@@ -2322,6 +2332,33 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
         metrics.provider_refresh.successes_total,
         metrics.provider_refresh.failures_total,
         metrics.provider_refresh.consecutive_failures,
+    );
+    use std::fmt::Write as _;
+    let retransmissions = &metrics.smart_tcp_retransmissions;
+    let _ = writeln!(
+        output,
+        concat!(
+            "# HELP spike_smart_tcp_retransmission_samples_total Linux TCP_INFO samples used by smart scoring.\n",
+            "# TYPE spike_smart_tcp_retransmission_samples_total counter\n",
+            "spike_smart_tcp_retransmission_samples_total {}\n",
+            "# HELP spike_smart_tcp_retransmitted_segments_total Retransmitted TCP segments observed by smart scoring.\n",
+            "# TYPE spike_smart_tcp_retransmitted_segments_total counter\n",
+            "spike_smart_tcp_retransmitted_segments_total {}\n",
+            "# HELP spike_smart_tcp_segments_out_total Outbound TCP segments covered by smart retransmission samples.\n",
+            "# TYPE spike_smart_tcp_segments_out_total counter\n",
+            "spike_smart_tcp_segments_out_total {}\n",
+            "# HELP spike_smart_tcp_retransmission_unavailable_total Smart connections without a TCP_INFO sample.\n",
+            "# TYPE spike_smart_tcp_retransmission_unavailable_total counter\n",
+            "spike_smart_tcp_retransmission_unavailable_total{{reason=\"unsupported_platform\"}} {}\n",
+            "spike_smart_tcp_retransmission_unavailable_total{{reason=\"unsupported_transport\"}} {}\n",
+            "spike_smart_tcp_retransmission_unavailable_total{{reason=\"sampling_error\"}} {}",
+        ),
+        retransmissions.samples_total,
+        retransmissions.retransmitted_segments_total,
+        retransmissions.segments_out_total,
+        retransmissions.unsupported_platform_total,
+        retransmissions.unsupported_transport_total,
+        retransmissions.sampling_errors_total,
     );
     append_prometheus_histogram(
         &mut output,

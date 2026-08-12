@@ -277,6 +277,16 @@ pub struct ControlLatencyMetrics {
     pub group_probe: ControlLatencyHistogram,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlSmartTcpRetransmissionMetrics {
+    pub samples_total: u64,
+    pub retransmitted_segments_total: u64,
+    pub segments_out_total: u64,
+    pub unsupported_platform_total: u64,
+    pub unsupported_transport_total: u64,
+    pub sampling_errors_total: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlDnsMetrics {
     pub cache_entries: usize,
@@ -310,6 +320,8 @@ pub struct ControlMetrics {
     pub traffic: ControlTrafficMetrics,
     #[serde(default)]
     pub latency: ControlLatencyMetrics,
+    #[serde(default)]
+    pub smart_tcp_retransmissions: ControlSmartTcpRetransmissionMetrics,
     pub dns: ControlDnsMetrics,
     pub events: ControlEventMetrics,
     pub group_tests: ControlGroupTestTaskMetrics,
@@ -442,7 +454,22 @@ pub struct ControlSmartMember {
     pub score_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_data_delay_ms: Option<f64>,
+    /// Combined score loss: application failures plus measured TCP
+    /// retransmissions, capped at 100%.
     pub packet_loss_percent: f64,
+    #[serde(default)]
+    pub application_failure_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_retransmission_percent: Option<f64>,
+    /// `linux-tcp-info`, an explicit unsupported state, or `not-observed`.
+    #[serde(default)]
+    pub tcp_retransmission_source: String,
+    #[serde(default)]
+    pub tcp_retransmission_samples: u64,
+    #[serde(default)]
+    pub tcp_retransmitted_segments: u64,
+    #[serde(default)]
+    pub tcp_segments_out: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handshake_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

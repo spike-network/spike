@@ -21,6 +21,7 @@ pub mod snellv6;
 pub(crate) mod ss;
 pub(crate) mod ssh;
 pub(crate) mod tailscale;
+pub(crate) mod tcp_retransmission;
 pub(crate) mod trojan;
 pub(crate) mod tuic;
 pub(crate) mod vmess;
@@ -197,6 +198,7 @@ async fn connect_candidates(
     })
     .await?;
     let _ = stream.set_nodelay(true);
+    tcp_retransmission::record_stream(&stream);
     Ok(stream)
 }
 

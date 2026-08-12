@@ -81,6 +81,16 @@ pub(crate) struct RuntimeLatencyMetricsSnapshot {
     pub group_probe: LatencyHistogramSnapshot,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SmartTcpRetransmissionMetricsSnapshot {
+    pub samples_total: u64,
+    pub retransmitted_segments_total: u64,
+    pub segments_out_total: u64,
+    pub unsupported_platform_total: u64,
+    pub unsupported_transport_total: u64,
+    pub sampling_errors_total: u64,
+}
+
 /// Process-local, low-cardinality traffic and latency counters shared across
 /// transactional runtime snapshot reloads.
 #[derive(Debug, Default)]
@@ -90,6 +100,12 @@ pub(crate) struct RuntimeMetrics {
     outbound_connect: LatencyHistogram,
     first_remote_byte: LatencyHistogram,
     group_probe: LatencyHistogram,
+    smart_tcp_retransmission_samples: AtomicU64,
+    smart_tcp_retransmitted_segments: AtomicU64,
+    smart_tcp_segments_out: AtomicU64,
+    smart_tcp_unsupported_platform: AtomicU64,
+    smart_tcp_unsupported_transport: AtomicU64,
+    smart_tcp_sampling_errors: AtomicU64,
 }
 
 impl RuntimeMetrics {
@@ -113,6 +129,37 @@ impl RuntimeMetrics {
         self.group_probe.observe(duration);
     }
 
+    pub(crate) fn observe_smart_tcp_retransmission(
+        &self,
+        source: crate::runtime::outbound::tcp_retransmission::TcpRetransmissionSource,
+        sample: Option<crate::runtime::outbound::tcp_retransmission::TcpRetransmissionSample>,
+    ) {
+        use crate::runtime::outbound::tcp_retransmission::TcpRetransmissionSource;
+
+        match source {
+            TcpRetransmissionSource::LinuxTcpInfo => {
+                if let Some(sample) = sample {
+                    saturating_atomic_add(&self.smart_tcp_retransmission_samples, 1);
+                    saturating_atomic_add(
+                        &self.smart_tcp_retransmitted_segments,
+                        sample.retransmitted_segments,
+                    );
+                    saturating_atomic_add(&self.smart_tcp_segments_out, sample.segments_out);
+                }
+            }
+            TcpRetransmissionSource::UnsupportedPlatform => {
+                saturating_atomic_add(&self.smart_tcp_unsupported_platform, 1);
+            }
+            TcpRetransmissionSource::UnsupportedTransport => {
+                saturating_atomic_add(&self.smart_tcp_unsupported_transport, 1);
+            }
+            TcpRetransmissionSource::SamplingError => {
+                saturating_atomic_add(&self.smart_tcp_sampling_errors, 1);
+            }
+            TcpRetransmissionSource::NotObserved => {}
+        }
+    }
+
     pub(crate) fn traffic_snapshot(&self) -> TrafficMetricsSnapshot {
         TrafficMetricsSnapshot {
             upload_bytes_total: self.upload_bytes_total.load(Ordering::Relaxed),
@@ -125,6 +172,25 @@ impl RuntimeMetrics {
             outbound_connect: self.outbound_connect.snapshot(),
             first_remote_byte: self.first_remote_byte.snapshot(),
             group_probe: self.group_probe.snapshot(),
+        }
+    }
+
+    pub(crate) fn smart_tcp_retransmission_snapshot(
+        &self,
+    ) -> SmartTcpRetransmissionMetricsSnapshot {
+        SmartTcpRetransmissionMetricsSnapshot {
+            samples_total: self
+                .smart_tcp_retransmission_samples
+                .load(Ordering::Relaxed),
+            retransmitted_segments_total: self
+                .smart_tcp_retransmitted_segments
+                .load(Ordering::Relaxed),
+            segments_out_total: self.smart_tcp_segments_out.load(Ordering::Relaxed),
+            unsupported_platform_total: self.smart_tcp_unsupported_platform.load(Ordering::Relaxed),
+            unsupported_transport_total: self
+                .smart_tcp_unsupported_transport
+                .load(Ordering::Relaxed),
+            sampling_errors_total: self.smart_tcp_sampling_errors.load(Ordering::Relaxed),
         }
     }
 }
