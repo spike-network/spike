@@ -138,7 +138,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     ),
     registered("hijack-dns", CapabilityStatus::Active),
     registered("always-real-ip", CapabilityStatus::Active),
-    registered("allow-dns-svcb", CapabilityStatus::ParseOnly),
+    registered("allow-dns-svcb", CapabilityStatus::Active),
     registered("use-local-host-item-for-proxy", CapabilityStatus::ParseOnly),
     registered("skip-proxy", CapabilityStatus::Active),
     registered("exclude-simple-hostnames", CapabilityStatus::Active),
@@ -977,6 +977,10 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "excludes matching domains from fake-IP allocation",
         ),
+        "allow-dns-svcb" => classified(
+            CapabilityStatus::Active,
+            "permits SVCB/HTTPS type 65 relay; the default DNS responder returns NOTIMP",
+        ),
         "skip-proxy" | "exclude-simple-hostnames" => classified(
             CapabilityStatus::Active,
             "selects DIRECT before ordered rule matching",
@@ -1040,7 +1044,6 @@ fn general_key_classification(name: &str) -> Classification {
         | "replica"
         | "http-api-tls"
         | "ipv6-vif"
-        | "allow-dns-svcb"
         | "use-local-host-item-for-proxy"
         | "dns-failed-server"
         | "icmp-forwarding"

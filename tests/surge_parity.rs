@@ -31,8 +31,9 @@ fn p0_profile_pins_confirmed_behavior_gaps() {
         general.udp_policy_not_supported_behaviour.as_deref(),
         Some("reject")
     );
+    assert!(!general.allow_dns_svcb);
     assert!(
-        general
+        !general
             .platform_noop_keys
             .iter()
             .any(|key| key == "allow-dns-svcb")

@@ -250,6 +250,11 @@ fn spawn_reference_upstream(
     })
 }
 
+fn assert_dns_rcode(message: &[u8], rcode: u16) {
+    assert_eq!(u16::from_be_bytes([message[2], message[3]]) & 0xf, rcode);
+    assert_eq!(&message[6..12], &[0; 6]);
+}
+
 fn with_edns(mut query: Vec<u8>, payload_size: u16) -> Vec<u8> {
     query[10..12].copy_from_slice(&1u16.to_be_bytes());
     query.push(0);
@@ -426,6 +431,39 @@ fn udp_and_tcp_hijack_relay_non_address_dns_messages() {
     );
 
     upstream_task.join().unwrap();
+    let output = runtime.terminate_and_wait();
+    assert!(
+        output.status.success(),
+        "Spike shutdown failed ({}): stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn udp_and_tcp_hijack_enforce_dns_guards_without_upstream_queries() {
+    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    upstream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let dns_port = reserve_dns_port();
+    let dns_address = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_port));
+    let profile = TempProfile::with_upstream(dns_port, upstream_address);
+    let runtime = RuntimeChild::start(&profile, dns_address);
+
+    let svcb = query_type("service.example.test", 65);
+    assert_dns_rcode(&udp_exchange(dns_address, &svcb), 4);
+    assert_dns_rcode(&tcp_exchange(dns_address, &svcb), 4);
+
+    let canary_a = query_type("use-application-dns.net", 1);
+    assert_dns_rcode(&udp_exchange(dns_address, &canary_a), 3);
+    let canary_txt = query_type("use-application-dns.net", 16);
+    assert_dns_rcode(&tcp_exchange(dns_address, &canary_txt), 3);
+
+    let mut request = [0u8; 512];
+    assert!(upstream.recv_from(&mut request).is_err());
     let output = runtime.terminate_and_wait();
     assert!(
         output.status.success(),

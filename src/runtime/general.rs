@@ -343,6 +343,8 @@ pub struct GeneralSettings {
     pub encrypted_dns_follow_outbound_mode: bool,
     /// Skip TLS certificate verification for DoH/DoT/DoQ.
     pub encrypted_dns_skip_cert_verify: bool,
+    /// Permit SVCB/HTTPS (type 65) answers instead of forcing A/AAAA fallback.
+    pub allow_dns_svcb: bool,
     pub hijack_dns: Option<String>,
     pub bypass_tun: Option<String>,
     pub tun_excluded_routes: Option<String>,
@@ -388,6 +390,7 @@ impl Default for GeneralSettings {
             encrypted_dns_server: None,
             encrypted_dns_follow_outbound_mode: false,
             encrypted_dns_skip_cert_verify: false,
+            allow_dns_svcb: false,
             hijack_dns: None,
             bypass_tun: None,
             tun_excluded_routes: None,
@@ -562,6 +565,11 @@ impl GeneralSettings {
                         s.encrypted_dns_skip_cert_verify = b;
                     }
                 }
+                "allow-dns-svcb" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.allow_dns_svcb = b;
+                    }
+                }
                 "hijack-dns" => {
                     s.hijack_dns = Some(v.to_string());
                 }
@@ -597,7 +605,6 @@ impl GeneralSettings {
                 | "debug-cpu-usage"
                 | "debug-memory-usage"
                 | "ipv6-vif"
-                | "allow-dns-svcb"
                 | "use-local-host-item-for-proxy"
                 | "dns-failed-server"
                 | "icmp-forwarding"
@@ -813,6 +820,36 @@ mod tests {
         .unwrap();
         let g = GeneralSettings::from_profile(&p);
         assert_eq!(g.loglevel, LogLevel::Info);
+    }
+
+    #[test]
+    fn allow_dns_svcb_is_false_by_default_and_parses_boolean() {
+        let default_profile = parse_str(
+            "[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!GeneralSettings::from_profile(&default_profile).allow_dns_svcb);
+
+        let enabled_profile = parse_str(
+            "[General]\nallow-dns-svcb = true\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let settings = GeneralSettings::from_profile(&enabled_profile);
+        assert!(settings.allow_dns_svcb);
+        assert!(
+            !settings
+                .platform_noop_keys
+                .iter()
+                .any(|key| key == "allow-dns-svcb")
+        );
     }
 
     #[test]

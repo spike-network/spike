@@ -104,6 +104,7 @@ pub struct DnsConfig {
     /// configured endpoint was invalid and therefore could not be parsed.
     pub encrypted_configured: bool,
     pub skip_cert_verify: bool,
+    pub allow_svcb: bool,
     /// When true, encrypted DNS endpoint connections follow rules and policy selection.
     pub follow_outbound: bool,
     pub read_etc_hosts: bool,
@@ -128,6 +129,7 @@ impl Default for DnsConfig {
             encrypted: Vec::new(),
             encrypted_configured: false,
             skip_cert_verify: false,
+            allow_svcb: false,
             follow_outbound: false,
             read_etc_hosts: true,
             ipv6: false,
@@ -162,6 +164,7 @@ impl DnsConfig {
             read_etc_hosts: general.read_etc_hosts,
             ipv6: general.ipv6,
             skip_cert_verify: general.encrypted_dns_skip_cert_verify,
+            allow_svcb: general.allow_dns_svcb,
             follow_outbound: general.encrypted_dns_follow_outbound_mode,
             always_real_ip: general.always_real_ip.clone(),
             servers,
@@ -3384,6 +3387,12 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Vec<u8>> {
     if question.qclass != 1 {
         bail!("unsupported DNS question class {}", question.qclass);
     }
+    if normalize_name(&question.name) == "use-application-dns.net" {
+        return dns_error_response(req, &question, 3);
+    }
+    if question.qtype == 65 && !resolver.cfg.allow_svcb {
+        return dns_error_response(req, &question, 4);
+    }
     if !matches!(question.qtype, 1 | 28) {
         return match resolver.relay_message(req, &question.name).await {
             Ok(response) => Ok(response),
@@ -6193,6 +6202,76 @@ mod tests {
         let response = answer_query(&resolver, &query).await.unwrap();
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
         assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 2);
+    }
+
+    #[tokio::test]
+    async fn dns_guards_block_svcb_and_application_dns_canary_without_upstream() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            tokio::time::timeout(Duration::from_millis(250), upstream.recv_from(&mut query)).await
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![upstream_address],
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        });
+
+        let svcb = build_query("service.example.test", 65).unwrap();
+        let svcb_response = answer_query(&resolver, &svcb).await.unwrap();
+        assert_eq!(
+            u16::from_be_bytes([svcb_response[2], svcb_response[3]]) & 0xf,
+            4
+        );
+        assert_eq!(&svcb_response[6..12], &[0; 6]);
+
+        for qtype in [1, 28, 65] {
+            let canary = build_query("USE-APPLICATION-DNS.NET.", qtype).unwrap();
+            let canary_response = answer_query(&resolver, &canary).await.unwrap();
+            assert_eq!(
+                u16::from_be_bytes([canary_response[2], canary_response[3]]) & 0xf,
+                3
+            );
+            assert_eq!(&canary_response[6..12], &[0; 6]);
+        }
+        assert!(upstream_task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn allow_dns_svcb_relays_type_65_response() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+            let query = &query[..length];
+            let mut response = empty_response(query);
+            response[6..8].copy_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&[
+                0xc0, 0x0c, // question-name pointer
+                0x00, 0x41, // HTTPS / type 65
+                0x00, 0x01, // IN
+                0x00, 0x00, 0x00, 0x3c, // 60s TTL
+                0x00, 0x03, // priority + root target
+                0x00, 0x01, 0x00,
+            ]);
+            upstream.send_to(&response, peer).await.unwrap();
+            response
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![upstream_address],
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            allow_svcb: true,
+            ..Default::default()
+        });
+
+        let query = build_query("service.example.test", 65).unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap();
+        assert_eq!(response, server.await.unwrap());
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);
     }
 
     #[test]
