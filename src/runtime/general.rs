@@ -286,6 +286,40 @@ impl ControllerAccess {
     }
 }
 
+/// Surge-compatible fallback for a selected policy that cannot relay UDP.
+///
+/// Surge Mac 6.0 changed the default to `REJECT` so an unsupported proxy does
+/// not unexpectedly disclose the destination through a direct socket.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum UdpPolicyNotSupportedBehaviour {
+    Direct,
+    #[default]
+    Reject,
+}
+
+impl UdpPolicyNotSupportedBehaviour {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "direct" => Some(Self::Direct),
+            "reject" => Some(Self::Reject),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "DIRECT",
+            Self::Reject => "REJECT",
+        }
+    }
+}
+
+impl std::fmt::Display for UdpPolicyNotSupportedBehaviour {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// Runtime view of `[General]`.
 #[derive(Debug, Clone)]
 pub struct GeneralSettings {
@@ -333,7 +367,8 @@ pub struct GeneralSettings {
     pub force_http_engine_hosts: HostList,
     // --- Parsed for future data-plane work; see docs/notes/018-general-decisions.md ---
     pub block_quic: Option<String>,
-    pub udp_policy_not_supported_behaviour: Option<String>,
+    /// Fallback when a resolved proxy leaf cannot carry UDP.
+    pub udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour,
     pub proxy_test_udp: Option<String>,
     pub geoip_maxmind_url: Option<String>,
     pub disable_geoip_db_auto_update: bool,
@@ -381,7 +416,7 @@ impl Default for GeneralSettings {
             always_raw_tcp_keywords: Vec::new(),
             force_http_engine_hosts: HostList::default(),
             block_quic: None,
-            udp_policy_not_supported_behaviour: None,
+            udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour::default(),
             proxy_test_udp: None,
             geoip_maxmind_url: None,
             disable_geoip_db_auto_update: false,
@@ -533,7 +568,15 @@ impl GeneralSettings {
                     s.block_quic = Some(v.to_string());
                 }
                 "udp-policy-not-supported-behaviour" => {
-                    s.udp_policy_not_supported_behaviour = Some(v.to_string());
+                    if let Some(behaviour) = UdpPolicyNotSupportedBehaviour::parse(v) {
+                        s.udp_policy_not_supported_behaviour = behaviour;
+                    } else {
+                        warn!(
+                            value = %v,
+                            fallback = %UdpPolicyNotSupportedBehaviour::default(),
+                            "unknown udp-policy-not-supported-behaviour; using safe default"
+                        );
+                    }
                 }
                 "proxy-test-udp" => {
                     s.proxy_test_udp = Some(v.to_string());
@@ -640,9 +683,6 @@ impl GeneralSettings {
         let mut deferred = Vec::new();
         if self.block_quic.is_some() {
             deferred.push("block-quic");
-        }
-        if self.udp_policy_not_supported_behaviour.is_some() {
-            deferred.push("udp-policy-not-supported-behaviour");
         }
         if self.proxy_test_udp.is_some() {
             deferred.push("proxy-test-udp");
@@ -849,6 +889,35 @@ mod tests {
                 .platform_noop_keys
                 .iter()
                 .any(|key| key == "allow-dns-svcb")
+        );
+    }
+
+    #[test]
+    fn unsupported_udp_defaults_to_reject_and_parses_case_insensitively() {
+        let default_profile = parse_str(
+            "[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            GeneralSettings::from_profile(&default_profile).udp_policy_not_supported_behaviour,
+            UdpPolicyNotSupportedBehaviour::Reject
+        );
+
+        let direct_profile = parse_str(
+            "[General]\nudp-policy-not-supported-behaviour = DiReCt\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            GeneralSettings::from_profile(&direct_profile).udp_policy_not_supported_behaviour,
+            UdpPolicyNotSupportedBehaviour::Direct
         );
     }
 

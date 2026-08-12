@@ -519,12 +519,16 @@ async fn establish_session(
     let resolved = if let Some(choices) = previous_choices {
         snapshot
             .engine
-            .revalidate_udp_leaf(&route.policy, &host, &choices)
+            .revalidate_datagram_leaf(&route.policy, &host, &choices)
             .await?
     } else {
         snapshot
             .engine
-            .resolve_udp_leaf_with_resolver(&route.policy, &host, Some(Arc::clone(&snapshot.dns)))
+            .resolve_datagram_leaf_with_resolver(
+                &route.policy,
+                &host,
+                Some(Arc::clone(&snapshot.dns)),
+            )
             .await?
     };
     let leaf_generation = snapshot

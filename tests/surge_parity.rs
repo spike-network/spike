@@ -6,7 +6,9 @@
 use spike_core::profile::{
     BUILTIN_REJECT_POLICIES, ParseOptions, ValidateOptions, collect_rules, parse_file, validate,
 };
-use spike_core::runtime::{GeneralSettings, GroupKind, PolicyTable};
+use spike_core::runtime::{
+    GeneralSettings, GroupKind, PolicyTable, UdpPolicyNotSupportedBehaviour,
+};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,8 +30,8 @@ fn p0_profile_pins_confirmed_behavior_gaps() {
 
     let general = GeneralSettings::from_profile(&profile);
     assert_eq!(
-        general.udp_policy_not_supported_behaviour.as_deref(),
-        Some("reject")
+        general.udp_policy_not_supported_behaviour,
+        UdpPolicyNotSupportedBehaviour::Reject
     );
     assert!(!general.allow_dns_svcb);
     assert!(

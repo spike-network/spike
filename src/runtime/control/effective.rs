@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
 
-pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 3;
+pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 4;
 const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone)]
@@ -194,6 +194,7 @@ pub struct EffectiveRuntime {
     pub max_control_connections: usize,
     pub tcp_idle_timeout_ms: u64,
     pub udp_session_idle_timeout_ms: u64,
+    pub udp_policy_not_supported_behaviour: String,
     pub shutdown_deadline_ms: u64,
     pub dial_timeout_ms: u64,
     pub proxy_restricted_to_lan: bool,
@@ -680,6 +681,10 @@ fn effective_runtime(general: &GeneralSettings, limits: &RuntimeLimits) -> Effec
         max_control_connections: limits.max_control_connections,
         tcp_idle_timeout_ms: duration_ms(limits.tcp_idle_timeout),
         udp_session_idle_timeout_ms: duration_ms(limits.udp_session_idle_timeout),
+        udp_policy_not_supported_behaviour: general
+            .udp_policy_not_supported_behaviour
+            .as_str()
+            .into(),
         shutdown_deadline_ms: duration_ms(limits.shutdown_deadline),
         dial_timeout_ms: duration_ms(dial.timeout),
         proxy_restricted_to_lan: general.proxy_restricted_to_lan,

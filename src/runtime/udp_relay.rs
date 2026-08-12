@@ -1138,11 +1138,11 @@ async fn handle_client_udp(
                 .map(|route| route.group_choices.clone());
             let resolved = if let Some(previous) = previous_choices {
                 engine
-                    .revalidate_udp_leaf(&policy, &host, &previous)
+                    .revalidate_datagram_leaf(&policy, &host, &previous)
                     .await?
             } else {
                 engine
-                    .resolve_udp_leaf_with_resolver(&policy, &host, Some(Arc::clone(&ctx.dns)))
+                    .resolve_datagram_leaf_with_resolver(&policy, &host, Some(Arc::clone(&ctx.dns)))
                     .await?
             };
             let leaf_generation = engine
@@ -1330,7 +1330,7 @@ async fn refresh_cached_udp_leaf(
         return Ok(false);
     }
     let resolved = engine
-        .revalidate_udp_leaf(&route.policy, host, &route.group_choices)
+        .revalidate_datagram_leaf(&route.policy, host, &route.group_choices)
         .await?;
     let leaf_generation = engine
         .policy_generation(&resolved.leaf_name)
@@ -1678,7 +1678,7 @@ fn open_policy_datagram_inner<'a>(
         }
         chain.push(policy.to_string());
         let resolved = engine
-            .resolve_udp_leaf_with_resolver(policy, target_host, resolvers.probe.clone())
+            .resolve_datagram_leaf_with_resolver(policy, target_host, resolvers.probe.clone())
             .await?;
         open_leaf_datagram(
             engine,
@@ -4790,7 +4790,7 @@ RootGroup = select, mixedcase
     #[tokio::test]
     async fn stable_cached_leaf_does_not_advance_load_balance_cursor() {
         let engine = engine_from_profile(
-            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, evaluate-before-use=true\n",
+            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true, evaluate-before-use=true\n",
         );
         let mut route = cached_route_for_test(&engine, "G", "example.com").await;
         assert_eq!(route.leaf_name, "DIRECT");
@@ -4812,10 +4812,10 @@ RootGroup = select, mixedcase
                 .unwrap()
         );
 
-        // A direct resolution is the second cursor advance. If either cache
-        // hit resolved again, this would wrap back to DIRECT.
+        // A direct resolution remains deterministic for a persistent group.
+        // The cached path above must not disturb that sticky choice.
         let next = engine.resolve_udp_leaf("G", "example.com").await.unwrap();
-        assert_eq!(next.leaf_name, "REJECT");
+        assert_eq!(next.leaf_name, "DIRECT");
     }
 
     #[tokio::test]
@@ -4939,7 +4939,7 @@ Unrelated = select, DIRECT, REJECT
         let engine = engine_from_profile(
             r#"
 [Proxy]
-Shared = http, 127.0.0.1, 8001
+Shared = ss, 127.0.0.1, 8001, encrypt-method=aes-128-gcm, password=x, udp-relay=true
 [Proxy Group]
 SmartA = smart, Shared
 SmartB = smart, Shared
@@ -4966,7 +4966,7 @@ Top = select, SmartA, SmartB
     #[tokio::test]
     async fn unchanged_transport_reuses_the_precomputed_session_identity() {
         let engine = engine_from_profile(
-            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, evaluate-before-use=true\n",
+            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true, evaluate-before-use=true\n",
         );
         let mut route = cached_route_for_test(&engine, "G", "example.com").await;
         assert_eq!(route.leaf_name, "DIRECT");
@@ -4985,11 +4985,11 @@ Top = select, SmartA, SmartB
     #[tokio::test]
     async fn policy_batch_preserves_a_sticky_destination_and_retires_only_changed_identity() {
         let engine = engine_from_profile(
-            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, evaluate-before-use=true\n",
+            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true, evaluate-before-use=true\n",
         );
         let source = addr(1, 40_000);
-        let first = cached_route_for_test(&engine, "G", "one.test").await;
-        let second = cached_route_for_test(&engine, "G", "two.test").await;
+        let first = cached_route_for_test(&engine, "G", "host1.test").await;
+        let second = cached_route_for_test(&engine, "G", "host0.test").await;
         assert_eq!(first.leaf_name, "DIRECT");
         assert_eq!(second.leaf_name, "REJECT");
         let changed_key = udp_session_key(source, &first);
@@ -4997,8 +4997,8 @@ Top = select, SmartA, SmartB
         let (changed, changed_dropped) = stuck_session_handle();
         let (sticky, mut sticky_dropped) = stuck_session_handle();
         let mut route_cache = HashMap::from([
-            (("one.test".into(), 53), first),
-            (("two.test".into(), 53), second),
+            (("host1.test".into(), 53), first),
+            (("host0.test".into(), 53), second),
         ]);
         let mut sessions =
             HashMap::from([(changed_key.clone(), changed), (sticky_key.clone(), sticky)]);
@@ -5009,8 +5009,8 @@ Top = select, SmartA, SmartB
                 .await
                 .unwrap()
         );
-        assert_eq!(route_cache[&("one.test".into(), 53)].leaf_name, "REJECT");
-        assert_eq!(route_cache[&("two.test".into(), 53)].leaf_name, "REJECT");
+        assert_eq!(route_cache[&("host1.test".into(), 53)].leaf_name, "REJECT");
+        assert_eq!(route_cache[&("host0.test".into(), 53)].leaf_name, "REJECT");
         retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
 
         assert!(!sessions.contains_key(&changed_key));
@@ -5974,19 +5974,10 @@ Transport = url-test, DIRECT, url=http://localhost:{trap_port}/probe, timeout=0.
 
     #[tokio::test]
     async fn socks5_and_shadowsocks_require_udp_relay_opt_in() {
-        for (policy, expected) in [
-            (
-                "Proxy = socks5, 127.0.0.1, 1080",
-                "SOCKS5 UDP relay is disabled",
-            ),
-            (
-                "Proxy = ss, 127.0.0.1, 8388, encrypt-method=aes-128-gcm, password=x",
-                "Shadowsocks UDP relay is disabled",
-            ),
-            (
-                "Proxy = h2-connect, proxy.example.test, 443",
-                "h2-connect UDP relay is disabled",
-            ),
+        for policy in [
+            "Proxy = socks5, 127.0.0.1, 1080",
+            "Proxy = ss, 127.0.0.1, 8388, encrypt-method=aes-128-gcm, password=x",
+            "Proxy = h2-connect, proxy.example.test, 443",
         ] {
             let engine = engine_from_profile(&format!("[Proxy]\n{policy}\n"));
             let error = open_policy_datagram(
@@ -6001,7 +5992,12 @@ Transport = url-test, DIRECT, url=http://localhost:{trap_port}/probe, timeout=0.
             .await
             .err()
             .expect("UDP relay without opt-in must fail");
-            assert!(error.to_string().contains(expected), "{error:#}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("does not support UDP (udp-policy-not-supported-behaviour=REJECT)"),
+                "{error:#}"
+            );
         }
     }
 

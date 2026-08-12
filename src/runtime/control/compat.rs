@@ -165,7 +165,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("disable-geoip-db-auto-update", CapabilityStatus::Active),
     registered(
         "udp-policy-not-supported-behaviour",
-        CapabilityStatus::ParseOnly,
+        CapabilityStatus::Active,
     ),
     registered("udp-priority", CapabilityStatus::ParseOnly),
     registered("block-quic", CapabilityStatus::ParseOnly),
@@ -1038,8 +1038,11 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Partial,
             "applies to opt-in IPv4 policy routes under --tun-auto-route and to manual/managed TPROXY nftables plans, both with effective-UID loop exclusion",
         ),
+        "udp-policy-not-supported-behaviour" => classified(
+            CapabilityStatus::Active,
+            "uses REJECT (the safe default) or DIRECT when SOCKS5, TUN, TPROXY, DNS follow-outbound, or a recursive datagram chain resolves to a policy without UDP relay",
+        ),
         "block-quic"
-        | "udp-policy-not-supported-behaviour"
         | "proxy-test-udp"
         | "replica"
         | "http-api-tls"
@@ -2270,7 +2273,13 @@ enabled = true
             CapabilityStatus::ParseOnly,
         );
 
-        for modifier in ["pre-matching", "force-remote-dns", "extended-routing"] {
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::RuleModifier,
+            "pre-matching",
+            CapabilityStatus::Active,
+        );
+        for modifier in ["force-remote-dns", "extended-routing"] {
             assert_finding_status(
                 &findings,
                 CapabilityCategory::RuleModifier,
@@ -2506,15 +2515,20 @@ enabled = true
                 CapabilityStatus::ParseOnly,
             );
         }
-        for parameter in ["url", "timeout"] {
-            assert_subject_finding_status(
-                &findings,
-                CapabilityCategory::GroupParameter,
-                parameter,
-                "Manual",
-                CapabilityStatus::Active,
-            );
-        }
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "url",
+            "Manual",
+            CapabilityStatus::ParseOnly,
+        );
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::GroupParameter,
+            "timeout",
+            "Manual",
+            CapabilityStatus::Active,
+        );
         for parameter in ["interval", "evaluate-before-use"] {
             assert_subject_finding_status(
                 &findings,

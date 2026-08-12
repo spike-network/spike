@@ -100,7 +100,9 @@ pub use control::socket::{
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use engine::{LogFormat, RunOptions, run};
-pub use general::{ControllerAccess, GeneralSettings, LogLevel, SkipPattern};
+pub use general::{
+    ControllerAccess, GeneralSettings, LogLevel, SkipPattern, UdpPolicyNotSupportedBehaviour,
+};
 pub use group::PolicyEngine;
 pub use limits::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,

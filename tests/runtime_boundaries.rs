@@ -181,7 +181,7 @@ async fn assert_socks_in_port_rejected(listener_port: u16, upstream_port: u16) {
         .unwrap()
         .unwrap();
     assert_eq!(
-        response[1], 0x05,
+        response[1], 0x02,
         "listener {listener_port} did not match IN-PORT"
     );
 }

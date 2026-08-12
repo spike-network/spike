@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "profile": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
   "directories": {
     "cache": "/var/cache/spike",
@@ -257,6 +257,7 @@
     "max_control_connections": 64,
     "tcp_idle_timeout_ms": 300000,
     "udp_session_idle_timeout_ms": 120000,
+    "udp_policy_not_supported_behaviour": "REJECT",
     "shutdown_deadline_ms": 10000,
     "dial_timeout_ms": 10000,
     "proxy_restricted_to_lan": false,

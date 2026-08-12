@@ -62,7 +62,7 @@ fn strict_compat_allows_active_and_partial_capabilities() {
 }
 
 #[test]
-fn strict_compat_rejects_parse_only_proxy_parameters_and_rule_modifiers() {
+fn strict_compat_rejects_remaining_parse_only_parameters_and_modifiers() {
     let output = check("compat-parameters.conf", &["--compat-strict"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(
@@ -74,7 +74,7 @@ fn strict_compat_rejects_parse_only_proxy_parameters_and_rule_modifiers() {
     );
     assert!(
         stderr(&output).contains(
-            "compat error: rule modifier `pre-matching` (IP-CIDR): modifier is parsed but not consumed"
+            "compat error: rule modifier `force-remote-dns` (IP-CIDR): modifier is parsed but not consumed"
         ),
         "{}",
         stderr(&output)

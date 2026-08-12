@@ -148,6 +148,8 @@ pub struct PolicyTable {
     /// From `[General] proxy-test-url` / `internet-test-url`.
     pub proxy_test_url: String,
     pub test_timeout: Duration,
+    pub(crate) udp_policy_not_supported_behaviour:
+        crate::runtime::general::UdpPolicyNotSupportedBehaviour,
     keystore: KeystoreStore,
 }
 
@@ -441,6 +443,7 @@ impl PolicyTable {
         let general = crate::runtime::general::GeneralSettings::from_profile(profile);
         let proxy_test_url = general.effective_proxy_test_url().to_string();
         let test_timeout = general.test_timeout;
+        let udp_policy_not_supported_behaviour = general.udp_policy_not_supported_behaviour;
 
         let mut table = Self {
             leaves,
@@ -448,6 +451,7 @@ impl PolicyTable {
             group_order,
             proxy_test_url,
             test_timeout,
+            udp_policy_not_supported_behaviour,
             keystore,
         };
         table.validate_compiled_policy_names()?;

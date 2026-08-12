@@ -1,6 +1,7 @@
 //! Proxy group runtime: select / url-test / fallback / load-balance.
 
 use crate::runtime::dns::DnsResolver;
+use crate::runtime::general::UdpPolicyNotSupportedBehaviour;
 use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
 use crate::runtime::outbound::tcp_retransmission::{
     TcpRetransmissionObservation, TcpRetransmissionSource, TcpRetransmissionTelemetry,
@@ -708,6 +709,7 @@ pub struct PolicyEngine {
     group_dependents: HashMap<String, Vec<String>>,
     underlying_dependents: HashMap<String, Vec<String>>,
     dial_opts: outbound::DialOptions,
+    udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour,
     directories: crate::runtime::RuntimeDirectories,
     metrics: Arc<RuntimeMetrics>,
     /// Optional live connection table for Surge-style mismatch kills on select.
@@ -742,6 +744,7 @@ impl PolicyEngine {
         metrics: Arc<RuntimeMetrics>,
         directories: crate::runtime::RuntimeDirectories,
     ) -> Arc<Self> {
+        let udp_policy_not_supported_behaviour = table.udp_policy_not_supported_behaviour;
         let PolicyGenerationIndex {
             generations: policy_generations,
             group_dependents,
@@ -757,6 +760,7 @@ impl PolicyEngine {
             group_dependents,
             underlying_dependents,
             dial_opts,
+            udp_policy_not_supported_behaviour,
             directories,
             metrics,
             connection_log: StdMutex::new(None),
@@ -2014,6 +2018,16 @@ impl PolicyEngine {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn resolve_datagram_leaf(
+        self: &Arc<Self>,
+        policy: &str,
+        target_host: &str,
+    ) -> Result<ResolvedUdpLeaf> {
+        self.resolve_datagram_leaf_with_resolver(policy, target_host, None)
+            .await
+    }
+
     pub(crate) async fn resolve_udp_leaf_with_resolver(
         self: &Arc<Self>,
         policy: &str,
@@ -2022,6 +2036,20 @@ impl PolicyEngine {
     ) -> Result<ResolvedUdpLeaf> {
         self.resolve_udp_leaf_inner(policy, target_host, 0, resolver)
             .await
+    }
+
+    /// Resolve the configured policy and enforce Surge's global fallback for
+    /// a concrete leaf that cannot relay UDP.
+    pub(crate) async fn resolve_datagram_leaf_with_resolver(
+        self: &Arc<Self>,
+        policy: &str,
+        target_host: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<ResolvedUdpLeaf> {
+        let resolved = self
+            .resolve_udp_leaf_with_resolver(policy, target_host, resolver)
+            .await?;
+        self.enforce_udp_capability(policy, resolved)
     }
 
     /// Re-resolve an existing UDP route without mutating load-balance or Smart
@@ -2085,6 +2113,55 @@ impl PolicyEngine {
                 manual,
             });
             current = member;
+        }
+    }
+
+    /// Revalidate a sticky UDP group choice and apply the same unsupported
+    /// policy behavior used during initial session establishment.
+    pub(crate) async fn revalidate_datagram_leaf(
+        &self,
+        policy: &str,
+        target_host: &str,
+        previous: &[UdpGroupChoice],
+    ) -> Result<ResolvedUdpLeaf> {
+        let resolved = self
+            .revalidate_udp_leaf(policy, target_host, previous)
+            .await?;
+        self.enforce_udp_capability(policy, resolved)
+    }
+
+    fn enforce_udp_capability(
+        &self,
+        policy: &str,
+        mut resolved: ResolvedUdpLeaf,
+    ) -> Result<ResolvedUdpLeaf> {
+        if resolved.leaf.outbound.is_reject() || resolved.leaf.outbound.udp_capable() {
+            return Ok(resolved);
+        }
+
+        let selected_policy = resolved.leaf_name.clone();
+        match self.udp_policy_not_supported_behaviour {
+            UdpPolicyNotSupportedBehaviour::Direct => {
+                let direct = self
+                    .table
+                    .find_leaf("DIRECT")
+                    .context("built-in DIRECT policy is unavailable")?;
+                warn!(
+                    root_policy = %policy,
+                    %selected_policy,
+                    behaviour = %self.udp_policy_not_supported_behaviour,
+                    "selected policy does not support UDP; falling back to DIRECT"
+                );
+                resolved.leaf_name = "DIRECT".into();
+                resolved.leaf = direct.clone();
+                // The selected smart member did not carry the resulting
+                // traffic, so direct fallback must not affect its telemetry.
+                resolved.smart_group = None;
+                Ok(resolved)
+            }
+            UdpPolicyNotSupportedBehaviour::Reject => bail!(
+                "UDP policy `{policy}` resolved to `{selected_policy}`, which does not support UDP (udp-policy-not-supported-behaviour=REJECT)"
+            ),
         }
     }
 
@@ -7273,6 +7350,68 @@ Adaptive = smart, A, B
                 .get("Adaptive")
                 .map(|cursor| cursor.load(Ordering::Relaxed)),
             smart_cursor
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_udp_rejects_by_default_through_nested_groups() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+StreamOnly = http, proxy.example.test, 8080
+[Proxy Group]
+Inner = select, StreamOnly
+Outer = select, Inner
+"#,
+        );
+
+        let error = match engine
+            .resolve_datagram_leaf("Outer", "origin.example.test")
+            .await
+        {
+            Ok(_) => panic!("stream-only nested policy unexpectedly accepted UDP"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "UDP policy `Outer` resolved to `StreamOnly`, which does not support UDP (udp-policy-not-supported-behaviour=REJECT)"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_udp_can_fall_back_to_direct_through_nested_groups() {
+        let engine = engine_from_profile(
+            r#"
+[General]
+udp-policy-not-supported-behaviour = DIRECT
+[Proxy]
+StreamOnly = http, proxy.example.test, 8080
+[Proxy Group]
+Inner = select, StreamOnly
+Outer = select, Inner
+"#,
+        );
+
+        let resolved = engine
+            .resolve_datagram_leaf("Outer", "origin.example.test")
+            .await
+            .unwrap();
+        assert_eq!(resolved.leaf_name, "DIRECT");
+        assert!(matches!(resolved.leaf.outbound, Outbound::Direct));
+        assert_eq!(
+            resolved.group_choices,
+            [
+                UdpGroupChoice {
+                    group: "Outer".into(),
+                    member: "Inner".into(),
+                    manual: false,
+                },
+                UdpGroupChoice {
+                    group: "Inner".into(),
+                    member: "StreamOnly".into(),
+                    manual: false,
+                },
+            ]
         );
     }
 

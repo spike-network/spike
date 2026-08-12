@@ -400,12 +400,16 @@ async fn handle_datagram(
     let resolved = if let Some(previous) = previous_choices {
         snapshot
             .engine
-            .revalidate_udp_leaf(&route.policy, &host, &previous)
+            .revalidate_datagram_leaf(&route.policy, &host, &previous)
             .await?
     } else {
         snapshot
             .engine
-            .resolve_udp_leaf_with_resolver(&route.policy, &host, Some(Arc::clone(&snapshot.dns)))
+            .resolve_datagram_leaf_with_resolver(
+                &route.policy,
+                &host,
+                Some(Arc::clone(&snapshot.dns)),
+            )
             .await?
     };
     let leaf_generation = snapshot
