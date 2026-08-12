@@ -410,9 +410,6 @@ struct GroupRuntimeState {
     url_test_winner: HashMap<String, String>,
     /// load-balance sticky host -> member
     sticky: HashMap<String, String>,
-    /// load-balance non-persistent round-robin cursor per group; atomic so
-    /// dials advance it under the shared read lock.
-    round_robin: HashMap<String, AtomicU64>,
     /// Smart-group per-(group, protocol, hostname) affinity and feedback.
     smart_sites: HashMap<String, SmartSiteRecord>,
     /// Smart destination keys ordered by feedback time for bounded eviction.
@@ -1305,15 +1302,7 @@ impl PolicyEngine {
                     let index = fnv_hash(target_host) as usize % pool.len();
                     return Ok((pool[index].clone(), "host_hash_preview"));
                 }
-                let cursor = state
-                    .round_robin
-                    .get(&group.name)
-                    .map(|cursor| cursor.load(Ordering::Relaxed))
-                    .unwrap_or(0);
-                Ok((
-                    pool[cursor as usize % pool.len()].clone(),
-                    "round_robin_preview",
-                ))
+                Ok((pool[0].clone(), "random_candidate_preview"))
             }
             GroupKind::Smart => {
                 let cursor = state
@@ -3358,16 +3347,10 @@ impl PolicyEngine {
             st.sticky.insert(sticky_key, chosen.clone());
             return Ok(chosen);
         }
-        let state = self.state.read().await;
-        if let Some(cursor) = state.round_robin.get(&group.name) {
-            let idx = cursor.fetch_add(1, Ordering::Relaxed) as usize % pool.len();
-            return Ok(pool[idx].clone());
-        }
-        drop(state);
-        let mut state = self.state.write().await;
-        let cursor = state.round_robin.entry(group.name.clone()).or_default();
-        let idx = cursor.fetch_add(1, Ordering::Relaxed) as usize % pool.len();
-        Ok(pool[idx].clone())
+        Ok(
+            choose_random_load_balance_member(&pool, |len| rand::random_range(0..len))
+                .expect("non-empty load-balance candidate pool"),
+        )
     }
 
     async fn alive_members(&self, group: &GroupDef) -> Vec<String> {
@@ -4395,6 +4378,21 @@ fn fnv_hash(s: &str) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+fn choose_random_load_balance_member(
+    pool: &[String],
+    mut sample_index: impl FnMut(usize) -> usize,
+) -> Option<String> {
+    if pool.is_empty() {
+        return None;
+    }
+    let index = sample_index(pool.len());
+    debug_assert!(
+        index < pool.len(),
+        "random source returned an invalid index"
+    );
+    pool.get(index).cloned()
 }
 
 /// Probe through the same policy resolution path as real traffic, including
@@ -5463,7 +5461,6 @@ Balance = load-balance, A, B
         let second = engine.explain_policy("Balance", "example.com", "TCP").await;
         assert_eq!(first, second);
         let state = engine.state.read().await;
-        assert!(state.round_robin.is_empty());
         assert!(state.sticky.is_empty());
         assert!(state.last_eval.is_empty());
     }
@@ -6975,29 +6972,13 @@ Adaptive = smart, A, B
             .resolve_udp_leaf("Balance", "example.com")
             .await
             .unwrap();
-        let balance_cursor = balance
-            .state
-            .read()
-            .await
-            .round_robin
-            .get("Balance")
-            .map(|cursor| cursor.load(Ordering::Relaxed));
         balance.mark_alive("Balance", "REJECT", Some(10)).await;
         let revalidated = balance
             .revalidate_udp_leaf("Balance", "example.com", &initial.group_choices)
             .await
             .unwrap();
         assert_eq!(revalidated.leaf_name, initial.leaf_name);
-        assert_eq!(
-            balance
-                .state
-                .read()
-                .await
-                .round_robin
-                .get("Balance")
-                .map(|cursor| cursor.load(Ordering::Relaxed)),
-            balance_cursor
-        );
+        assert!(balance.state.read().await.sticky.is_empty());
 
         let smart = engine_from_profile(
             r#"
@@ -7039,25 +7020,26 @@ Adaptive = smart, A, B
         );
     }
 
-    #[tokio::test]
-    async fn nonpersistent_load_balance_rotates_members() {
-        let engine = engine_from_profile(
-            r#"
-[Proxy Group]
-G = load-balance, DIRECT, REJECT
-"#,
-        );
-        let group = engine.table().find_group("G").unwrap().clone();
+    #[test]
+    fn nonpersistent_load_balance_samples_uniformly_from_candidates() {
+        use rand::{RngExt as _, SeedableRng as _};
 
-        let mut selected = Vec::new();
-        for _ in 0..4 {
-            selected.push(
-                engine
-                    .pick_load_balance(&group, "example.com")
-                    .await
-                    .unwrap(),
+        let pool = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(0x5eed);
+        let mut counts = HashMap::new();
+        for _ in 0..60_000 {
+            let member =
+                choose_random_load_balance_member(&pool, |len| rng.random_range(0..len)).unwrap();
+            *counts.entry(member).or_insert(0_u64) += 1;
+        }
+
+        assert_eq!(counts.len(), pool.len(), "selection escaped candidate pool");
+        for member in &pool {
+            let count = counts[member];
+            assert!(
+                (19_000..=21_000).contains(&count),
+                "{member} was selected {count} times"
             );
         }
-        assert_eq!(selected, ["DIRECT", "REJECT", "DIRECT", "REJECT"]);
     }
 }
