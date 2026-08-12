@@ -5,6 +5,7 @@ mod capture;
 mod control;
 mod directories;
 mod dns;
+mod domain_pattern;
 mod engine;
 mod etc_hosts;
 mod general;

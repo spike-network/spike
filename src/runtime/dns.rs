@@ -17,6 +17,7 @@ use crate::profile::{
 };
 use crate::runtime::DEFAULT_UDP_SESSION_IDLE_TIMEOUT;
 use crate::runtime::control::client::ControlDnsStep;
+use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::general::{GeneralSettings, HostList};
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
@@ -517,8 +518,21 @@ fn add_hijack_entry(config: &mut HijackConfig, bind: SocketAddr, rule: DnsHijack
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostMapping {
     pattern: String,
+    matcher: DomainWildcardPattern,
     action: HostMappingAction,
     resolver_parent_suffix: bool,
+}
+
+impl HostMapping {
+    fn new(pattern: String, action: HostMappingAction, resolver_parent_suffix: bool) -> Self {
+        let matcher = DomainWildcardPattern::new(&pattern);
+        Self {
+            pattern,
+            matcher,
+            action,
+            resolver_parent_suffix,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,7 +593,7 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
             if let Some(rest) = bl.strip_prefix("server:") {
                 let rest_orig = body.split_once(':').map(|(_, r)| r.trim()).unwrap_or(rest);
                 if let Some(resolvers) = parse_host_resolvers(rest_orig) {
-                    if !host.contains(['*', '?']) {
+                    if !host.contains(['*', '?', '[']) {
                         let plain = resolvers
                             .iter()
                             .map(|resolver| match resolver {
@@ -591,17 +605,15 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
                             parsed.domain_servers.insert(host.clone(), servers);
                         }
                     }
-                    parsed.mappings.push(HostMapping {
-                        pattern: host,
-                        action: HostMappingAction::Resolvers(resolvers),
-                        resolver_parent_suffix: true,
-                    });
+                    parsed.mappings.push(HostMapping::new(
+                        host,
+                        HostMappingAction::Resolvers(resolvers),
+                        true,
+                    ));
                 } else {
-                    parsed.mappings.push(HostMapping {
-                        pattern: host,
-                        action: HostMappingAction::Invalid,
-                        resolver_parent_suffix: false,
-                    });
+                    parsed
+                        .mappings
+                        .push(HostMapping::new(host, HostMappingAction::Invalid, false));
                 }
                 continue;
             }
@@ -616,24 +628,20 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
             if let Ok(ips) = ips
                 && !ips.is_empty()
             {
-                if !host.contains(['*', '?']) {
+                if !host.contains(['*', '?', '[']) {
                     parsed.static_hosts.insert(host.clone(), ips.clone());
                 }
-                parsed.mappings.push(HostMapping {
-                    pattern: host,
-                    action: HostMappingAction::Addresses(ips),
-                    resolver_parent_suffix: false,
-                });
+                parsed.mappings.push(HostMapping::new(
+                    host,
+                    HostMappingAction::Addresses(ips),
+                    false,
+                ));
             } else {
                 let action = validate_query_name(body)
                     .ok()
                     .filter(|alias| alias.parse::<IpAddr>().is_err())
                     .map_or(HostMappingAction::Invalid, HostMappingAction::Alias);
-                parsed.mappings.push(HostMapping {
-                    pattern: host,
-                    action,
-                    resolver_parent_suffix: false,
-                });
+                parsed.mappings.push(HostMapping::new(host, action, false));
             }
         }
     }
@@ -790,11 +798,7 @@ fn expand_host_set_mappings(
             };
             for pattern in patterns {
                 if !pattern.is_empty() {
-                    set_mappings.push(HostMapping {
-                        pattern,
-                        action: binding.action.clone(),
-                        resolver_parent_suffix: false,
-                    });
+                    set_mappings.push(HostMapping::new(pattern, binding.action.clone(), false));
                 }
             }
         }
@@ -865,40 +869,11 @@ fn parse_plain_dns_endpoint(endpoint: &str) -> Option<SocketAddr> {
         .map(|ip| SocketAddr::new(ip, 53))
 }
 
-fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
-    let pattern = pattern.as_bytes();
-    let host = host.as_bytes();
-    let (mut pattern_index, mut host_index) = (0, 0);
-    let (mut star, mut star_host) = (None, 0);
-    while host_index < host.len() {
-        if pattern_index < pattern.len()
-            && (pattern[pattern_index] == b'?' || pattern[pattern_index] == host[host_index])
-        {
-            pattern_index += 1;
-            host_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
-            star = Some(pattern_index);
-            pattern_index += 1;
-            star_host = host_index;
-        } else if let Some(star_index) = star {
-            pattern_index = star_index + 1;
-            star_host += 1;
-            host_index = star_host;
-        } else {
-            return false;
-        }
-    }
-    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
-        pattern_index += 1;
-    }
-    pattern_index == pattern.len()
-}
-
 fn matching_host_mapping<'a>(mappings: &'a [HostMapping], host: &str) -> Option<&'a HostMapping> {
     if let Some((_, mapping)) = mappings
         .iter()
         .enumerate()
-        .find(|(_, mapping)| wildcard_host_matches(&mapping.pattern, host))
+        .find(|(_, mapping)| mapping.matcher.is_match(host))
     {
         return Some(mapping);
     }
@@ -908,7 +883,7 @@ fn matching_host_mapping<'a>(mappings: &'a [HostMapping], host: &str) -> Option<
         .filter(|mapping| {
             matches!(mapping.1.action, HostMappingAction::Resolvers(_))
                 && mapping.1.resolver_parent_suffix
-                && !mapping.1.pattern.contains(['*', '?'])
+                && !mapping.1.pattern.contains(['*', '?', '['])
                 && host
                     .strip_suffix(&mapping.1.pattern)
                     .is_some_and(|prefix| prefix.ends_with('.'))
@@ -5747,11 +5722,11 @@ mod tests {
         .unwrap();
         let config = DnsConfig::from_profile(&profile, false, false, None);
         let endpoint = |host| match matching_host_mapping(&config.host_mappings, host) {
-            Some(HostMapping {
-                action: HostMappingAction::Resolvers(endpoints),
-                ..
-            }) => endpoints[0].clone(),
-            _ => panic!("missing resolver mapping for {host}"),
+            Some(mapping) => match &mapping.action {
+                HostMappingAction::Resolvers(endpoints) => endpoints[0].clone(),
+                _ => panic!("missing resolver mapping for {host}"),
+            },
+            None => panic!("missing resolver mapping for {host}"),
         };
 
         assert_eq!(
@@ -6019,13 +5994,13 @@ mod tests {
     }
 
     #[test]
-    fn surge_host_wildcards_match_the_whole_hostname() {
-        assert!(wildcard_host_matches("*google.com", "google.com"));
-        assert!(wildcard_host_matches("*google.com", "foo.google.com"));
-        assert!(wildcard_host_matches("*google.com", "bargoogle.com"));
-        assert!(!wildcard_host_matches("*.google.com", "google.com"));
-        assert!(wildcard_host_matches("host?.test", "host1.test"));
-        assert!(!wildcard_host_matches("host?.test", "host12.test"));
+    fn host_wildcards_match_the_whole_hostname() {
+        assert!(DomainWildcardPattern::new("*google.com").is_match("google.com"));
+        assert!(DomainWildcardPattern::new("*google.com").is_match("foo.google.com"));
+        assert!(DomainWildcardPattern::new("*google.com").is_match("bargoogle.com"));
+        assert!(!DomainWildcardPattern::new("*.google.com").is_match("google.com"));
+        assert!(DomainWildcardPattern::new("host?.test").is_match("host1.test"));
+        assert!(!DomainWildcardPattern::new("host?.test").is_match("host12.test"));
     }
 
     #[test]

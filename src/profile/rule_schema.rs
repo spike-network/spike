@@ -57,6 +57,11 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
         modifiers: &["extended-matching"],
     },
     RuleTypeSchema {
+        name: "DOMAIN-WILDCARD",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &["extended-matching"],
+    },
+    RuleTypeSchema {
         name: "DOMAIN-SET",
         arity: RuleArity::SetRef,
         modifiers: &["extended-matching", "no-resolve"],
@@ -179,6 +184,7 @@ const PRE_MATCHING_RULE_TYPES: &[&str] = &[
     "DOMAIN",
     "DOMAIN-SUFFIX",
     "DOMAIN-KEYWORD",
+    "DOMAIN-WILDCARD",
     "DOMAIN-SET",
     "IP-CIDR",
     "IP-CIDR6",
@@ -550,7 +556,10 @@ fn validate_parsed_rule(
             });
         } else if !known_type && flag.eq_ignore_ascii_case("no-resolve") {
             // no-resolve on pure domain rules is unusual
-            if matches!(schema.name, "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD") {
+            if matches!(
+                schema.name,
+                "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD"
+            ) {
                 diags.push(Diagnostic {
                     severity: Severity::Info,
                     message: format!(
@@ -684,6 +693,20 @@ mod tests {
         assert_eq!(r.rtype, "DOMAIN-SUFFIX");
         assert_eq!(r.value.as_deref(), Some("example.com"));
         assert_eq!(r.policy.as_deref(), Some("Proxy"));
+    }
+
+    #[test]
+    fn parse_domain_wildcard_with_flags() {
+        let rule = parse_rule_line(
+            "DOMAIN-WILDCARD,cdn[1-3]-*.example.test,REJECT,extended-matching,pre-matching",
+        )
+        .unwrap();
+        assert_eq!(rule.rtype, "DOMAIN-WILDCARD");
+        assert_eq!(rule.value.as_deref(), Some("cdn[1-3]-*.example.test"));
+        assert_eq!(rule.policy.as_deref(), Some("REJECT"));
+        assert!(rule.flags.iter().any(|flag| flag == "extended-matching"));
+        assert!(rule.flags.iter().any(|flag| flag == "pre-matching"));
+        assert!(supports_pre_matching(&rule.rtype));
     }
 
     #[test]

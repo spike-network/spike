@@ -764,6 +764,41 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_rules_inherit_policy_and_flags() {
+        let profile = crate::profile::parse_str(
+            "[Ruleset Wildcards]\n\
+             DOMAIN-WILDCARD,cdn[1-3]-*.example.test\n\
+             [Rule]\n\
+             RULE-SET,Wildcards,REJECT,extended-matching\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                expand_local: true,
+                ..Default::default()
+            },
+        );
+        let wildcard = report
+            .rules
+            .iter()
+            .find(|expanded| expanded.rule.rtype == "DOMAIN-WILDCARD")
+            .expect("wildcard rule should expand");
+        assert_eq!(wildcard.rule.policy.as_deref(), Some("REJECT"));
+        assert!(
+            wildcard
+                .rule
+                .flags
+                .iter()
+                .any(|flag| flag == "extended-matching")
+        );
+    }
+
+    #[test]
     fn remote_inventory_includes_host_set_bindings_once() {
         let profile = crate::profile::parse_str(
             "[Host]\n\

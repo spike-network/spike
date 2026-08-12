@@ -193,6 +193,7 @@ fn index_config_start(s: &str) -> Option<usize> {
     const RULE_PREFIXES: &[&str] = &[
         "DOMAIN-SUFFIX,",
         "DOMAIN-KEYWORD,",
+        "DOMAIN-WILDCARD,",
         "DOMAIN-SET,",
         "DOMAIN,",
         "IP-CIDR6,",

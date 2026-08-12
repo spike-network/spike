@@ -89,6 +89,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         let (host, port) = split_host_port(&target, 443)?;
         let mut meta = base_meta(peer, ctx.in_port, &host, port, "HTTPS");
         meta.user_agent = headers.first_value("user-agent").map(str::to_string);
+        meta.http_host = headers
+            .first_value("host")
+            .and_then(|value| split_host_port(value, port).ok())
+            .map(|(host, _)| host);
         let route =
             resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
         let policy_name = route.policy.clone();
@@ -207,6 +211,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     );
     meta.url = Some(target.clone());
     meta.user_agent = headers.first_value("user-agent").map(str::to_string);
+    meta.http_host = headers
+        .first_value("host")
+        .and_then(|value| split_host_port(value, port).ok())
+        .map(|(host, _)| host);
     let route = resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
     let policy_name = route.policy.clone();
     let mut connection = conn_log

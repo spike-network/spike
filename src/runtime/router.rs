@@ -10,6 +10,7 @@ use crate::profile::{
 };
 use crate::profile::{ParsedRule, parse_rule_line, split_rule_csv};
 use crate::runtime::dns::DnsResolver;
+use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
@@ -95,6 +96,10 @@ pub struct RequestMeta {
     pub user_agent: Option<String>,
     /// Full URL for absolute-form HTTP (URL-REGEX).
     pub url: Option<String>,
+    /// TLS SNI observed by an inbound that can inspect the ClientHello.
+    pub tls_sni: Option<String>,
+    /// HTTP Host header or HTTP/2+ `:authority`, without its port.
+    pub http_host: Option<String>,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
     /// True when DNS lookup was attempted and failed.
@@ -140,6 +145,11 @@ enum MatchRule {
     DomainKeyword {
         keyword: String,
         policy: String,
+    },
+    DomainWildcard {
+        pattern: DomainWildcardPattern,
+        policy: String,
+        extended: bool,
     },
     IpCidr {
         net: IpNet,
@@ -228,6 +238,10 @@ enum MatchCond {
     },
     DomainKeyword {
         keyword: String,
+    },
+    DomainWildcard {
+        pattern: DomainWildcardPattern,
+        extended: bool,
     },
     IpCidr {
         net: IpNet,
@@ -451,6 +465,11 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
             keyword: value.to_ascii_lowercase(),
             policy,
         },
+        "DOMAIN-WILDCARD" => MatchRule::DomainWildcard {
+            pattern: DomainWildcardPattern::new(value.trim_end_matches('.')),
+            policy,
+            extended,
+        },
         "IP-CIDR" | "IP-CIDR6" => {
             if let Some(net) = IpNet::parse(value) {
                 MatchRule::IpCidr {
@@ -659,6 +678,9 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
             suffix, extended, ..
         } => MatchCond::DomainSuffix { suffix, extended },
         MatchRule::DomainKeyword { keyword, .. } => MatchCond::DomainKeyword { keyword },
+        MatchRule::DomainWildcard {
+            pattern, extended, ..
+        } => MatchCond::DomainWildcard { pattern, extended },
         MatchRule::IpCidr {
             net, no_resolve, ..
         } => MatchCond::IpCidr { net, no_resolve },
@@ -998,6 +1020,9 @@ impl<'a> MatchCtx<'a> {
                 domain_suffix_match(host, suffix, *extended)
             }
             MatchCond::DomainKeyword { keyword } => host.contains(keyword),
+            MatchCond::DomainWildcard { pattern, extended } => {
+                self.domain_wildcard_match(pattern, *extended)
+            }
             MatchCond::IpCidr { net, .. } => {
                 match self.effective_ip() {
                     Some(ip) => net.contains(ip),
@@ -1062,6 +1087,9 @@ impl<'a> MatchCtx<'a> {
                 suffix, extended, ..
             } => domain_suffix_match(self.host, suffix, *extended),
             MatchRule::DomainKeyword { keyword, .. } => self.host.contains(keyword),
+            MatchRule::DomainWildcard {
+                pattern, extended, ..
+            } => self.domain_wildcard_match(pattern, *extended),
             MatchRule::IpCidr { net, .. } => self
                 .effective_ip()
                 .map(|ip| net.contains(ip))
@@ -1119,12 +1147,30 @@ impl<'a> MatchCtx<'a> {
             MatchRule::Skip => false,
         }
     }
+
+    fn domain_wildcard_match(&self, pattern: &DomainWildcardPattern, extended: bool) -> bool {
+        pattern.is_match(self.host)
+            || (extended
+                && [self.meta.tls_sni.as_deref(), self.meta.http_host.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(normalize_domain_candidate)
+                    .any(|host| pattern.is_match(host)))
+    }
+}
+
+fn normalize_domain_candidate(host: &str) -> &str {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
 }
 
 fn normalize_host(host: &str) -> String {
     host.trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase()
 }
 
@@ -1196,6 +1242,7 @@ fn rule_policy(rule: &MatchRule) -> Option<&str> {
         MatchRule::Domain { policy, .. }
         | MatchRule::DomainSuffix { policy, .. }
         | MatchRule::DomainKeyword { policy, .. }
+        | MatchRule::DomainWildcard { policy, .. }
         | MatchRule::IpCidr { policy, .. }
         | MatchRule::GeoIp { policy, .. }
         | MatchRule::IpAsn { policy, .. }
@@ -1222,6 +1269,7 @@ fn rule_type_name(r: &MatchRule) -> &'static str {
         MatchRule::Domain { .. } => "DOMAIN",
         MatchRule::DomainSuffix { .. } => "DOMAIN-SUFFIX",
         MatchRule::DomainKeyword { .. } => "DOMAIN-KEYWORD",
+        MatchRule::DomainWildcard { .. } => "DOMAIN-WILDCARD",
         MatchRule::IpCidr { .. } => "IP-CIDR",
         MatchRule::GeoIp { .. } => "GEOIP",
         MatchRule::IpAsn { .. } => "IP-ASN",
@@ -2051,6 +2099,185 @@ FINAL,DIRECT
         assert_eq!(detail.rule_index, Some(0));
         assert_eq!(detail.rule_type, "DOMAIN-SUFFIX");
         assert_eq!(detail.rule_value.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn domain_wildcard_matches_full_hostname() {
+        let r = router(
+            "[Rule]\n\
+             DOMAIN-WILDCARD,api-*.example.test,STAR\n\
+             DOMAIN-WILDCARD,cdn?.example.test,QUESTION\n\
+             DOMAIN-WILDCARD,img[1-3].example.test,CLASS\n\
+             FINAL,DIRECT\n",
+        );
+
+        for (host, policy) in [
+            ("API-v2.Example.Test.", "STAR"),
+            ("cdn7.example.test", "QUESTION"),
+            ("img2.example.test", "CLASS"),
+        ] {
+            assert_eq!(
+                r.match_policy(&RequestMeta {
+                    host: host.into(),
+                    port: 443,
+                    ..Default::default()
+                }),
+                policy
+            );
+        }
+        for host in [
+            "prefix-api-v2.example.test",
+            "cdn12.example.test",
+            "img4.example.test",
+        ] {
+            assert_eq!(
+                r.match_policy(&RequestMeta {
+                    host: host.into(),
+                    port: 443,
+                    ..Default::default()
+                }),
+                "DIRECT"
+            );
+        }
+    }
+
+    #[test]
+    fn domain_wildcard_preserves_order_with_indexed_rules() {
+        let wildcard_first = router(
+            "[Rule]\n\
+             DOMAIN-WILDCARD,api-*.example.test,WILDCARD\n\
+             DOMAIN,api-v1.example.test,EXACT\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            wildcard_first.match_policy(&RequestMeta {
+                host: "api-v1.example.test".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "WILDCARD"
+        );
+
+        let exact_first = router(
+            "[Rule]\n\
+             DOMAIN,api-v1.example.test,EXACT\n\
+             DOMAIN-WILDCARD,api-*.example.test,WILDCARD\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            exact_first.match_policy(&RequestMeta {
+                host: "api-v1.example.test".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "EXACT"
+        );
+    }
+
+    #[test]
+    fn domain_wildcard_works_in_logical_rules_and_inline_sets() {
+        let r = router(
+            "[Ruleset Media]\n\
+             DOMAIN-WILDCARD,media[1-4].example.test\n\
+             [Rule]\n\
+             AND,((DOMAIN-WILDCARD,api-*.example.test),(DEST-PORT,443)),LOGICAL\n\
+             RULE-SET,Media,SET\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "api-v3.example.test".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "LOGICAL"
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "media2.example.test".into(),
+                port: 80,
+                ..Default::default()
+            }),
+            "SET"
+        );
+    }
+
+    #[test]
+    fn domain_wildcard_supports_pre_matching() {
+        let r = router(
+            "[Rule]\n\
+             DOMAIN-WILDCARD,blocked-*.example.test,REJECT,pre-matching\n\
+             FINAL,DIRECT\n",
+        );
+        let detail = r
+            .match_pre_matching(
+                &RequestMeta {
+                    host: "blocked-api.example.test".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("wildcard pre-matching rule should match");
+        assert_eq!(detail.policy, "REJECT");
+        assert_eq!(detail.rule_type, "DOMAIN-WILDCARD");
+    }
+
+    #[test]
+    fn extended_domain_wildcard_considers_available_alternate_hosts() {
+        let r = router(
+            "[Rule]\n\
+             DOMAIN-WILDCARD,secure-*.example.test,EXTENDED,extended-matching\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                tls_sni: Some("SECURE-api.example.test.".into()),
+                ..Default::default()
+            }),
+            "EXTENDED"
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 80,
+                http_host: Some("secure-web.example.test".into()),
+                ..Default::default()
+            }),
+            "EXTENDED"
+        );
+
+        let plain = router(
+            "[Rule]\n\
+             DOMAIN-WILDCARD,secure-*.example.test,PLAIN\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            plain.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                tls_sni: Some("secure-api.example.test".into()),
+                ..Default::default()
+            }),
+            "DIRECT"
+        );
+
+        let logical = router(
+            "[Rule]\n\
+             AND,((DOMAIN-WILDCARD,secure-*.example.test,extended-matching),(DEST-PORT,443)),LOGICAL\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            logical.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                http_host: Some("secure-api.example.test".into()),
+                ..Default::default()
+            }),
+            "LOGICAL"
+        );
     }
 
     #[test]

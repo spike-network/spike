@@ -2,6 +2,8 @@
 //!
 //! Profile parsing/validation plus a minimal mixed-port data plane.
 
+#![recursion_limit = "256"]
+
 pub mod profile;
 pub mod runtime;
 

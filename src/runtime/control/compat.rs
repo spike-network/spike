@@ -215,6 +215,7 @@ const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("DOMAIN", CapabilityStatus::Active),
     registered("DOMAIN-SUFFIX", CapabilityStatus::Active),
     registered("DOMAIN-KEYWORD", CapabilityStatus::Active),
+    registered("DOMAIN-WILDCARD", CapabilityStatus::Active),
     registered("DOMAIN-SET", CapabilityStatus::Partial),
     registered("IP-CIDR", CapabilityStatus::Active),
     registered("IP-CIDR6", CapabilityStatus::Active),
@@ -1092,11 +1093,13 @@ fn general_key_classification(name: &str) -> Classification {
 
 fn rule_classification(name: &str) -> Classification {
     match name.to_ascii_uppercase().as_str() {
-        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR" | "IP-CIDR6" | "SRC-IP"
-        | "DEST-PORT" | "PROTOCOL" | "AND" | "OR" | "NOT" | "FINAL" => classified(
-            CapabilityStatus::Active,
-            "matched by the current ordered router",
-        ),
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" | "IP-CIDR"
+        | "IP-CIDR6" | "SRC-IP" | "DEST-PORT" | "PROTOCOL" | "AND" | "OR" | "NOT" | "FINAL" => {
+            classified(
+                CapabilityStatus::Active,
+                "matched by the current ordered router",
+            )
+        }
         "GEOIP" | "IP-ASN" => classified(
             CapabilityStatus::Partial,
             "matcher is active but requires a compatible MaxMind database",
@@ -1959,7 +1962,11 @@ fn rule_modifier_classification(rule_type: &str, name: &str) -> Classification {
         "no-resolve" if matches!(rule_type, "IP-CIDR" | "IP-CIDR6" | "GEOIP" | "IP-ASN") => {
             registered
         }
-        "extended-matching" if matches!(rule_type, "DOMAIN" | "DOMAIN-SUFFIX") => registered,
+        "extended-matching"
+            if matches!(rule_type, "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-WILDCARD") =>
+        {
+            registered
+        }
         "dns-failed" if rule_type == "FINAL" => registered,
         "pre-matching"
             if matches!(
@@ -1967,6 +1974,7 @@ fn rule_modifier_classification(rule_type: &str, name: &str) -> Classification {
                 "DOMAIN"
                     | "DOMAIN-SUFFIX"
                     | "DOMAIN-KEYWORD"
+                    | "DOMAIN-WILDCARD"
                     | "IP-CIDR"
                     | "IP-CIDR6"
                     | "GEOIP"
