@@ -84,6 +84,7 @@ readonly cases=(
     "snell-v6|snell|interop-snell|interop_snell_v6|snell_v6_three_modes_interoperate"
     "h2-connect|h2-connect|interop-h2-connect|interop_h2_connect|h2_connect_tls_auth_headers_pool_and_limits_interoperate"
     "trust-tunnel|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_auth_headers_and_session_reuse_interoperate"
+    "masque|masque|interop-masque|interop_masque|masque_connect_udp_interoperates_with_quic_go"
     "trojan|trojan|interop-trojan|interop_trojan|trojan_tls_udp_websocket_auth_and_certificate_interoperate"
     "vmess|vmess|interop-vmess|interop_vmess|vmess_tcp_websocket_and_udp_interoperate"
     "hysteria2|hysteria2|interop-hysteria2|interop_hysteria2|hysteria2_quic_tcp_udp_and_salamander_interoperate"
@@ -104,6 +105,20 @@ selected() {
     [[ "${protocols}" == "all" ]] ||
         [[ ",${protocols}," == *",${suite},"* ]] ||
         [[ ",${protocols}," == *",${family},"* ]]
+}
+
+prepare_masque_reference() {
+    if [[ -n "${SPIKE_INTEROP_MASQUE_PROXY:-}" ]]; then
+        return
+    fi
+    if ! command -v go >/dev/null 2>&1; then
+        printf 'required command is unavailable for MASQUE soak: go\n' >&2
+        exit 2
+    fi
+    local tool_dir="${log_root}/tools/masque-go-v0.4.0"
+    mkdir -p "${tool_dir}"
+    GOBIN="${tool_dir}" go install github.com/quic-go/masque-go/cmd/proxy@v0.4.0
+    export SPIKE_INTEROP_MASQUE_PROXY="${tool_dir}/proxy"
 }
 
 cleanup_case() {
@@ -159,6 +174,10 @@ readonly campaign_id
 round=1
 selected_count=0
 failure_count=0
+
+if selected "masque" "masque"; then
+    prepare_masque_reference
+fi
 
 while true; do
     if ((duration_seconds == 0 && round > rounds)); then

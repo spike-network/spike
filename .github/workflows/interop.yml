@@ -553,6 +553,55 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  masque:
+    name: MASQUE CONNECT-UDP reference server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SPIKE_INTEROP_LOG_DIR: target/interop-logs/masque
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Install Go toolchain
+        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        with:
+          go-version: "1.26.5"
+          cache: false
+
+      - name: Install pinned MASQUE reference proxy
+        shell: bash
+        run: |
+          install_dir="${RUNNER_TEMP}/masque-go-v0.4.0"
+          mkdir -p "${install_dir}"
+          GOBIN="${install_dir}" go install github.com/quic-go/masque-go/cmd/proxy@v0.4.0
+          echo "SPIKE_INTEROP_MASQUE_PROXY=${install_dir}/proxy" >> "${GITHUB_ENV}"
+
+      - name: Validate MASQUE suite without reference startup
+        run: cargo test --features interop-masque --test interop_masque
+
+      - name: Run MASQUE CONNECT-UDP reference suite
+        run: >-
+          cargo test --features interop-masque --test interop_masque
+          masque_connect_udp_interoperates_with_quic_go
+          -- --ignored --exact --nocapture
+
+      - name: Upload MASQUE service logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: interop-masque-logs
+          path: target/interop-logs/masque
+          if-no-files-found: warn
+          retention-days: 7
+
   trojan:
     name: Trojan TLS/UDP/WebSocket/concurrency/idle/recovery
     runs-on: ubuntu-24.04
