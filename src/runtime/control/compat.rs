@@ -1271,7 +1271,7 @@ fn proxy_parameter_classification(
             "DIRECT cannot wrap an underlying policy and an empty chain target has no runtime meaning",
         ),
         "underlying-proxy"
-            if matches!(proxy_type, "hysteria2" | "tuic" | "tuic-v5")
+            if matches!(proxy_type, "hysteria2" | "tuic" | "tuic-v5" | "masque")
                 && proxy_param_nonempty(proxy, "port-hopping") =>
         {
             classified(
@@ -2284,6 +2284,7 @@ enabled = true
              HyHop = hysteria2, proxy.example, 443, password=secret, port-hopping=28000;29000, port-hopping-interval=15\n\
              HyHopChain = hysteria2, proxy.example, 443, password=secret, port-hopping=28000;29000, port-hopping-interval=15, underlying-proxy=Tls\n\
              TuicHopChain = tuic, proxy.example, 443, token=secret, port-hopping=28000;29000, underlying-proxy=Tls\n\
+             MasqueHopChain = masque, proxy.example, 443, port-hopping=28000;29000, underlying-proxy=Tls\n\
              Shell = ssh, proxy.example, 22, username=root, password=secret, token=invalid\n\
              Plain = direct, sni=unused.example, server-cert-verify-name=unused.example, underlying-proxy=Tls\n",
             &ParseOptions::default(),
@@ -2344,7 +2345,7 @@ enabled = true
             "Plain",
             CapabilityStatus::Unsupported,
         );
-        for subject in ["HyHopChain", "TuicHopChain"] {
+        for subject in ["HyHopChain", "TuicHopChain", "MasqueHopChain"] {
             for parameter in ["port-hopping", "underlying-proxy"] {
                 assert_subject_finding_status(
                     &findings,

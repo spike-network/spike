@@ -998,7 +998,7 @@ fn leaf_from_proxy_body_with_keystore(
     if underlying.is_some()
         && matches!(
             p.type_name.to_ascii_lowercase().as_str(),
-            "hysteria2" | "tuic" | "tuic-v5"
+            "hysteria2" | "tuic" | "tuic-v5" | "masque"
         )
         && param_str(&p, "port-hopping").is_some_and(|value| !value.trim().is_empty())
     {
@@ -2130,6 +2130,7 @@ mod tests {
             "hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay",
             "tuic, 192.0.2.1, 443, token=mock-token, port-hopping=8443;9443, underlying-proxy=Relay",
             "tuic-v5, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay",
+            "masque, proxy.example.test, 443, port-hopping=8443;9443, underlying-proxy=Relay",
         ] {
             let error = leaf_from_proxy_body(body).unwrap_err();
             assert!(
@@ -2146,6 +2147,12 @@ mod tests {
         assert!(
             leaf_from_proxy_body("tuic, 192.0.2.1, 443, token=mock-token, underlying-proxy=Relay")
                 .is_ok()
+        );
+        assert!(
+            leaf_from_proxy_body("masque, proxy.example.test, 443, port-hopping=8443;9443").is_ok()
+        );
+        assert!(
+            leaf_from_proxy_body("masque, proxy.example.test, 443, underlying-proxy=Relay").is_ok()
         );
     }
 

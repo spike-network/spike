@@ -793,7 +793,7 @@ fn validate_one_proxy(
         }
     }
 
-    if matches!(schema.name, "hysteria2" | "tuic" | "tuic-v5") {
+    if matches!(schema.name, "hysteria2" | "tuic" | "tuic-v5" | "masque") {
         let nonempty_parameter = |name: &str| {
             parsed
                 .params
@@ -1311,18 +1311,21 @@ HyChain = hysteria2, 192.0.2.1, 443, password=mock-pass, underlying-proxy=Relay\
 HyBoth = hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay\n\
 TuicBoth = tuic, 192.0.2.1, 443, token=mock-token, port-hopping=8443;9443, underlying-proxy=Relay\n\
 TuicV5Both = tuic-v5, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay\n\
+MasqueHop = masque, proxy.example.test, 443, port-hopping=8443;9443\n\
+MasqueChain = masque, proxy.example.test, 443, underlying-proxy=Relay\n\
+MasqueBoth = masque, proxy.example.test, 443, port-hopping=8443;9443, underlying-proxy=Relay\n\
 [Rule]\nFINAL,HyHop\n",
             &ParseOptions::default(),
         )
         .unwrap();
         let diags = validate_proxies(&profile, false, true);
-        for valid in ["HyHop", "HyChain"] {
+        for valid in ["HyHop", "HyChain", "MasqueHop", "MasqueChain"] {
             assert!(
                 !diags.iter().any(|diag| diag.message.contains(valid)),
                 "{valid} should remain valid: {diags:?}"
             );
         }
-        for invalid in ["HyBoth", "TuicBoth", "TuicV5Both"] {
+        for invalid in ["HyBoth", "TuicBoth", "TuicV5Both", "MasqueBoth"] {
             assert!(
                 diags.iter().any(|diag| {
                     diag.message.contains(invalid) && diag.message.contains("cannot be combined")

@@ -8,7 +8,9 @@
 use crate::runtime::outbound::port_hopping::PortHoppingConfig;
 use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
 use crate::runtime::outbound::quic_session::SessionCache;
+use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
+use crate::runtime::udp_relay::PolicyDatagram;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use bytes::{Buf, Bytes};
@@ -35,6 +37,7 @@ type H3SendStream = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes
 type H3RecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 
 const MAX_CACHED_SESSIONS: usize = 128;
+const POLICY_QUIC_MTU: u16 = 1200;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_STREAM_WRITE_CHUNK: usize = 64 * 1024;
 const DATAGRAM_FLOW_CHANNEL_CAPACITY: usize = 64;
@@ -71,6 +74,7 @@ struct H3SessionKey {
     scope: String,
     config: H3ConnectConfig,
     ipv6: bool,
+    policy_transport: bool,
 }
 
 pub(crate) struct H3Session {
@@ -162,17 +166,39 @@ pub(crate) async fn open_stream(
     request: Request<()>,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
+    open_stream_inner(config, scope, request, opts, None, false).await
+}
+
+pub(crate) async fn open_stream_over_policy(
+    config: &H3ConnectConfig,
+    scope: &str,
+    request: Request<()>,
+    opts: crate::runtime::outbound::DialOptions,
+    datagram: PolicyDatagram,
+) -> Result<AnyStream> {
+    open_stream_inner(config, scope, request, opts, Some(datagram), true).await
+}
+
+async fn open_stream_inner(
+    config: &H3ConnectConfig,
+    scope: &str,
+    request: Request<()>,
+    opts: crate::runtime::outbound::DialOptions,
+    datagram: Option<PolicyDatagram>,
+    policy_transport: bool,
+) -> Result<AnyStream> {
     let key = H3SessionKey {
         scope: scope.to_string(),
         config: config.clone(),
         ipv6: opts.ipv6,
+        policy_transport,
     };
     let (_, pool) = session_cache()
         .get_or_try_init(key, || async {
             Ok::<_, anyhow::Error>(Arc::new(H3SessionPool::default()))
         })
         .await?;
-    pool.open_stream(config, request, opts)
+    pool.open_stream(config, request, opts, datagram, policy_transport)
         .await
         .map(AnyStream::new)
 }
@@ -184,10 +210,44 @@ pub(crate) async fn open_connect_udp(
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<H3ConnectUdp> {
+    open_connect_udp_inner(config, scope, target_host, target_port, opts, None, false).await
+}
+
+pub(crate) async fn open_connect_udp_over_policy(
+    config: &H3ConnectConfig,
+    scope: &str,
+    target_host: &str,
+    target_port: u16,
+    opts: crate::runtime::outbound::DialOptions,
+    datagram: Option<PolicyDatagram>,
+) -> Result<H3ConnectUdp> {
+    open_connect_udp_inner(
+        config,
+        scope,
+        target_host,
+        target_port,
+        opts,
+        datagram,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_connect_udp_inner(
+    config: &H3ConnectConfig,
+    scope: &str,
+    target_host: &str,
+    target_port: u16,
+    opts: crate::runtime::outbound::DialOptions,
+    datagram: Option<PolicyDatagram>,
+    policy_transport: bool,
+) -> Result<H3ConnectUdp> {
     let key = H3SessionKey {
         scope: scope.to_string(),
         config: config.clone(),
         ipv6: opts.ipv6,
+        policy_transport,
     };
     let (_, pool) = session_cache()
         .get_or_try_init(key, || async {
@@ -195,7 +255,8 @@ pub(crate) async fn open_connect_udp(
         })
         .await?;
     let request = connect_udp_request(config, target_host, target_port)?;
-    pool.open_connect_udp(config, request, opts).await
+    pool.open_connect_udp(config, request, opts, datagram, policy_transport)
+        .await
 }
 
 impl H3SessionPool {
@@ -204,9 +265,14 @@ impl H3SessionPool {
         config: &H3ConnectConfig,
         request: Request<()>,
         opts: crate::runtime::outbound::DialOptions,
+        datagram: Option<PolicyDatagram>,
+        policy_transport: bool,
     ) -> Result<H3ConnectStream> {
         let retry_request = clone_request(&request)?;
-        let (session, permit) = self.reserve_or_connect(config, opts).await?;
+        let mut datagram = datagram;
+        let (session, permit) = self
+            .reserve_or_connect(config, opts, &mut datagram, policy_transport)
+            .await?;
         match session.open_stream(request, permit).await {
             Ok(stream) => Ok(stream),
             Err(error) if error.downcast_ref::<ConnectStatusError>().is_some() => {
@@ -217,7 +283,9 @@ impl H3SessionPool {
             }
             Err(error) if !session.alive() => {
                 self.remove(&session).await;
-                let (replacement, permit) = self.reserve_or_connect(config, opts).await?;
+                let (replacement, permit) = self
+                    .reserve_or_connect(config, opts, &mut datagram, policy_transport)
+                    .await?;
                 replacement
                     .open_stream(retry_request, permit)
                     .await
@@ -232,9 +300,14 @@ impl H3SessionPool {
         config: &H3ConnectConfig,
         request: Request<()>,
         opts: crate::runtime::outbound::DialOptions,
+        datagram: Option<PolicyDatagram>,
+        policy_transport: bool,
     ) -> Result<H3ConnectUdp> {
         let retry_request = clone_request(&request)?;
-        let (session, permit) = self.reserve_or_connect(config, opts).await?;
+        let mut datagram = datagram;
+        let (session, permit) = self
+            .reserve_or_connect(config, opts, &mut datagram, policy_transport)
+            .await?;
         match session
             .open_connect_udp(request, permit, opts.timeout)
             .await
@@ -248,7 +321,9 @@ impl H3SessionPool {
             }
             Err(error) if !session.alive() => {
                 self.remove(&session).await;
-                let (replacement, permit) = self.reserve_or_connect(config, opts).await?;
+                let (replacement, permit) = self
+                    .reserve_or_connect(config, opts, &mut datagram, policy_transport)
+                    .await?;
                 replacement
                     .open_connect_udp(retry_request, permit, opts.timeout)
                     .await
@@ -262,6 +337,8 @@ impl H3SessionPool {
         &self,
         config: &H3ConnectConfig,
         opts: crate::runtime::outbound::DialOptions,
+        datagram: &mut Option<PolicyDatagram>,
+        policy_transport: bool,
     ) -> Result<(Arc<H3Session>, OwnedSemaphorePermit)> {
         if let Some(reservation) = self.reserve_existing().await {
             return Ok(reservation);
@@ -272,7 +349,12 @@ impl H3SessionPool {
             return Ok(reservation);
         }
 
-        let session = Arc::new(H3Session::connect(config, opts).await?);
+        if policy_transport && datagram.is_none() {
+            anyhow::bail!("HTTP/3 policy transport needs a fresh underlying datagram");
+        }
+
+        let session =
+            Arc::new(H3Session::connect(config, opts, datagram.take(), policy_transport).await?);
         let permit = Arc::clone(&session.streams)
             .try_acquire_owned()
             .context("reserve new HTTP/3 stream capacity")?;
@@ -324,6 +406,8 @@ impl H3Session {
     async fn connect(
         config: &H3ConnectConfig,
         opts: crate::runtime::outbound::DialOptions,
+        datagram: Option<PolicyDatagram>,
+        policy_transport: bool,
     ) -> Result<Self> {
         let hopping = config
             .port_hopping
@@ -333,11 +417,24 @@ impl H3Session {
             .as_ref()
             .map(|schedule| schedule.current_port())
             .unwrap_or(config.port);
-        let peer = resolve_addr(&config.server, port, opts).await?;
+        let peer = if policy_transport {
+            policy_peer(&config.server, port, opts)?
+        } else {
+            resolve_addr(&config.server, port, opts).await?
+        };
         let (server_name, disable_sni) =
             crate::runtime::outbound::trojan::resolve_sni(&config.server, config.sni.as_deref());
-        let mut endpoint = make_endpoint(peer, hopping)?;
-        endpoint.set_default_client_config(make_client_config(config, disable_sni)?);
+        let socket = datagram.map(|datagram| {
+            let socket: Arc<dyn quinn::AsyncUdpSocket> =
+                PolicyUdpSocket::new(datagram, config.server.clone(), peer);
+            socket
+        });
+        let mut endpoint = make_endpoint(socket, peer, hopping)?;
+        endpoint.set_default_client_config(make_client_config(
+            config,
+            disable_sni,
+            policy_transport,
+        )?);
         let connection = endpoint
             .connect(peer, server_name)
             .with_context(|| format!("set up HTTP/3 connection to {peer}"))?
@@ -643,32 +740,44 @@ impl H3ConnectUdpRecv {
 }
 
 fn make_endpoint(
+    socket: Option<Arc<dyn quinn::AsyncUdpSocket>>,
     peer: SocketAddr,
     hopping: Option<crate::runtime::outbound::port_hopping::PortHoppingSchedule>,
 ) -> Result<quinn::Endpoint> {
     let runtime = quinn::default_runtime().context("no async runtime for HTTP/3")?;
-    let bind = if peer.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
+    let policy_transport = socket.is_some();
+    let socket = match socket {
+        Some(socket) => socket,
+        None => {
+            let bind = if peer.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            let socket = std::net::UdpSocket::bind(bind).context("bind UDP socket for HTTP/3")?;
+            socket.set_nonblocking(true)?;
+            runtime
+                .wrap_udp_socket(socket)
+                .context("wrap HTTP/3 UDP socket")?
+        }
     };
-    let socket = std::net::UdpSocket::bind(bind).context("bind UDP socket for HTTP/3")?;
-    socket.set_nonblocking(true)?;
-    let socket = runtime
-        .wrap_udp_socket(socket)
-        .context("wrap HTTP/3 UDP socket")?;
     let socket =
         crate::runtime::outbound::port_hopping::PortHoppingUdp::wrap(socket, peer, hopping);
-    quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        None,
-        socket,
-        runtime,
-    )
-    .context("create HTTP/3 endpoint")
+    let mut endpoint_config = quinn::EndpointConfig::default();
+    if policy_transport {
+        endpoint_config
+            .max_udp_payload_size(POLICY_QUIC_MTU)
+            .context("configure HTTP/3 policy datagram receive MTU")?;
+    }
+    quinn::Endpoint::new_with_abstract_socket(endpoint_config, None, socket, runtime)
+        .context("create HTTP/3 endpoint")
 }
 
-fn make_client_config(config: &H3ConnectConfig, disable_sni: bool) -> Result<quinn::ClientConfig> {
+fn make_client_config(
+    config: &H3ConnectConfig,
+    disable_sni: bool,
+    policy_transport: bool,
+) -> Result<quinn::ClientConfig> {
     let alpn = if config.alpn.is_empty() {
         vec![b"h3".to_vec()]
     } else {
@@ -696,6 +805,12 @@ fn make_client_config(config: &H3ConnectConfig, disable_sni: bool) -> Result<qui
             .try_into()
             .context("HTTP/3 session idle timeout is out of range")?,
     ));
+    if policy_transport {
+        transport
+            .initial_mtu(POLICY_QUIC_MTU)
+            .min_mtu(POLICY_QUIC_MTU)
+            .mtu_discovery_config(None);
+    }
     client.transport_config(Arc::new(transport));
     Ok(client)
 }
@@ -710,6 +825,24 @@ async fn resolve_addr(
         .into_iter()
         .next()
         .with_context(|| format!("no address for {host}:{port}"))
+}
+
+fn policy_peer(
+    host: &str,
+    port: u16,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<SocketAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !opts.ipv6 && ip.is_ipv6() {
+            anyhow::bail!("IPv6 address blocked (ipv6=false)");
+        }
+        return Ok(SocketAddr::new(ip, port));
+    }
+
+    // Quinn needs a SocketAddr as the connection identity, but the policy UDP
+    // adapter sends by the original hostname so the lower policy owns DNS.
+    // A documentation-only address avoids leaking a redundant local lookup.
+    Ok(SocketAddr::from(([192, 0, 2, 1], port)))
 }
 
 enum WriteMessage {
@@ -1190,6 +1323,168 @@ mod tests {
         })
         .await
         .expect("HTTP/3 CONNECT-UDP test timed out");
+    }
+
+    #[tokio::test]
+    async fn reuses_policy_datagram_session_across_connect_udp_flows() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let endpoint = test_endpoint();
+            let address = endpoint.local_addr().unwrap();
+            let (finished_tx, finished_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let incoming = endpoint.accept().await.expect("client did not connect");
+                let connection = incoming.await.expect("QUIC handshake failed");
+                let datagram_connection = connection.clone();
+                let mut builder = h3::server::builder();
+                builder.enable_extended_connect(true).enable_datagram(true);
+                let mut h3: h3::server::Connection<_, Bytes> = builder
+                    .build(h3_quinn::Connection::new(connection))
+                    .await
+                    .unwrap();
+                let mut streams = Vec::new();
+                for _ in 0..2 {
+                    let resolver = h3.accept().await.unwrap().expect("missing CONNECT request");
+                    let (request, mut stream) = resolver.resolve_request().await.unwrap();
+                    assert_eq!(
+                        request.extensions().get::<h3::ext::Protocol>(),
+                        Some(&h3::ext::Protocol::CONNECT_UDP)
+                    );
+                    stream
+                        .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                        .await
+                        .unwrap();
+                    streams.push(stream);
+                }
+
+                for _ in 0..2 {
+                    let datagram = datagram_connection.read_datagram().await.unwrap();
+                    datagram_connection.send_datagram(datagram).unwrap();
+                }
+                let _ = finished_rx.await;
+                (endpoint, datagram_connection, h3, streams)
+            });
+
+            let config = H3ConnectConfig {
+                server: "proxy.example.test".into(),
+                port: address.port(),
+                username: None,
+                password: None,
+                sni: Some("proxy.example.test".into()),
+                skip_cert_verify: true,
+                server_cert_fingerprint_sha256: None,
+                client_identity: None,
+                server_cert_verify_name: None,
+                headers: None,
+                max_streams: 0,
+                alpn: Vec::new(),
+                port_hopping: None,
+            };
+            let underlying = PolicyDatagram::loopback_for_test().await.unwrap();
+            let first = open_connect_udp_over_policy(
+                &config,
+                "masque-policy-datagram-test",
+                "dns.example.test",
+                53,
+                crate::runtime::outbound::DialOptions::default(),
+                Some(underlying),
+            )
+            .await
+            .unwrap();
+            let second = open_connect_udp_over_policy(
+                &config,
+                "masque-policy-datagram-test",
+                "time.example.test",
+                123,
+                crate::runtime::outbound::DialOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            let (first_writer, mut first_reader) = first.split();
+            let (second_writer, mut second_reader) = second.split();
+            first_writer.send_datagram(b"first").unwrap();
+            second_writer.send_datagram(b"second").unwrap();
+            assert_eq!(first_reader.recv_datagram().await.unwrap(), b"first");
+            assert_eq!(second_reader.recv_datagram().await.unwrap(), b"second");
+            let _ = finished_tx.send(());
+            server.await.unwrap();
+        })
+        .await
+        .expect("HTTP/3 policy datagram reuse test timed out");
+    }
+
+    #[tokio::test]
+    async fn relays_connect_stream_over_policy_datagram() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let endpoint = test_endpoint();
+            let address = endpoint.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let incoming = endpoint.accept().await.expect("client did not connect");
+                let connection = incoming.await.expect("QUIC handshake failed");
+                let connection_guard = connection.clone();
+                let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection))
+                    .await
+                    .unwrap();
+                let resolver = h3.accept().await.unwrap().expect("missing CONNECT request");
+                let (request, mut stream) = resolver.resolve_request().await.unwrap();
+                assert_eq!(request.method(), Method::CONNECT);
+                assert_eq!(
+                    request.uri().authority().unwrap(),
+                    "target.example.test:443"
+                );
+                stream
+                    .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                    .await
+                    .unwrap();
+                let mut received = Vec::new();
+                while let Some(mut data) = stream.recv_data().await.unwrap() {
+                    while data.has_remaining() {
+                        let chunk = data.chunk();
+                        received.extend_from_slice(chunk);
+                        let length = chunk.len();
+                        data.advance(length);
+                    }
+                }
+                stream.send_data(Bytes::from(received)).await.unwrap();
+                stream.finish().await.unwrap();
+                (endpoint, connection_guard, h3)
+            });
+
+            let config = H3ConnectConfig {
+                server: "proxy.example.test".into(),
+                port: address.port(),
+                username: None,
+                password: None,
+                sni: Some("proxy.example.test".into()),
+                skip_cert_verify: true,
+                server_cert_fingerprint_sha256: None,
+                client_identity: None,
+                server_cert_verify_name: None,
+                headers: None,
+                max_streams: 1,
+                alpn: Vec::new(),
+                port_hopping: None,
+            };
+            let request = tcp_connect_request("target.example.test", 443, None).unwrap();
+            let underlying = PolicyDatagram::loopback_for_test().await.unwrap();
+            let mut stream = open_stream_over_policy(
+                &config,
+                "h3-connect-policy-datagram-test",
+                request,
+                crate::runtime::outbound::DialOptions::default(),
+                underlying,
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"through-policy").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut echoed = Vec::new();
+            stream.read_to_end(&mut echoed).await.unwrap();
+            assert_eq!(echoed, b"through-policy");
+            server.await.unwrap();
+        })
+        .await
+        .expect("HTTP/3 CONNECT policy datagram test timed out");
     }
 
     #[test]

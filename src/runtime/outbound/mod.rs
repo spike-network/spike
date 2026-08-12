@@ -1347,7 +1347,82 @@ pub(crate) async fn dial_with_datagram(
             )
             .await
         }
-        _ => bail!("datagram underlying transport requires Hysteria2 or TUIC"),
+        Outbound::H2Connect {
+            server,
+            port,
+            username,
+            password,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            client_identity,
+            server_cert_verify_name,
+            headers,
+            max_streams,
+            trust_tunnel,
+            h3: true,
+            ..
+        } => {
+            let config = h3_connect::H3ConnectConfig {
+                server: server.clone(),
+                port: *port,
+                username: username.clone(),
+                password: password.clone(),
+                sni: sni.clone(),
+                skip_cert_verify: *skip_cert_verify,
+                server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
+                client_identity: client_identity.clone(),
+                server_cert_verify_name: server_cert_verify_name.clone(),
+                headers: headers.clone(),
+                max_streams: *max_streams,
+                alpn: alpn.clone(),
+                port_hopping: None,
+            };
+            let request = h3_connect::tcp_connect_request(
+                target_host,
+                target_port,
+                trust_tunnel.then_some("spike trust-tunnel"),
+            )?;
+            h3_connect::open_stream_over_policy(&config, reuse_scope, request, opts, datagram).await
+        }
+        Outbound::Masque {
+            server,
+            port,
+            username,
+            password,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            client_identity,
+            server_cert_verify_name,
+            port_hopping,
+        } => {
+            if port_hopping.is_some() {
+                bail!("MASQUE port-hopping cannot be combined with underlying-proxy");
+            }
+            let config = h3_connect::H3ConnectConfig {
+                server: server.clone(),
+                port: *port,
+                username: username.clone(),
+                password: password.clone(),
+                sni: sni.clone(),
+                skip_cert_verify: *skip_cert_verify,
+                server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
+                client_identity: client_identity.clone(),
+                server_cert_verify_name: server_cert_verify_name.clone(),
+                headers: None,
+                max_streams: 0,
+                alpn: alpn.clone(),
+                port_hopping: None,
+            };
+            let request = h3_connect::tcp_connect_request(target_host, target_port, None)?;
+            h3_connect::open_stream_over_policy(&config, reuse_scope, request, opts, datagram).await
+        }
+        _ => bail!(
+            "datagram underlying transport requires Hysteria2, TUIC, TrustTunnel h3, or MASQUE"
+        ),
     }
 }
 

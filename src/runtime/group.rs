@@ -2255,7 +2255,11 @@ impl PolicyEngine {
         if let Some(underlying) = &leaf.underlying {
             let server = match &leaf.outbound {
                 outbound::Outbound::Hysteria2 { server, .. }
-                | outbound::Outbound::Tuic { server, .. } => Some(server.as_str()),
+                | outbound::Outbound::Tuic { server, .. }
+                | outbound::Outbound::H2Connect {
+                    server, h3: true, ..
+                }
+                | outbound::Outbound::Masque { server, .. } => Some(server.as_str()),
                 _ => None,
             };
             if let Some(server) = server {

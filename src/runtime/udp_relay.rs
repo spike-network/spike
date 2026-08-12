@@ -727,6 +727,47 @@ impl DatagramUnderlying {
 }
 
 impl PolicyDatagram {
+    #[cfg(test)]
+    pub(crate) async fn loopback_for_test() -> Result<Self> {
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let (tx, mut requests) = mpsc::channel::<UdpSessionPacket>(64);
+        let (replies, rx) = mpsc::channel::<UdpSessionPacket>(64);
+        let (done_tx, done) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let result = async {
+                let mut buffer = vec![0_u8; 65_535];
+                loop {
+                    tokio::select! {
+                        request = requests.recv() => {
+                            let Some((_host, port, payload)) = request else {
+                                return Ok(());
+                            };
+                            socket
+                                .send_to(&payload, (std::net::Ipv4Addr::LOCALHOST, port))
+                                .await?;
+                        }
+                        received = socket.recv_from(&mut buffer) => {
+                            let (length, peer) = received?;
+                            replies
+                                .send((peer.ip().to_string(), peer.port(), buffer[..length].to_vec()))
+                                .await
+                                .map_err(|_| anyhow::anyhow!("test policy datagram receiver closed"))?;
+                        }
+                    }
+                }
+            }
+            .await;
+            let _ = done_tx.send(result);
+        });
+        Ok(Self {
+            tx,
+            rx,
+            done,
+            task,
+            smart_observer: None,
+        })
+    }
+
     pub(crate) async fn send(&mut self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
         if let Some(observer) = self.smart_observer.as_mut()
             && observer.first_sent_at.is_none()
@@ -1924,6 +1965,34 @@ async fn open_leaf_datagram(
                     format!("UDP underlying-proxy `{underlying}` for `{leaf_name}`")
                 })?,
             ),
+            Outbound::Masque {
+                server,
+                port_hopping,
+                ..
+            } => {
+                if port_hopping.is_some() {
+                    bail!("MASQUE port-hopping cannot be combined with underlying-proxy");
+                }
+                PreparedUnderlying::Datagram(
+                    open_policy_datagram_inner(
+                        engine,
+                        underlying,
+                        server,
+                        chain,
+                        idle_timeout,
+                        dial_options,
+                        DatagramResolvers {
+                            target: None,
+                            probe: resolvers.probe.clone(),
+                            suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
+                        },
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("UDP underlying-proxy `{underlying}` for `{leaf_name}`")
+                    })?,
+                )
+            }
             Outbound::Socks5 { server, port, .. } => {
                 let control = engine
                     .dial_chained(
@@ -2313,14 +2382,13 @@ async fn run_outbound_session(
             if shadow_tls.is_some() {
                 bail!("MASQUE CONNECT-UDP does not support ShadowTLS");
             }
-            match underlying {
-                PreparedUnderlying::None => {}
-                PreparedUnderlying::Datagram(_)
-                | PreparedUnderlying::Stream(_)
-                | PreparedUnderlying::Socks5 { .. } => {
-                    bail!("MASQUE CONNECT-UDP requires a direct QUIC transport")
+            let underlying = match underlying {
+                PreparedUnderlying::None => None,
+                PreparedUnderlying::Datagram(datagram) => Some(datagram),
+                PreparedUnderlying::Stream(_) | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid stream transport prepared for MASQUE")
                 }
-            }
+            };
             let config = crate::runtime::outbound::h3_connect::H3ConnectConfig {
                 server,
                 port: sport,
@@ -2336,8 +2404,16 @@ async fn run_outbound_session(
                 alpn,
                 port_hopping,
             };
-            session_masque_connect_udp(reply_sink, config, reuse_scope, opts, rx, idle_timeout)
-                .await
+            session_masque_connect_udp(
+                reply_sink,
+                config,
+                reuse_scope,
+                underlying,
+                opts,
+                rx,
+                idle_timeout,
+            )
+            .await
         }
         Outbound::Hysteria2 {
             server,
@@ -3112,10 +3188,12 @@ async fn session_masque_connect_udp(
     reply_sink: UdpReplySink,
     config: crate::runtime::outbound::h3_connect::H3ConnectConfig,
     reuse_scope: String,
+    mut underlying: Option<PolicyDatagram>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
+    let policy_transport = underlying.is_some();
     let mut destinations = HashMap::<(String, u16), mpsc::Sender<Vec<u8>>>::new();
     let mut flows = JoinSet::<((String, u16), Result<()>)>::new();
     let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
@@ -3135,18 +3213,38 @@ async fn session_masque_connect_udp(
                                 "MASQUE CONNECT-UDP destination limit ({MAX_MASQUE_CONNECT_UDP_FLOWS_PER_SESSION}) reached"
                             ));
                         }
+                        let tunnel = if policy_transport {
+                            crate::runtime::outbound::h3_connect::open_connect_udp_over_policy(
+                                &config,
+                                &reuse_scope,
+                                &host,
+                                port,
+                                opts,
+                                underlying.take(),
+                            )
+                            .await
+                        } else {
+                            crate::runtime::outbound::h3_connect::open_connect_udp(
+                                &config,
+                                &reuse_scope,
+                                &host,
+                                port,
+                                opts,
+                            )
+                            .await
+                        };
+                        let tunnel = match tunnel {
+                            Ok(tunnel) => tunnel,
+                            Err(error) => break Err(error),
+                        };
                         let (sender, flow_rx) = mpsc::channel(64);
                         let flow_key = key.clone();
-                        let flow_config = config.clone();
-                        let flow_scope = reuse_scope.clone();
                         let replies = flow_reply_tx.clone();
                         flows.spawn(async move {
                             let result = masque_connect_udp_flow(
-                                &flow_config,
-                                &flow_scope,
+                                tunnel,
                                 flow_key.0.as_str(),
                                 flow_key.1,
-                                opts,
                                 flow_rx,
                                 replies,
                             )
@@ -3195,22 +3293,12 @@ async fn session_masque_connect_udp(
 }
 
 async fn masque_connect_udp_flow(
-    config: &crate::runtime::outbound::h3_connect::H3ConnectConfig,
-    reuse_scope: &str,
+    tunnel: crate::runtime::outbound::h3_connect::H3ConnectUdp,
     host: &str,
     port: u16,
-    opts: DialOptions,
     mut rx: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<UdpSessionPacket>,
 ) -> Result<()> {
-    let tunnel = crate::runtime::outbound::h3_connect::open_connect_udp(
-        config,
-        reuse_scope,
-        host,
-        port,
-        opts,
-    )
-    .await?;
     let (writer, mut reader) = tunnel.split();
     loop {
         tokio::select! {
