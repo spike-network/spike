@@ -115,6 +115,7 @@ impl SpikeProcess {
                 "run",
                 "--file",
                 profile.to_str().unwrap(),
+                "--no-profile-watch",
                 "--listen",
                 "127.0.0.1",
                 "--http-port",
@@ -632,6 +633,134 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
     network.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn tuic_v4_endurance() {
+    tuic_endurance(TuicVersion::V4).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn tuic_v5_endurance() {
+    tuic_endurance(TuicVersion::V5).await;
+}
+
+async fn tuic_endurance(version: TuicVersion) {
+    let label = match version {
+        TuicVersion::V4 => "v4",
+        TuicVersion::V5 => "v5",
+    };
+    let network = DockerNetwork::start(&format!("tuic-{label}-endurance"), false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = |name: &str| root.join("testdata/interop").join(name);
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            format!("tuic-{label}-endurance-origin"),
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            fixture("nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let udp_echo = DockerService::start(
+        DockerServiceSpec::new(
+            format!("tuic-{label}-endurance-udp"),
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .network_alias(HOST_ECHO_NAME)
+        .command([
+            "socat",
+            "UDP4-RECVFROM:7777,fork,reuseaddr",
+            "EXEC:/bin/cat",
+        ]),
+    )
+    .unwrap();
+    let udp_address = udp_echo
+        .network_address(&network, interop::IpFamily::Ipv4)
+        .unwrap()
+        .to_string();
+    let mut server = match version {
+        TuicVersion::V4 => start_tuic_v4_service(&network, "tuic-v4-endurance-server", &fixture),
+        TuicVersion::V5 => start_tuic_v5_service(&network, "tuic-v5-endurance-server", &fixture),
+    };
+    server
+        .wait_for_udp(TUIC_PORT, Duration::from_secs(30))
+        .unwrap();
+    let mut server_port = server.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
+    let mut process = SpikeProcess::start(server_port, version).await;
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let mut restarts = 0usize;
+
+    for iteration in 0..iterations {
+        let mut operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let http_port = process.http_port;
+            operations.spawn(async move {
+                assert_tcp_round_trip(
+                    http_port,
+                    &format!("TUIC {label} endurance TCP {iteration}/{operation}"),
+                )
+                .await;
+            });
+            let socks_port = process.socks_port;
+            let udp_address = udp_address.clone();
+            operations.spawn(async move {
+                assert_udp_round_trip_to(
+                    socks_port,
+                    &udp_address,
+                    7777,
+                    &format!("TUIC {label} endurance UDP {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            restart_service(&server);
+            server.refresh_host_ports().unwrap();
+            server
+                .wait_for_udp(TUIC_PORT, Duration::from_secs(30))
+                .unwrap();
+            server_port = server.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
+            process = SpikeProcess::start(server_port, version).await;
+            assert_tcp_round_trip(process.http_port, &format!("TUIC {label} restart recovery"))
+                .await;
+            assert_udp_round_trip_to(
+                process.socks_port,
+                &udp_address,
+                7777,
+                &format!("TUIC {label} UDP restart recovery"),
+            )
+            .await;
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+
+    drop(process);
+    let server_log = std::fs::read_to_string(server.stop().unwrap()).unwrap();
+    let expected_image = match version {
+        TuicVersion::V4 => "metacubex/mihomo:v1.19.29@sha256:",
+        TuicVersion::V5 => "itsusinn/tuic-server:2.0.0-dev1@sha256:",
+    };
+    assert!(server_log.contains(expected_image), "{server_log}");
+    let udp_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(udp_log.contains("nicolaka/netshoot:v0.14@sha256:"));
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(origin_log.matches("GET / HTTP/1.1").count() >= iterations * concurrency);
+    network.stop().unwrap();
+}
+
 fn udp_relay_clients(log: &str, service: &str) -> HashSet<String> {
     log.lines()
         .filter_map(|line| {
@@ -711,6 +840,24 @@ fn start_tuic_v4_service(
                 "/root/.config/mihomo/server.key",
             )
             .command(["-f", "/root/.config/mihomo/config.yaml"]),
+    )
+    .unwrap()
+}
+
+fn start_tuic_v5_service(
+    network: &DockerNetwork,
+    name: &str,
+    fixture: &impl Fn(&str) -> PathBuf,
+) -> DockerService {
+    DockerService::start(
+        DockerServiceSpec::new(name, interop::reference_image("tuic-server").unwrap())
+            .network(network)
+            .network_alias(TUIC_HOST)
+            .publish(PublishedPort::udp(TUIC_PORT))
+            .mount_read_only(fixture("tuic.toml"), "/etc/tuic/config.toml")
+            .mount_read_only(fixture("trojan-server.crt"), "/etc/tuic/server.crt")
+            .mount_read_only(fixture("trojan-server.key"), "/etc/tuic/server.key")
+            .command(["-c", "/etc/tuic/config.toml"]),
     )
     .unwrap()
 }
