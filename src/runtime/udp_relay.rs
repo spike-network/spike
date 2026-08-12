@@ -22,6 +22,7 @@ use crate::runtime::outbound::ss::{
 use crate::runtime::outbound::tuic::{TuicConfig, TuicUdpConn};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::policy::LeafPolicy;
+use crate::runtime::router::classify_udp_protocol;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
@@ -81,6 +82,7 @@ struct CachedUdpRoute {
     group_choices: Vec<UdpGroupChoice>,
     root_generation: u64,
     leaf_generation: u64,
+    protocol: &'static str,
     resolved_at: Instant,
     transport_identity: Arc<UdpTransportIdentity>,
 }
@@ -1105,14 +1107,13 @@ async fn handle_client_udp(
         .get(&cache_key)
         .is_some_and(|cached| cached.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL);
     if !fresh {
-        let matched = resolve_policy_meta(
-            &ctx.general,
-            &ctx.router,
-            &ctx.dns,
-            &ctx.geoip,
-            base_meta(from, ctx.in_port, &host, port, "UDP"),
-        )
-        .await;
+        let protocol = route_cache.get(&cache_key).map_or_else(
+            || classify_udp_protocol(payload, port),
+            |route| route.protocol,
+        );
+        let meta = base_meta(from, ctx.in_port, &host, port, protocol);
+        let matched =
+            resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
         let policy = matched.policy;
         let group = group_for_policy(engine, &policy);
         let root_generation = engine
@@ -1204,6 +1205,7 @@ async fn handle_client_udp(
                     group_choices: resolved.group_choices,
                     root_generation,
                     leaf_generation,
+                    protocol,
                     resolved_at: Instant::now(),
                 },
             );
@@ -4729,6 +4731,7 @@ mod tests {
             group_choices: resolved.group_choices,
             root_generation,
             leaf_generation,
+            protocol: "UDP",
             resolved_at: Instant::now(),
             transport_identity,
         }

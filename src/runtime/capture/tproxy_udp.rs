@@ -11,7 +11,7 @@ use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{group_for_policy, proxy_target_host, resolve_policy_meta};
-use crate::runtime::router::RequestMeta;
+use crate::runtime::router::{RequestMeta, classify_udp_protocol};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::udp_relay::{
     UDP_ROUTE_CACHE_TTL, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionRoute,
@@ -99,6 +99,7 @@ struct SessionRouteState {
     root_generation: u64,
     group_choices: Vec<UdpGroupChoice>,
     host: String,
+    protocol: &'static str,
     resolved_at: Instant,
 }
 
@@ -384,6 +385,7 @@ fn handle_datagram(
             spawn_establish(
                 datagram.source,
                 datagram.destination,
+                session.route.protocol,
                 flow,
                 snapshot,
                 conn_log,
@@ -406,6 +408,7 @@ fn handle_datagram(
     spawn_establish(
         datagram.source,
         datagram.destination,
+        classify_udp_protocol(&datagram.payload, port),
         flow,
         snapshot,
         conn_log,
@@ -425,6 +428,7 @@ fn handle_datagram(
 fn spawn_establish(
     source: SocketAddrV4,
     destination: SocketAddrV4,
+    protocol: &'static str,
     flow: TransparentUdpFlow,
     snapshot: Arc<RuntimeSnapshot>,
     conn_log: &Arc<ConnectionLog>,
@@ -447,6 +451,7 @@ fn spawn_establish(
         let outcome = establish_session(
             source,
             destination,
+            protocol,
             snapshot,
             conn_log,
             semaphore,
@@ -460,9 +465,11 @@ fn spawn_establish(
 
 /// Resolves the route and, when the transport changed, dials the outbound.
 /// Runs off the manager task; only this flow waits on it.
+#[allow(clippy::too_many_arguments)]
 async fn establish_session(
     source: SocketAddrV4,
     destination_v4: SocketAddrV4,
+    protocol: &'static str,
     snapshot: Arc<RuntimeSnapshot>,
     conn_log: Arc<ConnectionLog>,
     semaphore: Arc<Semaphore>,
@@ -480,7 +487,7 @@ async fn establish_session(
         ip: fake_domain.is_none().then_some(destination.ip()),
         src_ip: Some(IpAddr::V4(*source.ip())),
         src_port: Some(source.port()),
-        protocol: Some("UDP".into()),
+        protocol: Some(protocol.into()),
         network_ssid: std::env::var("SPIKE_SSID")
             .ok()
             .filter(|value| !value.is_empty()),
@@ -561,6 +568,7 @@ async fn establish_session(
         root_generation,
         group_choices: resolved.group_choices.clone(),
         host: wire_host,
+        protocol,
         resolved_at: Instant::now(),
     };
     if previous
@@ -680,6 +688,7 @@ mod tests {
             root_generation: 11,
             group_choices: Vec::new(),
             host: "example.com".into(),
+            protocol: "UDP",
             resolved_at: Instant::now(),
         }
     }

@@ -9,7 +9,7 @@ use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{group_for_policy, proxy_target_host, resolve_policy_meta};
-use crate::runtime::router::RequestMeta;
+use crate::runtime::router::{RequestMeta, classify_udp_protocol};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::udp_relay::{
     UDP_ROUTE_CACHE_TTL, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionPacket,
@@ -97,6 +97,7 @@ struct SessionRouteState {
     root_generation: u64,
     group_choices: Vec<UdpGroupChoice>,
     host: String,
+    protocol: &'static str,
     resolved_at: Instant,
 }
 
@@ -339,13 +340,17 @@ async fn handle_datagram(
     let host = fake_domain
         .clone()
         .unwrap_or_else(|| destination.ip().to_string());
+    let protocol = sessions.get(&datagram.flow).map_or_else(
+        || classify_udp_protocol(&datagram.payload, destination.port()),
+        |session| session.route.protocol,
+    );
     let meta = RequestMeta {
         host: host.clone(),
         port: destination.port(),
         ip: fake_domain.is_none().then_some((*destination.ip()).into()),
         src_ip: Some((*datagram.flow.source.ip()).into()),
         src_port: Some(datagram.flow.source.port()),
-        protocol: Some("UDP".into()),
+        protocol: Some(protocol.into()),
         network_ssid: std::env::var("SPIKE_SSID")
             .ok()
             .filter(|value| !value.is_empty()),
@@ -464,6 +469,7 @@ async fn handle_datagram(
         root_generation,
         group_choices: resolved.group_choices.clone(),
         host: wire_host.clone(),
+        protocol,
         resolved_at: Instant::now(),
     };
 
@@ -584,6 +590,7 @@ mod tests {
             root_generation: 11,
             group_choices: Vec::new(),
             host: "example.com".into(),
+            protocol: "UDP",
             resolved_at: Instant::now(),
         }
     }

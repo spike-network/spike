@@ -544,10 +544,11 @@ fn validate_parsed_rule(
             }
             "PROTOCOL" => {
                 let ok = [
-                    "tcp", "udp", "http", "https", "quic", "doh", "dot", "doq", "mtproto",
+                    "tcp", "udp", "http", "https", "quic", "stun", "doh", "doh3", "dot", "doq",
+                    "dns", "mtproto",
                 ]
                 .iter()
-                .any(|p| p.eq_ignore_ascii_case(val));
+                .any(|protocol| protocol.eq_ignore_ascii_case(val));
                 if !ok {
                     diags.push(Diagnostic {
                         severity: Severity::Info,
@@ -828,6 +829,20 @@ mod tests {
                     .any(|diagnostic| diagnostic.message.contains("must be one of")),
                 "accepted {value}"
             );
+        }
+    }
+
+    #[test]
+    fn accepts_quic_and_stun_protocol_values() {
+        for value in ["QUIC", "STUN", "UDP"] {
+            let profile = crate::profile::parse_str(
+                &format!("[Rule]\nPROTOCOL,{value},DIRECT\n"),
+                &crate::profile::ParseOptions::default(),
+            )
+            .unwrap();
+            let (diagnostics, _) =
+                validate_rules(&profile, &profile.all_policy_names(), true, true, true);
+            assert!(diagnostics.is_empty(), "rejected {value}: {diagnostics:?}");
         }
     }
 

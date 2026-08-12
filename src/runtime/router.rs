@@ -850,7 +850,7 @@ fn domain_suffix_match(host: &str, suffix: &str, extended: bool) -> bool {
 }
 
 fn protocol_match(req_proto: Option<&str>, rule: &str) -> bool {
-    let Some(rp) = req_proto.map(|s| s.to_ascii_uppercase()) else {
+    let Some(rp) = req_proto.map(|value| value.to_ascii_uppercase()) else {
         return false;
     };
     let rule = rule.to_ascii_uppercase();
@@ -861,8 +861,8 @@ fn protocol_match(req_proto: Option<&str>, rule: &str) -> bool {
     if rule == "TCP" && matches!(rp.as_str(), "TCP" | "HTTP" | "HTTPS") {
         return true;
     }
-    // PROTOCOL,UDP also matches QUIC for compatibility
-    if rule == "UDP" && matches!(rp.as_str(), "UDP" | "QUIC") {
+    // UDP is the umbrella for classified datagram protocols.
+    if rule == "UDP" && matches!(rp.as_str(), "UDP" | "QUIC" | "STUN") {
         return true;
     }
     // Surge: PROTOCOL,MTProto for MTProxy inbound DC dials
@@ -876,6 +876,57 @@ fn protocol_match(req_proto: Option<&str>, rule: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Classify a UDP flow from its first application datagram. Unknown and
+/// ambiguous payloads stay UDP; callers keep the result for the flow lifetime.
+pub(crate) fn classify_udp_protocol(payload: &[u8], destination_port: u16) -> &'static str {
+    if is_stun_message(payload) {
+        "STUN"
+    } else if is_quic_packet(payload, destination_port) {
+        "QUIC"
+    } else {
+        "UDP"
+    }
+}
+
+fn is_stun_message(payload: &[u8]) -> bool {
+    if payload.len() < 20 || payload[0] & 0b1100_0000 != 0 {
+        return false;
+    }
+    let declared = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+    declared.is_multiple_of(4)
+        && declared.checked_add(20) == Some(payload.len())
+        && payload[4..8] == [0x21, 0x12, 0xA4, 0x42]
+}
+
+fn is_quic_packet(payload: &[u8], destination_port: u16) -> bool {
+    let Some(&first) = payload.first() else {
+        return false;
+    };
+    if first & 0x40 == 0 {
+        return false;
+    }
+    if first & 0x80 != 0 {
+        if payload.len() < 7 {
+            return false;
+        }
+        let version = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+        let dcid_len = usize::from(payload[5]);
+        let scid_len_offset = match 6usize.checked_add(dcid_len) {
+            Some(offset) if offset < payload.len() => offset,
+            _ => return false,
+        };
+        let scid_len = usize::from(payload[scid_len_offset]);
+        version != 0
+            && scid_len_offset
+                .checked_add(1 + scid_len)
+                .is_some_and(|header_len| header_len <= payload.len())
+    } else {
+        // A short header has no self-describing connection-ID length. Limit
+        // heuristic classification to the standard HTTPS/HTTP3 port.
+        destination_port == 443 && payload.len() >= 2
+    }
 }
 
 /// Interfaces and Wi-Fi state change rarely; SUBNET rules run per
@@ -2731,6 +2782,60 @@ DOMAIN,only.example,REJECT
             }),
             "PROXY"
         );
+    }
+
+    #[test]
+    fn udp_protocol_classifier_identifies_stun_and_quic_conservatively() {
+        let mut stun = vec![0u8; 20];
+        stun[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+        stun[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        assert_eq!(classify_udp_protocol(&stun, 3478), "STUN");
+        stun[2..4].copy_from_slice(&4u16.to_be_bytes());
+        assert_eq!(classify_udp_protocol(&stun, 3478), "UDP");
+
+        let quic_long = [0xc0, 0x00, 0x00, 0x00, 0x01, 0x04, 1, 2, 3, 4, 0x02, 5, 6];
+        assert_eq!(classify_udp_protocol(&quic_long, 8443), "QUIC");
+        let version_negotiation = [0xc0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(classify_udp_protocol(&version_negotiation, 443), "UDP");
+
+        assert_eq!(classify_udp_protocol(&[0x41, 0x01], 443), "QUIC");
+        assert_eq!(classify_udp_protocol(&[0x41, 0x01], 8443), "UDP");
+        assert_eq!(classify_udp_protocol(&[0x00; 32], 443), "UDP");
+    }
+
+    #[test]
+    fn udp_rule_covers_classified_quic_and_stun() {
+        let r = router(
+            "[Rule]\n\
+             PROTOCOL,STUN,STUN\n\
+             PROTOCOL,QUIC,QUIC\n\
+             PROTOCOL,UDP,UDP\n\
+             FINAL,DIRECT\n",
+        );
+        for (protocol, expected) in [("STUN", "STUN"), ("QUIC", "QUIC"), ("UDP", "UDP")] {
+            assert_eq!(
+                r.match_policy(&RequestMeta {
+                    host: "example.test".into(),
+                    port: 443,
+                    protocol: Some(protocol.into()),
+                    ..Default::default()
+                }),
+                expected
+            );
+        }
+
+        let umbrella = router("[Rule]\nPROTOCOL,UDP,UDP\nFINAL,DIRECT\n");
+        for protocol in ["UDP", "QUIC", "STUN"] {
+            assert_eq!(
+                umbrella.match_policy(&RequestMeta {
+                    host: "example.test".into(),
+                    port: 443,
+                    protocol: Some(protocol.into()),
+                    ..Default::default()
+                }),
+                "UDP"
+            );
+        }
     }
 
     #[test]
