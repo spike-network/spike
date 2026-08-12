@@ -866,6 +866,7 @@ impl PolicyEngine {
         crate::runtime::outbound::snellv6::reuse::clear_scope(&prefix);
         crate::runtime::outbound::hysteria2::clear_session_scopes(&prefix);
         crate::runtime::outbound::tuic::clear_session_scopes(&prefix);
+        crate::runtime::outbound::h3_connect::clear_session_scopes(&prefix);
         crate::runtime::outbound::ssh::clear_session_scopes(&prefix);
         crate::runtime::outbound::wireguard::clear_session_scopes(&prefix);
         crate::runtime::outbound::tailscale::clear_session_scopes(&prefix);

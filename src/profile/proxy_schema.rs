@@ -233,7 +233,7 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         name: "trust-tunnel",
         layout: ProxyLayout::ServerPort,
         required_params: &["username", "password"],
-        optional_params: &["headers", "max-streams"],
+        optional_params: &["headers", "max-streams", "h3"],
         supports_udp_flag: false,
     },
     ProxyTypeSchema {
@@ -921,6 +921,7 @@ fn validate_one_proxy(
         "ws",
         "vmess-aead",
         "always-use-connect",
+        "h3",
     ] {
         if let Some(v) = parsed
             .params
@@ -1205,6 +1206,29 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
                 "expected credential diagnostic for {invalid}: {diags:?}"
             );
         }
+    }
+
+    #[test]
+    fn trust_tunnel_accepts_boolean_h3_only() {
+        let profile = crate::profile::parse_str(
+            "[Proxy]\n\
+             Quic = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, h3=true\n\
+             Invalid = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, h3=maybe\n\
+             WrongType = h2-connect, proxy.example.test, 443, h3=true\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let diagnostics = validate_proxies(&profile, true, true);
+        assert!(diagnostics.iter().all(|diagnostic| {
+            diagnostic.message.contains("Invalid") || diagnostic.message.contains("WrongType")
+        }));
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.message.contains("Invalid") && diagnostic.message.contains("expects boolean")
+        }));
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.message.contains("WrongType")
+                && diagnostic.message.contains("unknown parameter `h3`")
+        }));
     }
 
     #[test]

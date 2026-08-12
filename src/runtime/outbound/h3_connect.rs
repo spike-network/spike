@@ -5,16 +5,11 @@
 //! driver lifecycle, bounded session reuse, and a byte-stream adapter for an
 //! accepted CONNECT response body.
 
-// This transport foundation lands immediately before its first policy
-// consumer. Keep the intermediate commit warning-free while still compiling
-// and testing the complete module.
-#![allow(dead_code)]
-
 use crate::runtime::outbound::port_hopping::PortHoppingConfig;
 use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
 use crate::runtime::outbound::quic_session::SessionCache;
 use crate::runtime::stream::AnyStream;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use base64::Engine as _;
 use bytes::{Buf, Bytes};
 use http::Request;
@@ -43,6 +38,10 @@ const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_STREAM_WRITE_CHUNK: usize = 64 * 1024;
 const SESSION_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, thiserror::Error)]
+#[error("HTTP/3 CONNECT failed: {0}")]
+struct ConnectStatusError(http::StatusCode);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct H3ConnectConfig {
@@ -100,6 +99,29 @@ pub(crate) fn clear_session_scopes(prefix: &str) {
     session_cache().retain(|key| !key.scope.starts_with(prefix));
 }
 
+pub(crate) fn tcp_connect_request(
+    target_host: &str,
+    target_port: u16,
+    user_agent: Option<&str>,
+) -> Result<Request<()>> {
+    let host = target_host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(target_host);
+    let authority = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{target_port}")
+    } else {
+        format!("{host}:{target_port}")
+    };
+    let mut request = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("https://{authority}/"));
+    if let Some(user_agent) = user_agent {
+        request = request.header(http::header::USER_AGENT, user_agent);
+    }
+    request.body(()).context("build HTTP/3 CONNECT request")
+}
+
 pub(crate) async fn open_stream(
     config: &H3ConnectConfig,
     scope: &str,
@@ -132,6 +154,12 @@ impl H3SessionPool {
         let (session, permit) = self.reserve_or_connect(config, opts).await?;
         match session.open_stream(request, permit).await {
             Ok(stream) => Ok(stream),
+            Err(error) if error.downcast_ref::<ConnectStatusError>().is_some() => {
+                if !session.alive() {
+                    self.remove(&session).await;
+                }
+                Err(error)
+            }
             Err(error) if !session.alive() => {
                 self.remove(&session).await;
                 let (replacement, permit) = self.reserve_or_connect(config, opts).await?;
@@ -266,7 +294,7 @@ impl H3Session {
     }
 
     async fn open_stream(
-        &self,
+        self: &Arc<Self>,
         mut request: Request<()>,
         permit: OwnedSemaphorePermit,
     ) -> Result<H3ConnectStream> {
@@ -291,10 +319,21 @@ impl H3Session {
             .recv_response()
             .await
             .context("receive HTTP/3 CONNECT response")?;
-        if !response.status().is_success() {
-            bail!("HTTP/3 CONNECT failed: {}", response.status());
+        if response.status() == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            self.dead.store(true, Ordering::Release);
+            self.connection.close(
+                quinn::VarInt::from_u32(0x10c),
+                b"proxy authentication rejected",
+            );
         }
-        Ok(H3ConnectStream::new(request_stream, permit))
+        if !response.status().is_success() {
+            return Err(ConnectStatusError(response.status()).into());
+        }
+        Ok(H3ConnectStream::new(
+            request_stream,
+            permit,
+            Arc::clone(self),
+        ))
     }
 }
 
@@ -375,10 +414,11 @@ pub(crate) struct H3ConnectStream {
     shutdown_ack: Option<oneshot::Receiver<Result<(), String>>>,
     shutdown_complete: bool,
     _permit: OwnedSemaphorePermit,
+    _session: Arc<H3Session>,
 }
 
 impl H3ConnectStream {
-    fn new(stream: H3RequestStream, permit: OwnedSemaphorePermit) -> Self {
+    fn new(stream: H3RequestStream, permit: OwnedSemaphorePermit, session: Arc<H3Session>) -> Self {
         let (mut send, mut recv): (H3SendStream, H3RecvStream) = stream.split();
         let (write_tx, mut write_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let write_task = tokio::spawn(async move {
@@ -433,6 +473,7 @@ impl H3ConnectStream {
             shutdown_ack: None,
             shutdown_complete: false,
             _permit: permit,
+            _session: session,
         }
     }
 }
@@ -650,6 +691,10 @@ mod tests {
                         request.uri().authority().unwrap(),
                         "target.example.test:443"
                     );
+                    assert_eq!(
+                        request.headers()[http::header::USER_AGENT],
+                        "spike trust-tunnel"
+                    );
                     assert_eq!(request.headers()["x-spike-test"], "reusable");
                     assert_eq!(
                         request.headers()[http::header::PROXY_AUTHORIZATION],
@@ -690,11 +735,9 @@ mod tests {
                 port_hopping: None,
             };
             for payload in [b"first".as_slice(), b"second".as_slice()] {
-                let request = Request::builder()
-                    .method(Method::CONNECT)
-                    .uri("https://target.example.test:443/")
-                    .body(())
-                    .unwrap();
+                let request =
+                    tcp_connect_request("target.example.test", 443, Some("spike trust-tunnel"))
+                        .unwrap();
                 let mut stream = open_stream(
                     &config,
                     "h3-connect-test",
@@ -714,5 +757,11 @@ mod tests {
         })
         .await
         .expect("HTTP/3 CONNECT reuse test timed out");
+    }
+
+    #[test]
+    fn connect_request_brackets_ipv6_authority() {
+        let request = tcp_connect_request("[2001:db8::1]", 443, None).unwrap();
+        assert_eq!(request.uri().authority().unwrap(), "[2001:db8::1]:443");
     }
 }

@@ -497,6 +497,8 @@ pub enum Outbound {
         /// Enable RFC 9298 CONNECT-UDP over the HTTP/2 session.
         udp_relay: bool,
         trust_tunnel: bool,
+        /// Use HTTP/3 instead of the default HTTP/2 TrustTunnel transport.
+        h3: bool,
     },
     Vmess {
         server: String,
@@ -555,6 +557,9 @@ impl Outbound {
             Self::Hysteria2 { .. } => "hysteria2",
             Self::Tuic { .. } => "tuic",
             Self::Vmess { .. } => "vmess",
+            Self::H2Connect {
+                trust_tunnel: true, ..
+            } => "trust-tunnel",
             Self::H2Connect { .. } => "h2-connect",
             Self::Ssh(_) => "ssh",
             Self::WireGuard(_) => "wireguard",
@@ -575,10 +580,16 @@ impl Outbound {
             | Outbound::SnellV6 { server, port, .. }
             | Outbound::AnyTls { server, port, .. }
             | Outbound::Vmess { server, port, .. }
-            | Outbound::H2Connect { server, port, .. } => Some((server.as_str(), *port)),
+            | Outbound::H2Connect {
+                server,
+                port,
+                h3: false,
+                ..
+            } => Some((server.as_str(), *port)),
             Outbound::Ssh(config) => Some((config.server.as_str(), config.port)),
             Outbound::WireGuard(_) | Outbound::Tailscale(_) | Outbound::External(_) => None,
-            Outbound::Hysteria2 { .. }
+            Outbound::H2Connect { h3: true, .. }
+            | Outbound::Hysteria2 { .. }
             | Outbound::Tuic { .. }
             | Outbound::Direct
             | Outbound::Reject => None,
@@ -1053,7 +1064,39 @@ pub async fn dial_with_transport(
             max_streams,
             udp_relay: _,
             trust_tunnel,
+            h3,
         } => {
+            if *h3 {
+                if transport.is_some() {
+                    bail!("trust-tunnel h3 requires a UDP-capable underlying-proxy");
+                }
+                let config = crate::runtime::outbound::h3_connect::H3ConnectConfig {
+                    server: server.clone(),
+                    port: *port,
+                    username: username.clone(),
+                    password: password.clone(),
+                    sni: sni.clone(),
+                    skip_cert_verify: *skip_cert_verify,
+                    server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
+                    client_identity: client_identity.clone(),
+                    server_cert_verify_name: server_cert_verify_name.clone(),
+                    headers: headers.clone(),
+                    max_streams: *max_streams,
+                    port_hopping: None,
+                };
+                let request = crate::runtime::outbound::h3_connect::tcp_connect_request(
+                    target_host,
+                    target_port,
+                    Some("spike trust-tunnel"),
+                )?;
+                return crate::runtime::outbound::h3_connect::open_stream(
+                    &config,
+                    reuse_scope,
+                    request,
+                    opts,
+                )
+                .await;
+            }
             let cfg = crate::runtime::outbound::h2_connect::H2ConnectConfig {
                 server: server.clone(),
                 port: *port,
@@ -1881,6 +1924,7 @@ mod parse_tests {
                 max_streams: 3,
                 udp_relay: false,
                 trust_tunnel: false,
+                h3: false,
             },
         ];
 

@@ -319,6 +319,7 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("ws-headers", CapabilityStatus::Active),
     registered("vmess-aead", CapabilityStatus::Partial),
     registered("tls", CapabilityStatus::Active),
+    registered("h3", CapabilityStatus::Active),
     registered("token", CapabilityStatus::Active),
     registered("port-hopping", CapabilityStatus::Active),
     registered("port-hopping-interval", CapabilityStatus::Active),
@@ -1521,6 +1522,20 @@ fn proxy_parameter_classification(
             _ => classified(
                 CapabilityStatus::Unsupported,
                 "VMess AEAD selection is not a recognized boolean",
+            ),
+        },
+        "h3" => match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => classified(
+                CapabilityStatus::Active,
+                "selects the implemented HTTP/3 TrustTunnel transport",
+            ),
+            "false" | "0" | "no" | "off" => classified(
+                CapabilityStatus::Active,
+                "keeps the default HTTP/2 TrustTunnel transport",
+            ),
+            _ => classified(
+                CapabilityStatus::Unsupported,
+                "TrustTunnel HTTP/3 selection is not a recognized boolean",
             ),
         },
         _ => registered,

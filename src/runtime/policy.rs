@@ -1497,6 +1497,10 @@ fn outbound_from_parsed(
         }
         "h2-connect" | "trust-tunnel" => {
             let trust = p.type_name.eq_ignore_ascii_case("trust-tunnel");
+            let h3 = param_bool_strict(p, "h3")?.unwrap_or(false);
+            if h3 && !trust {
+                bail!("h3 is only supported by trust-tunnel");
+            }
             if trust && param_bool(p, &["udp-relay"]) {
                 bail!("trust-tunnel does not support udp-relay");
             }
@@ -1534,6 +1538,7 @@ fn outbound_from_parsed(
                 ),
                 udp_relay: !trust && param_bool(p, &["udp-relay"]),
                 trust_tunnel: trust,
+                h3,
             })
         }
         "vmess" => {
@@ -2320,6 +2325,7 @@ mod tests {
                 username: Some(ref username),
                 password: Some(ref password),
                 trust_tunnel: true,
+                h3: false,
                 ..
             } if username == "mock-user" && password == "mock-pass"
         ));
@@ -2329,6 +2335,7 @@ mod tests {
                 username: None,
                 password: None,
                 trust_tunnel: false,
+                h3: false,
                 ..
             }
         ));
@@ -2342,6 +2349,7 @@ mod tests {
             Outbound::H2Connect {
                 udp_relay: true,
                 trust_tunnel: false,
+                h3: false,
                 ..
             }
         ));
@@ -2350,6 +2358,7 @@ mod tests {
             Outbound::H2Connect {
                 udp_relay: false,
                 trust_tunnel: false,
+                h3: false,
                 ..
             }
         ));
@@ -2361,6 +2370,37 @@ mod tests {
             "h2-connect, proxy.example.test, 443, udp-relay=true, shadow-tls-password=mock-secret, shadow-tls-sni=cover.example.test"
         )
         .is_err());
+    }
+
+    #[test]
+    fn trust_tunnel_h3_is_explicit_and_type_scoped() {
+        assert!(matches!(
+            outbound_from_proxy_body(
+                "trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, h3=true"
+            )
+            .unwrap(),
+            Outbound::H2Connect {
+                trust_tunnel: true,
+                h3: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            outbound_from_proxy_body(
+                "trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass"
+            )
+            .unwrap(),
+            Outbound::H2Connect {
+                trust_tunnel: true,
+                h3: false,
+                ..
+            }
+        ));
+        assert!(outbound_from_proxy_body(
+            "trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, h3=maybe"
+        )
+        .is_err());
+        assert!(outbound_from_proxy_body("h2-connect, proxy.example.test, 443, h3=true").is_err());
     }
 
     #[test]

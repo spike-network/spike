@@ -2264,6 +2264,7 @@ async fn run_outbound_session(
             max_streams,
             udp_relay,
             trust_tunnel,
+            h3: _,
         } => {
             if !udp_relay || trust_tunnel {
                 bail!("h2-connect requires udp-relay=true for CONNECT-UDP");
