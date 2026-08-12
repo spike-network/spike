@@ -103,10 +103,25 @@ pub(crate) struct GroupProbeResult {
     pub ok: bool,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
+    pub udp: Option<GroupUdpProbeResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupProbeSnapshot {
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub checked_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupUdpProbeResult {
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupUdpProbeSnapshot {
     pub ok: bool,
     pub latency_ms: Option<u64>,
     pub checked_at_unix_ms: u64,
@@ -121,6 +136,9 @@ struct MemberHealth {
     /// Last explicit latency probe, kept separately from dial health so
     /// successful real traffic cannot overwrite the controller result.
     last_probe: Option<GroupProbeSnapshot>,
+    /// Last explicit UDP DNS round-trip. This does not influence TCP health,
+    /// latency ordering, fail streaks, or automatic group selection.
+    last_udp_probe: Option<GroupUdpProbeSnapshot>,
     alive: bool,
     /// Consecutive failures (probe or dial).
     fail_streak: u32,
@@ -148,6 +166,7 @@ impl Default for MemberHealth {
             rtt_ms: None,
             checked_at: None,
             last_probe: None,
+            last_udp_probe: None,
             alive: true, // optimistic until proven dead
             fail_streak: 0,
             first_data_delay_ms: None,
@@ -836,6 +855,28 @@ impl PolicyEngine {
             .iter()
             .filter_map(|member| {
                 resolve_member_probe_snapshot(
+                    &self.table,
+                    &state,
+                    group,
+                    member,
+                    &mut HashSet::new(),
+                    0,
+                )
+                .map(|snapshot| (member.clone(), snapshot))
+            })
+            .collect()
+    }
+
+    pub(crate) async fn group_udp_probe_snapshots(
+        &self,
+        group: &GroupDef,
+    ) -> HashMap<String, GroupUdpProbeSnapshot> {
+        let state = self.state.read().await;
+        group
+            .members
+            .iter()
+            .filter_map(|member| {
+                resolve_member_udp_probe_snapshot(
                     &self.table,
                     &state,
                     group,
@@ -3700,7 +3741,7 @@ impl PolicyEngine {
                 set.spawn(async move {
                     #[cfg(test)]
                     eng.record_probe_group_instance(&group);
-                    let _ = eng.probe_member(group.as_ref(), &m, resolver).await;
+                    let _ = eng.probe_member_health(group.as_ref(), &m, resolver).await;
                 });
             }
         }
@@ -3712,7 +3753,7 @@ impl PolicyEngine {
                 set.spawn(async move {
                     #[cfg(test)]
                     eng.record_probe_group_instance(&group);
-                    let _ = eng.probe_member(group.as_ref(), &m, resolver).await;
+                    let _ = eng.probe_member_health(group.as_ref(), &m, resolver).await;
                 });
             }
         }
@@ -3767,6 +3808,65 @@ impl PolicyEngine {
         result
     }
 
+    /// Run the normal TCP latency probe and, when configured, a UDP DNS
+    /// round-trip in parallel. The UDP outcome is deliberately observational:
+    /// it never changes TCP health or group selection.
+    pub(crate) async fn probe_member_health(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        member: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> (Result<u64>, Option<GroupUdpProbeResult>) {
+        let udp_config = self.table.find_leaf(member).cloned().and_then(|leaf| {
+            leaf.test_udp
+                .clone()
+                .or_else(|| self.table.proxy_test_udp.clone())
+                .map(|target| (target, probe_timeout(&leaf, group, self.table.test_timeout)))
+        });
+        let tcp_resolver = resolver.clone();
+        let tcp = self.probe_member(group, member, tcp_resolver);
+        let udp = async {
+            let (target, udp_timeout) = udp_config?;
+            let started = Instant::now();
+            let outcome = timeout(
+                udp_timeout,
+                probe_udp_policy(self, member, &target, udp_timeout, resolver),
+            )
+            .await;
+            let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let result = match outcome {
+                Ok(Ok(latency_ms)) => GroupUdpProbeResult {
+                    ok: true,
+                    latency_ms: Some(latency_ms),
+                    error: None,
+                },
+                Ok(Err(error)) => GroupUdpProbeResult {
+                    ok: false,
+                    latency_ms: Some(elapsed_ms),
+                    error: Some(probe_error_detail(&error)),
+                },
+                Err(_) => GroupUdpProbeResult {
+                    ok: false,
+                    latency_ms: Some(elapsed_ms),
+                    error: Some("UDP probe timeout".into()),
+                },
+            };
+            self.record_udp_probe_snapshot(
+                group,
+                member,
+                GroupUdpProbeSnapshot {
+                    ok: result.ok,
+                    latency_ms: result.latency_ms,
+                    checked_at_unix_ms: unix_time_ms(),
+                },
+            )
+            .await;
+            Some(result)
+        };
+        let (tcp, udp) = tokio::join!(tcp, udp);
+        (tcp, udp)
+    }
+
     async fn record_probe_snapshot(
         &self,
         group: &GroupDef,
@@ -3794,6 +3894,36 @@ impl PolicyEngine {
                 .entry(health_key(&owner, member))
                 .or_default()
                 .last_probe = Some(snapshot.clone());
+        }
+    }
+
+    async fn record_udp_probe_snapshot(
+        &self,
+        group: &GroupDef,
+        member: &str,
+        snapshot: GroupUdpProbeSnapshot,
+    ) {
+        let owners = self
+            .table
+            .groups
+            .values()
+            .filter(|candidate| {
+                candidate.name.eq_ignore_ascii_case(&group.name)
+                    || candidate
+                        .members
+                        .iter()
+                        .chain(candidate.default_member.iter())
+                        .any(|configured| configured.eq_ignore_ascii_case(member))
+            })
+            .map(|candidate| candidate.name.clone())
+            .collect::<Vec<_>>();
+        let mut state = self.state.write().await;
+        for owner in owners {
+            state
+                .health
+                .entry(health_key(&owner, member))
+                .or_default()
+                .last_udp_probe = Some(snapshot.clone());
         }
     }
 
@@ -4384,19 +4514,23 @@ fn spawn_indexed_probe(
     let group = Arc::clone(group);
     probes.spawn(async move {
         let started = Instant::now();
-        let outcome = engine.probe_member(group.as_ref(), &member, resolver).await;
+        let (outcome, udp) = engine
+            .probe_member_health(group.as_ref(), &member, resolver)
+            .await;
         let result = match outcome {
             Ok(latency_ms) => GroupProbeResult {
                 member,
                 ok: true,
                 latency_ms: Some(latency_ms),
                 error: None,
+                udp,
             },
             Err(error) => GroupProbeResult {
                 member,
                 ok: false,
                 latency_ms: Some(started.elapsed().as_millis() as u64),
                 error: Some(probe_error_detail(&error)),
+                udp,
             },
         };
         (index, result)
@@ -4487,6 +4621,64 @@ fn resolve_member_probe_snapshot(
     best
 }
 
+fn resolve_member_udp_probe_snapshot(
+    table: &PolicyTable,
+    state: &GroupRuntimeState,
+    group: &GroupDef,
+    member: &str,
+    visited: &mut HashSet<String>,
+    depth: u8,
+) -> Option<GroupUdpProbeSnapshot> {
+    if let Some(snapshot) = state
+        .health
+        .get(&health_key(&group.name, member))
+        .and_then(|health| health.last_udp_probe.clone())
+    {
+        return Some(snapshot);
+    }
+    if depth >= MAX_POLICY_CHAIN_HOPS {
+        return None;
+    }
+
+    let nested = table.find_group(member)?;
+    let identity = policy_identity_key(&nested.name);
+    if !visited.insert(identity.clone()) {
+        return None;
+    }
+    if let Some(selected) = current_probe_choice(nested, state)
+        && let Some(snapshot) = resolve_member_udp_probe_snapshot(
+            table,
+            state,
+            nested,
+            &selected,
+            visited,
+            depth.saturating_add(1),
+        )
+    {
+        visited.remove(&identity);
+        return Some(snapshot);
+    }
+
+    let mut best = None;
+    for candidate in nested.members.iter().chain(nested.default_member.iter()) {
+        let Some(snapshot) = resolve_member_udp_probe_snapshot(
+            table,
+            state,
+            nested,
+            candidate,
+            visited,
+            depth.saturating_add(1),
+        ) else {
+            continue;
+        };
+        if udp_probe_snapshot_is_better(best.as_ref(), &snapshot) {
+            best = Some(snapshot);
+        }
+    }
+    visited.remove(&identity);
+    best
+}
+
 fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<String> {
     if let Some(selected) = state.selected.get(&group.name) {
         return Some(selected.clone());
@@ -4525,6 +4717,23 @@ fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<S
 fn probe_snapshot_is_better(
     current: Option<&GroupProbeSnapshot>,
     candidate: &GroupProbeSnapshot,
+) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    match (current.ok, candidate.ok) {
+        (false, true) => true,
+        (true, false) => false,
+        (true, true) => {
+            candidate.latency_ms.unwrap_or(u64::MAX) < current.latency_ms.unwrap_or(u64::MAX)
+        }
+        (false, false) => candidate.checked_at_unix_ms > current.checked_at_unix_ms,
+    }
+}
+
+fn udp_probe_snapshot_is_better(
+    current: Option<&GroupUdpProbeSnapshot>,
+    candidate: &GroupUdpProbeSnapshot,
 ) -> bool {
     let Some(current) = current else {
         return true;
@@ -4683,6 +4892,57 @@ async fn probe_policy(
             );
             Ok(round1_ms)
         }
+    }
+}
+
+async fn probe_udp_policy(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    target: &crate::runtime::general::UdpProbeTarget,
+    probe_timeout: Duration,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    probe_udp_policy_at_port(engine, policy, target, 53, probe_timeout, resolver).await
+}
+
+async fn probe_udp_policy_at_port(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    target: &crate::runtime::general::UdpProbeTarget,
+    server_port: u16,
+    probe_timeout: Duration,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    let server = target.server.to_string();
+    let query = crate::runtime::dns::build_probe_query(&target.hostname)?;
+    let mut datagram = crate::runtime::udp_relay::open_policy_probe_datagram(
+        engine,
+        policy,
+        &server,
+        Vec::new(),
+        probe_timeout,
+        engine.dial_options(),
+        resolver,
+    )
+    .await
+    .with_context(|| format!("open UDP probe policy `{policy}`"))?;
+
+    let started = Instant::now();
+    datagram
+        .send(server, server_port, query.clone())
+        .await
+        .with_context(|| format!("send UDP DNS probe through policy `{policy}`"))?;
+    loop {
+        let (_, port, response) = datagram
+            .recv()
+            .await
+            .with_context(|| format!("receive UDP DNS probe through policy `{policy}`"))?;
+        if port != server_port {
+            continue;
+        }
+        crate::runtime::dns::validate_probe_response(&query, &response)
+            .with_context(|| format!("invalid UDP DNS response through policy `{policy}`"))?;
+        return Ok((started.elapsed().as_millis() as u64).max(1));
     }
 }
 
@@ -4871,6 +5131,7 @@ mod tests {
     use super::*;
     use crate::profile::{BUILTIN_REJECT_POLICIES, ParseOptions, parse_str};
     use crate::runtime::router::{RequestMeta, Router};
+    use std::net::Ipv4Addr;
     use std::path::PathBuf;
     use tokio::net::TcpListener;
 
@@ -4908,6 +5169,17 @@ mod tests {
                 },
             )
             .await;
+        previous
+            .record_udp_probe_snapshot(
+                &previous_group,
+                "Keep",
+                GroupUdpProbeSnapshot {
+                    ok: true,
+                    latency_ms: Some(61),
+                    checked_at_unix_ms: 124,
+                },
+            )
+            .await;
         previous.set_url_test_winner("Auto", "Keep").await;
         previous
             .state
@@ -4938,6 +5210,14 @@ mod tests {
             })
         );
         assert!(!snapshots.contains_key("New"));
+        assert_eq!(
+            current
+                .group_udp_probe_snapshots(current_group)
+                .await
+                .get("Keep")
+                .and_then(|snapshot| snapshot.latency_ms),
+            Some(61)
+        );
         assert_eq!(
             current.current_selection("Auto").await.as_deref(),
             Some("Keep")
@@ -6611,6 +6891,120 @@ G = url-test, DIRECT
         assert!(results[0].ok, "{:?}", results[0].error);
         assert!(results[0].latency_ms.is_some());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_probe_round_trip_is_reported_without_changing_tcp_health() {
+        let udp_server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let udp_port = udp_server.local_addr().unwrap().port();
+        let udp_task = tokio::spawn(async move {
+            let mut buffer = [0_u8; 512];
+            let (length, peer) = udp_server.recv_from(&mut buffer).await.unwrap();
+            let mut response = buffer[..length].to_vec();
+            response[2] |= 0x80;
+            udp_server.send_to(&response, peer).await.unwrap();
+        });
+        let http_server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let http_port = http_server.local_addr().unwrap().port();
+        let http_task = tokio::spawn(async move {
+            let (mut stream, _) = http_server.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let engine = engine_from_profile(&format!(
+            "[General]\nproxy-test-url=http://127.0.0.1:{http_port}/probe\ntest-timeout=2\n[Proxy Group]\nG=url-test,DIRECT\n"
+        ));
+        let group = engine.table().find_group("G").unwrap();
+        let target = crate::runtime::general::UdpProbeTarget {
+            hostname: "probe.example.test".into(),
+            server: Ipv4Addr::LOCALHOST,
+        };
+        let tcp = engine.probe_member(group, "DIRECT", None);
+        let udp = probe_udp_policy_at_port(
+            &engine,
+            "DIRECT",
+            &target,
+            udp_port,
+            Duration::from_secs(2),
+            None,
+        );
+        let (tcp, udp) = tokio::join!(tcp, udp);
+        assert!(tcp.is_ok(), "{tcp:?}");
+        assert!(udp.is_ok(), "{udp:?}");
+
+        let failed_udp = tokio::time::timeout(
+            Duration::from_millis(20),
+            probe_udp_policy_at_port(
+                &engine,
+                "DIRECT",
+                &target,
+                0,
+                Duration::from_millis(20),
+                None,
+            ),
+        )
+        .await;
+        assert!(failed_udp.is_err());
+        let health = engine.state.read().await;
+        let direct = health.health.get(&health_key("G", "DIRECT")).unwrap();
+        assert!(direct.alive);
+        assert_eq!(direct.fail_streak, 0);
+        assert!(direct.rtt_ms.is_some());
+
+        udp_task.await.unwrap();
+        http_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_probe_snapshot_is_stored_separately_from_tcp_snapshot() {
+        let engine = engine_from_profile("[Proxy]\nLeaf=direct\n[Proxy Group]\nG=url-test,Leaf\n");
+        let group = engine.table().find_group("G").unwrap();
+        engine
+            .record_probe_snapshot(
+                group,
+                "Leaf",
+                GroupProbeSnapshot {
+                    ok: true,
+                    latency_ms: Some(31),
+                    checked_at_unix_ms: 100,
+                },
+            )
+            .await;
+        engine
+            .record_udp_probe_snapshot(
+                group,
+                "Leaf",
+                GroupUdpProbeSnapshot {
+                    ok: false,
+                    latency_ms: Some(900),
+                    checked_at_unix_ms: 101,
+                },
+            )
+            .await;
+
+        assert_eq!(
+            engine
+                .group_probe_snapshots(group)
+                .await
+                .get("Leaf")
+                .and_then(|snapshot| snapshot.latency_ms),
+            Some(31)
+        );
+        assert_eq!(
+            engine.group_udp_probe_snapshots(group).await.get("Leaf"),
+            Some(&GroupUdpProbeSnapshot {
+                ok: false,
+                latency_ms: Some(900),
+                checked_at_unix_ms: 101,
+            })
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use crate::profile::{
     BUILTIN_POLICIES, Entry, Profile, is_builtin_reject_policy, parse_group_body, parse_proxy_body,
 };
+use crate::runtime::general::UdpProbeTarget;
 use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::shadow_tls::{ShadowTlsConfig, ShadowTlsVersion};
 use crate::runtime::outbound::ss::SsMethod;
@@ -133,6 +134,8 @@ pub struct LeafPolicy {
     pub test_url: Option<String>,
     /// Optional per-policy probe timeout (`test-timeout`).
     pub test_timeout: Option<Duration>,
+    /// Optional per-policy DNS round-trip endpoint (`test-udp`).
+    pub test_udp: Option<UdpProbeTarget>,
 }
 
 impl From<Outbound> for LeafPolicy {
@@ -149,6 +152,7 @@ impl From<Outbound> for LeafPolicy {
             underlying: None,
             test_url: None,
             test_timeout: None,
+            test_udp: None,
         }
     }
 }
@@ -175,6 +179,7 @@ pub struct PolicyTable {
     /// From `[General] proxy-test-url` / `internet-test-url`.
     pub proxy_test_url: String,
     pub test_timeout: Duration,
+    pub proxy_test_udp: Option<UdpProbeTarget>,
     pub(crate) udp_policy_not_supported_behaviour:
         crate::runtime::general::UdpPolicyNotSupportedBehaviour,
     keystore: KeystoreStore,
@@ -468,6 +473,7 @@ impl PolicyTable {
         let general = crate::runtime::general::GeneralSettings::from_profile(profile);
         let proxy_test_url = general.effective_proxy_test_url().to_string();
         let test_timeout = general.test_timeout;
+        let proxy_test_udp = general.proxy_test_udp.clone();
         let udp_policy_not_supported_behaviour = general.udp_policy_not_supported_behaviour;
 
         let mut table = Self {
@@ -476,6 +482,7 @@ impl PolicyTable {
             group_order,
             proxy_test_url,
             test_timeout,
+            proxy_test_udp,
             udp_policy_not_supported_behaviour,
             keystore,
         };
@@ -1048,6 +1055,12 @@ fn leaf_from_proxy_body_with_keystore(
         ),
         None => None,
     };
+    let test_udp = param_str(&p, "test-udp")
+        .map(|value| {
+            UdpProbeTarget::parse(&value)
+                .map_err(|error| anyhow::anyhow!("invalid test-udp `{value}`: {error}"))
+        })
+        .transpose()?;
     let interface = match param_str(&p, "interface") {
         Some(name) => Some(crate::runtime::outbound::InterfaceBinding::new(
             name.trim().trim_matches('"'),
@@ -1110,6 +1123,7 @@ fn leaf_from_proxy_body_with_keystore(
         underlying,
         test_url,
         test_timeout,
+        test_udp,
     })
 }
 
@@ -2644,7 +2658,7 @@ mod tests {
     #[test]
     fn per_policy_probe_settings_are_parsed() {
         let leaf = leaf_from_proxy_body(
-            "http, 1.2.3.4, 8080, test-url=https://probe.example.test/204, test-timeout=45",
+            "http, 1.2.3.4, 8080, test-url=https://probe.example.test/204, test-timeout=45, test-udp=dns.example.test@203.0.113.53",
         )
         .unwrap();
         assert_eq!(
@@ -2652,6 +2666,12 @@ mod tests {
             Some("https://probe.example.test/204")
         );
         assert_eq!(leaf.test_timeout, Some(Duration::from_secs(45)));
+        assert_eq!(
+            leaf.test_udp
+                .as_ref()
+                .map(|target| target.hostname.as_str()),
+            Some("dns.example.test")
+        );
     }
 
     #[test]
@@ -2659,6 +2679,14 @@ mod tests {
         let error =
             leaf_from_proxy_body("http, 1.2.3.4, 8080, test-timeout=eventually").unwrap_err();
         assert!(error.to_string().contains("invalid test-timeout"));
+    }
+
+    #[test]
+    fn invalid_per_policy_udp_probe_target_is_rejected() {
+        let error =
+            leaf_from_proxy_body("http, 1.2.3.4, 8080, test-udp=dns.example.test@2001:db8::53")
+                .unwrap_err();
+        assert!(error.to_string().contains("invalid test-udp"));
     }
 
     #[test]

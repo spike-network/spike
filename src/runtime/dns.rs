@@ -5110,6 +5110,14 @@ fn system_dns_servers() -> Result<Vec<SocketAddr>> {
     Ok(servers)
 }
 
+pub(crate) fn build_probe_query(name: &str) -> Result<Vec<u8>> {
+    build_query(name, 1)
+}
+
+pub(crate) fn validate_probe_response(query: &[u8], response: &[u8]) -> Result<()> {
+    validate_dns_response(query, response)
+}
+
 fn build_query(name: &str, qtype: u16) -> Result<Vec<u8>> {
     let id = rand::random::<u16>();
     let mut out = Vec::with_capacity(64);

@@ -1886,7 +1886,7 @@ fn print_control_group_test(test: &ControlGroupTest) {
     println!("ok: {}", test.ok);
     for result in &test.results {
         println!(
-            "{}  status={}  latency_ms={}{}",
+            "{}  status={}  latency_ms={}  udp_status={}  udp_latency_ms={}{}{}",
             result.member,
             if result.ok { "ok" } else { "failed" },
             result
@@ -1894,9 +1894,22 @@ fn print_control_group_test(test: &ControlGroupTest) {
                 .map(|latency| latency.to_string())
                 .unwrap_or_else(|| "-".into()),
             result
+                .udp_ok
+                .map(|ok| if ok { "ok" } else { "failed" })
+                .unwrap_or("-"),
+            result
+                .udp_latency_ms
+                .map(|latency| latency.to_string())
+                .unwrap_or_else(|| "-".into()),
+            result
                 .error
                 .as_deref()
                 .map(|error| format!("  error={}", single_line(error)))
+                .unwrap_or_default(),
+            result
+                .udp_error
+                .as_deref()
+                .map(|error| format!("  udp_error={}", single_line(error)))
                 .unwrap_or_default()
         );
     }

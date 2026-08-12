@@ -894,10 +894,18 @@ impl ControlPlane {
             let override_member = snap.engine.current_override(name).await;
             let smart = snap.engine.smart_group_report(g).await;
             let probe_snapshots = snap.engine.group_probe_snapshots(g).await;
+            let udp_probe_snapshots = snap.engine.group_udp_probe_snapshots(g).await;
             let member_info = g
                 .members
                 .iter()
-                .map(|member| control_group_member_info(table, member, probe_snapshots.get(member)))
+                .map(|member| {
+                    control_group_member_info(
+                        table,
+                        member,
+                        probe_snapshots.get(member),
+                        udp_probe_snapshots.get(member),
+                    )
+                })
                 .collect();
             out.push(crate::runtime::ControlGroup {
                 name: name.clone(),
@@ -941,6 +949,9 @@ impl ControlPlane {
                 ok: result.ok,
                 latency_ms: result.latency_ms,
                 error: result.error,
+                udp_ok: result.udp.as_ref().map(|udp| udp.ok),
+                udp_latency_ms: result.udp.as_ref().and_then(|udp| udp.latency_ms),
+                udp_error: result.udp.and_then(|udp| udp.error),
             })
             .collect();
         let test = crate::runtime::ControlGroupTest {
@@ -1001,6 +1012,7 @@ fn control_group_member_info(
     table: &PolicyTable,
     member: &str,
     last_test: Option<&crate::runtime::group::GroupProbeSnapshot>,
+    last_udp_test: Option<&crate::runtime::group::GroupUdpProbeSnapshot>,
 ) -> crate::runtime::ControlGroupMemberInfo {
     let (member_type, udp) = if member.eq_ignore_ascii_case("DIRECT") {
         ("direct", true)
@@ -1025,6 +1037,9 @@ fn control_group_member_info(
         last_test_ok: last_test.map(|snapshot| snapshot.ok),
         last_test_ms: last_test.and_then(|snapshot| snapshot.latency_ms),
         last_test_at_unix_ms: last_test.map(|snapshot| snapshot.checked_at_unix_ms),
+        last_udp_test_ok: last_udp_test.map(|snapshot| snapshot.ok),
+        last_udp_test_ms: last_udp_test.and_then(|snapshot| snapshot.latency_ms),
+        last_udp_test_at_unix_ms: last_udp_test.map(|snapshot| snapshot.checked_at_unix_ms),
     }
 }
 

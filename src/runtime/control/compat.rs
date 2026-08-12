@@ -153,7 +153,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("internet-test-url", CapabilityStatus::Active),
     registered("proxy-test-url", CapabilityStatus::Active),
     registered("test-timeout", CapabilityStatus::Active),
-    registered("proxy-test-udp", CapabilityStatus::ParseOnly),
+    registered("proxy-test-udp", CapabilityStatus::Active),
     registered("external-controller-access", CapabilityStatus::Active),
     registered("http-api", CapabilityStatus::Active),
     registered("http-api-tls", CapabilityStatus::ParseOnly),
@@ -291,7 +291,7 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("block-quic", CapabilityStatus::Active),
     registered("test-url", CapabilityStatus::Active),
     registered("test-timeout", CapabilityStatus::Active),
-    registered("test-udp", CapabilityStatus::ParseOnly),
+    registered("test-udp", CapabilityStatus::Active),
     registered("underlying-proxy", CapabilityStatus::Active),
     registered("skip-cert-verify", CapabilityStatus::Partial),
     registered("skip-server-cert-verify", CapabilityStatus::Partial),
@@ -996,6 +996,10 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "configures proxy-group health probes",
         ),
+        "proxy-test-udp" => classified(
+            CapabilityStatus::Active,
+            "configures policy UDP relay health checks using a DNS round-trip",
+        ),
         "http-api" | "external-controller-access" | "http-api-web-dashboard" => classified(
             CapabilityStatus::Active,
             "configures the opt-in control API at process start",
@@ -1061,8 +1065,7 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "drops classified QUIC datagrams on transparent TUN and TPROXY paths according to the global and resolved leaf policy modes",
         ),
-        "proxy-test-udp"
-        | "replica"
+        "replica"
         | "http-api-tls"
         | "ipv6-vif"
         | "icmp-forwarding"
@@ -1326,7 +1329,17 @@ fn proxy_parameter_classification(
             CapabilityStatus::Active,
             "controls classified QUIC datagrams after this policy is resolved on transparent UDP paths",
         ),
-        "no-error-alert" | "hybrid" | "test-udp" => classified(
+        "test-udp" => match crate::runtime::general::UdpProbeTarget::parse(value) {
+            Ok(_) => classified(
+                CapabilityStatus::Active,
+                "overrides the UDP DNS round-trip endpoint for this policy",
+            ),
+            Err(_) => classified(
+                CapabilityStatus::Unsupported,
+                "UDP probe target must use hostname@IPv4 syntax",
+            ),
+        },
+        "no-error-alert" | "hybrid" => classified(
             CapabilityStatus::ParseOnly,
             "parameter is accepted by the proxy schema but not consumed by the runtime",
         ),
@@ -2302,7 +2315,7 @@ enabled = true
     fn parameter_and_modifier_capabilities_are_reported_per_occurrence() {
         let profile = parse_str(
             "[Proxy]\n\
-             Edge = http, proxy.example, 8080, interface=en0, ip-version=prefer-v4, tfo=true, tos=16, ecn=true, block-quic=on, test-udp=true, test-url=https://example.com/generate_204, underlying-proxy=DIRECT\n\
+             Edge = http, proxy.example, 8080, interface=en0, ip-version=prefer-v4, tfo=true, tos=16, ecn=true, block-quic=on, test-udp=probe.example.test@203.0.113.53, test-url=https://example.com/generate_204, underlying-proxy=DIRECT\n\
              [Proxy Group]\n\
              Auto = url-test, Edge, include-all-proxies=true, policy-regex-filter=^Edge$, hidden=true, no-alert=true\n\
              [Rule]\n\
@@ -2329,7 +2342,7 @@ enabled = true
             &findings,
             CapabilityCategory::ProxyParameter,
             "test-udp",
-            CapabilityStatus::ParseOnly,
+            CapabilityStatus::Active,
         );
         assert_finding_status(
             &findings,

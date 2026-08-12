@@ -427,8 +427,8 @@ fn spawn_leaf_probe(
 ) {
     probes.spawn(async move {
         let started = Instant::now();
-        let outcome = engine
-            .probe_member(group.as_ref(), &member, Some(resolver))
+        let (outcome, udp) = engine
+            .probe_member_health(group.as_ref(), &member, Some(resolver))
             .await;
         let result = match outcome {
             Ok(latency_ms) => ControlGroupTestResult {
@@ -436,12 +436,18 @@ fn spawn_leaf_probe(
                 ok: true,
                 latency_ms: Some(latency_ms),
                 error: None,
+                udp_ok: udp.as_ref().map(|udp| udp.ok),
+                udp_latency_ms: udp.as_ref().and_then(|udp| udp.latency_ms),
+                udp_error: udp.and_then(|udp| udp.error),
             },
             Err(error) => ControlGroupTestResult {
                 member,
                 ok: false,
                 latency_ms: Some(started.elapsed().as_millis() as u64),
                 error: Some(format!("{error:#}")),
+                udp_ok: udp.as_ref().map(|udp| udp.ok),
+                udp_latency_ms: udp.as_ref().and_then(|udp| udp.latency_ms),
+                udp_error: udp.and_then(|udp| udp.error),
             },
         };
         (index, result)

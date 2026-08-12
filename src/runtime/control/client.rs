@@ -417,6 +417,15 @@ pub struct ControlGroupMemberInfo {
     /// Wall-clock time of the most recent explicit probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_test_at_unix_ms: Option<u64>,
+    /// Outcome of the most recent UDP DNS round-trip, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_udp_test_ok: Option<bool>,
+    /// UDP DNS round-trip latency, or elapsed time before the last failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_udp_test_ms: Option<u64>,
+    /// Wall-clock time of the most recent UDP relay probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_udp_test_at_unix_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -507,6 +516,12 @@ pub struct ControlGroupTestResult {
     pub ok: bool,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1158,12 +1173,7 @@ impl ControlApiClient {
         }
         if test.results.is_empty()
             || test.ok != test.results.iter().all(|result| result.ok)
-            || test.results.iter().any(|result| {
-                result.member.is_empty()
-                    || result.latency_ms.is_none()
-                    || (result.ok && result.error.is_some())
-                    || (!result.ok && result.error.is_none())
-            })
+            || test.results.iter().any(group_test_result_is_invalid)
         {
             return Err(ControlClientError::InvalidGroup(
                 "group test result invariants are invalid".into(),
@@ -1514,12 +1524,7 @@ fn validate_group_test_task(task: &ControlGroupTestTask) -> Result<(), ControlCl
         || task.total == 0
         || task.completed > task.total
         || task.results.len() != task.completed
-        || task.results.iter().any(|result| {
-            result.member.is_empty()
-                || result.latency_ms.is_none()
-                || (result.ok && result.error.is_some())
-                || (!result.ok && result.error.is_none())
-        })
+        || task.results.iter().any(group_test_result_is_invalid)
         || terminal != task.completed_at_unix_ms.is_some()
         || !valid_status
     {
@@ -1528,6 +1533,19 @@ fn validate_group_test_task(task: &ControlGroupTestTask) -> Result<(), ControlCl
         ));
     }
     Ok(())
+}
+
+fn group_test_result_is_invalid(result: &ControlGroupTestResult) -> bool {
+    let invalid_tcp = result.member.is_empty()
+        || result.latency_ms.is_none()
+        || (result.ok && result.error.is_some())
+        || (!result.ok && result.error.is_none());
+    let invalid_udp = match result.udp_ok {
+        None => result.udp_latency_ms.is_some() || result.udp_error.is_some(),
+        Some(true) => result.udp_latency_ms.is_none() || result.udp_error.is_some(),
+        Some(false) => result.udp_latency_ms.is_none() || result.udp_error.is_none(),
+    };
+    invalid_tcp || invalid_udp
 }
 
 fn decode_json_response<T: DeserializeOwned>(
@@ -1726,5 +1744,31 @@ mod tests {
             ControlClientError::InvalidStatus("bad".into()).kind(),
             ControlFailureKind::Error
         );
+    }
+
+    #[test]
+    fn group_test_result_validates_udp_fields_independently() {
+        let valid = ControlGroupTestResult {
+            member: "Node".into(),
+            ok: true,
+            latency_ms: Some(20),
+            error: None,
+            udp_ok: Some(false),
+            udp_latency_ms: Some(500),
+            udp_error: Some("timeout".into()),
+        };
+        assert!(!group_test_result_is_invalid(&valid));
+
+        let mut invalid = valid.clone();
+        invalid.udp_error = None;
+        assert!(group_test_result_is_invalid(&invalid));
+
+        let tcp_only = ControlGroupTestResult {
+            udp_ok: None,
+            udp_latency_ms: None,
+            udp_error: None,
+            ..valid
+        };
+        assert!(!group_test_result_is_invalid(&tcp_only));
     }
 }

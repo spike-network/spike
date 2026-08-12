@@ -10,6 +10,51 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
+/// DNS endpoint used to verify that a policy can relay UDP datagrams.
+///
+/// The wire format is `hostname@IPv4`; probes always send an A query to port
+/// 53 of the configured server address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpProbeTarget {
+    pub hostname: String,
+    pub server: Ipv4Addr,
+}
+
+impl UdpProbeTarget {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let value = value.trim().trim_matches('"');
+        let (hostname, server) = value
+            .split_once('@')
+            .ok_or_else(|| "expected hostname@IPv4".to_string())?;
+        if server.contains('@') {
+            return Err("expected exactly one `@` separator".into());
+        }
+
+        let hostname = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        if hostname.is_empty() || hostname.len() > 253 {
+            return Err("hostname must contain 1 through 253 ASCII characters".into());
+        }
+        for label in hostname.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return Err("hostname contains an invalid DNS label length".into());
+            }
+            if label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                return Err("hostname contains unsupported DNS label characters".into());
+            }
+        }
+        let server = server
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| "DNS server must be an IPv4 address".to_string())?;
+        Ok(Self { hostname, server })
+    }
+}
+
 /// Surge `loglevel` values → tracing filter directives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogLevel {
@@ -410,7 +455,8 @@ pub struct GeneralSettings {
     pub block_quic: GlobalBlockQuicMode,
     /// Fallback when a resolved proxy leaf cannot carry UDP.
     pub udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour,
-    pub proxy_test_udp: Option<String>,
+    /// Default DNS round-trip endpoint for UDP relay health checks.
+    pub proxy_test_udp: Option<UdpProbeTarget>,
     pub geoip_maxmind_url: Option<String>,
     pub disable_geoip_db_auto_update: bool,
     pub always_real_ip: HostList,
@@ -644,9 +690,14 @@ impl GeneralSettings {
                         );
                     }
                 }
-                "proxy-test-udp" => {
-                    s.proxy_test_udp = Some(v.to_string());
-                }
+                "proxy-test-udp" => match UdpProbeTarget::parse(v) {
+                    Ok(target) => s.proxy_test_udp = Some(target),
+                    Err(error) => warn!(
+                        value = %v,
+                        %error,
+                        "invalid proxy-test-udp; UDP health checks are disabled"
+                    ),
+                },
                 "geoip-maxmind-url" => {
                     s.geoip_maxmind_url = Some(v.to_string());
                 }
@@ -748,9 +799,6 @@ impl GeneralSettings {
             );
         }
         let mut deferred = Vec::new();
-        if self.proxy_test_udp.is_some() {
-            deferred.push("proxy-test-udp");
-        }
         // dns-server / encrypted-dns / always-real-ip / hijack-dns / geoip are active
         if !tun_routes_active
             && (self.bypass_tun.is_some()
@@ -926,6 +974,59 @@ mod tests {
         .unwrap();
         let g = GeneralSettings::from_profile(&p);
         assert_eq!(g.loglevel, LogLevel::Info);
+    }
+
+    #[test]
+    fn udp_probe_target_requires_hostname_and_ipv4() {
+        assert_eq!(
+            UdpProbeTarget::parse(" Probe.Example.Test.@203.0.113.53 ").unwrap(),
+            UdpProbeTarget {
+                hostname: "probe.example.test".into(),
+                server: Ipv4Addr::new(203, 0, 113, 53),
+            }
+        );
+        for invalid in [
+            "probe.example.test",
+            "@203.0.113.53",
+            "probe.example.test@2001:db8::53",
+            "bad host.example@203.0.113.53",
+            "probe.example.test@203.0.113.53@203.0.113.54",
+        ] {
+            assert!(UdpProbeTarget::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn general_udp_probe_target_is_typed_and_invalid_values_disable_it() {
+        let valid = parse_str(
+            "[General]\nproxy-test-udp=probe.example.test@203.0.113.53\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            GeneralSettings::from_profile(&valid)
+                .proxy_test_udp
+                .unwrap()
+                .server,
+            Ipv4Addr::new(203, 0, 113, 53)
+        );
+
+        let invalid = parse_str(
+            "[General]\nproxy-test-udp=probe.example.test@2001:db8::53\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            GeneralSettings::from_profile(&invalid)
+                .proxy_test_udp
+                .is_none()
+        );
     }
 
     #[test]
