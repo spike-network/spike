@@ -51,6 +51,7 @@ pub(crate) const MAX_HIJACK_INFLIGHT: usize = 256;
 const MAX_DNS_MESSAGE_SIZE: usize = u16::MAX as usize;
 const MAX_UDP_DNS_PAYLOAD: usize = 4096;
 const DNS_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_HOST_ALIAS_DEPTH: usize = 16;
 static NEXT_DNS_RESOLVER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Identifies one resolver instance and the current lifetime of its real-IP
@@ -113,6 +114,7 @@ pub struct DnsConfig {
     pub static_hosts: HashMap<String, Vec<IpAddr>>,
     /// domain → dedicated plain DNS servers (`Host` `server:…`)
     pub domain_servers: HashMap<String, Vec<SocketAddr>>,
+    pub(crate) host_mappings: Vec<HostMapping>,
     /// Domains that must receive real IPs (never fake-ip).
     pub always_real_ip: HostList,
     /// Enable fake-IP answers on hijack for domains not in always_real_ip.
@@ -137,6 +139,7 @@ impl Default for DnsConfig {
             ipv6: false,
             static_hosts: HashMap::new(),
             domain_servers: HashMap::new(),
+            host_mappings: Vec::new(),
             always_real_ip: HostList::default(),
             fake_ip_enabled: false,
             hijack_binds: Vec::new(),
@@ -149,7 +152,7 @@ impl Default for DnsConfig {
 impl DnsConfig {
     /// Build from profile + general settings.
     pub fn from_general(profile: &Profile, general: &GeneralSettings) -> Self {
-        let (static_hosts, domain_servers) = parse_host_section(profile);
+        let host = parse_host_section(profile);
         let hijack = parse_hijack_config(general.hijack_dns.as_deref());
         let (servers, mut dedicated, tcp_configured) =
             parse_dns_server_list(general.dns_server.as_deref());
@@ -173,8 +176,9 @@ impl DnsConfig {
             servers,
             encrypted: dedicated,
             encrypted_configured,
-            static_hosts,
-            domain_servers,
+            static_hosts: host.static_hosts,
+            domain_servers: host.domain_servers,
+            host_mappings: host.mappings,
             hijack_binds: hijack.binds,
             hijack_rules: hijack.rules,
             fake_ip_enabled,
@@ -445,14 +449,32 @@ fn add_hijack_entry(config: &mut HijackConfig, bind: SocketAddr, rule: DnsHijack
     }
 }
 
-fn parse_host_section(
-    profile: &Profile,
-) -> (
-    HashMap<String, Vec<IpAddr>>,
-    HashMap<String, Vec<SocketAddr>>,
-) {
-    let mut static_hosts = HashMap::new();
-    let mut domain_servers = HashMap::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostMapping {
+    pattern: String,
+    action: HostMappingAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostMappingAction {
+    Addresses(Vec<IpAddr>),
+    Alias(String),
+    PlainServers(Vec<SocketAddr>),
+    Invalid,
+}
+
+struct ParsedHostSection {
+    static_hosts: HashMap<String, Vec<IpAddr>>,
+    domain_servers: HashMap<String, Vec<SocketAddr>>,
+    mappings: Vec<HostMapping>,
+}
+
+fn parse_host_section(profile: &Profile) -> ParsedHostSection {
+    let mut parsed = ParsedHostSection {
+        static_hosts: HashMap::new(),
+        domain_servers: HashMap::new(),
+        mappings: Vec::new(),
+    };
     for section in profile
         .sections
         .iter()
@@ -465,6 +487,9 @@ fn parse_host_section(
                 _ => continue,
             };
             let host = name.trim().trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty() || host.starts_with("domain-set:") || host.starts_with("rule-set:") {
+                continue;
+            }
             let body = body.trim();
             let bl = body.to_ascii_lowercase();
             if let Some(rest) = bl.strip_prefix("server:") {
@@ -472,23 +497,81 @@ fn parse_host_section(
                 let rest_orig = body.split_once(':').map(|(_, r)| r.trim()).unwrap_or(rest);
                 let servers = parse_plain_dns_list(Some(rest_orig));
                 if !servers.is_empty() {
-                    domain_servers.insert(host, servers);
+                    if !host.contains(['*', '?']) {
+                        parsed.domain_servers.insert(host.clone(), servers.clone());
+                    }
+                    parsed.mappings.push(HostMapping {
+                        pattern: host,
+                        action: HostMappingAction::PlainServers(servers),
+                    });
+                } else {
+                    parsed.mappings.push(HostMapping {
+                        pattern: host,
+                        action: HostMappingAction::Invalid,
+                    });
                 }
                 continue;
             }
-            let mut ips = Vec::new();
-            for part in body.split([',', ' ']) {
-                let p = part.trim();
-                if let Ok(ip) = p.parse::<IpAddr>() {
-                    ips.push(ip);
+            let tokens = body
+                .split(',')
+                .flat_map(str::split_whitespace)
+                .collect::<Vec<_>>();
+            let ips = tokens
+                .iter()
+                .map(|part| part.parse::<IpAddr>())
+                .collect::<Result<Vec<_>, _>>();
+            if let Ok(ips) = ips
+                && !ips.is_empty()
+            {
+                if !host.contains(['*', '?']) {
+                    parsed.static_hosts.insert(host.clone(), ips.clone());
                 }
-            }
-            if !ips.is_empty() {
-                static_hosts.insert(host, ips);
+                parsed.mappings.push(HostMapping {
+                    pattern: host,
+                    action: HostMappingAction::Addresses(ips),
+                });
+            } else {
+                let action = validate_query_name(body)
+                    .ok()
+                    .filter(|alias| alias.parse::<IpAddr>().is_err())
+                    .map_or(HostMappingAction::Invalid, HostMappingAction::Alias);
+                parsed.mappings.push(HostMapping {
+                    pattern: host,
+                    action,
+                });
             }
         }
     }
-    (static_hosts, domain_servers)
+    parsed
+}
+
+fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let host = host.as_bytes();
+    let (mut pattern_index, mut host_index) = (0, 0);
+    let (mut star, mut star_host) = (None, 0);
+    while host_index < host.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == b'?' || pattern[pattern_index] == host[host_index])
+        {
+            pattern_index += 1;
+            host_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star = Some(pattern_index);
+            pattern_index += 1;
+            star_host = host_index;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            star_host += 1;
+            host_index = star_host;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 #[derive(Clone)]
@@ -701,6 +784,21 @@ struct RealResolution {
     source: &'static str,
     cached: bool,
     steps: Vec<ControlDnsStep>,
+}
+
+enum HostLookup<'a> {
+    None {
+        name: String,
+    },
+    Addresses {
+        name: String,
+        addresses: &'a [IpAddr],
+    },
+    PlainServers {
+        name: String,
+        servers: &'a [SocketAddr],
+    },
+    Invalid,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -949,6 +1047,50 @@ impl DnsResolver {
         self.cfg.encrypted_configured || !self.cfg.encrypted.is_empty()
     }
 
+    fn host_lookup(&self, host: &str) -> HostLookup<'_> {
+        let mut current = normalize_name(host);
+        if self.cfg.host_mappings.is_empty() {
+            if let Some(addresses) = self.cfg.static_hosts.get(&current) {
+                return HostLookup::Addresses {
+                    name: current,
+                    addresses,
+                };
+            }
+            return HostLookup::None { name: current };
+        }
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..=MAX_HOST_ALIAS_DEPTH {
+            if !visited.insert(current.clone()) {
+                return HostLookup::Invalid;
+            }
+            let Some(mapping) = self
+                .cfg
+                .host_mappings
+                .iter()
+                .find(|mapping| wildcard_host_matches(&mapping.pattern, &current))
+            else {
+                return HostLookup::None { name: current };
+            };
+            match &mapping.action {
+                HostMappingAction::Addresses(addresses) => {
+                    return HostLookup::Addresses {
+                        name: current,
+                        addresses,
+                    };
+                }
+                HostMappingAction::PlainServers(servers) => {
+                    return HostLookup::PlainServers {
+                        name: current,
+                        servers,
+                    };
+                }
+                HostMappingAction::Alias(alias) => current.clone_from(alias),
+                HostMappingAction::Invalid => return HostLookup::Invalid,
+            }
+        }
+        HostLookup::Invalid
+    }
+
     /// Relays a DNS query whose answer cannot be represented by the address
     /// cache. The upstream ladder mirrors real-address resolution, but keeps
     /// the complete wire response so record types, rcodes, and every section
@@ -956,7 +1098,15 @@ impl DnsResolver {
     async fn relay_message(&self, query: &[u8], host: &str) -> Result<Vec<u8>> {
         let mut last_error = None;
 
-        if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, host) {
+        let mapped_servers = match self.host_lookup(host) {
+            HostLookup::PlainServers { servers, .. } => Some(servers),
+            HostLookup::Invalid => bail!("invalid [Host] mapping for `{host}`"),
+            HostLookup::None { .. } if self.cfg.host_mappings.is_empty() => {
+                domain_servers_for(&self.cfg.domain_servers, host).map(Vec::as_slice)
+            }
+            HostLookup::None { .. } | HostLookup::Addresses { .. } => None,
+        };
+        if let Some(servers) = mapped_servers {
             match race_first_response(
                 servers
                     .iter()
@@ -1061,11 +1211,7 @@ impl DnsResolver {
         if host.parse::<IpAddr>().is_ok() {
             return true;
         }
-        if self
-            .cfg
-            .static_hosts
-            .contains_key(&host.to_ascii_lowercase())
-        {
+        if matches!(self.host_lookup(host), HostLookup::Addresses { .. }) {
             return true;
         }
         self.cfg.always_real_ip.matches(host, port)
@@ -1076,12 +1222,44 @@ impl DnsResolver {
         self.resolve_inner(host, /*allow_fake*/ false).await
     }
 
+    /// Resolve a proxy transport endpoint without applying `[Host]` items.
+    ///
+    /// Surge excludes proxy-server hostnames from local host mappings to avoid
+    /// recursive endpoint resolution. Global dedicated/plain/system DNS and
+    /// `/etc/hosts` remain available.
+    pub(crate) async fn resolve_proxy_server(&self, host: &str) -> Vec<IpAddr> {
+        let host = normalize_name(host);
+        if host.is_empty() {
+            return Vec::new();
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return (self.cfg.ipv6 || ip.is_ipv4())
+                .then_some(ip)
+                .into_iter()
+                .collect();
+        }
+        let mut ips = if self.cfg.read_etc_hosts {
+            lookup_etc_hosts(&host).await
+        } else {
+            Vec::new()
+        };
+        if ips.is_empty() {
+            ips = self
+                .run_upstream_chain_inner(&host, false)
+                .await
+                .ips
+                .clone();
+        }
+        if !self.cfg.ipv6 {
+            ips.retain(IpAddr::is_ipv4);
+        }
+        ips
+    }
+
     /// Resolve a long-lived transport endpoint without reusing an older
     /// positive answer from Spike's shared DNS cache.
     pub(crate) async fn resolve_fresh(&self, host: &str) -> Vec<IpAddr> {
-        let host = normalize_name(host);
-        self.cache.write().await.remove(&host);
-        self.resolve_inner(&host, /*allow_fake*/ false).await
+        self.resolve_proxy_server(host).await
     }
 
     /// Resolve for DNS hijack answers: may return fake-IP unless always-real-ip.
@@ -1280,7 +1458,29 @@ impl DnsResolver {
     }
 
     async fn resolve_real_with_trace(&self, host: &str, trace: bool) -> RealResolution {
-        let host = normalize_name(host);
+        let original_host = normalize_name(host);
+        let host_lookup = self.host_lookup(&original_host);
+        let host = match &host_lookup {
+            HostLookup::None { name }
+            | HostLookup::Addresses { name, .. }
+            | HostLookup::PlainServers { name, .. } => name.clone(),
+            HostLookup::Invalid => {
+                let mut steps = Vec::new();
+                record_dns_step(
+                    &mut steps,
+                    trace,
+                    "static-host",
+                    "invalid-alias",
+                    Instant::now(),
+                );
+                return RealResolution {
+                    ips: Vec::new(),
+                    source: "none",
+                    cached: false,
+                    steps,
+                };
+            }
+        };
         let mut steps = Vec::new();
         if host.is_empty() {
             record_dns_step(&mut steps, trace, "input", "invalid", Instant::now());
@@ -1310,7 +1510,7 @@ impl DnsResolver {
             // a clear linearization point. A query that started before flush
             // may finish, but cannot repopulate the cleared cache afterwards.
             let epoch = self.cache_epoch.load(Ordering::Acquire);
-            if let Some(entry) = cache.get(&host) {
+            if let Some(entry) = cache.get(&original_host) {
                 let now = Instant::now();
                 if entry.expires > now {
                     record_dns_step(&mut steps, trace, "cache", "hit", started);
@@ -1328,7 +1528,7 @@ impl DnsResolver {
         };
         if let Some(ips) = stale {
             record_dns_step(&mut steps, trace, "cache", "stale-refreshing", started);
-            self.spawn_optimistic_refresh(host.clone(), resolution_epoch);
+            self.spawn_optimistic_refresh(original_host.clone(), resolution_epoch);
             return RealResolution {
                 ips,
                 source: "cache-stale",
@@ -1343,7 +1543,7 @@ impl DnsResolver {
         let mut ttl = None;
 
         let started = Instant::now();
-        if let Some(addresses) = self.cfg.static_hosts.get(&host) {
+        if let HostLookup::Addresses { addresses, .. } = &host_lookup {
             ips.extend(addresses.iter().copied());
             source = "static-host";
         }
@@ -1398,7 +1598,7 @@ impl DnsResolver {
 
         if !ips.is_empty() && led_upstream {
             let _ = self
-                .store_positive_cache(host, ips.clone(), ttl, resolution_epoch)
+                .store_positive_cache(original_host, ips.clone(), ttl, resolution_epoch)
                 .await;
         }
         RealResolution {
@@ -1430,28 +1630,18 @@ impl DnsResolver {
                 refreshing: Arc::clone(&resolver.refreshing),
                 host: host.clone(),
             };
-            let (mut ips, ttl) = resolver.local_refresh_answer(&host).await;
-            if ips.is_empty() {
-                let (outcome, _) = resolver.resolve_upstream_singleflight(&host).await;
-                ips = outcome.ips.clone();
-                if ips.is_empty() {
-                    resolver
-                        .refresh_failures_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    debug!(%host, "optimistic DNS cache refresh failed; retaining stale answer");
-                    return;
-                }
-                if resolver
-                    .store_positive_cache(host, ips, outcome.ttl, epoch)
-                    .await
-                {
-                    resolver
-                        .refresh_successes_total
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+            let outcome = resolver.resolve_uncached(&host).await;
+            if outcome.ips.is_empty() {
+                resolver
+                    .refresh_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
+                debug!(%host, "optimistic DNS cache refresh failed; retaining stale answer");
                 return;
             }
-            if resolver.store_positive_cache(host, ips, ttl, epoch).await {
+            if resolver
+                .store_positive_cache(host, outcome.ips.clone(), outcome.ttl, epoch)
+                .await
+            {
                 resolver
                     .refresh_successes_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -1459,15 +1649,40 @@ impl DnsResolver {
         });
     }
 
-    async fn local_refresh_answer(&self, host: &str) -> (Vec<IpAddr>, Option<Duration>) {
-        let mut ips = self.cfg.static_hosts.get(host).cloned().unwrap_or_default();
+    async fn resolve_uncached(&self, host: &str) -> Arc<UpstreamOutcome> {
+        let lookup = self.host_lookup(host);
+        let mut ips = match lookup {
+            HostLookup::Addresses { addresses, .. } => addresses.to_vec(),
+            _ => Vec::new(),
+        };
+        let lookup_name = match &lookup {
+            HostLookup::None { name }
+            | HostLookup::Addresses { name, .. }
+            | HostLookup::PlainServers { name, .. } => name.as_str(),
+            HostLookup::Invalid => {
+                return Arc::new(UpstreamOutcome {
+                    ips: Vec::new(),
+                    ttl: None,
+                    source: "none",
+                    steps: Vec::new(),
+                });
+            }
+        };
         if ips.is_empty() && self.cfg.read_etc_hosts {
-            ips = lookup_etc_hosts(host).await;
+            ips = lookup_etc_hosts(lookup_name).await;
         }
         if !self.cfg.ipv6 {
             ips.retain(IpAddr::is_ipv4);
         }
-        (ips, None)
+        if !ips.is_empty() {
+            return Arc::new(UpstreamOutcome {
+                ips,
+                ttl: None,
+                source: "static-host",
+                steps: Vec::new(),
+            });
+        }
+        self.resolve_upstream_singleflight(lookup_name).await.0
     }
 
     async fn store_positive_cache(
@@ -1551,17 +1766,39 @@ impl DnsResolver {
         }
     }
 
+    async fn run_upstream_chain(&self, host: &str) -> Arc<UpstreamOutcome> {
+        self.run_upstream_chain_inner(host, true).await
+    }
+
     /// Runs the upstream ladder once, racing the servers of each tier. Steps
     /// are always recorded so the outcome can be shared via singleflight.
-    async fn run_upstream_chain(&self, host: &str) -> Arc<UpstreamOutcome> {
+    async fn run_upstream_chain_inner(
+        &self,
+        host: &str,
+        apply_host_mapping: bool,
+    ) -> Arc<UpstreamOutcome> {
         let mut steps = Vec::new();
         let mut ips = Vec::new();
         let mut ttl = None;
         let mut source = "none";
 
-        // Per-domain DNS from [Host] server: (exact, then longest suffix)
+        // Per-domain DNS from the first matching [Host] item. Legacy
+        // programmatic configs without ordered mappings retain suffix lookup.
         let started = Instant::now();
-        if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, host) {
+        let mapped_servers = if apply_host_mapping {
+            match self.host_lookup(host) {
+                HostLookup::PlainServers { servers, .. } => Some(servers),
+                HostLookup::None { .. } if self.cfg.host_mappings.is_empty() => {
+                    domain_servers_for(&self.cfg.domain_servers, host).map(Vec::as_slice)
+                }
+                HostLookup::None { .. } | HostLookup::Addresses { .. } | HostLookup::Invalid => {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(servers) = mapped_servers {
             let (found, failed) = race_first_nonempty(
                 servers
                     .iter()
@@ -4675,6 +4912,134 @@ mod tests {
             cfg.domain_servers["corp.internal"][0].ip(),
             "10.0.0.53".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn host_mappings_preserve_order_wildcards_addresses_and_aliases() {
+        let profile = parse_str(
+            "[Host]\n\
+             *.example = 203.0.113.1\n\
+             exact.example = 203.0.113.2\n\
+             single?.test = 203.0.113.3, 2001:db8::3\n\
+             alias.test = target.test\n\
+             target.test = 203.0.113.4, 2001:db8::4\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, true, None));
+
+        assert_eq!(
+            resolver.resolve("exact.example").await,
+            vec!["203.0.113.1".parse::<IpAddr>().unwrap()],
+            "the first wildcard wins over a later exact item"
+        );
+        assert_eq!(
+            resolver.resolve("single1.test").await,
+            vec![
+                "203.0.113.3".parse::<IpAddr>().unwrap(),
+                "2001:db8::3".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            resolver.resolve("alias.test").await,
+            vec![
+                "203.0.113.4".parse::<IpAddr>().unwrap(),
+                "2001:db8::4".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert!(resolver.resolve("single12.test").await.is_empty());
+        assert!(resolver.resolve("unmatched.invalid").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn host_alias_cycle_depth_and_invalid_targets_fail_closed() {
+        let mut profile = String::from(
+            "[Host]\ncycle-a.test = cycle-b.test\ncycle-b.test = cycle-a.test\ninvalid.test = bad alias\n",
+        );
+        for depth in 0..MAX_HOST_ALIAS_DEPTH {
+            profile.push_str(&format!(
+                "allowed-{depth}.test = allowed-{}.test\n",
+                depth + 1
+            ));
+        }
+        profile.push_str(&format!(
+            "allowed-{MAX_HOST_ALIAS_DEPTH}.test = 203.0.113.16\n"
+        ));
+        for depth in 0..=MAX_HOST_ALIAS_DEPTH {
+            profile.push_str(&format!(
+                "too-deep-{depth}.test = too-deep-{}.test\n",
+                depth + 1
+            ));
+        }
+        profile.push_str(&format!(
+            "too-deep-{}.test = 203.0.113.17\n",
+            MAX_HOST_ALIAS_DEPTH + 1
+        ));
+        let profile = parse_str(
+            &profile,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
+
+        assert!(resolver.resolve("cycle-a.test").await.is_empty());
+        assert!(resolver.resolve("invalid.test").await.is_empty());
+        assert_eq!(
+            resolver.resolve("allowed-0.test").await,
+            vec!["203.0.113.16".parse::<IpAddr>().unwrap()]
+        );
+        assert!(resolver.resolve("too-deep-0.test").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn proxy_server_resolution_bypasses_host_mappings() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+            let question = parse_dns_question(&query[..length]).unwrap();
+            assert_eq!(question.name, "proxy.example.test");
+            let response = a_response(&query[..length], Ipv4Addr::new(192, 0, 2, 53));
+            upstream.send_to(&response, peer).await.unwrap();
+        });
+        let profile = parse_str(
+            "[Host]\nproxy.example.test = 203.0.113.53\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut config = DnsConfig::from_profile(&profile, false, false, None);
+        config.servers = vec![upstream_address];
+        let resolver = DnsResolver::new(config);
+
+        assert_eq!(
+            resolver.resolve("proxy.example.test").await,
+            vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolver.resolve_proxy_server("proxy.example.test").await,
+            vec!["192.0.2.53".parse::<IpAddr>().unwrap()]
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn surge_host_wildcards_match_the_whole_hostname() {
+        assert!(wildcard_host_matches("*google.com", "google.com"));
+        assert!(wildcard_host_matches("*google.com", "foo.google.com"));
+        assert!(wildcard_host_matches("*google.com", "bargoogle.com"));
+        assert!(!wildcard_host_matches("*.google.com", "google.com"));
+        assert!(wildcard_host_matches("host?.test", "host1.test"));
+        assert!(!wildcard_host_matches("host?.test", "host12.test"));
     }
 
     #[test]

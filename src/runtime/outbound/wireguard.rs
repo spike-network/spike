@@ -696,7 +696,7 @@ async fn resolve_endpoint_addresses(
         let resolved = if fresh {
             resolver.resolve_fresh(&peer.endpoint_host).await
         } else {
-            resolver.resolve(&peer.endpoint_host).await
+            resolver.resolve_proxy_server(&peer.endpoint_host).await
         };
         resolved
             .into_iter()
