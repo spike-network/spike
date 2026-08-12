@@ -41,10 +41,6 @@ fn p0_profile_pins_confirmed_behavior_gaps() {
     let table = PolicyTable::from_profile(&profile).unwrap();
     let balance = table.find_group("Balance").unwrap();
     assert_eq!(balance.kind, GroupKind::LoadBalance);
-    assert_eq!(
-        balance.test_url.as_deref(),
-        Some("http://legacy.example.test/generate_204")
-    );
 
     let smart = table.find_group("Adaptive").unwrap();
     assert_eq!(smart.kind, GroupKind::Smart);

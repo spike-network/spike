@@ -87,8 +87,6 @@ pub struct GroupDef {
     pub evaluate_before_use: bool,
     pub persistent: bool,
     pub default_member: Option<String>,
-    /// Optional per-group test URL (`url=` legacy).
-    pub test_url: Option<String>,
     /// External policy list URL or local path.
     pub policy_path: Option<String>,
     pub policy_path_update_interval: Duration,
@@ -866,7 +864,6 @@ pub(super) fn group_def_from_parsed(
     let persistent = param_true(&g.params, "persistent");
     let hidden = param_true(&g.params, "hidden");
     let default_member = param(&g.params, "default").map(|s| s.to_string());
-    let test_url = param(&g.params, "url").map(|s| s.to_string());
     let policy_path = param(&g.params, "policy-path").map(|s| s.to_string());
     // update-interval applies to policy-path refresh; default 24h
     let policy_path_update_interval = param(&g.params, "update-interval")
@@ -906,7 +903,6 @@ pub(super) fn group_def_from_parsed(
         evaluate_before_use,
         persistent,
         default_member,
-        test_url,
         policy_path,
         policy_path_update_interval,
         policy_regex_filter,

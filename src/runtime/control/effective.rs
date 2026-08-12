@@ -513,7 +513,7 @@ fn effective_groups(
                 tolerance_ms: group.tolerance_ms,
                 evaluate_before_use: group.evaluate_before_use,
                 persistent: group.persistent,
-                test_url: group.test_url.as_deref().map(redact_if_url),
+                test_url: None,
                 policy_priority: group
                     .smart_priorities
                     .iter()

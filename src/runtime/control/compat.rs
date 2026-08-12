@@ -351,7 +351,7 @@ const GROUP_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("hidden", CapabilityStatus::Active),
     registered("no-alert", CapabilityStatus::ParseOnly),
     registered("icon-url", CapabilityStatus::ParseOnly),
-    registered("url", CapabilityStatus::Active),
+    registered("url", CapabilityStatus::ParseOnly),
     registered("interval", CapabilityStatus::Active),
     registered("timeout", CapabilityStatus::Active),
     registered("evaluate-before-use", CapabilityStatus::Active),
@@ -1228,6 +1228,10 @@ fn proxy_parameter_classification(
     }
 
     match name {
+        "url" => classified(
+            CapabilityStatus::ParseOnly,
+            "legacy group url is ignored; use per-policy test-url or General proxy-test-url",
+        ),
         "interface"
         | "allow-other-interface"
         | "dns-follow-interface"

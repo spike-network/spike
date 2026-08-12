@@ -3655,7 +3655,7 @@ impl PolicyEngine {
             bail!("reject");
         }
 
-        let test_url = probe_test_url(&leaf, group, &self.table.proxy_test_url);
+        let test_url = probe_test_url(&leaf, &self.table.proxy_test_url);
         let to = probe_timeout(&leaf, group, self.table.test_timeout);
         // Wall-clock budget covers dial + two HEAD rounds (Surge test-timeout).
         // Reported RTT is the second keep-alive HEAD when reuse works.
@@ -4359,11 +4359,8 @@ fn migrate_group_choice(
     choices.insert(group.name.clone(), choice.clone());
 }
 
-fn probe_test_url<'a>(leaf: &'a LeafPolicy, group: &'a GroupDef, global: &'a str) -> &'a str {
-    leaf.test_url
-        .as_deref()
-        .or(group.test_url.as_deref())
-        .unwrap_or(global)
+fn probe_test_url<'a>(leaf: &'a LeafPolicy, global: &'a str) -> &'a str {
+    leaf.test_url.as_deref().unwrap_or(global)
 }
 
 fn probe_timeout(leaf: &LeafPolicy, group: &GroupDef, global: Duration) -> Duration {
@@ -6174,7 +6171,7 @@ G = url-test, Leaf, url=http://group.example.test/204, timeout=5
         let group = engine.table().find_group("G").unwrap();
         let leaf = engine.table().find_leaf("Leaf").unwrap();
         assert_eq!(
-            probe_test_url(leaf, group, &engine.table().proxy_test_url),
+            probe_test_url(leaf, &engine.table().proxy_test_url),
             "http://leaf.example.test/204"
         );
         assert_eq!(
@@ -6184,7 +6181,7 @@ G = url-test, Leaf, url=http://group.example.test/204, timeout=5
     }
 
     #[test]
-    fn group_probe_settings_override_general_defaults() {
+    fn legacy_group_probe_url_is_ignored() {
         let engine = engine_from_profile(
             r#"
 [General]
@@ -6199,8 +6196,8 @@ G = url-test, Leaf, url=http://group.example.test/204, timeout=5
         let group = engine.table().find_group("G").unwrap();
         let leaf = engine.table().find_leaf("Leaf").unwrap();
         assert_eq!(
-            probe_test_url(leaf, group, &engine.table().proxy_test_url),
-            "http://group.example.test/204"
+            probe_test_url(leaf, &engine.table().proxy_test_url),
+            "http://general.example.test/204"
         );
         assert_eq!(
             probe_timeout(leaf, group, engine.table().test_timeout),
