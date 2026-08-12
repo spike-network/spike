@@ -500,6 +500,19 @@ pub enum Outbound {
         /// Use HTTP/3 instead of the default HTTP/2 TrustTunnel transport.
         h3: bool,
     },
+    Masque {
+        server: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+        server_cert_fingerprint_sha256: Option<[u8; 32]>,
+        alpn: Vec<String>,
+        client_identity: Option<Arc<trojan::TlsClientIdentity>>,
+        server_cert_verify_name: Option<String>,
+        port_hopping: Option<PortHoppingConfig>,
+    },
     Vmess {
         server: String,
         port: u16,
@@ -561,6 +574,7 @@ impl Outbound {
                 trust_tunnel: true, ..
             } => "trust-tunnel",
             Self::H2Connect { .. } => "h2-connect",
+            Self::Masque { .. } => "masque",
             Self::Ssh(_) => "ssh",
             Self::WireGuard(_) => "wireguard",
             Self::Tailscale(_) => "tailscale",
@@ -589,6 +603,7 @@ impl Outbound {
             Outbound::Ssh(config) => Some((config.server.as_str(), config.port)),
             Outbound::WireGuard(_) | Outbound::Tailscale(_) | Outbound::External(_) => None,
             Outbound::H2Connect { h3: true, .. }
+            | Outbound::Masque { .. }
             | Outbound::Hysteria2 { .. }
             | Outbound::Tuic { .. }
             | Outbound::Direct
@@ -607,6 +622,8 @@ impl Outbound {
             Self::Direct => true,
             Self::Reject | Self::Http { .. } | Self::Ssh(_) => false,
             Self::H2Connect { udp_relay, .. } => *udp_relay,
+            // CONNECT-UDP is wired in the next protocol-layer commit.
+            Self::Masque { .. } => false,
             Self::WireGuard(_) | Self::Tailscale(_) => true,
             Self::External(config) => config.udp_relay(),
             Self::Socks5 { udp_relay, .. } => *udp_relay,
@@ -1082,6 +1099,7 @@ pub async fn dial_with_transport(
                     server_cert_verify_name: server_cert_verify_name.clone(),
                     headers: headers.clone(),
                     max_streams: *max_streams,
+                    alpn: alpn.clone(),
                     port_hopping: None,
                 };
                 let request = crate::runtime::outbound::h3_connect::tcp_connect_request(
@@ -1129,6 +1147,45 @@ pub async fn dial_with_transport(
                 )
                 .await
             }
+        }
+        Outbound::Masque {
+            server,
+            port,
+            username,
+            password,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            client_identity,
+            server_cert_verify_name,
+            port_hopping,
+        } => {
+            if transport.is_some() {
+                bail!("MASQUE requires a UDP-capable underlying-proxy");
+            }
+            let config = crate::runtime::outbound::h3_connect::H3ConnectConfig {
+                server: server.clone(),
+                port: *port,
+                username: username.clone(),
+                password: password.clone(),
+                sni: sni.clone(),
+                skip_cert_verify: *skip_cert_verify,
+                server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
+                client_identity: client_identity.clone(),
+                server_cert_verify_name: server_cert_verify_name.clone(),
+                headers: None,
+                max_streams: 0,
+                alpn: alpn.clone(),
+                port_hopping: port_hopping.clone(),
+            };
+            let request = crate::runtime::outbound::h3_connect::tcp_connect_request(
+                target_host,
+                target_port,
+                None,
+            )?;
+            crate::runtime::outbound::h3_connect::open_stream(&config, reuse_scope, request, opts)
+                .await
         }
         Outbound::Vmess {
             server,

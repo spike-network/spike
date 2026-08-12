@@ -1194,7 +1194,7 @@ fn outbound_from_parsed(
     let t = p.type_name.to_ascii_lowercase();
     let uses_tls = match t.as_str() {
         "https" | "socks5-tls" | "trojan" | "anytls" | "hysteria2" | "tuic" | "tuic-v5"
-        | "h2-connect" | "trust-tunnel" => true,
+        | "h2-connect" | "trust-tunnel" | "masque" => true,
         "vmess" => param_str(p, "sni").is_some() || param_bool(p, &["tls"]),
         _ => false,
     };
@@ -1539,6 +1539,33 @@ fn outbound_from_parsed(
                 udp_relay: !trust && param_bool(p, &["udp-relay"]),
                 trust_tunnel: trust,
                 h3,
+            })
+        }
+        "masque" => {
+            let hopping_interval = param_str(p, "port-hopping-interval");
+            let port_hopping = param_str(p, "port-hopping")
+                .map(|value| {
+                    crate::runtime::outbound::port_hopping::PortHoppingConfig::parse(
+                        &value,
+                        hopping_interval.as_deref(),
+                    )
+                })
+                .transpose()?;
+            Ok(Outbound::Masque {
+                server: p
+                    .server
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                username: param_str(p, "username"),
+                password: param_str(p, "password"),
+                sni: param_str(p, "sni"),
+                skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
+                server_cert_fingerprint_sha256: tls_fingerprint(p)?,
+                alpn: tls_alpn(p),
+                client_identity: client_identity.clone(),
+                server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+                port_hopping,
             })
         }
         "vmess" => {
@@ -2854,6 +2881,35 @@ Adaptive = smart, Child
                 "unexpected error: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn masque_parses_tcp_transport_parameters_without_claiming_udp_yet() {
+        let outbound = outbound_from_proxy_body(
+            "masque, proxy.example.test, 443, username=mock-user, password=mock-pass, alpn=h3, port-hopping=5443;6443, port-hopping-interval=15",
+        )
+        .unwrap();
+        match &outbound {
+            Outbound::Masque {
+                server,
+                port,
+                username,
+                password,
+                alpn,
+                port_hopping: Some(hopping),
+                ..
+            } => {
+                assert_eq!(server, "proxy.example.test");
+                assert_eq!(*port, 443);
+                assert_eq!(username.as_deref(), Some("mock-user"));
+                assert_eq!(password.as_deref(), Some("mock-pass"));
+                assert_eq!(alpn, &["h3"]);
+                assert_eq!(hopping.ports(), &[5443, 6443]);
+                assert_eq!(hopping.interval(), std::time::Duration::from_secs(15));
+            }
+            _ => panic!("expected MASQUE outbound"),
+        }
+        assert!(!outbound.udp_capable());
     }
 
     #[test]

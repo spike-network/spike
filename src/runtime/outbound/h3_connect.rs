@@ -56,6 +56,7 @@ pub(crate) struct H3ConnectConfig {
     pub server_cert_verify_name: Option<String>,
     pub headers: Option<String>,
     pub max_streams: usize,
+    pub alpn: Vec<String>,
     pub port_hopping: Option<PortHoppingConfig>,
 }
 
@@ -277,7 +278,11 @@ impl H3Session {
             _endpoint: endpoint,
             driver,
             dead,
-            streams: Arc::new(Semaphore::new(config.max_streams.max(1))),
+            streams: Arc::new(Semaphore::new(if config.max_streams == 0 {
+                Semaphore::MAX_PERMITS
+            } else {
+                config.max_streams
+            })),
             headers: proxy_headers::parse_and_expand(config.headers.as_deref())?,
             authorization: config.username.as_deref().map(|username| {
                 let credentials =
@@ -364,10 +369,19 @@ fn make_endpoint(
 }
 
 fn make_client_config(config: &H3ConnectConfig, disable_sni: bool) -> Result<quinn::ClientConfig> {
+    let alpn = if config.alpn.is_empty() {
+        vec![b"h3".to_vec()]
+    } else {
+        config
+            .alpn
+            .iter()
+            .map(|protocol| protocol.as_bytes().to_vec())
+            .collect()
+    };
     let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn_with_identity(
         config.skip_cert_verify,
         config.server_cert_fingerprint_sha256,
-        &[b"h3".to_vec()],
+        &alpn,
         config.server_cert_verify_name.as_deref(),
         disable_sni,
         config.client_identity.as_deref(),
@@ -732,6 +746,7 @@ mod tests {
                 server_cert_verify_name: None,
                 headers: Some("X-Spike-Test: reusable".into()),
                 max_streams: 2,
+                alpn: Vec::new(),
                 port_hopping: None,
             };
             for payload in [b"first".as_slice(), b"second".as_slice()] {

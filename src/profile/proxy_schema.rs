@@ -127,6 +127,13 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         supports_udp_flag: true,
     },
     ProxyTypeSchema {
+        name: "masque",
+        layout: ProxyLayout::ServerPort,
+        required_params: &[],
+        optional_params: &["port-hopping", "port-hopping-interval"],
+        supports_udp_flag: true,
+    },
+    ProxyTypeSchema {
         name: "socks5",
         layout: ProxyLayout::ServerPort,
         required_params: &[],
@@ -1229,6 +1236,18 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             diagnostic.message.contains("WrongType")
                 && diagnostic.message.contains("unknown parameter `h3`")
         }));
+    }
+
+    #[test]
+    fn masque_accepts_optional_auth_and_hopping_parameters() {
+        let profile = crate::profile::parse_str(
+            "[Proxy]\n\
+             Anonymous = masque, proxy.example.test, 443\n\
+             Authenticated = masque, proxy.example.test, 443, username=mock-user, password=mock-pass, port-hopping=5443;6443, port-hopping-interval=15\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        assert!(validate_proxies(&profile, true, true).is_empty());
     }
 
     #[test]

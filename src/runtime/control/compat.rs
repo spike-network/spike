@@ -252,6 +252,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("http", CapabilityStatus::Partial),
     registered("https", CapabilityStatus::Partial),
     registered("h2-connect", CapabilityStatus::Partial),
+    registered("masque", CapabilityStatus::Partial),
     registered("socks5", CapabilityStatus::Partial),
     registered("socks5-tls", CapabilityStatus::Partial),
     registered("ss", CapabilityStatus::Partial),
@@ -1161,8 +1162,8 @@ fn proxy_type_classification(name: &str) -> Classification {
             "direct TCP and UDP forwarding are implemented",
         ),
         "http" | "https" | "socks5" | "socks5-tls" | "ss" | "trojan" | "snell" | "anytls"
-        | "hysteria2" | "tuic" | "tuic-v5" | "vmess" | "h2-connect" | "trust-tunnel" | "ssh"
-        | "wireguard" | "tailscale" | "external" => classified(
+        | "hysteria2" | "tuic" | "tuic-v5" | "vmess" | "h2-connect" | "masque" | "trust-tunnel"
+        | "ssh" | "wireguard" | "tailscale" | "external" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
         ),
@@ -1327,6 +1328,7 @@ fn proxy_parameter_classification(
                 "http"
                     | "https"
                     | "h2-connect"
+                    | "masque"
                     | "socks5"
                     | "socks5-tls"
                     | "vmess"
@@ -1348,6 +1350,7 @@ fn proxy_parameter_classification(
                 "http"
                     | "https"
                     | "h2-connect"
+                    | "masque"
                     | "socks5"
                     | "socks5-tls"
                     | "ss"
@@ -1643,6 +1646,7 @@ fn proxy_uses_tls_parameter(proxy: &crate::profile::ParsedProxy, name: &str) -> 
         proxy_type,
         "https"
             | "h2-connect"
+            | "masque"
             | "socks5-tls"
             | "trojan"
             | "vmess"
