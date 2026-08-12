@@ -498,10 +498,10 @@ fn effective_groups(
                 | GroupKind::Other
                 | GroupKind::UrlTest
                 | GroupKind::Fallback
+                | GroupKind::LoadBalance
                 | GroupKind::Smart => override_member
                     .or_else(|| group.default_member.clone())
                     .or_else(|| group.members.first().cloned()),
-                GroupKind::LoadBalance => group.members.first().cloned(),
             };
             EffectiveGroup {
                 name: group.name.clone(),

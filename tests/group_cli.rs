@@ -117,6 +117,7 @@ impl RunningSpike {
                  Fast = url-test, A, B\n\
                  Home = fallback, A, B\n\
                  Adaptive = smart, A, B\n\
+                 Balance = load-balance, A, B\n\
                  Alpha = select, DIRECT, hidden=true\n\
                  [Rule]\nFINAL,DIRECT\n"
             ),
@@ -206,11 +207,16 @@ fn runtime_group_commands_list_select_and_probe_members() {
         .iter()
         .map(|group| group["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["Zulu", "Ops", "Fast", "Home", "Adaptive", "Alpha"]);
+    assert_eq!(
+        names,
+        [
+            "Zulu", "Ops", "Fast", "Home", "Adaptive", "Balance", "Alpha"
+        ]
+    );
     assert_eq!(groups[0]["hidden"], false);
     assert_eq!(groups[1]["kind"], "select");
     assert_eq!(groups[1]["selected"], "DIRECT");
-    assert_eq!(groups[5]["hidden"], true);
+    assert_eq!(groups[6]["hidden"], true);
 
     let selection = runtime.group(&["select", "ops", "reject", "--json"]);
     assert!(selection.status.success(), "{}", stderr(&selection));
@@ -220,7 +226,7 @@ fn runtime_group_commands_list_select_and_probe_members() {
     assert_eq!(selection["member"], "REJECT");
     assert_eq!(selection["override_active"], false);
 
-    for group in ["Fast", "Home", "Adaptive"] {
+    for group in ["Fast", "Home", "Adaptive", "Balance"] {
         let selection = runtime.group(&["select", group, "B", "--json"]);
         assert!(selection.status.success(), "{}", stderr(&selection));
         let selection: Value = serde_json::from_slice(&selection.stdout).unwrap();

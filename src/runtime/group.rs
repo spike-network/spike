@@ -5673,19 +5673,11 @@ Balance = load-balance, A, B
 "#,
         );
 
-        for group in ["Fast", "Home", "Adaptive"] {
+        for group in ["Fast", "Home", "Adaptive", "Balance"] {
             engine.select_member(group, "B").await.unwrap();
             let resolved = engine.resolve_udp_leaf(group, "example.com").await.unwrap();
             assert_eq!(resolved.leaf_name, "B", "group={group}");
         }
-        assert!(
-            engine
-                .select_member("Balance", "B")
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("does not support manual selection")
-        );
     }
 
     #[test]

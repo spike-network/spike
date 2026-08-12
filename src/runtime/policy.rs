@@ -44,11 +44,14 @@ impl GroupKind {
     }
 
     pub(crate) fn supports_manual_selection(self) -> bool {
-        !matches!(self, Self::LoadBalance)
+        true
     }
 
     pub(crate) fn supports_manual_override(self) -> bool {
-        matches!(self, Self::UrlTest | Self::Fallback | Self::Smart)
+        matches!(
+            self,
+            Self::UrlTest | Self::Fallback | Self::LoadBalance | Self::Smart
+        )
     }
 }
 
