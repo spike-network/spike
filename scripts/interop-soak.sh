@@ -1,18 +1,72 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+readonly schema_version="1"
 readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
 readonly rounds="${SPIKE_SOAK_ROUNDS:-1}"
 readonly duration_seconds="${SPIKE_SOAK_DURATION_SECONDS:-0}"
 readonly case_timeout_seconds="${SPIKE_SOAK_CASE_TIMEOUT_SECONDS:-1800}"
+readonly case_duration_seconds="${SPIKE_SOAK_CASE_DURATION_SECONDS:-300}"
+readonly runner_concurrency="${SPIKE_SOAK_RUNNER_CONCURRENCY:-1}"
+readonly workload_concurrency="${SPIKE_SOAK_WORKLOAD_CONCURRENCY:-32}"
+readonly long_connection_seconds="${SPIKE_SOAK_LONG_CONNECTION_SECONDS:-${case_duration_seconds}}"
+readonly restart_interval_seconds="${SPIKE_SOAK_RESTART_INTERVAL_SECONDS:-60}"
+readonly sample_interval_seconds="${SPIKE_SOAK_SAMPLE_INTERVAL_SECONDS:-2}"
+readonly netem_delay_ms="${SPIKE_SOAK_NETEM_DELAY_MS:-0}"
+readonly netem_loss_percent="${SPIKE_SOAK_NETEM_LOSS_PERCENT:-0}"
 readonly idle_seconds="${SPIKE_SOAK_IDLE_SECONDS:-30}"
 readonly hop_cycles="${SPIKE_SOAK_HOP_CYCLES:-30}"
 readonly tcp_idle_timeout_seconds="${SPIKE_SOAK_TCP_IDLE_TIMEOUT_SECONDS:-$((idle_seconds + 60))}"
 readonly log_root="${SPIKE_SOAK_LOG_DIR:-target/interop-soak}"
 readonly toolchain="${SPIKE_SOAK_TOOLCHAIN:-}"
+readonly command="${1:-run}"
 protocols="${SPIKE_SOAK_PROTOCOLS:-all}"
 protocols="${protocols//[[:space:]]/}"
 readonly protocols
+
+readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\tsample_interval_seconds\tnetem_delay_ms\tnetem_loss_percent\tprotocols'
+readonly result_header=$'schema_version\tcampaign_id\tround\tsuite\tfamily\tworkloads\tstatus\texit_code\tstarted_at_utc\tfinished_at_utc\tduration_seconds\tsample_count\tinitial_fd_count\tfinal_fd_count\tpeak_fd_count\tinitial_rss_kib\tfinal_rss_kib\tpeak_rss_kib\tinitial_os_task_count\tfinal_os_task_count\tpeak_os_task_count\tlog_path'
+readonly sample_header=$'schema_version\tcampaign_id\tround\tsuite\tobserved_at_utc\tpid\tfd_count\trss_kib\tos_task_count'
+readonly case_header=$'suite\tfamily\tfeature\ttest_target\texact_test\tworkloads'
+
+# suite|family|feature|test target|exact test name|workloads
+# Protocol-specific endurance tests replace these reference cases one at a time.
+readonly cases=(
+    "standard-proxy|standard-proxy|interop-standard-proxy|interop_standard_proxy|http_and_socks5_reference_servers_interoperate|tcp,auth"
+    "shadowsocks|shadowsocks|interop-shadowsocks|interop_shadowsocks|shadowsocks_2017_2022_and_simple_obfs_interoperate|tcp,udp,auth"
+    "shadow-tls|shadow-tls|interop-shadow-tls|interop_shadow_tls|shadow_tls_v2_v3_auth_and_tcp_interoperate|tcp,auth"
+    "ssh|ssh|interop-ssh|interop_ssh|ssh_password_key_pin_reuse_idle_and_underlying_interoperate|tcp,long-connection,restart"
+    "wireguard|wireguard|interop-wireguard|interop_wireguard|wireguard_tcp_udp_dns_auth_and_underlying_interoperate|tcp,udp,restart"
+    "tailscale|tailscale|interop-tailscale|interop_tailscale|tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate|tcp,udp,restart"
+    "external|external|interop-external|interop_external|external_tcp_udp_restart_and_shutdown_interoperate|tcp,udp,restart"
+    "snell-v1-v5|snell|interop-snell|interop_snell|snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate|tcp,udp,auth"
+    "snell-v6|snell|interop-snell|interop_snell_v6|snell_v6_three_modes_interoperate|tcp,udp,reuse"
+    "h2-connect|h2-connect|interop-h2-connect|interop_h2_connect|h2_connect_tls_auth_headers_pool_and_limits_interoperate|tcp,long-connection,restart"
+    "trust-tunnel-h2|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_auth_headers_and_session_reuse_interoperate|tcp,long-connection,restart"
+    "trust-tunnel-h3|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_http3_datagram_underlying_interoperates|tcp,chained,restart"
+    "masque|masque|interop-masque|interop_masque|masque_connect_udp_interoperates_with_quic_go|tcp,udp,restart"
+    "trojan|trojan|interop-trojan|interop_trojan|trojan_tls_udp_websocket_auth_and_certificate_interoperate|tcp,udp,long-connection,restart"
+    "vmess|vmess|interop-vmess|interop_vmess|vmess_tcp_websocket_and_udp_interoperate|tcp,udp,long-connection,restart"
+    "hysteria2|hysteria2|interop-hysteria2|interop_hysteria2|hysteria2_quic_tcp_udp_and_salamander_interoperate|tcp,udp,long-connection,restart,hopping"
+    "tuic-v4|tuic|interop-tuic|interop_tuic|tuic_v4_token_tcp_and_udp_interoperate|tcp,udp,long-connection,restart,hopping"
+    "tuic-v5|tuic|interop-tuic|interop_tuic|tuic_v5_quic_tcp_and_udp_interoperate|tcp,udp,long-connection,restart,hopping"
+    "anytls|anytls|interop-anytls|interop_anytls|anytls_tls_reuse_tcp_and_udp_interoperate|tcp,udp,long-connection,restart"
+    "dns-udp|dns|interop-dns|interop_dns|dns_over_udp_reference_server_interoperates|udp"
+    "dns-tcp|dns|interop-dns|interop_dns|dns_over_tcp_reference_server_interoperates|tcp,long-connection"
+    "doh|dns|interop-dns|interop_dns|doh_reference_server_interoperates|tcp"
+    "dot|dns|interop-dns|interop_dns|dot_reference_server_interoperates|tcp"
+    "doq|dns|interop-dns|interop_dns|doq_reference_server_interoperates|udp"
+    "doh3|dns|interop-dns|interop_dns|doh3_reference_server_interoperates|udp"
+)
+
+usage() {
+    printf '%s\n' \
+        "usage: scripts/interop-soak.sh [run|validate|list]" \
+        "" \
+        "  run       run the selected opt-in endurance campaign (default)" \
+        "  validate  validate configuration and local prerequisites" \
+        "  list      print the stable case registry without requiring Docker"
+}
 
 require_positive_integer() {
     local name="$1"
@@ -32,73 +86,15 @@ require_non_negative_integer() {
     fi
 }
 
-require_positive_integer SPIKE_SOAK_ROUNDS "${rounds}"
-require_non_negative_integer SPIKE_SOAK_DURATION_SECONDS "${duration_seconds}"
-require_positive_integer SPIKE_SOAK_CASE_TIMEOUT_SECONDS "${case_timeout_seconds}"
-require_positive_integer SPIKE_SOAK_IDLE_SECONDS "${idle_seconds}"
-require_positive_integer SPIKE_SOAK_HOP_CYCLES "${hop_cycles}"
-require_positive_integer SPIKE_SOAK_TCP_IDLE_TIMEOUT_SECONDS "${tcp_idle_timeout_seconds}"
-
-for command in cargo docker timeout tee; do
-    if ! command -v "${command}" >/dev/null 2>&1; then
-        printf 'required command is unavailable: %s\n' "${command}" >&2
+require_percentage() {
+    local name="$1"
+    local value="$2"
+    if [[ ! "${value}" =~ ^([0-9]+)([.][0-9]+)?$ ]] ||
+        ! awk -v value="${value}" 'BEGIN { exit !(value >= 0 && value <= 100) }'; then
+        printf '%s must be a number from 0 through 100, got %q\n' "${name}" "${value}" >&2
         exit 2
     fi
-done
-
-if [[ ! -f "${manifest}" ]]; then
-    printf 'manifest does not exist: %s\n' "${manifest}" >&2
-    exit 2
-fi
-
-mkdir -p "${log_root}"
-summary="${log_root}/summary.tsv"
-printf 'round\tsuite\tstatus\tduration_seconds\n' >"${summary}"
-
-export SPIKE_INTEROP_ALLOW_PULL="${SPIKE_INTEROP_ALLOW_PULL:-1}"
-export SPIKE_INTEROP_H2_IDLE_SECONDS="${idle_seconds}"
-export SPIKE_INTEROP_TRUST_TUNNEL_IDLE_SECONDS="${idle_seconds}"
-export SPIKE_INTEROP_TROJAN_IDLE_SECONDS="${idle_seconds}"
-export SPIKE_INTEROP_VMESS_IDLE_SECONDS="${idle_seconds}"
-export SPIKE_INTEROP_ANYTLS_IDLE_SECONDS="${idle_seconds}"
-export SPIKE_INTEROP_HYSTERIA2_HOP_CYCLES="${hop_cycles}"
-export SPIKE_INTEROP_TUIC_HOP_CYCLES="${hop_cycles}"
-export SPIKE_INTEROP_TCP_IDLE_TIMEOUT_SECONDS="${tcp_idle_timeout_seconds}"
-
-if [[ -n "${toolchain}" ]]; then
-    cargo_command=(cargo "+${toolchain}")
-else
-    cargo_command=(cargo)
-fi
-
-# suite|family|feature|test target|exact test name
-readonly cases=(
-    "standard-proxy|standard-proxy|interop-standard-proxy|interop_standard_proxy|http_and_socks5_reference_servers_interoperate"
-    "shadowsocks|shadowsocks|interop-shadowsocks|interop_shadowsocks|shadowsocks_2017_2022_and_simple_obfs_interoperate"
-    "shadow-tls|shadow-tls|interop-shadow-tls|interop_shadow_tls|shadow_tls_v2_v3_auth_and_tcp_interoperate"
-    "ssh|ssh|interop-ssh|interop_ssh|ssh_password_key_pin_reuse_idle_and_underlying_interoperate"
-    "wireguard|wireguard|interop-wireguard|interop_wireguard|wireguard_tcp_udp_dns_auth_and_underlying_interoperate"
-    "tailscale|tailscale|interop-tailscale|interop_tailscale|tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate"
-    "external|external|interop-external|interop_external|external_tcp_udp_restart_and_shutdown_interoperate"
-    "snell-v1-v5|snell|interop-snell|interop_snell|snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate"
-    "snell-v6|snell|interop-snell|interop_snell_v6|snell_v6_three_modes_interoperate"
-    "h2-connect|h2-connect|interop-h2-connect|interop_h2_connect|h2_connect_tls_auth_headers_pool_and_limits_interoperate"
-    "trust-tunnel-h2|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_auth_headers_and_session_reuse_interoperate"
-    "trust-tunnel-h3|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_http3_interoperates_with_official_endpoint"
-    "masque|masque|interop-masque|interop_masque|masque_connect_udp_interoperates_with_quic_go"
-    "trojan|trojan|interop-trojan|interop_trojan|trojan_tls_udp_websocket_auth_and_certificate_interoperate"
-    "vmess|vmess|interop-vmess|interop_vmess|vmess_tcp_websocket_and_udp_interoperate"
-    "hysteria2|hysteria2|interop-hysteria2|interop_hysteria2|hysteria2_quic_tcp_udp_and_salamander_interoperate"
-    "tuic-v4|tuic|interop-tuic|interop_tuic|tuic_v4_token_tcp_and_udp_interoperate"
-    "tuic-v5|tuic|interop-tuic|interop_tuic|tuic_v5_quic_tcp_and_udp_interoperate"
-    "anytls|anytls|interop-anytls|interop_anytls|anytls_tls_reuse_tcp_and_udp_interoperate"
-    "dns-udp|dns|interop-dns|interop_dns|dns_over_udp_reference_server_interoperates"
-    "dns-tcp|dns|interop-dns|interop_dns|dns_over_tcp_reference_server_interoperates"
-    "doh|dns|interop-dns|interop_dns|doh_reference_server_interoperates"
-    "dot|dns|interop-dns|interop_dns|dot_reference_server_interoperates"
-    "doq|dns|interop-dns|interop_dns|doq_reference_server_interoperates"
-    "doh3|dns|interop-dns|interop_dns|doh3_reference_server_interoperates"
-)
+}
 
 selected() {
     local suite="$1"
@@ -106,6 +102,110 @@ selected() {
     [[ "${protocols}" == "all" ]] ||
         [[ ",${protocols}," == *",${suite},"* ]] ||
         [[ ",${protocols}," == *",${family},"* ]]
+}
+
+print_cases() {
+    local entry
+    local suite
+    local family
+    local feature
+    local test_target
+    local test_name
+    local workloads
+
+    printf '%s\n' "${case_header}"
+    for entry in "${cases[@]}"; do
+        IFS='|' read -r suite family feature test_target test_name workloads <<<"${entry}"
+        if selected "${suite}" "${family}"; then
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "${suite}" "${family}" "${feature}" "${test_target}" "${test_name}" "${workloads}"
+        fi
+    done
+}
+
+validate_configuration() {
+    local selected_count=0
+    local entry
+    local suite
+    local family
+    local _
+
+    require_positive_integer SPIKE_SOAK_ROUNDS "${rounds}"
+    require_non_negative_integer SPIKE_SOAK_DURATION_SECONDS "${duration_seconds}"
+    require_positive_integer SPIKE_SOAK_CASE_TIMEOUT_SECONDS "${case_timeout_seconds}"
+    require_positive_integer SPIKE_SOAK_CASE_DURATION_SECONDS "${case_duration_seconds}"
+    require_positive_integer SPIKE_SOAK_RUNNER_CONCURRENCY "${runner_concurrency}"
+    require_positive_integer SPIKE_SOAK_WORKLOAD_CONCURRENCY "${workload_concurrency}"
+    require_positive_integer SPIKE_SOAK_LONG_CONNECTION_SECONDS "${long_connection_seconds}"
+    require_positive_integer SPIKE_SOAK_RESTART_INTERVAL_SECONDS "${restart_interval_seconds}"
+    require_positive_integer SPIKE_SOAK_SAMPLE_INTERVAL_SECONDS "${sample_interval_seconds}"
+    require_non_negative_integer SPIKE_SOAK_NETEM_DELAY_MS "${netem_delay_ms}"
+    require_percentage SPIKE_SOAK_NETEM_LOSS_PERCENT "${netem_loss_percent}"
+    require_positive_integer SPIKE_SOAK_IDLE_SECONDS "${idle_seconds}"
+    require_positive_integer SPIKE_SOAK_HOP_CYCLES "${hop_cycles}"
+    require_positive_integer SPIKE_SOAK_TCP_IDLE_TIMEOUT_SECONDS "${tcp_idle_timeout_seconds}"
+    if ((case_timeout_seconds <= case_duration_seconds)); then
+        printf '%s\n' \
+            'SPIKE_SOAK_CASE_TIMEOUT_SECONDS must exceed SPIKE_SOAK_CASE_DURATION_SECONDS' >&2
+        exit 2
+    fi
+
+    if ((runner_concurrency > 1)) && {
+        [[ -n "${SPIKE_INTEROP_HOST_TCP_PORT:-}" ]] ||
+            [[ -n "${SPIKE_INTEROP_HOST_UDP_PORT:-}" ]] ||
+            [[ -n "${SPIKE_INTEROP_HOST_UDP_FORWARD_PORT:-}" ]]
+    }; then
+        printf '%s\n' \
+            'fixed SPIKE_INTEROP_HOST_* ports cannot be used with concurrent suite runners' >&2
+        exit 2
+    fi
+
+    for entry in "${cases[@]}"; do
+        IFS='|' read -r suite family _ <<<"${entry}"
+        if selected "${suite}" "${family}"; then
+            selected_count=$((selected_count + 1))
+        fi
+    done
+    if ((selected_count == 0)); then
+        printf 'SPIKE_SOAK_PROTOCOLS selected no known suite: %s\n' "${protocols}" >&2
+        exit 2
+    fi
+}
+
+require_commands() {
+    local command_name
+    for command_name in cargo docker timeout ps awk date find wc tr sleep tail; do
+        if ! command -v "${command_name}" >/dev/null 2>&1; then
+            printf 'required command is unavailable: %s\n' "${command_name}" >&2
+            exit 2
+        fi
+    done
+
+    if [[ ! -f "${manifest}" ]]; then
+        printf 'manifest does not exist: %s\n' "${manifest}" >&2
+        exit 2
+    fi
+
+    if [[ "${command}" == "run" && ! -r /proc/self/status ]]; then
+        printf '%s\n' 'the soak runner requires Linux /proc process metrics' >&2
+        exit 2
+    fi
+
+    if ((netem_delay_ms > 0)) || [[ "${netem_loss_percent}" != "0" ]]; then
+        if [[ "$(uname -s)" != "Linux" ]] || ((EUID != 0)); then
+            printf '%s\n' 'network impairment requires a Linux root runner' >&2
+            exit 2
+        fi
+        for command_name in tc ip; do
+            if ! command -v "${command_name}" >/dev/null 2>&1; then
+                printf 'required command for network impairment is unavailable: %s\n' \
+                    "${command_name}" >&2
+                exit 2
+            fi
+        done
+    fi
+
+    docker version --format '{{.Server.Version}}' >/dev/null
 }
 
 prepare_masque_reference() {
@@ -116,7 +216,7 @@ prepare_masque_reference() {
         printf 'required command is unavailable for MASQUE soak: go\n' >&2
         exit 2
     fi
-    local tool_dir="${log_root}/tools/masque-go-v0.4.0"
+    local tool_dir="${campaign_dir}/tools/masque-go-v0.4.0"
     mkdir -p "${tool_dir}"
     GOBIN="${tool_dir}" go install github.com/quic-go/masque-go/cmd/proxy@v0.4.0
     export SPIKE_INTEROP_MASQUE_PROXY="${tool_dir}/proxy"
@@ -130,7 +230,7 @@ prepare_trust_tunnel_reference() {
         printf 'set SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT outside Linux-x86_64\n' >&2
         exit 2
     fi
-    local tool_dir="${log_root}/tools/trusttunnel-v1.0.33-linux-x86_64"
+    local tool_dir="${campaign_dir}/tools/trusttunnel-v1.0.33-linux-x86_64"
     local archive="${tool_dir}.tar.gz"
     mkdir -p "${tool_dir}"
     curl --fail --location --retry 3 \
@@ -148,13 +248,8 @@ cleanup_case() {
     local id
     local actual_run_id
     local cleanup_status=0
-    local containers=()
-    local networks=()
 
-    mapfile -t containers < <(
-        docker ps --all --quiet --filter "label=org.spike.interop.run=${run_id}"
-    )
-    for id in "${containers[@]}"; do
+    while IFS= read -r id; do
         [[ -n "${id}" ]] || continue
         actual_run_id="$(
             docker inspect --format '{{ index .Config.Labels "org.spike.interop.run" }}' "${id}"
@@ -166,12 +261,9 @@ cleanup_case() {
             continue
         fi
         docker rm --force "${id}" >/dev/null || cleanup_status=1
-    done
+    done < <(docker ps --all --quiet --filter "label=org.spike.interop.run=${run_id}")
 
-    mapfile -t networks < <(
-        docker network ls --quiet --filter "label=org.spike.interop.run=${run_id}"
-    )
-    for id in "${networks[@]}"; do
+    while IFS= read -r id; do
         [[ -n "${id}" ]] || continue
         actual_run_id="$(
             docker network inspect --format '{{ index .Labels "org.spike.interop.run" }}' "${id}"
@@ -183,19 +275,368 @@ cleanup_case() {
             continue
         fi
         docker network rm "${id}" >/dev/null || cleanup_status=1
-    done
+    done < <(docker network ls --quiet --filter "label=org.spike.interop.run=${run_id}")
 
     return "${cleanup_status}"
 }
+
+descendant_spike_pids() {
+    local root_pid="$1"
+    ps -eo pid=,ppid=,comm= | awk -v root="${root_pid}" '
+        {
+            pid[NR] = $1
+            parent[NR] = $2
+            command[NR] = $3
+        }
+        END {
+            descendant[root] = 1
+            for (pass = 0; pass <= NR; pass++) {
+                for (row = 1; row <= NR; row++) {
+                    if (descendant[parent[row]]) {
+                        descendant[pid[row]] = 1
+                    }
+                }
+            }
+            for (row = 1; row <= NR; row++) {
+                if (descendant[pid[row]] && command[row] == "spike") {
+                    print pid[row]
+                }
+            }
+        }
+    '
+}
+
+sample_processes() {
+    local root_pid="$1"
+    local output="$2"
+    local stop_file="$3"
+    local round="$4"
+    local suite="$5"
+    local pid
+    local observed_at
+    local fd_count
+    local rss_kib
+    local task_count
+
+    printf '%s\n' "${sample_header}" >"${output}"
+    while [[ ! -e "${stop_file}" ]]; do
+        observed_at="$(date -u +%FT%TZ)"
+        while IFS= read -r pid; do
+            [[ -d "/proc/${pid}" ]] || continue
+            fd_count="$(find "/proc/${pid}/fd" -mindepth 1 -maxdepth 1 -print 2>/dev/null | wc -l | tr -d ' ')"
+            rss_kib="$(awk '/^VmRSS:/ { print $2; found = 1 } END { if (!found) print 0 }' "/proc/${pid}/status" 2>/dev/null || printf '0\n')"
+            task_count="$(find "/proc/${pid}/task" -mindepth 1 -maxdepth 1 -print 2>/dev/null | wc -l | tr -d ' ')"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "${schema_version}" "${campaign_id}" "${round}" "${suite}" \
+                "${observed_at}" "${pid}" "${fd_count}" "${rss_kib}" "${task_count}" >>"${output}"
+        done < <(descendant_spike_pids "${root_pid}")
+        sleep "${sample_interval_seconds}"
+    done
+}
+
+netem_controller() {
+    local run_id="$1"
+    local applied_file="$2"
+    local error_file="$3"
+    local stop_file="$4"
+    local network_id
+    local actual_run_id
+    local driver
+    local bridge_id
+    local interface
+
+    : >"${applied_file}"
+    : >"${error_file}"
+    while [[ ! -e "${stop_file}" ]]; do
+        while IFS= read -r network_id; do
+            [[ -n "${network_id}" ]] || continue
+            actual_run_id="$(docker network inspect --format '{{ index .Labels "org.spike.interop.run" }}' "${network_id}")"
+            if [[ "${actual_run_id}" != "${run_id}" ]]; then
+                printf 'network %s changed ownership to %q\n' "${network_id}" "${actual_run_id}" >>"${error_file}"
+                continue
+            fi
+            driver="$(docker network inspect --format '{{.Driver}}' "${network_id}")"
+            [[ "${driver}" == "bridge" ]] || continue
+            bridge_id="$(docker network inspect --format '{{.Id}}' "${network_id}")"
+            interface="br-${bridge_id:0:12}"
+            if grep -Fqx "${interface}" "${applied_file}"; then
+                continue
+            fi
+            if ! ip link show dev "${interface}" >/dev/null 2>&1; then
+                continue
+            fi
+            if tc qdisc replace dev "${interface}" root netem \
+                delay "${netem_delay_ms}ms" loss "${netem_loss_percent}%"; then
+                printf '%s\n' "${interface}" >>"${applied_file}"
+            else
+                printf 'failed to apply netem to %s\n' "${interface}" >>"${error_file}"
+            fi
+        done < <(docker network ls --quiet --filter "label=org.spike.interop.run=${run_id}")
+        sleep 1
+    done
+}
+
+cleanup_netem() {
+    local applied_file="$1"
+    local interface
+    [[ -f "${applied_file}" ]] || return 0
+    while IFS= read -r interface; do
+        [[ -n "${interface}" ]] || continue
+        if ip link show dev "${interface}" >/dev/null 2>&1; then
+            tc qdisc del dev "${interface}" root >/dev/null 2>&1 || true
+        fi
+    done <"${applied_file}"
+}
+
+run_case() (
+    local round="$1"
+    local suite="$2"
+    local family="$3"
+    local feature="$4"
+    local test_target="$5"
+    local test_name="$6"
+    local workloads="$7"
+    local case_dir
+    case_dir="${campaign_dir}/round-$(printf '%04d' "${round}")/${suite}"
+    local run_id="soak-${campaign_id}-${round}-${suite}"
+    local stop_file="${case_dir}/stop"
+    local samples="${case_dir}/samples.tsv"
+    local applied_netem="${case_dir}/netem-interfaces.txt"
+    local netem_errors="${case_dir}/netem-errors.log"
+    local test_pid=""
+    local sampler_pid=""
+    local netem_pid=""
+    local status
+    local cleanup_status=0
+    local case_started_at
+    local case_finished_at
+    local case_started_epoch
+    local case_duration
+    local result_status
+    local sample_stats
+    local sample_count
+    local initial_fd
+    local final_fd
+    local peak_fd
+    local initial_rss
+    local final_rss
+    local peak_rss
+    local initial_tasks
+    local final_tasks
+    local peak_tasks
+
+    mkdir -p "${case_dir}/services"
+    rm -f "${stop_file}"
+    printf '%s\n' "${run_id}" >>"${active_run_ids}"
+
+    case_cleanup() {
+        touch "${stop_file}"
+        if [[ -n "${test_pid}" ]] && kill -0 "${test_pid}" >/dev/null 2>&1; then
+            kill "${test_pid}" >/dev/null 2>&1 || true
+            wait "${test_pid}" >/dev/null 2>&1 || true
+        fi
+        if [[ -n "${sampler_pid}" ]] && kill -0 "${sampler_pid}" >/dev/null 2>&1; then
+            wait "${sampler_pid}" >/dev/null 2>&1 || true
+        fi
+        if [[ -n "${netem_pid}" ]] && kill -0 "${netem_pid}" >/dev/null 2>&1; then
+            wait "${netem_pid}" >/dev/null 2>&1 || true
+        fi
+        cleanup_netem "${applied_netem}"
+        if ! cleanup_case "${run_id}"; then
+            cleanup_status=1
+        fi
+    }
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap case_cleanup EXIT
+
+    export SPIKE_INTEROP_LOG_DIR="${case_dir}/services"
+    export SPIKE_INTEROP_RUN_ID="${run_id}"
+    export SPIKE_INTEROP_SOAK_DURATION_SECONDS="${case_duration_seconds}"
+    export SPIKE_INTEROP_SOAK_CONCURRENCY="${workload_concurrency}"
+    export SPIKE_INTEROP_SOAK_LONG_CONNECTION_SECONDS="${long_connection_seconds}"
+    export SPIKE_INTEROP_SOAK_RESTART_INTERVAL_SECONDS="${restart_interval_seconds}"
+
+    printf '\n[%s] round=%d suite=%s workloads=%s\n' \
+        "$(date -u +%FT%TZ)" "${round}" "${suite}" "${workloads}"
+    case_started_at="$(date -u +%FT%TZ)"
+    case_started_epoch="$(date +%s)"
+
+    timeout --signal=TERM --kill-after=30s "${case_timeout_seconds}s" \
+        "${cargo_command[@]}" test \
+        --manifest-path "${manifest}" \
+        --features "${feature}" \
+        --test "${test_target}" \
+        "${test_name}" \
+        -- --ignored --exact --nocapture >"${case_dir}/test.log" 2>&1 &
+    test_pid=$!
+    sample_processes "${test_pid}" "${samples}" "${stop_file}" "${round}" "${suite}" &
+    sampler_pid=$!
+    if ((netem_delay_ms > 0)) || [[ "${netem_loss_percent}" != "0" ]]; then
+        netem_controller "${run_id}" "${applied_netem}" "${netem_errors}" "${stop_file}" &
+        netem_pid=$!
+    fi
+
+    set +e
+    wait "${test_pid}"
+    status=$?
+    set -e
+    test_pid=""
+    case_cleanup
+    trap - EXIT
+    sampler_pid=""
+    netem_pid=""
+    if ((netem_delay_ms > 0)) || [[ "${netem_loss_percent}" != "0" ]]; then
+        if [[ -s "${netem_errors}" ]] || [[ ! -s "${applied_netem}" ]]; then
+            status=125
+        fi
+    fi
+    if ((cleanup_status != 0)); then
+        status=125
+    fi
+
+    case_finished_at="$(date -u +%FT%TZ)"
+    case_duration=$(($(date +%s) - case_started_epoch))
+    if ((status == 0)); then
+        result_status="passed"
+    elif ((status == 124 || status == 137)); then
+        result_status="timed_out"
+    elif ((status == 125 || cleanup_status != 0)); then
+        result_status="infrastructure_error"
+    else
+        result_status="failed"
+    fi
+    sample_stats="$(awk -F '\t' '
+        NR > 1 {
+            observed[$5] = 1
+            fd[$5] += $7
+            rss[$5] += $8
+            tasks[$5] += $9
+            if (first == "" || $5 < first) first = $5
+            if (last == "" || $5 > last) last = $5
+        }
+        END {
+            for (timestamp in observed) {
+                count++
+                if (fd[timestamp] > peak_fd) peak_fd = fd[timestamp]
+                if (rss[timestamp] > peak_rss) peak_rss = rss[timestamp]
+                if (tasks[timestamp] > peak_tasks) peak_tasks = tasks[timestamp]
+            }
+            printf "%d %d %d %d %d %d %d %d %d %d", \
+                count, fd[first], fd[last], peak_fd, rss[first], rss[last], peak_rss, \
+                tasks[first], tasks[last], peak_tasks
+        }
+    ' "${samples}")"
+    read -r sample_count initial_fd final_fd peak_fd initial_rss final_rss peak_rss \
+        initial_tasks final_tasks peak_tasks <<<"${sample_stats}"
+    printf '%s\n' "${result_header}" >"${case_dir}/result.tsv"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "${schema_version}" "${campaign_id}" "${round}" "${suite}" "${family}" \
+        "${workloads}" "${result_status}" "${status}" "${case_started_at}" \
+        "${case_finished_at}" "${case_duration}" "${sample_count}" "${initial_fd}" \
+        "${final_fd}" "${peak_fd}" "${initial_rss}" "${final_rss}" "${peak_rss}" \
+        "${initial_tasks}" "${final_tasks}" "${peak_tasks}" "${case_dir}/test.log" \
+        >>"${case_dir}/result.tsv"
+)
+
+reap_one_job() {
+    local pid="${running_jobs[0]}"
+    if ! wait "${pid}"; then
+        runner_failure_count=$((runner_failure_count + 1))
+    fi
+    running_jobs=("${running_jobs[@]:1}")
+}
+
+wait_for_all_jobs() {
+    local pid
+    for pid in "${running_jobs[@]}"; do
+        if ! wait "${pid}"; then
+            runner_failure_count=$((runner_failure_count + 1))
+        fi
+    done
+    running_jobs=()
+}
+
+cleanup_campaign() {
+    local pid
+    local run_id
+    local seen=""
+    for pid in "${running_jobs[@]:-}"; do
+        if [[ -n "${pid}" ]] && kill -0 "${pid}" >/dev/null 2>&1; then
+            kill "${pid}" >/dev/null 2>&1 || true
+        fi
+    done
+    wait_for_all_jobs
+    if [[ -f "${active_run_ids:-}" ]]; then
+        while IFS= read -r run_id; do
+            [[ -n "${run_id}" ]] || continue
+            if [[ "${seen}" == *"|${run_id}|"* ]]; then
+                continue
+            fi
+            seen="${seen}|${run_id}|"
+            cleanup_case "${run_id}" || true
+        done <"${active_run_ids}"
+    fi
+}
+
+case "${command}" in
+list)
+    validate_configuration
+    print_cases
+    exit 0
+    ;;
+run | validate) ;;
+-h | --help | help)
+    usage
+    exit 0
+    ;;
+*)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+validate_configuration
+require_commands
+if [[ "${command}" == "validate" ]]; then
+    printf 'soak configuration is valid (%s selected cases)\n' "$(print_cases | tail -n +2 | wc -l | tr -d ' ')"
+    exit 0
+fi
 
 started_at="$(date +%s)"
 readonly started_at
 readonly deadline=$((started_at + duration_seconds))
 campaign_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 readonly campaign_id
-round=1
-selected_count=0
-failure_count=0
+readonly campaign_dir="${log_root}/campaign-${campaign_id}"
+readonly active_run_ids="${campaign_dir}/active-run-ids.txt"
+mkdir -p "${campaign_dir}"
+: >"${active_run_ids}"
+
+printf '%s\n' "${campaign_header}" >"${campaign_dir}/campaign.tsv"
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "${schema_version}" "${campaign_id}" "$(date -u +%FT%TZ)" "${rounds}" \
+    "${duration_seconds}" "${runner_concurrency}" "${workload_concurrency}" \
+    "${case_duration_seconds}" "${long_connection_seconds}" "${restart_interval_seconds}" \
+    "${sample_interval_seconds}" "${netem_delay_ms}" "${netem_loss_percent}" \
+    "${protocols}" >>"${campaign_dir}/campaign.tsv"
+print_cases >"${campaign_dir}/cases.tsv"
+
+export SPIKE_INTEROP_ALLOW_PULL="${SPIKE_INTEROP_ALLOW_PULL:-1}"
+export SPIKE_INTEROP_H2_IDLE_SECONDS="${idle_seconds}"
+export SPIKE_INTEROP_TRUST_TUNNEL_IDLE_SECONDS="${idle_seconds}"
+export SPIKE_INTEROP_TROJAN_IDLE_SECONDS="${idle_seconds}"
+export SPIKE_INTEROP_VMESS_IDLE_SECONDS="${idle_seconds}"
+export SPIKE_INTEROP_ANYTLS_IDLE_SECONDS="${idle_seconds}"
+export SPIKE_INTEROP_HYSTERIA2_HOP_CYCLES="${hop_cycles}"
+export SPIKE_INTEROP_TUIC_HOP_CYCLES="${hop_cycles}"
+export SPIKE_INTEROP_TCP_IDLE_TIMEOUT_SECONDS="${tcp_idle_timeout_seconds}"
+
+if [[ -n "${toolchain}" ]]; then
+    cargo_command=(cargo "+${toolchain}")
+else
+    cargo_command=(cargo)
+fi
 
 if selected "masque" "masque"; then
     prepare_masque_reference
@@ -204,6 +645,13 @@ if selected "trust-tunnel-h3" "trust-tunnel"; then
     prepare_trust_tunnel_reference
 fi
 
+running_jobs=()
+runner_failure_count=0
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup_campaign EXIT
+
+round=1
 while true; do
     if ((duration_seconds == 0 && round > rounds)); then
         break
@@ -213,53 +661,36 @@ while true; do
     fi
 
     for entry in "${cases[@]}"; do
-        IFS='|' read -r suite family feature test_target test_name <<<"${entry}"
+        IFS='|' read -r suite family feature test_target test_name workloads <<<"${entry}"
         if ! selected "${suite}" "${family}"; then
             continue
         fi
-        selected_count=$((selected_count + 1))
-
-        case_dir="${log_root}/round-${round}/${suite}"
-        mkdir -p "${case_dir}/services"
-        export SPIKE_INTEROP_LOG_DIR="${case_dir}/services"
-        export SPIKE_INTEROP_RUN_ID="soak-${campaign_id}-${round}-${suite}"
-
-        printf '\n[%s] round=%d suite=%s\n' "$(date -u +%FT%TZ)" "${round}" "${suite}"
-        case_started_at="$(date +%s)"
-        set +e
-        timeout --signal=TERM --kill-after=30s "${case_timeout_seconds}s" \
-            "${cargo_command[@]}" test \
-            --manifest-path "${manifest}" \
-            --features "${feature}" \
-            --test "${test_target}" \
-            "${test_name}" \
-            -- --ignored --exact --nocapture 2>&1 | tee "${case_dir}/test.log"
-        status="${PIPESTATUS[0]}"
-        set -e
-        case_duration=$(($(date +%s) - case_started_at))
-
-        if ! cleanup_case "${SPIKE_INTEROP_RUN_ID}"; then
-            printf 'resource cleanup failed for %s\n' "${SPIKE_INTEROP_RUN_ID}" >&2
-            if ((status == 0)); then
-                status=125
-            fi
-        fi
-        if ((status != 0)); then
-            failure_count=$((failure_count + 1))
-        fi
-        printf '%d\t%s\t%d\t%d\n' \
-            "${round}" "${suite}" "${status}" "${case_duration}" >>"${summary}"
+        while ((${#running_jobs[@]} >= runner_concurrency)); do
+            reap_one_job
+        done
+        run_case "${round}" "${suite}" "${family}" "${feature}" \
+            "${test_target}" "${test_name}" "${workloads}" &
+        running_jobs+=("$!")
     done
-
+    wait_for_all_jobs
     round=$((round + 1))
 done
 
-if ((selected_count == 0)); then
-    printf 'SPIKE_SOAK_PROTOCOLS selected no known suite: %s\n' "${protocols}" >&2
-    exit 2
-fi
+printf '%s\n' "${result_header}" >"${campaign_dir}/results.tsv"
+printf '%s\n' "${sample_header}" >"${campaign_dir}/samples.tsv"
+for result_file in "${campaign_dir}"/round-*/*/result.tsv; do
+    [[ -f "${result_file}" ]] || continue
+    tail -n +2 "${result_file}" >>"${campaign_dir}/results.tsv"
+done
+for sample_file in "${campaign_dir}"/round-*/*/samples.tsv; do
+    [[ -f "${sample_file}" ]] || continue
+    tail -n +2 "${sample_file}" >>"${campaign_dir}/samples.tsv"
+done
 
-printf '\nsummary: %s\n' "${summary}"
+failure_count="$(awk -F '\t' 'NR > 1 && $7 != "passed" { count++ } END { print count + 0 }' "${campaign_dir}/results.tsv")"
+failure_count=$((failure_count + runner_failure_count))
+printf '\nresults: %s\n' "${campaign_dir}/results.tsv"
+printf 'samples: %s\n' "${campaign_dir}/samples.tsv"
 if ((failure_count != 0)); then
     printf 'soak completed with %d failed suite runs\n' "${failure_count}" >&2
     exit 1
