@@ -260,6 +260,7 @@
     "tcp_idle_timeout_ms": 300000,
     "udp_session_idle_timeout_ms": 120000,
     "udp_policy_not_supported_behaviour": "REJECT",
+    "udp_priority": true,
     "shutdown_deadline_ms": 10000,
     "dial_timeout_ms": 10000,
     "proxy_restricted_to_lan": false,

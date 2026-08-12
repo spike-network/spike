@@ -455,6 +455,8 @@ pub struct GeneralSettings {
     pub block_quic: GlobalBlockQuicMode,
     /// Fallback when a resolved proxy leaf cannot carry UDP.
     pub udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour,
+    /// Prioritize UDP replies over TCP egress on the shared Linux TUN writer.
+    pub udp_priority: bool,
     /// Default DNS round-trip endpoint for UDP relay health checks.
     pub proxy_test_udp: Option<UdpProbeTarget>,
     pub geoip_maxmind_url: Option<String>,
@@ -510,6 +512,7 @@ impl Default for GeneralSettings {
             force_http_engine_hosts: HostList::default(),
             block_quic: GlobalBlockQuicMode::default(),
             udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour::default(),
+            udp_priority: true,
             proxy_test_udp: None,
             geoip_maxmind_url: None,
             disable_geoip_db_auto_update: false,
@@ -690,6 +693,11 @@ impl GeneralSettings {
                         );
                     }
                 }
+                "udp-priority" => {
+                    if let Some(enabled) = parse_bool(v) {
+                        s.udp_priority = enabled;
+                    }
+                }
                 "proxy-test-udp" => match UdpProbeTarget::parse(v) {
                     Ok(target) => s.proxy_test_udp = Some(target),
                     Err(error) => warn!(
@@ -769,7 +777,6 @@ impl GeneralSettings {
                 | "debug-memory-usage"
                 | "ipv6-vif"
                 | "icmp-forwarding"
-                | "udp-priority"
                 | "http-api-tls" => {
                     s.platform_noop_keys.push(key.to_ascii_lowercase());
                 }
@@ -1026,6 +1033,36 @@ mod tests {
             GeneralSettings::from_profile(&invalid)
                 .proxy_test_udp
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn udp_priority_defaults_on_and_parses_boolean() {
+        let default_profile = parse_str(
+            "[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(GeneralSettings::from_profile(&default_profile).udp_priority);
+
+        let disabled_profile = parse_str(
+            "[General]\nudp-priority=false\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let settings = GeneralSettings::from_profile(&disabled_profile);
+        assert!(!settings.udp_priority);
+        assert!(
+            !settings
+                .platform_noop_keys
+                .iter()
+                .any(|key| key == "udp-priority")
         );
     }
 

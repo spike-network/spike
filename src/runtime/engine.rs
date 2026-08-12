@@ -347,7 +347,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         .map(TunDevice::open)
         .transpose()?
         .map(|device| {
-            TunTcpRuntime::start(device, Arc::clone(&conn_sem), readiness.capture_guard())
+            TunTcpRuntime::start(
+                device,
+                Arc::clone(&conn_sem),
+                Arc::clone(&state),
+                readiness.capture_guard(),
+            )
         })
         .transpose()?;
     let mut tun_udp_runtime = match tun_runtime.as_mut() {

@@ -167,7 +167,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
         "udp-policy-not-supported-behaviour",
         CapabilityStatus::Active,
     ),
-    registered("udp-priority", CapabilityStatus::ParseOnly),
+    registered("udp-priority", CapabilityStatus::Active),
     registered("block-quic", CapabilityStatus::Active),
     registered("icmp-forwarding", CapabilityStatus::ParseOnly),
     registered("proxy-restricted-to-lan", CapabilityStatus::Active),
@@ -1061,6 +1061,10 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "uses REJECT (the safe default) or DIRECT when SOCKS5, TUN, TPROXY, DNS follow-outbound, or a recursive datagram chain resolves to a policy without UDP relay",
         ),
+        "udp-priority" => classified(
+            CapabilityStatus::Active,
+            "uses a bounded 8:1 UDP/TCP scheduler on the shared Linux TUN egress writer",
+        ),
         "block-quic" => classified(
             CapabilityStatus::Active,
             "drops classified QUIC datagrams on transparent TUN and TPROXY paths according to the global and resolved leaf policy modes",
@@ -1069,7 +1073,6 @@ fn general_key_classification(name: &str) -> Classification {
         | "http-api-tls"
         | "ipv6-vif"
         | "icmp-forwarding"
-        | "udp-priority"
         | "bypass-system"
         | "proxy-settings-interface"
         | "show-primary-interface-changed-notification"

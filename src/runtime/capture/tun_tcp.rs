@@ -1,9 +1,11 @@
 //! IPv4 TCP/UDP flow adaptation around one Linux TUN queue.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::{TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result, bail};
+use arc_swap::ArcSwap;
 use smoltcp::iface::{
     Config as InterfaceConfig, Interface, PollIngressSingleResult, PollResult, SocketHandle,
     SocketSet,
@@ -30,6 +32,47 @@ const MAX_DEVICE_PACKET_QUEUE: usize = 256;
 const MAX_STACK_POLLS_PER_TURN: usize = 256;
 const MAX_DRIVER_SLEEP: Duration = Duration::from_secs(1);
 const UDP_PACKET_CHANNEL_SIZE: usize = 256;
+/// Maximum consecutive UDP packets while TCP egress is also ready.
+const UDP_PRIORITY_BURST: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunEgressClass {
+    Tcp,
+    Udp,
+}
+
+#[derive(Debug, Default)]
+struct TunEgressScheduler {
+    consecutive_udp: usize,
+}
+
+impl TunEgressScheduler {
+    fn select(
+        &self,
+        udp_ready: bool,
+        tcp_ready: bool,
+        udp_priority: bool,
+    ) -> Option<TunEgressClass> {
+        match (udp_ready, tcp_ready) {
+            (false, false) => None,
+            (true, false) => Some(TunEgressClass::Udp),
+            (false, true) => Some(TunEgressClass::Tcp),
+            (true, true) if udp_priority && self.consecutive_udp < UDP_PRIORITY_BURST => {
+                Some(TunEgressClass::Udp)
+            }
+            (true, true) => Some(TunEgressClass::Tcp),
+        }
+    }
+
+    fn record_sent(&mut self, class: TunEgressClass) {
+        match class {
+            TunEgressClass::Udp => {
+                self.consecutive_udp = self.consecutive_udp.saturating_add(1);
+            }
+            TunEgressClass::Tcp => self.consecutive_udp = 0,
+        }
+    }
+}
 
 pub(crate) struct TunAcceptedConnection {
     pub stream: TunTcpStream,
@@ -125,6 +168,7 @@ impl TunTcpRuntime {
     pub(crate) fn start(
         device: TunDevice,
         semaphore: Arc<Semaphore>,
+        state: Arc<ArcSwap<RuntimeSnapshot>>,
         readiness_guard: RuntimeComponentGuard,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
@@ -144,6 +188,7 @@ impl TunTcpRuntime {
                     device,
                     shared,
                     semaphore,
+                    state,
                     DriverChannels {
                         accepted: accepted_tx,
                         udp_incoming: udp_tx,
@@ -171,7 +216,7 @@ impl TunTcpRuntime {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (device, semaphore, readiness_guard);
+            let _ = (device, semaphore, state, readiness_guard);
             bail!("TUN forwarding is supported only on Linux")
         }
     }
@@ -966,6 +1011,7 @@ async fn run_linux_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,
     semaphore: Arc<Semaphore>,
+    runtime_state: Arc<ArcSwap<RuntimeSnapshot>>,
     channels: DriverChannels,
     mtu: usize,
 ) -> Result<()> {
@@ -982,6 +1028,8 @@ async fn run_linux_driver(
     let mut read_buffer = vec![0; mtu.saturating_add(64)];
     let mut accepting = true;
     let mut udp_outbound_open = true;
+    let mut pending_udp_outbound = None;
+    let mut egress_scheduler = TunEgressScheduler::default();
     tracing::info!(interface = %interface_name, "Linux TUN IPv4 forwarding started");
     loop {
         let (accepted, delay) = poll_stack(&shared)?;
@@ -994,9 +1042,37 @@ async fn run_linux_driver(
                 drop(connection);
             }
         }
-        let outbound = {
+        let udp_priority = runtime_state.load().general.udp_priority;
+        if udp_priority && pending_udp_outbound.is_none() && udp_outbound_open {
+            match udp_outbound.try_recv() {
+                Ok(packet) => pending_udp_outbound = Some(packet),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => udp_outbound_open = false,
+            }
+        }
+        if !udp_priority
+            && pending_udp_outbound.is_some()
+            && shared.lock()?.device.tx.len() < MAX_DEVICE_PACKET_QUEUE
+        {
+            shared
+                .lock()?
+                .device
+                .tx
+                .push_back(pending_udp_outbound.take().expect("pending packet checked"));
+        }
+        let tcp_outbound = {
             let state = shared.lock()?;
             state.device.tx.front().cloned()
+        };
+        let egress_class = egress_scheduler.select(
+            pending_udp_outbound.is_some(),
+            tcp_outbound.is_some(),
+            udp_priority,
+        );
+        let outbound = match egress_class {
+            Some(TunEgressClass::Udp) => pending_udp_outbound.clone(),
+            Some(TunEgressClass::Tcp) => tcp_outbound,
+            None => None,
         };
         let can_read = {
             let state = shared.lock()?;
@@ -1020,12 +1096,27 @@ async fn run_linux_driver(
                     Some(DriverCommand::Shutdown) | None => break,
                 }
             }
+            packet = udp_outbound.recv(), if udp_priority && udp_outbound_open && pending_udp_outbound.is_none() => {
+                match packet {
+                    Some(packet) => pending_udp_outbound = Some(packet),
+                    None => udp_outbound_open = false,
+                }
+            }
             readiness = device.writable(), if outbound.is_some() => {
                 let packet = outbound.expect("writable branch requires an outbound packet");
                 let mut readiness = readiness.context("wait to write Linux TUN packet")?;
                 match readiness.try_io(|inner| inner.get_ref().write_packet(&packet)) {
                     Ok(Ok(written)) if written == packet.len() => {
-                        shared.lock()?.device.tx.pop_front();
+                        let class = egress_class.expect("writable branch requires a packet class");
+                        match class {
+                            TunEgressClass::Tcp => {
+                                shared.lock()?.device.tx.pop_front();
+                            }
+                            TunEgressClass::Udp => {
+                                pending_udp_outbound.take();
+                            }
+                        }
+                        egress_scheduler.record_sent(class);
                     }
                     Ok(Ok(written)) => bail!(
                         "short Linux TUN packet write: wrote {written} of {} bytes",
@@ -1035,7 +1126,7 @@ async fn run_linux_driver(
                     Err(_) => {}
                 }
             }
-            packet = udp_outbound.recv(), if udp_outbound_open && can_enqueue_udp_reply => {
+            packet = udp_outbound.recv(), if !udp_priority && udp_outbound_open && can_enqueue_udp_reply && pending_udp_outbound.is_none() => {
                 match packet {
                     Some(packet) => shared.lock()?.device.tx.push_back(packet),
                     None => udp_outbound_open = false,
@@ -1085,6 +1176,46 @@ mod tests {
         packet[32] = 5 << 4;
         packet[33] = flags;
         packet
+    }
+
+    #[test]
+    fn udp_priority_scheduler_prefers_udp_but_never_starves_tcp() {
+        let mut scheduler = TunEgressScheduler::default();
+        let mut udp_sent = 0usize;
+        let mut tcp_sent = 0usize;
+        let mut udp_since_tcp = 0usize;
+        for _ in 0..100_000 {
+            let class = scheduler.select(true, true, true).unwrap();
+            scheduler.record_sent(class);
+            match class {
+                TunEgressClass::Udp => {
+                    udp_sent += 1;
+                    udp_since_tcp += 1;
+                    assert!(udp_since_tcp <= UDP_PRIORITY_BURST);
+                }
+                TunEgressClass::Tcp => {
+                    tcp_sent += 1;
+                    assert_eq!(udp_since_tcp, UDP_PRIORITY_BURST);
+                    udp_since_tcp = 0;
+                }
+            }
+        }
+        assert!(udp_sent > tcp_sent);
+        assert!(tcp_sent >= 100_000 / (UDP_PRIORITY_BURST + 1));
+    }
+
+    #[test]
+    fn disabled_udp_priority_preserves_tcp_first_fifo_choice() {
+        let mut scheduler = TunEgressScheduler::default();
+        for _ in 0..1_000 {
+            let class = scheduler.select(true, true, false).unwrap();
+            assert_eq!(class, TunEgressClass::Tcp);
+            scheduler.record_sent(class);
+        }
+        assert_eq!(
+            scheduler.select(true, false, false),
+            Some(TunEgressClass::Udp)
+        );
     }
 
     fn udp_packet(payload: &[u8]) -> Vec<u8> {
