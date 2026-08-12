@@ -1920,6 +1920,19 @@ fn print_control_status(status: &ControlStatus) {
             status.dns_servers.join(", ")
         }
     );
+    println!(
+        "listeners: {}",
+        if status.listeners.is_empty() {
+            "-".to_string()
+        } else {
+            status
+                .listeners
+                .iter()
+                .map(|listener| format!("{}://{}", listener.kind, listener.address))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    );
     if let Some(gateway) = &status.gateway {
         println!("gateway_forwarding: {}", gateway.forwarding_enabled);
         println!(

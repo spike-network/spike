@@ -258,6 +258,23 @@ impl ControlPlane {
         readiness_report(snap.revision, runtime, &provider)
     }
 
+    /// Active explicit proxy listeners for `/status` and browser clients.
+    pub fn listeners(&self) -> Vec<crate::runtime::ControlListener> {
+        let snap = self.state.load();
+        let plan = self
+            .transparent
+            .reload_config
+            .active_listener_security
+            .plan(&snap.profile);
+        plan.data_addrs()
+            .into_iter()
+            .map(|(address, kind)| crate::runtime::ControlListener {
+                kind: kind.into(),
+                address: address.to_string(),
+            })
+            .collect()
+    }
+
     pub fn start_group_test(
         &self,
         group: &str,
@@ -2160,6 +2177,7 @@ async fn control_status(State(state): State<ControlApiState>) -> Response {
             .iter()
             .map(ToString::to_string)
             .collect(),
+        listeners: state.plane.listeners(),
         gateway: snap.gateway.as_ref().map(|gateway| gateway.plan().clone()),
         provider_refresh: Some(state.plane.provider_refresh_status()),
     };

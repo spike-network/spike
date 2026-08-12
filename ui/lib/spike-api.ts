@@ -50,6 +50,11 @@ export interface ProviderRefreshStatus {
 	consecutive_failures: number;
 }
 
+export interface StatusListener {
+	kind: string;
+	address: string;
+}
+
 export interface StatusResponse {
 	revision?: number;
 	profile: string;
@@ -59,6 +64,8 @@ export interface StatusResponse {
 	rules: number;
 	geoip_loaded: boolean;
 	dns_servers: string[];
+	/** Active explicit proxy listeners (mixed / HTTP / SOCKS / Wi-Fi). */
+	listeners?: StatusListener[];
 	gateway?: { forwarding_enabled?: boolean; interfaces?: string[] };
 	provider_refresh?: ProviderRefreshStatus;
 }

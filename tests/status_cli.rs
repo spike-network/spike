@@ -128,6 +128,7 @@ struct RunningSpike {
     child: Child,
     profile: PathBuf,
     base_url: String,
+    mixed_port: u16,
 }
 
 impl RunningSpike {
@@ -179,6 +180,7 @@ impl RunningSpike {
             child,
             profile,
             base_url: format!("http://{address}"),
+            mixed_port,
         };
         for _ in 0..200 {
             if TcpStream::connect(address).is_ok() {
@@ -259,6 +261,19 @@ fn status_queries_the_real_authenticated_runtime_endpoint() {
     assert_eq!(status["schema_version"], 1);
     assert_eq!(status["ok"], true);
     assert_eq!(status["profile"], runtime.profile.display().to_string());
+    let listeners = status["listeners"]
+        .as_array()
+        .expect("status.listeners should be present");
+    assert!(
+        listeners.iter().any(|listener| {
+            listener["kind"] == "mixed"
+                && listener["address"]
+                    .as_str()
+                    .is_some_and(|address| address.ends_with(&format!(":{}", runtime.mixed_port)))
+        }),
+        "expected mixed listener on :{} in {listeners:?}",
+        runtime.mixed_port
+    );
 }
 
 #[test]

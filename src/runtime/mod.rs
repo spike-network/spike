@@ -71,7 +71,7 @@ pub use control::client::{
     ControlFailureKind, ControlGroup, ControlGroupMemberInfo, ControlGroupSelection,
     ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask, ControlGroupTestTaskMetrics,
     ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlLatencyBucket,
-    ControlLatencyHistogram, ControlLatencyMetrics, ControlLogEntry, ControlLogs,
+    ControlLatencyHistogram, ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs,
     ControlMatchedRule, ControlMetrics, ControlProvider, ControlProviderRefresh,
     ControlProviderRefreshRequest, ControlProviderRefreshResult, ControlProviders,
     ControlReadiness, ControlReadinessCheck, ControlReadinessStatus, ControlReload,
