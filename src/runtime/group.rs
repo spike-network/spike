@@ -28,10 +28,8 @@ pub(crate) const GROUP_TEST_MAX_ACTIVE_TASKS: usize = 8;
 
 /// How long a failed member stays deprioritized before optimistic retry.
 const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
-/// How long a successful smart route stays sticky for the same destination.
-const SMART_SITE_AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
-/// How long smart destination feedback remains available for reporting.
-const SMART_SITE_RECORD_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long smart destination affinity and feedback remain valid.
+const SMART_SITE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Minimum interval between expired smart destination cache sweeps.
 const SMART_SITE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// Defensive ceiling for retained smart destination feedback.
@@ -302,7 +300,7 @@ fn smart_order(
 
     let site_key = smart_site_key(&group.name, target_host, protocol);
     let sticky = state.smart_sites.get(&site_key).and_then(|record| {
-        (record.success && now.duration_since(record.recorded_at) < SMART_SITE_AFFINITY_TTL)
+        (record.success && now.duration_since(record.recorded_at) < SMART_SITE_TTL)
             .then(|| record.member.clone())
     });
 
@@ -464,9 +462,7 @@ impl GroupRuntimeState {
         while self
             .smart_sites_by_age
             .first()
-            .is_some_and(|(recorded_at, _)| {
-                now.duration_since(*recorded_at) >= SMART_SITE_RECORD_TTL
-            })
+            .is_some_and(|(recorded_at, _)| now.duration_since(*recorded_at) >= SMART_SITE_TTL)
         {
             let Some((_, expired_key)) = self.smart_sites_by_age.pop_first() else {
                 break;
@@ -1335,6 +1331,9 @@ impl PolicyEngine {
         let mut site_records = 0;
         for (key, record) in &state.smart_sites {
             if !key.starts_with(&group_prefix) {
+                continue;
+            }
+            if now.duration_since(record.recorded_at) >= SMART_SITE_TTL {
                 continue;
             }
             site_records += 1;
@@ -5803,7 +5802,7 @@ Adaptive = smart, A, B, policy-priority="^B$:0"
         let mut state = GroupRuntimeState::default();
         state.insert_smart_site(
             "adaptive\0TCP\0expired".to_string(),
-            smart_site_record("A", true, Some(1), now - SMART_SITE_RECORD_TTL),
+            smart_site_record("A", true, Some(1), now - SMART_SITE_TTL),
         );
         state.insert_smart_site(
             "adaptive\0TCP\0boundary-fresh".to_string(),
@@ -5811,7 +5810,7 @@ Adaptive = smart, A, B, policy-priority="^B$:0"
                 "B",
                 true,
                 Some(2),
-                now - SMART_SITE_RECORD_TTL + Duration::from_millis(1),
+                now - SMART_SITE_TTL + Duration::from_millis(1),
             ),
         );
         state.insert_smart_site(
@@ -5830,7 +5829,7 @@ Adaptive = smart, A, B, policy-priority="^B$:0"
 
         state.insert_smart_site(
             "adaptive\0TCP\0late-expired".to_string(),
-            smart_site_record("A", true, Some(4), now - SMART_SITE_RECORD_TTL),
+            smart_site_record("A", true, Some(4), now - SMART_SITE_TTL),
         );
         state.prune_expired_smart_sites_if_due(
             now + SMART_SITE_CLEANUP_INTERVAL - Duration::from_millis(1),
@@ -5871,7 +5870,7 @@ Adaptive = smart, A, B
                 "b",
                 true,
                 Some(5),
-                now - SMART_SITE_AFFINITY_TTL + Duration::from_millis(1),
+                now - SMART_SITE_TTL + Duration::from_millis(1),
             ),
         );
 
@@ -5938,6 +5937,47 @@ AdaptiveExtra = smart, Alpha, Beta
             .find(|member| member.member == "Beta")
             .unwrap();
         assert_eq!(beta.last_site_delay_ms, None);
+    }
+
+    #[tokio::test]
+    async fn smart_group_report_ignores_expired_site_records() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Alpha = http, 127.0.0.1, 8001
+Beta = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, Alpha, Beta
+"#,
+        );
+        let now = Instant::now();
+        {
+            let mut state = engine.state.write().await;
+            state.insert_smart_site(
+                smart_site_key("Adaptive", "expired.example", "TCP"),
+                smart_site_record("Alpha", true, Some(99), now - SMART_SITE_TTL),
+            );
+            state.insert_smart_site(
+                smart_site_key("Adaptive", "fresh.example", "TCP"),
+                smart_site_record("Beta", true, Some(7), now),
+            );
+        }
+
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let report = engine.smart_group_report(group).await.unwrap();
+        assert_eq!(report.site_records, 1);
+        let alpha = report
+            .members
+            .iter()
+            .find(|member| member.member == "Alpha")
+            .unwrap();
+        assert_eq!(alpha.last_site_delay_ms, None);
+        let beta = report
+            .members
+            .iter()
+            .find(|member| member.member == "Beta")
+            .unwrap();
+        assert_eq!(beta.last_site_delay_ms, Some(7));
     }
 
     #[tokio::test]
