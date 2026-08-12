@@ -94,7 +94,7 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
     RuleTypeSchema {
         name: "URL-REGEX",
         arity: RuleArity::ValuePolicy,
-        modifiers: &[],
+        modifiers: &["extended-matching"],
     },
     RuleTypeSchema {
         name: "PROCESS-NAME",

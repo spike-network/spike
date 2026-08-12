@@ -146,6 +146,7 @@ enum MatchRule {
     DomainKeyword {
         keyword: String,
         policy: String,
+        extended: bool,
     },
     DomainWildcard {
         pattern: DomainWildcardPattern,
@@ -174,6 +175,7 @@ enum MatchRule {
     UrlRegex {
         re: Regex,
         policy: String,
+        extended: bool,
     },
     ProcessName {
         pattern: String,
@@ -247,6 +249,7 @@ enum MatchCond {
     },
     DomainKeyword {
         keyword: String,
+        extended: bool,
     },
     DomainWildcard {
         pattern: DomainWildcardPattern,
@@ -269,6 +272,7 @@ enum MatchCond {
     },
     UrlRegex {
         re: Regex,
+        extended: bool,
     },
     ProcessName {
         pattern: String,
@@ -525,6 +529,7 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
         "DOMAIN-KEYWORD" => MatchRule::DomainKeyword {
             keyword: value.to_ascii_lowercase(),
             policy,
+            extended,
         },
         "DOMAIN-WILDCARD" => MatchRule::DomainWildcard {
             pattern: DomainWildcardPattern::new(value.trim_end_matches('.')),
@@ -568,7 +573,11 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
             policy,
         },
         "URL-REGEX" => match Regex::new(value) {
-            Ok(re) => MatchRule::UrlRegex { re, policy },
+            Ok(re) => MatchRule::UrlRegex {
+                re,
+                policy,
+                extended,
+            },
             Err(e) => {
                 debug!(error = %e, pattern = %value, "bad URL-REGEX");
                 MatchRule::Skip
@@ -748,7 +757,9 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
         MatchRule::DomainSuffix {
             suffix, extended, ..
         } => MatchCond::DomainSuffix { suffix, extended },
-        MatchRule::DomainKeyword { keyword, .. } => MatchCond::DomainKeyword { keyword },
+        MatchRule::DomainKeyword {
+            keyword, extended, ..
+        } => MatchCond::DomainKeyword { keyword, extended },
         MatchRule::DomainWildcard {
             pattern, extended, ..
         } => MatchCond::DomainWildcard { pattern, extended },
@@ -762,7 +773,7 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
             asn, no_resolve, ..
         } => MatchCond::IpAsn { asn, no_resolve },
         MatchRule::UserAgent { pattern, .. } => MatchCond::UserAgent { pattern },
-        MatchRule::UrlRegex { re, .. } => MatchCond::UrlRegex { re },
+        MatchRule::UrlRegex { re, extended, .. } => MatchCond::UrlRegex { re, extended },
         MatchRule::ProcessName { pattern, .. } => MatchCond::ProcessName { pattern },
         MatchRule::ProcessPath { pattern, .. } => MatchCond::ProcessPath { pattern },
         MatchRule::SrcIp { net, .. } => MatchCond::SrcIp { net },
@@ -831,16 +842,12 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     rec(&pat, &txt)
 }
 
-fn domain_match(host: &str, rule: &str, extended: bool) -> bool {
-    if extended {
-        host == rule || host.ends_with(rule) || host.contains(rule)
-    } else {
-        host == rule
-    }
+fn domain_match(host: &str, rule: &str) -> bool {
+    host == rule
 }
 
-fn domain_suffix_match(host: &str, suffix: &str, extended: bool) -> bool {
-    if host == suffix || (extended && host.ends_with(suffix)) {
+fn domain_suffix_match(host: &str, suffix: &str) -> bool {
+    if host == suffix {
         return true;
     }
     // `.suffix` without allocating: suffix match with a dot boundary before it.
@@ -1139,13 +1146,18 @@ impl<'a> MatchCtx<'a> {
     fn cond(&self, c: &MatchCond) -> bool {
         let host = self.host;
         match c {
-            MatchCond::Domain { host: h, extended } => domain_match(host, h, *extended),
-            MatchCond::DomainSuffix { suffix, extended } => {
-                domain_suffix_match(host, suffix, *extended)
+            MatchCond::Domain { host: h, extended } => {
+                self.domain_candidate_match(*extended, |candidate| domain_match(candidate, h))
             }
-            MatchCond::DomainKeyword { keyword } => host.contains(keyword),
+            MatchCond::DomainSuffix { suffix, extended } => self
+                .domain_candidate_match(*extended, |candidate| {
+                    domain_suffix_match(candidate, suffix)
+                }),
+            MatchCond::DomainKeyword { keyword, extended } => {
+                self.domain_candidate_match(*extended, |candidate| candidate.contains(keyword))
+            }
             MatchCond::DomainWildcard { pattern, extended } => {
-                self.domain_wildcard_match(pattern, *extended)
+                self.domain_candidate_match(*extended, |candidate| pattern.is_match(candidate))
             }
             MatchCond::IpCidr { net, .. } => {
                 match self.effective_ip() {
@@ -1164,13 +1176,7 @@ impl<'a> MatchCtx<'a> {
                 .as_ref()
                 .map(|ua| glob_match(pattern, ua))
                 .unwrap_or(false),
-            MatchCond::UrlRegex { re, .. } => {
-                if let Some(url) = self.meta.url.as_deref() {
-                    re.is_match(url)
-                } else {
-                    re.is_match(&format!("{}:{}", self.meta.host, self.meta.port))
-                }
-            }
+            MatchCond::UrlRegex { re, extended } => self.url_regex_match(re, *extended),
             MatchCond::ProcessName { pattern } => self
                 .meta
                 .process_name
@@ -1210,14 +1216,18 @@ impl<'a> MatchCtx<'a> {
         match r {
             MatchRule::Domain {
                 host: h, extended, ..
-            } => domain_match(self.host, h, *extended),
+            } => self.domain_candidate_match(*extended, |candidate| domain_match(candidate, h)),
             MatchRule::DomainSuffix {
                 suffix, extended, ..
-            } => domain_suffix_match(self.host, suffix, *extended),
-            MatchRule::DomainKeyword { keyword, .. } => self.host.contains(keyword),
+            } => self.domain_candidate_match(*extended, |candidate| {
+                domain_suffix_match(candidate, suffix)
+            }),
+            MatchRule::DomainKeyword {
+                keyword, extended, ..
+            } => self.domain_candidate_match(*extended, |candidate| candidate.contains(keyword)),
             MatchRule::DomainWildcard {
                 pattern, extended, ..
-            } => self.domain_wildcard_match(pattern, *extended),
+            } => self.domain_candidate_match(*extended, |candidate| pattern.is_match(candidate)),
             MatchRule::IpCidr { net, .. } => self
                 .effective_ip()
                 .map(|ip| net.contains(ip))
@@ -1232,13 +1242,7 @@ impl<'a> MatchCtx<'a> {
                 .as_ref()
                 .map(|ua| glob_match(pattern, ua))
                 .unwrap_or(false),
-            MatchRule::UrlRegex { re, .. } => {
-                if let Some(url) = self.meta.url.as_deref() {
-                    re.is_match(url)
-                } else {
-                    re.is_match(&format!("{}:{}", self.meta.host, self.meta.port))
-                }
-            }
+            MatchRule::UrlRegex { re, extended, .. } => self.url_regex_match(re, *extended),
             MatchRule::ProcessName { pattern, .. } => self
                 .meta
                 .process_name
@@ -1280,22 +1284,38 @@ impl<'a> MatchCtx<'a> {
         }
     }
 
-    fn domain_wildcard_match(&self, pattern: &DomainWildcardPattern, extended: bool) -> bool {
-        pattern.is_match(self.host)
+    fn domain_candidate_match(&self, extended: bool, matches: impl Fn(&str) -> bool) -> bool {
+        matches(self.host)
             || (extended
                 && [self.meta.tls_sni.as_deref(), self.meta.http_host.as_deref()]
                     .into_iter()
                     .flatten()
-                    .map(normalize_domain_candidate)
-                    .any(|host| pattern.is_match(host)))
+                    .map(normalize_host)
+                    .filter(|host| !host.is_empty() && host != self.host)
+                    .any(|host| matches(&host)))
     }
-}
 
-fn normalize_domain_candidate(host: &str) -> &str {
-    host.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
+    fn url_regex_match(&self, re: &Regex, extended: bool) -> bool {
+        let Some(url) = self.meta.url.as_deref() else {
+            return false;
+        };
+        let original_matches = re.is_match(url);
+        if original_matches || !extended {
+            return original_matches;
+        }
+        let Ok(parsed) = reqwest::Url::parse(url) else {
+            return false;
+        };
+        [self.meta.tls_sni.as_deref(), self.meta.http_host.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(normalize_host)
+            .filter(|host| !host.is_empty())
+            .any(|host| {
+                let mut alternate = parsed.clone();
+                alternate.set_host(Some(&host)).is_ok() && re.is_match(alternate.as_str())
+            })
+    }
 }
 
 fn normalize_host(host: &str) -> String {
@@ -2413,6 +2433,215 @@ FINAL,DIRECT
                 ..Default::default()
             }),
             "LOGICAL"
+        );
+    }
+
+    #[test]
+    fn extended_domain_rules_match_alternate_hosts_without_changing_rule_semantics() {
+        let exact = router(
+            "[Rule]\n\
+             DOMAIN,exact.example.test,EXACT,extended-matching\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            exact.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                tls_sni: Some("EXACT.EXAMPLE.TEST.".into()),
+                ..Default::default()
+            }),
+            "EXACT"
+        );
+        assert_eq!(
+            exact.match_policy(&RequestMeta {
+                host: "not-exact.example.test".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "DIRECT",
+            "extended matching must not turn DOMAIN into a substring rule"
+        );
+
+        let suffix = router(
+            "[Rule]\n\
+             DOMAIN-SUFFIX,suffix.example.test,SUFFIX,extended-matching\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            suffix.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                http_host: Some("api.suffix.example.test".into()),
+                ..Default::default()
+            }),
+            "SUFFIX"
+        );
+        assert_eq!(
+            suffix.match_policy(&RequestMeta {
+                host: "not-suffix.example.test".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "DIRECT",
+            "DOMAIN-SUFFIX must retain its label boundary"
+        );
+
+        let keyword = router(
+            "[Rule]\n\
+             DOMAIN-KEYWORD,needle,KEYWORD,extended-matching\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            keyword.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                tls_sni: Some("cdn-needle-edge.example.test".into()),
+                ..Default::default()
+            }),
+            "KEYWORD"
+        );
+        assert_eq!(
+            keyword.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "DIRECT"
+        );
+    }
+
+    #[test]
+    fn extended_url_regex_replaces_only_the_url_host() {
+        let r = router(
+            r#"[Rule]
+URL-REGEX,^https://alternate\.example\.test:8443/path\?q=1$,EXTENDED,extended-matching
+FINAL,DIRECT
+"#,
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 8443,
+                url: Some("https://192.0.2.10:8443/path?q=1".into()),
+                http_host: Some("ALTERNATE.EXAMPLE.TEST.".into()),
+                ..Default::default()
+            }),
+            "EXTENDED"
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "alternate.example.test".into(),
+                port: 8443,
+                http_host: Some("alternate.example.test".into()),
+                ..Default::default()
+            }),
+            "DIRECT",
+            "URL-REGEX must not fabricate a URL when none was observed"
+        );
+
+        let original = router(
+            r#"[Rule]
+URL-REGEX,^http://original\.example\.test/resource$,ORIGINAL
+FINAL,DIRECT
+"#,
+        );
+        assert_eq!(
+            original.match_policy(&RequestMeta {
+                host: "original.example.test".into(),
+                port: 80,
+                url: Some("http://original.example.test/resource".into()),
+                ..Default::default()
+            }),
+            "ORIGINAL"
+        );
+    }
+
+    #[test]
+    fn alternate_hostname_matches_preserve_first_rule_order() {
+        let alternate_first = router(
+            "[Rule]\n\
+             DOMAIN-KEYWORD,video,FIRST,extended-matching\n\
+             DOMAIN,video.example.test,SECOND,extended-matching\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            alternate_first.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                http_host: Some("video.example.test".into()),
+                ..Default::default()
+            }),
+            "FIRST"
+        );
+
+        let indexed_first = router(
+            "[Rule]\n\
+             DOMAIN,requested.example.test,FIRST\n\
+             DOMAIN,alternate.example.test,SECOND,extended-matching\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            indexed_first.match_policy(&RequestMeta {
+                host: "requested.example.test".into(),
+                port: 443,
+                tls_sni: Some("alternate.example.test".into()),
+                ..Default::default()
+            }),
+            "FIRST"
+        );
+    }
+
+    #[test]
+    fn logical_and_set_rules_propagate_extended_matching() {
+        let logical = router(
+            "[Rule]\n\
+             AND,((DOMAIN-KEYWORD,needle,extended-matching),(DEST-PORT,443)),LOGICAL\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            logical.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                tls_sni: Some("needle.example.test".into()),
+                ..Default::default()
+            }),
+            "LOGICAL"
+        );
+
+        let rule_set = router(
+            "[Ruleset Alternate]\n\
+             DOMAIN,first.example.test\n\
+             DOMAIN-KEYWORD,trigger,extended-matching\n\
+             [Rule]\n\
+             RULE-SET,Alternate,SET\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            rule_set.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                http_host: Some("first.example.test".into()),
+                ..Default::default()
+            }),
+            "SET",
+            "one flagged domain rule must enable alternate matching for the set"
+        );
+
+        let domain_set = router(
+            "[Ruleset Domains]\n\
+             first.example.test\n\
+             [Rule]\n\
+             DOMAIN-SET,Domains,SET,extended-matching\n\
+             FINAL,DIRECT\n",
+        );
+        assert_eq!(
+            domain_set.match_policy(&RequestMeta {
+                host: "192.0.2.10".into(),
+                port: 443,
+                tls_sni: Some("first.example.test".into()),
+                ..Default::default()
+            }),
+            "SET"
         );
     }
 

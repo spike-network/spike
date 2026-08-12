@@ -2040,7 +2040,10 @@ fn rule_modifier_classification(rule_type: &str, name: &str) -> Classification {
             registered
         }
         "extended-matching"
-            if matches!(rule_type, "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-WILDCARD") =>
+            if matches!(
+                rule_type,
+                "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" | "URL-REGEX"
+            ) =>
         {
             registered
         }
@@ -2761,7 +2764,9 @@ enabled = true
              RULE-SET,Remote,DIRECT,no-resolve,extended-matching\n\
              DOMAIN-SET,Domains,DIRECT,no-resolve,extended-matching\n\
              IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n\
-             DOMAIN-SUFFIX,example.com,DIRECT,extended-matching\n",
+             DOMAIN-SUFFIX,example.com,DIRECT,extended-matching\n\
+             DOMAIN-KEYWORD,edge,DIRECT,extended-matching\n\
+             URL-REGEX,^https://example\\.com,DIRECT,extended-matching\n",
             &ParseOptions::default(),
         )
         .unwrap();
@@ -2785,6 +2790,15 @@ enabled = true
             "IP-CIDR",
             CapabilityStatus::Active,
         );
+        for subject in ["DOMAIN-KEYWORD", "URL-REGEX"] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::RuleModifier,
+                "extended-matching",
+                subject,
+                CapabilityStatus::Active,
+            );
+        }
         assert_subject_finding_status(
             &findings,
             CapabilityCategory::RuleModifier,

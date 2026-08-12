@@ -282,6 +282,7 @@ fn expand_one(
         return;
     }
     let policy = policy.unwrap();
+    let expanded_start = report.rules.len();
 
     // Built-ins
     if let Some((builtin_name, entries)) = builtin_ruleset(&ref_name) {
@@ -313,6 +314,7 @@ fn expand_one(
                 }),
             }
         }
+        propagate_set_extended_matching(&mut report.rules[expanded_start..]);
         return;
     }
 
@@ -365,6 +367,7 @@ fn expand_one(
                 );
             }
             stack.remove(&key);
+            propagate_set_extended_matching(&mut report.rules[expanded_start..]);
             report.diagnostics.push(Diagnostic {
                 severity: Severity::Info,
                 message: format!("{} remote expanded: {ref_name}", rule.rtype),
@@ -448,6 +451,7 @@ fn expand_one(
             );
         }
         stack.remove(&key);
+        propagate_set_extended_matching(&mut report.rules[expanded_start..]);
         return;
     }
 
@@ -523,6 +527,41 @@ fn expand_one(
     }
 
     stack.remove(&canon_key);
+    propagate_set_extended_matching(&mut report.rules[expanded_start..]);
+}
+
+fn propagate_set_extended_matching(rules: &mut [ExpandedRule]) {
+    let any_child_enables_it = rules.iter().any(|expanded| {
+        supports_extended_matching(&expanded.rule)
+            && expanded
+                .rule
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("extended-matching"))
+    });
+    if !any_child_enables_it {
+        return;
+    }
+    for expanded in rules
+        .iter_mut()
+        .filter(|expanded| supports_extended_matching(&expanded.rule))
+    {
+        if !expanded
+            .rule
+            .flags
+            .iter()
+            .any(|flag| flag.eq_ignore_ascii_case("extended-matching"))
+        {
+            expanded.rule.flags.push("extended-matching".into());
+        }
+    }
+}
+
+fn supports_extended_matching(rule: &ParsedRule) -> bool {
+    matches!(
+        rule.rtype.to_ascii_uppercase().as_str(),
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" | "URL-REGEX"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -795,6 +834,56 @@ mod tests {
                 .flags
                 .iter()
                 .any(|flag| flag == "extended-matching")
+        );
+    }
+
+    #[test]
+    fn one_extended_domain_entry_enables_matching_for_the_whole_set() {
+        let profile = crate::profile::parse_str(
+            "[Ruleset Domains]\n\
+             DOMAIN,first.example.test\n\
+             IP-CIDR,192.0.2.0/24\n\
+             DOMAIN-KEYWORD,trigger,extended-matching\n\
+             [Rule]\n\
+             RULE-SET,Domains,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                expand_local: true,
+                ..Default::default()
+            },
+        );
+
+        let first = report
+            .rules
+            .iter()
+            .find(|expanded| expanded.rule.value.as_deref() == Some("first.example.test"))
+            .expect("first domain should expand");
+        assert!(
+            first
+                .rule
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("extended-matching"))
+        );
+        let cidr = report
+            .rules
+            .iter()
+            .find(|expanded| expanded.rule.rtype == "IP-CIDR")
+            .expect("CIDR should expand");
+        assert!(
+            !cidr
+                .rule
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("extended-matching")),
+            "the domain-only modifier must not leak to incompatible entries"
         );
     }
 
