@@ -42,6 +42,16 @@ pub mod bench {
     pub use crate::runtime::router::bench as router;
 }
 
+/// Interoperability-only surface; not a stable API.
+#[cfg(feature = "interop-h2-connect")]
+#[doc(hidden)]
+pub mod h2_connect_interop {
+    pub use crate::runtime::outbound::DialOptions;
+    pub use crate::runtime::outbound::h2_connect::{
+        H2ConnectConfig, H2ConnectUdp, dial_h2_connect_udp,
+    };
+}
+
 pub use auth::ProxyAuth;
 pub use capture::gateway::{GatewayClientRestriction, GatewayConfig, GatewayPlan};
 pub use capture::linux_route::{
