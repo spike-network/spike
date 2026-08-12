@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const POLICY_PATH_LOAD_CONCURRENCY: usize = 8;
+pub const SMART_PROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupKind {
@@ -850,10 +851,14 @@ pub(super) fn group_def_from_parsed(
         })
         .unwrap_or_default();
 
-    let interval = param(&g.params, "interval")
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(600));
+    let interval = if kind == GroupKind::Smart {
+        SMART_PROBE_INTERVAL
+    } else {
+        param(&g.params, "interval")
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::from_secs(600))
+    };
     let timeout = param(&g.params, "timeout")
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_secs);

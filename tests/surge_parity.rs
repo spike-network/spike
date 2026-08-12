@@ -44,7 +44,7 @@ fn p0_profile_pins_confirmed_behavior_gaps() {
 
     let smart = table.find_group("Adaptive").unwrap();
     assert_eq!(smart.kind, GroupKind::Smart);
-    assert_eq!(smart.interval, Duration::from_secs(17));
+    assert_eq!(smart.interval, Duration::from_secs(5 * 60));
     assert_eq!(smart.smart_priority_adjustment("EdgeA"), 1.0);
     assert_eq!(smart.smart_priority_adjustment("EdgeB"), 0.0);
 

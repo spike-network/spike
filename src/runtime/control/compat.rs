@@ -1767,12 +1767,11 @@ fn group_parameter_classification(
                 "evaluate-before-use suppresses background probes, but this group has no synchronous first-use probe path",
             )
         }
-        "interval"
-            if matches!(
-                group_type,
-                "url-test" | "url" | "fallback" | "load-balance" | "smart"
-            ) =>
-        {
+        "interval" if group_type == "smart" => classified(
+            CapabilityStatus::ParseOnly,
+            "Smart groups always retest on a fixed five-minute schedule",
+        ),
+        "interval" if matches!(group_type, "url-test" | "url" | "fallback" | "load-balance") => {
             classified(
                 CapabilityStatus::Active,
                 "configures this automatic group's background or first-use probe interval",

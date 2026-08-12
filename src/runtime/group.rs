@@ -3367,41 +3367,54 @@ impl PolicyEngine {
     }
 
     async fn smart_probe_members(&self, group: &GroupDef) -> Vec<String> {
-        if group.members.len() < 13 {
+        const REGULAR_PROBE_LIMIT: usize = 12;
+        const MOST_USED_LIMIT: usize = REGULAR_PROBE_LIMIT / 2;
+
+        if group.members.len() <= REGULAR_PROBE_LIMIT {
             return group.members.clone();
         }
         let now = Instant::now();
         let state = self.state.read().await;
-        let mut ranked = group
+        let snapshots = group
             .members
             .iter()
             .map(|member| {
                 let health = state.health.get(&health_key(&group.name, member));
-                let attention = match health {
-                    Some(health) if !health.alive || health.fail_streak > 0 => 0_u8,
-                    None => 1,
-                    Some(health) if health.rtt_ms.is_none() => 1,
-                    Some(_) => 2,
-                };
-                let stale_seconds = health
-                    .and_then(|health| health.checked_at)
-                    .map_or(u64::MAX, |checked| now.duration_since(checked).as_secs());
                 let use_score = health.map_or(0.0, |health| health.decayed_use_score(now));
-                (member.clone(), attention, stale_seconds, use_score)
+                let checked_at = health.and_then(|health| health.checked_at);
+                (member.clone(), use_score, checked_at)
             })
             .collect::<Vec<_>>();
-        ranked.sort_by(|left, right| {
-            left.1
-                .cmp(&right.1)
-                .then_with(|| right.2.cmp(&left.2))
-                .then_with(|| right.3.total_cmp(&left.3))
+
+        let mut most_used = snapshots.clone();
+        most_used.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
                 .then_with(|| left.0.cmp(&right.0))
         });
-        ranked
-            .into_iter()
-            .take(12)
-            .map(|(member, _, _, _)| member)
-            .collect()
+        let mut selected = Vec::with_capacity(REGULAR_PROBE_LIMIT);
+        let mut selected_keys = HashSet::with_capacity(REGULAR_PROBE_LIMIT);
+        for (member, use_score, _) in most_used.into_iter().take(MOST_USED_LIMIT) {
+            if use_score <= 0.0 {
+                break;
+            }
+            selected_keys.insert(member.to_ascii_lowercase());
+            selected.push(member);
+        }
+
+        let mut least_recently_tested = snapshots;
+        least_recently_tested
+            .sort_by(|left, right| left.2.cmp(&right.2).then_with(|| left.0.cmp(&right.0)));
+        for (member, _, _) in least_recently_tested {
+            if selected.len() >= REGULAR_PROBE_LIMIT {
+                break;
+            }
+            if selected_keys.insert(member.to_ascii_lowercase()) {
+                selected.push(member);
+            }
+        }
+        selected
     }
 
     /// Fire-and-forget health probes (parallel, capped). Never blocks dial path
@@ -5945,9 +5958,46 @@ AdaptiveExtra = smart, Alpha, Beta
         let engine = engine_from_profile(&source);
         let group = engine.table().find_group("Adaptive").unwrap();
 
+        let now = Instant::now();
+        {
+            let mut state = engine.state.write().await;
+            for (index, member) in members.iter().enumerate() {
+                let health = state
+                    .health
+                    .entry(health_key("Adaptive", member))
+                    .or_default();
+                health.checked_at = Some(now - Duration::from_secs((index + 1) as u64));
+            }
+            for (member, score) in [("P00", 100.0), ("P01", 50.0)] {
+                let health = state
+                    .health
+                    .get_mut(&health_key("Adaptive", member))
+                    .unwrap();
+                health.use_score = score;
+                health.use_score_updated_at = Some(now);
+            }
+        }
+
         let probed = engine.smart_probe_members(group).await;
         assert_eq!(probed.len(), 12);
         assert!(probed.iter().all(|member| members.contains(member)));
+        assert!(probed.iter().any(|member| member == "P00"));
+        assert!(probed.iter().any(|member| member == "P01"));
+        for least_recently_tested in ["P15", "P14", "P13", "P12", "P11", "P10"] {
+            assert!(
+                probed.iter().any(|member| member == least_recently_tested),
+                "missing least-recently-tested member {least_recently_tested}: {probed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_interval_is_fixed_to_five_minutes() {
+        let engine = engine_from_profile(
+            "[Proxy]\nA = http, 127.0.0.1, 8001\n[Proxy Group]\nAdaptive = smart, A, interval=17\n",
+        );
+        let group = engine.table().find_group("Adaptive").unwrap();
+        assert_eq!(group.interval, crate::runtime::policy::SMART_PROBE_INTERVAL);
     }
 
     #[tokio::test]
