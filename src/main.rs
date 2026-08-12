@@ -33,7 +33,12 @@ const DEFAULT_CONTROL_URL: &str = "http://127.0.0.1:6153";
 #[derive(Parser, Debug)]
 #[command(
     name = "spike",
-    version,
+    version = concat!(
+        env!("CARGO_PKG_VERSION"),
+        " (",
+        env!("SPIKE_BUILD_GIT_REVISION"),
+        ")"
+    ),
     about = "Linux headless runtime for Surge profiles"
 )]
 struct Cli {

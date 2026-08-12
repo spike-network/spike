@@ -16,12 +16,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    emit_git_version(&root);
+
     // Declared unconditionally so cargo keeps watching ui/ even on the
     // up-to-date fast path; otherwise a later ui/ edit would not rerun this
     // script and stale payloads would be embedded.
     println!("cargo:rerun-if-changed=ui/");
 
-    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let ui_dir = root.join("ui");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("ui");
 
@@ -62,6 +64,77 @@ fn main() {
             .unwrap_or_else(|e| panic!("write {dst}: {e}"));
     }
     std::fs::write(manifest, fingerprint).expect("write manifest");
+}
+
+/// Expose the exact source revision used by Clap's `-V`/`--version` output.
+///
+/// Every tracked path is watched because the dirty suffix describes the whole
+/// checkout, not just Rust sources. Git metadata is watched separately so a
+/// commit can turn a previously dirty build clean without touching a source
+/// file again.
+fn emit_git_version(root: &Path) {
+    println!("cargo:rerun-if-env-changed=SPIKE_BUILD_GIT_COMMIT");
+    watch_git_state(root);
+
+    let commit = git_output(root, &["rev-parse", "--short=8", "HEAD"])
+        .and_then(|value| short_commit_id(&value))
+        .or_else(|| {
+            std::env::var("SPIKE_BUILD_GIT_COMMIT")
+                .ok()
+                .and_then(|value| short_commit_id(&value))
+        });
+    let revision = match commit {
+        Some(commit) if git_is_dirty(root) => format!("{commit}-dirty"),
+        Some(commit) => commit,
+        None => "unknown".to_string(),
+    };
+    println!("cargo:rustc-env=SPIKE_BUILD_GIT_REVISION={revision}");
+}
+
+fn watch_git_state(root: &Path) {
+    if let Some(paths) = git_output(root, &["ls-files", "-z"]) {
+        for path in paths.split('\0').filter(|path| !path.is_empty()) {
+            println!("cargo:rerun-if-changed={}", root.join(path).display());
+        }
+    }
+
+    for git_path in ["HEAD", "index"] {
+        if let Some(path) = git_output(root, &["rev-parse", "--git-path", git_path]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    if let Some(reference) = git_output(root, &["symbolic-ref", "-q", "HEAD"])
+        && let Some(path) = git_output(root, &["rev-parse", "--git-path", &reference])
+    {
+        println!("cargo:rerun-if-changed={path}");
+    }
+}
+
+fn git_is_dirty(root: &Path) -> bool {
+    git_output(root, &["status", "--porcelain=v1", "--untracked-files=no"])
+        .is_some_and(|status| !status.is_empty())
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()
+        .map(|value| value.trim().to_string())
+}
+
+fn short_commit_id(value: &str) -> Option<String> {
+    let value = value.trim();
+    if !(7..=40).contains(&value.len()) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(value[..value.len().min(8)].to_string())
 }
 
 /// Content fingerprint of the `ui/` sources (skips `node_modules`/`dist`).

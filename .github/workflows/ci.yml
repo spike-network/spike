@@ -79,7 +79,7 @@ jobs:
           archive="spike-v${version}-${target}.tar.gz"
           cmp "${first}/${archive}" "${second}/${archive}"
           tar --extract --gzip --file "${first}/${archive}" --directory "${extracted}"
-          test "$("${extracted}/spike-v${version}-${target}/spike" --version)" = "spike ${version}"
+          test "$("${extracted}/spike-v${version}-${target}/spike" --version)" = "spike ${version} (${commit:0:8})"
           grep -Fx "commit=${commit}" "${extracted}/spike-v${version}-${target}/VERSION"
 
   tun-device:

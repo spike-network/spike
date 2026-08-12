@@ -128,7 +128,7 @@ jobs:
           cargo build --locked --release --target "${RUST_TARGET}"
           binary="target/${RUST_TARGET}/release/spike"
           strip "${binary}"
-          test "$("${binary}" --version)" = "spike ${RELEASE_VERSION}"
+          test "$("${binary}" --version)" = "spike ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
           program_headers="$(readelf --program-headers "${binary}")"
           ! grep -F 'INTERP' <<< "${program_headers}" > /dev/null
           file "${binary}"
