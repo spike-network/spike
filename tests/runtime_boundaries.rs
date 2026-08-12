@@ -504,6 +504,10 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     assert_eq!(metrics_json["group_tests"]["completed"], 1);
     assert!(metrics_json["traffic"]["upload_bytes_total"].is_u64());
     assert!(metrics_json["traffic"]["download_bytes_total"].is_u64());
+    assert!(metrics_json["dns"]["stale_cache_entries"].is_u64());
+    assert!(metrics_json["dns"]["refreshing_entries"].is_u64());
+    assert!(metrics_json["dns"]["refresh_successes_total"].is_u64());
+    assert!(metrics_json["dns"]["refresh_failures_total"].is_u64());
     assert_eq!(metrics_json["latency"]["group_probe"]["count"], 1);
     assert!(metrics_json["smart_tcp_retransmissions"]["samples_total"].is_u64());
     assert_eq!(

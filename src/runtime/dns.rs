@@ -31,8 +31,8 @@ use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -505,8 +505,6 @@ fn insert_cache_entry(
     if max_entries == 0 {
         return;
     }
-    let now = Instant::now();
-    cache.retain(|_, cached| cached.expires > now);
     if !cache.contains_key(&host)
         && cache.len() >= max_entries
         && let Some(oldest) = cache
@@ -647,6 +645,10 @@ pub(crate) struct DnsFlushResult {
 
 pub(crate) struct DnsMetricsSnapshot {
     pub cache_entries: usize,
+    pub stale_cache_entries: usize,
+    pub refreshing_entries: usize,
+    pub refresh_successes_total: u64,
+    pub refresh_failures_total: u64,
     pub fake_ip_entries: usize,
 }
 
@@ -657,10 +659,17 @@ struct RealResolution {
     steps: Vec<ControlDnsStep>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct AddressAnswer {
+    ips: Vec<IpAddr>,
+    ttl: Option<Duration>,
+}
+
 /// Result of one upstream-ladder run, shared with concurrent same-name
 /// queries through singleflight.
 struct UpstreamOutcome {
     ips: Vec<IpAddr>,
+    ttl: Option<Duration>,
     source: &'static str,
     steps: Vec<ControlDnsStep>,
 }
@@ -685,6 +694,22 @@ struct InflightCleanup {
     id: u64,
 }
 
+/// Refreshes expired positive entries without making the first stale caller
+/// wait. The set is bounded by the DNS cache and is cleared on completion.
+struct RefreshCleanup {
+    refreshing: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    host: String,
+}
+
+impl Drop for RefreshCleanup {
+    fn drop(&mut self) {
+        self.refreshing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.host);
+    }
+}
+
 impl Drop for InflightCleanup {
     fn drop(&mut self) {
         let inflight = Arc::clone(&self.inflight);
@@ -706,10 +731,14 @@ impl Drop for InflightCleanup {
 
 /// Shared DNS resolver.
 pub struct DnsResolver {
+    weak_self: Weak<DnsResolver>,
     cfg: DnsConfig,
     cache: RwLock<HashMap<String, CacheEntry>>,
     cache_resolver_id: u64,
     cache_epoch: AtomicU64,
+    refreshing: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    refresh_successes_total: AtomicU64,
+    refresh_failures_total: AtomicU64,
     fake: RwLock<FakeIpPool>,
     /// In-flight upstream resolutions keyed by name, for singleflight.
     inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightEntry>>>,
@@ -791,11 +820,15 @@ impl DnsResolver {
                 "dns: dedicated DNS was explicitly configured but no supported upstream is usable; target queries will fail closed"
             );
         }
-        Arc::new(Self {
+        Arc::new_cyclic(|weak_self| Self {
+            weak_self: weak_self.clone(),
             cfg,
             cache: RwLock::new(HashMap::new()),
             cache_resolver_id: NEXT_DNS_RESOLVER_ID.fetch_add(1, Ordering::Relaxed),
             cache_epoch: AtomicU64::new(1),
+            refreshing: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            refresh_successes_total: AtomicU64::new(0),
+            refresh_failures_total: AtomicU64::new(0),
             fake: RwLock::new(FakeIpPool::new()),
             inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             flight_ids: AtomicU64::new(0),
@@ -1105,9 +1138,24 @@ impl DnsResolver {
     }
 
     pub(crate) async fn metrics(&self) -> DnsMetricsSnapshot {
+        let now = Instant::now();
+        let cache = self.cache.read().await;
+        let cache_entries = cache.len();
+        let stale_cache_entries = cache.values().filter(|entry| entry.expires <= now).count();
+        drop(cache);
+        let refreshing_entries = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        let fake_ip_entries = self.fake.read().await.by_name.len();
         DnsMetricsSnapshot {
-            cache_entries: self.cache.read().await.len(),
-            fake_ip_entries: self.fake.read().await.by_name.len(),
+            cache_entries,
+            stale_cache_entries,
+            refreshing_entries,
+            refresh_successes_total: self.refresh_successes_total.load(Ordering::Relaxed),
+            refresh_failures_total: self.refresh_failures_total.load(Ordering::Relaxed),
+            fake_ip_entries,
         }
     }
 
@@ -1140,29 +1188,43 @@ impl DnsResolver {
         record_dns_step(&mut steps, trace, "literal", "miss", started);
 
         let started = Instant::now();
-        let resolution_epoch = {
+        let (resolution_epoch, stale) = {
             let cache = self.cache.read().await;
             // Reading the epoch while holding the cache read lock gives flush
             // a clear linearization point. A query that started before flush
             // may finish, but cannot repopulate the cleared cache afterwards.
             let epoch = self.cache_epoch.load(Ordering::Acquire);
-            if let Some(entry) = cache.get(&host)
-                && entry.expires > Instant::now()
-            {
-                record_dns_step(&mut steps, trace, "cache", "hit", started);
-                return RealResolution {
-                    ips: entry.ips.clone(),
-                    source: "cache",
-                    cached: true,
-                    steps,
-                };
+            if let Some(entry) = cache.get(&host) {
+                let now = Instant::now();
+                if entry.expires > now {
+                    record_dns_step(&mut steps, trace, "cache", "hit", started);
+                    return RealResolution {
+                        ips: entry.ips.clone(),
+                        source: "cache",
+                        cached: true,
+                        steps,
+                    };
+                }
+                (epoch, Some(entry.ips.clone()))
+            } else {
+                (epoch, None)
             }
-            epoch
         };
+        if let Some(ips) = stale {
+            record_dns_step(&mut steps, trace, "cache", "stale-refreshing", started);
+            self.spawn_optimistic_refresh(host.clone(), resolution_epoch);
+            return RealResolution {
+                ips,
+                source: "cache-stale",
+                cached: true,
+                steps,
+            };
+        }
         record_dns_step(&mut steps, trace, "cache", "miss", started);
 
         let mut ips = Vec::new();
         let mut source = "none";
+        let mut ttl = None;
 
         let started = Instant::now();
         if let Some(addresses) = self.cfg.static_hosts.get(&host) {
@@ -1211,6 +1273,7 @@ impl DnsResolver {
             }
             ips = outcome.ips.clone();
             source = outcome.source;
+            ttl = outcome.ttl;
         }
 
         if !self.cfg.ipv6 {
@@ -1218,18 +1281,9 @@ impl DnsResolver {
         }
 
         if !ips.is_empty() && led_upstream {
-            let mut cache = self.cache.write().await;
-            if self.cache_epoch.load(Ordering::Acquire) == resolution_epoch {
-                insert_cache_entry(
-                    &mut cache,
-                    host,
-                    CacheEntry {
-                        ips: ips.clone(),
-                        expires: Instant::now() + DEFAULT_TTL,
-                    },
-                    MAX_DNS_CACHE_ENTRIES,
-                );
-            }
+            let _ = self
+                .store_positive_cache(host, ips.clone(), ttl, resolution_epoch)
+                .await;
         }
         RealResolution {
             source: if ips.is_empty() { "none" } else { source },
@@ -1237,6 +1291,92 @@ impl DnsResolver {
             cached: false,
             steps,
         }
+    }
+
+    fn spawn_optimistic_refresh(&self, host: String, epoch: u64) {
+        let inserted = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(host.clone());
+        if !inserted {
+            return;
+        }
+        let Some(resolver) = self.weak_self.upgrade() else {
+            self.refreshing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&host);
+            return;
+        };
+        tokio::spawn(async move {
+            let _cleanup = RefreshCleanup {
+                refreshing: Arc::clone(&resolver.refreshing),
+                host: host.clone(),
+            };
+            let (mut ips, ttl) = resolver.local_refresh_answer(&host).await;
+            if ips.is_empty() {
+                let (outcome, _) = resolver.resolve_upstream_singleflight(&host).await;
+                ips = outcome.ips.clone();
+                if ips.is_empty() {
+                    resolver
+                        .refresh_failures_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    debug!(%host, "optimistic DNS cache refresh failed; retaining stale answer");
+                    return;
+                }
+                if resolver
+                    .store_positive_cache(host, ips, outcome.ttl, epoch)
+                    .await
+                {
+                    resolver
+                        .refresh_successes_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return;
+            }
+            if resolver.store_positive_cache(host, ips, ttl, epoch).await {
+                resolver
+                    .refresh_successes_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+
+    async fn local_refresh_answer(&self, host: &str) -> (Vec<IpAddr>, Option<Duration>) {
+        let mut ips = self.cfg.static_hosts.get(host).cloned().unwrap_or_default();
+        if ips.is_empty() && self.cfg.read_etc_hosts {
+            ips = lookup_etc_hosts(host).await;
+        }
+        if !self.cfg.ipv6 {
+            ips.retain(IpAddr::is_ipv4);
+        }
+        (ips, None)
+    }
+
+    async fn store_positive_cache(
+        &self,
+        host: String,
+        ips: Vec<IpAddr>,
+        ttl: Option<Duration>,
+        epoch: u64,
+    ) -> bool {
+        let mut cache = self.cache.write().await;
+        if self.cache_epoch.load(Ordering::Acquire) != epoch {
+            return false;
+        }
+        let now = Instant::now();
+        let ttl = ttl.unwrap_or(DEFAULT_TTL);
+        insert_cache_entry(
+            &mut cache,
+            host,
+            CacheEntry {
+                ips,
+                expires: now + ttl,
+            },
+            MAX_DNS_CACHE_ENTRIES,
+        );
+        true
     }
 
     /// Join or lead an in-flight upstream resolution for `host`. Returns the
@@ -1300,6 +1440,7 @@ impl DnsResolver {
     async fn run_upstream_chain(&self, host: &str) -> Arc<UpstreamOutcome> {
         let mut steps = Vec::new();
         let mut ips = Vec::new();
+        let mut ttl = None;
         let mut source = "none";
 
         // Per-domain DNS from [Host] server: (exact, then longest suffix)
@@ -1312,7 +1453,8 @@ impl DnsResolver {
             )
             .await;
             if let Some(found) = found {
-                ips = found;
+                ips = found.ips;
+                ttl = found.ttl;
                 source = "domain-server";
             }
             record_dns_step(
@@ -1348,7 +1490,8 @@ impl DnsResolver {
                 )
                 .await;
                 if let Some(found) = found {
-                    ips = found;
+                    ips = found.ips;
+                    ttl = found.ttl;
                     source = "encrypted";
                 }
                 record_dns_step(
@@ -1386,7 +1529,8 @@ impl DnsResolver {
                 )
                 .await;
                 if let Some(found) = found {
-                    ips = found;
+                    ips = found.ips;
+                    ttl = found.ttl;
                     source = "plain";
                 }
                 record_dns_step(
@@ -1442,10 +1586,15 @@ impl DnsResolver {
             record_dns_step(&mut steps, true, "system", "skipped", started);
         }
 
-        Arc::new(UpstreamOutcome { ips, source, steps })
+        Arc::new(UpstreamOutcome {
+            ips,
+            ttl,
+            source,
+            steps,
+        })
     }
 
-    async fn query_encrypted(&self, up: &EncryptedUpstream, name: &str) -> Result<Vec<IpAddr>> {
+    async fn query_encrypted(&self, up: &EncryptedUpstream, name: &str) -> Result<AddressAnswer> {
         let q = build_query(name, 1)?;
         if !self.cfg.ipv6 {
             return self.exchange_validated(up, &q, 1).await;
@@ -1455,9 +1604,7 @@ impl DnsResolver {
             self.exchange_validated(up, &q, 1),
             self.exchange_validated(up, &q6, 28)
         );
-        let mut ips = v4?;
-        ips.extend(v6?);
-        Ok(ips)
+        merge_address_answers(v4?, v6?)
     }
 
     async fn exchange_validated(
@@ -1465,7 +1612,7 @@ impl DnsResolver {
         up: &EncryptedUpstream,
         query: &[u8],
         qtype: u16,
-    ) -> Result<Vec<IpAddr>> {
+    ) -> Result<AddressAnswer> {
         let resp = self.exchange_encrypted(up, query).await?;
         validate_dns_response(query, &resp)?;
         parse_answers(&resp, qtype)
@@ -2280,7 +2427,7 @@ async fn query_endpoint_addresses(
     query_udp(server, host, ipv6_enabled)
         .await
         .ok()
-        .and_then(|addresses| usable_endpoint_addresses(addresses, ipv6_enabled))
+        .and_then(|answer| usable_endpoint_addresses(answer.ips, ipv6_enabled))
 }
 
 /// Handshakes a DoH connection and returns the reusable request sender.
@@ -3712,7 +3859,7 @@ async fn lookup_etc_hosts(host: &str) -> Vec<IpAddr> {
     crate::runtime::etc_hosts::lookup(host).await
 }
 
-async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Vec<IpAddr>> {
+async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<AddressAnswer> {
     let q = build_query(name, 1)?;
     if !want_v6 {
         return udp_exchange(server, &q, 1).await;
@@ -3720,12 +3867,10 @@ async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Vec<
     let q6 = build_query(name, 28)?;
     // Two serial RTTs per lookup add up; query both families concurrently.
     let (v4, v6) = tokio::join!(udp_exchange(server, &q, 1), udp_exchange(server, &q6, 28));
-    let mut ips = v4?;
-    ips.extend(v6?);
-    Ok(ips)
+    merge_address_answers(v4?, v6?)
 }
 
-async fn udp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
+async fn udp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<AddressAnswer> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let sock = UdpSocket::bind("0.0.0.0:0").await?;
         sock.connect(server).await?;
@@ -3764,7 +3909,7 @@ async fn udp_exchange_message(server: SocketAddr, query: &[u8]) -> Result<Vec<u8
     .with_context(|| format!("DNS query to {server} timed out"))?
 }
 
-async fn tcp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
+async fn tcp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<AddressAnswer> {
     if query.len() > MAX_DNS_MESSAGE_SIZE {
         bail!("DNS query exceeds the TCP framing limit");
     }
@@ -3796,16 +3941,18 @@ async fn tcp_exchange_message(server: SocketAddr, query: &[u8]) -> Result<Vec<u8
 
 /// Races futures and returns the first non-empty success, dropping the rest.
 /// The second value reports whether any candidate failed.
-async fn race_first_nonempty<F>(futures: impl IntoIterator<Item = F>) -> (Option<Vec<IpAddr>>, bool)
+async fn race_first_nonempty<F>(
+    futures: impl IntoIterator<Item = F>,
+) -> (Option<AddressAnswer>, bool)
 where
-    F: std::future::Future<Output = Result<Vec<IpAddr>>>,
+    F: std::future::Future<Output = Result<AddressAnswer>>,
 {
     use futures_util::StreamExt;
     let mut running: futures_util::stream::FuturesUnordered<F> = futures.into_iter().collect();
     let mut failed = false;
     while let Some(result) = running.next().await {
         match result {
-            Ok(found) if !found.is_empty() => return (Some(found), failed),
+            Ok(found) if !found.ips.is_empty() => return (Some(found), failed),
             Ok(_) => {}
             Err(_) => failed = true,
         }
@@ -4002,7 +4149,7 @@ fn validate_dns_message_structure(message: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn parse_answers(msg: &[u8], want_type: u16) -> Result<Vec<IpAddr>> {
+fn parse_answers(msg: &[u8], want_type: u16) -> Result<AddressAnswer> {
     if msg.len() < 12 {
         bail!("dns short");
     }
@@ -4017,17 +4164,20 @@ fn parse_answers(msg: &[u8], want_type: u16) -> Result<Vec<IpAddr>> {
         off += 4;
     }
     let mut ips = Vec::new();
+    let mut min_ttl: Option<u32> = None;
     for _ in 0..ancount {
         off = skip_name(msg, off)?;
         if off + 10 > msg.len() {
             bail!("truncated DNS answer header");
         }
         let rtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
+        let ttl = u32::from_be_bytes([msg[off + 4], msg[off + 5], msg[off + 6], msg[off + 7]]);
         let rdlen = u16::from_be_bytes([msg[off + 8], msg[off + 9]]) as usize;
         off += 10;
         if off + rdlen > msg.len() {
             bail!("truncated DNS answer data");
         }
+        min_ttl = Some(min_ttl.map_or(ttl, |current| current.min(ttl)));
         if rtype == want_type {
             if want_type == 1 && rdlen == 4 {
                 ips.push(IpAddr::V4(Ipv4Addr::new(
@@ -4044,7 +4194,20 @@ fn parse_answers(msg: &[u8], want_type: u16) -> Result<Vec<IpAddr>> {
         }
         off += rdlen;
     }
-    Ok(ips)
+    Ok(AddressAnswer {
+        ips,
+        ttl: min_ttl.map(|seconds| Duration::from_secs(u64::from(seconds))),
+    })
+}
+
+fn merge_address_answers(mut first: AddressAnswer, second: AddressAnswer) -> Result<AddressAnswer> {
+    first.ips.extend(second.ips);
+    first.ttl = match (first.ttl, second.ttl) {
+        (Some(first), Some(second)) => Some(first.min(second)),
+        (Some(ttl), None) | (None, Some(ttl)) => Some(ttl),
+        (None, None) => None,
+    };
+    Ok(first)
 }
 
 fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
@@ -4095,17 +4258,32 @@ mod tests {
     }
 
     fn a_response(query: &[u8], address: Ipv4Addr) -> Vec<u8> {
+        a_response_with_ttl(query, address, 60)
+    }
+
+    fn a_response_with_ttl(query: &[u8], address: Ipv4Addr, ttl: u32) -> Vec<u8> {
         let mut response = empty_response(query);
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
         response.extend_from_slice(&[
             0xc0, 0x0c, // question-name pointer
             0x00, 0x01, // A
             0x00, 0x01, // IN
-            0x00, 0x00, 0x00, 0x3c, // 60s TTL
-            0x00, 0x04,
         ]);
+        response.extend_from_slice(&ttl.to_be_bytes());
+        response.extend_from_slice(&[0x00, 0x04]);
         response.extend_from_slice(&address.octets());
         response
+    }
+
+    fn append_a_answer(response: &mut Vec<u8>, address: Ipv4Addr, ttl: u32) {
+        response.extend_from_slice(&[
+            0xc0, 0x0c, // question-name pointer
+            0x00, 0x01, // A
+            0x00, 0x01, // IN
+        ]);
+        response.extend_from_slice(&ttl.to_be_bytes());
+        response.extend_from_slice(&[0x00, 0x04]);
+        response.extend_from_slice(&address.octets());
     }
 
     fn aaaa_response(query: &[u8], address: Ipv6Addr) -> Vec<u8> {
@@ -4483,7 +4661,10 @@ mod tests {
                 .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
                 .await
                 .unwrap();
-            assert_eq!(addresses, vec!["203.0.113.53".parse::<IpAddr>().unwrap()]);
+            assert_eq!(
+                addresses.ips,
+                vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+            );
         }
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), server)
@@ -4580,7 +4761,10 @@ mod tests {
             .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
             .await
             .unwrap();
-        assert_eq!(addresses, vec!["203.0.113.53".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            addresses.ips,
+            vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+        );
         assert_eq!(server.await.unwrap(), "tcp-policy.test");
     }
 
@@ -4606,7 +4790,10 @@ mod tests {
                 .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
                 .await
                 .unwrap();
-            assert_eq!(addresses, vec!["203.0.113.55".parse::<IpAddr>().unwrap()]);
+            assert_eq!(
+                addresses.ips,
+                vec!["203.0.113.55".parse::<IpAddr>().unwrap()]
+            );
         }
         let (names, _endpoint, _connection, _h3) =
             tokio::time::timeout(Duration::from_secs(2), server)
@@ -4645,7 +4832,10 @@ mod tests {
             .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
             .await
             .unwrap();
-        assert_eq!(addresses, vec!["203.0.113.55".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            addresses.ips,
+            vec!["203.0.113.55".parse::<IpAddr>().unwrap()]
+        );
         let (names, _endpoint, _connection, _h3) =
             tokio::time::timeout(Duration::from_secs(2), server)
                 .await
@@ -4677,7 +4867,10 @@ mod tests {
                 .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
                 .await
                 .unwrap();
-            assert_eq!(addresses, vec!["203.0.113.54".parse::<IpAddr>().unwrap()]);
+            assert_eq!(
+                addresses.ips,
+                vec!["203.0.113.54".parse::<IpAddr>().unwrap()]
+            );
         }
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), server)
@@ -4749,7 +4942,10 @@ mod tests {
             .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
             .await
             .unwrap();
-        assert_eq!(addresses, vec!["203.0.113.54".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            addresses.ips,
+            vec!["203.0.113.54".parse::<IpAddr>().unwrap()]
+        );
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), server)
                 .await
@@ -5163,7 +5359,10 @@ mod tests {
         );
         let addresses = result.unwrap();
 
-        assert_eq!(addresses, vec!["203.0.113.53".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            addresses.ips,
+            vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+        );
         drop(resolver);
     }
 
@@ -5699,7 +5898,7 @@ mod tests {
         });
 
         assert_eq!(
-            query_udp(server, "fallback.test", false).await.unwrap(),
+            query_udp(server, "fallback.test", false).await.unwrap().ips,
             vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 64))]
         );
         upstream.await.unwrap();
@@ -5852,6 +6051,148 @@ mod tests {
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
         response.extend_from_slice(&[0xc0, 0x0c, 0, 1]);
         assert!(parse_answers(&response, 1).is_err());
+    }
+
+    #[test]
+    fn address_answers_use_the_record_set_minimum_ttl() {
+        let query = build_query("ttl.example", 1).unwrap();
+        let mut response = empty_response(&query);
+        response[6..8].copy_from_slice(&2u16.to_be_bytes());
+        append_a_answer(&mut response, Ipv4Addr::new(203, 0, 113, 10), 120);
+        append_a_answer(&mut response, Ipv4Addr::new(203, 0, 113, 11), 15);
+
+        let answer = parse_answers(&response, 1).unwrap();
+        assert_eq!(answer.ips.len(), 2);
+        assert_eq!(answer.ttl, Some(Duration::from_secs(15)));
+    }
+
+    #[tokio::test]
+    async fn stale_dns_cache_returns_immediately_and_refreshes_once() {
+        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let queries = Arc::new(AtomicU64::new(0));
+        let server_queries = Arc::clone(&queries);
+        let server = tokio::spawn(async move {
+            let mut request = [0_u8; 512];
+            let (length, peer) = upstream.recv_from(&mut request).await.unwrap();
+            server_queries.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let response =
+                a_response_with_ttl(&request[..length], Ipv4Addr::new(203, 0, 113, 22), 30);
+            upstream.send_to(&response, peer).await.unwrap();
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![upstream_address],
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        resolver.cache.write().await.insert(
+            "stale.example".into(),
+            CacheEntry {
+                ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21))],
+                expires: Instant::now() - Duration::from_secs(1),
+            },
+        );
+
+        let (first, second) = tokio::join!(
+            resolver.query_diagnostic("stale.example", 1, false),
+            resolver.query_diagnostic("stale.example", 1, false),
+        );
+        for result in [first.unwrap(), second.unwrap()] {
+            assert_eq!(result.source, "cache-stale");
+            assert_eq!(
+                result.addresses,
+                vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21))]
+            );
+        }
+        assert_eq!(resolver.metrics().await.refreshing_entries, 1);
+        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if resolver.metrics().await.refresh_successes_total == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+        let refreshed = resolver
+            .query_diagnostic("stale.example", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.source, "cache");
+        assert_eq!(
+            refreshed.addresses,
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 22))]
+        );
+        let metrics = resolver.metrics().await;
+        assert_eq!(metrics.stale_cache_entries, 0);
+        assert_eq!(metrics.refreshing_entries, 0);
+        assert_eq!(metrics.refresh_successes_total, 1);
+        assert_eq!(metrics.refresh_failures_total, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_dns_refresh_retains_the_stale_answer() {
+        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut request = [0_u8; 512];
+            let (length, peer) = upstream.recv_from(&mut request).await.unwrap();
+            upstream
+                .send_to(&empty_response(&request[..length]), peer)
+                .await
+                .unwrap();
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            domain_servers: HashMap::from([(
+                "failed-refresh.example".into(),
+                vec![upstream_address],
+            )]),
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let stale_address = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 23));
+        resolver.cache.write().await.insert(
+            "failed-refresh.example".into(),
+            CacheEntry {
+                ips: vec![stale_address],
+                expires: Instant::now() - Duration::from_secs(1),
+            },
+        );
+
+        let stale = resolver
+            .query_diagnostic("failed-refresh.example", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(stale.addresses, vec![stale_address]);
+        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if resolver.metrics().await.refresh_failures_total == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let retained = resolver.cache.read().await;
+        assert_eq!(
+            retained.get("failed-refresh.example").unwrap().ips,
+            vec![stale_address]
+        );
+        drop(retained);
+        let metrics = resolver.metrics().await;
+        assert_eq!(metrics.stale_cache_entries, 1);
+        assert_eq!(metrics.refreshing_entries, 0);
+        assert_eq!(metrics.refresh_successes_total, 0);
+        assert_eq!(metrics.refresh_failures_total, 1);
     }
 
     #[test]

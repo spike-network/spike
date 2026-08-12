@@ -290,6 +290,14 @@ pub struct ControlSmartTcpRetransmissionMetrics {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlDnsMetrics {
     pub cache_entries: usize,
+    #[serde(default)]
+    pub stale_cache_entries: usize,
+    #[serde(default)]
+    pub refreshing_entries: usize,
+    #[serde(default)]
+    pub refresh_successes_total: u64,
+    #[serde(default)]
+    pub refresh_failures_total: u64,
     pub fake_ip_entries: usize,
 }
 
