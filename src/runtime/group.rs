@@ -28,6 +28,7 @@ pub(crate) const GROUP_TEST_MAX_ACTIVE_TASKS: usize = 8;
 
 /// How long a failed member stays deprioritized before optimistic retry.
 const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
+pub(crate) const SMART_SILENT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long smart destination affinity and feedback remain valid.
 const SMART_SITE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Minimum interval between expired smart destination cache sweeps.
@@ -3243,6 +3244,7 @@ impl PolicyEngine {
             protocol,
             connected_at: Instant::now(),
             first_write_at: None,
+            silent_deadline: None,
             feedback_reported: false,
         });
         if let Some(route) = route {
@@ -3897,6 +3899,7 @@ struct SmartObservedStream {
     protocol: &'static str,
     connected_at: Instant,
     first_write_at: Option<Instant>,
+    silent_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     feedback_reported: bool,
 }
 
@@ -3961,7 +3964,15 @@ impl AsyncRead for SmartObservedStream {
                 self.report_failure();
                 Poll::Ready(Err(error))
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if !self.feedback_reported
+                    && let Some(deadline) = self.silent_deadline.as_mut()
+                    && deadline.as_mut().poll(cx).is_ready()
+                {
+                    self.report_failure();
+                }
+                Poll::Pending
+            }
         }
     }
 }
@@ -3976,6 +3987,8 @@ impl AsyncWrite for SmartObservedStream {
             Poll::Ready(Ok(written)) => {
                 if written > 0 && self.first_write_at.is_none() {
                     self.first_write_at = Some(Instant::now());
+                    self.silent_deadline =
+                        Some(Box::pin(tokio::time::sleep(SMART_SILENT_RESPONSE_TIMEOUT)));
                 }
                 Poll::Ready(Ok(written))
             }
@@ -5931,6 +5944,97 @@ Adaptive = smart, Alpha, Beta
             .find(|member| member.member == "Beta")
             .unwrap();
         assert_eq!(beta.last_site_delay_ms, Some(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_tcp_silence_is_reported_once_after_first_write() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+        );
+        let (client, _server) = tokio::io::duplex(64);
+        let mut stream = engine.observe_smart_stream(
+            AnyStream::new(client),
+            "Adaptive",
+            "A",
+            "silent.example",
+            "TCP",
+        );
+
+        stream.write_all(b"request").await.unwrap();
+        let read_task = tokio::spawn(async move {
+            let mut byte = [0_u8; 1];
+            stream.read(&mut byte).await
+        });
+        tokio::time::advance(SMART_SILENT_RESPONSE_TIMEOUT).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let report = engine.smart_group_report(group).await.unwrap();
+        let member = report
+            .members
+            .iter()
+            .find(|member| member.member == "A")
+            .unwrap();
+        assert!(!member.alive);
+        assert_eq!(member.fail_streak, 1);
+        assert_eq!(report.site_records, 1);
+
+        tokio::time::advance(SMART_SILENT_RESPONSE_TIMEOUT).await;
+        tokio::task::yield_now().await;
+        let report = engine.smart_group_report(group).await.unwrap();
+        let member = report
+            .members
+            .iter()
+            .find(|member| member.member == "A")
+            .unwrap();
+        assert_eq!(member.fail_streak, 1);
+        read_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_tcp_idle_before_first_write_is_not_a_failure() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+        );
+        let (client, _server) = tokio::io::duplex(64);
+        let mut stream = engine.observe_smart_stream(
+            AnyStream::new(client),
+            "Adaptive",
+            "A",
+            "idle.example",
+            "TCP",
+        );
+        let read_task = tokio::spawn(async move {
+            let mut byte = [0_u8; 1];
+            stream.read(&mut byte).await
+        });
+
+        tokio::time::advance(SMART_SILENT_RESPONSE_TIMEOUT * 2).await;
+        tokio::task::yield_now().await;
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let report = engine.smart_group_report(group).await.unwrap();
+        let member = report
+            .members
+            .iter()
+            .find(|member| member.member == "A")
+            .unwrap();
+        assert!(member.alive);
+        assert_eq!(member.fail_streak, 0);
+        assert_eq!(report.site_records, 0);
+        read_task.abort();
     }
 
     #[tokio::test]

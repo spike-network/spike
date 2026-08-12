@@ -786,9 +786,32 @@ impl PolicyDatagram {
     }
 
     pub(crate) async fn recv(&mut self) -> Result<UdpSessionPacket> {
-        if let Some(packet) = self.rx.recv().await {
-            self.report_smart_success().await;
-            return Ok(packet);
+        loop {
+            let silent_remaining = self.smart_observer.as_ref().and_then(|observer| {
+                (!observer.feedback_reported)
+                    .then_some(observer.first_sent_at)
+                    .flatten()
+                    .map(|sent_at| {
+                        super::group::SMART_SILENT_RESPONSE_TIMEOUT
+                            .saturating_sub(sent_at.elapsed())
+                    })
+            });
+            let packet = if let Some(remaining) = silent_remaining {
+                tokio::select! {
+                    packet = self.rx.recv() => packet,
+                    () = tokio::time::sleep(remaining) => {
+                        self.report_smart_failure().await;
+                        continue;
+                    }
+                }
+            } else {
+                self.rx.recv().await
+            };
+            if let Some(packet) = packet {
+                self.report_smart_success().await;
+                return Ok(packet);
+            }
+            break;
         }
         match (&mut self.done).await {
             // Every policy layer owns the same idle timeout. A clean inner
@@ -861,29 +884,6 @@ impl PolicyDatagram {
 impl Drop for PolicyDatagram {
     fn drop(&mut self) {
         self.task.abort();
-        let Some(observer) = self.smart_observer.as_mut() else {
-            return;
-        };
-        if observer.feedback_reported
-            || observer.first_sent_at.is_none()
-            || observer.suppress_failure.load(Ordering::Acquire)
-        {
-            return;
-        }
-        observer.feedback_reported = true;
-        let Some(engine) = observer.engine.upgrade() else {
-            return;
-        };
-        let group = observer.group.clone();
-        let member = observer.member.clone();
-        let target_host = observer.target_host.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                engine
-                    .record_smart_failure(&group, &member, &target_host, "UDP")
-                    .await;
-            });
-        }
     }
 }
 
@@ -5620,6 +5620,84 @@ Adaptive = smart, A, B
             .unwrap();
         assert!(member.first_data_delay_ms.is_some());
         assert!(member.use_score > 0.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_policy_datagram_reports_silence_once_after_first_send() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+        );
+        let (tx, mut sent_rx) = mpsc::channel(1);
+        let (_reply_tx, reply_rx) = mpsc::channel(1);
+        let (_done_tx, done) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _packet = sent_rx.recv().await;
+            std::future::pending::<()>().await;
+        });
+        let mut datagram = PolicyDatagram {
+            tx,
+            rx: reply_rx,
+            done,
+            task,
+            smart_observer: Some(SmartDatagramObserver {
+                engine: Arc::downgrade(&engine),
+                group: "Adaptive".into(),
+                member: "A".into(),
+                target_host: "silent.example".into(),
+                first_sent_at: None,
+                feedback_reported: false,
+                suppress_failure: Arc::new(AtomicBool::new(false)),
+            }),
+        };
+
+        datagram
+            .send("silent.example".into(), 53, b"query".to_vec())
+            .await
+            .unwrap();
+        let recv_task = tokio::spawn(async move { datagram.recv().await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(crate::runtime::group::SMART_SILENT_RESPONSE_TIMEOUT).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            let group = engine.table().find_group("Adaptive").unwrap();
+            let report = engine.smart_group_report(group).await.unwrap();
+            if report
+                .members
+                .iter()
+                .find(|member| member.member == "A")
+                .is_some_and(|member| !member.alive)
+            {
+                break;
+            }
+        }
+
+        let group = engine.table().find_group("Adaptive").unwrap();
+        let report = engine.smart_group_report(group).await.unwrap();
+        let member = report
+            .members
+            .iter()
+            .find(|member| member.member == "A")
+            .unwrap();
+        assert!(!member.alive);
+        assert_eq!(member.fail_streak, 1);
+        assert_eq!(report.site_records, 1);
+
+        tokio::time::advance(crate::runtime::group::SMART_SILENT_RESPONSE_TIMEOUT).await;
+        tokio::task::yield_now().await;
+        let report = engine.smart_group_report(group).await.unwrap();
+        let member = report
+            .members
+            .iter()
+            .find(|member| member.member == "A")
+            .unwrap();
+        assert_eq!(member.fail_streak, 1);
+        recv_task.abort();
     }
 
     #[tokio::test]
