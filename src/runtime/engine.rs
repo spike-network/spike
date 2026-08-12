@@ -1178,18 +1178,20 @@ where
     let connection_id = connection.id();
     activity.bind(connection_id, connection.activity_marker());
     inbound::record_data_plane_request(connection_id, &route, &host);
-    if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+    if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
         inbound::record_data_plane_fallback_chain(&policy_name);
-        let rejection = route
-            .pre_matching_reject
-            .map_or("normal", inbound::PreMatchingReject::as_str);
+        let decision = general.reject_tracker.decide_tcp(policy, &host);
+        let rejection = match decision {
+            crate::runtime::reject::RejectDecision::Drop => "drop",
+            crate::runtime::reject::RejectDecision::Respond(_) => "close",
+        };
         info!(
             peer = %source,
             %host,
             port = destination.port(),
             id = connection_id,
             %capture,
-            pre_matching = route.pre_matching_reject.is_some(),
+            pre_matching = route.pre_matching_reject,
             rejection,
             "transparent TCP flow"
         );
@@ -1197,9 +1199,12 @@ where
             .finish(
                 connection_id,
                 false,
-                Some(format!("rejected by policy ({rejection})")),
+                Some(format!("rejected by {policy} ({rejection})")),
             )
             .await;
+        if decision == crate::runtime::reject::RejectDecision::Drop {
+            crate::runtime::reject::hold_drop().await;
+        }
         return Ok(());
     }
 
@@ -1218,6 +1223,12 @@ where
                 Ok(remote) => remote,
                 Err(error) => {
                     inbound::record_data_plane_fallback_chain(&policy_name);
+                    if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
+                        let decision = general.reject_tracker.decide_tcp(policy, &host);
+                        if decision == crate::runtime::reject::RejectDecision::Drop {
+                            crate::runtime::reject::hold_drop().await;
+                        }
+                    }
                     return Err(error);
                 }
             };
@@ -1254,6 +1265,11 @@ where
         );
         return Ok(());
     }
+    let rejected = result
+        .as_ref()
+        .err()
+        .and_then(crate::runtime::reject::policy_from_error)
+        .is_some();
     conn_log
         .finish(
             connection_id,
@@ -1261,6 +1277,9 @@ where
             result.as_ref().err().map(|error| error.to_string()),
         )
         .await;
+    if rejected {
+        return Ok(());
+    }
     if !killed {
         result?;
     }

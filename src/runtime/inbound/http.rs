@@ -6,6 +6,7 @@ use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
 };
+use crate::runtime::reject::{RejectDecision, RejectPolicy};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -103,26 +104,12 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         let cid = connection.id();
         ctx.activity.bind(cid, connection.activity_marker());
         record_data_plane_request(cid, &route, &host);
-        if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+        if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
             record_data_plane_fallback_chain(&policy_name);
             info!(%peer, %host, port, id = cid, "HTTP CONNECT");
-            let rejection = route
-                .pre_matching_reject
-                .map_or("normal", super::PreMatchingReject::as_str);
-            if route.pre_matching_reject != Some(super::PreMatchingReject::Drop) {
-                // CONNECT cannot deliver an HTML body after tunnel setup; close with 403.
-                let _ = client
-                    .write_all(
-                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-            }
+            finish_connect_reject(&mut client, &ctx, &host, policy).await;
             conn_log
-                .finish(
-                    cid,
-                    false,
-                    Some(format!("rejected by policy ({rejection})")),
-                )
+                .finish(cid, false, Some(format!("rejected by {policy}")))
                 .await;
             return Ok(());
         }
@@ -171,6 +158,11 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             }
             Err(error) => {
                 record_data_plane_fallback_chain(&policy_name);
+                if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
+                    finish_connect_reject(&mut client, &ctx, &host, policy).await;
+                    conn_log.finish(cid, false, Some(error.to_string())).await;
+                    return Ok(());
+                }
                 warn!(error = %error, %policy_name, id = cid, "CONNECT dial failed");
                 write_error_response(
                     &mut client,
@@ -228,27 +220,12 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
     let cid = connection.id();
     ctx.activity.bind(cid, connection.activity_marker());
     record_data_plane_request(cid, &route, &host);
-    if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+    if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
         record_data_plane_fallback_chain(&policy_name);
         info!(%peer, %method, %host, port, id = cid, "HTTP request");
-        let rejection = route
-            .pre_matching_reject
-            .map_or("normal", super::PreMatchingReject::as_str);
-        if route.pre_matching_reject != Some(super::PreMatchingReject::Drop) {
-            write_reject_response(
-                &mut client,
-                ctx.general.show_error_page_for_reject,
-                &host,
-                &policy_name,
-            )
-            .await?;
-        }
+        finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?;
         conn_log
-            .finish(
-                cid,
-                false,
-                Some(format!("rejected by policy ({rejection})")),
-            )
+            .finish(cid, false, Some(format!("rejected by {policy}")))
             .await;
         return Ok(());
     }
@@ -320,6 +297,11 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         }
         Err(error) => {
             record_data_plane_fallback_chain(&policy_name);
+            if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
+                finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?;
+                conn_log.finish(cid, false, Some(error.to_string())).await;
+                return Ok(());
+            }
             warn!(error = %error, %policy_name, id = cid, "HTTP dial failed");
             write_error_response(
                 &mut client,
@@ -807,25 +789,84 @@ where
     Ok(())
 }
 
-async fn write_reject_response<S>(
+async fn finish_connect_reject<S>(
     client: &mut S,
-    show_page: bool,
+    ctx: &InboundCtx,
     host: &str,
-    policy: &str,
+    policy: RejectPolicy,
+) where
+    S: AsyncWrite + Unpin,
+{
+    match ctx.general.reject_tracker.decide(policy, host) {
+        RejectDecision::Drop => crate::runtime::reject::hold_drop().await,
+        RejectDecision::Respond(_) => {
+            // REJECT-TINYGIF applies only to ordinary HTTP traffic. A CONNECT
+            // tunnel is rejected at the HTTP proxy protocol layer.
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    }
+}
+
+async fn finish_http_reject<S>(
+    client: &mut S,
+    ctx: &InboundCtx,
+    host: &str,
+    policy_name: &str,
+    policy: RejectPolicy,
 ) -> Result<()>
 where
     S: AsyncWrite + Unpin,
 {
-    write_error_response(
-        client,
-        403,
-        "Forbidden",
-        show_page,
-        host,
-        policy,
-        "rejected by policy",
-    )
-    .await
+    match ctx.general.reject_tracker.decide(policy, host) {
+        RejectDecision::Drop => {
+            crate::runtime::reject::hold_drop().await;
+            Ok(())
+        }
+        RejectDecision::Respond(RejectPolicy::TinyGif | RejectPolicy::Image) => {
+            write_content_response(client, "image/gif", TINY_TRANSPARENT_GIF).await
+        }
+        RejectDecision::Respond(RejectPolicy::Dictionary) => {
+            write_content_response(client, "application/json", b"{}").await
+        }
+        RejectDecision::Respond(RejectPolicy::Array) => {
+            write_content_response(client, "application/json", b"[]").await
+        }
+        RejectDecision::Respond(RejectPolicy::Video | RejectPolicy::NoVideo) => {
+            write_content_response(client, "video/mp4", &[]).await
+        }
+        RejectDecision::Respond(RejectPolicy::Reject | RejectPolicy::NoDrop) => {
+            write_error_response(
+                client,
+                403,
+                "Forbidden",
+                ctx.general.show_error_page_for_reject,
+                host,
+                policy_name,
+                "rejected by policy",
+            )
+            .await
+        }
+        RejectDecision::Respond(RejectPolicy::Drop) => unreachable!("DROP never responds"),
+    }
+}
+
+const TINY_TRANSPARENT_GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
+async fn write_content_response<S>(client: &mut S, content_type: &str, body: &[u8]) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    client.write_all(head.as_bytes()).await?;
+    client.write_all(body).await?;
+    Ok(())
 }
 
 fn proxy_basic_ok(headers: &[HeaderField], auth: &ProxyAuth) -> bool {
@@ -1234,6 +1275,52 @@ fn unbracket_uri_host(host: &str) -> &str {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn tinygif_reject_writes_a_valid_one_pixel_gif() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        write_content_response(&mut server, "image/gif", TINY_TRANSPARENT_GIF)
+            .await
+            .unwrap();
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(
+            response[..split]
+                .windows(23)
+                .any(|window| { window.eq_ignore_ascii_case(b"Content-Type: image/gif") })
+        );
+        assert_eq!(&response[split + 4..], TINY_TRANSPARENT_GIF);
+        assert_eq!(&TINY_TRANSPARENT_GIF[..6], b"GIF89a");
+    }
+
+    #[tokio::test]
+    async fn reject_content_extensions_have_distinct_http_bodies() {
+        for (content_type, body) in [
+            ("application/json", b"{}".as_slice()),
+            ("application/json", b"[]".as_slice()),
+            ("video/mp4", b"".as_slice()),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            write_content_response(&mut server, content_type, body)
+                .await
+                .unwrap();
+            drop(server);
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            assert!(
+                response
+                    .windows(body.len().max(1))
+                    .any(|window| { body.is_empty() || window == body })
+            );
+            assert!(String::from_utf8_lossy(&response).contains(content_type));
+        }
+    }
 
     struct FailingStream;
 

@@ -120,6 +120,7 @@ pub struct DnsConfig {
     pub hijack_binds: Vec<SocketAddr>,
     /// Captured destinations answered by the in-process resolver.
     pub(crate) hijack_rules: Vec<DnsHijackRule>,
+    pub(crate) reject_tracker: Arc<crate::runtime::reject::RejectTracker>,
 }
 
 impl Default for DnsConfig {
@@ -139,6 +140,7 @@ impl Default for DnsConfig {
             fake_ip_enabled: false,
             hijack_binds: Vec::new(),
             hijack_rules: Vec::new(),
+            reject_tracker: Arc::new(crate::runtime::reject::RejectTracker::default()),
         }
     }
 }
@@ -175,6 +177,7 @@ impl DnsConfig {
             hijack_binds: hijack.binds,
             hijack_rules: hijack.rules,
             fake_ip_enabled,
+            reject_tracker: Arc::clone(&general.reject_tracker),
         }
     }
 
@@ -3405,14 +3408,20 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Option<Vec<u
     if question.qclass != 1 {
         bail!("unsupported DNS question class {}", question.qclass);
     }
-    if let Some(policy) = resolver.pre_matching_policy(&question.name) {
-        if policy.eq_ignore_ascii_case("REJECT-DROP") {
-            return Ok(None);
+    if let Some(policy_name) = resolver.pre_matching_policy(&question.name) {
+        let policy = crate::runtime::reject::RejectPolicy::from_name(&policy_name)
+            .expect("validated pre-matching policy must belong to the REJECT family");
+        match resolver.cfg.reject_tracker.decide(policy, &question.name) {
+            crate::runtime::reject::RejectDecision::Drop => return Ok(None),
+            crate::runtime::reject::RejectDecision::Respond(
+                crate::runtime::reject::RejectPolicy::NoDrop,
+            ) if question.qtype == 1 => {
+                return Ok(Some(address_response(req, &question, [198, 18, 0, 244])?));
+            }
+            crate::runtime::reject::RejectDecision::Respond(_) => {
+                return Ok(Some(dns_error_response(req, &question, 0)?));
+            }
         }
-        if policy.eq_ignore_ascii_case("REJECT-NO-DROP") && question.qtype == 1 {
-            return Ok(Some(address_response(req, &question, [198, 18, 0, 244])?));
-        }
-        return Ok(Some(dns_error_response(req, &question, 0)?));
     }
     if normalize_name(&question.name) == "use-application-dns.net" {
         return Ok(Some(dns_error_response(req, &question, 3)?));
@@ -6346,6 +6355,24 @@ mod tests {
         let sink_txt = build_query("sink.example.test", 16).unwrap();
         let response = answer_query(&resolver, &sink_txt).await.unwrap().unwrap();
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+    }
+
+    #[tokio::test]
+    async fn dns_reject_storm_upgrades_to_silent_drop_but_no_drop_does_not() {
+        let rules = "[Rule]\nDOMAIN,storm.example.test,REJECT,pre-matching\nDOMAIN,retry.example.test,REJECT-NO-DROP,pre-matching\nFINAL,DIRECT\n";
+        let resolver = outbound_resolver(DnsConfig::default(), rules, None).await;
+
+        let storm = build_query("storm.example.test", 1).unwrap();
+        for _ in 0..49 {
+            assert!(answer_query(&resolver, &storm).await.unwrap().is_some());
+        }
+        assert!(answer_query(&resolver, &storm).await.unwrap().is_none());
+
+        let retry = build_query("retry.example.test", 1).unwrap();
+        for _ in 0..100 {
+            let response = answer_query(&resolver, &retry).await.unwrap().unwrap();
+            assert_eq!(&response[response.len() - 4..], &[198, 18, 0, 244]);
+        }
     }
 
     #[test]

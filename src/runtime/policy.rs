@@ -394,10 +394,8 @@ impl PolicyTable {
             register_policy_name(&mut policy_names, name, PolicyNameKind::Builtin)?;
             let outbound = if name.eq_ignore_ascii_case("DIRECT") {
                 Outbound::Direct
-            } else if is_builtin_reject_policy(name) {
-                // Surge variants differ in timing/body semantics. Until those
-                // are implemented, every accepted variant rejects identically.
-                Outbound::Reject
+            } else if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(name) {
+                Outbound::Reject(policy)
             } else {
                 bail!("built-in policy `{name}` has no runtime mapping");
             };
@@ -1216,6 +1214,10 @@ fn outbound_from_parsed(
     };
     match t.as_str() {
         "direct" => Ok(Outbound::Direct),
+        "reject" | "reject-drop" | "reject-no-drop" | "reject-tinygif" => Ok(Outbound::Reject(
+            crate::runtime::reject::RejectPolicy::from_proxy_type(&t)
+                .expect("matched REJECT alias type must have a policy mapping"),
+        )),
         "http" | "https" => {
             let tls = t == "https";
             Ok(Outbound::Http {
@@ -1736,6 +1738,30 @@ pub fn unique_members(members: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn builtin_reject_aliases_preserve_their_variant() {
+        let profile = parse_str(
+            "[Proxy]\nOff = reject\nSilent = reject-drop\nRetry = reject-no-drop\nPixel = reject-tinygif\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        for (name, expected) in [
+            ("Off", crate::runtime::reject::RejectPolicy::Reject),
+            ("Silent", crate::runtime::reject::RejectPolicy::Drop),
+            ("Retry", crate::runtime::reject::RejectPolicy::NoDrop),
+            ("Pixel", crate::runtime::reject::RejectPolicy::TinyGif),
+        ] {
+            assert!(matches!(
+                table.find_leaf(name).unwrap().outbound,
+                Outbound::Reject(actual) if actual == expected
+            ));
+        }
+    }
 
     #[test]
     fn vmess_parsed() {

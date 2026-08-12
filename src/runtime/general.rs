@@ -6,6 +6,7 @@
 
 use crate::profile::{Entry, Profile};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
@@ -387,6 +388,8 @@ pub struct GeneralSettings {
     pub replica: bool,
     /// Keys present in conf that are platform UI / intentionally no-op for CLI.
     pub platform_noop_keys: Vec<String>,
+    /// Process-local, bounded REJECT frequency state shared by all inbounds.
+    pub(crate) reject_tracker: Arc<crate::runtime::reject::RejectTracker>,
 }
 
 impl Default for GeneralSettings {
@@ -432,6 +435,7 @@ impl Default for GeneralSettings {
             tun_included_routes: None,
             replica: false,
             platform_noop_keys: Vec::new(),
+            reject_tracker: Arc::new(crate::runtime::reject::RejectTracker::default()),
         }
     }
 }

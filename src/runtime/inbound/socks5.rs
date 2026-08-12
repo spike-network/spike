@@ -6,6 +6,7 @@ use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
 };
+use crate::runtime::reject::{RejectDecision, RejectPolicy};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Result, bail};
 use std::net::SocketAddr;
@@ -82,20 +83,11 @@ where
             ctx.activity.bind(cid, connection.activity_marker());
             record_data_plane_request(cid, &route, &host);
 
-            if crate::runtime::general::GeneralSettings::is_reject_policy(&policy_name) {
+            if let Some(policy) = RejectPolicy::from_name(&policy_name) {
                 record_data_plane_fallback_chain(&policy_name);
-                let rejection = route
-                    .pre_matching_reject
-                    .map_or("normal", super::PreMatchingReject::as_str);
-                if route.pre_matching_reject != Some(super::PreMatchingReject::Drop) {
-                    socks_reply(&mut client, 0x02).await?;
-                }
+                finish_socks_reject(&mut client, &ctx, &host, policy).await?;
                 conn_log
-                    .finish(
-                        cid,
-                        false,
-                        Some(format!("rejected by policy ({rejection})")),
-                    )
+                    .finish(cid, false, Some(format!("rejected by {policy}")))
                     .await;
                 return Ok(());
             }
@@ -139,6 +131,11 @@ where
                 }
                 Err(error) => {
                     record_data_plane_fallback_chain(&policy_name);
+                    if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
+                        finish_socks_reject(&mut client, &ctx, &host, policy).await?;
+                        conn_log.finish(cid, false, Some(error.to_string())).await;
+                        return Ok(());
+                    }
                     warn!(error = %error, %policy_name, id = cid, "SOCKS5 dial failed");
                     socks_reply(&mut client, 0x05).await?;
                     conn_log.finish(cid, false, Some(error.to_string())).await;
@@ -174,6 +171,27 @@ where
                 .await;
             bail!("SOCKS5 command not supported");
         }
+    }
+    Ok(())
+}
+
+async fn finish_socks_reject<S>(
+    client: &mut S,
+    ctx: &InboundCtx,
+    host: &str,
+    policy: RejectPolicy,
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    match ctx.general.reject_tracker.decide(policy, host) {
+        RejectDecision::Drop => crate::runtime::reject::hold_drop().await,
+        RejectDecision::Respond(RejectPolicy::Reject | RejectPolicy::NoDrop) => {
+            socks_reply(client, 0x02).await?;
+        }
+        // Content-returning variants apply only to HTTP. Surge closes other
+        // protocol connections without manufacturing a SOCKS error response.
+        RejectDecision::Respond(_) => {}
     }
     Ok(())
 }

@@ -980,10 +980,7 @@ fn control_group_member_info(
 ) -> crate::runtime::ControlGroupMemberInfo {
     let (member_type, udp) = if member.eq_ignore_ascii_case("DIRECT") {
         ("direct", true)
-    } else if member.eq_ignore_ascii_case("REJECT")
-        || member.eq_ignore_ascii_case("REJECT-TINYGIF")
-        || member.eq_ignore_ascii_case("REJECT-DROP")
-    {
+    } else if crate::runtime::reject::RejectPolicy::from_name(member).is_some() {
         ("reject", false)
     } else if let Some(leaf) = table.find_leaf(member) {
         (leaf.outbound.kind(), leaf.outbound.udp_capable())

@@ -1232,7 +1232,7 @@ pub async fn handle_connection(
     conn_log.set_dial_host(cid, host.clone()).await;
     inbound::record_data_plane_request(cid, &route, &target_label);
 
-    if GeneralSettings::is_reject_policy(&policy_name) {
+    if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
         inbound::record_data_plane_fallback_chain(&policy_name);
         info!(
             %peer,
@@ -1244,8 +1244,13 @@ pub async fn handle_connection(
             "MTProto client"
         );
         conn_log
-            .finish(cid, false, Some("rejected by policy".into()))
+            .finish(cid, false, Some(format!("rejected by {policy}")))
             .await;
+        if general.reject_tracker.decide(policy, &host)
+            == crate::runtime::reject::RejectDecision::Drop
+        {
+            crate::runtime::reject::hold_drop().await;
+        }
         return Ok(());
     }
 
@@ -1271,6 +1276,15 @@ pub async fn handle_connection(
             {
                 Ok(s) => s,
                 Err(e) => {
+                    if let Some(policy) = crate::runtime::reject::policy_from_error(&e) {
+                        inbound::record_data_plane_fallback_chain(&policy_name);
+                        if general.reject_tracker.decide(policy, &host)
+                            == crate::runtime::reject::RejectDecision::Drop
+                        {
+                            crate::runtime::reject::hold_drop().await;
+                        }
+                        return Err(e);
+                    }
                     // §5.7: mark failed so the next connection rotates.
                     runtime.mark_endpoint_failed(signed_dc, target);
                     inbound::record_data_plane_fallback_chain(&policy_name);
@@ -1336,7 +1350,12 @@ pub async fn handle_connection(
 
     // If the session ended without any download bytes, treat as failed endpoint
     // (Surge: closes before returning any data).
-    if result.is_err() {
+    let rejected = result
+        .as_ref()
+        .err()
+        .and_then(crate::runtime::reject::policy_from_error)
+        .is_some();
+    if result.is_err() && !rejected {
         // connection activity is still available via conn_log finish path;
         // mark conservatively on any hard error after dial succeeded.
         runtime.mark_endpoint_failed(signed_dc, target);
@@ -1349,6 +1368,9 @@ pub async fn handle_connection(
             result.as_ref().err().map(|e| e.to_string()),
         )
         .await;
+    if rejected {
+        return Ok(());
+    }
     if !killed {
         result?;
     }

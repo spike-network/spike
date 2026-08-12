@@ -365,7 +365,7 @@ async fn lookup_etc_hosts(host: &str) -> Vec<std::net::IpAddr> {
 #[derive(Debug, Clone)]
 pub enum Outbound {
     Direct,
-    Reject,
+    Reject(crate::runtime::reject::RejectPolicy),
     Http {
         server: String,
         port: u16,
@@ -559,7 +559,7 @@ impl Outbound {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Direct => "direct",
-            Self::Reject => "reject",
+            Self::Reject(_) => "reject",
             Self::Http { tls: false, .. } => "http",
             Self::Http { tls: true, .. } => "https",
             Self::Socks5 { tls: false, .. } => "socks5",
@@ -609,12 +609,12 @@ impl Outbound {
             | Outbound::Hysteria2 { .. }
             | Outbound::Tuic { .. }
             | Outbound::Direct
-            | Outbound::Reject => None,
+            | Outbound::Reject(_) => None,
         }
     }
 
     pub fn is_reject(&self) -> bool {
-        matches!(self, Outbound::Reject)
+        matches!(self, Outbound::Reject(_))
     }
 
     /// Whether this outbound can carry UDP when selected as a leaf.
@@ -622,7 +622,7 @@ impl Outbound {
     pub fn udp_capable(&self) -> bool {
         match self {
             Self::Direct => true,
-            Self::Reject | Self::Http { .. } | Self::Ssh(_) => false,
+            Self::Reject(_) | Self::Http { .. } | Self::Ssh(_) => false,
             Self::H2Connect { udp_relay, .. } => *udp_relay,
             Self::Masque { .. } => true,
             Self::WireGuard(_) | Self::Tailscale(_) => true,
@@ -732,7 +732,7 @@ pub async fn dial_with_transport(
     reuse_scope: &str,
 ) -> Result<AnyStream> {
     match outbound {
-        Outbound::Reject => bail!("rejected by policy"),
+        Outbound::Reject(policy) => Err(crate::runtime::reject::RejectError::new(*policy).into()),
         Outbound::Direct => {
             if let Some(t) = transport {
                 // underlying on DIRECT is unusual; treat transport as already the target.

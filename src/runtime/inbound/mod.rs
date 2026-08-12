@@ -32,37 +32,10 @@ use tokio::time::Instant;
 pub(crate) struct ResolvedPolicy {
     pub policy: String,
     pub rule: String,
-    pub pre_matching_reject: Option<PreMatchingReject>,
+    pub pre_matching_reject: bool,
     /// Complete resolution state from rule matching. `Resolved([])` means the
     /// configured resolver failed and DIRECT must not retry through system DNS.
     pub resolved_addresses: ResolvedAddresses,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreMatchingReject {
-    Reject,
-    Drop,
-    NoDrop,
-}
-
-impl PreMatchingReject {
-    fn from_policy(policy: &str) -> Self {
-        if policy.eq_ignore_ascii_case("REJECT-DROP") {
-            Self::Drop
-        } else if policy.eq_ignore_ascii_case("REJECT-NO-DROP") {
-            Self::NoDrop
-        } else {
-            Self::Reject
-        }
-    }
-
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Reject => "reject",
-            Self::Drop => "drop",
-            Self::NoDrop => "no-drop",
-        }
-    }
 }
 
 fn resolved_policy_from_detail(
@@ -81,7 +54,7 @@ fn resolved_policy_from_detail(
             None => detail.rule_type,
         },
         resolved_addresses,
-        pre_matching_reject: pre_matching.then(|| PreMatchingReject::from_policy(&detail.policy)),
+        pre_matching_reject: pre_matching,
         policy: detail.policy,
     }
 }
@@ -100,7 +73,7 @@ pub(crate) async fn resolve_policy_meta(
         return ResolvedPolicy {
             policy: p.to_string(),
             rule: "PRE-RULE".into(),
-            pre_matching_reject: None,
+            pre_matching_reject: false,
             resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
         };
     }

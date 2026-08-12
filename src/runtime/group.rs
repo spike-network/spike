@@ -1198,7 +1198,7 @@ impl PolicyEngine {
         {
             match &leaf.outbound {
                 Outbound::Direct => resolution.builtin_action = Some("direct".into()),
-                Outbound::Reject => resolution.builtin_action = Some("reject".into()),
+                Outbound::Reject(_) => resolution.builtin_action = Some("reject".into()),
                 outbound => {
                     resolution.final_node = Some(leaf_name.clone());
                     resolution.outbound_type = Some(outbound.kind().into());
@@ -7006,7 +7006,7 @@ U = url-test, DIRECT, REJECT
 
         let resolved = engine.resolve_udp_leaf("G", "example.com").await.unwrap();
         assert_eq!(resolved.leaf_name, "REJECT");
-        assert!(matches!(resolved.leaf.outbound, Outbound::Reject));
+        assert!(matches!(resolved.leaf.outbound, Outbound::Reject(_)));
     }
 
     #[tokio::test]

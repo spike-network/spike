@@ -17,6 +17,7 @@ mod listen;
 mod outbound;
 mod policy;
 mod provider;
+mod reject;
 mod router;
 mod state;
 mod stats;

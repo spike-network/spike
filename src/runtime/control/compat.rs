@@ -268,6 +268,10 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("wireguard", CapabilityStatus::Partial),
     registered("tailscale", CapabilityStatus::Partial),
     registered("direct", CapabilityStatus::Active),
+    registered("reject", CapabilityStatus::Active),
+    registered("reject-drop", CapabilityStatus::Active),
+    registered("reject-no-drop", CapabilityStatus::Active),
+    registered("reject-tinygif", CapabilityStatus::Active),
     registered("external", CapabilityStatus::Partial),
 ];
 
@@ -1166,6 +1170,10 @@ fn proxy_type_classification(name: &str) -> Classification {
         "direct" => classified(
             CapabilityStatus::Active,
             "direct TCP and UDP forwarding are implemented",
+        ),
+        "reject" | "reject-drop" | "reject-no-drop" | "reject-tinygif" => classified(
+            CapabilityStatus::Active,
+            "built-in REJECT alias preserves its response and drop semantics",
         ),
         "http" | "https" | "socks5" | "socks5-tls" | "ss" | "trojan" | "snell" | "anytls"
         | "hysteria2" | "tuic" | "tuic-v5" | "vmess" | "h2-connect" | "masque" | "trust-tunnel"

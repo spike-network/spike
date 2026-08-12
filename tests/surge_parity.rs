@@ -65,6 +65,9 @@ fn p0_profile_pins_confirmed_behavior_gaps() {
                 .any(|candidate| candidate.eq_ignore_ascii_case(policy))
         );
     }
+    for alias in ["Off", "Silent", "Retry", "Pixel"] {
+        assert_eq!(table.find_leaf(alias).unwrap().outbound.kind(), "reject");
+    }
 }
 
 #[test]

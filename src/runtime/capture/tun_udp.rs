@@ -15,7 +15,7 @@ use crate::runtime::udp_relay::{
     UDP_ROUTE_CACHE_TTL, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionPacket,
     UdpSessionRoute, open_udp_session,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -358,8 +358,17 @@ async fn handle_datagram(
         meta,
     )
     .await;
-    if crate::runtime::general::GeneralSettings::is_reject_policy(&route.policy) {
-        bail!("udp rejected by policy `{}`", route.policy);
+    if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&route.policy) {
+        respond_to_rejected_udp(
+            &snapshot.general,
+            packet_sink,
+            datagram.flow,
+            &datagram.payload,
+            &host,
+            policy,
+        )
+        .await?;
+        return Ok(());
     }
     let root_generation = snapshot
         .engine
@@ -412,6 +421,18 @@ async fn handle_datagram(
             )
             .await?
     };
+    if let crate::runtime::outbound::Outbound::Reject(policy) = &resolved.leaf.outbound {
+        respond_to_rejected_udp(
+            &snapshot.general,
+            packet_sink,
+            datagram.flow,
+            &datagram.payload,
+            &host,
+            *policy,
+        )
+        .await?;
+        return Ok(());
+    }
     let leaf_generation = snapshot
         .engine
         .policy_generation(&resolved.leaf_name)
@@ -516,6 +537,23 @@ async fn handle_datagram(
         sessions,
         reapers,
     )
+}
+
+async fn respond_to_rejected_udp(
+    general: &crate::runtime::general::GeneralSettings,
+    packet_sink: &TunPacketSink,
+    flow: TunUdpFlow,
+    payload: &[u8],
+    host: &str,
+    policy: crate::runtime::reject::RejectPolicy,
+) -> Result<()> {
+    match general.reject_tracker.decide(policy, host) {
+        crate::runtime::reject::RejectDecision::Drop => {}
+        crate::runtime::reject::RejectDecision::Respond(_) => {
+            packet_sink.send_udp_admin_prohibited(flow, payload).await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

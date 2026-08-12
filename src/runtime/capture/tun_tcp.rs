@@ -79,6 +79,23 @@ impl TunPacketSink {
             .await
             .map_err(|_| anyhow::anyhow!("Linux TUN packet writer stopped"))
     }
+
+    pub(crate) async fn send_udp_admin_prohibited(
+        &self,
+        flow: TunUdpFlow,
+        payload: &[u8],
+    ) -> Result<()> {
+        let packet = encode_ipv4_udp_admin_prohibited(
+            flow,
+            payload,
+            self.mtu,
+            self.next_ipv4_id.fetch_add(1, Ordering::Relaxed),
+        )?;
+        self.packets
+            .send(packet)
+            .await
+            .map_err(|_| anyhow::anyhow!("Linux TUN packet writer stopped"))
+    }
 }
 
 enum DriverCommand {
@@ -709,6 +726,55 @@ fn encode_ipv4_udp_reply(
     Ok(packet)
 }
 
+fn encode_ipv4_udp_admin_prohibited(
+    flow: TunUdpFlow,
+    payload: &[u8],
+    mtu: usize,
+    ipv4_id: u16,
+) -> Result<Vec<u8>> {
+    // RFC 792 ICMP errors quote the original IPv4 header plus at least the
+    // first 64 payload bits. Bound the quote by the TUN MTU.
+    let quote_payload_len = payload.len().min(mtu.saturating_sub(56));
+    let original_length = 28 + quote_payload_len;
+    let total_length = 20 + 8 + original_length;
+    if total_length > mtu {
+        bail!("TUN MTU {mtu} is too small for an ICMP unreachable response");
+    }
+    let mut packet = vec![0u8; total_length];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&(total_length as u16).to_be_bytes());
+    packet[4..6].copy_from_slice(&ipv4_id.to_be_bytes());
+    packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 1;
+    packet[12..16].copy_from_slice(&flow.destination.ip().octets());
+    packet[16..20].copy_from_slice(&flow.source.ip().octets());
+
+    packet[20] = 3; // Destination Unreachable
+    packet[21] = 13; // Communication Administratively Prohibited
+
+    let quoted = &mut packet[28..];
+    quoted[0] = 0x45;
+    quoted[2..4].copy_from_slice(&(original_length as u16).to_be_bytes());
+    quoted[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    quoted[8] = 64;
+    quoted[9] = 17;
+    quoted[12..16].copy_from_slice(&flow.source.ip().octets());
+    quoted[16..20].copy_from_slice(&flow.destination.ip().octets());
+    quoted[20..22].copy_from_slice(&flow.source.port().to_be_bytes());
+    quoted[22..24].copy_from_slice(&flow.destination.port().to_be_bytes());
+    quoted[24..26].copy_from_slice(&((8 + quote_payload_len) as u16).to_be_bytes());
+    quoted[28..].copy_from_slice(&payload[..quote_payload_len]);
+    let quoted_ip_checksum = internet_checksum(&[&quoted[..20]]);
+    quoted[10..12].copy_from_slice(&quoted_ip_checksum.to_be_bytes());
+
+    let icmp_checksum = internet_checksum(&[&packet[20..]]);
+    packet[22..24].copy_from_slice(&icmp_checksum.to_be_bytes());
+    let ip_checksum = internet_checksum(&[&packet[..20]]);
+    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+    Ok(packet)
+}
+
 fn internet_checksum(parts: &[&[u8]]) -> u16 {
     let mut sum = 0u32;
     for part in parts {
@@ -1081,6 +1147,25 @@ mod tests {
         pseudo_header[9] = 17;
         pseudo_header[10..12].copy_from_slice(&packet[24..26]);
         assert_eq!(internet_checksum(&[&pseudo_header, &packet[20..]]), 0);
+    }
+
+    #[test]
+    fn encodes_udp_admin_prohibited_with_the_original_tuple() {
+        let flow = TunUdpFlow {
+            source: "192.0.2.10:41000".parse().unwrap(),
+            destination: "198.18.0.2:443".parse().unwrap(),
+        };
+        let packet = encode_ipv4_udp_admin_prohibited(flow, b"client payload", 1500, 9).unwrap();
+        assert_eq!(packet[9], 1);
+        assert_eq!(&packet[12..16], &flow.destination.ip().octets());
+        assert_eq!(&packet[16..20], &flow.source.ip().octets());
+        assert_eq!(&packet[20..22], &[3, 13]);
+        assert_eq!(internet_checksum(&[&packet[..20]]), 0);
+        assert_eq!(internet_checksum(&[&packet[20..]]), 0);
+        assert_eq!(&packet[40..44], &flow.source.ip().octets());
+        assert_eq!(&packet[44..48], &flow.destination.ip().octets());
+        assert_eq!(&packet[48..50], &flow.source.port().to_be_bytes());
+        assert_eq!(&packet[50..52], &flow.destination.port().to_be_bytes());
     }
 
     #[test]

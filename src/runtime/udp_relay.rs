@@ -1523,8 +1523,8 @@ pub(crate) async fn open_udp_session(
         smart_group,
         smart_target_host,
     } = route;
-    if leaf.outbound.is_reject() {
-        bail!("udp rejected by policy `{policy}`");
+    if let Outbound::Reject(reject) = &leaf.outbound {
+        return Err(crate::runtime::reject::RejectError::new(*reject).into());
     }
     let suppress_smart_failure = Arc::new(AtomicBool::new(false));
     let mut datagram = open_leaf_datagram(
@@ -1723,8 +1723,8 @@ async fn open_leaf_datagram(
         }
         chain.push(leaf_name.to_string());
     }
-    if leaf.outbound.is_reject() {
-        bail!("UDP rejected by policy `{leaf_name}`");
+    if let Outbound::Reject(reject) = &leaf.outbound {
+        return Err(crate::runtime::reject::RejectError::new(*reject).into());
     }
     match &leaf.outbound {
         Outbound::Socks5 {
@@ -2186,7 +2186,7 @@ async fn run_outbound_session(
                 bail!("DIRECT cannot have an underlying datagram transport")
             }
         },
-        Outbound::Reject => bail!("udp rejected"),
+        Outbound::Reject(policy) => Err(crate::runtime::reject::RejectError::new(policy).into()),
         Outbound::Shadowsocks {
             server,
             port: sport,
