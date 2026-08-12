@@ -84,7 +84,7 @@ struct HijackConfig {
 }
 
 /// Dedicated DNS upstream endpoint. `Tcp` is intentionally unencrypted.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncryptedUpstream {
     /// Traditional DNS over a persistent RFC 1035 TCP connection.
     Tcp { host: String, port: u16 },
@@ -112,7 +112,8 @@ pub struct DnsConfig {
     pub read_etc_hosts: bool,
     pub ipv6: bool,
     pub static_hosts: HashMap<String, Vec<IpAddr>>,
-    /// domain → dedicated plain DNS servers (`Host` `server:…`)
+    /// Legacy exact-domain projection of plain `[Host] server:…` endpoints.
+    /// Ordered runtime matching uses `host_mappings`.
     pub domain_servers: HashMap<String, Vec<SocketAddr>>,
     pub(crate) host_mappings: Vec<HostMapping>,
     /// Domains that must receive real IPs (never fake-ip).
@@ -209,26 +210,6 @@ fn encrypted_dns_is_explicitly_enabled(raw: &str) -> bool {
     !raw.is_empty() && !raw.eq_ignore_ascii_case("off")
 }
 
-fn parse_plain_dns_list(raw: Option<&str>) -> Vec<SocketAddr> {
-    let mut servers = Vec::new();
-    let Some(raw) = raw else {
-        return servers;
-    };
-    for part in raw.split(',') {
-        let t = part.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("system") {
-            continue;
-        }
-        let host = t.split('%').next().unwrap_or(t);
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            servers.push(SocketAddr::new(ip, 53));
-        } else if let Ok(sa) = host.parse::<SocketAddr>() {
-            servers.push(sa);
-        }
-    }
-    servers
-}
-
 fn parse_dns_server_list(raw: Option<&str>) -> (Vec<SocketAddr>, Vec<EncryptedUpstream>, bool) {
     let mut plain = Vec::new();
     let mut tcp = Vec::new();
@@ -274,10 +255,17 @@ fn parse_tcp_dns_endpoint(endpoint: &str) -> Option<EncryptedUpstream> {
             })
         }
         Ok(_) | Err(_) => {
-            warn!(endpoint, "dns: invalid TCP endpoint ignored");
+            warn!(
+                endpoint = %redact_dns_endpoint(endpoint),
+                "dns: invalid TCP endpoint ignored"
+            );
             None
         }
     }
+}
+
+fn redact_dns_endpoint(endpoint: &str) -> String {
+    crate::runtime::provider::remote_cache::redact_remote_url(endpoint)
 }
 
 /// Parse `encrypted-dns-server` / `doh-server` list.
@@ -305,7 +293,18 @@ pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
                 out.push(upstream);
             }
         } else if lower.starts_with("https://") || lower.starts_with("http://") {
-            out.push(EncryptedUpstream::Doh { url: t.to_string() });
+            match reqwest::Url::parse(t) {
+                Ok(url)
+                    if url.host_str().is_some()
+                        && !url.path().is_empty()
+                        && url.fragment().is_none() =>
+                {
+                    out.push(EncryptedUpstream::Doh { url: t.to_string() });
+                }
+                Ok(_) | Err(_) => {
+                    warn!(endpoint = %redact_dns_endpoint(t), "dns: invalid DoH endpoint ignored");
+                }
+            }
         } else if lower.starts_with("h3://") {
             match reqwest::Url::parse(t) {
                 Ok(url)
@@ -317,31 +316,38 @@ pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
                     out.push(EncryptedUpstream::Doh3 { url: t.to_string() });
                 }
                 Ok(_) | Err(_) => {
-                    warn!(endpoint = %t, "dns: invalid DoH3 endpoint ignored");
+                    warn!(endpoint = %redact_dns_endpoint(t), "dns: invalid DoH3 endpoint ignored");
                 }
             }
         } else if lower.starts_with("tls://") {
-            let rest = t[4..].trim(); // after "tls:"
-            let rest = rest.strip_prefix("//").unwrap_or(rest);
-            let (host, port) = if let Some((h, p)) = rest.rsplit_once(':') {
-                if let Ok(port) = p.parse::<u16>() {
-                    (h, port)
-                } else {
-                    (rest, 853)
+            match reqwest::Url::parse(t) {
+                Ok(url)
+                    if url.host_str().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && matches!(url.path(), "" | "/")
+                        && url.query().is_none()
+                        && url.fragment().is_none() =>
+                {
+                    let host = normalize_name(url.host_str().unwrap());
+                    let port = url.port().unwrap_or(853);
+                    if let Ok(ip) = host.parse::<IpAddr>() {
+                        out.push(EncryptedUpstream::Dot {
+                            addr: SocketAddr::new(ip, port),
+                            sni: host,
+                        });
+                    } else if validate_query_name(&host).is_ok() {
+                        out.push(EncryptedUpstream::Dot {
+                            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                            sni: host,
+                        });
+                    } else {
+                        warn!(endpoint = %redact_dns_endpoint(t), "dns: invalid DoT endpoint ignored");
+                    }
                 }
-            } else {
-                (rest, 853)
-            };
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                out.push(EncryptedUpstream::Dot {
-                    addr: SocketAddr::new(ip, port),
-                    sni: host.to_string(),
-                });
-            } else {
-                out.push(EncryptedUpstream::Dot {
-                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
-                    sni: host.to_string(),
-                });
+                Ok(_) | Err(_) => {
+                    warn!(endpoint = %redact_dns_endpoint(t), "dns: invalid DoT endpoint ignored");
+                }
             }
         } else if lower.starts_with("quic://") {
             match reqwest::Url::parse(t) {
@@ -359,7 +365,7 @@ pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
                     });
                 }
                 Ok(_) | Err(_) => {
-                    warn!(endpoint = %t, "dns: invalid DoQ endpoint ignored");
+                    warn!(endpoint = %redact_dns_endpoint(t), "dns: invalid DoQ endpoint ignored");
                 }
             }
         } else {
@@ -459,8 +465,16 @@ pub(crate) struct HostMapping {
 enum HostMappingAction {
     Addresses(Vec<IpAddr>),
     Alias(String),
-    PlainServers(Vec<SocketAddr>),
+    Resolvers(Vec<HostResolverEndpoint>),
     Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostResolverEndpoint {
+    Plain(SocketAddr),
+    Encrypted(EncryptedUpstream),
+    System,
+    ForceSystem,
 }
 
 struct ParsedHostSection {
@@ -493,16 +507,23 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
             let body = body.trim();
             let bl = body.to_ascii_lowercase();
             if let Some(rest) = bl.strip_prefix("server:") {
-                // original case for IP
                 let rest_orig = body.split_once(':').map(|(_, r)| r.trim()).unwrap_or(rest);
-                let servers = parse_plain_dns_list(Some(rest_orig));
-                if !servers.is_empty() {
+                if let Some(resolvers) = parse_host_resolvers(rest_orig) {
                     if !host.contains(['*', '?']) {
-                        parsed.domain_servers.insert(host.clone(), servers.clone());
+                        let plain = resolvers
+                            .iter()
+                            .map(|resolver| match resolver {
+                                HostResolverEndpoint::Plain(server) => Some(*server),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>();
+                        if let Some(servers) = plain {
+                            parsed.domain_servers.insert(host.clone(), servers);
+                        }
                     }
                     parsed.mappings.push(HostMapping {
                         pattern: host,
-                        action: HostMappingAction::PlainServers(servers),
+                        action: HostMappingAction::Resolvers(resolvers),
                     });
                 } else {
                     parsed.mappings.push(HostMapping {
@@ -545,6 +566,52 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
     parsed
 }
 
+fn parse_host_resolvers(raw: &str) -> Option<Vec<HostResolverEndpoint>> {
+    let mut resolvers = Vec::new();
+    for endpoint in raw.split(',').map(str::trim) {
+        if endpoint.is_empty() {
+            return None;
+        }
+        if endpoint.eq_ignore_ascii_case("system") || endpoint.eq_ignore_ascii_case("syslib") {
+            resolvers.push(HostResolverEndpoint::System);
+            continue;
+        }
+        if endpoint.eq_ignore_ascii_case("force-syslib") {
+            resolvers.push(HostResolverEndpoint::ForceSystem);
+            continue;
+        }
+        if let Some(server) = parse_plain_dns_endpoint(endpoint) {
+            resolvers.push(HostResolverEndpoint::Plain(server));
+            continue;
+        }
+        let lower = endpoint.to_ascii_lowercase();
+        if matches!(
+            lower.split_once(':').map(|(scheme, _)| scheme),
+            Some("tcp" | "http" | "https" | "h3" | "tls" | "quic")
+        ) {
+            let mut encrypted = parse_encrypted_list(Some(endpoint));
+            if encrypted.len() == 1 {
+                resolvers.push(HostResolverEndpoint::Encrypted(encrypted.remove(0)));
+                continue;
+            }
+        }
+        return None;
+    }
+    (!resolvers.is_empty()).then_some(resolvers)
+}
+
+fn parse_plain_dns_endpoint(endpoint: &str) -> Option<SocketAddr> {
+    let endpoint = endpoint.trim();
+    if let Ok(address) = endpoint.parse::<SocketAddr>() {
+        return Some(address);
+    }
+    endpoint
+        .split('%')
+        .next()
+        .and_then(|host| host.parse::<IpAddr>().ok())
+        .map(|ip| SocketAddr::new(ip, 53))
+}
+
 fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
     let pattern = pattern.as_bytes();
     let host = host.as_bytes();
@@ -572,6 +639,28 @@ fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
         pattern_index += 1;
     }
     pattern_index == pattern.len()
+}
+
+fn matching_host_mapping<'a>(mappings: &'a [HostMapping], host: &str) -> Option<&'a HostMapping> {
+    if let Some((_, mapping)) = mappings
+        .iter()
+        .enumerate()
+        .find(|(_, mapping)| wildcard_host_matches(&mapping.pattern, host))
+    {
+        return Some(mapping);
+    }
+    mappings
+        .iter()
+        .enumerate()
+        .filter(|mapping| {
+            matches!(mapping.1.action, HostMappingAction::Resolvers(_))
+                && !mapping.1.pattern.contains(['*', '?'])
+                && host
+                    .strip_suffix(&mapping.1.pattern)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+        .max_by_key(|(index, mapping)| (mapping.pattern.len(), std::cmp::Reverse(*index)))
+        .map(|(_, mapping)| mapping)
 }
 
 #[derive(Clone)]
@@ -794,9 +883,9 @@ enum HostLookup<'a> {
         name: String,
         addresses: &'a [IpAddr],
     },
-    PlainServers {
+    Resolvers {
         name: String,
-        servers: &'a [SocketAddr],
+        resolvers: &'a [HostResolverEndpoint],
     },
     Invalid,
 }
@@ -1063,12 +1152,7 @@ impl DnsResolver {
             if !visited.insert(current.clone()) {
                 return HostLookup::Invalid;
             }
-            let Some(mapping) = self
-                .cfg
-                .host_mappings
-                .iter()
-                .find(|mapping| wildcard_host_matches(&mapping.pattern, &current))
-            else {
+            let Some(mapping) = matching_host_mapping(&self.cfg.host_mappings, &current) else {
                 return HostLookup::None { name: current };
             };
             match &mapping.action {
@@ -1078,10 +1162,10 @@ impl DnsResolver {
                         addresses,
                     };
                 }
-                HostMappingAction::PlainServers(servers) => {
-                    return HostLookup::PlainServers {
+                HostMappingAction::Resolvers(resolvers) => {
+                    return HostLookup::Resolvers {
                         name: current,
-                        servers,
+                        resolvers,
                     };
                 }
                 HostMappingAction::Alias(alias) => current.clone_from(alias),
@@ -1098,25 +1182,31 @@ impl DnsResolver {
     async fn relay_message(&self, query: &[u8], host: &str) -> Result<Vec<u8>> {
         let mut last_error = None;
 
-        let mapped_servers = match self.host_lookup(host) {
-            HostLookup::PlainServers { servers, .. } => Some(servers),
+        match self.host_lookup(host) {
+            HostLookup::Resolvers { resolvers, .. } => {
+                match self.relay_host_resolvers(resolvers, query).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) => last_error = Some(error.context("domain DNS servers failed")),
+                }
+            }
             HostLookup::Invalid => bail!("invalid [Host] mapping for `{host}`"),
             HostLookup::None { .. } if self.cfg.host_mappings.is_empty() => {
-                domain_servers_for(&self.cfg.domain_servers, host).map(Vec::as_slice)
+                if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, host) {
+                    match race_first_response(
+                        servers
+                            .iter()
+                            .map(|server| udp_exchange_message(*server, query)),
+                    )
+                    .await
+                    {
+                        Ok(response) => return Ok(response),
+                        Err(error) => {
+                            last_error = Some(error.context("domain DNS servers failed"));
+                        }
+                    }
+                }
             }
-            HostLookup::None { .. } | HostLookup::Addresses { .. } => None,
-        };
-        if let Some(servers) = mapped_servers {
-            match race_first_response(
-                servers
-                    .iter()
-                    .map(|server| udp_exchange_message(*server, query)),
-            )
-            .await
-            {
-                Ok(response) => return Ok(response),
-                Err(error) => last_error = Some(error.context("domain DNS servers failed")),
-            }
+            HostLookup::None { .. } | HostLookup::Addresses { .. } => {}
         }
 
         if self.encrypted_dns_enabled() {
@@ -1165,6 +1255,33 @@ impl DnsResolver {
         )
         .await
         .context("system DNS servers failed")
+    }
+
+    async fn relay_host_resolvers(
+        &self,
+        resolvers: &[HostResolverEndpoint],
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        race_first_response(resolvers.iter().map(|resolver| async move {
+            match resolver {
+                HostResolverEndpoint::Plain(server) => udp_exchange_message(*server, query).await,
+                HostResolverEndpoint::Encrypted(upstream) => {
+                    self.exchange_relay_message(upstream, query).await
+                }
+                HostResolverEndpoint::System if self.cfg.fake_ip_enabled => {
+                    race_first_response(
+                        system_dns_servers()?
+                            .into_iter()
+                            .map(|server| udp_exchange_message(server, query)),
+                    )
+                    .await
+                }
+                HostResolverEndpoint::System | HostResolverEndpoint::ForceSystem => {
+                    system_resolver_message(query).await
+                }
+            }
+        }))
+        .await
     }
 
     fn pre_matching_policy(&self, host: &str) -> Option<String> {
@@ -1463,7 +1580,7 @@ impl DnsResolver {
         let host = match &host_lookup {
             HostLookup::None { name }
             | HostLookup::Addresses { name, .. }
-            | HostLookup::PlainServers { name, .. } => name.clone(),
+            | HostLookup::Resolvers { name, .. } => name.clone(),
             HostLookup::Invalid => {
                 let mut steps = Vec::new();
                 record_dns_step(
@@ -1658,7 +1775,7 @@ impl DnsResolver {
         let lookup_name = match &lookup {
             HostLookup::None { name }
             | HostLookup::Addresses { name, .. }
-            | HostLookup::PlainServers { name, .. } => name.as_str(),
+            | HostLookup::Resolvers { name, .. } => name.as_str(),
             HostLookup::Invalid => {
                 return Arc::new(UpstreamOutcome {
                     ips: Vec::new(),
@@ -1785,12 +1902,9 @@ impl DnsResolver {
         // Per-domain DNS from the first matching [Host] item. Legacy
         // programmatic configs without ordered mappings retain suffix lookup.
         let started = Instant::now();
-        let mapped_servers = if apply_host_mapping {
+        let mapped_resolvers = if apply_host_mapping {
             match self.host_lookup(host) {
-                HostLookup::PlainServers { servers, .. } => Some(servers),
-                HostLookup::None { .. } if self.cfg.host_mappings.is_empty() => {
-                    domain_servers_for(&self.cfg.domain_servers, host).map(Vec::as_slice)
-                }
+                HostLookup::Resolvers { resolvers, .. } => Some(resolvers),
                 HostLookup::None { .. } | HostLookup::Addresses { .. } | HostLookup::Invalid => {
                     None
                 }
@@ -1798,7 +1912,30 @@ impl DnsResolver {
         } else {
             None
         };
-        if let Some(servers) = mapped_servers {
+        let legacy_servers = (apply_host_mapping && self.cfg.host_mappings.is_empty())
+            .then(|| domain_servers_for(&self.cfg.domain_servers, host))
+            .flatten();
+        if let Some(resolvers) = mapped_resolvers {
+            let (found, failed) = self.query_host_resolvers(resolvers, host).await;
+            if let Some(found) = found {
+                ips = found.ips;
+                ttl = found.ttl;
+                source = "domain-server";
+            }
+            record_dns_step(
+                &mut steps,
+                true,
+                "domain-server",
+                if !ips.is_empty() {
+                    "success"
+                } else if failed {
+                    "failed"
+                } else {
+                    "miss"
+                },
+                started,
+            );
+        } else if let Some(servers) = legacy_servers {
             let (found, failed) = race_first_nonempty(
                 servers
                     .iter()
@@ -1947,6 +2084,38 @@ impl DnsResolver {
         })
     }
 
+    async fn query_host_resolvers(
+        &self,
+        resolvers: &[HostResolverEndpoint],
+        host: &str,
+    ) -> (Option<AddressAnswer>, bool) {
+        race_first_nonempty(resolvers.iter().map(|resolver| async move {
+            match resolver {
+                HostResolverEndpoint::Plain(server) => {
+                    query_udp(*server, host, self.cfg.ipv6).await
+                }
+                HostResolverEndpoint::Encrypted(upstream) => {
+                    self.query_encrypted(upstream, host).await
+                }
+                HostResolverEndpoint::System if self.cfg.fake_ip_enabled => {
+                    let servers = system_dns_servers()?;
+                    race_first_nonempty(
+                        servers
+                            .into_iter()
+                            .map(|server| query_udp(server, host, self.cfg.ipv6)),
+                    )
+                    .await
+                    .0
+                    .context("system DNS servers returned no addresses")
+                }
+                HostResolverEndpoint::System | HostResolverEndpoint::ForceSystem => {
+                    query_system_addresses(host, self.cfg.ipv6).await
+                }
+            }
+        }))
+        .await
+    }
+
     async fn query_encrypted(&self, up: &EncryptedUpstream, name: &str) -> Result<AddressAnswer> {
         let q = build_query(name, 1)?;
         if !self.cfg.ipv6 {
@@ -1980,6 +2149,7 @@ impl DnsResolver {
                 self.tcp_exchange_direct(host, *port, query).await
             }
             EncryptedUpstream::Doh { url } => {
+                let safe_url = redact_dns_endpoint(url);
                 let resp = self
                     .http
                     .post(url)
@@ -1988,7 +2158,7 @@ impl DnsResolver {
                     .body(query.to_vec())
                     .send()
                     .await
-                    .with_context(|| format!("DoH POST {url}"))?;
+                    .with_context(|| format!("DoH POST {safe_url}"))?;
                 if !resp.status().is_success() {
                     bail!("DoH status {}", resp.status());
                 }
@@ -4230,6 +4400,106 @@ async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Addr
     merge_address_answers(v4?, v6?)
 }
 
+async fn query_system_addresses(name: &str, want_v6: bool) -> Result<AddressAnswer> {
+    let addresses = tokio::time::timeout(QUERY_TIMEOUT, tokio::net::lookup_host((name, 0)))
+        .await
+        .with_context(|| format!("system DNS lookup for {name} timed out"))?
+        .with_context(|| format!("system DNS lookup for {name}"))?;
+    let mut ips = Vec::new();
+    for address in addresses {
+        let ip = address.ip();
+        if (want_v6 || ip.is_ipv4()) && !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    Ok(AddressAnswer { ips, ttl: None })
+}
+
+async fn system_resolver_message(query: &[u8]) -> Result<Vec<u8>> {
+    let query = query.to_vec();
+    tokio::time::timeout(
+        QUERY_TIMEOUT,
+        tokio::task::spawn_blocking(move || system_resolver_message_blocking(&query)),
+    )
+    .await
+    .context("system resolver query timed out")?
+    .context("system resolver task failed")?
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn system_resolver_message_blocking(query: &[u8]) -> Result<Vec<u8>> {
+    use std::ffi::{CString, c_int};
+
+    let question = parse_dns_question(query)?;
+    let name = CString::new(question.name).context("DNS name contains a NUL byte")?;
+    let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
+    // SAFETY: pointers remain valid for the duration of the synchronous call,
+    // and the output buffer length is passed exactly as allocated.
+    let length = unsafe {
+        platform_res_query(
+            name.as_ptr(),
+            i32::from(question.qclass),
+            i32::from(question.qtype),
+            response.as_mut_ptr(),
+            c_int::try_from(response.len()).expect("DNS message limit fits c_int"),
+        )
+    };
+    if length < 0 {
+        bail!("system resolver query failed");
+    }
+    response.truncate(usize::try_from(length).context("invalid system DNS response length")?);
+    if response.len() < 2 {
+        bail!("system DNS response is too short");
+    }
+    response[0..2].copy_from_slice(&query[0..2]);
+    validate_dns_response_for_relay(query, &response, false)?;
+    Ok(response)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[link(name = "resolv")]
+unsafe extern "C" {
+    #[link_name = "__res_query"]
+    fn platform_res_query(
+        name: *const std::ffi::c_char,
+        class: std::ffi::c_int,
+        record_type: std::ffi::c_int,
+        answer: *mut std::ffi::c_uchar,
+        answer_length: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[link(name = "resolv")]
+unsafe extern "C" {
+    #[link_name = "res_query"]
+    fn platform_res_query(
+        name: *const std::ffi::c_char,
+        class: std::ffi::c_int,
+        record_type: std::ffi::c_int,
+        answer: *mut std::ffi::c_uchar,
+        answer_length: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "resolv")]
+unsafe extern "C" {
+    #[link_name = "res_9_query"]
+    fn platform_res_query(
+        name: *const std::ffi::c_char,
+        class: std::ffi::c_int,
+        record_type: std::ffi::c_int,
+        answer: *mut std::ffi::c_uchar,
+        answer_length: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn system_resolver_message_blocking(_query: &[u8]) -> Result<Vec<u8>> {
+    bail!("system resolver wire queries are unsupported on this platform")
+}
+
 async fn udp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<AddressAnswer> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let sock = UdpSocket::bind("0.0.0.0:0").await?;
@@ -4912,6 +5182,175 @@ mod tests {
             cfg.domain_servers["corp.internal"][0].ip(),
             "10.0.0.53".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn advanced_host_resolvers_are_parsed_atomically() {
+        let profile = parse_str(
+            "[Host]\n\
+             plain.test = server:192.0.2.53, [2001:db8::53]:5353\n\
+             encrypted.test = server:tcp://dns.example.test:5353, https://dns.example.test/dns-query, h3://dns.example.test/dns-query, tls://[2001:db8::53]:8853, quic://dns.example.test:8853\n\
+             system.test = server:system, syslib, force-syslib\n\
+             invalid.test = server:https://dns.example.test/dns-query#fragment\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let config = DnsConfig::from_profile(&profile, false, true, None);
+
+        assert!(matches!(
+            config.host_mappings[0].action,
+            HostMappingAction::Resolvers(ref endpoints)
+                if endpoints == &[
+                    HostResolverEndpoint::Plain("192.0.2.53:53".parse().unwrap()),
+                    HostResolverEndpoint::Plain("[2001:db8::53]:5353".parse().unwrap()),
+                ]
+        ));
+        assert!(matches!(
+            config.host_mappings[1].action,
+            HostMappingAction::Resolvers(ref endpoints)
+                if endpoints.len() == 5
+                    && matches!(endpoints[0], HostResolverEndpoint::Encrypted(EncryptedUpstream::Tcp { ref host, port: 5353 }) if host == "dns.example.test")
+                    && matches!(endpoints[1], HostResolverEndpoint::Encrypted(EncryptedUpstream::Doh { .. }))
+                    && matches!(endpoints[2], HostResolverEndpoint::Encrypted(EncryptedUpstream::Doh3 { .. }))
+                    && matches!(endpoints[3], HostResolverEndpoint::Encrypted(EncryptedUpstream::Dot { addr, ref sni }) if addr == "[2001:db8::53]:8853".parse().unwrap() && sni == "2001:db8::53")
+                    && matches!(endpoints[4], HostResolverEndpoint::Encrypted(EncryptedUpstream::Doq { .. }))
+        ));
+        assert!(matches!(
+            config.host_mappings[2].action,
+            HostMappingAction::Resolvers(ref endpoints)
+                if endpoints == &[
+                    HostResolverEndpoint::System,
+                    HostResolverEndpoint::System,
+                    HostResolverEndpoint::ForceSystem,
+                ]
+        ));
+        assert!(matches!(
+            config.host_mappings[3].action,
+            HostMappingAction::Invalid
+        ));
+    }
+
+    #[test]
+    fn resolver_suffix_matching_prefers_the_longest_item() {
+        let profile = parse_str(
+            "[Host]\n\
+             example.test = server:192.0.2.1\n\
+             child.example.test = server:192.0.2.2\n\
+             *.wild.test = server:192.0.2.3\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let config = DnsConfig::from_profile(&profile, false, false, None);
+        let endpoint = |host| match matching_host_mapping(&config.host_mappings, host) {
+            Some(HostMapping {
+                action: HostMappingAction::Resolvers(endpoints),
+                ..
+            }) => endpoints[0].clone(),
+            _ => panic!("missing resolver mapping for {host}"),
+        };
+
+        assert_eq!(
+            endpoint("deep.child.example.test"),
+            HostResolverEndpoint::Plain("192.0.2.2:53".parse().unwrap())
+        );
+        assert_eq!(
+            endpoint("other.example.test"),
+            HostResolverEndpoint::Plain("192.0.2.1:53".parse().unwrap())
+        );
+        assert_eq!(
+            endpoint("one.wild.test"),
+            HostResolverEndpoint::Plain("192.0.2.3:53".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn explicit_wildcard_keeps_declaration_order_over_suffix_fallback() {
+        let profile = parse_str(
+            "[Host]\n\
+             *.example.test = server:192.0.2.10\n\
+             child.example.test = server:192.0.2.11\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let config = DnsConfig::from_profile(&profile, false, false, None);
+        let mapping = matching_host_mapping(&config.host_mappings, "child.example.test").unwrap();
+        assert_eq!(mapping.pattern, "*.example.test");
+    }
+
+    #[tokio::test]
+    async fn multiple_host_resolvers_race_for_the_first_address_answer() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_address = silent.local_addr().unwrap();
+        let working = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let working_address = working.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (length, peer) = working.recv_from(&mut query).await.unwrap();
+            let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 23));
+            working.send_to(&response, peer).await.unwrap();
+        });
+        let profile = parse_str(
+            &format!("[Host]\nrace.test = server:{silent_address}, {working_address}\n"),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
+
+        assert_eq!(
+            resolver.resolve("race.test").await,
+            vec!["203.0.113.23".parse::<IpAddr>().unwrap()]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_doh_resolver_reuses_the_encrypted_exchange_path() {
+        let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let doh_address = doh.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = doh.accept().await.unwrap();
+            let query = read_http_request(&mut stream).await;
+            assert_eq!(parse_dns_question(&query).unwrap().name, "mapped.test");
+            let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 24));
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(&response).await.unwrap();
+        });
+        let profile = parse_str(
+            &format!("[Host]\nmapped.test = server:http://{doh_address}/dns-query\n"),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
+
+        assert_eq!(
+            resolver.resolve("mapped.test").await,
+            vec!["203.0.113.24".parse::<IpAddr>().unwrap()]
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]
