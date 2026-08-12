@@ -49,7 +49,7 @@ readonly cases=(
     "masque|masque|interop-masque|interop_masque|masque_connect_udp_interoperates_with_quic_go|tcp,udp,restart"
     "trojan|trojan|interop-trojan|interop_trojan|trojan_tls_udp_websocket_auth_and_certificate_interoperate|tcp,udp,long-connection,restart"
     "vmess|vmess|interop-vmess|interop_vmess|vmess_tcp_websocket_and_udp_interoperate|tcp,udp,long-connection,restart"
-    "hysteria2|hysteria2|interop-hysteria2|interop_hysteria2|hysteria2_quic_tcp_udp_and_salamander_interoperate|tcp,udp,long-connection,restart,hopping"
+    "hysteria2|hysteria2|interop-hysteria2|interop_hysteria2|hysteria2_quic_endurance|tcp,udp,restart,netem"
     "tuic-v4|tuic|interop-tuic|interop_tuic|tuic_v4_token_tcp_and_udp_interoperate|tcp,udp,long-connection,restart,hopping"
     "tuic-v5|tuic|interop-tuic|interop_tuic|tuic_v5_quic_tcp_and_udp_interoperate|tcp,udp,long-connection,restart,hopping"
     "anytls|anytls|interop-anytls|interop_anytls|anytls_mux_uot_endurance|tcp,udp,mux,slow-consumer,restart"

@@ -127,6 +127,7 @@ impl SpikeProcess {
                 "run",
                 "--file",
                 profile.to_str().unwrap(),
+                "--no-profile-watch",
                 "--listen",
                 "127.0.0.1",
                 "--http-port",
@@ -390,6 +391,115 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     network.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn hysteria2_quic_endurance() {
+    let network = DockerNetwork::start("hysteria2-endurance", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = |name: &str| root.join("testdata/interop").join(name);
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "hysteria2-endurance-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            fixture("nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let udp_echo = DockerService::start(
+        DockerServiceSpec::new(
+            "hysteria2-endurance-udp",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .network_alias(HOST_ECHO_NAME)
+        .command([
+            "socat",
+            "UDP4-RECVFROM:7777,fork,reuseaddr",
+            "EXEC:/bin/cat",
+        ]),
+    )
+    .unwrap();
+    let udp_address = udp_echo
+        .network_address(&network, interop::IpFamily::Ipv4)
+        .unwrap();
+    let mut service =
+        start_hysteria_service(&network, "hysteria2-endurance-server", false, &fixture);
+    service
+        .wait_for_udp(HYSTERIA_PORT, Duration::from_secs(30))
+        .unwrap();
+    let mut server_port = service
+        .host_port(PublishedPort::udp(HYSTERIA_PORT))
+        .unwrap();
+    let mut process = SpikeProcess::start(server_port, Variant::Plain).await;
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let mut restarts = 0usize;
+
+    for iteration in 0..iterations {
+        let mut operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let http_port = process.http_port;
+            operations.spawn(async move {
+                assert_tcp_round_trip(
+                    http_port,
+                    &format!("Hysteria2 endurance TCP {iteration}/{operation}"),
+                )
+                .await;
+            });
+            let socks_port = process.socks_port;
+            operations.spawn(async move {
+                assert_udp_round_trip_to(
+                    socks_port,
+                    udp_address,
+                    7777,
+                    &format!("Hysteria2 endurance UDP {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            restart_service(&service);
+            service.refresh_host_ports().unwrap();
+            service
+                .wait_for_udp(HYSTERIA_PORT, Duration::from_secs(30))
+                .unwrap();
+            server_port = service
+                .host_port(PublishedPort::udp(HYSTERIA_PORT))
+                .unwrap();
+            process = SpikeProcess::start(server_port, Variant::Plain).await;
+            assert_tcp_round_trip(process.http_port, "Hysteria2 restart recovery").await;
+            assert_udp_round_trip_to(
+                process.socks_port,
+                udp_address,
+                7777,
+                "Hysteria2 UDP restart recovery",
+            )
+            .await;
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+
+    drop(process);
+    let service_log = std::fs::read_to_string(service.stop().unwrap()).unwrap();
+    assert!(service_log.contains("tobyxdd/hysteria:v2.11.0@sha256:"));
+    let udp_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(udp_log.contains("nicolaka/netshoot:v0.14@sha256:"));
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(origin_log.matches("GET / HTTP/1.1").count() >= iterations * concurrency);
+    network.stop().unwrap();
+}
+
 fn restart_service(service: &DockerService) {
     let output = Command::new("docker")
         .args(["restart", service.container_id()])
@@ -641,6 +751,16 @@ async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
     udp.round_trip(echo_port, case).await;
 }
 
+async fn assert_udp_round_trip_to(
+    spike_port: u16,
+    echo_address: std::net::IpAddr,
+    echo_port: u16,
+    case: &str,
+) {
+    let udp = Socks5UdpAssociation::connect(spike_port, case).await;
+    udp.round_trip_to(echo_address, echo_port, case).await;
+}
+
 struct Socks5UdpAssociation {
     _control: TcpStream,
     client: UdpSocket,
@@ -682,6 +802,38 @@ impl Socks5UdpAssociation {
             .await
             .unwrap();
 
+        let mut response = vec![0u8; 65_535];
+        let len = tokio::time::timeout(Duration::from_secs(10), self.client.recv(&mut response))
+            .await
+            .unwrap_or_else(|_| panic!("{case}: UDP response timed out"))
+            .unwrap();
+        response.truncate(len);
+        assert_eq!(
+            socks5_udp_payload(&response),
+            payload,
+            "{case}: UDP payload"
+        );
+    }
+
+    async fn round_trip_to(&self, echo_address: std::net::IpAddr, echo_port: u16, case: &str) {
+        let payload = format!("spike-udp-{case}").into_bytes();
+        let mut packet = vec![0x00, 0x00, 0x00];
+        match echo_address {
+            std::net::IpAddr::V4(address) => {
+                packet.push(0x01);
+                packet.extend_from_slice(&address.octets());
+            }
+            std::net::IpAddr::V6(address) => {
+                packet.push(0x04);
+                packet.extend_from_slice(&address.octets());
+            }
+        }
+        packet.extend_from_slice(&echo_port.to_be_bytes());
+        packet.extend_from_slice(&payload);
+        self.client
+            .send_to(&packet, (Ipv4Addr::LOCALHOST, self.relay_port))
+            .await
+            .unwrap();
         let mut response = vec![0u8; 65_535];
         let len = tokio::time::timeout(Duration::from_secs(10), self.client.recv(&mut response))
             .await
