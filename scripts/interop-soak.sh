@@ -52,7 +52,7 @@ readonly cases=(
     "hysteria2|hysteria2|interop-hysteria2|interop_hysteria2|hysteria2_quic_tcp_udp_and_salamander_interoperate|tcp,udp,long-connection,restart,hopping"
     "tuic-v4|tuic|interop-tuic|interop_tuic|tuic_v4_token_tcp_and_udp_interoperate|tcp,udp,long-connection,restart,hopping"
     "tuic-v5|tuic|interop-tuic|interop_tuic|tuic_v5_quic_tcp_and_udp_interoperate|tcp,udp,long-connection,restart,hopping"
-    "anytls|anytls|interop-anytls|interop_anytls|anytls_tls_reuse_tcp_and_udp_interoperate|tcp,udp,long-connection,restart"
+    "anytls|anytls|interop-anytls|interop_anytls|anytls_mux_uot_endurance|tcp,udp,mux,slow-consumer,restart"
     "dns-udp|dns|interop-dns|interop_dns|dns_over_udp_reference_server_interoperates|udp"
     "dns-tcp|dns|interop-dns|interop_dns|dns_over_tcp_reference_server_interoperates|tcp,long-connection"
     "doh|dns|interop-dns|interop_dns|doh_reference_server_interoperates|tcp"

@@ -66,6 +66,7 @@ impl SpikeProcess {
                 "run",
                 "--file",
                 profile.to_str().unwrap(),
+                "--no-profile-watch",
                 "--listen",
                 "127.0.0.1",
                 "--http-port",
@@ -342,6 +343,124 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
     network.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn anytls_mux_uot_endurance() {
+    let network = DockerNetwork::start("anytls-endurance", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "anytls-endurance-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let udp_echo = DockerService::start(
+        DockerServiceSpec::new(
+            "anytls-endurance-udp-echo",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .network_alias(UDP_ECHO_HOST)
+        .command([
+            "socat",
+            "UDP4-RECVFROM:7777,fork,reuseaddr",
+            "EXEC:/bin/cat",
+        ]),
+    )
+    .unwrap();
+    let mut anytls = start_anytls_service(&network, "anytls-endurance-server");
+    anytls
+        .wait_for_tcp(ANYTLS_PORT, Duration::from_secs(20))
+        .unwrap();
+    let mut server_port = anytls.host_port(PublishedPort::tcp(ANYTLS_PORT)).unwrap();
+    let mut process = SpikeProcess::start_with_reuse(server_port, "true").await;
+    let udp_address = udp_echo
+        .network_address(&network, interop::IpFamily::Ipv4)
+        .unwrap();
+    let iterations = interop::soak_iterations();
+    let restart_every = interop::soak_restart_every();
+    let concurrency = interop::soak_concurrency();
+    let mut completed = 0usize;
+
+    for iteration in 0..iterations {
+        let slow_tunnel = open_tcp_tunnel(
+            process.http_port,
+            &format!("slow AnyTLS consumer iteration {iteration}"),
+        )
+        .await;
+        let mut operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let http_port = process.http_port;
+            operations.spawn(async move {
+                assert_tcp_round_trip(
+                    http_port,
+                    &format!("AnyTLS endurance TCP {iteration}/{operation}"),
+                )
+                .await;
+            });
+            let socks_port = process.socks_port;
+            operations.spawn(async move {
+                assert_udp_round_trip_to(
+                    socks_port,
+                    udp_address,
+                    7777,
+                    &format!("AnyTLS endurance UoT {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+        drop(slow_tunnel);
+        assert_tcp_round_trip(
+            process.http_port,
+            &format!("AnyTLS after slow consumer {iteration}"),
+        )
+        .await;
+        completed += concurrency * 2 + 1;
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            restart_service(&anytls);
+            anytls.refresh_host_ports().unwrap();
+            anytls
+                .wait_for_tcp(ANYTLS_PORT, Duration::from_secs(20))
+                .unwrap();
+            server_port = anytls.host_port(PublishedPort::tcp(ANYTLS_PORT)).unwrap();
+            process = SpikeProcess::start_with_reuse(server_port, "true").await;
+            assert_tcp_round_trip(process.http_port, "AnyTLS recovered after restart").await;
+            assert_udp_round_trip_to(
+                process.socks_port,
+                udp_address,
+                7777,
+                "AnyTLS UoT recovered after restart",
+            )
+            .await;
+            completed += 2;
+        }
+    }
+
+    assert!(completed >= iterations * (concurrency * 2 + 1));
+    drop(process);
+    let anytls_log = std::fs::read_to_string(anytls.stop().unwrap()).unwrap();
+    assert!(anytls_log.contains("domizhang/anytls:0.0.13@sha256:"));
+    let udp_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(udp_log.contains("nicolaka/netshoot:v0.14@sha256:"));
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(
+        origin_log.matches("GET / HTTP/1.1").count() >= iterations * (concurrency + 1),
+        "{origin_log}"
+    );
+    network.stop().unwrap();
+}
+
 fn start_anytls_service(network: &DockerNetwork, name: &str) -> DockerService {
     DockerService::start(
         DockerServiceSpec::new(name, interop::reference_image("anytls").unwrap())
@@ -353,6 +472,19 @@ fn start_anytls_service(network: &DockerNetwork, name: &str) -> DockerService {
             .environment("LISTEN_ADDR", format!("0.0.0.0:{ANYTLS_PORT}")),
     )
     .unwrap()
+}
+
+fn restart_service(service: &DockerService) {
+    let output = Command::new("docker")
+        .args(["restart", service.container_id()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "docker restart failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn reserve_tcp_port() -> u16 {
@@ -566,6 +698,21 @@ async fn assert_proxy_failure_to(spike_port: u16, target: &str, case: &str) {
 }
 
 async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
+    assert_udp_round_trip_to(
+        spike_port,
+        std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+        echo_port,
+        case,
+    )
+    .await;
+}
+
+async fn assert_udp_round_trip_to(
+    spike_port: u16,
+    echo_address: std::net::IpAddr,
+    echo_port: u16,
+    case: &str,
+) {
     let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
@@ -582,8 +729,17 @@ async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
     let relay_port = read_socks5_reply_port(&mut control, case).await;
 
     let payload = format!("spike-anytls-udp-{case}").into_bytes();
-    let mut packet = vec![0x00, 0x00, 0x00, 0x03, UDP_ECHO_HOST.len() as u8];
-    packet.extend_from_slice(UDP_ECHO_HOST.as_bytes());
+    let mut packet = vec![0x00, 0x00, 0x00];
+    match echo_address {
+        std::net::IpAddr::V4(address) => {
+            packet.push(0x01);
+            packet.extend_from_slice(&address.octets());
+        }
+        std::net::IpAddr::V6(address) => {
+            packet.push(0x04);
+            packet.extend_from_slice(&address.octets());
+        }
+    }
     packet.extend_from_slice(&echo_port.to_be_bytes());
     packet.extend_from_slice(&payload);
     client
