@@ -298,6 +298,44 @@ pub enum UdpPolicyNotSupportedBehaviour {
     Reject,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GlobalBlockQuicMode {
+    #[default]
+    PerPolicy,
+    AllProxy,
+    All,
+    AlwaysAllow,
+}
+
+impl GlobalBlockQuicMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "per-policy" => Some(Self::PerPolicy),
+            "all-proxy" => Some(Self::AllProxy),
+            "all" => Some(Self::All),
+            "always-allow" => Some(Self::AlwaysAllow),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn blocks(self, leaf: &crate::runtime::policy::LeafPolicy) -> bool {
+        use crate::runtime::outbound::{BlockQuicMode, Outbound};
+        match self {
+            Self::All => true,
+            Self::AlwaysAllow => false,
+            Self::AllProxy if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)) => {
+                true
+            }
+            Self::AllProxy => false,
+            Self::PerPolicy => match leaf.block_quic {
+                BlockQuicMode::On => true,
+                BlockQuicMode::Off => false,
+                BlockQuicMode::Auto => !leaf.outbound.quic_forwarding_suitable(),
+            },
+        }
+    }
+}
+
 impl UdpPolicyNotSupportedBehaviour {
     fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -369,8 +407,7 @@ pub struct GeneralSettings {
     pub always_raw_tcp_keywords: Vec<String>,
     /// Force HTTP engine for matching hosts (host list).
     pub force_http_engine_hosts: HostList,
-    // --- Parsed for future data-plane work; see docs/notes/018-general-decisions.md ---
-    pub block_quic: Option<String>,
+    pub block_quic: GlobalBlockQuicMode,
     /// Fallback when a resolved proxy leaf cannot carry UDP.
     pub udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour,
     pub proxy_test_udp: Option<String>,
@@ -425,7 +462,7 @@ impl Default for GeneralSettings {
             always_raw_tcp_hosts: HostList::default(),
             always_raw_tcp_keywords: Vec::new(),
             force_http_engine_hosts: HostList::default(),
-            block_quic: None,
+            block_quic: GlobalBlockQuicMode::default(),
             udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour::default(),
             proxy_test_udp: None,
             geoip_maxmind_url: None,
@@ -456,6 +493,14 @@ impl GeneralSettings {
 }
 
 impl GeneralSettings {
+    pub(crate) fn blocks_transparent_udp(
+        &self,
+        protocol: &str,
+        leaf: &crate::runtime::policy::LeafPolicy,
+    ) -> bool {
+        protocol.eq_ignore_ascii_case("QUIC") && self.block_quic.blocks(leaf)
+    }
+
     pub fn from_profile(profile: &Profile) -> Self {
         let mut s = Self::default();
         let Some(section) = profile.first_section("General") else {
@@ -582,7 +627,11 @@ impl GeneralSettings {
                     s.force_http_engine_hosts = HostList::parse(v);
                 }
                 "block-quic" => {
-                    s.block_quic = Some(v.to_string());
+                    if let Some(mode) = GlobalBlockQuicMode::parse(v) {
+                        s.block_quic = mode;
+                    } else {
+                        warn!(value = %v, "unknown block-quic mode; using per-policy");
+                    }
                 }
                 "udp-policy-not-supported-behaviour" => {
                     if let Some(behaviour) = UdpPolicyNotSupportedBehaviour::parse(v) {
@@ -699,9 +748,6 @@ impl GeneralSettings {
             );
         }
         let mut deferred = Vec::new();
-        if self.block_quic.is_some() {
-            deferred.push("block-quic");
-        }
         if self.proxy_test_udp.is_some() {
             deferred.push("proxy-test-udp");
         }
@@ -850,6 +896,8 @@ pub(crate) fn parse_duration_secs(v: &str) -> Option<Duration> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::outbound::{BlockQuicMode, Outbound};
+    use crate::runtime::policy::LeafPolicy;
 
     #[test]
     fn loglevel_from_profile() {
@@ -990,6 +1038,62 @@ mod tests {
         assert_eq!(
             GeneralSettings::from_profile(&direct_profile).udp_policy_not_supported_behaviour,
             UdpPolicyNotSupportedBehaviour::Direct
+        );
+    }
+
+    #[test]
+    fn quic_blocking_obeys_global_and_policy_modes() {
+        let mut direct = LeafPolicy::from(Outbound::Direct);
+        let mut proxy = LeafPolicy::from(Outbound::Http {
+            server: "proxy.example.test".into(),
+            port: 8080,
+            username: None,
+            password: None,
+            tls: false,
+            sni: None,
+            skip_cert_verify: false,
+            server_cert_fingerprint_sha256: None,
+            alpn: Vec::new(),
+            client_identity: None,
+            server_cert_verify_name: None,
+            always_use_connect: false,
+            headers: None,
+        });
+
+        assert!(!GlobalBlockQuicMode::PerPolicy.blocks(&direct));
+        assert!(GlobalBlockQuicMode::PerPolicy.blocks(&proxy));
+        assert!(GlobalBlockQuicMode::AllProxy.blocks(&proxy));
+        assert!(!GlobalBlockQuicMode::AllProxy.blocks(&direct));
+        assert!(GlobalBlockQuicMode::All.blocks(&direct));
+        assert!(!GlobalBlockQuicMode::AlwaysAllow.blocks(&proxy));
+
+        let settings = GeneralSettings {
+            block_quic: GlobalBlockQuicMode::All,
+            ..GeneralSettings::default()
+        };
+        assert!(settings.blocks_transparent_udp("QUIC", &direct));
+        assert!(!settings.blocks_transparent_udp("UDP", &direct));
+        assert!(!settings.blocks_transparent_udp("STUN", &direct));
+
+        proxy.block_quic = BlockQuicMode::Off;
+        assert!(!GlobalBlockQuicMode::PerPolicy.blocks(&proxy));
+        direct.block_quic = BlockQuicMode::On;
+        assert!(GlobalBlockQuicMode::PerPolicy.blocks(&direct));
+    }
+
+    #[test]
+    fn global_quic_mode_parser_is_case_insensitive() {
+        let profile = parse_str(
+            "[General]\nblock-quic = AlL-PrOxY\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            GeneralSettings::from_profile(&profile).block_quic,
+            GlobalBlockQuicMode::AllProxy
         );
     }
 

@@ -448,6 +448,17 @@ async fn handle_datagram(
         .await?;
         return Ok(());
     }
+    if snapshot
+        .general
+        .blocks_transparent_udp(protocol, &resolved.leaf)
+    {
+        tracing::debug!(
+            policy = %route.policy,
+            leaf = %resolved.leaf_name,
+            "blocked transparent QUIC datagram"
+        );
+        return Ok(());
+    }
     let wire_host = proxy_target_host(&host, proxy_target, &resolved.leaf.outbound);
     let leaf_generation = snapshot
         .engine

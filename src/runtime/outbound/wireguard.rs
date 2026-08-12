@@ -6,6 +6,7 @@
 
 use crate::profile::{Entry, Profile};
 use crate::runtime::dns::DnsResolver;
+use crate::runtime::outbound::EcnMode;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::{PolicyDatagram, UdpSessionPacket};
 use anyhow::{Context, Result, bail};
@@ -888,6 +889,55 @@ fn own_tunn_result(result: TunnResult<'_>) -> OwnedTunnResult {
     }
 }
 
+/// Apply the userspace tunnel's ECN policy to an emitted IP packet.
+///
+/// The embedded smoltcp stack currently does not negotiate TCP ECN, so its
+/// locally generated packets are normally Not-ECT. This still matters for raw
+/// UDP packets and for future stack support: `auto`/`off` clear only the two
+/// ECN bits while preserving DSCP, and explicit `on` preserves the markings.
+fn normalize_layer3_ecn(mut packet: bytes::Bytes, mode: EcnMode) -> bytes::Bytes {
+    if mode.enables_layer3() || packet.is_empty() {
+        return packet;
+    }
+
+    let has_ecn = match packet[0] >> 4 {
+        4 => packet.get(1).is_some_and(|tos| tos & 0b11 != 0),
+        6 => packet.get(1).is_some_and(|class| class & 0b0011_0000 != 0),
+        _ => false,
+    };
+    if !has_ecn {
+        return packet;
+    }
+
+    let mut owned = packet.to_vec();
+    match owned[0] >> 4 {
+        4 if owned.len() >= 20 => {
+            let old_tos = owned[1];
+            let new_tos = old_tos & !0b11;
+            if old_tos != new_tos {
+                owned[1] = new_tos;
+                // Changing the TOS byte changes the IPv4 header checksum by
+                // exactly the same one's-complement delta.
+                let old_word = u16::from_be_bytes([owned[0], old_tos]);
+                let new_word = u16::from_be_bytes([owned[0], new_tos]);
+                let checksum = u16::from_be_bytes([owned[10], owned[11]]);
+                let sum = u32::from(!checksum) + u32::from(!old_word) + u32::from(new_word);
+                let folded = (sum & 0xffff) + (sum >> 16);
+                let folded = (folded & 0xffff) + (folded >> 16);
+                owned[10..12].copy_from_slice(&(!(folded as u16)).to_be_bytes());
+            }
+        }
+        6 if owned.len() >= 40 => {
+            // IPv6 traffic class spans the low nibble of byte 0 and the high
+            // nibble of byte 1. Its two ECN bits are bits 5 and 4 of byte 1.
+            owned[1] &= 0b1100_1111;
+        }
+        _ => return packet,
+    }
+    packet = bytes::Bytes::from(owned);
+    packet
+}
+
 async fn send_peer_packet(
     peer: usize,
     mut packet: Vec<u8>,
@@ -913,6 +963,7 @@ async fn run_wireguard_driver(
     peer_transports: Vec<mpsc::Sender<Vec<u8>>>,
     mut peer_events: mpsc::Receiver<PeerEvent>,
     healthy: Arc<AtomicBool>,
+    ecn: EcnMode,
 ) {
     let mut timer = tokio::time::interval(TIMER_INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -923,6 +974,7 @@ async fn run_wireguard_driver(
                     let Some(packet) = packet else {
                         return Ok(());
                     };
+                    let packet = normalize_layer3_ecn(packet, ecn);
                     let destination = Tunn::dst_address(&packet)
                         .context("WireGuard netstack emitted a malformed IP packet")?;
                     let peer = config.peer_for(destination).with_context(|| {
@@ -969,6 +1021,10 @@ async fn run_wireguard_driver(
                                     }
                                     OwnedTunnResult::Tunnel(packet, source) => {
                                         if peers[peer].config.allows(source) {
+                                            let packet = normalize_layer3_ecn(
+                                                bytes::Bytes::from(packet),
+                                                ecn,
+                                            );
                                             pipe.tx.send_async(&packet).await;
                                         } else {
                                             tracing::warn!(peer, %source, "dropping WireGuard packet outside peer allowed-ips");
@@ -1046,6 +1102,7 @@ impl WireGuardSession {
     async fn start(
         config: Arc<WireGuardConfig>,
         transports: Vec<PeerTransport>,
+        ecn: EcnMode,
     ) -> Result<Arc<Self>> {
         if transports.len() != config.peers.len() {
             bail!(
@@ -1138,6 +1195,7 @@ impl WireGuardSession {
             peer_senders,
             peer_events,
             Arc::clone(&healthy),
+            ecn,
         ));
         Ok(Arc::new(Self {
             config,
@@ -1294,6 +1352,7 @@ impl AsyncWrite for OwnedWireGuardStream {
 struct PoolKey {
     scope: String,
     identity_digest: [u8; 32],
+    ecn: EcnMode,
 }
 
 static SESSION_POOL: OnceLock<Mutex<HashMap<PoolKey, Arc<WireGuardSession>>>> = OnceLock::new();
@@ -1343,6 +1402,7 @@ fn store_session(key: PoolKey, session: Arc<WireGuardSession>) {
 pub(crate) async fn session_reused<F, Fut>(
     scope: String,
     config: Arc<WireGuardConfig>,
+    ecn: EcnMode,
     make_transports: F,
 ) -> Result<Arc<WireGuardSession>>
 where
@@ -1352,6 +1412,7 @@ where
     let key = PoolKey {
         scope,
         identity_digest: config.identity_digest,
+        ecn,
     };
     if let Some(session) = cached_session(&key) {
         return Ok(session);
@@ -1362,7 +1423,7 @@ where
         return Ok(session);
     }
     let transports = make_transports().await?;
-    let session = WireGuardSession::start(config, transports).await?;
+    let session = WireGuardSession::start(config, transports, ecn).await?;
     store_session(key, Arc::clone(&session));
     Ok(session)
 }
@@ -1927,5 +1988,47 @@ mod tests {
             vec!["203.0.113.9".parse::<IpAddr>().unwrap()]
         );
         assert!(parsed.truncated);
+    }
+
+    #[test]
+    fn layer3_ecn_clear_preserves_dscp_and_ipv4_checksum() {
+        let mut packet = vec![0_u8; 20];
+        packet[0] = 0x45;
+        packet[1] = 0xbb; // DSCP 0x2e + CE
+        packet[2..4].copy_from_slice(&20_u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        packet[16..20].copy_from_slice(&[198, 51, 100, 2]);
+        let checksum = ipv4_checksum(&packet);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+
+        let preserved = normalize_layer3_ecn(bytes::Bytes::from(packet.clone()), EcnMode::On);
+        assert_eq!(preserved[1], 0xbb);
+
+        let cleared = normalize_layer3_ecn(bytes::Bytes::from(packet), EcnMode::Auto);
+        assert_eq!(cleared[1], 0xb8);
+        assert_eq!(ipv4_checksum(&cleared), 0);
+    }
+
+    #[test]
+    fn layer3_ecn_clear_preserves_ipv6_dscp() {
+        let mut packet = vec![0_u8; 40];
+        packet[0] = 0x6a;
+        packet[1] = 0xf3; // traffic class 0xaf: DSCP 0x2b + CE
+        let cleared = normalize_layer3_ecn(bytes::Bytes::from(packet), EcnMode::Off);
+        assert_eq!(cleared[0], 0x6a);
+        assert_eq!(cleared[1], 0xc3);
+    }
+
+    fn ipv4_checksum(packet: &[u8]) -> u16 {
+        let mut sum = 0_u32;
+        for chunk in packet[..20].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
     }
 }

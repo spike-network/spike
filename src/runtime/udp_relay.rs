@@ -1768,6 +1768,7 @@ async fn open_leaf_datagram(
         } => bail!("h2-connect UDP relay is disabled for policy `{leaf_name}`"),
         _ => {}
     }
+    let opts = leaf.physical_dial_options(dial_options);
 
     let wireguard_session = if let Outbound::WireGuard(config) = &leaf.outbound {
         let underlying = leaf.underlying.clone();
@@ -1790,6 +1791,7 @@ async fn open_leaf_datagram(
             crate::runtime::outbound::wireguard::session_reused(
                 scope,
                 Arc::clone(&config),
+                opts.ecn,
                 || async {
                     if let Some(underlying) = underlying.as_deref() {
                         let mut transports = Vec::with_capacity(config.peers().len());
@@ -1885,7 +1887,7 @@ async fn open_leaf_datagram(
                 scope,
                 Arc::clone(config),
                 engine.runtime_directories(),
-                dial_options,
+                opts,
                 underlying_dial,
             )
             .await?,
@@ -2139,7 +2141,6 @@ async fn open_leaf_datagram(
     let (tx, rx) = mpsc::channel::<UdpSessionPacket>(256);
     let (reply_tx, reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
     let (done_tx, done) = oneshot::channel();
-    let opts = leaf.physical_dial_options(dial_options);
     let session = PreparedOutboundSession {
         outbound: leaf.outbound,
         shadow_tls: leaf.shadow_tls,

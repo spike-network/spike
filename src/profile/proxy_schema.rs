@@ -72,6 +72,7 @@ pub const COMMON_PROXY_PARAMS: &[&str] = &[
 fn param_enum_values(key: &str) -> Option<&'static [&'static str]> {
     match key.to_ascii_lowercase().as_str() {
         "ip-version" => Some(&["dual", "v4-only", "v6-only", "prefer-v4", "prefer-v6"]),
+        "ecn" => Some(&["auto", "on", "off", "true", "false"]),
         "block-quic" => Some(&["auto", "on", "off"]),
         "obfs" => Some(&["http", "tls"]),
         "encrypt-method" => Some(&[

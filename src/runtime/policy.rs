@@ -123,6 +123,8 @@ pub struct LeafPolicy {
     pub ip_version: crate::runtime::outbound::IpVersion,
     pub tfo: bool,
     pub tos: Option<u8>,
+    pub ecn: crate::runtime::outbound::EcnMode,
+    pub block_quic: crate::runtime::outbound::BlockQuicMode,
     /// Optional ShadowTLS v2/v3 camouflage layer around this TCP policy.
     pub shadow_tls: Option<ShadowTlsConfig>,
     /// Dial the proxy server via this policy name first (Surge `underlying-proxy`).
@@ -141,6 +143,8 @@ impl From<Outbound> for LeafPolicy {
             ip_version: crate::runtime::outbound::IpVersion::Dual,
             tfo: false,
             tos: None,
+            ecn: crate::runtime::outbound::EcnMode::Auto,
+            block_quic: crate::runtime::outbound::BlockQuicMode::Auto,
             shadow_tls: None,
             underlying: None,
             test_url: None,
@@ -157,6 +161,7 @@ impl LeafPolicy {
         base.with_interface(self.interface)
             .with_ip_version(self.ip_version)
             .with_tcp_settings(self.tfo, self.tos)
+            .with_ecn(self.ecn)
     }
 }
 
@@ -1066,6 +1071,14 @@ fn leaf_from_proxy_body_with_keystore(
     let tos = param_str(&p, "tos")
         .map(|value| parse_tos(&value))
         .transpose()?;
+    let ecn = param_str(&p, "ecn")
+        .map(|value| crate::runtime::outbound::EcnMode::parse(&value))
+        .transpose()?
+        .unwrap_or_default();
+    let block_quic = param_str(&p, "block-quic")
+        .map(|value| crate::runtime::outbound::BlockQuicMode::parse(&value))
+        .transpose()?
+        .unwrap_or_default();
     let outbound = outbound_from_parsed(&p, keystore, profile)?;
     if interface.is_some() && matches!(outbound, Outbound::WireGuard(_) | Outbound::Tailscale(_)) {
         bail!(
@@ -1091,6 +1104,8 @@ fn leaf_from_proxy_body_with_keystore(
         ip_version,
         tfo,
         tos,
+        ecn,
+        block_quic,
         shadow_tls,
         underlying,
         test_url,

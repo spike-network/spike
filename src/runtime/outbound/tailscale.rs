@@ -348,6 +348,7 @@ struct PoolKey {
     runtime_dir: PathBuf,
     tailscaled: OsString,
     tailscale: OsString,
+    ecn: super::EcnMode,
 }
 
 #[derive(Clone, Debug)]
@@ -603,6 +604,12 @@ impl TailscaleSession {
         underlying_dial: Option<UnderlyingDial>,
     ) -> Result<Arc<Self>> {
         let timeout = dial_options.timeout;
+        if dial_options.ecn.enables_layer3() {
+            warn!(
+                section = %config.section_name,
+                "Tailscale userspace daemon does not expose ECN controls; falling back to disabled ECN"
+            );
+        }
         let identity = hex_prefix(&config.identity_digest, 32);
         let state_directory = directories.state_dir.join("tailscale").join(identity);
         ensure_private_directory(&state_directory)?;
@@ -891,6 +898,7 @@ pub(crate) async fn session_reused(
         runtime_dir: directories.runtime_dir.clone(),
         tailscaled: binaries.tailscaled.clone(),
         tailscale: binaries.tailscale.clone(),
+        ecn: dial_options.ecn,
     };
     if let Some(session) = cached_session(&key) {
         return Ok(session);
@@ -939,6 +947,7 @@ pub(crate) async fn dial_reused(
         runtime_dir: directories.runtime_dir.clone(),
         tailscaled: binaries.tailscaled,
         tailscale: binaries.tailscale,
+        ecn: dial_options.ecn,
     };
     let session = session_reused(
         scope.clone(),

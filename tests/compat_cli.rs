@@ -43,16 +43,9 @@ fn strict_compat_fails_on_unsupported_capabilities() {
 }
 
 #[test]
-fn strict_compat_fails_on_parse_only_capabilities() {
+fn strict_compat_allows_active_general_keys_with_invalid_runtime_values() {
     let output = check("bad-general-value.conf", &["--compat-strict"]);
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert!(
-        stderr(&output).contains(
-            "compat error: General key `block-quic`: known schema key is accepted but not consumed"
-        ),
-        "{}",
-        stderr(&output)
-    );
+    assert!(output.status.success(), "{}", stderr(&output));
 }
 
 #[test]

@@ -164,6 +164,8 @@ impl PendingFlow {
 
 /// Result of the background route-resolution/dial for one flow.
 enum EstablishOutcome {
+    /// The resolved policy deliberately drops QUIC for this flow.
+    Blocked,
     /// The leaf is still current: bump the route policy key, host, and TTL.
     Refresh { policy_key: String, host: String },
     /// Same transport identity: only the route metadata moved.
@@ -547,6 +549,17 @@ async fn establish_session(
             )
             .await?
     };
+    if snapshot
+        .general
+        .blocks_transparent_udp(protocol, &resolved.leaf)
+    {
+        tracing::debug!(
+            policy = %route.policy,
+            leaf = %resolved.leaf_name,
+            "blocked transparent QUIC datagram"
+        );
+        return Ok(EstablishOutcome::Blocked);
+    }
     let leaf_generation = snapshot
         .engine
         .policy_generation(&resolved.leaf_name)
@@ -630,6 +643,7 @@ fn apply_establish_outcome(
         }
     };
     match outcome {
+        EstablishOutcome::Blocked => return,
         EstablishOutcome::Refresh { policy_key, host } => {
             let Some(session) = sessions.get_mut(&flow) else {
                 return;

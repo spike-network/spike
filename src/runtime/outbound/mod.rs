@@ -72,6 +72,57 @@ pub enum IpVersion {
     PreferV6,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum EcnMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl EcnMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" | "true" | "yes" | "1" => Ok(Self::On),
+            "off" | "false" | "no" | "0" => Ok(Self::Off),
+            value => bail!("invalid ecn `{value}`; expected auto, on, or off"),
+        }
+    }
+
+    /// ECN is enabled by default for QUIC transports. Quinn validates peer
+    /// feedback and disables marking automatically when the path mangles it.
+    pub(crate) fn enables_quic(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Userspace layer-3 transports retain their conservative default: ECN
+    /// must be requested explicitly because their embedded TCP stacks do not
+    /// all negotiate or merge ECN markings yet.
+    pub(crate) fn enables_layer3(self) -> bool {
+        self == Self::On
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BlockQuicMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl BlockQuicMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" | "true" | "yes" | "1" => Ok(Self::On),
+            "off" | "false" | "no" | "0" => Ok(Self::Off),
+            value => bail!("invalid block-quic `{value}`; expected auto, on, or off"),
+        }
+    }
+}
+
 impl IpVersion {
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -195,6 +246,7 @@ pub struct DialOptions {
     pub tfo: bool,
     /// Optional IPv4 TOS / IPv6 traffic-class byte.
     pub tos: Option<u8>,
+    pub ecn: EcnMode,
 }
 
 impl Default for DialOptions {
@@ -207,6 +259,7 @@ impl Default for DialOptions {
             ip_version: IpVersion::Dual,
             tfo: false,
             tos: None,
+            ecn: EcnMode::Auto,
         }
     }
 }
@@ -225,6 +278,11 @@ impl DialOptions {
     pub fn with_tcp_settings(mut self, tfo: bool, tos: Option<u8>) -> Self {
         self.tfo = tfo;
         self.tos = tos;
+        self
+    }
+
+    pub fn with_ecn(mut self, ecn: EcnMode) -> Self {
+        self.ecn = ecn;
         self
     }
 
@@ -519,6 +577,82 @@ pub(crate) fn bind_udp_socket_std(ipv6: bool, opts: DialOptions) -> Result<std::
 pub(crate) fn bind_udp_socket(ipv6: bool, opts: DialOptions) -> Result<UdpSocket> {
     UdpSocket::from_std(bind_udp_socket_std(ipv6, opts)?)
         .context("register UDP socket with async runtime")
+}
+
+pub(crate) struct EcnUdpSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    mode: EcnMode,
+}
+
+impl EcnUdpSocket {
+    pub(crate) fn wrap(
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+        mode: EcnMode,
+    ) -> Arc<dyn quinn::AsyncUdpSocket> {
+        if !mode.enables_quic() {
+            Arc::new(Self { inner, mode })
+        } else {
+            inner
+        }
+    }
+}
+
+impl std::fmt::Debug for EcnUdpSocket {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EcnUdpSocket")
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+impl quinn::AsyncUdpSocket for EcnUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+        self.inner.try_send(&quinn::udp::Transmit {
+            destination: transmit.destination,
+            ecn: None,
+            contents: transmit.contents,
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        })
+    }
+
+    fn poll_recv(
+        &self,
+        context: &mut std::task::Context<'_>,
+        buffers: &mut [std::io::IoSliceMut<'_>],
+        metadata: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.inner.poll_recv(context, buffers, metadata) {
+            std::task::Poll::Ready(Ok(count)) => {
+                for item in &mut metadata[..count] {
+                    item.ecn = None;
+                }
+                std::task::Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
 }
 
 fn bind_socket_interface(
@@ -1155,6 +1289,25 @@ impl Outbound {
 
     pub fn is_reject(&self) -> bool {
         matches!(self, Outbound::Reject(_))
+    }
+
+    /// Whether forwarding QUIC datagrams is a native capability of this leaf.
+    /// `block-quic=auto` uses this instead of treating every proxy as
+    /// unsuitable, which would also disable QUIC-native policies themselves.
+    pub(crate) fn quic_forwarding_suitable(&self) -> bool {
+        matches!(
+            self,
+            Self::Direct
+                | Self::Hysteria2 { .. }
+                | Self::Tuic { .. }
+                | Self::H2Connect {
+                    udp_relay: true,
+                    ..
+                }
+                | Self::Masque { .. }
+                | Self::WireGuard(_)
+                | Self::Tailscale(_)
+        )
     }
 
     /// Whether this outbound can carry UDP when selected as a leaf.

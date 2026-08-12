@@ -70,6 +70,7 @@ struct Hy2SessionKey {
     ipv6: bool,
     ip_version: crate::runtime::outbound::IpVersion,
     interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    ecn: crate::runtime::outbound::EcnMode,
     policy_transport: bool,
 }
 
@@ -138,6 +139,7 @@ async fn dial_hysteria2_inner(
         ipv6: dial_opts.ipv6,
         ip_version: dial_opts.ip_version,
         interface: dial_opts.interface,
+        ecn: dial_opts.ecn,
         policy_transport: datagram.is_some(),
     };
     let cache = session_cache();
@@ -526,6 +528,7 @@ fn make_endpoint(
                 .context("wrap udp socket")?
         }
     };
+    let inner = crate::runtime::outbound::EcnUdpSocket::wrap(inner, dial_opts.ecn);
     let inner = PortHoppingUdp::wrap(inner, peer, hopping);
 
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(gpsk) = gecko {

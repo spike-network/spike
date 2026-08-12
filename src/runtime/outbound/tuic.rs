@@ -64,6 +64,7 @@ struct TuicSessionKey {
     ipv6: bool,
     ip_version: crate::runtime::outbound::IpVersion,
     interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    ecn: crate::runtime::outbound::EcnMode,
     policy_transport: bool,
 }
 
@@ -126,6 +127,7 @@ async fn dial_tuic_inner(
         ipv6: dial_opts.ipv6,
         ip_version: dial_opts.ip_version,
         interface: dial_opts.interface,
+        ecn: dial_opts.ecn,
         policy_transport: datagram.is_some(),
     };
     let cache = session_cache();
@@ -415,6 +417,7 @@ fn make_endpoint(
                 .context("wrap TUIC UDP socket")?
         }
     };
+    let socket = crate::runtime::outbound::EcnUdpSocket::wrap(socket, dial_opts.ecn);
     let socket = PortHoppingUdp::wrap(socket, peer, hopping);
     let mut endpoint_config = quinn::EndpointConfig::default();
     if policy_transport {

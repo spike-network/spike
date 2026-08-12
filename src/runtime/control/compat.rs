@@ -168,7 +168,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
         CapabilityStatus::Active,
     ),
     registered("udp-priority", CapabilityStatus::ParseOnly),
-    registered("block-quic", CapabilityStatus::ParseOnly),
+    registered("block-quic", CapabilityStatus::Active),
     registered("icmp-forwarding", CapabilityStatus::ParseOnly),
     registered("proxy-restricted-to-lan", CapabilityStatus::Active),
     registered("gateway-restricted-to-lan", CapabilityStatus::Active),
@@ -287,8 +287,8 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("hybrid", CapabilityStatus::ParseOnly),
     registered("tfo", CapabilityStatus::Active),
     registered("tos", CapabilityStatus::Active),
-    registered("ecn", CapabilityStatus::ParseOnly),
-    registered("block-quic", CapabilityStatus::ParseOnly),
+    registered("ecn", CapabilityStatus::Partial),
+    registered("block-quic", CapabilityStatus::Active),
     registered("test-url", CapabilityStatus::Active),
     registered("test-timeout", CapabilityStatus::Active),
     registered("test-udp", CapabilityStatus::ParseOnly),
@@ -1057,8 +1057,11 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "uses REJECT (the safe default) or DIRECT when SOCKS5, TUN, TPROXY, DNS follow-outbound, or a recursive datagram chain resolves to a policy without UDP relay",
         ),
-        "block-quic"
-        | "proxy-test-udp"
+        "block-quic" => classified(
+            CapabilityStatus::Active,
+            "drops classified QUIC datagrams on transparent TUN and TPROXY paths according to the global and resolved leaf policy modes",
+        ),
+        "proxy-test-udp"
         | "replica"
         | "http-api-tls"
         | "ipv6-vif"
@@ -1296,7 +1299,34 @@ fn proxy_parameter_classification(
             CapabilityStatus::Active,
             "sets the IPv4 TOS or IPv6 traffic-class byte on physical TCP sockets",
         ),
-        "no-error-alert" | "hybrid" | "ecn" | "block-quic" | "test-udp" => classified(
+        "ecn"
+            if matches!(
+                proxy_type,
+                "hysteria2" | "tuic" | "tuic-v5" | "masque" | "trust-tunnel"
+            ) =>
+        {
+            classified(
+                CapabilityStatus::Active,
+                "enables Quinn ECN validation with automatic path fallback, or removes ECN metadata when disabled",
+            )
+        }
+        "ecn" if proxy_type == "wireguard" => classified(
+            CapabilityStatus::Partial,
+            "preserves or clears tunneled IP ECN markings; the embedded TCP stack does not yet negotiate TCP ECN",
+        ),
+        "ecn" if proxy_type == "tailscale" => classified(
+            CapabilityStatus::Partial,
+            "the isolated userspace daemon keeps ECN disabled; an explicit enable request emits a fallback diagnostic",
+        ),
+        "ecn" => classified(
+            CapabilityStatus::Unsupported,
+            "ECN has no effect on this non-QUIC, non-layer-3 proxy transport",
+        ),
+        "block-quic" => classified(
+            CapabilityStatus::Active,
+            "controls classified QUIC datagrams after this policy is resolved on transparent UDP paths",
+        ),
+        "no-error-alert" | "hybrid" | "test-udp" => classified(
             CapabilityStatus::ParseOnly,
             "parameter is accepted by the proxy schema but not consumed by the runtime",
         ),
@@ -2283,14 +2313,24 @@ enabled = true
         .unwrap();
         let findings = capability_registry(&profile);
 
-        for parameter in ["ecn", "block-quic", "test-udp"] {
-            assert_finding_status(
-                &findings,
-                CapabilityCategory::ProxyParameter,
-                parameter,
-                CapabilityStatus::ParseOnly,
-            );
-        }
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "block-quic",
+            CapabilityStatus::Active,
+        );
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "ecn",
+            CapabilityStatus::Unsupported,
+        );
+        assert_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "test-udp",
+            CapabilityStatus::ParseOnly,
+        );
         assert_finding_status(
             &findings,
             CapabilityCategory::ProxyParameter,

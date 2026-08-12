@@ -76,6 +76,7 @@ struct H3SessionKey {
     ipv6: bool,
     ip_version: crate::runtime::outbound::IpVersion,
     interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    ecn: crate::runtime::outbound::EcnMode,
     policy_transport: bool,
 }
 
@@ -195,6 +196,7 @@ async fn open_stream_inner(
         ipv6: opts.ipv6,
         ip_version: opts.ip_version,
         interface: opts.interface,
+        ecn: opts.ecn,
         policy_transport,
     };
     let (_, pool) = session_cache()
@@ -253,6 +255,7 @@ async fn open_connect_udp_inner(
         ipv6: opts.ipv6,
         ip_version: opts.ip_version,
         interface: opts.interface,
+        ecn: opts.ecn,
         policy_transport,
     };
     let (_, pool) = session_cache()
@@ -763,6 +766,7 @@ fn make_endpoint(
                 .context("wrap HTTP/3 UDP socket")?
         }
     };
+    let socket = crate::runtime::outbound::EcnUdpSocket::wrap(socket, opts.ecn);
     let socket =
         crate::runtime::outbound::port_hopping::PortHoppingUdp::wrap(socket, peer, hopping);
     let mut endpoint_config = quinn::EndpointConfig::default();

@@ -2474,6 +2474,7 @@ impl PolicyEngine {
             let session = crate::runtime::outbound::wireguard::session_reused(
                 scope,
                 Arc::clone(&config),
+                leaf_dial_opts.ecn,
                 || async {
                     if let Some(underlying) = underlying.as_deref() {
                         let mut transports = Vec::with_capacity(config.peers().len());

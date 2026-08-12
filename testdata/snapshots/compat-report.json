@@ -4,9 +4,9 @@
   "parsed": true,
   "summary": {
     "total": 26,
-    "active": 9,
+    "active": 10,
     "partial": 8,
-    "parse_only": 6,
+    "parse_only": 5,
     "unsupported": 3
   },
   "capabilities": [
@@ -72,8 +72,8 @@
     {
       "category": "general-key",
       "name": "block-quic",
-      "status": "parse-only",
-      "reason": "known schema key is accepted but not consumed by the runtime",
+      "status": "active",
+      "reason": "drops classified QUIC datagrams on transparent TUN and TPROXY paths according to the global and resolved leaf policy modes",
       "source": "<string>",
       "line": 6
     },
