@@ -39,6 +39,7 @@ const MAX_MTU: u16 = 1420;
 const MAX_POOLED_SESSIONS: usize = 64;
 const INITIALIZATION_ALLOWANCE: Duration = Duration::from_secs(10);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const EXIT_NODE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POLICY_PROXY_HEADER_LIMIT: usize = 16 * 1024;
 
 pub(crate) type UnderlyingDial = Arc<
@@ -578,7 +579,7 @@ impl Drop for TailscaleSessionLease {
 
 pub(crate) struct TailscaleSession {
     socks_address: SocketAddr,
-    child: Mutex<Child>,
+    child: Mutex<Option<Child>>,
     runtime_socket: RuntimeSocket,
     activity: Arc<SessionActivity>,
     _policy_proxy: Option<PolicyHttpProxy>,
@@ -662,6 +663,10 @@ impl TailscaleSession {
         if config.derp_only || policy_proxy.is_some() {
             command.env("TS_DEBUG_ALWAYS_USE_DERP", "1");
         }
+        #[cfg(feature = "interop-tailscale")]
+        if std::env::var_os("SPIKE_INTEROP_TAILSCALE_INSECURE_DERP").is_some() {
+            command.env("TS_DEBUG_USE_DERP_HTTP", "1");
+        }
         if let Some(proxy) = policy_proxy.as_ref() {
             let value = format!("http://{}", proxy.address);
             command
@@ -691,7 +696,8 @@ impl TailscaleSession {
         if let Err(error) =
             configure_daemon(binaries, config, socket_path, &state_directory, timeout).await
         {
-            let _ = child.start_kill();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             warn!(
                 section = %config.section_name,
                 error = %format!("{error:#}"),
@@ -711,7 +717,7 @@ impl TailscaleSession {
         );
         let session = Arc::new(Self {
             socks_address,
-            child: Mutex::new(child),
+            child: Mutex::new(Some(child)),
             runtime_socket,
             activity: Arc::new(SessionActivity::new()),
             _policy_proxy: policy_proxy,
@@ -724,7 +730,9 @@ impl TailscaleSession {
         let Ok(mut child) = self.child.lock() else {
             return true;
         };
-        !matches!(child.try_wait(), Ok(None))
+        child
+            .as_mut()
+            .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
     }
 
     pub(crate) fn socks_address(&self) -> SocketAddr {
@@ -759,7 +767,9 @@ impl TailscaleSession {
                 let Ok(mut child) = session.child.lock() else {
                     return;
                 };
-                let _ = child.start_kill();
+                if let Some(child) = child.take() {
+                    terminate_child(child);
+                }
                 debug!(
                     idle_seconds = idle_keepalive.as_secs(),
                     "stopped idle Tailscale policy session"
@@ -796,10 +806,27 @@ impl TailscaleSession {
 
 impl Drop for TailscaleSession {
     fn drop(&mut self) {
-        if let Ok(child) = self.child.get_mut() {
-            let _ = child.start_kill();
+        if let Ok(child) = self.child.get_mut()
+            && let Some(child) = child.take()
+        {
+            terminate_child(child);
         }
     }
+}
+
+fn terminate_child(mut child: Child) {
+    let _ = child.start_kill();
+    reap_child(child);
+}
+
+fn reap_child(mut child: Child) {
+    for _ in 0..100 {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    let _ = child.try_wait();
 }
 
 struct OwnedTailscaleStream {
@@ -1104,27 +1131,38 @@ async fn configure_automatic_exit_node(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<()> {
-    let output = tokio::time::timeout(
-        timeout,
-        Command::new(&binaries.tailscale)
-            .arg(format!("--socket={}", socket_path.display()))
-            .arg("status")
-            .arg("--json")
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .output(),
-    )
-    .await
-    .context("Tailscale exit-node status query timed out")?
-    .context("query Tailscale status for exit-node=auto")?;
-    ensure!(
-        output.status.success(),
-        "Tailscale status failed while selecting exit-node=auto with {}",
-        output.status
-    );
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("parse Tailscale status JSON")?;
-    let selected = automatic_exit_node(&value)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let selected = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "Tailscale exit-node=auto did not discover exactly one online exit node before timeout"
+        );
+        let output = tokio::time::timeout(
+            remaining,
+            Command::new(&binaries.tailscale)
+                .arg(format!("--socket={}", socket_path.display()))
+                .arg("status")
+                .arg("--json")
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .context("Tailscale exit-node status query timed out")?
+        .context("query Tailscale status for exit-node=auto")?;
+        ensure!(
+            output.status.success(),
+            "Tailscale status failed while selecting exit-node=auto with {}",
+            output.status
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).context("parse Tailscale status JSON")?;
+        match automatic_exit_node(&value) {
+            Ok(selected) => break selected,
+            Err(_) => tokio::time::sleep(EXIT_NODE_POLL_INTERVAL.min(remaining)).await,
+        }
+    };
     let output = tokio::time::timeout(
         timeout,
         Command::new(&binaries.tailscale)

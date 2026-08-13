@@ -453,10 +453,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         }),
     );
 
-    {
+    let provider_refresh_task = {
         let plane_refresh = Arc::clone(&plane);
-        tokio::spawn(control::run_provider_refresh_scheduler(plane_refresh));
-    }
+        tokio::spawn(control::run_provider_refresh_scheduler(plane_refresh))
+    };
 
     // Control API
     let mut control_tasks = JoinSet::new();
@@ -510,7 +510,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     );
 
     // SIGHUP → reload (Unix)
-    {
+    let signal_reload_task = {
         let plane_hup = Arc::clone(&plane);
         tokio::spawn(async move {
             #[cfg(unix)]
@@ -537,19 +537,21 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 // Windows: no SIGHUP; use POST /reload
                 std::future::pending::<()>().await;
             }
-        });
-    }
+        })
+    };
 
     // Optional file watcher
-    if opts.profile_watch {
+    let profile_watch_task = if opts.profile_watch {
         let plane_w = Arc::clone(&plane);
         let path = opts.profile.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             if let Err(e) = watch_profile(path, plane_w).await {
                 tracing::debug!(error = %e, "profile watcher stopped");
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
     // MTProto (Telegram MTProxy) listen addr from current snapshot.
     let mtproto_listen = state
@@ -783,6 +785,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     while listener_tasks.join_next().await.is_some() {}
     control_tasks.abort_all();
     while control_tasks.join_next().await.is_some() {}
+    provider_refresh_task.abort();
+    signal_reload_task.abort();
+    if let Some(task) = profile_watch_task {
+        task.abort();
+    }
+    drop(plane);
 
     while let Ok(accepted) = accepted_rx.try_recv() {
         track_connection(
@@ -855,6 +863,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     if let Some(runtime) = tproxy_udp_runtime {
         runtime.shutdown().await?;
     }
+    drop(state);
     route_rollback?;
     tproxy_rollback?;
     Ok(())

@@ -39,7 +39,7 @@ readonly cases=(
     "shadow-tls|shadow-tls|interop-shadow-tls|interop_shadow_tls|shadow_tls_v2_v3_auth_and_tcp_interoperate|tcp,auth"
     "ssh|ssh|interop-ssh|interop_ssh|ssh_channel_endurance|tcp,multi-channel,long-connection,idle,restart,chained"
     "wireguard|wireguard|interop-wireguard|interop_wireguard|wireguard_l3_endurance|tcp,udp,dns,multi-peer,fragmentation,endpoint-refresh,chained"
-    "tailscale|tailscale|interop-tailscale|interop_tailscale|tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate|tcp,udp,restart"
+    "tailscale|tailscale|interop-tailscale|interop_tailscale|tailscale_userspace_endurance|tcp,udp,magic-dns,daemon-restart,identity,derp-only,exit-node,idle,cleanup"
     "external|external|interop-external|interop_external|external_tcp_udp_restart_and_shutdown_interoperate|tcp,udp,restart"
     "snell-v1-v5|snell|interop-snell|interop_snell|snell_v1_v5_endurance|tcp,udp,reuse,restart"
     "snell-v6|snell|interop-snell|interop_snell_v6|snell_v6_endurance|tcp,udp,reuse,restart"
@@ -247,6 +247,27 @@ prepare_trust_tunnel_reference() {
         "${archive}" | sha256sum --check --strict
     tar --extract --gzip --file "${archive}" --directory "${tool_dir}" --strip-components=1
     export SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT="${tool_dir}/trusttunnel_endpoint"
+}
+
+prepare_tailscale_reference() {
+    if [[ -n "${SPIKE_INTEROP_TAILSCALE_DERPER:-}" ]]; then
+        return
+    fi
+    if ! command -v go >/dev/null 2>&1; then
+        printf 'required command is unavailable for Tailscale soak: go\n' >&2
+        exit 2
+    fi
+    local tool_dir="${campaign_dir}/tools/tailscale-v1.98.8"
+    local build_info
+    mkdir -p "${tool_dir}"
+    GOBIN="${tool_dir}" CGO_ENABLED=0 go install tailscale.com/cmd/derper@v1.98.8
+    build_info="$(go version -m "${tool_dir}/derper")"
+    if [[ "${build_info}" != *$'path\ttailscale.com/cmd/derper'* ]] ||
+        [[ "${build_info}" != *$'mod\ttailscale.com\tv1.98.8\th1:moVdqYsmD6FtJFbYBcAU7trKypzMfdeeEyJfu8Lf6xw='* ]]; then
+        printf 'unexpected Tailscale DERP build provenance:\n%s\n' "${build_info}" >&2
+        exit 2
+    fi
+    export SPIKE_INTEROP_TAILSCALE_DERPER="${tool_dir}/derper"
 }
 
 cleanup_case() {
@@ -654,6 +675,9 @@ if selected "masque" "masque"; then
 fi
 if selected "trust-tunnel-h3" "trust-tunnel"; then
     prepare_trust_tunnel_reference
+fi
+if selected "tailscale" "tailscale"; then
+    prepare_tailscale_reference
 fi
 
 running_jobs=()
