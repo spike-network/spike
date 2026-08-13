@@ -75,5 +75,29 @@ fn router_domains(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, ss_tcp, ss_udp, vmess_frames, router_domains);
+fn router_gateway_rules(c: &mut Criterion) {
+    let mut group = c.benchmark_group("router_gateway_rules");
+    for rule_count in [1_000usize, 10_000, 100_000] {
+        let table = router::gateway_table(rule_count);
+        for (name, case) in [
+            ("domain_late_hit", router::GatewayMatchCase::DomainLateHit),
+            ("cidr_late_hit", router::GatewayMatchCase::CidrLateHit),
+            ("miss_to_final", router::GatewayMatchCase::MissToFinal),
+        ] {
+            group.bench_with_input(BenchmarkId::new(name, rule_count), &table, |b, table| {
+                b.iter(|| router::match_gateway(black_box(table), case))
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    ss_tcp,
+    ss_udp,
+    vmess_frames,
+    router_domains,
+    router_gateway_rules
+);
 criterion_main!(benches);

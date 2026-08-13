@@ -51,6 +51,12 @@ jobs:
       - name: Run documentation tests
         run: cargo test --doc
 
+      - name: Guard large-rule routing performance
+        run: >-
+          cargo test --locked --release --features bench-internals
+          --test router_performance -- --ignored --exact
+          router_performance_baseline --nocapture
+
       - name: Check release build
         run: cargo check --release --all-targets --all-features
 
