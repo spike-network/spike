@@ -4806,8 +4806,8 @@ mod tests {
         policy: &str,
         host: &str,
     ) -> CachedUdpRoute {
-        let root_generation = engine.policy_generation(policy).unwrap();
         let resolved = engine.resolve_udp_leaf(policy, host).await.unwrap();
+        let root_generation = engine.policy_generation(policy).unwrap();
         let leaf_generation = engine.policy_generation(&resolved.leaf_name).unwrap();
         let smart_target_host = resolved
             .smart_group
@@ -4912,7 +4912,7 @@ RootGroup = select, mixedcase
     #[tokio::test]
     async fn stable_cached_leaf_does_not_advance_load_balance_cursor() {
         let engine = engine_from_profile(
-            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true, evaluate-before-use=true\n",
+            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true\n",
         );
         let mut route = cached_route_for_test(&engine, "G", "example.com").await;
         assert_eq!(route.leaf_name, "DIRECT");
@@ -5088,7 +5088,7 @@ Top = select, SmartA, SmartB
     #[tokio::test]
     async fn unchanged_transport_reuses_the_precomputed_session_identity() {
         let engine = engine_from_profile(
-            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true, evaluate-before-use=true\n",
+            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true\n",
         );
         let mut route = cached_route_for_test(&engine, "G", "example.com").await;
         assert_eq!(route.leaf_name, "DIRECT");
@@ -5107,7 +5107,7 @@ Top = select, SmartA, SmartB
     #[tokio::test]
     async fn policy_batch_preserves_a_sticky_destination_and_retires_only_changed_identity() {
         let engine = engine_from_profile(
-            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true, evaluate-before-use=true\n",
+            "[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true\n",
         );
         let source = addr(1, 40_000);
         let first = cached_route_for_test(&engine, "G", "host1.test").await;
