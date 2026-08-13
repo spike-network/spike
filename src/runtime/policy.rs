@@ -543,7 +543,7 @@ impl PolicyTable {
     ) -> Result<PolicyPathReport> {
         use crate::runtime::provider::policy_path::{
             apply_external_modifiers, load_policy_path_text_with_policy, name_matches_filter,
-            parse_policy_list, uniquify_name,
+            parse_policy_list, policy_list_is_malformed, uniquify_name,
         };
 
         let mut report = PolicyPathReport::default();
@@ -604,6 +604,12 @@ impl PolicyTable {
             match result {
                 Ok((text, source)) => {
                     let list = parse_policy_list(&text);
+                    if list.is_empty() && policy_list_is_malformed(&text) {
+                        report.errors.push(format!(
+                            "{group_name}: {display_path}: provider returned a malformed policy list"
+                        ));
+                        continue;
+                    }
                     let mut added = 0usize;
                     for ext in list {
                         if !name_matches_filter(&ext.name, gdef.policy_regex_filter.as_deref()) {

@@ -110,6 +110,39 @@ pub fn parse_policy_list(text: &str) -> Vec<ExternalProxy> {
     out
 }
 
+/// Return whether a non-empty provider body contains data that cannot be
+/// interpreted as a policy list. Blank and comment-only lists are valid empty
+/// providers; arbitrary response bodies must not silently become empty lists.
+pub(crate) fn policy_list_is_malformed(text: &str) -> bool {
+    if text.contains("[Proxy]") || text.contains("[proxy]") {
+        let Ok(profile) = parse_str(
+            text,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        ) else {
+            return true;
+        };
+        return profile.sections_named("Proxy").any(|section| {
+            section.entries.iter().any(|entry| {
+                !matches!(
+                    entry,
+                    crate::profile::Entry::Named { .. } | crate::profile::Entry::Comment { .. }
+                )
+            })
+        });
+    }
+
+    text.lines().any(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !is_full_line_comment(trimmed)
+            && !(trimmed.starts_with('[') && trimmed.ends_with(']'))
+            && split_proxy_line(trimmed).is_none()
+    })
+}
+
 /// Split `Name = body` / `Name=body` on the first `=`.
 fn split_proxy_line(line: &str) -> Option<(String, String)> {
     let eq = line.find('=')?;
@@ -281,6 +314,18 @@ FINAL,A
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "A");
         assert_eq!(list[1].name, "B");
+    }
+
+    #[test]
+    fn distinguishes_empty_lists_from_malformed_bodies() {
+        assert!(!policy_list_is_malformed("\n# no nodes\n[Proxy]\n"));
+        assert!(policy_list_is_malformed(
+            "[Proxy]\nunexpected response body\n"
+        ));
+        assert!(!policy_list_is_malformed(
+            "Mock = http, proxy.example.test, 8080\n"
+        ));
+        assert!(policy_list_is_malformed("unexpected response body\n"));
     }
 
     #[test]
