@@ -383,19 +383,25 @@ fn store_session(key: PoolKey, session: Arc<SshSession>) {
     {
         let mut pool = session_pool().lock().unwrap();
         pool.retain(|_, candidate| !candidate.is_closed());
-        if pool.len() >= MAX_POOLED_SESSIONS
-            && let Some(evicted) = pool
+        if !pool.contains_key(&key) && pool.len() >= MAX_POOLED_SESSIONS {
+            let evicted = pool
                 .iter()
                 .find(|(_, candidate)| candidate.active_channels.load(Ordering::Acquire) == 0)
                 .map(|(key, _)| key.clone())
-        {
-            pool.remove(&evicted);
+                .or_else(|| pool.keys().next().cloned());
+            if let Some(evicted) = evicted {
+                pool.remove(&evicted);
+            }
         }
         pool.insert(key.clone(), Arc::clone(&session));
     }
+    let session = Arc::downgrade(&session);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(key.idle_timeout).await;
+            let Some(session) = session.upgrade() else {
+                return;
+            };
             if session.is_closed() || session.is_idle_for(key.idle_timeout) {
                 invalidate_session(&key, &session);
                 return;

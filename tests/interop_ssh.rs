@@ -105,10 +105,13 @@ impl SpikeProcess {
                 "run",
                 "--file",
                 profile.to_str().unwrap(),
+                "--no-profile-watch",
                 "--listen",
                 "127.0.0.1",
                 "--http-port",
                 &http_port.to_string(),
+                "--tcp-idle-timeout",
+                &interop::tcp_idle_timeout_seconds(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -334,6 +337,171 @@ async fn ssh_password_key_pin_reuse_idle_and_underlying_interoperate() {
     network.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn ssh_channel_endurance() {
+    let network = DockerNetwork::start("ssh-endurance", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "ssh-endurance-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let user_key = UserKey::generate();
+    let ssh = DockerService::start(
+        DockerServiceSpec::new(
+            "openssh-endurance-server",
+            interop::reference_image("openssh-server").unwrap(),
+        )
+        .network(&network)
+        .network_alias(SSH_HOST)
+        .publish(PublishedPort::tcp(2222))
+        .environment("USER_NAME", USERNAME)
+        .environment("PASSWORD_ACCESS", "true")
+        .environment("USER_PASSWORD", PASSWORD)
+        .environment("PUBLIC_KEY", &user_key.public_key)
+        .environment("SUDO_ACCESS", "false")
+        .environment("LOG_STDOUT", "true")
+        .mount_read_only(
+            root.join("testdata/interop/openssh-enable-forwarding.sh"),
+            "/custom-cont-init.d/50-enable-forwarding",
+        ),
+    )
+    .unwrap();
+    let ssh_address = ssh.wait_for_tcp(2222, Duration::from_secs(20)).unwrap();
+    let server_fingerprint = read_server_fingerprint(&ssh);
+    let bridge = TcpBridge::start(ssh_address).await;
+    let underlying = DockerService::start(
+        DockerServiceSpec::new(
+            "ssh-endurance-underlying",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(8080))
+        .command(["-L", "http://:8080"]),
+    )
+    .unwrap();
+    underlying
+        .wait_for_tcp(8080, Duration::from_secs(20))
+        .unwrap();
+
+    let idle_seconds = ssh_idle_seconds();
+    let direct_line = ssh_line(
+        "127.0.0.1",
+        bridge.port(),
+        &format!("password={PASSWORD}"),
+        &server_fingerprint,
+        idle_seconds,
+        None,
+    );
+    let direct = SpikeProcess::start(&direct_line, None).await;
+    let chained_line = ssh_line(
+        SSH_HOST,
+        2222,
+        &format!("password={PASSWORD}"),
+        &server_fingerprint,
+        idle_seconds,
+        Some(underlying.host_port(PublishedPort::tcp(8080)).unwrap()),
+    );
+    let chained = SpikeProcess::start(&chained_line, None).await;
+
+    let mut live = open_origin_tunnel(direct.http_port, "SSH endurance live channel").await;
+    tokio::time::sleep(Duration::from_secs(idle_seconds) + Duration::from_millis(500)).await;
+    assert_origin_keepalive_round_trip(&mut live, "SSH live channel after idle timeout").await;
+    assert_eq!(bridge.accepted(), 1, "active SSH session was replaced");
+
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let mut restarts = 0usize;
+    for iteration in 0..iterations {
+        let mut tasks = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let spike_port = if operation % 2 == 0 {
+                direct.http_port
+            } else {
+                chained.http_port
+            };
+            tasks.spawn(async move {
+                assert_tcp_round_trip(
+                    spike_port,
+                    &format!("SSH endurance {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        assert_origin_keepalive_round_trip(
+            &mut live,
+            &format!("SSH live channel after batch {iteration}"),
+        )
+        .await;
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            drop(live);
+            restart_ssh_daemon(&ssh);
+            ssh.wait_for_tcp(2222, Duration::from_secs(20)).unwrap();
+            assert_tcp_round_trip(direct.http_port, "SSH endurance direct restart recovery").await;
+            assert_tcp_round_trip(
+                chained.http_port,
+                "SSH endurance underlying restart recovery",
+            )
+            .await;
+            live = open_origin_tunnel(direct.http_port, "SSH replacement live channel").await;
+            assert_origin_keepalive_round_trip(
+                &mut live,
+                "SSH replacement live channel after restart",
+            )
+            .await;
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+
+    drop(live);
+    let before_idle_replacement = bridge.accepted();
+    tokio::time::sleep(
+        Duration::from_secs(idle_seconds.saturating_mul(2)) + Duration::from_millis(500),
+    )
+    .await;
+    assert_tcp_round_trip(direct.http_port, "SSH endurance idle replacement").await;
+    assert_eq!(
+        bridge.accepted(),
+        before_idle_replacement + 1,
+        "idle SSH session was not replaced exactly once"
+    );
+
+    drop(direct);
+    drop(chained);
+    let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
+    assert!(
+        underlying_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{underlying_log}"
+    );
+    let ssh_log = std::fs::read_to_string(ssh.stop().unwrap()).unwrap();
+    assert!(
+        ssh_log.contains("openssh-server:10.3_p1-r0-ls233@sha256:")
+            && ssh_log.contains("Accepted password"),
+        "{ssh_log}"
+    );
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(
+        origin_log.matches("GET / HTTP/1.1").count() >= 2 + iterations * concurrency + restarts * 3,
+        "{origin_log}"
+    );
+    network.stop().unwrap();
+}
+
 fn ssh_line(
     server: &str,
     port: u16,
@@ -498,6 +666,68 @@ async fn assert_active_channel_survives_idle_timeout(spike_port: u16) {
         "{case}: {}",
         String::from_utf8_lossy(&response)
     );
+}
+
+async fn open_origin_tunnel(spike_port: u16, case: &str) -> TcpStream {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = read_http_head(&mut stream, case).await;
+    assert!(
+        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+        "{case}: {}",
+        String::from_utf8_lossy(&head)
+    );
+    stream
+}
+
+async fn assert_origin_keepalive_round_trip(stream: &mut TcpStream, case: &str) {
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut chunk = [0_u8; 4096];
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "{case}: origin closed before response body");
+            response.extend_from_slice(&chunk[..read]);
+            if response
+                .windows(b"spike-interop\n".len())
+                .any(|window| window == b"spike-interop\n")
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case}: origin response timed out"));
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "{case}: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+fn ssh_idle_seconds() -> u64 {
+    std::env::var("SPIKE_INTEROP_SSH_IDLE_SECONDS")
+        .ok()
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .unwrap_or_else(|| panic!("SPIKE_INTEROP_SSH_IDLE_SECONDS must be positive"))
+        })
+        .unwrap_or(1)
 }
 
 async fn read_http_head(stream: &mut TcpStream, case: &str) -> Vec<u8> {
