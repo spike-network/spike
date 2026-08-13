@@ -296,6 +296,23 @@ fn group_accepts_probe_score(group: &GroupDef, rtt_ms: u64) -> bool {
         .is_none_or(|limit| Duration::from_millis(rtt_ms) < limit)
 }
 
+fn subnet_group_member(group: &GroupDef) -> Option<String> {
+    let network = crate::runtime::network::current();
+    subnet_group_member_for(group, &network)
+}
+
+fn subnet_group_member_for(
+    group: &GroupDef,
+    network: &crate::runtime::network::NetworkSnapshot,
+) -> Option<String> {
+    group
+        .subnet_conditions
+        .iter()
+        .find(|(expression, _)| expression.matches(network))
+        .map(|(_, member)| member.clone())
+        .or_else(|| group.default_member.clone())
+}
+
 fn group_member_is_available(group: &GroupDef, state: &GroupRuntimeState, member: &str) -> bool {
     state
         .health
@@ -1261,7 +1278,8 @@ impl PolicyEngine {
             .filter(|group| {
                 matches!(
                     group.kind,
-                    GroupKind::UrlTest
+                    GroupKind::Subnet
+                        | GroupKind::UrlTest
                         | GroupKind::Fallback
                         | GroupKind::LoadBalance
                         | GroupKind::Smart
@@ -1541,6 +1559,7 @@ impl PolicyEngine {
                 .default_member
                 .clone()
                 .or_else(|| g.members.first().cloned()),
+            GroupKind::Subnet => subnet_group_member(g),
             GroupKind::UrlTest => st
                 .url_test_winner
                 .get(&g.name)
@@ -1780,6 +1799,9 @@ impl PolicyEngine {
                 }
                 first_or_default()
             }
+            GroupKind::Subnet => subnet_group_member(group)
+                .map(|member| (member, "network_condition"))
+                .ok_or_else(|| anyhow::anyhow!("subnet group `{}` has no default", group.name)),
             GroupKind::Fallback => {
                 let selected = group
                     .members
@@ -2534,7 +2556,7 @@ impl PolicyEngine {
                 });
         }
         match group.kind {
-            GroupKind::Select | GroupKind::Other => {
+            GroupKind::Select | GroupKind::Other | GroupKind::Subnet => {
                 let member = self.pick_select_or_heuristic(group).await?;
                 self.dial_http_group_member(
                     &member,
@@ -3035,7 +3057,7 @@ impl PolicyEngine {
                 member
             } else {
                 match group.kind {
-                    GroupKind::Select | GroupKind::Other => {
+                    GroupKind::Select | GroupKind::Other | GroupKind::Subnet => {
                         self.pick_select_or_heuristic(group).await?
                     }
                     GroupKind::Fallback => {
@@ -3663,7 +3685,7 @@ impl PolicyEngine {
         }
 
         match group.kind {
-            GroupKind::Select | GroupKind::Other => {
+            GroupKind::Select | GroupKind::Other | GroupKind::Subnet => {
                 // Selection groups are strict: a failed selected member must not
                 // silently change the configured policy (especially to DIRECT).
                 let member = self
@@ -4305,6 +4327,10 @@ impl PolicyEngine {
             return Ok(sel.clone());
         }
         drop(st);
+        if group.kind == GroupKind::Subnet {
+            return subnet_group_member(group)
+                .with_context(|| format!("subnet group `{}` has no default", group.name));
+        }
         if let Some(d) = &group.default_member {
             return Ok(d.clone());
         }
@@ -5218,7 +5244,10 @@ fn expand_probe_target(
         if !visiting.insert(identity.clone()) {
             return;
         }
-        if matches!(nested.kind, GroupKind::Select | GroupKind::Other) {
+        if matches!(
+            nested.kind,
+            GroupKind::Select | GroupKind::Subnet | GroupKind::Other
+        ) {
             if let Some(member) = current_probe_choice(nested, state) {
                 expand_probe_target(
                     table,
@@ -5385,7 +5414,10 @@ fn collect_nested_groups_into(
     if !seen.insert(key) {
         return;
     }
-    if matches!(group.kind, GroupKind::Select | GroupKind::Other) {
+    if matches!(
+        group.kind,
+        GroupKind::Select | GroupKind::Subnet | GroupKind::Other
+    ) {
         if let Some(member) = current_probe_choice(group, state) {
             collect_nested_groups_into(table, state, &member, out, seen, depth.saturating_add(1));
         }
@@ -5720,6 +5752,7 @@ fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<S
             .default_member
             .clone()
             .or_else(|| group.members.first().cloned()),
+        GroupKind::Subnet => subnet_group_member(group),
         GroupKind::Fallback => group
             .members
             .iter()
@@ -7690,6 +7723,34 @@ Adaptive = smart, A, B, policy-priority="^B$:0.5"
         assert_eq!(order.first().map(String::as_str), Some("B"));
         assert_eq!(order.iter().filter(|member| *member == "B").count(), 1);
         assert_eq!(order.len(), group.members.len());
+    }
+
+    #[test]
+    fn subnet_group_uses_first_matching_condition_then_default() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Wifi = http, wifi.example.test, 8080
+Office = http, office.example.test, 8080
+Fallback = http, fallback.example.test, 8080
+[Proxy Group]
+Network = subnet, default=Fallback, TYPE:WIFI=Wifi, SSID:Office-*=Office
+"#,
+        );
+        let group = engine.table().find_group("Network").unwrap();
+        let wifi = crate::runtime::network::NetworkSnapshot {
+            ssid: Some("Office-WiFi".into()),
+            network_type: Some(crate::runtime::network::NetworkType::Wifi),
+            ..Default::default()
+        };
+        assert_eq!(
+            subnet_group_member_for(group, &wifi).as_deref(),
+            Some("Wifi")
+        );
+        assert_eq!(
+            subnet_group_member_for(group, &Default::default()).as_deref(),
+            Some("Fallback")
+        );
     }
 
     #[test]

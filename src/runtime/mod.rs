@@ -15,6 +15,7 @@ mod group_test_tasks;
 mod inbound;
 mod limits;
 mod listen;
+mod network;
 mod network_change;
 mod outbound;
 mod policy;

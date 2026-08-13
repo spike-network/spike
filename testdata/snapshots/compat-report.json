@@ -251,6 +251,6 @@
     "Counts describe capability uses in this profile, not unique names",
     "GEOIP and IP-ASN require compatible MaxMind databases",
     "Listener addresses still require a process restart to change",
-    "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local IPv4/IPv6 TCP/UDP while forwarded gateway admission remains IPv4-only; MITM is absent"
+    "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; MITM is absent"
   ]
 }

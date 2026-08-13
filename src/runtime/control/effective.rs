@@ -528,6 +528,7 @@ fn effective_groups(
             } else {
                 match group.kind {
                     GroupKind::Select
+                    | GroupKind::Subnet
                     | GroupKind::Other
                     | GroupKind::UrlTest
                     | GroupKind::Fallback
@@ -778,6 +779,7 @@ fn group_kind_name(kind: GroupKind) -> &'static str {
         GroupKind::Fallback => "fallback",
         GroupKind::LoadBalance => "load-balance",
         GroupKind::Smart => "smart",
+        GroupKind::Subnet => "subnet",
         GroupKind::Other => "other",
     }
 }

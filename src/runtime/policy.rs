@@ -4,6 +4,7 @@ use crate::profile::{
     BUILTIN_POLICIES, Entry, Profile, is_builtin_reject_policy, parse_group_body, parse_proxy_body,
 };
 use crate::runtime::general::UdpProbeTarget;
+use crate::runtime::network::NetworkExpression;
 use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::shadow_tls::{ShadowTlsConfig, ShadowTlsVersion};
 use crate::runtime::outbound::ss::SsMethod;
@@ -29,7 +30,8 @@ pub enum GroupKind {
     Fallback,
     LoadBalance,
     Smart,
-    /// subnet / ssid / unknown -- MVP uses default or first member
+    Subnet,
+    /// Unknown group type -- runtime uses default or first member.
     Other,
 }
 
@@ -41,6 +43,7 @@ impl GroupKind {
             Self::Fallback => "fallback",
             Self::LoadBalance => "load-balance",
             Self::Smart => "smart",
+            Self::Subnet => "subnet",
             Self::Other => "other",
         }
     }
@@ -52,7 +55,7 @@ impl GroupKind {
     pub(crate) fn supports_manual_override(self) -> bool {
         matches!(
             self,
-            Self::UrlTest | Self::Fallback | Self::LoadBalance | Self::Smart
+            Self::UrlTest | Self::Fallback | Self::LoadBalance | Self::Smart | Self::Subnet
         )
     }
 }
@@ -91,6 +94,8 @@ pub struct GroupDef {
     pub evaluate_before_use: bool,
     pub persistent: bool,
     pub default_member: Option<String>,
+    /// Ordered network-expression mappings for a subnet/ssid group.
+    pub(crate) subnet_conditions: Vec<(NetworkExpression, String)>,
     /// Underlying policy applied to concrete proxy members selected through this group.
     pub underlying: Option<String>,
     /// External policy list URL or local path.
@@ -867,7 +872,7 @@ pub(super) fn group_def_from_parsed(
         "fallback" => GroupKind::Fallback,
         "load-balance" => GroupKind::LoadBalance,
         "smart" => GroupKind::Smart,
-        "subnet" | "ssid" => GroupKind::Other,
+        "subnet" | "ssid" => GroupKind::Subnet,
         other => {
             tracing::warn!(group = %name, %other, "unknown group type; using Other");
             GroupKind::Other
@@ -875,6 +880,63 @@ pub(super) fn group_def_from_parsed(
     };
 
     let mut members = g.members.clone();
+    let mut subnet_conditions = if kind == GroupKind::Subnet {
+        g.ordered_params
+            .iter()
+            .filter(|(key, _)| {
+                key.contains(':')
+                    || !matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "default" | "hidden" | "icon-url" | "cellular"
+                    )
+            })
+            .map(|(expression, member)| {
+                NetworkExpression::parse(expression)
+                    .map(|expression| (expression, member.clone()))
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| {
+                        format!("proxy group `{name}` has invalid subnet condition `{expression}`")
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    if kind == GroupKind::Subnet
+        && let Some(cellular) = param(&g.params, "cellular")
+    {
+        subnet_conditions.insert(
+            0,
+            (
+                NetworkExpression::Type(crate::runtime::network::NetworkType::Cellular),
+                cellular.to_string(),
+            ),
+        );
+    }
+    if kind == GroupKind::Subnet {
+        for (_, member) in &subnet_conditions {
+            if !members
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(member))
+            {
+                members.push(member.clone());
+            }
+        }
+        if let Some(cellular) = param(&g.params, "cellular")
+            && !members
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(cellular))
+        {
+            members.push(cellular.to_string());
+        }
+        if let Some(default) = param(&g.params, "default")
+            && !members
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(default))
+        {
+            members.push(default.to_string());
+        }
+    }
 
     // include-all-proxies=true
     if param_true(&g.params, "include-all-proxies") {
@@ -954,6 +1016,7 @@ pub(super) fn group_def_from_parsed(
         evaluate_before_use,
         persistent,
         default_member,
+        subnet_conditions,
         underlying,
         policy_path,
         policy_path_update_interval,
@@ -2790,6 +2853,40 @@ FINAL,G
         let g = table.find_group("G").unwrap();
         assert_eq!(g.kind, GroupKind::Select);
         assert_eq!(g.members, vec!["A", "B"]);
+    }
+
+    #[test]
+    fn compile_subnet_group_preserves_condition_order_and_members() {
+        let profile = parse_str(
+            r#"
+[Proxy]
+Wifi = http, wifi.example.test, 8080
+Office = http, office.example.test, 8080
+Fallback = http, fallback.example.test, 8080
+[Proxy Group]
+Network = subnet, default=Fallback, TYPE:WIFI=Wifi, SSID:Office-*=Office
+[Rule]
+FINAL,Network
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        let group = table.find_group("Network").unwrap();
+        assert_eq!(group.kind, GroupKind::Subnet);
+        assert_eq!(group.members, ["Wifi", "Office", "Fallback"]);
+        assert_eq!(group.default_member.as_deref(), Some("Fallback"));
+        assert!(matches!(
+            group.subnet_conditions[0].0,
+            NetworkExpression::Type(crate::runtime::network::NetworkType::Wifi)
+        ));
+        assert!(matches!(
+            &group.subnet_conditions[1].0,
+            NetworkExpression::Ssid(pattern) if pattern == "Office-*"
+        ));
     }
 
     #[test]

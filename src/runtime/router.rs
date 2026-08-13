@@ -12,6 +12,7 @@ use crate::profile::{ParsedRule, parse_rule_line, split_rule_csv};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::geoip::GeoDb;
+use crate::runtime::network::NetworkExpression;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Result, bail};
@@ -20,8 +21,7 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
-use std::sync::{Mutex as StdMutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::{debug, info};
 
 const REMOTE_RULESET_LOAD_CONCURRENCY: usize = 8;
@@ -301,7 +301,7 @@ enum MatchRule {
         policy: String,
     },
     Subnet {
-        expr: SubnetExpr,
+        expr: Option<NetworkExpression>,
         policy: String,
     },
     Script {
@@ -393,7 +393,7 @@ enum MatchCond {
         kind: HostnameType,
     },
     Subnet {
-        expr: SubnetExpr,
+        expr: Option<NetworkExpression>,
     },
     Script {
         name: String,
@@ -546,56 +546,6 @@ impl PortSet {
     }
 }
 
-#[derive(Debug, Clone)]
-enum SubnetExpr {
-    Ssid(String),
-    #[allow(dead_code)] // needs platform Wi-Fi API (Linux: SSID only)
-    Bssid(String),
-    Router(IpNet),
-    TypeWifi,
-    TypeWired,
-    TypeCellular,
-    Cidr(IpNet),
-    /// Bare string — try SSID equality / glob
-    Raw(String),
-}
-
-impl SubnetExpr {
-    fn parse(s: &str) -> Self {
-        let t = s.trim();
-        let upper = t.to_ascii_uppercase();
-        if let Some(rest) = t.strip_prefix("SSID:").or_else(|| t.strip_prefix("ssid:")) {
-            return Self::Ssid(rest.to_string());
-        }
-        if let Some(rest) = t
-            .strip_prefix("BSSID:")
-            .or_else(|| t.strip_prefix("bssid:"))
-        {
-            return Self::Bssid(rest.to_string());
-        }
-        if let Some(rest) = t
-            .strip_prefix("ROUTER:")
-            .or_else(|| t.strip_prefix("router:"))
-            && let Some(n) = IpNet::parse(rest)
-        {
-            return Self::Router(n);
-        }
-        if upper == "TYPE:WIFI" {
-            return Self::TypeWifi;
-        }
-        if upper == "TYPE:WIRED" {
-            return Self::TypeWired;
-        }
-        if upper == "TYPE:CELLULAR" {
-            return Self::TypeCellular;
-        }
-        if let Some(n) = IpNet::parse(t) {
-            return Self::Cidr(n);
-        }
-        Self::Raw(t.to_string())
-    }
-}
-
 // --- compile ---
 
 fn has_flag(flags: &[String], name: &str) -> bool {
@@ -725,7 +675,7 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
             MatchRule::HostnameType { kind, policy }
         }),
         "SUBNET" => MatchRule::Subnet {
-            expr: SubnetExpr::parse(value),
+            expr: NetworkExpression::parse(value).ok(),
             policy,
         },
         "SCRIPT" => MatchRule::Script {
@@ -1035,95 +985,16 @@ fn is_quic_packet(payload: &[u8], destination_port: u16) -> bool {
     }
 }
 
-/// Interfaces and Wi-Fi state change rarely; SUBNET rules run per
-/// connection, so probe results are cached briefly instead of paying a
-/// syscall (and on macOS a spawned process) per rule evaluation.
-const SUBNET_PROBE_TTL: Duration = Duration::from_secs(5);
-
-type SubnetProbeCache<T> = OnceLock<StdMutex<Option<(Instant, T)>>>;
-
-fn cached_subnet_probe<T: Clone>(
-    slot: &'static SubnetProbeCache<T>,
-    probe: impl FnOnce() -> T,
-) -> T {
-    let slot = slot.get_or_init(|| StdMutex::new(None));
-    let mut cached = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((probed_at, value)) = cached.as_ref()
-        && probed_at.elapsed() < SUBNET_PROBE_TTL
-    {
-        return value.clone();
+fn subnet_match(expr: &Option<NetworkExpression>, meta: &RequestMeta) -> bool {
+    let Some(expr) = expr else {
+        return false;
+    };
+    let mut network = crate::runtime::network::current();
+    if let Some(ssid) = meta.network_ssid.as_deref().filter(|ssid| !ssid.is_empty()) {
+        network.ssid = Some(ssid.to_string());
+        network.network_type = Some(crate::runtime::network::NetworkType::Wifi);
     }
-    let value = probe();
-    *cached = Some((Instant::now(), value.clone()));
-    value
-}
-
-fn local_ips() -> Vec<IpAddr> {
-    static CACHE: SubnetProbeCache<Vec<IpAddr>> = OnceLock::new();
-    cached_subnet_probe(&CACHE, || {
-        if_addrs::get_if_addrs()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|i| !i.is_loopback())
-            .map(|i| i.ip())
-            .collect()
-    })
-}
-
-fn current_ssid(meta: &RequestMeta) -> Option<String> {
-    if let Some(ref s) = meta.network_ssid {
-        return Some(s.clone());
-    }
-    if let Ok(s) = std::env::var("SPIKE_SSID")
-        && !s.is_empty()
-    {
-        return Some(s);
-    }
-    // Best-effort macOS
-    #[cfg(target_os = "macos")]
-    {
-        static CACHE: SubnetProbeCache<Option<String>> = OnceLock::new();
-        cached_subnet_probe(&CACHE, || {
-            let out = std::process::Command::new("networksetup")
-                .args(["-getairportnetwork", "en0"])
-                .output()
-                .ok()?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            let ssid = text.split(": ").nth(1)?.trim().to_string();
-            (!ssid.is_empty() && !ssid.contains("not associated")).then_some(ssid)
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    None
-}
-
-fn subnet_match(expr: &SubnetExpr, meta: &RequestMeta) -> bool {
-    match expr {
-        SubnetExpr::Ssid(pat) => {
-            if let Some(ssid) = current_ssid(meta) {
-                glob_match(pat, &ssid)
-            } else {
-                false
-            }
-        }
-        SubnetExpr::Raw(pat) => {
-            let pat = pat.strip_prefix("SSID:").unwrap_or(pat);
-            if let Some(ssid) = current_ssid(meta) {
-                glob_match(pat, &ssid)
-            } else {
-                false
-            }
-        }
-        SubnetExpr::Bssid(_) => false, // needs platform Wi-Fi API
-        SubnetExpr::Router(net) | SubnetExpr::Cidr(net) => {
-            local_ips().iter().any(|ip| net.contains(*ip))
-        }
-        SubnetExpr::TypeWifi => current_ssid(meta).is_some(),
-        SubnetExpr::TypeWired => {
-            current_ssid(meta).is_none() && local_ips().iter().any(|ip| ip.is_ipv4())
-        }
-        SubnetExpr::TypeCellular => false,
-    }
+    expr.matches(&network)
 }
 
 fn script_match(scripts: &HashMap<String, String>, name: &str, meta: &RequestMeta) -> bool {
@@ -4172,5 +4043,28 @@ FINAL,PROXY
             )
             .await;
         assert_eq!(detail.policy, "BLOCKED");
+    }
+
+    #[test]
+    fn subnet_rule_uses_network_expression_semantics() {
+        let router = router(
+            "[Rule]\nSUBNET,SSID:Office-*,Proxy\nSUBNET,ROUTER:not-an-ip,REJECT\nFINAL,DIRECT\n",
+        );
+        assert_eq!(
+            router.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                network_ssid: Some("Office-WiFi".into()),
+                ..Default::default()
+            }),
+            "Proxy"
+        );
+        assert_eq!(
+            router.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                network_ssid: Some("office-WiFi".into()),
+                ..Default::default()
+            }),
+            "DIRECT"
+        );
     }
 }

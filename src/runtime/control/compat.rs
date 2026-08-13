@@ -246,8 +246,8 @@ const GROUP_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("url-test", CapabilityStatus::Partial),
     registered("fallback", CapabilityStatus::Partial),
     registered("load-balance", CapabilityStatus::Partial),
-    registered("subnet", CapabilityStatus::ParseOnly),
-    registered("ssid", CapabilityStatus::ParseOnly),
+    registered("subnet", CapabilityStatus::Active),
+    registered("ssid", CapabilityStatus::Active),
     registered("smart", CapabilityStatus::Partial),
     registered("url", CapabilityStatus::Partial),
 ];
@@ -640,7 +640,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local IPv4/IPv6 TCP/UDP while forwarded gateway admission remains IPv4-only; MITM is absent".into(),
+            "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; MITM is absent".into(),
         ],
     }
 }
@@ -1179,8 +1179,8 @@ fn group_classification(name: &str) -> Classification {
             "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, fixed-schedule sparse probes, and bounded persistent runtime history are implemented",
         ),
         "subnet" | "ssid" => classified(
-            CapabilityStatus::ParseOnly,
-            "advanced group currently degrades to its default or first member",
+            CapabilityStatus::Active,
+            "ordered SSID/BSSID/router/type/carrier matching and temporary manual override are implemented",
         ),
         _ if lookup_group_type(name).is_some() => {
             classified(CapabilityStatus::Unsupported, MISSING_REGISTRY_ENTRY)

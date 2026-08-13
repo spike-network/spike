@@ -92,6 +92,9 @@ pub struct ParsedGroup {
     pub type_name: String,
     pub members: Vec<String>,
     pub params: BTreeMap<String, String>,
+    /// Key/value components in declaration order. Subnet groups use this to
+    /// preserve first-match condition semantics.
+    pub ordered_params: Vec<(String, String)>,
 }
 
 pub fn lookup_group_type(name: &str) -> Option<&'static GroupTypeSchema> {
@@ -108,6 +111,7 @@ pub fn parse_group_body(body: &str) -> Result<ParsedGroup, String> {
     let type_name = parts[0].clone();
     let mut members = Vec::new();
     let mut params = BTreeMap::new();
+    let mut ordered_params = Vec::new();
 
     for part in parts.into_iter().skip(1) {
         if let Some((k, v)) = part.split_once('=') {
@@ -116,7 +120,8 @@ pub fn parse_group_body(body: &str) -> Result<ParsedGroup, String> {
             if key.is_empty() {
                 return Err(format!("empty parameter name in `{part}`"));
             }
-            params.insert(key, val);
+            params.insert(key.clone(), val.clone());
+            ordered_params.push((key, val));
         } else {
             // Member names may be quoted: `"🎞 Media"`
             let m = part.trim().trim_matches('"').trim().to_string();
@@ -130,6 +135,7 @@ pub fn parse_group_body(body: &str) -> Result<ParsedGroup, String> {
         type_name,
         members,
         params,
+        ordered_params,
     })
 }
 
@@ -301,8 +307,25 @@ fn validate_one_group(
 
     let allowed = allowed_params(schema);
     for (key, val) in &parsed.params {
-        // subnet-style TYPE:WIFI=Policy keys
-        if key.contains(':') {
+        // subnet expressions are policy mappings rather than ordinary params.
+        if matches!(schema.name, "subnet" | "ssid")
+            && !matches!(
+                key.to_ascii_lowercase().as_str(),
+                "default" | "hidden" | "icon-url" | "cellular"
+            )
+        {
+            if !valid_subnet_expression(key) {
+                diags.push(Diagnostic {
+                    severity: sev(schema_as_error),
+                    message: format!(
+                        "proxy group `{name}` contains invalid subnet expression `{key}`"
+                    ),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Proxy Group".into()),
+                });
+                continue;
+            }
             if check_members && !policy_exists(policies, val) {
                 diags.push(Diagnostic {
                     severity: Severity::Error,
@@ -582,6 +605,27 @@ fn validate_one_group(
     }
 }
 
+fn valid_subnet_expression(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    let Some((kind, argument)) = value.split_once(':') else {
+        return true;
+    };
+    let argument = argument.trim();
+    match kind.trim().to_ascii_uppercase().as_str() {
+        "SSID" | "BSSID" => !argument.is_empty(),
+        "ROUTER" => argument.parse::<std::net::IpAddr>().is_ok(),
+        "TYPE" => matches!(
+            argument.to_ascii_uppercase().as_str(),
+            "WIFI" | "WIRED" | "CELLULAR"
+        ),
+        "MCCMNC" => !argument.is_empty() && argument.bytes().all(|byte| byte.is_ascii_digit()),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,6 +687,21 @@ mod tests {
         assert_eq!(
             g.params.get("url").map(String::as_str),
             Some("http://probe.example.test/generate_204")
+        );
+    }
+
+    #[test]
+    fn subnet_condition_order_is_retained() {
+        let group =
+            parse_group_body("subnet, default=Fallback, TYPE:WIFI=Wifi, SSID:Office-*=Office")
+                .unwrap();
+        assert_eq!(
+            group.ordered_params,
+            [
+                ("default".into(), "Fallback".into()),
+                ("TYPE:WIFI".into(), "Wifi".into()),
+                ("SSID:Office-*".into(), "Office".into()),
+            ]
         );
     }
 

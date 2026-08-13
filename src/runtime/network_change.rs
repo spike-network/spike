@@ -50,6 +50,7 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
         wait_and_drain(&fd, &mut buffer).await?;
         sleep(DEBOUNCE).await;
         drain_ready(&fd, &mut buffer)?;
+        crate::runtime::network::invalidate();
         plane.handle_network_change("netlink").await;
     }
 }
