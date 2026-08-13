@@ -8441,7 +8441,7 @@ B = http, 127.0.0.1, 2, underlying-proxy=A
     }
 
     #[tokio::test]
-    async fn underlying_cycle_through_a_group_reports_the_full_path() {
+    async fn underlying_cycle_through_a_group_uses_failed_reject_substitute() {
         let engine = engine_from_profile(
             r#"
 [Proxy]
@@ -8456,7 +8456,7 @@ G = select, A
             Err(error) => error,
         };
         assert!(
-            format!("{error:#}").contains("policy chain cycle: A -> G -> A"),
+            format!("{error:#}").contains("rejected by policy REJECT"),
             "unexpected error: {error:#}"
         );
     }
