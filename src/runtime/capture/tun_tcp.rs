@@ -37,6 +37,9 @@ const UDP_PRIORITY_BURST: usize = 8;
 const IPV4_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IPV4_FRAGMENT_DATAGRAMS: usize = 256;
 const MAX_IPV4_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
+const IPV6_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_IPV6_FRAGMENT_DATAGRAMS: usize = 256;
+const MAX_IPV6_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TunEgressClass {
@@ -220,6 +223,326 @@ impl Ipv4FragmentReassembler {
             self.buffered_bytes = self.buffered_bytes.saturating_sub(datagram.buffered_bytes);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Ipv6FragmentKey {
+    source: Ipv6Addr,
+    destination: Ipv6Addr,
+    identification: u32,
+}
+
+struct Ipv6FragmentDatagram {
+    created_at: Instant,
+    unfragmentable: Option<Vec<u8>>,
+    previous_next_header_offset: Option<usize>,
+    next_header: Option<u8>,
+    fragments: BTreeMap<usize, Vec<u8>>,
+    total_payload_len: Option<usize>,
+    buffered_bytes: usize,
+}
+
+impl Ipv6FragmentDatagram {
+    fn new(now: Instant) -> Self {
+        Self {
+            created_at: now,
+            unfragmentable: None,
+            previous_next_header_offset: None,
+            next_header: None,
+            fragments: BTreeMap::new(),
+            total_payload_len: None,
+            buffered_bytes: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Ipv6FragmentReassembler {
+    datagrams: HashMap<Ipv6FragmentKey, Ipv6FragmentDatagram>,
+    buffered_bytes: usize,
+}
+
+impl Ipv6FragmentReassembler {
+    fn push(&mut self, packet: Vec<u8>, now: Instant) -> Result<Option<Vec<u8>>, &'static str> {
+        self.prune_expired(now);
+        let Some(metadata) = ipv6_fragment_metadata(&packet)? else {
+            return Ok(Some(packet));
+        };
+        if metadata.offset == 0 && !metadata.more_fragments {
+            return normalize_atomic_ipv6_fragment(packet, &metadata).map(Some);
+        }
+        if !self.datagrams.contains_key(&metadata.key)
+            && self.datagrams.len() >= MAX_IPV6_FRAGMENT_DATAGRAMS
+        {
+            self.evict_oldest();
+        }
+        let datagram = self
+            .datagrams
+            .entry(metadata.key)
+            .or_insert_with(|| Ipv6FragmentDatagram::new(now));
+        let payload = packet[metadata.fragment_payload_offset..metadata.total_len].to_vec();
+        let payload_end = metadata
+            .offset
+            .checked_add(payload.len())
+            .ok_or("IPv6 fragment offset overflow")?;
+        let unfragmentable_len = datagram
+            .unfragmentable
+            .as_ref()
+            .map_or(metadata.fragment_header_offset, Vec::len);
+        if payload_end > usize::from(u16::MAX).saturating_sub(unfragmentable_len - 40) {
+            self.remove(&metadata.key);
+            return Err("reassembled IPv6 packet exceeds its payload length field");
+        }
+        if datagram
+            .total_payload_len
+            .is_some_and(|total| payload_end > total)
+        {
+            self.remove(&metadata.key);
+            return Err("IPv6 fragment exceeds the final datagram length");
+        }
+        if datagram.fragments.iter().any(|(&offset, existing)| {
+            let existing_end = offset + existing.len();
+            metadata.offset < existing_end && offset < payload_end
+        }) {
+            self.remove(&metadata.key);
+            return Err("overlapping IPv6 fragments are not accepted");
+        }
+        let mut unfragmentable = packet[..metadata.fragment_header_offset].to_vec();
+        // Payload Length varies with each fragment and is reconstructed once the
+        // complete packet is available. All other unfragmentable bytes must match.
+        unfragmentable[4..6].fill(0);
+        if datagram
+            .unfragmentable
+            .as_ref()
+            .is_some_and(|existing| existing != &unfragmentable)
+            || datagram
+                .previous_next_header_offset
+                .is_some_and(|offset| offset != metadata.previous_next_header_offset)
+            || datagram
+                .next_header
+                .is_some_and(|next_header| next_header != metadata.next_header)
+        {
+            self.remove(&metadata.key);
+            return Err("conflicting IPv6 fragment headers");
+        }
+        datagram.unfragmentable = Some(unfragmentable);
+        datagram.previous_next_header_offset = Some(metadata.previous_next_header_offset);
+        datagram.next_header = Some(metadata.next_header);
+        if !metadata.more_fragments {
+            if datagram
+                .total_payload_len
+                .is_some_and(|total| total != payload_end)
+                || datagram
+                    .fragments
+                    .iter()
+                    .any(|(&offset, fragment)| offset.saturating_add(fragment.len()) > payload_end)
+            {
+                self.remove(&metadata.key);
+                return Err("conflicting final IPv6 fragment lengths");
+            }
+            datagram.total_payload_len = Some(payload_end);
+        }
+        datagram.buffered_bytes += payload.len();
+        self.buffered_bytes += payload.len();
+        datagram.fragments.insert(metadata.offset, payload);
+        if self.buffered_bytes > MAX_IPV6_FRAGMENT_BYTES {
+            self.remove(&metadata.key);
+            return Err("IPv6 fragment reassembly memory limit reached");
+        }
+        let complete = datagram.unfragmentable.is_some()
+            && datagram.total_payload_len.is_some_and(|total| {
+                let mut cursor = 0usize;
+                for (&offset, fragment) in &datagram.fragments {
+                    if offset != cursor {
+                        return false;
+                    }
+                    cursor += fragment.len();
+                }
+                cursor == total
+            });
+        if !complete {
+            return Ok(None);
+        }
+        let mut datagram = self
+            .datagrams
+            .remove(&metadata.key)
+            .expect("complete IPv6 fragment datagram must remain present");
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(datagram.buffered_bytes);
+        let mut packet = datagram
+            .unfragmentable
+            .take()
+            .expect("complete IPv6 datagram has its unfragmentable header");
+        packet[datagram
+            .previous_next_header_offset
+            .expect("complete IPv6 datagram tracks its previous header")] = datagram
+            .next_header
+            .expect("complete IPv6 datagram tracks its next header");
+        for (_, fragment) in datagram.fragments {
+            packet.extend_from_slice(&fragment);
+        }
+        update_ipv6_payload_length(&mut packet)?;
+        Ok(Some(packet))
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let expired = self
+            .datagrams
+            .iter()
+            .filter(|(_, datagram)| {
+                now.duration_since(datagram.created_at) >= IPV6_FRAGMENT_TIMEOUT
+            })
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>();
+        for key in expired {
+            self.remove(&key);
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some(key) = self
+            .datagrams
+            .iter()
+            .min_by_key(|(_, datagram)| datagram.created_at)
+            .map(|(key, _)| *key)
+        {
+            self.remove(&key);
+        }
+    }
+
+    fn remove(&mut self, key: &Ipv6FragmentKey) {
+        if let Some(datagram) = self.datagrams.remove(key) {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(datagram.buffered_bytes);
+        }
+    }
+}
+
+struct Ipv6FragmentMetadata {
+    key: Ipv6FragmentKey,
+    fragment_header_offset: usize,
+    fragment_payload_offset: usize,
+    previous_next_header_offset: usize,
+    next_header: u8,
+    total_len: usize,
+    offset: usize,
+    more_fragments: bool,
+}
+
+fn ipv6_fragment_metadata(
+    packet: &[u8],
+) -> std::result::Result<Option<Ipv6FragmentMetadata>, &'static str> {
+    if packet.first().is_none_or(|byte| byte >> 4 != 6) {
+        return Ok(None);
+    }
+    if packet.len() < 40 {
+        return Err("IPv6 packet is shorter than its fixed header");
+    }
+    let total_len = 40usize + usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if total_len > packet.len() {
+        return Err("IPv6 payload length exceeds the captured packet");
+    }
+    let source = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap());
+    let destination = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap());
+    let mut next_header = packet[6];
+    let mut previous_next_header_offset = 6usize;
+    let mut offset = 40usize;
+    for _ in 0..8 {
+        match next_header {
+            44 => {
+                if offset + 8 > total_len {
+                    return Err("truncated IPv6 fragment header");
+                }
+                if packet[offset + 1] != 0 {
+                    return Err("IPv6 fragment reserved byte is nonzero");
+                }
+                let flags_and_offset = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+                if flags_and_offset & 0x0006 != 0 {
+                    return Err("IPv6 fragment reserved bits are nonzero");
+                }
+                let more_fragments = flags_and_offset & 1 != 0;
+                let fragment_offset = usize::from(flags_and_offset >> 3) * 8;
+                let payload_len = total_len - (offset + 8);
+                if payload_len == 0 || (more_fragments && !payload_len.is_multiple_of(8)) {
+                    return Err(
+                        "IPv6 non-final fragment payload must be non-empty and 8-byte aligned",
+                    );
+                }
+                let fragment_next_header = packet[offset];
+                if fragment_next_header == 44 {
+                    return Err("nested IPv6 fragment headers are not accepted");
+                }
+                return Ok(Some(Ipv6FragmentMetadata {
+                    key: Ipv6FragmentKey {
+                        source,
+                        destination,
+                        identification: u32::from_be_bytes([
+                            packet[offset + 4],
+                            packet[offset + 5],
+                            packet[offset + 6],
+                            packet[offset + 7],
+                        ]),
+                    },
+                    fragment_header_offset: offset,
+                    fragment_payload_offset: offset + 8,
+                    previous_next_header_offset,
+                    next_header: fragment_next_header,
+                    total_len,
+                    offset: fragment_offset,
+                    more_fragments,
+                }));
+            }
+            0 | 43 | 60 => {
+                if offset + 2 > total_len {
+                    return Err("truncated IPv6 extension header before fragment");
+                }
+                let header_len = (usize::from(packet[offset + 1]) + 1) * 8;
+                if header_len < 8 || offset + header_len > total_len {
+                    return Err("invalid IPv6 extension header before fragment");
+                }
+                previous_next_header_offset = offset;
+                next_header = packet[offset];
+                offset += header_len;
+            }
+            51 => {
+                if offset + 2 > total_len {
+                    return Err("truncated IPv6 authentication header before fragment");
+                }
+                let header_len = (usize::from(packet[offset + 1]) + 2) * 4;
+                if header_len < 8 || offset + header_len > total_len {
+                    return Err("invalid IPv6 authentication header before fragment");
+                }
+                previous_next_header_offset = offset;
+                next_header = packet[offset];
+                offset += header_len;
+            }
+            _ => return Ok(None),
+        }
+    }
+    Err("IPv6 extension header chain before fragment is too deep")
+}
+
+fn normalize_atomic_ipv6_fragment(
+    packet: Vec<u8>,
+    metadata: &Ipv6FragmentMetadata,
+) -> std::result::Result<Vec<u8>, &'static str> {
+    let mut normalized = Vec::with_capacity(packet.len() - 8);
+    normalized.extend_from_slice(&packet[..metadata.fragment_header_offset]);
+    normalized.extend_from_slice(&packet[metadata.fragment_payload_offset..metadata.total_len]);
+    normalized[metadata.previous_next_header_offset] = metadata.next_header;
+    update_ipv6_payload_length(&mut normalized)?;
+    Ok(normalized)
+}
+
+fn update_ipv6_payload_length(packet: &mut [u8]) -> std::result::Result<(), &'static str> {
+    let payload_len = packet
+        .len()
+        .checked_sub(40)
+        .ok_or("reassembled IPv6 packet lacks a fixed header")?;
+    packet[4..6].copy_from_slice(
+        &u16::try_from(payload_len)
+            .map_err(|_| "reassembled IPv6 payload is too large")?
+            .to_be_bytes(),
+    );
+    Ok(())
 }
 
 struct Ipv4FragmentMetadata {
@@ -1799,16 +2122,26 @@ fn enqueue_linux_packet(
     semaphore: &Arc<Semaphore>,
     udp_tx: &mpsc::Sender<TunUdpDatagram>,
     icmp_tx: &mpsc::Sender<TunIcmpPacket>,
-    fragments: &mut Ipv4FragmentReassembler,
+    ipv4_fragments: &mut Ipv4FragmentReassembler,
+    ipv6_fragments: &mut Ipv6FragmentReassembler,
     accepting: bool,
     packet: Vec<u8>,
 ) -> Result<()> {
     let packet = if packet.first().is_some_and(|byte| byte >> 4 == 4) {
-        match fragments.push(packet, Instant::now()) {
+        match ipv4_fragments.push(packet, Instant::now()) {
             Ok(Some(packet)) => packet,
             Ok(None) => return Ok(()),
             Err(reason) => {
                 tracing::debug!(reason, "dropping malformed TUN IPv4 fragment");
+                return Ok(());
+            }
+        }
+    } else if packet.first().is_some_and(|byte| byte >> 4 == 6) {
+        match ipv6_fragments.push(packet, Instant::now()) {
+            Ok(Some(packet)) => packet,
+            Ok(None) => return Ok(()),
+            Err(reason) => {
+                tracing::debug!(reason, "dropping malformed TUN IPv6 fragment");
                 return Ok(());
             }
         }
@@ -1936,10 +2269,13 @@ async fn run_linux_driver(
     let mut udp_outbound_open = true;
     let mut pending_udp_outbound = None;
     let mut egress_scheduler = TunEgressScheduler::default();
-    let mut fragments = Ipv4FragmentReassembler::default();
+    let mut ipv4_fragments = Ipv4FragmentReassembler::default();
+    let mut ipv6_fragments = Ipv6FragmentReassembler::default();
     tracing::info!(interface = %interface_name, "Linux TUN forwarding started");
     loop {
-        fragments.prune_expired(Instant::now());
+        let now = Instant::now();
+        ipv4_fragments.prune_expired(now);
+        ipv6_fragments.prune_expired(now);
         let (accepted, delay) = poll_stack(&shared)?;
         for connection in accepted {
             if accepting {
@@ -2045,7 +2381,8 @@ async fn run_linux_driver(
                             &semaphore,
                             &udp_tx,
                             &icmp_tx,
-                            &mut fragments,
+                            &mut ipv4_fragments,
+                            &mut ipv6_fragments,
                             accepting,
                             read_buffer[..read].to_vec(),
                         )?;
@@ -2176,6 +2513,57 @@ mod tests {
         packet[52] = 5 << 4;
         packet[53] = flags;
         packet
+    }
+
+    fn fragment_ipv6_packet(
+        packet: &[u8],
+        first_fragment_len: usize,
+        identification: u32,
+        extension_header: bool,
+    ) -> Vec<Vec<u8>> {
+        assert_eq!(first_fragment_len % 8, 0);
+        assert!(first_fragment_len < packet.len() - 40);
+        let transport_next_header = packet[6];
+        let mut unfragmentable = packet[..40].to_vec();
+        if extension_header {
+            unfragmentable[6] = 60;
+            unfragmentable.extend_from_slice(&[44, 0, 0, 0, 0, 0, 0, 0]);
+        } else {
+            unfragmentable[6] = 44;
+        }
+        let fragmentable = &packet[40..];
+        [
+            (0usize, &fragmentable[..first_fragment_len], true),
+            (
+                first_fragment_len,
+                &fragmentable[first_fragment_len..],
+                false,
+            ),
+        ]
+        .into_iter()
+        .map(|(offset, payload, more_fragments)| {
+            let mut fragment = unfragmentable.clone();
+            fragment.extend_from_slice(&[
+                transport_next_header,
+                0,
+                0,
+                0,
+                identification.to_be_bytes()[0],
+                identification.to_be_bytes()[1],
+                identification.to_be_bytes()[2],
+                identification.to_be_bytes()[3],
+            ]);
+            let flags_and_offset =
+                u16::try_from(offset / 8).unwrap() << 3 | u16::from(more_fragments);
+            let fragment_offset = unfragmentable.len();
+            fragment[fragment_offset + 2..fragment_offset + 4]
+                .copy_from_slice(&flags_and_offset.to_be_bytes());
+            fragment.extend_from_slice(payload);
+            let payload_len = u16::try_from(fragment.len() - 40).unwrap();
+            fragment[4..6].copy_from_slice(&payload_len.to_be_bytes());
+            fragment
+        })
+        .collect()
     }
 
     fn icmp_echo_packet(payload: &[u8]) -> Vec<u8> {
@@ -2479,6 +2867,99 @@ mod tests {
         );
         assert_eq!(reassembler.datagrams.len(), 1);
         assert_eq!(reassembler.buffered_bytes, fragments[1].len() - 20);
+    }
+
+    #[test]
+    fn reassembles_out_of_order_ipv6_udp_fragments_with_extension_header() {
+        let original = ipv6_udp_packet(&vec![0x5a; 256]);
+        let fragments = fragment_ipv6_packet(&original, 128, 0x1234_5678, true);
+        let mut reassembler = Ipv6FragmentReassembler::default();
+        let now = Instant::now();
+        assert!(
+            reassembler
+                .push(fragments[1].clone(), now)
+                .unwrap()
+                .is_none()
+        );
+        let packet = reassembler
+            .push(fragments[0].clone(), now)
+            .unwrap()
+            .expect("all IPv6 fragments should complete the packet");
+        assert_eq!(packet[6], 60);
+        assert_eq!(packet[40], 17);
+        let datagram = parse_ipv6_udp_packet(&packet).unwrap().unwrap();
+        assert_eq!(datagram.payload, vec![0x5a; 256]);
+        assert!(reassembler.datagrams.is_empty());
+        assert_eq!(reassembler.buffered_bytes, 0);
+    }
+
+    #[test]
+    fn normalizes_atomic_ipv6_fragment_before_transport_parsing() {
+        let original = ipv6_tcp_packet(0x02);
+        let mut fragment = fragment_ipv6_packet(&original, 8, 0x2345_6789, false)[0].clone();
+        fragment.extend_from_slice(&original[48..]);
+        fragment[42..44].copy_from_slice(&0u16.to_be_bytes());
+        fragment[4..6].copy_from_slice(&28u16.to_be_bytes());
+        let packet = Ipv6FragmentReassembler::default()
+            .push(fragment, Instant::now())
+            .unwrap()
+            .expect("an atomic fragment should be normalized immediately");
+        assert_eq!(packet, original);
+        assert!(parse_ipv6_tcp_packet(&packet).unwrap().unwrap().initial_syn);
+    }
+
+    #[test]
+    fn drops_overlapping_expired_and_conflicting_ipv6_fragment_sets() {
+        let original = ipv6_udp_packet(&[0x33; 128]);
+        let fragments = fragment_ipv6_packet(&original, 64, 0x3456_789a, false);
+        let mut overlap = fragments[1].clone();
+        overlap[42..44].copy_from_slice(&0x0001u16.to_be_bytes());
+        let now = Instant::now();
+        let mut reassembler = Ipv6FragmentReassembler::default();
+        assert!(
+            reassembler
+                .push(fragments[0].clone(), now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(reassembler.push(overlap, now).is_err());
+        assert!(reassembler.datagrams.is_empty());
+        assert_eq!(reassembler.buffered_bytes, 0);
+
+        assert!(
+            reassembler
+                .push(fragments[0].clone(), now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reassembler
+                .push(
+                    fragments[1].clone(),
+                    now + IPV6_FRAGMENT_TIMEOUT + Duration::from_millis(1),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reassembler.datagrams.len(), 1);
+
+        let mut conflicting = fragments[0].clone();
+        conflicting[7] = 63;
+        assert!(reassembler.push(conflicting, now).is_err());
+        assert!(reassembler.datagrams.is_empty());
+    }
+
+    #[test]
+    fn bounds_incomplete_ipv6_fragment_datagrams() {
+        let original = ipv6_udp_packet(&[0x44; 64]);
+        let now = Instant::now();
+        let mut reassembler = Ipv6FragmentReassembler::default();
+        for identification in 0..=MAX_IPV6_FRAGMENT_DATAGRAMS as u32 {
+            let fragment = fragment_ipv6_packet(&original, 32, identification, false).remove(0);
+            assert!(reassembler.push(fragment, now).unwrap().is_none());
+        }
+        assert_eq!(reassembler.datagrams.len(), MAX_IPV6_FRAGMENT_DATAGRAMS);
+        assert!(reassembler.buffered_bytes <= MAX_IPV6_FRAGMENT_BYTES);
     }
 
     #[test]
