@@ -2095,12 +2095,8 @@ impl PolicyEngine {
                 })
             }
             GroupKind::Smart => {
-                if group.evaluate_before_use {
-                    self.run_probes_parallel(group, dial_context.probe_resolver.clone())
-                        .await;
-                } else {
-                    self.kick_background_probes(group, dial_context.probe_resolver.clone());
-                }
+                self.prepare_group_probes(group, dial_context.probe_resolver.clone())
+                    .await;
                 self.dial_http_smart(group, target_host, target_port, chain, dial_context)
                     .await
             }
@@ -2558,7 +2554,7 @@ impl PolicyEngine {
                         self.pick_select_or_heuristic(group).await?
                     }
                     GroupKind::Fallback => {
-                        self.kick_background_probes(group, resolver.clone());
+                        self.prepare_group_probes(group, resolver.clone()).await;
                         self.fallback_order(group)
                             .await
                             .into_iter()
@@ -2568,11 +2564,7 @@ impl PolicyEngine {
                             })?
                     }
                     GroupKind::UrlTest => {
-                        if group.evaluate_before_use {
-                            self.run_probes_parallel(group, resolver.clone()).await;
-                        } else {
-                            self.kick_background_probes(group, resolver.clone());
-                        }
+                        self.prepare_group_probes(group, resolver.clone()).await;
                         self.url_test_dial_order(group)
                             .await
                             .into_iter()
@@ -2582,11 +2574,11 @@ impl PolicyEngine {
                             })?
                     }
                     GroupKind::LoadBalance => {
-                        self.kick_background_probes(group, resolver.clone());
+                        self.prepare_group_probes(group, resolver.clone()).await;
                         self.pick_load_balance(group, target_host).await?
                     }
                     GroupKind::Smart => {
-                        self.kick_background_probes(group, resolver.clone());
+                        self.prepare_group_probes(group, resolver.clone()).await;
                         self.smart_dial_order(group, target_host, "UDP")
                             .await
                             .into_iter()
@@ -3181,8 +3173,8 @@ impl PolicyEngine {
                 })
             }
             GroupKind::Fallback => {
-                // Do not block on health probes — try members immediately.
-                self.kick_background_probes(group, dial_context.probe_resolver.clone());
+                self.prepare_group_probes(group, dial_context.probe_resolver.clone())
+                    .await;
                 let order = self.fallback_order(group).await;
                 let mut last_err = None;
                 for member in order {
@@ -3212,14 +3204,8 @@ impl PolicyEngine {
                     .with_context(|| format!("fallback group `{}`", group.name))
             }
             GroupKind::UrlTest => {
-                if group.evaluate_before_use {
-                    // Strict: wait for one parallel probe wave first.
-                    self.run_probes_parallel(group, dial_context.probe_resolver.clone())
-                        .await;
-                } else {
-                    // Default Surge-like: dial immediately, probe in background.
-                    self.kick_background_probes(group, dial_context.probe_resolver.clone());
-                }
+                self.prepare_group_probes(group, dial_context.probe_resolver.clone())
+                    .await;
                 let order = self.url_test_dial_order(group).await;
                 debug!(group = %group.name, ?order, "url-test dial order");
                 let mut last_err = None;
@@ -3251,7 +3237,8 @@ impl PolicyEngine {
                     .with_context(|| format!("url-test group `{}`", group.name))
             }
             GroupKind::LoadBalance => {
-                self.kick_background_probes(group, dial_context.probe_resolver.clone());
+                self.prepare_group_probes(group, dial_context.probe_resolver.clone())
+                    .await;
                 let member = self
                     .pick_load_balance(group, target_host)
                     .await
@@ -3294,12 +3281,8 @@ impl PolicyEngine {
                 }
             }
             GroupKind::Smart => {
-                if group.evaluate_before_use {
-                    self.run_probes_parallel(group, dial_context.probe_resolver.clone())
-                        .await;
-                } else {
-                    self.kick_background_probes(group, dial_context.probe_resolver.clone());
-                }
+                self.prepare_group_probes(group, dial_context.probe_resolver.clone())
+                    .await;
                 self.dial_smart(group, target_host, target_port, chain, dial_context)
                     .await
             }
@@ -3935,6 +3918,18 @@ impl PolicyEngine {
             }
         }
         selected
+    }
+
+    async fn prepare_group_probes(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        resolver: Option<Arc<DnsResolver>>,
+    ) {
+        if group.evaluate_before_use {
+            self.run_probes_parallel(group, resolver).await;
+        } else {
+            self.kick_background_probes(group, resolver);
+        }
     }
 
     /// Fire-and-forget health probes (parallel, capped). Never blocks dial path
@@ -5883,6 +5878,67 @@ mod tests {
             let resolved = caller.await.unwrap().unwrap();
             assert_eq!(resolved.leaf_name, "REJECT");
         }
+        assert!(engine.state.read().await.last_eval.contains_key("Auto"));
+    }
+
+    #[tokio::test]
+    async fn every_automatic_group_waits_for_evaluation_before_udp_selection() {
+        for kind in ["fallback", "load-balance", "smart"] {
+            let engine = engine_from_profile(&format!(
+                "[Proxy]\nNode = http, 127.0.0.1, 1\n[Proxy Group]\nAuto = {kind}, Node, interval=60, evaluate-before-use=true\n"
+            ));
+            let hook = install_probe_batch_hook(&engine);
+            let resolve = {
+                let engine = Arc::clone(&engine);
+                tokio::spawn(async move { engine.resolve_udp_leaf("Auto", "example.test").await })
+            };
+
+            wait_for_probe_starts(&hook, 1).await;
+            assert!(!resolve.is_finished(), "{kind} selected before evaluation");
+            hook.release();
+
+            assert_eq!(resolve.await.unwrap().unwrap().leaf_name, "Node");
+            assert!(engine.state.read().await.last_eval.contains_key("Auto"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_and_load_balance_wait_for_evaluation_before_tcp_dial() {
+        for kind in ["fallback", "load-balance"] {
+            let engine = engine_from_profile(&format!(
+                "[Proxy Group]\nAuto = {kind}, REJECT, interval=60, evaluate-before-use=true\n"
+            ));
+            let hook = install_probe_batch_hook(&engine);
+            let dial = {
+                let engine = Arc::clone(&engine);
+                tokio::spawn(async move { engine.dial("Auto", "example.test", 443).await })
+            };
+
+            wait_for_probe_starts(&hook, 1).await;
+            assert!(!dial.is_finished(), "{kind} dialed before evaluation");
+            hook.release();
+
+            assert!(dial.await.unwrap().is_err());
+            assert!(engine.state.read().await.last_eval.contains_key("Auto"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_waits_for_evaluation_before_http_dial() {
+        let engine = engine_from_profile(
+            "[Proxy Group]\nAuto = fallback, REJECT, interval=60, evaluate-before-use=true\n",
+        );
+        let hook = install_probe_batch_hook(&engine);
+        let dial = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.dial_http("Auto", "example.test", 80).await })
+        };
+
+        wait_for_probe_starts(&hook, 1).await;
+        assert!(!dial.is_finished());
+        hook.release();
+
+        assert!(dial.await.unwrap().is_err());
         assert!(engine.state.read().await.last_eval.contains_key("Auto"));
     }
 
