@@ -100,10 +100,11 @@ impl fmt::Debug for ControlAuth {
     }
 }
 
-/// One active data-plane proxy listener exposed by `/status`.
+/// One active data-plane listener exposed by `/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlListener {
-    /// Listener kind (`mixed`, `http`, `socks`, `wifi-http`, `wifi-socks`).
+    /// Listener kind (`mixed`, `http`, `socks`, `wifi-http`, `wifi-socks`,
+    /// `port-forward`).
     pub kind: String,
     /// Bind address (`127.0.0.1:6152`, `[::1]:6152`, `0.0.0.0:6152`, …).
     pub address: String,
@@ -133,7 +134,7 @@ pub struct ControlStatus {
     pub rules: usize,
     pub geoip_loaded: bool,
     pub dns_servers: Vec<String>,
-    /// Active explicit proxy listeners (mixed / HTTP / SOCKS / Wi-Fi).
+    /// Active explicit proxy and TCP forwarding listeners.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<ControlListener>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

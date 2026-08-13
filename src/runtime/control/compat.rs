@@ -923,6 +923,10 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             CapabilityStatus::Active,
             "Telegram MTProxy inbound: secret auth, DC map, PROTOCOL,MTProto, AES-CTR relay",
         ),
+        "port forwarding" => classified(
+            CapabilityStatus::Active,
+            "raw TCP listeners forward through a fixed policy or normal rule matching",
+        ),
         "keystore" => classified(
             CapabilityStatus::Partial,
             "PKCS#12 entries provide TLS client certificates and OpenSSH keys authenticate SSH policies",

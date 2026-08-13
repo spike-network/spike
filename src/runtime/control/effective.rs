@@ -298,6 +298,15 @@ fn effective_listeners(
             authentication: "secret".into(),
         });
     }
+    listeners.extend(
+        crate::profile::parse_port_forwarding(profile)?
+            .into_iter()
+            .map(|config| EffectiveListener {
+                kind: "port-forward".into(),
+                address: config.listen.to_string(),
+                authentication: "none".into(),
+            }),
+    );
     Ok(listeners)
 }
 

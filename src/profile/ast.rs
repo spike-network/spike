@@ -225,7 +225,7 @@ pub fn classify_section(name: &str) -> SectionKind {
         "general" | "replica" | "mitm" | "mtproto" => SectionKind::KeyValue,
         "proxy" | "proxy group" | "host" | "script" | "panel" | "keystore" => SectionKind::Named,
         "rule" | "url rewrite" | "header rewrite" | "body rewrite" | "map local"
-        | "ssid setting" | "ruleset" => SectionKind::Ordered,
+        | "ssid setting" | "ruleset" | "port forwarding" => SectionKind::Ordered,
         "wireguard" | "tailscale" => SectionKind::KeyValue,
         _ => SectionKind::Unknown,
     }
@@ -242,6 +242,7 @@ pub fn normalize_section_name(name: &str) -> String {
         "rule" => "Rule".into(),
         "host" => "Host".into(),
         "ssid setting" => "SSID Setting".into(),
+        "port forwarding" => "Port Forwarding".into(),
         "url rewrite" => "URL Rewrite".into(),
         "header rewrite" => "Header Rewrite".into(),
         "body rewrite" => "Body Rewrite".into(),
@@ -267,6 +268,7 @@ pub fn split_section_header(raw: &str) -> (String, Option<String>) {
         "Body Rewrite",
         "Map Local",
         "SSID Setting",
+        "Port Forwarding",
     ];
     for m in multi {
         if raw.eq_ignore_ascii_case(m) {

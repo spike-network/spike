@@ -82,6 +82,7 @@ pub struct RuntimeSnapshot {
     pub hijack: HijackServers,
     /// Optional Telegram MTProxy inbound (`[MTProto]`).
     pub mtproto: Option<Arc<crate::runtime::inbound::mtproto::MtprotoRuntime>>,
+    pub(crate) port_forwarding: Arc<[crate::profile::PortForwardingConfig]>,
     pub(crate) selection_warnings: Vec<SelectionWarning>,
     pub(crate) provider_refresh: ProviderRefreshPlan,
 }
@@ -105,6 +106,7 @@ pub(crate) struct TransparentControl {
 struct StartupSettings {
     data_listeners: Vec<String>,
     mtproto_listener: Option<String>,
+    port_forwarding: Vec<crate::profile::PortForwardingConfig>,
     control_tcp: Option<String>,
     control_auth: Option<blake3::Hash>,
     control_dashboard: bool,
@@ -140,9 +142,11 @@ impl StartupSettings {
                 Some(config) => Some(config.listen_addr()?.to_string()),
                 None => None,
             };
+        let port_forwarding = crate::profile::parse_port_forwarding(profile)?;
         Ok(Self {
             data_listeners,
             mtproto_listener,
+            port_forwarding,
             control_tcp,
             control_auth: plan
                 .api_password
@@ -371,7 +375,7 @@ impl ControlPlane {
         readiness_report(snap.revision, runtime, &provider)
     }
 
-    /// Active explicit proxy listeners for `/status` and browser clients.
+    /// Active explicit proxy and TCP forwarding listeners for `/status`.
     pub fn listeners(&self) -> Vec<crate::runtime::ControlListener> {
         let snap = self.state.load();
         let plan = self
@@ -379,13 +383,26 @@ impl ControlPlane {
             .reload_config
             .active_listener_security
             .plan(&snap.profile);
-        plan.data_addrs()
+        let mut listeners: Vec<_> = plan
+            .data_addrs()
             .into_iter()
             .map(|(address, kind)| crate::runtime::ControlListener {
                 kind: kind.into(),
                 address: address.to_string(),
             })
-            .collect()
+            .collect();
+        listeners.extend(
+            self.transparent
+                .reload_config
+                .startup
+                .port_forwarding
+                .iter()
+                .map(|config| crate::runtime::ControlListener {
+                    kind: "port-forward".into(),
+                    address: config.listen.to_string(),
+                }),
+        );
+        listeners
     }
 
     pub async fn start_group_test(
@@ -1267,6 +1284,19 @@ fn reload_changes(
     );
     push_startup_change(
         &mut restart_required,
+        "listeners.port_forwarding",
+        &config.startup.port_forwarding,
+        &candidate_startup.port_forwarding,
+        |value| {
+            if value.is_empty() {
+                "disabled".into()
+            } else {
+                format!("{} configured", value.len())
+            }
+        },
+    );
+    push_startup_change(
+        &mut restart_required,
         "listeners.control_tcp",
         &config.startup.control_tcp,
         &candidate_startup.control_tcp,
@@ -1941,6 +1971,7 @@ async fn load_snapshot_at_revision(
             return Err(error).context("parse [MTProto]");
         }
     };
+    let port_forwarding: Arc<[_]> = crate::profile::parse_port_forwarding(&profile)?.into();
 
     let loaded_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1964,6 +1995,7 @@ async fn load_snapshot_at_revision(
         loaded_at_unix,
         hijack,
         mtproto,
+        port_forwarding,
         selection_warnings,
         provider_refresh,
     }))

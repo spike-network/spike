@@ -224,8 +224,9 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
              encrypted-dns-follow-outbound-mode = false\n\
              allow-wifi-access = true\nwifi-access-http-port = {}\n\
              [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-secret\n\
+             [Port Forwarding]\n127.0.0.1:{} service.example.test:443 policy=DIRECT\n\
              [Rule]\nDOMAIN,keep.test,REJECT\nFINAL,DIRECT\n",
-            runtime.candidate_wifi_port
+            runtime.candidate_wifi_port, runtime.candidate_wifi_port
         ),
     )
     .unwrap();
@@ -238,6 +239,13 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
     let listener_preview: Value = serde_json::from_slice(&listener_preview.stdout).unwrap();
     assert_eq!(listener_preview["classification"], "restart_required");
     assert!(listener_preview["hot_applied"].is_null());
+    assert!(
+        listener_preview["restart_required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "listeners.port_forwarding")
+    );
     assert_eq!(runtime.status()["revision"], 1);
 
     std::fs::write(

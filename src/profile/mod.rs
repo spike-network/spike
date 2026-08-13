@@ -6,6 +6,7 @@ mod diag;
 mod general;
 mod group_schema;
 mod parse;
+mod port_forwarding;
 mod proxy_schema;
 mod rule_schema;
 mod ruleset;
@@ -29,6 +30,7 @@ pub use parse::{ParseError, ParseOptions, parse_file, parse_str};
 pub(crate) use parse::{
     RemoteIncludeDocument, parse_file_with_remote_includes, resolve_remote_include_url,
 };
+pub use port_forwarding::{PortForwardingConfig, parse_port_forwarding};
 pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
     parse_proxy_body, validate_proxies,

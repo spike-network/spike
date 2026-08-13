@@ -171,6 +171,16 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
         ));
     }
 
+    if let Err(error) = crate::profile::parse_port_forwarding(profile) {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            message: error.to_string(),
+            line: None,
+            file: profile.path.clone(),
+            section: Some("Port Forwarding".into()),
+        });
+    }
+
     // Local RULE-SET / DOMAIN-SET expansion
     if options.check_rulesets {
         let base = options

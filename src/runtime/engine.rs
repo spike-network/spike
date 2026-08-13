@@ -88,6 +88,13 @@ struct TproxyAcceptedConnection {
     permit: OwnedSemaphorePermit,
 }
 
+struct PortForwardAcceptedConnection {
+    socket: TcpStream,
+    peer: SocketAddr,
+    config: crate::profile::PortForwardingConfig,
+    permit: OwnedSemaphorePermit,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct DrainStats {
     drained: usize,
@@ -357,9 +364,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     )?;
     let addrs = plan.data_addrs();
     let mtproto_listener_count = snap.mtproto.is_some() as usize;
+    let port_forwarding_listener_count = snap.port_forwarding.len();
     let expected_capture_tasks = if transparent_capture { 2 } else { 0 };
-    let readiness =
-        RuntimeReadiness::new(addrs.len() + mtproto_listener_count, expected_capture_tasks);
+    let readiness = RuntimeReadiness::new(
+        addrs.len() + mtproto_listener_count + port_forwarding_listener_count,
+        expected_capture_tasks,
+    );
     let conn_log = ConnectionLog::new_with_events(200, Arc::clone(&events), runtime_metrics);
     // Enable Surge-style mismatch kills when group decisions change.
     snap.engine.attach_connection_log(Arc::clone(&conn_log));
@@ -607,6 +617,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         && tun_runtime.is_none()
         && tproxy_tcp_listeners.is_empty()
         && mtproto_listen.is_none()
+        && state.load().port_forwarding.is_empty()
     {
         anyhow::bail!("no listen ports configured");
     }
@@ -637,11 +648,37 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         listeners.push((listener, "mtproto"));
     }
 
+    let mut port_forwarding_listeners = Vec::new();
+    for config in state.load().port_forwarding.iter().cloned() {
+        let listener = TcpListener::bind(config.listen)
+            .await
+            .with_context(|| format!("bind port forward {}", config.listen))?;
+        if !config.listen.ip().is_loopback() {
+            warn!(
+                listen = %config.listen,
+                host = %config.target_host,
+                port = config.target_port,
+                "unauthenticated TCP port forward is reachable beyond loopback"
+            );
+        }
+        info!(
+            listen = %config.listen,
+            host = %config.target_host,
+            port = config.target_port,
+            policy = config.policy.as_deref().unwrap_or("rules"),
+            "TCP port forward listening"
+        );
+        port_forwarding_listeners.push((listener, config));
+    }
+
     let explicit_listeners_enabled = !listeners.is_empty();
     let tproxy_tcp_enabled = !tproxy_tcp_listeners.is_empty();
+    let port_forwarding_enabled = !port_forwarding_listeners.is_empty();
     let mut listener_tasks = JoinSet::new();
     let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
     let (tproxy_accepted_tx, mut tproxy_accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (port_forward_accepted_tx, mut port_forward_accepted_rx) =
+        tokio::sync::mpsc::unbounded_channel();
     let proxy_auth = opts.proxy_auth.clone();
     let tcp_idle_timeout = opts.limits.tcp_idle_timeout;
     let udp_session_idle_timeout = opts.limits.udp_session_idle_timeout;
@@ -696,6 +733,48 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         });
     }
     drop(accepted_tx);
+    for (listener, config) in port_forwarding_listeners {
+        let sem = Arc::clone(&conn_sem);
+        let accepted_tx = port_forward_accepted_tx.clone();
+        let readiness_guard = readiness.listener_guard();
+        listener_tasks.spawn(async move {
+            let _readiness_guard = readiness_guard;
+            let mut err_count = 0_u32;
+            loop {
+                let (socket, peer) = match listener.accept().await {
+                    Ok(value) => {
+                        err_count = 0;
+                        value
+                    }
+                    Err(error) => {
+                        err_count += 1;
+                        error!(listen = %config.listen, %error, "port forward accept failed");
+                        if err_count >= 10 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        continue;
+                    }
+                };
+                let _ = socket.set_nodelay(true);
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    warn!(%peer, listen = %config.listen, "connection limit reached, dropping port forward");
+                    continue;
+                };
+                if accepted_tx
+                    .send(PortForwardAcceptedConnection {
+                        socket,
+                        peer,
+                        config: config.clone(),
+                        permit,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+    drop(port_forward_accepted_tx);
     for listener in tproxy_tcp_listeners {
         let sem = Arc::clone(&conn_sem);
         let tproxy_accepted_tx = tproxy_accepted_tx.clone();
@@ -794,6 +873,18 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     tcp_idle_timeout,
                 );
             }
+            accepted = receive_port_forward_connection(&mut port_forward_accepted_rx, port_forwarding_enabled) => {
+                let Some(accepted) = accepted else {
+                    anyhow::bail!("all TCP port forwarding listeners stopped unexpectedly");
+                };
+                track_port_forward_connection(
+                    &mut connection_tasks,
+                    accepted,
+                    &state,
+                    &conn_log,
+                    tcp_idle_timeout,
+                );
+            }
             completed = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
                 if let Some(result) = completed {
                     log_connection_result(result);
@@ -858,6 +949,15 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
     while let Ok(accepted) = tproxy_accepted_rx.try_recv() {
         track_tproxy_connection(
+            &mut connection_tasks,
+            accepted,
+            &state,
+            &conn_log,
+            tcp_idle_timeout,
+        );
+    }
+    while let Ok(accepted) = port_forward_accepted_rx.try_recv() {
+        track_port_forward_connection(
             &mut connection_tasks,
             accepted,
             &state,
@@ -970,6 +1070,17 @@ async fn receive_tproxy_connection(
     }
 }
 
+async fn receive_port_forward_connection(
+    accepted: &mut tokio::sync::mpsc::UnboundedReceiver<PortForwardAcceptedConnection>,
+    enabled: bool,
+) -> Option<PortForwardAcceptedConnection> {
+    if enabled {
+        accepted.recv().await
+    } else {
+        std::future::pending().await
+    }
+}
+
 fn track_connection(
     tasks: &mut JoinSet<()>,
     accepted: AcceptedConnection,
@@ -1051,6 +1162,53 @@ fn track_connection(
             .await
             {
                 error!(%peer, error = %format_args!("{e:#}"), "connection error");
+            }
+        }
+        .instrument(span),
+    );
+}
+
+fn track_port_forward_connection(
+    tasks: &mut JoinSet<()>,
+    accepted: PortForwardAcceptedConnection,
+    state: &Arc<ArcSwap<RuntimeSnapshot>>,
+    conn_log: &Arc<ConnectionLog>,
+    tcp_idle_timeout: Duration,
+) {
+    let state = Arc::clone(state);
+    let conn_log = Arc::clone(conn_log);
+    let span = tracing::error_span!(
+        "data_plane",
+        connection = tracing::field::Empty,
+        host = tracing::field::Empty,
+        chain = tracing::field::Empty,
+        rule = tracing::field::Empty
+    );
+    tasks.spawn(
+        async move {
+            let PortForwardAcceptedConnection {
+                socket,
+                peer,
+                config,
+                permit,
+            } = accepted;
+            let _permit = permit;
+            let snap = state.load_full();
+            if let Err(error) = inbound::port_forwarding::handle_connection(
+                socket,
+                peer,
+                config,
+                Arc::clone(&snap.router),
+                Arc::clone(&snap.engine),
+                conn_log,
+                Arc::clone(&snap.general),
+                Arc::clone(&snap.dns),
+                Arc::clone(&snap.geoip),
+                tcp_idle_timeout,
+            )
+            .await
+            {
+                error!(%peer, error = %format_args!("{error:#}"), "TCP port forward error");
             }
         }
         .instrument(span),
