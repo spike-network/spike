@@ -85,6 +85,18 @@ fn router_performance_measurement_worker() {
     let table = gateway_table(rule_count);
     let build_ms = build_started.elapsed().as_millis() as u64;
     let stats = gateway_table_stats(&table);
+    assert_eq!(
+        match_gateway(&table, GatewayMatchCase::DomainLateHit),
+        "PROXY"
+    );
+    assert_eq!(
+        match_gateway(&table, GatewayMatchCase::CidrLateHit),
+        "PROXY"
+    );
+    assert_eq!(
+        match_gateway(&table, GatewayMatchCase::MissToFinal),
+        "DIRECT"
+    );
     let samples = (2_000_000usize / rule_count).clamp(64, 2_000);
     let report = json!({
         "requested_rules": rule_count,
