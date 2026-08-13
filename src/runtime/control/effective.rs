@@ -187,6 +187,7 @@ pub struct EffectiveRuntime {
     pub udp_session_idle_timeout_ms: u64,
     pub udp_policy_not_supported_behaviour: String,
     pub udp_priority: bool,
+    pub icmp_forwarding: bool,
     pub shutdown_deadline_ms: u64,
     pub dial_timeout_ms: u64,
     pub proxy_restricted_to_lan: bool,
@@ -750,6 +751,7 @@ fn effective_runtime(general: &GeneralSettings, limits: &RuntimeLimits) -> Effec
             .as_str()
             .into(),
         udp_priority: general.udp_priority,
+        icmp_forwarding: general.icmp_forwarding,
         shutdown_deadline_ms: duration_ms(limits.shutdown_deadline),
         dial_timeout_ms: duration_ms(dial.timeout),
         proxy_restricted_to_lan: general.proxy_restricted_to_lan,

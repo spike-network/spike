@@ -457,6 +457,8 @@ pub struct GeneralSettings {
     pub udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour,
     /// Prioritize UDP replies over TCP egress on the shared Linux TUN writer.
     pub udp_priority: bool,
+    /// Forward captured ICMP echo traffic directly instead of dropping it.
+    pub icmp_forwarding: bool,
     /// Default DNS round-trip endpoint for UDP relay health checks.
     pub proxy_test_udp: Option<UdpProbeTarget>,
     pub geoip_maxmind_url: Option<String>,
@@ -513,6 +515,7 @@ impl Default for GeneralSettings {
             block_quic: GlobalBlockQuicMode::default(),
             udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour::default(),
             udp_priority: true,
+            icmp_forwarding: true,
             proxy_test_udp: None,
             geoip_maxmind_url: None,
             disable_geoip_db_auto_update: false,
@@ -698,6 +701,11 @@ impl GeneralSettings {
                         s.udp_priority = enabled;
                     }
                 }
+                "icmp-forwarding" => {
+                    if let Some(enabled) = parse_bool(v) {
+                        s.icmp_forwarding = enabled;
+                    }
+                }
                 "proxy-test-udp" => match UdpProbeTarget::parse(v) {
                     Ok(target) => s.proxy_test_udp = Some(target),
                     Err(error) => warn!(
@@ -776,7 +784,6 @@ impl GeneralSettings {
                 | "debug-cpu-usage"
                 | "debug-memory-usage"
                 | "ipv6-vif"
-                | "icmp-forwarding"
                 | "http-api-tls" => {
                     s.platform_noop_keys.push(key.to_ascii_lowercase());
                 }
@@ -1063,6 +1070,36 @@ mod tests {
                 .platform_noop_keys
                 .iter()
                 .any(|key| key == "udp-priority")
+        );
+    }
+
+    #[test]
+    fn icmp_forwarding_defaults_on_and_parses_boolean() {
+        let default_profile = parse_str(
+            "[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(GeneralSettings::from_profile(&default_profile).icmp_forwarding);
+
+        let disabled_profile = parse_str(
+            "[General]\nicmp-forwarding=false\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let settings = GeneralSettings::from_profile(&disabled_profile);
+        assert!(!settings.icmp_forwarding);
+        assert!(
+            !settings
+                .platform_noop_keys
+                .iter()
+                .any(|key| key == "icmp-forwarding")
         );
     }
 

@@ -58,6 +58,7 @@ impl TempRoot {
             format!(
                 "[General]\n\
                  loglevel = info\n\
+                 icmp-forwarding = true\n\
                  read-etc-hosts = false\n\
                  dns-server = {peer}:{DNS_PORT}\n\
                  [Proxy Group]\n\
@@ -566,6 +567,19 @@ fn proxy_round_trip(runtime: &RuntimeChild) {
     assert_eq!(echoed, TUNNEL_PAYLOAD);
 }
 
+fn icmp_round_trip(peer: Ipv4Addr) {
+    let output = Command::new("ping")
+        .args(["-c", "1", "-W", "3", &peer.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ICMP echo forwarding failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn ip(arguments: &[&str]) -> Output {
     Command::new("ip")
         .env("LC_ALL", "C")
@@ -669,6 +683,7 @@ fn privileged_tun_outbound_loop_exclusion() {
     wait_for_provider_refresh(&mut runtime);
     query_dns(&runtime);
     proxy_round_trip(&runtime);
+    icmp_round_trip(peer);
 
     let output = runtime.terminate();
     assert!(

@@ -169,7 +169,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     ),
     registered("udp-priority", CapabilityStatus::Active),
     registered("block-quic", CapabilityStatus::Active),
-    registered("icmp-forwarding", CapabilityStatus::ParseOnly),
+    registered("icmp-forwarding", CapabilityStatus::Partial),
     registered("proxy-restricted-to-lan", CapabilityStatus::Active),
     registered("gateway-restricted-to-lan", CapabilityStatus::Active),
     registered("allow-wifi-access", CapabilityStatus::Active),
