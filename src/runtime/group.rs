@@ -8,6 +8,10 @@ use crate::runtime::outbound::tcp_retransmission::{
 };
 use crate::runtime::outbound::{self, Outbound, ResolvedAddresses};
 use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
+use crate::runtime::state::{
+    PersistedGroupMemberState, PersistedGroupRuntimeState, PersistedGroupState,
+    PersistedSmartSiteState,
+};
 use crate::runtime::stats::{ConnectionLog, RuntimeMetrics};
 use crate::runtime::stream::{AnyStream, format_route_chain_from_parts};
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
@@ -766,6 +770,7 @@ pub struct PolicyEngine {
     policy_generations: HashMap<String, AtomicU64>,
     group_dependents: HashMap<String, Vec<String>>,
     underlying_dependents: HashMap<String, Vec<String>>,
+    group_runtime_revision: AtomicU64,
     dial_opts: outbound::DialOptions,
     udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour,
     directories: crate::runtime::RuntimeDirectories,
@@ -819,6 +824,7 @@ impl PolicyEngine {
             policy_generations,
             group_dependents,
             underlying_dependents,
+            group_runtime_revision: AtomicU64::new(0),
             dial_opts,
             udp_policy_not_supported_behaviour,
             directories,
@@ -879,6 +885,293 @@ impl PolicyEngine {
                 previous_group,
                 group,
             );
+            if group.kind == GroupKind::Smart {
+                let previous_prefix = format!("{}\0", previous_group.name.to_ascii_lowercase());
+                for (key, record) in &previous_state.smart_sites {
+                    let Some(rest) = key.strip_prefix(&previous_prefix) else {
+                        continue;
+                    };
+                    let Some(member) = configured_group_member(group, &record.member) else {
+                        continue;
+                    };
+                    if record.recorded_at.elapsed() >= SMART_SITE_TTL {
+                        continue;
+                    }
+                    state.insert_smart_site(
+                        format!("{}\0{rest}", group.name.to_ascii_lowercase()),
+                        SmartSiteRecord {
+                            member: member.to_string(),
+                            ..record.clone()
+                        },
+                    );
+                }
+            }
+        }
+        drop(state);
+        self.mark_group_runtime_dirty();
+    }
+
+    pub(crate) async fn restore_group_runtime_state(&self, persisted: &PersistedGroupRuntimeState) {
+        let now = Instant::now();
+        let now_unix_ms = unix_time_ms();
+        let mut state = self.state.write().await;
+        for saved_group in &persisted.groups {
+            let Some(group) = self.table.find_group(&saved_group.name) else {
+                continue;
+            };
+            if group.kind.as_str() != saved_group.kind || !is_auto_group_kind(group.kind) {
+                continue;
+            }
+
+            if let Some(saved) = saved_group.last_eval_unix_ms {
+                if now_unix_ms.saturating_sub(saved) < duration_millis(group.interval)
+                    && let Some(saved) = instant_from_unix_ms(saved, now, now_unix_ms)
+                {
+                    state.last_eval.insert(group.name.clone(), saved);
+                }
+            }
+            restore_group_choice(
+                &mut state.url_test_winner,
+                group,
+                saved_group.url_test_winner.as_deref(),
+            );
+            restore_group_choice(
+                &mut state.smart_last_selected,
+                group,
+                saved_group.smart_last_selected.as_deref(),
+            );
+
+            for saved_member in &saved_group.members {
+                let Some(member) = configured_group_member(group, &saved_member.name) else {
+                    continue;
+                };
+                let checked_at = saved_member
+                    .checked_at_unix_ms
+                    .and_then(|saved| instant_from_unix_ms(saved, now, now_unix_ms));
+                let use_score_age_seconds = saved_member
+                    .use_score_updated_at_unix_ms
+                    .map(|saved| now_unix_ms.saturating_sub(saved) as f64 / 1_000.0)
+                    .unwrap_or(f64::INFINITY);
+                let use_score =
+                    saved_member.use_score * (1.0 - use_score_age_seconds / 7_200.0).max(0.0);
+                state.health.insert(
+                    health_key(&group.name, member),
+                    MemberHealth {
+                        rtt_ms: saved_member.rtt_ms,
+                        checked_at,
+                        last_probe: saved_member.last_probe_ok.map(|ok| GroupProbeSnapshot {
+                            ok,
+                            latency_ms: saved_member.last_probe_latency_ms,
+                            checked_at_unix_ms: saved_member
+                                .last_probe_checked_at_unix_ms
+                                .unwrap_or(0),
+                        }),
+                        last_udp_probe: saved_member.last_udp_probe_ok.map(|ok| {
+                            GroupUdpProbeSnapshot {
+                                ok,
+                                latency_ms: saved_member.last_udp_probe_latency_ms,
+                                checked_at_unix_ms: saved_member
+                                    .last_udp_probe_checked_at_unix_ms
+                                    .unwrap_or(0),
+                            }
+                        }),
+                        alive: saved_member.alive,
+                        fail_streak: saved_member.fail_streak,
+                        first_data_delay_ms: saved_member.first_data_delay_ms,
+                        packet_loss_avg: saved_member.packet_loss_avg.clamp(0.0, 1.0),
+                        tcp_retransmission_avg: saved_member
+                            .tcp_retransmission_avg
+                            .map(|ratio| ratio.clamp(0.0, 1.0)),
+                        tcp_retransmission_source: retransmission_source_from_str(
+                            &saved_member.tcp_retransmission_source,
+                        ),
+                        tcp_retransmission_samples: saved_member.tcp_retransmission_samples,
+                        tcp_retransmitted_segments: saved_member.tcp_retransmitted_segments,
+                        tcp_segments_out: saved_member.tcp_segments_out,
+                        handshake_ms: saved_member.handshake_ms,
+                        use_score,
+                        use_score_updated_at: (use_score > 0.0).then_some(now),
+                    },
+                );
+            }
+
+            if group.kind != GroupKind::Smart {
+                continue;
+            }
+            for site in &saved_group.smart_sites {
+                if now_unix_ms.saturating_sub(site.recorded_at_unix_ms)
+                    >= duration_millis(SMART_SITE_TTL)
+                {
+                    continue;
+                }
+                let Some(member) = configured_group_member(group, &site.member) else {
+                    continue;
+                };
+                if !matches!(site.protocol.as_str(), "TCP" | "UDP") || site.host.is_empty() {
+                    continue;
+                }
+                let Some(recorded_at) =
+                    instant_from_unix_ms(site.recorded_at_unix_ms, now, now_unix_ms)
+                else {
+                    continue;
+                };
+                state.insert_smart_site(
+                    smart_site_key(&group.name, &site.host, &site.protocol),
+                    SmartSiteRecord {
+                        member: member.to_string(),
+                        success: site.success,
+                        delay_ms: site.delay_ms,
+                        recorded_at,
+                    },
+                );
+            }
+        }
+        drop(state);
+        self.mark_group_runtime_dirty();
+    }
+
+    pub(crate) async fn group_runtime_state(&self) -> PersistedGroupRuntimeState {
+        let now = Instant::now();
+        let now_unix_ms = unix_time_ms();
+        let state = self.state.read().await;
+        let mut groups = Vec::new();
+        for group in self
+            .table
+            .groups
+            .values()
+            .filter(|group| is_auto_group_kind(group.kind))
+        {
+            let members = group
+                .members
+                .iter()
+                .chain(group.default_member.iter())
+                .filter_map(|member| {
+                    let health = state.health.get(&health_key(&group.name, member))?;
+                    let use_score = health.decayed_use_score(now);
+                    Some(PersistedGroupMemberState {
+                        name: member.clone(),
+                        rtt_ms: health.rtt_ms,
+                        checked_at_unix_ms: health
+                            .checked_at
+                            .map(|at| unix_ms_for_instant(at, now, now_unix_ms)),
+                        alive: health.alive,
+                        fail_streak: health.fail_streak,
+                        first_data_delay_ms: health.first_data_delay_ms,
+                        packet_loss_avg: health.packet_loss_avg,
+                        tcp_retransmission_avg: health.tcp_retransmission_avg,
+                        tcp_retransmission_source: health
+                            .tcp_retransmission_source
+                            .as_str()
+                            .to_string(),
+                        tcp_retransmission_samples: health.tcp_retransmission_samples,
+                        tcp_retransmitted_segments: health.tcp_retransmitted_segments,
+                        tcp_segments_out: health.tcp_segments_out,
+                        handshake_ms: health.handshake_ms,
+                        use_score,
+                        use_score_updated_at_unix_ms: (use_score > 0.0).then_some(now_unix_ms),
+                        last_probe_ok: health.last_probe.as_ref().map(|probe| probe.ok),
+                        last_probe_latency_ms: health
+                            .last_probe
+                            .as_ref()
+                            .and_then(|probe| probe.latency_ms),
+                        last_probe_checked_at_unix_ms: health
+                            .last_probe
+                            .as_ref()
+                            .map(|probe| probe.checked_at_unix_ms),
+                        last_udp_probe_ok: health.last_udp_probe.as_ref().map(|probe| probe.ok),
+                        last_udp_probe_latency_ms: health
+                            .last_udp_probe
+                            .as_ref()
+                            .and_then(|probe| probe.latency_ms),
+                        last_udp_probe_checked_at_unix_ms: health
+                            .last_udp_probe
+                            .as_ref()
+                            .map(|probe| probe.checked_at_unix_ms),
+                    })
+                })
+                .collect();
+            let group_prefix = format!("{}\0", group.name.to_ascii_lowercase());
+            let smart_sites = if group.kind == GroupKind::Smart {
+                state
+                    .smart_sites
+                    .iter()
+                    .filter_map(|(key, record)| {
+                        let rest = key.strip_prefix(&group_prefix)?;
+                        let (protocol, host) = rest.split_once('\0')?;
+                        if now.duration_since(record.recorded_at) >= SMART_SITE_TTL {
+                            return None;
+                        }
+                        Some(PersistedSmartSiteState {
+                            protocol: protocol.to_string(),
+                            host: host.to_string(),
+                            member: record.member.clone(),
+                            success: record.success,
+                            delay_ms: record.delay_ms,
+                            recorded_at_unix_ms: unix_ms_for_instant(
+                                record.recorded_at,
+                                now,
+                                now_unix_ms,
+                            ),
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            groups.push(PersistedGroupState {
+                name: group.name.clone(),
+                kind: group.kind.as_str().into(),
+                last_eval_unix_ms: state
+                    .last_eval
+                    .get(&group.name)
+                    .map(|at| unix_ms_for_instant(*at, now, now_unix_ms)),
+                url_test_winner: state.url_test_winner.get(&group.name).cloned(),
+                smart_last_selected: state.smart_last_selected.get(&group.name).cloned(),
+                members,
+                smart_sites,
+            });
+        }
+        PersistedGroupRuntimeState { groups }
+    }
+
+    pub(crate) fn group_runtime_revision(&self) -> u64 {
+        self.group_runtime_revision.load(Ordering::Acquire)
+    }
+
+    fn mark_group_runtime_dirty(&self) {
+        self.group_runtime_revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Start every due Smart group probe round without blocking the caller.
+    /// Other automatic groups retain their use-triggered `interval` semantics.
+    pub(crate) async fn schedule_smart_probes(
+        self: &Arc<Self>,
+        resolver: Option<Arc<DnsResolver>>,
+    ) {
+        let groups = self
+            .table
+            .groups
+            .values()
+            .filter(|group| group.kind == GroupKind::Smart)
+            .cloned()
+            .collect::<Vec<_>>();
+        for group in groups {
+            if !self.group_probe_due(&group).await {
+                continue;
+            }
+            let ProbeFlightRole::Leader(mut flight_guard) = self.begin_probe_flight(&group.name)
+            else {
+                continue;
+            };
+            let engine = Arc::clone(self);
+            let group = Arc::new(group);
+            let resolver = resolver.clone();
+            tokio::spawn(async move {
+                if engine.group_probe_due(group.as_ref()).await {
+                    engine.run_probe_batch(group, resolver).await;
+                }
+                flight_guard.complete();
+            });
         }
     }
 
@@ -1011,6 +1304,7 @@ impl PolicyEngine {
         for group in automatic_groups {
             self.bump_policy_generation(&group);
         }
+        self.mark_group_runtime_dirty();
         self.clear_policy_scoped_sessions();
     }
 
@@ -1810,6 +2104,7 @@ impl PolicyEngine {
         if route_changed {
             self.clear_policy_scoped_sessions();
         }
+        self.mark_group_runtime_dirty();
     }
 
     /// Apply probe-driven selection for url-test / fallback / smart.
@@ -1925,6 +2220,7 @@ impl PolicyEngine {
             self.bump_policy_generation(group);
             self.retest_active_connection_policy_and_kill_mismatch()
                 .await;
+            self.mark_group_runtime_dirty();
         }
         changed
     }
@@ -1945,6 +2241,7 @@ impl PolicyEngine {
             self.bump_policy_generation(group);
             self.retest_active_connection_policy_and_kill_mismatch()
                 .await;
+            self.mark_group_runtime_dirty();
         }
         changed
     }
@@ -3864,6 +4161,7 @@ impl PolicyEngine {
             .smart_last_selected
             .insert(group.to_string(), member.to_string());
         drop(state);
+        self.mark_group_runtime_dirty();
         if route_changed {
             self.bump_policy_generation(group);
         }
@@ -3904,6 +4202,7 @@ impl PolicyEngine {
             },
         );
         drop(state);
+        self.mark_group_runtime_dirty();
         if route_changed {
             self.bump_policy_generation(group);
         }
@@ -3939,6 +4238,7 @@ impl PolicyEngine {
             },
         );
         drop(state);
+        self.mark_group_runtime_dirty();
         if route_changed {
             self.bump_policy_generation(group);
         }
@@ -3956,6 +4256,8 @@ impl PolicyEngine {
         self.metrics
             .observe_smart_tcp_retransmission(observation.source, observation.sample);
         let Some(sample) = observation.sample else {
+            drop(state);
+            self.mark_group_runtime_dirty();
             return;
         };
         health.tcp_retransmission_avg =
@@ -3965,6 +4267,8 @@ impl PolicyEngine {
             .tcp_retransmitted_segments
             .saturating_add(sample.retransmitted_segments);
         health.tcp_segments_out = health.tcp_segments_out.saturating_add(sample.segments_out);
+        drop(state);
+        self.mark_group_runtime_dirty();
     }
 
     fn observe_smart_stream(
@@ -4429,6 +4733,8 @@ impl PolicyEngine {
                 .or_default()
                 .last_probe = Some(snapshot.clone());
         }
+        drop(state);
+        self.mark_group_runtime_dirty();
     }
 
     async fn record_udp_probe_snapshot(
@@ -4459,6 +4765,8 @@ impl PolicyEngine {
                 .or_default()
                 .last_udp_probe = Some(snapshot.clone());
         }
+        drop(state);
+        self.mark_group_runtime_dirty();
     }
 
     async fn probe_member_inner(
@@ -4573,8 +4881,16 @@ impl PolicyEngine {
         h.checked_at = Some(Instant::now());
         if let Some(rtt) = rtt {
             h.rtt_ms = Some(rtt);
+            if self
+                .table
+                .find_group(group)
+                .is_some_and(|group| group.kind == GroupKind::Smart)
+            {
+                h.first_data_delay_ms = Some(ewma(h.first_data_delay_ms, rtt.max(1) as f64, 0.2));
+            }
         }
         drop(st);
+        self.mark_group_runtime_dirty();
         if route_changed {
             self.bump_policy_generation(group);
         }
@@ -4588,6 +4904,7 @@ impl PolicyEngine {
         h.fail_streak = h.fail_streak.saturating_add(1);
         h.checked_at = Some(Instant::now());
         drop(st);
+        self.mark_group_runtime_dirty();
         if route_changed {
             self.bump_policy_generation(group);
         }
@@ -5231,6 +5548,47 @@ fn unix_time_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn instant_from_unix_ms(saved: u64, now: Instant, now_unix_ms: u64) -> Option<Instant> {
+    now.checked_sub(Duration::from_millis(now_unix_ms.saturating_sub(saved)))
+}
+
+fn unix_ms_for_instant(at: Instant, now: Instant, now_unix_ms: u64) -> u64 {
+    now_unix_ms.saturating_sub(now.saturating_duration_since(at).as_millis() as u64)
+}
+
+fn configured_group_member<'a>(group: &'a GroupDef, member: &str) -> Option<&'a str> {
+    group
+        .members
+        .iter()
+        .chain(group.default_member.iter())
+        .find(|candidate| candidate.eq_ignore_ascii_case(member))
+        .map(String::as_str)
+}
+
+fn restore_group_choice(
+    choices: &mut HashMap<String, String>,
+    group: &GroupDef,
+    saved: Option<&str>,
+) {
+    if let Some(member) = saved.and_then(|member| configured_group_member(group, member)) {
+        choices.insert(group.name.clone(), member.to_string());
+    }
+}
+
+fn retransmission_source_from_str(value: &str) -> TcpRetransmissionSource {
+    match value {
+        "linux-tcp-info" => TcpRetransmissionSource::LinuxTcpInfo,
+        "unsupported-platform" => TcpRetransmissionSource::UnsupportedPlatform,
+        "unsupported-transport" => TcpRetransmissionSource::UnsupportedTransport,
+        "sampling-error" => TcpRetransmissionSource::SamplingError,
+        _ => TcpRetransmissionSource::NotObserved,
+    }
 }
 
 fn health_key(group: &str, member: &str) -> String {
@@ -5985,6 +6343,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_group_runtime_state_survives_process_restart() {
+        let source = "[Proxy]\nLeaf = direct\n[Proxy Group]\nSmart = smart, Leaf\n";
+        let previous = engine_from_profile(source);
+        let group = previous.table().find_group("Smart").unwrap().clone();
+        previous.mark_alive("Smart", "Leaf", Some(42)).await;
+        previous
+            .record_probe_snapshot(
+                &group,
+                "Leaf",
+                GroupProbeSnapshot {
+                    ok: true,
+                    latency_ms: Some(42),
+                    checked_at_unix_ms: unix_time_ms(),
+                },
+            )
+            .await;
+        previous
+            .record_smart_handshake_success("Smart", "Leaf", Duration::from_millis(8))
+            .await;
+        previous
+            .record_smart_first_rx(
+                "Smart",
+                "Leaf",
+                "site.example.test",
+                "TCP",
+                Duration::from_millis(19),
+            )
+            .await;
+        previous
+            .state
+            .write()
+            .await
+            .last_eval
+            .insert("Smart".into(), Instant::now());
+
+        let persisted = previous.group_runtime_state().await;
+        let current = engine_from_profile(source);
+        current.restore_group_runtime_state(&persisted).await;
+
+        let report = current.smart_group_report(&group).await.unwrap();
+        assert_eq!(report.last_selected.as_deref(), Some("Leaf"));
+        assert_eq!(report.site_records, 1);
+        assert_eq!(report.members[0].last_test_ms, Some(42));
+        assert!(report.members[0].first_data_delay_ms.is_some());
+        assert!(report.members[0].use_score > 0.0);
+        assert!(current.state.read().await.last_eval.contains_key("Smart"));
+    }
+
+    #[tokio::test]
     async fn nested_group_probe_snapshot_resolves_through_multiple_groups() {
         let engine = engine_from_profile(
             "[Proxy]\n\
@@ -6228,6 +6635,28 @@ mod tests {
         wait_for_probe_starts(&hook, 2).await;
         wait_for_probe_flight(&engine, "Auto").await;
         assert_eq!(hook.starts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn smart_scheduler_starts_due_group_once_without_business_traffic() {
+        let engine = engine_from_profile("[Proxy Group]\nSmart = smart, REJECT\n");
+        let hook = install_probe_batch_hook(&engine);
+
+        engine.schedule_smart_probes(None).await;
+        wait_for_probe_starts(&hook, 1).await;
+        for _ in 0..8 {
+            engine.schedule_smart_probes(None).await;
+        }
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+
+        hook.release();
+        wait_for_probe_flight(&engine, "Smart").await;
+        assert!(engine.state.read().await.last_eval.contains_key("Smart"));
+        engine.schedule_smart_probes(None).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

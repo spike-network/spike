@@ -26,7 +26,7 @@ use crate::runtime::provider::refresh::{
     find_external_provider, list_external_providers, retry_backoff, scheduled_delay,
 };
 use crate::runtime::router::Router;
-use crate::runtime::state::{FakeIpStore, SelectionStore};
+use crate::runtime::state::{FakeIpStore, GroupRuntimeStore, SelectionStore};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
@@ -227,6 +227,7 @@ pub struct ControlPlane {
     pub profile_path: PathBuf,
     directories: crate::runtime::RuntimeDirectories,
     selection_store: Arc<SelectionStore>,
+    group_runtime_store: Arc<GroupRuntimeStore>,
     fake_ip_store: Arc<FakeIpStore>,
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
@@ -246,16 +247,22 @@ pub struct ControlPlane {
 #[derive(Clone)]
 pub(crate) struct RuntimeStores {
     selection: Arc<SelectionStore>,
+    group_runtime: Arc<GroupRuntimeStore>,
     fake_ip: Arc<FakeIpStore>,
 }
 
 impl RuntimeStores {
     pub(crate) async fn open(profile: &Path, state_root: &Path) -> Self {
-        let (selection, fake_ip) = tokio::join!(
+        let (selection, group_runtime, fake_ip) = tokio::join!(
             SelectionStore::open(profile, state_root),
+            GroupRuntimeStore::open(profile, state_root),
             FakeIpStore::open(profile, state_root)
         );
-        Self { selection, fake_ip }
+        Self {
+            selection,
+            group_runtime,
+            fake_ip,
+        }
     }
 }
 
@@ -289,6 +296,7 @@ impl ControlPlane {
             profile_path,
             directories,
             selection_store: stores.selection,
+            group_runtime_store: stores.group_runtime,
             fake_ip_store: stores.fake_ip,
             events,
             group_tests,
@@ -346,6 +354,13 @@ impl ControlPlane {
             last_changed_unix_ms: last.as_ref().map(|(changed_at, _)| *changed_at),
             last_source: last.map(|(_, source)| source),
         }
+    }
+
+    pub(crate) async fn flush_group_runtime_state(&self) -> Result<()> {
+        let snapshot = self.state.load_full();
+        self.group_runtime_store
+            .replace(snapshot.engine.group_runtime_state().await)
+            .await
     }
 
     pub fn readiness(&self) -> crate::runtime::ControlReadiness {
@@ -502,6 +517,7 @@ impl ControlPlane {
             Vec::new(),
             revision,
             &self.selection_store,
+            &self.group_runtime_store,
             &self.fake_ip_store,
             &self.directories,
             SnapshotLoadOptions {
@@ -785,6 +801,7 @@ impl ControlPlane {
             Vec::new(),
             revision,
             &self.selection_store,
+            &self.group_runtime_store,
             &self.fake_ip_store,
             &self.directories,
             SnapshotLoadOptions {
@@ -1627,6 +1644,37 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
     }
 }
 
+/// Maintain fixed-schedule Smart probes and coalesce automatic group state writes.
+pub(crate) async fn run_group_runtime_scheduler(plane: Arc<ControlPlane>) {
+    const TICK: Duration = Duration::from_secs(1);
+    let mut interval = tokio::time::interval(TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut persisted = None;
+    loop {
+        interval.tick().await;
+        let snapshot = plane.state.load_full();
+        let engine_identity = Arc::as_ptr(&snapshot.engine) as usize;
+        snapshot
+            .engine
+            .schedule_smart_probes(Some(Arc::clone(&snapshot.dns)))
+            .await;
+        let revision = snapshot.engine.group_runtime_revision();
+        if persisted == Some((engine_identity, revision)) {
+            continue;
+        }
+        match plane
+            .group_runtime_store
+            .replace(snapshot.engine.group_runtime_state().await)
+            .await
+        {
+            Ok(()) => persisted = Some((engine_identity, revision)),
+            Err(error) => {
+                warn!(%error, "persist group runtime state failed; keeping in-memory history")
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_snapshot(
     profile_path: &Path,
@@ -1643,6 +1691,7 @@ pub(crate) async fn load_snapshot(
         selects,
         1,
         &stores.selection,
+        &stores.group_runtime,
         &stores.fake_ip,
         directories,
         SnapshotLoadOptions {
@@ -1690,6 +1739,7 @@ async fn load_snapshot_at_revision(
     selects: Vec<(String, String)>,
     revision: u64,
     selection_store: &SelectionStore,
+    group_runtime_store: &GroupRuntimeStore,
     fake_ip_store: &Arc<FakeIpStore>,
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
@@ -1779,6 +1829,13 @@ async fn load_snapshot_at_revision(
         Arc::clone(options.runtime_metrics),
         directories.clone(),
     );
+    if options.activate_runtime_state {
+        if let Some(error) = group_runtime_store.take_load_warning() {
+            warn!(%error, "group runtime state ignored; starting with empty automatic history");
+        }
+        let persisted = group_runtime_store.snapshot().await;
+        engine.restore_group_runtime_state(&persisted).await;
+    }
 
     let remote_opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
         cache_dir: directories.cache_dir.clone(),

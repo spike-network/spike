@@ -6,12 +6,18 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 const SELECTION_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_SELECTION_STATE_BYTES: usize = 1024 * 1024;
+const GROUP_RUNTIME_STATE_SCHEMA_VERSION: u32 = 1;
+const MAX_GROUP_RUNTIME_STATE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_GROUP_RUNTIME_GROUPS: usize = 4_096;
+const MAX_GROUP_RUNTIME_MEMBERS: usize = 65_536;
+const MAX_GROUP_RUNTIME_SITES: usize = 10_000;
 const FAKE_IP_STATE_SCHEMA_VERSION: u32 = 2;
 const LEGACY_FAKE_IP_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_FAKE_IP_STATE_BYTES: usize = 8 * 1024 * 1024;
@@ -22,6 +28,67 @@ struct SelectionStateFile {
     schema_version: u32,
     #[serde(default)]
     selections: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PersistedGroupRuntimeState {
+    #[serde(default)]
+    pub groups: Vec<PersistedGroupState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PersistedGroupState {
+    pub name: String,
+    pub kind: String,
+    pub last_eval_unix_ms: Option<u64>,
+    pub url_test_winner: Option<String>,
+    pub smart_last_selected: Option<String>,
+    #[serde(default)]
+    pub members: Vec<PersistedGroupMemberState>,
+    #[serde(default)]
+    pub smart_sites: Vec<PersistedSmartSiteState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PersistedGroupMemberState {
+    pub name: String,
+    pub rtt_ms: Option<u64>,
+    pub checked_at_unix_ms: Option<u64>,
+    pub alive: bool,
+    pub fail_streak: u32,
+    pub first_data_delay_ms: Option<f64>,
+    pub packet_loss_avg: f64,
+    pub tcp_retransmission_avg: Option<f64>,
+    pub tcp_retransmission_source: String,
+    pub tcp_retransmission_samples: u64,
+    pub tcp_retransmitted_segments: u64,
+    pub tcp_segments_out: u64,
+    pub handshake_ms: Option<f64>,
+    pub use_score: f64,
+    pub use_score_updated_at_unix_ms: Option<u64>,
+    pub last_probe_ok: Option<bool>,
+    pub last_probe_latency_ms: Option<u64>,
+    pub last_probe_checked_at_unix_ms: Option<u64>,
+    pub last_udp_probe_ok: Option<bool>,
+    pub last_udp_probe_latency_ms: Option<u64>,
+    pub last_udp_probe_checked_at_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PersistedSmartSiteState {
+    pub protocol: String,
+    pub host: String,
+    pub member: String,
+    pub success: bool,
+    pub delay_ms: Option<u64>,
+    pub recorded_at_unix_ms: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct GroupRuntimeStateFile {
+    schema_version: u32,
+    #[serde(default)]
+    groups: Vec<PersistedGroupState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +170,61 @@ pub(crate) struct SelectionStore {
     load_warning: StdMutex<Option<String>>,
 }
 
+#[derive(Debug)]
+pub(crate) struct GroupRuntimeStore {
+    path: PathBuf,
+    state: Mutex<PersistedGroupRuntimeState>,
+    load_warning: StdMutex<Option<String>>,
+    rewrite_required: AtomicBool,
+}
+
+impl GroupRuntimeStore {
+    pub(crate) async fn open(profile: &Path, state_root: &Path) -> Arc<Self> {
+        Self::open_at(profile, state_root.to_path_buf()).await
+    }
+
+    async fn open_at(profile: &Path, state_root: PathBuf) -> Arc<Self> {
+        let path = group_runtime_state_path(profile, &state_root);
+        let (state, load_warning) = match read_group_runtime_state(&path).await {
+            Ok(state) => (state, None),
+            Err(error) => (
+                PersistedGroupRuntimeState::default(),
+                Some(format!("{error:#}")),
+            ),
+        };
+        let rewrite_required = load_warning.is_some();
+        Arc::new(Self {
+            path,
+            state: Mutex::new(state),
+            load_warning: StdMutex::new(load_warning),
+            rewrite_required: AtomicBool::new(rewrite_required),
+        })
+    }
+
+    pub(crate) fn take_load_warning(&self) -> Option<String> {
+        self.load_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    pub(crate) async fn snapshot(&self) -> PersistedGroupRuntimeState {
+        self.state.lock().await.clone()
+    }
+
+    pub(crate) async fn replace(&self, next: PersistedGroupRuntimeState) -> Result<()> {
+        validate_group_runtime_state(&next)?;
+        let mut state = self.state.lock().await;
+        if *state == next && !self.rewrite_required.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        write_group_runtime_state(&self.path, &next).await?;
+        *state = next;
+        self.rewrite_required.store(false, Ordering::Release);
+        Ok(())
+    }
+}
+
 impl SelectionStore {
     pub(crate) async fn open(profile: &Path, state_root: &Path) -> Arc<Self> {
         Self::open_at(profile, state_root.to_path_buf()).await
@@ -175,6 +297,13 @@ fn selection_state_path(profile: &Path, state_root: &Path) -> PathBuf {
         .join(format!("{identity}.json"))
 }
 
+fn group_runtime_state_path(profile: &Path, state_root: &Path) -> PathBuf {
+    let identity = profile_state_identity(profile, b"spike-group-runtime-v1\0");
+    state_root
+        .join("group-runtime")
+        .join(format!("{identity}.json"))
+}
+
 fn fake_ip_state_path(profile: &Path, state_root: &Path) -> PathBuf {
     let identity = profile_state_identity(profile, b"spike-fake-ip-v1\0");
     state_root.join("fake-ip").join(format!("{identity}.json"))
@@ -211,6 +340,112 @@ async fn read_selection_state(path: &Path) -> Result<BTreeMap<String, String>> {
         );
     }
     Ok(state.selections)
+}
+
+async fn read_group_runtime_state(path: &Path) -> Result<PersistedGroupRuntimeState> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedGroupRuntimeState::default());
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    if bytes.len() > MAX_GROUP_RUNTIME_STATE_BYTES {
+        bail!(
+            "group runtime state {} is too large ({} bytes, max {MAX_GROUP_RUNTIME_STATE_BYTES})",
+            path.display(),
+            bytes.len()
+        );
+    }
+    let state: GroupRuntimeStateFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse group runtime state {}", path.display()))?;
+    if state.schema_version != GROUP_RUNTIME_STATE_SCHEMA_VERSION {
+        bail!(
+            "group runtime state {} has unsupported schema version {}",
+            path.display(),
+            state.schema_version
+        );
+    }
+    let state = PersistedGroupRuntimeState {
+        groups: state.groups,
+    };
+    validate_group_runtime_state(&state)?;
+    Ok(state)
+}
+
+async fn write_group_runtime_state(path: &Path, state: &PersistedGroupRuntimeState) -> Result<()> {
+    validate_group_runtime_state(state)?;
+    let mut groups = state.groups.clone();
+    groups.sort_by(|left, right| left.name.cmp(&right.name));
+    for group in &mut groups {
+        group
+            .members
+            .sort_by(|left, right| left.name.cmp(&right.name));
+        group.smart_sites.sort_by(|left, right| {
+            left.protocol
+                .cmp(&right.protocol)
+                .then_with(|| left.host.cmp(&right.host))
+        });
+    }
+    let mut bytes = serde_json::to_vec_pretty(&GroupRuntimeStateFile {
+        schema_version: GROUP_RUNTIME_STATE_SCHEMA_VERSION,
+        groups,
+    })?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_GROUP_RUNTIME_STATE_BYTES {
+        bail!("group runtime state exceeds {MAX_GROUP_RUNTIME_STATE_BYTES} bytes");
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || write_state_file_sync(&path, &bytes, "group runtime"))
+        .await
+        .context("group runtime state writer task failed")?
+}
+
+fn validate_group_runtime_state(state: &PersistedGroupRuntimeState) -> Result<()> {
+    if state.groups.len() > MAX_GROUP_RUNTIME_GROUPS {
+        bail!("group runtime state exceeds {MAX_GROUP_RUNTIME_GROUPS} groups");
+    }
+    let members = state
+        .groups
+        .iter()
+        .map(|group| group.members.len())
+        .sum::<usize>();
+    if members > MAX_GROUP_RUNTIME_MEMBERS {
+        bail!("group runtime state exceeds {MAX_GROUP_RUNTIME_MEMBERS} members");
+    }
+    let sites = state
+        .groups
+        .iter()
+        .map(|group| group.smart_sites.len())
+        .sum::<usize>();
+    if sites > MAX_GROUP_RUNTIME_SITES {
+        bail!("group runtime state exceeds {MAX_GROUP_RUNTIME_SITES} Smart sites");
+    }
+    for group in &state.groups {
+        for member in &group.members {
+            for value in [
+                member.first_data_delay_ms,
+                member.handshake_ms,
+                Some(member.use_score),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !value.is_finite() || value < 0.0 {
+                    bail!("group runtime state contains an invalid metric");
+                }
+            }
+            for ratio in [Some(member.packet_loss_avg), member.tcp_retransmission_avg]
+                .into_iter()
+                .flatten()
+            {
+                if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+                    bail!("group runtime state contains an invalid ratio");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn write_selection_state(path: &Path, selections: &BTreeMap<String, String>) -> Result<()> {
@@ -422,6 +657,97 @@ mod tests {
                 .contains("unsupported schema version 99")
         );
         assert!(store.take_load_warning().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_runtime_state_is_atomic_private_bounded_and_reloadable() {
+        let root = temp_root("group-runtime-roundtrip");
+        let profile = root.join("profile.conf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let store = GroupRuntimeStore::open_at(&profile, root.join("state")).await;
+        let state = PersistedGroupRuntimeState {
+            groups: vec![PersistedGroupState {
+                name: "Automatic".into(),
+                kind: "smart".into(),
+                last_eval_unix_ms: Some(123),
+                url_test_winner: None,
+                smart_last_selected: Some("Leaf".into()),
+                members: vec![PersistedGroupMemberState {
+                    name: "Leaf".into(),
+                    rtt_ms: Some(42),
+                    checked_at_unix_ms: Some(123),
+                    alive: true,
+                    fail_streak: 0,
+                    first_data_delay_ms: Some(19.5),
+                    packet_loss_avg: 0.01,
+                    tcp_retransmission_avg: Some(0.02),
+                    tcp_retransmission_source: "linux-tcp-info".into(),
+                    tcp_retransmission_samples: 3,
+                    tcp_retransmitted_segments: 1,
+                    tcp_segments_out: 50,
+                    handshake_ms: Some(8.0),
+                    use_score: 7.0,
+                    use_score_updated_at_unix_ms: Some(123),
+                    last_probe_ok: Some(true),
+                    last_probe_latency_ms: Some(42),
+                    last_probe_checked_at_unix_ms: Some(123),
+                    last_udp_probe_ok: None,
+                    last_udp_probe_latency_ms: None,
+                    last_udp_probe_checked_at_unix_ms: None,
+                }],
+                smart_sites: vec![PersistedSmartSiteState {
+                    protocol: "TCP".into(),
+                    host: "site.example.test".into(),
+                    member: "Leaf".into(),
+                    success: true,
+                    delay_ms: Some(20),
+                    recorded_at_unix_ms: 123,
+                }],
+            }],
+        };
+        store.replace(state.clone()).await.unwrap();
+        assert_eq!(store.snapshot().await, state);
+
+        let reopened = GroupRuntimeStore::open_at(&profile, root.join("state")).await;
+        assert_eq!(reopened.snapshot().await, state);
+        let decoded: GroupRuntimeStateFile =
+            serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
+        assert_eq!(decoded.schema_version, GROUP_RUNTIME_STATE_SCHEMA_VERSION);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&store.path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_group_runtime_state_warns_and_falls_back_empty() {
+        let root = temp_root("group-runtime-invalid");
+        let profile = root.join("profile.conf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let path = group_runtime_state_path(&profile, &root.join("state"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"{"schema_version":99,"groups":[]}"#).unwrap();
+
+        let store = GroupRuntimeStore::open_at(&profile, root.join("state")).await;
+        assert!(store.snapshot().await.groups.is_empty());
+        assert!(
+            store
+                .take_load_warning()
+                .unwrap()
+                .contains("unsupported schema version 99")
+        );
+        store.replace(Default::default()).await.unwrap();
+        let reopened = GroupRuntimeStore::open_at(&profile, root.join("state")).await;
+        assert!(reopened.take_load_warning().is_none());
+        assert!(reopened.snapshot().await.groups.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -1163,11 +1163,11 @@ fn group_classification(name: &str) -> Classification {
         ),
         "url-test" | "url" => classified(
             CapabilityStatus::Partial,
-            "HTTP HEAD health selection is implemented without persistent health state",
+            "HTTP HEAD health selection and bounded persistent health state are implemented",
         ),
         "fallback" => classified(
             CapabilityStatus::Partial,
-            "ordered health fallback is implemented without persistent health state",
+            "ordered health fallback and bounded persistent health state are implemented",
         ),
         "load-balance" => classified(
             CapabilityStatus::Partial,
@@ -1175,7 +1175,7 @@ fn group_classification(name: &str) -> Classification {
         ),
         "smart" => classified(
             CapabilityStatus::Partial,
-            "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, and sparse probes are implemented without persistent runtime history",
+            "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, fixed-schedule sparse probes, and bounded persistent runtime history are implemented",
         ),
         "subnet" | "ssid" => classified(
             CapabilityStatus::ParseOnly,

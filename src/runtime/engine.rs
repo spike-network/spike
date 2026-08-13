@@ -30,7 +30,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
-use tracing::{Instrument, error, info};
+use tracing::{Instrument, error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -486,6 +486,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         let plane_refresh = Arc::clone(&plane);
         tokio::spawn(control::run_provider_refresh_scheduler(plane_refresh))
     };
+    let group_runtime_task = {
+        let plane_groups = Arc::clone(&plane);
+        tokio::spawn(control::run_group_runtime_scheduler(plane_groups))
+    };
     let network_change_task = {
         let plane_network = Arc::clone(&plane);
         tokio::spawn(async move {
@@ -823,13 +827,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     control_tasks.abort_all();
     while control_tasks.join_next().await.is_some() {}
     provider_refresh_task.abort();
+    group_runtime_task.abort();
     network_change_task.abort();
     signal_reload_task.abort();
     if let Some(task) = profile_watch_task {
         task.abort();
     }
-    drop(plane);
-
     while let Ok(accepted) = accepted_rx.try_recv() {
         track_connection(
             &mut connection_tasks,
@@ -901,6 +904,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     for runtime in tproxy_udp_runtimes {
         runtime.shutdown().await?;
     }
+    if let Err(error) = plane.flush_group_runtime_state().await {
+        warn!(%error, "final group runtime state flush failed");
+    }
+    drop(plane);
     drop(state);
     route_rollback?;
     tproxy_rollback?;
