@@ -1470,6 +1470,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "geiserx_ts_netstack_smoltcp"
+version = "0.43.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "519446d8701268af86aeaea998345d7220311cf2a988c887df5e8bd8df6574ca"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "geiserx_ts_netstack_smoltcp_core",
+ "geiserx_ts_netstack_smoltcp_socket",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "geiserx_ts_netstack_smoltcp_core"
+version = "0.43.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673500bfe7bb7608bf7e9060a65823b89495a4f03643114d76f4e2b34ac99872"
+dependencies = [
+ "bytes",
+ "flume",
+ "heapless",
+ "smoltcp",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "geiserx_ts_netstack_smoltcp_socket"
+version = "0.43.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f49df768038a3f793d30196b7c27b6b5be8bd294222fb350c5f1610e4767ea0c"
+dependencies = [
+ "bytes",
+ "geiserx_ts_netstack_smoltcp_core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3630,6 +3670,7 @@ dependencies = [
  "fancy-regex",
  "flate2",
  "futures-util",
+ "geiserx_ts_netstack_smoltcp",
  "getrandom 0.4.3",
  "h2",
  "h3",
@@ -3673,7 +3714,6 @@ dependencies = [
  "tower-http 0.7.0",
  "tracing",
  "tracing-subscriber",
- "ts_netstack_smoltcp",
  "webpki-roots",
 ]
 
@@ -4117,46 +4157,6 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
-
-[[package]]
-name = "ts_netstack_smoltcp"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f8a0e5c0148612f790ba13ef5978437233a435e6738c44bcc129de804c39d7f"
-dependencies = [
- "bytes",
- "futures-util",
- "tokio",
- "tracing",
- "ts_netstack_smoltcp_core",
- "ts_netstack_smoltcp_socket",
-]
-
-[[package]]
-name = "ts_netstack_smoltcp_core"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3286fa0a2c03a7df8ad4a862d78c885638cbff8f9a414975d3f0933a90406495"
-dependencies = [
- "bytes",
- "flume",
- "heapless",
- "smoltcp",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "ts_netstack_smoltcp_socket"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbb07daadb7824a12ae2a383fa7ad5fde4cbcd93940fafe63ee611a5937cd305"
-dependencies = [
- "bytes",
- "tokio",
- "tracing",
- "ts_netstack_smoltcp_core",
-]
 
 [[package]]
 name = "typenum"

@@ -38,7 +38,7 @@ readonly cases=(
     "shadowsocks|shadowsocks|interop-shadowsocks|interop_shadowsocks|shadowsocks_2017_2022_and_simple_obfs_interoperate|tcp,udp,auth"
     "shadow-tls|shadow-tls|interop-shadow-tls|interop_shadow_tls|shadow_tls_v2_v3_auth_and_tcp_interoperate|tcp,auth"
     "ssh|ssh|interop-ssh|interop_ssh|ssh_channel_endurance|tcp,multi-channel,long-connection,idle,restart,chained"
-    "wireguard|wireguard|interop-wireguard|interop_wireguard|wireguard_tcp_udp_dns_auth_and_underlying_interoperate|tcp,udp,restart"
+    "wireguard|wireguard|interop-wireguard|interop_wireguard|wireguard_l3_endurance|tcp,udp,dns,multi-peer,fragmentation,endpoint-refresh,chained"
     "tailscale|tailscale|interop-tailscale|interop_tailscale|tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate|tcp,udp,restart"
     "external|external|interop-external|interop_external|external_tcp_udp_restart_and_shutdown_interoperate|tcp,udp,restart"
     "snell-v1-v5|snell|interop-snell|interop_snell|snell_v1_v5_endurance|tcp,udp,reuse,restart"

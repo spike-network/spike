@@ -149,7 +149,9 @@ russh = { version = "0.62.5", default-features = false, features = [
   "ring",
   "rsa",
 ] }
-ts_netstack_smoltcp = { version = "0.4.0", features = ["tokio"] }
+ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "0.43.1", features = [
+  "tokio",
+] }
 
 [build-dependencies]
 brotli = "8"

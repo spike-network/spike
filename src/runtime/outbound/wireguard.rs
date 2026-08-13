@@ -17,6 +17,7 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::hash::Hash;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -1388,12 +1389,25 @@ fn cached_session(key: &PoolKey) -> Option<Arc<WireGuardSession>> {
 fn store_session(key: PoolKey, session: Arc<WireGuardSession>) {
     let mut pool = session_pool().lock().unwrap();
     pool.retain(|_, session| session.is_healthy());
-    if pool.len() >= MAX_POOLED_SESSIONS
-        && let Some(evicted) = pool
+    insert_bounded_session(&mut pool, key, session, MAX_POOLED_SESSIONS);
+}
+
+fn insert_bounded_session<K, V>(
+    pool: &mut HashMap<K, Arc<V>>,
+    key: K,
+    session: Arc<V>,
+    capacity: usize,
+) where
+    K: Clone + Eq + Hash,
+{
+    assert!(capacity > 0, "session pool capacity must be non-zero");
+    while !pool.contains_key(&key) && pool.len() >= capacity {
+        let evicted = pool
             .iter()
             .find(|(_, session)| Arc::strong_count(session) == 1)
             .map(|(key, _)| key.clone())
-    {
+            .or_else(|| pool.keys().next().cloned());
+        let evicted = evicted.expect("a full session pool must contain an entry");
         pool.remove(&evicted);
     }
     pool.insert(key, session);
@@ -2019,6 +2033,33 @@ mod tests {
         let cleared = normalize_layer3_ecn(bytes::Bytes::from(packet), EcnMode::Off);
         assert_eq!(cleared[0], 0x6a);
         assert_eq!(cleared[1], 0xc3);
+    }
+
+    #[test]
+    fn session_pool_stays_bounded_and_prefers_idle_entries() {
+        let active = Arc::new(());
+        let active_lease = Arc::clone(&active);
+        let mut pool = HashMap::from([("active", active), ("idle", Arc::new(()))]);
+
+        insert_bounded_session(&mut pool, "new", Arc::new(()), 2);
+
+        assert_eq!(pool.len(), 2);
+        assert!(pool.contains_key("active"));
+        assert!(pool.contains_key("new"));
+        assert!(!pool.contains_key("idle"));
+        drop(active_lease);
+
+        let first = Arc::new(());
+        let second = Arc::new(());
+        let _first_lease = Arc::clone(&first);
+        let _second_lease = Arc::clone(&second);
+        let third = Arc::new(());
+        let _third_lease = Arc::clone(&third);
+        let mut all_active =
+            HashMap::from([("first", first), ("second", second), ("third", third)]);
+        insert_bounded_session(&mut all_active, "new", Arc::new(()), 2);
+        assert_eq!(all_active.len(), 2);
+        assert!(all_active.contains_key("new"));
     }
 
     fn ipv4_checksum(packet: &[u8]) -> u16 {

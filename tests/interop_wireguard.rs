@@ -50,6 +50,14 @@ struct TestFiles {
     wg_confs: PathBuf,
 }
 
+struct ProfilePeer<'a> {
+    public_key: &'a [u8; 32],
+    preshared_key: &'a [u8; 32],
+    endpoint_host: String,
+    endpoint_port: u16,
+    allowed_ips: String,
+}
+
 impl TestFiles {
     fn new(server: &KeyPair, client: &KeyPair, preshared_key: &[u8; 32]) -> Self {
         let directory = std::env::temp_dir().join(format!(
@@ -143,6 +151,64 @@ impl TestFiles {
         .unwrap();
         profile
     }
+
+    fn multi_peer_profile(
+        &self,
+        name: &str,
+        client_private: &[u8; 32],
+        peers: &[ProfilePeer<'_>],
+        dns_server: Ipv4Addr,
+        underlying: bool,
+    ) -> PathBuf {
+        let profile = self.directory.join(format!("{name}.conf"));
+        let encode = |key: &[u8; 32]| base64::engine::general_purpose::STANDARD.encode(key);
+        let underlay = if underlying {
+            format!(
+                "Underlay = ss, 127.0.0.1, {SS_PORT_PLACEHOLDER}, encrypt-method=aes-128-gcm, password={SS_PASSWORD}, udp-relay=true\n"
+            )
+        } else {
+            String::new()
+        };
+        let underlying_parameter = if underlying {
+            ", underlying-proxy=Underlay"
+        } else {
+            ""
+        };
+        let peers = peers
+            .iter()
+            .map(|peer| {
+                format!(
+                    "peer = (public-key = {}, preshared-key = {}, allowed-ips = \"{}\", endpoint = {}:{}, keepalive = 5)\n",
+                    encode(peer.public_key),
+                    encode(peer.preshared_key),
+                    peer.allowed_ips,
+                    peer.endpoint_host,
+                    peer.endpoint_port,
+                )
+            })
+            .collect::<String>();
+        std::fs::write(
+            &profile,
+            format!(
+                "[Proxy]\n\
+                 {underlay}\
+                 Reference = wireguard, section-name=reference{underlying_parameter}\n\
+                 \n\
+                 [WireGuard reference]\n\
+                 private-key = {}\n\
+                 self-ip = {TUNNEL_CLIENT}\n\
+                 dns-server = {dns_server}:{DNS_PORT}\n\
+                 mtu = 1280\n\
+                 {peers}\
+                 \n\
+                 [Rule]\n\
+                 FINAL,Reference\n",
+                encode(client_private),
+            ),
+        )
+        .unwrap();
+        profile
+    }
 }
 
 impl Drop for TestFiles {
@@ -181,6 +247,7 @@ impl SpikeProcess {
                 "run",
                 "--file",
                 profile.to_str().unwrap(),
+                "--no-profile-watch",
                 "--listen",
                 "127.0.0.1",
                 "--http-port",
@@ -596,6 +663,321 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
     network.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker NET_ADMIN; run only through the opt-in endurance runner"]
+async fn wireguard_l3_endurance() {
+    let network = DockerNetwork::start("wireguard-endurance", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "wireguard-endurance-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_NAME)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let origin_ip = ipv4_address(&origin, &network);
+    let udp_echo = DockerService::start(
+        DockerServiceSpec::new(
+            "wireguard-endurance-udp-echo",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .command([
+            "socat",
+            "UDP4-RECVFROM:7777,fork,reuseaddr",
+            "EXEC:/bin/cat",
+        ]),
+    )
+    .unwrap();
+    let udp_echo_ip = ipv4_address(&udp_echo, &network);
+
+    let dns = DockerService::start(
+        DockerServiceSpec::new(
+            "wireguard-endurance-dns",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .network_alias("dns.example.test")
+        .command([
+            "python3".to_string(),
+            "-c".to_string(),
+            format!(
+                "import socket,struct\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('0.0.0.0',{DNS_PORT}))\nwhile True:\n q,p=s.recvfrom(4096)\n r=bytearray(q); r[2:4]=b'\\x81\\x80'; r[6:8]=b'\\x00\\x01'; r+=b'\\xc0\\x0c\\x00\\x01\\x00\\x01\\x00\\x00\\x00\\x3c\\x00\\x04'+socket.inet_aton('{origin_ip}'); s.sendto(r,p)"
+            ),
+        ]),
+    )
+    .unwrap();
+    let dns_ip = ipv4_address(&dns, &network);
+
+    let server_a = KeyPair::generate();
+    let server_b = KeyPair::generate();
+    let client = KeyPair::generate();
+    let psk_a = rand::random::<[u8; 32]>();
+    let psk_b = rand::random::<[u8; 32]>();
+    let files_a = TestFiles::new(&server_a, &client, &psk_a);
+    let files_b = TestFiles::new(&server_b, &client, &psk_b);
+    let bridge_gateway = network.host_gateway().unwrap();
+    let server_a_service = start_wireguard_server(
+        &network,
+        "wireguard-endurance-server-a",
+        &files_a,
+        &bridge_gateway,
+    );
+    let server_b_service = start_wireguard_server(
+        &network,
+        "wireguard-endurance-server-b",
+        &files_b,
+        &bridge_gateway,
+    );
+    let endpoint_a = server_a_service
+        .wait_for_udp(WG_PORT, Duration::from_secs(30))
+        .unwrap();
+    let endpoint_b = server_b_service
+        .wait_for_udp(WG_PORT, Duration::from_secs(30))
+        .unwrap();
+    wait_for_wireguard(&server_a_service);
+    wait_for_wireguard(&server_b_service);
+
+    let route_a = format!("{origin_ip}/32,{udp_echo_ip}/32");
+    let route_b = format!("{dns_ip}/32");
+    let direct_profile = files_a.multi_peer_profile(
+        "direct-endurance",
+        &client.private,
+        &[
+            ProfilePeer {
+                public_key: &server_a.public,
+                preshared_key: &psk_a,
+                endpoint_host: endpoint_a.ip().to_string(),
+                endpoint_port: endpoint_a.port(),
+                allowed_ips: route_a.clone(),
+            },
+            ProfilePeer {
+                public_key: &server_b.public,
+                preshared_key: &psk_b,
+                endpoint_host: endpoint_b.ip().to_string(),
+                endpoint_port: endpoint_b.port(),
+                allowed_ips: route_b.clone(),
+            },
+        ],
+        dns_ip,
+        false,
+    );
+    let direct = SpikeProcess::start(direct_profile, None).await;
+    run_l3_workload(
+        direct.http_port,
+        direct.socks_port,
+        origin_ip,
+        udp_echo_ip,
+        dns_ip,
+    )
+    .await;
+    drop(direct);
+
+    let shadowsocks = DockerService::start(
+        DockerServiceSpec::new(
+            "wireguard-endurance-underlying",
+            interop::reference_image("shadowsocks-rust").unwrap(),
+        )
+        .network(&network)
+        .extra_host(WG_ENDPOINT_NAME, network.host_gateway().unwrap())
+        .publish(PublishedPort::udp(8388))
+        .mount_read_only(
+            root.join("testdata/interop/shadowsocks-rust.json"),
+            "/etc/shadowsocks-rust/config.json",
+        ),
+    )
+    .unwrap();
+    let shadowsocks_port = shadowsocks
+        .wait_for_udp(8388, Duration::from_secs(20))
+        .unwrap()
+        .port();
+    let chained_endpoint_a = server_a_service
+        .host_port_at(PublishedPort::udp(WG_PORT), &bridge_gateway)
+        .unwrap();
+    let chained_endpoint_b = server_b_service
+        .host_port_at(PublishedPort::udp(WG_PORT), &bridge_gateway)
+        .unwrap();
+    let chained_profile = files_a.multi_peer_profile(
+        "chained-endurance",
+        &client.private,
+        &[
+            ProfilePeer {
+                public_key: &server_a.public,
+                preshared_key: &psk_a,
+                endpoint_host: WG_ENDPOINT_NAME.to_string(),
+                endpoint_port: chained_endpoint_a,
+                allowed_ips: route_a,
+            },
+            ProfilePeer {
+                public_key: &server_b.public,
+                preshared_key: &psk_b,
+                endpoint_host: WG_ENDPOINT_NAME.to_string(),
+                endpoint_port: chained_endpoint_b,
+                allowed_ips: route_b,
+            },
+        ],
+        dns_ip,
+        true,
+    );
+    let chained = SpikeProcess::start(chained_profile, Some(shadowsocks_port)).await;
+    run_l3_workload(
+        chained.http_port,
+        chained.socks_port,
+        origin_ip,
+        udp_echo_ip,
+        dns_ip,
+    )
+    .await;
+    drop(chained);
+
+    let endpoint_dns = EndpointDns::start(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST).await;
+    let endpoint_relay = EndpointRelay::start(
+        endpoint_a.port(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint_a.port())),
+    )
+    .await;
+    let refresh_profile = files_a.profile(
+        "endpoint-refresh-endurance",
+        &client.private,
+        &server_a.public,
+        &psk_a,
+        WG_REFRESH_NAME,
+        endpoint_a.port(),
+        dns_ip,
+        false,
+        Some(endpoint_dns.address),
+    );
+    let refreshing = SpikeProcess::start(refresh_profile, None).await;
+    for _ in 0..interop::soak_concurrency() {
+        assert_http_round_trip(refreshing.http_port, &origin_ip.to_string()).await;
+    }
+    assert_eq!(endpoint_relay.forwarded(), 0);
+    let initial_queries = endpoint_dns.query_count();
+    endpoint_dns.switch();
+    for _ in 0..100 {
+        if endpoint_dns.query_count() > initial_queries {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        endpoint_dns.query_count() > initial_queries,
+        "WireGuard endpoint was not re-resolved during endurance coverage"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for _ in 0..interop::soak_concurrency() {
+        assert_http_round_trip(refreshing.http_port, &origin_ip.to_string()).await;
+    }
+    assert!(
+        endpoint_relay.forwarded() > 0,
+        "WireGuard did not move encrypted datagrams to the refreshed endpoint"
+    );
+    drop(refreshing);
+
+    for service in [&server_a_service, &server_b_service] {
+        let show = wireguard_show(service);
+        assert!(
+            show.contains("latest handshake") && show.contains("transfer:"),
+            "{show}"
+        );
+    }
+    let shadowsocks_log = std::fs::read_to_string(shadowsocks.stop().unwrap()).unwrap();
+    assert!(shadowsocks_log.contains("ssserver-rust:v1.24.0@sha256:"));
+    let server_a_log = std::fs::read_to_string(server_a_service.stop().unwrap()).unwrap();
+    let server_b_log = std::fs::read_to_string(server_b_service.stop().unwrap()).unwrap();
+    assert!(server_a_log.contains("wireguard:1.0.20260223-r0-ls120@sha256:"));
+    assert!(server_b_log.contains("wireguard:1.0.20260223-r0-ls120@sha256:"));
+    let udp_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(udp_log.contains("nicolaka/netshoot:v0.14@sha256:"));
+    let dns_log = std::fs::read_to_string(dns.stop().unwrap()).unwrap();
+    assert!(dns_log.contains("nicolaka/netshoot:v0.14@sha256:"));
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(
+        origin_log.matches("GET / HTTP/1.1").count()
+            >= (2 * interop::soak_iterations() + 2) * interop::soak_concurrency()
+    );
+    network.stop().unwrap();
+}
+
+fn ipv4_address(service: &DockerService, network: &DockerNetwork) -> Ipv4Addr {
+    match service.network_address(network, IpFamily::Ipv4).unwrap() {
+        IpAddr::V4(address) => address,
+        IpAddr::V6(_) => unreachable!(),
+    }
+}
+
+fn start_wireguard_server(
+    network: &DockerNetwork,
+    name: &str,
+    files: &TestFiles,
+    bridge_gateway: &str,
+) -> DockerService {
+    DockerService::start(
+        DockerServiceSpec::new(name, interop::reference_image("wireguard-server").unwrap())
+            .network(network)
+            .publish(PublishedPort::udp(WG_PORT))
+            .publish_host(PublishedPort::udp(WG_PORT), bridge_gateway, 0)
+            .environment("PUID", "1000")
+            .environment("PGID", "1000")
+            .environment("TZ", "Etc/UTC")
+            .environment("LOG_CONFS", "false")
+            .mount_read_write(&files.wg_confs, "/config/wg_confs")
+            .capability("NET_ADMIN")
+            .sysctl("net.ipv4.conf.all.src_valid_mark", "1"),
+    )
+    .unwrap()
+}
+
+fn wireguard_show(service: &DockerService) -> String {
+    let output = Command::new("docker")
+        .args(["exec", service.container_id(), "wg", "show", "wg0"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+async fn run_l3_workload(
+    http_port: u16,
+    socks_port: u16,
+    origin_ip: Ipv4Addr,
+    udp_echo_ip: Ipv4Addr,
+    dns_ip: Ipv4Addr,
+) {
+    for iteration in 0..interop::soak_iterations() {
+        let mut tasks = tokio::task::JoinSet::new();
+        for operation in 0..interop::soak_concurrency() {
+            tasks.spawn(async move {
+                assert_http_round_trip(http_port, &origin_ip.to_string()).await;
+                let payload = workload_payload(iteration, operation, 256);
+                assert_socks_udp_round_trip(socks_port, udp_echo_ip, 7777, &payload).await;
+                assert_socks_udp_dns(socks_port, dns_ip, origin_ip).await;
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        let payload = workload_payload(iteration, 0, 1300);
+        assert_socks_udp_round_trip(socks_port, udp_echo_ip, 7777, &payload).await;
+    }
+}
+
+fn workload_payload(iteration: usize, operation: usize, length: usize) -> Vec<u8> {
+    (0..length)
+        .map(|offset| (offset ^ iteration ^ operation) as u8)
+        .collect()
+}
+
 fn wait_for_wireguard(service: &DockerService) {
     for _ in 0..200 {
         let output = Command::new("docker")
@@ -631,11 +1013,32 @@ async fn assert_http_round_trip(spike_port: u16, target: &str) {
         )
         .await
         .unwrap();
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
-        .await
+    let mut response = read_http_head(&mut stream).await;
+    let content_length = response
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| {
+            let line = std::str::from_utf8(line).ok()?.trim();
+            line.strip_prefix("Content-Length:")
+                .or_else(|| line.strip_prefix("content-length:"))?
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
+        .expect("Nginx response is missing Content-Length");
+    let body_start = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
         .unwrap()
-        .unwrap();
+        + 4;
+    let missing = content_length.saturating_sub(response.len() - body_start);
+    if missing > 0 {
+        let mut body = vec![0; missing];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut body))
+            .await
+            .unwrap()
+            .unwrap();
+        response.extend_from_slice(&body);
+    }
     assert!(
         response.starts_with(b"HTTP/1.1 200 OK\r\n"),
         "{}",
@@ -709,6 +1112,48 @@ async fn assert_socks_udp_dns(socks_port: u16, target: Ipv4Addr, answer: Ipv4Add
             .unwrap();
     assert!(length >= 10 + query.len());
     assert_eq!(&received[length - 4..length], &answer.octets());
+}
+
+async fn assert_socks_udp_round_trip(
+    socks_port: u16,
+    target: Ipv4Addr,
+    target_port: u16,
+    payload: &[u8],
+) {
+    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))
+        .await
+        .unwrap();
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    control.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 0]);
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut response = [0; 10];
+    control.read_exact(&mut response).await.unwrap();
+    assert_eq!(&response[..4], &[5, 0, 0, 1]);
+    let relay = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        u16::from_be_bytes([response[8], response[9]]),
+    );
+    let mut packet = vec![0, 0, 0, 1];
+    packet.extend_from_slice(&target.octets());
+    packet.extend_from_slice(&target_port.to_be_bytes());
+    packet.extend_from_slice(payload);
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    socket.send_to(&packet, relay).await.unwrap();
+    let mut received = vec![0; packet.len() + 64];
+    let (length, _) =
+        tokio::time::timeout(Duration::from_secs(10), socket.recv_from(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(&received[..4], &[0, 0, 0, 1]);
+    assert_eq!(&received[4..8], &target.octets());
+    assert_eq!(&received[8..10], &target_port.to_be_bytes());
+    assert_eq!(&received[10..length], payload);
 }
 
 fn dns_query(id: u16, name: &str) -> Vec<u8> {
