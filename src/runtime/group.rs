@@ -2803,7 +2803,19 @@ impl PolicyEngine {
         })
     }
 
-    async fn dial_leaf(
+    fn dial_leaf<'a>(
+        self: &'a Arc<Self>,
+        policy: &'a str,
+        leaf: &'a crate::runtime::policy::LeafPolicy,
+        target_host: &'a str,
+        target_port: u16,
+        chain: Vec<String>,
+        dial_context: DialContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AnyStream>> + Send + 'a>> {
+        Box::pin(self.dial_leaf_impl(policy, leaf, target_host, target_port, chain, dial_context))
+    }
+
+    async fn dial_leaf_impl(
         self: &Arc<Self>,
         policy: &str,
         leaf: &crate::runtime::policy::LeafPolicy,
