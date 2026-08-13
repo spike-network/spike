@@ -187,13 +187,13 @@ async fn assert_socks_in_port_rejected(listener_port: u16, upstream_port: u16) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_policy_path_fetch_does_not_block_startup_and_fails_closed() {
+async fn remote_policy_path_fetch_does_not_block_startup_and_substitutes_direct() {
     let _test_guard = RUNTIME_BOUNDARIES_TEST_LOCK.lock().await;
-    let ports = reserve_ports(2);
-    let [http_port, api_port] = ports.as_slice() else {
+    let ports = reserve_ports(3);
+    let [http_port, api_port, target_port] = ports.as_slice() else {
         unreachable!();
     };
-    let (http_port, api_port) = (*http_port, *api_port);
+    let (http_port, api_port, target_port) = (*http_port, *api_port, *target_port);
     let profile = temp_profile();
     let stalled_provider = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let provider_port = stalled_provider.local_addr().unwrap().port();
@@ -233,6 +233,7 @@ async fn remote_policy_path_fetch_does_not_block_startup_and_fails_closed() {
     assert!(groups.starts_with(b"HTTP/1.1 200 OK\r\n"));
     let groups: serde_json::Value = serde_json::from_slice(response_body(&groups)).unwrap();
     assert_eq!(groups["groups"][0]["name"], "Unavailable");
+    assert_eq!(groups["groups"][0]["selected"], "SUBSTITUTE");
     assert!(
         groups["groups"][0]["members"]
             .as_array()
@@ -240,16 +241,32 @@ async fn remote_policy_path_fetch_does_not_block_startup_and_fails_closed() {
             .is_empty()
     );
 
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, target_port))
+        .await
+        .unwrap();
+    let target_task = tokio::spawn(async move {
+        let (mut stream, _) = target.accept().await.unwrap();
+        let mut request = [0_u8; 1024];
+        let _ = stream.read(&mut request).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
     let response = raw_control_request(
         http_port,
-        b"GET http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: close\r\n\r\n",
+        format!(
+            "GET http://127.0.0.1:{target_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
     )
     .await;
     assert!(
-        response.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
-        "empty policy-path group did not fail closed: {}",
+        response.starts_with(b"HTTP/1.1 204 No Content\r\n"),
+        "empty policy-path group did not substitute DIRECT: {}",
         String::from_utf8_lossy(&response)
     );
+    target_task.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

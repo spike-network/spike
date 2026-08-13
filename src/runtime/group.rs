@@ -30,6 +30,7 @@ use tracing::{debug, info, warn};
 pub(crate) const GROUP_PROBE_CONCURRENCY: usize = 64;
 /// How many group-test API tasks may run at once (e.g. Proxy + Netflix).
 pub(crate) const GROUP_TEST_MAX_ACTIVE_TASKS: usize = 8;
+const EMPTY_GROUP_SUBSTITUTE: &str = "SUBSTITUTE";
 
 /// How long a failed member stays deprioritized before optimistic retry.
 const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
@@ -734,6 +735,7 @@ pub struct PolicyEngine {
     table: PolicyTable,
     state: RwLock<GroupRuntimeState>,
     probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
+    empty_group_warnings: StdMutex<HashSet<String>>,
     #[cfg(test)]
     probe_batch_test_hook: StdMutex<Option<Arc<ProbeBatchTestHook>>>,
     policy_generations: HashMap<String, AtomicU64>,
@@ -785,6 +787,7 @@ impl PolicyEngine {
             table,
             state: RwLock::new(GroupRuntimeState::default()),
             probe_flights: StdMutex::new(HashMap::new()),
+            empty_group_warnings: StdMutex::new(HashSet::new()),
             #[cfg(test)]
             probe_batch_test_hook: StdMutex::new(None),
             policy_generations,
@@ -966,6 +969,12 @@ impl PolicyEngine {
     pub(crate) fn policy_generation_by_key(&self, policy_key: &str) -> Option<u64> {
         self.policy_generations
             .get(policy_key)
+            .or_else(|| {
+                policy_key
+                    .eq_ignore_ascii_case(EMPTY_GROUP_SUBSTITUTE)
+                    .then(|| self.policy_generations.get(&policy_identity_key("DIRECT")))
+                    .flatten()
+            })
             .map(|generation| generation.load(Ordering::Acquire))
     }
 
@@ -1129,6 +1138,9 @@ impl PolicyEngine {
 
     pub async fn current_selection(&self, group: &str) -> Option<String> {
         let g = self.table.find_group(group)?;
+        if g.members.is_empty() && g.default_member.is_none() {
+            return Some(EMPTY_GROUP_SUBSTITUTE.into());
+        }
         if let Some(selected) = self.state.read().await.selected.get(&g.name).cloned() {
             return Some(selected);
         }
@@ -1214,6 +1226,21 @@ impl PolicyEngine {
         if let Some(group) = self.table.find_group(policy) {
             visited.push(group.name.clone());
             resolution.policy_chain.push(group.name.clone());
+            if group.members.is_empty() && group.default_member.is_none() {
+                resolution.policy_chain.push(EMPTY_GROUP_SUBSTITUTE.into());
+                resolution.groups.push(ControlRouteGroupStep {
+                    name: group.name.clone(),
+                    kind: group.kind.as_str().into(),
+                    selected: EMPTY_GROUP_SUBSTITUTE.into(),
+                    stage: stage.into(),
+                    basis: "empty_group_substitute".into(),
+                });
+                if stage == "policy" {
+                    resolution.builtin_action = Some("direct".into());
+                }
+                visited.pop();
+                return Ok(());
+            }
             let (selected, basis) = self.preview_group_member(
                 group,
                 context.target_host,
@@ -1305,7 +1332,10 @@ impl PolicyEngine {
                 .first()
                 .cloned()
                 .or_else(|| group.default_member.clone())
-                .with_context(|| format!("policy group `{}` has no members", group.name))
+                .map_or_else(
+                    || Ok((EMPTY_GROUP_SUBSTITUTE.to_string(), "empty_group_substitute")),
+                    |member| Ok((member, "first_member")),
+                )
         };
         if group.kind.supports_manual_override()
             && let Some(selected) = state.selected.get(&group.name)
@@ -1320,7 +1350,7 @@ impl PolicyEngine {
                 if let Some(default) = &group.default_member {
                     return Ok((default.clone(), "configured_default"));
                 }
-                Ok((first_or_default()?, "first_member"))
+                first_or_default()
             }
             GroupKind::Fallback => {
                 let selected = group
@@ -1335,16 +1365,32 @@ impl PolicyEngine {
                     .cloned()
                     .or_else(|| group.members.first().cloned())
                     .or_else(|| group.default_member.clone())
-                    .with_context(|| format!("fallback group `{}` has no members", group.name))?;
-                Ok((selected, "current_health_order"))
+                    .unwrap_or_else(|| "DIRECT".to_string());
+                let basis = if selected.eq_ignore_ascii_case("DIRECT")
+                    && group.members.is_empty()
+                    && group.default_member.is_none()
+                {
+                    "empty_group_substitute"
+                } else {
+                    "current_health_order"
+                };
+                Ok((selected, basis))
             }
             GroupKind::UrlTest => {
                 let member = url_test_order(group, state)
                     .into_iter()
                     .next()
                     .or_else(|| group.default_member.clone())
-                    .with_context(|| format!("policy group `{}` has no members", group.name))?;
-                Ok((member, "current_url_test_order"))
+                    .unwrap_or_else(|| "DIRECT".to_string());
+                let basis = if member.eq_ignore_ascii_case("DIRECT")
+                    && group.members.is_empty()
+                    && group.default_member.is_none()
+                {
+                    "empty_group_substitute"
+                } else {
+                    "current_url_test_order"
+                };
+                Ok((member, basis))
             }
             GroupKind::LoadBalance => {
                 let alive = group
@@ -1364,7 +1410,7 @@ impl PolicyEngine {
                     alive
                 };
                 if pool.is_empty() {
-                    return Ok((first_or_default()?, "configured_default"));
+                    return first_or_default();
                 }
                 if group.persistent {
                     let sticky_key =
@@ -1392,8 +1438,16 @@ impl PolicyEngine {
                         .0
                         .into_iter()
                         .next()
-                        .with_context(|| format!("smart group `{}` has no members", group.name))?;
-                Ok((member, "current_smart_order"))
+                        .unwrap_or_else(|| "DIRECT".to_string());
+                let basis = if member.eq_ignore_ascii_case("DIRECT")
+                    && group.members.is_empty()
+                    && group.default_member.is_none()
+                {
+                    "empty_group_substitute"
+                } else {
+                    "current_smart_order"
+                };
+                Ok((member, basis))
             }
         }
     }
@@ -1910,6 +1964,21 @@ impl PolicyEngine {
         Some((canonical, leaf))
     }
 
+    fn warn_empty_group_substitute(&self, group: &GroupDef) {
+        let should_warn = self
+            .empty_group_warnings
+            .lock()
+            .map(|mut warned| warned.insert(policy_identity_key(&group.name)))
+            .unwrap_or(true);
+        if should_warn {
+            warn!(
+                group = %group.name,
+                policy = EMPTY_GROUP_SUBSTITUTE,
+                "policy group has no usable members; substituting DIRECT"
+            );
+        }
+    }
+
     async fn dial_http_group_member(
         self: &Arc<Self>,
         member: &str,
@@ -1966,6 +2035,17 @@ impl PolicyEngine {
             .table
             .find_group(policy)
             .with_context(|| format!("http: unknown policy `{policy}`"))?;
+        if group.members.is_empty() && group.default_member.is_none() {
+            return self
+                .dial_http_empty_group_substitute(
+                    group,
+                    target_host,
+                    target_port,
+                    chain,
+                    dial_context,
+                )
+                .await;
+        }
         if let Some(member) = self.manual_override(group).await {
             debug!(group = %group.name, %member, "automatic group manual override");
             return self
@@ -2030,6 +2110,37 @@ impl PolicyEngine {
                 .await
             }
         }
+    }
+
+    async fn dial_http_empty_group_substitute(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        target_host: &str,
+        target_port: u16,
+        mut chain: Vec<String>,
+        dial_context: DialContext,
+    ) -> Result<HttpDial> {
+        self.warn_empty_group_substitute(group);
+        chain.push(EMPTY_GROUP_SUBSTITUTE.to_string());
+        let direct = self
+            .table
+            .find_leaf("DIRECT")
+            .context("built-in DIRECT policy is unavailable")?
+            .clone();
+        let stream = self
+            .dial_leaf(
+                EMPTY_GROUP_SUBSTITUTE,
+                &direct,
+                target_host,
+                target_port,
+                chain,
+                dial_context,
+            )
+            .await?;
+        Ok(HttpDial {
+            stream,
+            forward: None,
+        })
     }
 
     async fn dial_http_leaf(
@@ -2234,6 +2345,19 @@ impl PolicyEngine {
                 .table
                 .find_group(&current)
                 .with_context(|| format!("udp: unknown policy `{current}`"))?;
+            if group.members.is_empty() && group.default_member.is_none() {
+                self.warn_empty_group_substitute(group);
+                let direct = self
+                    .table
+                    .find_leaf("DIRECT")
+                    .context("built-in DIRECT policy is unavailable")?;
+                return Ok(ResolvedUdpLeaf {
+                    leaf_name: EMPTY_GROUP_SUBSTITUTE.into(),
+                    leaf: direct.clone(),
+                    smart_group,
+                    group_choices,
+                });
+            }
             visited.push(group.name.clone());
             let manual =
                 group.kind.supports_manual_selection() && state.selected.contains_key(&group.name);
@@ -2393,6 +2517,19 @@ impl PolicyEngine {
                 .table
                 .find_group(policy)
                 .with_context(|| format!("udp: unknown policy `{policy}`"))?;
+            if group.members.is_empty() && group.default_member.is_none() {
+                self.warn_empty_group_substitute(group);
+                let direct = self
+                    .table
+                    .find_leaf("DIRECT")
+                    .context("built-in DIRECT policy is unavailable")?;
+                return Ok(ResolvedUdpLeaf {
+                    leaf_name: EMPTY_GROUP_SUBSTITUTE.into(),
+                    leaf: direct.clone(),
+                    smart_group: None,
+                    group_choices: Vec::new(),
+                });
+            }
 
             let manual_member = if group.kind.supports_manual_selection() {
                 self.state.read().await.selected.get(&group.name).cloned()
@@ -2982,6 +3119,11 @@ impl PolicyEngine {
         let Some(group) = self.table.find_group(policy) else {
             bail!("unknown policy `{policy}`");
         };
+        if group.members.is_empty() && group.default_member.is_none() {
+            return self
+                .dial_empty_group_substitute(group, target_host, target_port, chain, dial_context)
+                .await;
+        }
 
         if let Some(member) = self.manual_override(group).await {
             debug!(group = %group.name, %member, "automatic group manual override");
@@ -3149,6 +3291,32 @@ impl PolicyEngine {
                     .await
             }
         }
+    }
+
+    async fn dial_empty_group_substitute(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        target_host: &str,
+        target_port: u16,
+        mut chain: Vec<String>,
+        dial_context: DialContext,
+    ) -> Result<AnyStream> {
+        self.warn_empty_group_substitute(group);
+        chain.push(EMPTY_GROUP_SUBSTITUTE.to_string());
+        let direct = self
+            .table
+            .find_leaf("DIRECT")
+            .context("built-in DIRECT policy is unavailable")?
+            .clone();
+        self.dial_leaf(
+            EMPTY_GROUP_SUBSTITUTE,
+            &direct,
+            target_host,
+            target_port,
+            chain,
+            dial_context,
+        )
+        .await
     }
 
     async fn smart_dial_order(
@@ -7825,7 +7993,7 @@ G = select, REJECT, DIRECT
     }
 
     #[tokio::test]
-    async fn empty_external_groups_do_not_default_to_direct() {
+    async fn empty_groups_use_direct_substitute() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
@@ -7833,12 +8001,51 @@ G = select, REJECT, DIRECT
             let source =
                 format!("[Proxy Group]\nG = {kind}, policy-path=https://example.invalid/list\n");
             let engine = engine_from_profile(&source);
-            let err = match engine.dial("G", "127.0.0.1", port).await {
-                Ok(_) => panic!("empty {kind} group unexpectedly used DIRECT"),
-                Err(err) => err,
-            };
-            assert!(format!("{err:#}").contains("has no members"));
+            let accept = listener.accept();
+            let dial = engine.dial("G", "127.0.0.1", port);
+            let (stream, accepted) = tokio::join!(dial, accept);
+            let stream = stream.unwrap();
+            let _ = accepted.unwrap();
+            let route = stream.outbound_route().unwrap();
+            assert_eq!(route.node, EMPTY_GROUP_SUBSTITUTE);
+            assert_eq!(route.policy_chain, ["G", EMPTY_GROUP_SUBSTITUTE]);
+
+            let explanation = engine.explain_policy("G", "example.test", "TCP").await;
+            assert_eq!(explanation.policy_chain, ["G", EMPTY_GROUP_SUBSTITUTE]);
+            assert_eq!(explanation.builtin_action.as_deref(), Some("direct"));
+            assert_eq!(explanation.groups[0].selected, EMPTY_GROUP_SUBSTITUTE);
+            assert_eq!(explanation.groups[0].basis, "empty_group_substitute");
+
+            let udp = engine.resolve_udp_leaf("G", "example.test").await.unwrap();
+            assert_eq!(udp.leaf_name, EMPTY_GROUP_SUBSTITUTE);
+            assert!(matches!(udp.leaf.outbound, Outbound::Direct));
+            assert_eq!(
+                engine
+                    .empty_group_warnings
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1,
+                "the group should emit only one runtime substitution warning"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn configured_member_dial_failure_does_not_substitute_direct() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let engine = engine_from_profile(
+            "[Proxy]\nBroken = http, 127.0.0.1, 1\n[Proxy Group]\nG = select, Broken\n",
+        );
+
+        assert!(engine.dial("G", "127.0.0.1", port).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "a configured member failure must not leak through DIRECT"
+        );
     }
 
     #[tokio::test]

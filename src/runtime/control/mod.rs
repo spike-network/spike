@@ -1707,7 +1707,7 @@ async fn load_snapshot_at_revision(
         }
         warn!(
             error = %error,
-            "policy-path unavailable; activating snapshot with fail-closed groups"
+            "policy-path unavailable; activating snapshot with DIRECT-substituted empty groups"
         );
     }
 
@@ -1922,29 +1922,12 @@ fn log_selection_warning_entries(warnings: &[SelectionWarning]) {
     }
 }
 
-fn ensure_policy_paths_complete(table: &PolicyTable, report: &PolicyPathReport) -> Result<()> {
+fn ensure_policy_paths_complete(_table: &PolicyTable, report: &PolicyPathReport) -> Result<()> {
     if !report.errors.is_empty() {
         bail!(
             "policy-path loading failed with {} error(s): {}",
             report.errors.len(),
             report.errors.join("; ")
-        );
-    }
-    let mut empty_groups: Vec<&str> = table
-        .groups
-        .values()
-        .filter(|group| {
-            group.policy_path.is_some()
-                && group.members.is_empty()
-                && group.default_member.is_none()
-        })
-        .map(|group| group.name.as_str())
-        .collect();
-    empty_groups.sort_unstable();
-    if !empty_groups.is_empty() {
-        bail!(
-            "policy-path groups have no usable members: {}",
-            empty_groups.join(", ")
         );
     }
     Ok(())
@@ -3141,8 +3124,7 @@ mod tests {
     fn incomplete_policy_paths_are_detected_for_strict_provider_refreshes() {
         let table = table_with_external_group();
         let empty_report = PolicyPathReport::default();
-        let error = ensure_policy_paths_complete(&table, &empty_report).unwrap_err();
-        assert!(error.to_string().contains("no usable members"));
+        assert!(ensure_policy_paths_complete(&table, &empty_report).is_ok());
 
         let failed_report = PolicyPathReport {
             errors: vec!["Remote: fetch failed".to_string()],

@@ -537,9 +537,9 @@ fn validate_one_group(
         });
         if parsed.members.is_empty() && !has_include {
             diags.push(Diagnostic {
-                severity: sev(schema_as_error),
+                severity: Severity::Warning,
                 message: format!(
-                    "proxy group `{name}` ({}): no member policies listed",
+                    "proxy group `{name}` ({}): no member policies listed; runtime will substitute DIRECT",
                     schema.name
                 ),
                 line: Some(line),

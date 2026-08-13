@@ -36,7 +36,7 @@ pub struct ValidateOptions {
     pub check_group_schema: bool,
     /// Unknown group types are errors.
     pub strict_group_types: bool,
-    /// Group schema violations (unknown params, empty members) are errors.
+    /// Group schema violations (such as unknown parameters) are errors.
     pub strict_group_schema: bool,
     /// Validate rule types / modifiers (default: true).
     pub check_rule_schema: bool,

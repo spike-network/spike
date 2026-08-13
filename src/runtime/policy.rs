@@ -938,13 +938,6 @@ pub(super) fn group_def_from_parsed(
         .unwrap_or_default();
 
     // policy-path / include-* may leave members empty until remote load — OK for MVP
-    let has_external = policy_path.is_some()
-        || param_true(&g.params, "include-all-proxies")
-        || param(&g.params, "include-other-group").is_some();
-    if members.is_empty() && default_member.is_none() && !has_external {
-        bail!("proxy group `{name}` has no members");
-    }
-
     Ok(GroupDef {
         name: name.to_string(),
         kind,

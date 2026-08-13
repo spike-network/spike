@@ -71,17 +71,17 @@ fn p0_profile_pins_confirmed_behavior_gaps() {
 }
 
 #[test]
-fn empty_group_fixture_is_fail_closed() {
+fn empty_group_fixture_uses_direct_substitute() {
     let profile = parse_file(fixture("empty-group.conf"), &ParseOptions::default()).unwrap();
     let report = validate(&profile, &ValidateOptions::default());
-    assert!(!report.ok());
+    assert!(report.ok());
     assert!(
         report
             .diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.message.contains("no member policies"))
+            .any(|diagnostic| diagnostic.message.contains("substitute DIRECT"))
     );
-    assert!(PolicyTable::from_profile(&profile).is_err());
+    assert!(PolicyTable::from_profile(&profile).is_ok());
 }
 
 #[test]

@@ -522,15 +522,19 @@ fn effective_groups(
                 .rev()
                 .find(|(name, _)| name.eq_ignore_ascii_case(&group.name))
                 .map(|(_, member)| member.clone());
-            let selected_member = match group.kind {
-                GroupKind::Select
-                | GroupKind::Other
-                | GroupKind::UrlTest
-                | GroupKind::Fallback
-                | GroupKind::LoadBalance
-                | GroupKind::Smart => override_member
-                    .or_else(|| group.default_member.clone())
-                    .or_else(|| group.members.first().cloned()),
+            let selected_member = if group.members.is_empty() && group.default_member.is_none() {
+                Some("SUBSTITUTE".into())
+            } else {
+                match group.kind {
+                    GroupKind::Select
+                    | GroupKind::Other
+                    | GroupKind::UrlTest
+                    | GroupKind::Fallback
+                    | GroupKind::LoadBalance
+                    | GroupKind::Smart => override_member
+                        .or_else(|| group.default_member.clone())
+                        .or_else(|| group.members.first().cloned()),
+                }
             };
             EffectiveGroup {
                 name: group.name.clone(),
