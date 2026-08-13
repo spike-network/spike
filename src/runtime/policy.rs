@@ -524,6 +524,17 @@ impl PolicyTable {
         self.find_leaf(name).is_some() || self.find_group(name).is_some()
     }
 
+    /// Return the profile spelling for a case-insensitive policy lookup.
+    pub(crate) fn canonical_policy_name(&self, name: &str) -> Option<String> {
+        if let Some(group) = self.find_group(name) {
+            return Some(group.name.clone());
+        }
+        self.leaves
+            .keys()
+            .find(|candidate| candidate.eq_ignore_ascii_case(name))
+            .cloned()
+    }
+
     pub fn find_leaf(&self, name: &str) -> Option<&LeafPolicy> {
         self.leaves.get(name).or_else(|| {
             self.leaves

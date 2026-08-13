@@ -76,24 +76,25 @@ pub use capture::{
 pub use control::client::{
     CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION, CONTROL_EVENT_SCHEMA_VERSION,
     CONTROL_GROUP_SCHEMA_VERSION, CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
-    CONTROL_METRICS_SCHEMA_VERSION, CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
-    CONTROL_PROVIDERS_SCHEMA_VERSION, CONTROL_READINESS_SCHEMA_VERSION,
-    CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION, CONTROL_RELOAD_SCHEMA_VERSION,
-    CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient,
-    ControlAuth, ControlClientError, ControlConnection, ControlConnectionKill,
-    ControlConnectionMetrics, ControlConnections, ControlDnsFlush, ControlDnsMetrics,
-    ControlDnsQuery, ControlDnsStep, ControlEvent, ControlEventMetrics, ControlEvents,
-    ControlFailureKind, ControlGroup, ControlGroupMemberInfo, ControlGroupSelection,
-    ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask, ControlGroupTestTaskMetrics,
-    ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlLatencyBucket,
-    ControlLatencyHistogram, ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs,
-    ControlMatchedRule, ControlMetrics, ControlNetworkChange, ControlProcessMetadata,
-    ControlProvider, ControlProviderRefresh, ControlProviderRefreshRequest,
-    ControlProviderRefreshResult, ControlProviders, ControlReadiness, ControlReadinessCheck,
-    ControlReadinessStatus, ControlReload, ControlReloadChange, ControlReloadClassification,
-    ControlReloadIssue, ControlReloadPreview, ControlRouteContext, ControlRouteExplainRequest,
-    ControlRouteExplanation, ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup,
-    ControlSmartMember, ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTrafficMetrics,
+    CONTROL_METRICS_SCHEMA_VERSION, CONTROL_OUTBOUND_SCHEMA_VERSION,
+    CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION, CONTROL_PROVIDERS_SCHEMA_VERSION,
+    CONTROL_READINESS_SCHEMA_VERSION, CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,
+    CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION,
+    CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth, ControlClientError,
+    ControlConnection, ControlConnectionKill, ControlConnectionMetrics, ControlConnections,
+    ControlDnsFlush, ControlDnsMetrics, ControlDnsQuery, ControlDnsStep, ControlEvent,
+    ControlEventMetrics, ControlEvents, ControlFailureKind, ControlGroup, ControlGroupMemberInfo,
+    ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask,
+    ControlGroupTestTaskMetrics, ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups,
+    ControlLatencyBucket, ControlLatencyHistogram, ControlLatencyMetrics, ControlListener,
+    ControlLogEntry, ControlLogs, ControlMatchedRule, ControlMetrics, ControlNetworkChange,
+    ControlOutbound, ControlOutboundRequest, ControlProcessMetadata, ControlProvider,
+    ControlProviderRefresh, ControlProviderRefreshRequest, ControlProviderRefreshResult,
+    ControlProviders, ControlReadiness, ControlReadinessCheck, ControlReadinessStatus,
+    ControlReload, ControlReloadChange, ControlReloadClassification, ControlReloadIssue,
+    ControlReloadPreview, ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
+    ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup, ControlSmartMember,
+    ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTrafficMetrics,
 };
 pub use control::compat::{
     COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,
@@ -129,3 +130,4 @@ pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use provider::policy_path::PolicyPathLoadOptions;
 pub use provider::remote_cache::redact_remote_url;
 pub use provider::remote_include::{load_profile, load_profile_with_cache};
+pub use router::OutboundMode;

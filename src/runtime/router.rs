@@ -21,6 +21,7 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::{debug, info};
 
@@ -48,6 +49,43 @@ pub struct Router {
     /// indexes. Matching merges these with the lowest indexed hit, preserving
     /// first-rule ordering without scanning irrelevant exact matchers.
     unindexed_rules: Vec<usize>,
+    /// Process-local routing mode. This is deliberately outside the profile
+    /// AST and copied into replacement snapshots during a hot reload.
+    outbound: Arc<RwLock<OutboundState>>,
+}
+
+/// Process-wide rule evaluation mode controlled through the runtime API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundMode {
+    Direct,
+    Global,
+    Rule,
+}
+
+impl OutboundMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Global => "global",
+            Self::Rule => "rule",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutboundState {
+    mode: OutboundMode,
+    global_policy: Option<String>,
+}
+
+impl Default for OutboundState {
+    fn default() -> Self {
+        Self {
+            mode: OutboundMode::Rule,
+            global_policy: None,
+        }
+    }
 }
 
 /// Reversed-label trie mapping hosts to the lowest-index matching
@@ -1689,7 +1727,79 @@ impl Router {
             cidr,
             first_resolving_cidr_rule,
             unindexed_rules,
+            outbound: Arc::new(RwLock::new(OutboundState::default())),
         }
+    }
+
+    /// Return the active process-wide outbound mode and remembered global
+    /// policy. A poisoned lock is recovered because routing must remain
+    /// available after an unrelated controller panic.
+    pub fn outbound_mode(&self) -> (OutboundMode, Option<String>) {
+        let state = self
+            .outbound
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.mode, state.global_policy.clone())
+    }
+
+    /// Atomically replace the process-wide outbound mode.
+    pub(crate) fn set_outbound_mode(&self, mode: OutboundMode, global_policy: Option<String>) {
+        *self
+            .outbound
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = OutboundState {
+            mode,
+            global_policy,
+        };
+    }
+
+    /// Copy runtime mode into a newly compiled snapshot. An absent global
+    /// policy cannot be carried into the new policy table, so the replacement
+    /// safely resumes rule evaluation and reports the dropped name.
+    pub(crate) fn inherit_outbound_mode(
+        &self,
+        previous: &Self,
+        policies: &crate::runtime::policy::PolicyTable,
+    ) -> Option<String> {
+        let (mode, global_policy) = previous.outbound_mode();
+        if mode == OutboundMode::Global
+            && global_policy
+                .as_deref()
+                .is_none_or(|policy| !policies.has_policy(policy))
+        {
+            self.set_outbound_mode(OutboundMode::Rule, None);
+            tracing::warn!(
+                policy = global_policy.as_deref().unwrap_or(""),
+                "global outbound policy disappeared during reload; resumed rule mode"
+            );
+            return global_policy;
+        }
+        self.set_outbound_mode(mode, global_policy);
+        None
+    }
+
+    fn outbound_override(
+        &self,
+        ip: Option<IpAddr>,
+        resolved_addresses: ResolvedAddresses,
+    ) -> Option<MatchDetail> {
+        let state = self
+            .outbound
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let policy = match state.mode {
+            OutboundMode::Rule => return None,
+            OutboundMode::Direct => "DIRECT".to_string(),
+            OutboundMode::Global => state.global_policy.clone()?,
+        };
+        Some(MatchDetail {
+            policy,
+            rule_index: None,
+            rule_type: "OUTBOUND-MODE".into(),
+            rule_value: Some(state.mode.as_str().into()),
+            resolved_ip: ip.map(|address| address.to_string()),
+            resolved_addresses,
+        })
     }
 
     /// Lowest-index indexed domain rule (exact or suffix) matching `host`.
@@ -1723,6 +1833,9 @@ impl Router {
         meta: &RequestMeta,
         geoip: Option<&GeoDb>,
     ) -> Option<MatchDetail> {
+        if self.outbound_mode().0 != OutboundMode::Rule {
+            return None;
+        }
         let host = normalize_host(&meta.host);
         let ip = meta.ip.or_else(|| host.parse().ok());
         let resolved_addresses = ip.map_or_else(
@@ -1761,6 +1874,9 @@ impl Router {
             || ResolvedAddresses::Unresolved,
             |ip| ResolvedAddresses::resolved([ip]),
         );
+        if let Some(detail) = self.outbound_override(meta.ip, resolved_addresses.clone()) {
+            return detail;
+        }
 
         // Exact domain and CIDR misses are ruled out by indexes. Merge their
         // lowest matching declaration with unindexed rules, and treat the
@@ -1944,6 +2060,9 @@ impl Router {
     ) -> MatchDetail {
         let host_cmp = normalize_host(&meta.host);
         let ip = meta.ip.or_else(|| host_cmp.parse().ok());
+        if let Some(detail) = self.outbound_override(ip, resolved_addresses.clone()) {
+            return detail;
+        }
         let indexed_hit = self.indexed_hit(&host_cmp, ip, 0);
         let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host_cmp);
         let detail = self
@@ -1959,6 +2078,9 @@ impl Router {
             || ResolvedAddresses::Unresolved,
             |ip| ResolvedAddresses::resolved([ip]),
         );
+        if let Some(detail) = self.outbound_override(ip, resolved_addresses.clone()) {
+            return detail;
+        }
         let indexed_hit = self.indexed_hit(&host_cmp, ip, 0);
         let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host_cmp);
         self.match_indexed_candidates(&ctx, indexed_hit, &resolved_addresses)
@@ -2308,6 +2430,76 @@ mod tests {
         )
         .unwrap();
         Router::from_profile(&profile, PathBuf::from("."))
+    }
+
+    #[test]
+    fn outbound_mode_bypasses_pre_matching_and_normal_rules() {
+        let router =
+            router("[Rule]\nDOMAIN,blocked.example.test,REJECT-DROP,pre-matching\nFINAL,REJECT\n");
+        let meta = RequestMeta {
+            host: "blocked.example.test".into(),
+            port: 443,
+            protocol: Some("TCP".into()),
+            ..Default::default()
+        };
+
+        router.set_outbound_mode(OutboundMode::Direct, None);
+        assert!(router.match_pre_matching(&meta, None).is_none());
+        let direct = router.match_detail(&meta, None);
+        assert_eq!(direct.policy, "DIRECT");
+        assert_eq!(direct.rule_type, "OUTBOUND-MODE");
+        assert_eq!(direct.rule_value.as_deref(), Some("direct"));
+
+        router.set_outbound_mode(OutboundMode::Global, Some("Preferred".into()));
+        assert!(router.match_pre_matching(&meta, None).is_none());
+        let global = router.match_detail(&meta, None);
+        assert_eq!(global.policy, "Preferred");
+        assert_eq!(global.rule_value.as_deref(), Some("global"));
+
+        router.set_outbound_mode(OutboundMode::Rule, Some("Preferred".into()));
+        assert_eq!(
+            router.match_pre_matching(&meta, None).unwrap().policy,
+            "REJECT-DROP"
+        );
+        assert_eq!(router.match_policy(&meta), "REJECT");
+    }
+
+    #[test]
+    fn outbound_mode_reload_inheritance_drops_missing_global_policy() {
+        let old_profile = parse_str(
+            "[Proxy]\nPreferred = direct\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let old = Router::from_profile(&old_profile, PathBuf::from("."));
+        old.set_outbound_mode(OutboundMode::Global, Some("Preferred".into()));
+
+        let retained = Router::from_profile(&old_profile, PathBuf::from("."));
+        let old_table = crate::runtime::policy::PolicyTable::from_profile(&old_profile).unwrap();
+        assert_eq!(retained.inherit_outbound_mode(&old, &old_table), None);
+        assert_eq!(
+            retained.outbound_mode(),
+            (OutboundMode::Global, Some("Preferred".into()))
+        );
+
+        let new_profile = parse_str(
+            "[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dropped = Router::from_profile(&new_profile, PathBuf::from("."));
+        let new_table = crate::runtime::policy::PolicyTable::from_profile(&new_profile).unwrap();
+        assert_eq!(
+            dropped.inherit_outbound_mode(&old, &new_table).as_deref(),
+            Some("Preferred")
+        );
+        assert_eq!(dropped.outbound_mode(), (OutboundMode::Rule, None));
     }
 
     #[test]

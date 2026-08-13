@@ -251,6 +251,7 @@ pub struct ControlPlane {
     provider_refresh_notify: tokio::sync::Notify,
     provider_refresh_lock: tokio::sync::Mutex<()>,
     reload_lock: tokio::sync::Mutex<()>,
+    outbound_lock: tokio::sync::Mutex<()>,
     selection_lock: tokio::sync::Mutex<()>,
     transparent: TransparentControl,
     readiness: Arc<RuntimeReadiness>,
@@ -320,6 +321,7 @@ impl ControlPlane {
             provider_refresh_notify: tokio::sync::Notify::new(),
             provider_refresh_lock: tokio::sync::Mutex::new(()),
             reload_lock: tokio::sync::Mutex::new(()),
+            outbound_lock: tokio::sync::Mutex::new(()),
             selection_lock: tokio::sync::Mutex::new(()),
             transparent,
             readiness,
@@ -513,6 +515,52 @@ impl ControlPlane {
 
     pub fn current(&self) -> arc_swap::Guard<Arc<RuntimeSnapshot>> {
         self.state.load()
+    }
+
+    pub fn outbound(&self) -> crate::runtime::ControlOutbound {
+        let snapshot = self.state.load();
+        let (mode, global_policy) = snapshot.router.outbound_mode();
+        crate::runtime::ControlOutbound {
+            schema_version: crate::runtime::CONTROL_OUTBOUND_SCHEMA_VERSION,
+            ok: true,
+            mode,
+            global_policy,
+        }
+    }
+
+    pub async fn set_outbound(
+        &self,
+        request: crate::runtime::ControlOutboundRequest,
+    ) -> Result<crate::runtime::ControlOutbound> {
+        let _outbound_guard = self.outbound_lock.lock().await;
+        let snapshot = self.state.load();
+        let (_, remembered_policy) = snapshot.router.outbound_mode();
+        let global_policy = match request.mode {
+            crate::runtime::router::OutboundMode::Global => {
+                let requested = request.policy.or(remembered_policy).context(
+                    "global outbound mode requires `policy` until a global policy has been selected",
+                )?;
+                let canonical = snapshot
+                    .engine
+                    .table()
+                    .canonical_policy_name(requested.trim())
+                    .with_context(|| format!("unknown global outbound policy `{requested}`"))?;
+                Some(canonical)
+            }
+            crate::runtime::router::OutboundMode::Direct
+            | crate::runtime::router::OutboundMode::Rule => remembered_policy,
+        };
+        snapshot
+            .router
+            .set_outbound_mode(request.mode, global_policy.clone());
+        let response = crate::runtime::ControlOutbound {
+            schema_version: crate::runtime::CONTROL_OUTBOUND_SCHEMA_VERSION,
+            ok: true,
+            mode: request.mode,
+            global_policy,
+        };
+        self.events.publish("outbound.changed", &response);
+        Ok(response)
     }
 
     pub async fn reload(&self) -> Result<crate::runtime::ControlReload> {
@@ -904,6 +952,20 @@ impl ControlPlane {
         // was loading cannot be lost at activation.
         let (prev, selection_warnings) = {
             let _selection_guard = self.selection_lock.lock().await;
+            let _outbound_guard = self.outbound_lock.lock().await;
+            if let Some(policy) = snap
+                .router
+                .inherit_outbound_mode(&current.router, snap.engine.table())
+            {
+                self.events.publish(
+                    "outbound.fallback",
+                    serde_json::json!({
+                        "revision": snap.revision,
+                        "policy": policy,
+                        "mode": "rule",
+                    }),
+                );
+            }
             let selection_warnings =
                 apply_group_selections(&snap.engine, &self.selection_store, Vec::new()).await;
             snap.engine
@@ -2287,6 +2349,7 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/health", get(control_health))
         .route("/ready", get(control_readiness))
         .route("/status", get(control_status))
+        .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/connections", get(control_connections))
         .route("/connections/{id}", delete(control_connection_kill))
         .route("/events", get(control_events))
@@ -2498,8 +2561,24 @@ async fn control_status(State(state): State<ControlApiState>) -> Response {
         gateway: snap.gateway.as_ref().map(|gateway| gateway.plan().clone()),
         provider_refresh: Some(state.plane.provider_refresh_status()),
         network_change: Some(state.plane.network_change_status()),
+        outbound: Some(state.plane.outbound()),
     };
     control_json(StatusCode::OK, status)
+}
+
+async fn control_outbound(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.outbound())
+}
+
+async fn control_outbound_set(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<crate::runtime::ControlOutboundRequest>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid outbound mode JSON"),
+    };
+    match state.plane.set_outbound(request).await {
+        Ok(outbound) => control_json(StatusCode::OK, outbound),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
 }
 
 async fn control_metrics_json(State(state): State<ControlApiState>) -> Response {

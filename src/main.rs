@@ -7,16 +7,17 @@ use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CapturePlanReport, CompatReport,
     ControlApiClient, ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections,
     ControlDnsFlush, ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
-    ControlGroups, ControlReload, ControlReloadPreview, ControlRouteExplainRequest,
-    ControlRouteExplanation, ControlSocketConfig, ControlStatus, DEFAULT_CONTROL_SOCKET_MODE,
-    DEFAULT_CONTROL_SOCKET_NAME, DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
-    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
-    DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides,
-    DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
-    LinuxRouteConfig, LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits,
-    TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig, TunIpv4Address, TunIpv6Address,
-    current_effective_uid, doctor, effective_config, load_profile_with_cache, run as runtime_run,
+    ControlGroups, ControlOutbound, ControlOutboundRequest, ControlReload, ControlReloadPreview,
+    ControlRouteExplainRequest, ControlRouteExplanation, ControlSocketConfig, ControlStatus,
+    DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME, DEFAULT_LINUX_ROUTE_PRIORITY,
+    DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
+    DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT,
+    DEFAULT_TPROXY_ROUTE_TABLE, DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+    DirectoryOverrides, DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig,
+    GatewayPlan, LinuxRouteConfig, LogFormat, OutboundMode, ProxyAuth, RunOptions,
+    RuntimeDirectories, RuntimeLimits, TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig,
+    TunIpv4Address, TunIpv6Address, current_effective_uid, doctor, effective_config,
+    load_profile_with_cache, run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -240,6 +241,11 @@ enum Commands {
     Group {
         #[command(subcommand)]
         command: GroupCmd,
+    },
+    /// Inspect or change process-wide outbound routing mode
+    Outbound {
+        #[command(subcommand)]
+        command: OutboundCmd,
     },
     /// Show status from a running Spike control API
     Status {
@@ -815,6 +821,46 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum OutboundModeArg {
+    Direct,
+    Global,
+    Rule,
+}
+
+impl From<OutboundModeArg> for OutboundMode {
+    fn from(value: OutboundModeArg) -> Self {
+        match value {
+            OutboundModeArg::Direct => Self::Direct,
+            OutboundModeArg::Global => Self::Global,
+            OutboundModeArg::Rule => Self::Rule,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum OutboundCmd {
+    /// Show the current outbound mode
+    Get {
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch to direct, global, or rule mode
+    Set {
+        #[arg(value_enum)]
+        mode: OutboundModeArg,
+        /// Policy used by global mode; the previous value is reused when omitted
+        #[arg(long, value_name = "POLICY")]
+        policy: Option<String>,
+        #[command(flatten)]
+        client: ControlClientArgs,
         #[arg(long)]
         json: bool,
     },
@@ -1398,8 +1444,48 @@ fn run() -> Result<ExitCode> {
         }
         Commands::Connection { command } => run_connection_command(command, &directories),
         Commands::Group { command } => run_group_command(command, &directories),
+        Commands::Outbound { command } => run_outbound_command(command, &directories),
         Commands::Dns { command } => run_dns_command(command, &directories),
         Commands::Rule { command } => run_rule_command(command, &directories),
+    }
+}
+
+fn run_outbound_command(
+    command: OutboundCmd,
+    directories: &RuntimeDirectories,
+) -> Result<ExitCode> {
+    let (client, request, json) = match command {
+        OutboundCmd::Get { client, json } => (client, None, json),
+        OutboundCmd::Set {
+            mode,
+            policy,
+            client,
+            json,
+        } => (
+            client,
+            Some(ControlOutboundRequest {
+                mode: mode.into(),
+                policy,
+            }),
+            json,
+        ),
+    };
+    let result = client
+        .into_client(&directories.runtime_dir)
+        .and_then(|client| match request {
+            Some(request) => client.set_outbound(&request),
+            None => client.outbound(),
+        });
+    match result {
+        Ok(outbound) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outbound)?);
+            } else {
+                print_control_outbound(&outbound);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => Ok(report_control_error(error)),
     }
 }
 
@@ -2106,6 +2192,9 @@ fn print_control_status(status: &ControlStatus) {
     println!("leaves: {}", status.leaves);
     println!("rules: {}", status.rules);
     println!("geoip_loaded: {}", status.geoip_loaded);
+    if let Some(outbound) = &status.outbound {
+        print_control_outbound(outbound);
+    }
     println!(
         "dns_servers: {}",
         if status.dns_servers.is_empty() {
@@ -2199,6 +2288,14 @@ fn print_control_status(status: &ControlStatus) {
             println!("network_change_source: {source}");
         }
     }
+}
+
+fn print_control_outbound(outbound: &ControlOutbound) {
+    println!("outbound_mode: {}", outbound.mode.as_str());
+    println!(
+        "global_policy: {}",
+        outbound.global_policy.as_deref().unwrap_or("-")
+    );
 }
 
 fn print_control_reload(reload: &ControlReload) {

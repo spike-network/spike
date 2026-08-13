@@ -172,6 +172,18 @@ impl RunningSpike {
             .send()
             .is_ok_and(|response| response.status().is_success())
     }
+
+    fn outbound(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+        command.arg("outbound").args(args).args([
+            "--url",
+            self.base_url.as_str(),
+            "--bearer",
+            CONTROL_PASSWORD,
+            "--json",
+        ]);
+        command.output().unwrap()
+    }
 }
 
 impl Drop for RunningSpike {
@@ -362,5 +374,54 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
     let after_failure = runtime.status();
     assert_eq!(after_failure["revision"], 3);
     assert_eq!(after_failure["rules"], 3);
+    assert_eq!(runtime.matched_policy("keep.test"), "REJECT");
+}
+
+#[test]
+fn outbound_mode_bypasses_rules_and_survives_compatible_reload() {
+    let runtime = RunningSpike::start();
+
+    let initial = runtime.outbound(&["get"]);
+    assert!(initial.status.success(), "{}", stderr(&initial));
+    let initial: Value = serde_json::from_slice(&initial.stdout).unwrap();
+    assert_eq!(initial["mode"], "rule");
+    assert_eq!(runtime.matched_policy("keep.test"), "REJECT");
+
+    let direct = runtime.outbound(&["set", "direct"]);
+    assert!(direct.status.success(), "{}", stderr(&direct));
+    assert_eq!(runtime.matched_policy("keep.test"), "DIRECT");
+
+    let invalid = runtime.outbound(&["set", "global", "--policy", "Missing"]);
+    assert_eq!(invalid.status.code(), Some(5), "{}", stderr(&invalid));
+
+    let global = runtime.outbound(&["set", "global", "--policy", "unused"]);
+    assert!(global.status.success(), "{}", stderr(&global));
+    let global: Value = serde_json::from_slice(&global.stdout).unwrap();
+    assert_eq!(global["global_policy"], "Unused");
+    assert_eq!(runtime.matched_policy("keep.test"), "Unused");
+
+    let reload = runtime.cli("reload", &["--json"]);
+    assert!(reload.status.success(), "{}", stderr(&reload));
+    let retained = runtime.outbound(&["get"]);
+    let retained: Value = serde_json::from_slice(&retained.stdout).unwrap();
+    assert_eq!(retained["mode"], "global");
+    assert_eq!(retained["global_policy"], "Unused");
+
+    std::fs::write(
+        &runtime.profile,
+        format!(
+            "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+             encrypted-dns-server = http://127.0.0.1:9/dns-query\n\
+             encrypted-dns-follow-outbound-mode = false\n\
+             [Rule]\nDOMAIN,keep.test,REJECT\nFINAL,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    let reload = runtime.cli("reload", &["--json"]);
+    assert!(reload.status.success(), "{}", stderr(&reload));
+    let fallback = runtime.outbound(&["get"]);
+    let fallback: Value = serde_json::from_slice(&fallback.stdout).unwrap();
+    assert_eq!(fallback["mode"], "rule");
+    assert!(fallback.get("global_policy").is_none());
     assert_eq!(runtime.matched_policy("keep.test"), "REJECT");
 }

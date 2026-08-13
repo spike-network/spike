@@ -27,6 +27,7 @@ pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 2;
+pub const CONTROL_OUTBOUND_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -120,6 +121,23 @@ pub struct ControlNetworkChange {
     pub last_source: Option<String>,
 }
 
+/// Process-wide rule evaluation mode exposed by `/outbound`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlOutbound {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub mode: crate::runtime::router::OutboundMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_policy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlOutboundRequest {
+    pub mode: crate::runtime::router::OutboundMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+}
+
 /// Stable `/status` response consumed by `spike status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlStatus {
@@ -143,6 +161,8 @@ pub struct ControlStatus {
     pub provider_refresh: Option<ControlProviderRefresh>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_change: Option<ControlNetworkChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<ControlOutbound>,
 }
 
 /// Overall and per-check state returned by `/ready`.
@@ -1006,6 +1026,19 @@ impl ControlApiClient {
         Ok(status)
     }
 
+    pub fn outbound(&self) -> Result<ControlOutbound, ControlClientError> {
+        let outbound: ControlOutbound = self.get_json("outbound")?;
+        validate_control_outbound(outbound)
+    }
+
+    pub fn set_outbound(
+        &self,
+        request: &ControlOutboundRequest,
+    ) -> Result<ControlOutbound, ControlClientError> {
+        let outbound: ControlOutbound = self.put_json_body("outbound", request)?;
+        validate_control_outbound(outbound)
+    }
+
     pub fn metrics(&self) -> Result<ControlMetrics, ControlClientError> {
         let metrics: ControlMetrics = self.get_json("metrics.json")?;
         let connections = &metrics.connections;
@@ -1393,6 +1426,23 @@ impl ControlApiClient {
         self.execute_json(endpoint, request)
     }
 
+    pub fn put_json_body<T: DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ControlClientError> {
+        let endpoint = self.endpoint(path)?;
+        let body = serde_json::to_vec(body).map_err(|error| {
+            ControlClientError::Configuration(format!("cannot encode request JSON: {error}"))
+        })?;
+        let request = self
+            .client
+            .put(endpoint.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        self.execute_json(endpoint, request)
+    }
+
     pub fn delete_json_body<T: DeserializeOwned, B: Serialize + ?Sized>(
         &self,
         path: &str,
@@ -1480,6 +1530,22 @@ fn classification_for_changes(
         (true, false) => ControlReloadClassification::RestartRequired,
         (false, false) => ControlReloadClassification::Mixed,
     }
+}
+
+fn validate_control_outbound(
+    outbound: ControlOutbound,
+) -> Result<ControlOutbound, ControlClientError> {
+    let valid_policy = match outbound.mode {
+        crate::runtime::router::OutboundMode::Global => outbound.global_policy.is_some(),
+        crate::runtime::router::OutboundMode::Direct
+        | crate::runtime::router::OutboundMode::Rule => true,
+    };
+    if outbound.schema_version != CONTROL_OUTBOUND_SCHEMA_VERSION || !outbound.ok || !valid_policy {
+        return Err(ControlClientError::InvalidStatus(
+            "outbound mode response invariants are invalid".into(),
+        ));
+    }
+    Ok(outbound)
 }
 
 fn connection_schema_version() -> u32 {
