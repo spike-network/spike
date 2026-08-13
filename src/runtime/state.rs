@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,8 @@ use tokio::sync::Mutex;
 
 const SELECTION_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_SELECTION_STATE_BYTES: usize = 1024 * 1024;
-const FAKE_IP_STATE_SCHEMA_VERSION: u32 = 1;
+const FAKE_IP_STATE_SCHEMA_VERSION: u32 = 2;
+const LEGACY_FAKE_IP_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_FAKE_IP_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FAKE_IP_STATE_ENTRIES: usize = 65_536;
 
@@ -26,7 +27,7 @@ struct SelectionStateFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedFakeIpLease {
     pub name: String,
-    pub address: Ipv4Addr,
+    pub address: IpAddr,
     pub expires_at_unix: u64,
 }
 
@@ -242,7 +243,10 @@ async fn read_fake_ip_state(path: &Path) -> Result<Vec<PersistedFakeIpLease>> {
     }
     let state: FakeIpStateFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse fake-IP state {}", path.display()))?;
-    if state.schema_version != FAKE_IP_STATE_SCHEMA_VERSION {
+    if !matches!(
+        state.schema_version,
+        LEGACY_FAKE_IP_STATE_SCHEMA_VERSION | FAKE_IP_STATE_SCHEMA_VERSION
+    ) {
         bail!(
             "fake-IP state {} has unsupported schema version {}",
             path.display(),
@@ -272,7 +276,11 @@ async fn write_fake_ip_state(path: &Path, leases: &[PersistedFakeIpLease]) -> Re
         bail!("fake-IP state exceeds {MAX_FAKE_IP_STATE_ENTRIES} leases");
     }
     let mut leases = leases.to_vec();
-    leases.sort_by(|left, right| left.name.cmp(&right.name));
+    leases.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.address.cmp(&right.address))
+    });
     let mut bytes = serde_json::to_vec_pretty(&FakeIpStateFile {
         schema_version: FAKE_IP_STATE_SCHEMA_VERSION,
         leases,
@@ -429,11 +437,18 @@ mod tests {
             .unwrap()
             .as_secs()
             + 60;
-        let leases = vec![PersistedFakeIpLease {
-            name: "persisted.example".into(),
-            address: Ipv4Addr::new(198, 18, 0, 2),
-            expires_at_unix: expiry,
-        }];
+        let leases = vec![
+            PersistedFakeIpLease {
+                name: "persisted.example".into(),
+                address: "198.18.0.2".parse().unwrap(),
+                expires_at_unix: expiry,
+            },
+            PersistedFakeIpLease {
+                name: "persisted.example".into(),
+                address: "fd00:6152::2".parse().unwrap(),
+                expires_at_unix: expiry,
+            },
+        ];
         store.replace(&leases).await.unwrap();
 
         assert_eq!(store.snapshot().await, leases);
@@ -464,6 +479,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fake_ip_state_migrates_legacy_ipv4_schema() {
+        let root = temp_root("fake-ip-v1");
+        let profile = root.join("profile.conf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let path = fake_ip_state_path(&profile, &root.join("state"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let expiry = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60;
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"schema_version\":1,\"leases\":[{{\"name\":\"legacy.example\",\"address\":\"198.18.0.2\",\"expires_at_unix\":{expiry}}}]}}"
+            ),
+        )
+        .unwrap();
+        let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
+        assert_eq!(
+            store.snapshot().await[0].address,
+            "198.18.0.2".parse::<IpAddr>().unwrap()
+        );
+        store.replace(&store.snapshot().await).await.unwrap();
+        let decoded: FakeIpStateFile =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(decoded.schema_version, FAKE_IP_STATE_SCHEMA_VERSION);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn fake_ip_state_rejects_corruption_version_and_excess_entries() {
         let root = temp_root("fake-ip-invalid");
         let profile = root.join("profile.conf");
@@ -486,7 +533,7 @@ mod tests {
         let oversized = vec![
             PersistedFakeIpLease {
                 name: "entry.example".into(),
-                address: Ipv4Addr::new(198, 18, 0, 2),
+                address: "198.18.0.2".parse().unwrap(),
                 expires_at_unix: u64::MAX,
             };
             MAX_FAKE_IP_STATE_ENTRIES + 1

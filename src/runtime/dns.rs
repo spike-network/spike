@@ -49,6 +49,8 @@ const MAX_DNS_CACHE_ENTRIES: usize = 4096;
 const MAX_FAKE_IP_ENTRIES: usize = 65_536;
 const FAKE_IP_LEASE: Duration = Duration::from_secs(60 * 60);
 const FAKE_IP_RANGE_START: u32 = 0xC6_12_00_02; // 198.18.0.2
+const FAKE_IPV6_RANGE_START: u128 = 0xfd00_6152_0000_0000_0000_0000_0000_0002;
+const FAKE_IPV6_RANGE_END: u128 = 0xfd00_6152_0000_0000_0000_0000_ffff_ffff;
 const FAKE_IP_RANGE_END: u32 = 0xC6_13_FF_FF; // 198.19.255.255
 pub(crate) const MAX_HIJACK_INFLIGHT: usize = 256;
 const MAX_DNS_MESSAGE_SIZE: usize = u16::MAX as usize;
@@ -921,15 +923,31 @@ fn insert_cache_entry(
 
 /// Fake-IP pool state (198.18.0.0/15 style).
 struct FakeIpPool {
-    next: u32,
+    next_ipv4: u32,
+    next_ipv6: u128,
     capacity: usize,
     lease: Duration,
     /// fake → domain
     by_ip: HashMap<IpAddr, String>,
-    /// domain → fake
-    by_name: HashMap<String, IpAddr>,
-    /// domain → lease expiry
-    expires: HashMap<String, Instant>,
+    /// (domain, family) → fake
+    by_name: HashMap<(String, FakeIpFamily), IpAddr>,
+    /// (domain, family) → lease expiry
+    expires: HashMap<(String, FakeIpFamily), Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FakeIpFamily {
+    Ipv4,
+    Ipv6,
+}
+
+impl FakeIpFamily {
+    fn from_address(address: IpAddr) -> Self {
+        match address {
+            IpAddr::V4(_) => Self::Ipv4,
+            IpAddr::V6(_) => Self::Ipv6,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -945,7 +963,8 @@ impl FakeIpPool {
 
     fn with_limits(capacity: usize, lease: Duration) -> Self {
         Self {
-            next: FAKE_IP_RANGE_START,
+            next_ipv4: FAKE_IP_RANGE_START,
+            next_ipv6: FAKE_IPV6_RANGE_START,
             capacity,
             lease,
             by_ip: HashMap::new(),
@@ -954,21 +973,28 @@ impl FakeIpPool {
         }
     }
 
-    fn contains_name(&self, name: &str) -> bool {
-        self.by_name.contains_key(name)
+    fn contains_name(&self, name: &str, family: FakeIpFamily) -> bool {
+        self.by_name.contains_key(&(name.to_string(), family))
     }
 
     fn clear(&mut self) -> usize {
         let removed = self.by_name.len();
-        self.next = FAKE_IP_RANGE_START;
+        self.next_ipv4 = FAKE_IP_RANGE_START;
+        self.next_ipv6 = FAKE_IPV6_RANGE_START;
         self.by_ip.clear();
         self.by_name.clear();
         self.expires.clear();
         removed
     }
 
-    fn alloc_at(&mut self, name: &str, now: Instant) -> Option<FakeIpAllocation> {
-        if let Some(ip) = self.by_name.get(name) {
+    fn alloc_at(
+        &mut self,
+        name: &str,
+        family: FakeIpFamily,
+        now: Instant,
+    ) -> Option<FakeIpAllocation> {
+        let key = (name.to_string(), family);
+        if let Some(ip) = self.by_name.get(&key) {
             return Some(FakeIpAllocation::Existing(*ip));
         }
         if self.by_name.len() >= self.capacity {
@@ -978,24 +1004,40 @@ impl FakeIpPool {
             }
         }
 
-        let scan_limit = (FAKE_IP_RANGE_END - FAKE_IP_RANGE_START + 1) as usize;
+        let scan_limit = match family {
+            FakeIpFamily::Ipv4 => (FAKE_IP_RANGE_END - FAKE_IP_RANGE_START + 1) as usize,
+            FakeIpFamily::Ipv6 => (FAKE_IPV6_RANGE_END - FAKE_IPV6_RANGE_START + 1) as usize,
+        };
         for _ in 0..scan_limit {
-            let candidate = self.next;
-            self.next = if candidate >= FAKE_IP_RANGE_END {
-                FAKE_IP_RANGE_START
-            } else {
-                candidate + 1
+            let addr = match family {
+                FakeIpFamily::Ipv4 => {
+                    let candidate = self.next_ipv4;
+                    self.next_ipv4 = if candidate >= FAKE_IP_RANGE_END {
+                        FAKE_IP_RANGE_START
+                    } else {
+                        candidate + 1
+                    };
+                    if candidate & 0xff <= 1 {
+                        continue;
+                    }
+                    IpAddr::V4(Ipv4Addr::from(candidate))
+                }
+                FakeIpFamily::Ipv6 => {
+                    let candidate = self.next_ipv6;
+                    self.next_ipv6 = if candidate >= FAKE_IPV6_RANGE_END {
+                        FAKE_IPV6_RANGE_START
+                    } else {
+                        candidate + 1
+                    };
+                    IpAddr::V6(Ipv6Addr::from(candidate))
+                }
             };
-            if candidate & 0xff <= 1 {
-                continue;
-            }
-            let addr = IpAddr::V4(Ipv4Addr::from(candidate));
             if self.by_ip.contains_key(&addr) {
                 continue;
             }
             self.by_ip.insert(addr, name.to_string());
-            self.by_name.insert(name.to_string(), addr);
-            self.expires.insert(name.to_string(), now + self.lease);
+            self.by_name.insert(key.clone(), addr);
+            self.expires.insert(key.clone(), now + self.lease);
             return Some(FakeIpAllocation::New(addr));
         }
         None
@@ -1009,19 +1051,26 @@ impl FakeIpPool {
             {
                 continue;
             }
-            let address = IpAddr::V4(lease.address);
-            let raw = u32::from(lease.address);
-            if !(FAKE_IP_RANGE_START..=FAKE_IP_RANGE_END).contains(&raw)
-                || raw & 0xff <= 1
-                || self.by_name.contains_key(&lease.name)
-                || self.by_ip.contains_key(&address)
+            let address = lease.address;
+            let family = FakeIpFamily::from_address(address);
+            let valid_range = match address {
+                IpAddr::V4(address) => {
+                    let raw = u32::from(address);
+                    (FAKE_IP_RANGE_START..=FAKE_IP_RANGE_END).contains(&raw) && raw & 0xff > 1
+                }
+                IpAddr::V6(address) => {
+                    (FAKE_IPV6_RANGE_START..=FAKE_IPV6_RANGE_END).contains(&u128::from(address))
+                }
+            };
+            let key = (lease.name.clone(), family);
+            if !valid_range || self.by_name.contains_key(&key) || self.by_ip.contains_key(&address)
             {
                 continue;
             }
             let remaining = Duration::from_secs(lease.expires_at_unix - now_unix);
             self.by_ip.insert(address, lease.name.clone());
-            self.by_name.insert(lease.name.clone(), address);
-            self.expires.insert(lease.name, now + remaining);
+            self.by_name.insert(key.clone(), address);
+            self.expires.insert(key, now + remaining);
         }
     }
 
@@ -1029,11 +1078,11 @@ impl FakeIpPool {
         self.expire_all(now);
         self.by_name
             .iter()
-            .filter_map(|(name, address)| {
-                let IpAddr::V4(address) = address else {
-                    return None;
-                };
-                let remaining = self.expires.get(name)?.checked_duration_since(now)?;
+            .filter_map(|((name, family), address)| {
+                let remaining = self
+                    .expires
+                    .get(&(name.clone(), *family))?
+                    .checked_duration_since(now)?;
                 Some(PersistedFakeIpLease {
                     name: name.clone(),
                     address: *address,
@@ -1044,15 +1093,15 @@ impl FakeIpPool {
     }
 
     fn expire_all(&mut self, now: Instant) {
-        let expired: Vec<String> = self
+        let expired: Vec<(String, FakeIpFamily)> = self
             .expires
             .iter()
             .filter(|(_, expires)| **expires <= now)
-            .map(|(name, _)| name.clone())
+            .map(|(key, _)| key.clone())
             .collect();
-        for name in expired {
-            self.expires.remove(&name);
-            if let Some(ip) = self.by_name.remove(&name) {
+        for key in expired {
+            self.expires.remove(&key);
+            if let Some(ip) = self.by_name.remove(&key) {
                 self.by_ip.remove(&ip);
             }
         }
@@ -1061,13 +1110,10 @@ impl FakeIpPool {
     #[allow(dead_code)] // reverse lookup used by fake_ip_domain below
     fn lookup_domain(&mut self, ip: IpAddr, now: Instant) -> Option<&str> {
         let name = self.by_ip.get(&ip)?.clone();
-        if self
-            .expires
-            .get(&name)
-            .is_none_or(|expires| *expires <= now)
-        {
-            self.expires.remove(&name);
-            self.by_name.remove(&name);
+        let key = (name.clone(), FakeIpFamily::from_address(ip));
+        if self.expires.get(&key).is_none_or(|expires| *expires <= now) {
+            self.expires.remove(&key);
+            self.by_name.remove(&key);
             self.by_ip.remove(&ip);
             return None;
         }
@@ -1668,19 +1714,26 @@ impl DnsResolver {
             }
             return ips;
         }
-        // Fake-IP for A only; AAAA empty (common Surge-like behavior)
-        if qtype == 28 {
-            return Vec::new();
-        }
-        if qtype != 1 {
+        let family = match qtype {
+            1 => FakeIpFamily::Ipv4,
+            28 if self.cfg.ipv6 => FakeIpFamily::Ipv6,
+            28 => return Vec::new(),
+            _ => {
+                return self.resolve_inner(&host_l, false).await;
+            }
+        };
+        if !matches!(qtype, 1 | 28) {
             return self.resolve_inner(&host_l, false).await;
         }
-        match self.allocate_fake_ip(&host_l).await {
+        match self.allocate_fake_ip(&host_l, family).await {
             Some(fake) => vec![fake],
             None => {
                 debug!(host = %host_l, "fake-IP pool is full; returning real addresses");
                 let mut real = self.resolve_inner(&host_l, false).await;
-                real.retain(IpAddr::is_ipv4);
+                real.retain(|address| match family {
+                    FakeIpFamily::Ipv4 => address.is_ipv4(),
+                    FakeIpFamily::Ipv6 => address.is_ipv6(),
+                });
                 real
             }
         }
@@ -1697,7 +1750,7 @@ impl DnsResolver {
         }
         let name = validate_query_name(name)?;
         if client_mode && !self.must_real_ip(&name, 0) && self.cfg.fake_ip_enabled {
-            if qtype == 28 {
+            if qtype == 28 && !self.cfg.ipv6 {
                 return Ok(DnsQueryDiagnostic {
                     name,
                     source: "none".into(),
@@ -1712,8 +1765,13 @@ impl DnsResolver {
             }
 
             let started = Instant::now();
-            let existed = self.fake.read().await.contains_name(&name);
-            if let Some(address) = self.allocate_fake_ip(&name).await {
+            let family = if qtype == 1 {
+                FakeIpFamily::Ipv4
+            } else {
+                FakeIpFamily::Ipv6
+            };
+            let existed = self.fake.read().await.contains_name(&name, family);
+            if let Some(address) = self.allocate_fake_ip(&name, family).await {
                 return Ok(DnsQueryDiagnostic {
                     name,
                     source: "fake-ip".into(),
@@ -1781,10 +1839,10 @@ impl DnsResolver {
         })
     }
 
-    async fn allocate_fake_ip(&self, name: &str) -> Option<IpAddr> {
+    async fn allocate_fake_ip(&self, name: &str, family: FakeIpFamily) -> Option<IpAddr> {
         let (address, newly_allocated, leases) = {
             let mut pool = self.fake.write().await;
-            let allocation = pool.alloc_at(name, Instant::now())?;
+            let allocation = pool.alloc_at(name, family, Instant::now())?;
             let (address, newly_allocated) = match allocation {
                 FakeIpAllocation::Existing(address) => (address, false),
                 FakeIpAllocation::New(address) => (address, true),
@@ -7875,9 +7933,15 @@ mod tests {
         let now = Instant::now();
         let lease = Duration::from_secs(60);
         let mut pool = FakeIpPool::with_limits(2, lease);
-        let first = pool.alloc_at("one.example", now).unwrap();
-        let first_again = pool.alloc_at("one.example", now).unwrap();
-        let second = pool.alloc_at("two.example", now).unwrap();
+        let first = pool
+            .alloc_at("one.example", FakeIpFamily::Ipv4, now)
+            .unwrap();
+        let first_again = pool
+            .alloc_at("one.example", FakeIpFamily::Ipv4, now)
+            .unwrap();
+        let second = pool
+            .alloc_at("two.example", FakeIpFamily::Ipv4, now)
+            .unwrap();
 
         assert!(matches!(first, FakeIpAllocation::New(_)));
         assert!(matches!(first_again, FakeIpAllocation::Existing(_)));
@@ -7890,11 +7954,16 @@ mod tests {
             }
         );
         assert_ne!(first, second);
-        assert!(pool.alloc_at("three.example", now).is_none());
+        assert!(
+            pool.alloc_at("three.example", FakeIpFamily::Ipv4, now)
+                .is_none()
+        );
         assert_eq!(pool.by_name.len(), 2);
 
         let later = now + lease + Duration::from_secs(1);
-        let third = pool.alloc_at("three.example", later).unwrap();
+        let third = pool
+            .alloc_at("three.example", FakeIpFamily::Ipv4, later)
+            .unwrap();
         assert_eq!(pool.by_name.len(), 1);
         let third = match third {
             FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
@@ -7904,6 +7973,45 @@ mod tests {
         };
         assert_eq!(pool.lookup_domain(third, later).unwrap(), "three.example");
         assert!(pool.lookup_domain(first, later).is_none());
+    }
+
+    #[test]
+    fn fake_ip_pool_keeps_independent_ipv4_and_ipv6_leases() {
+        let now = Instant::now();
+        let mut pool = FakeIpPool::with_limits(4, Duration::from_secs(60));
+        let ipv4 = match pool
+            .alloc_at("dual.example", FakeIpFamily::Ipv4, now)
+            .unwrap()
+        {
+            FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+        };
+        let ipv6 = match pool
+            .alloc_at("dual.example", FakeIpFamily::Ipv6, now)
+            .unwrap()
+        {
+            FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+        };
+        assert_eq!(ipv4, "198.18.0.2".parse::<IpAddr>().unwrap());
+        assert_eq!(ipv6, "fd00:6152::2".parse::<IpAddr>().unwrap());
+        assert_eq!(pool.lookup_domain(ipv4, now), Some("dual.example"));
+        assert_eq!(pool.lookup_domain(ipv6, now), Some("dual.example"));
+        assert_eq!(pool.by_name.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fake_ip_answers_are_stable_per_query_family() {
+        let resolver = DnsResolver::new(DnsConfig {
+            ipv6: true,
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        });
+        let ipv4 = resolver.resolve_for_client("dual.example", 1).await;
+        let ipv6 = resolver.resolve_for_client("dual.example", 28).await;
+        assert_eq!(ipv4, vec!["198.18.0.2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ipv6, vec!["fd00:6152::2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(resolver.resolve_for_client("dual.example", 1).await, ipv4);
+        assert_eq!(resolver.resolve_for_client("dual.example", 28).await, ipv6);
     }
 
     #[test]
@@ -8033,7 +8141,7 @@ mod tests {
             },
         );
         let fake = resolver
-            .allocate_fake_ip("fake.example.test")
+            .allocate_fake_ip("fake.example.test", FakeIpFamily::Ipv4)
             .await
             .unwrap();
         let removed = resolver.invalidate_network_state().await;
@@ -8094,6 +8202,7 @@ mod tests {
         std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
         let store = FakeIpStore::open(&profile, &state_root).await;
         let config = DnsConfig {
+            ipv6: true,
             read_etc_hosts: false,
             fake_ip_enabled: true,
             ..Default::default()
@@ -8101,7 +8210,9 @@ mod tests {
         let first =
             DnsResolver::new_inner_persistent(config.clone(), None, Arc::clone(&store)).await;
         let allocated = first.resolve_for_client("persisted.example", 1).await;
+        let allocated_ipv6 = first.resolve_for_client("persisted.example", 28).await;
         assert_eq!(allocated.len(), 1);
+        assert_eq!(allocated_ipv6.len(), 1);
         drop(first);
 
         let restored = DnsResolver::new_inner_persistent(config, None, Arc::clone(&store)).await;
@@ -8110,10 +8221,14 @@ mod tests {
             allocated
         );
         assert_eq!(
+            restored.resolve_for_client("persisted.example", 28).await,
+            allocated_ipv6
+        );
+        assert_eq!(
             restored.fake_ip_domain(allocated[0]).await.as_deref(),
             Some("persisted.example")
         );
-        assert_eq!(restored.flush().await.fake_ip_entries_removed, 1);
+        assert_eq!(restored.flush().await.fake_ip_entries_removed, 2);
         assert!(store.snapshot().await.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
