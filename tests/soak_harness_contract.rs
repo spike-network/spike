@@ -153,4 +153,12 @@ fn soak_case_registry_has_unique_names_and_declared_workloads() {
             .values()
             .any(|workloads| workloads.contains("restart"))
     );
+    assert_eq!(
+        cases.get("external").copied(),
+        Some("tcp,udp,concurrency,restart,process-group,fd,log,cleanup")
+    );
+    assert_eq!(
+        cases.get("external-port-conflict").copied(),
+        Some("port-conflict,cleanup")
+    );
 }

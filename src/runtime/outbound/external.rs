@@ -181,6 +181,8 @@ impl fmt::Debug for ExternalProcess {
 
 impl ExternalProcess {
     fn start(key: &ProcessKey, config: &ExternalConfig) -> Result<Arc<Self>> {
+        let local_address = SocketAddr::from((Ipv4Addr::LOCALHOST, config.local_port));
+        ensure_local_listener_available(local_address)?;
         let log_directory = key.runtime_directory.join("external");
         ensure_private_directory(&log_directory)?;
         let log_id = process_log_id(key);
@@ -213,7 +215,7 @@ impl ExternalProcess {
             "started external proxy process"
         );
         Ok(Arc::new(Self {
-            local_address: SocketAddr::from((Ipv4Addr::LOCALHOST, config.local_port)),
+            local_address,
             child: Mutex::new(Some(child)),
             process_group_id,
             log_path,
@@ -233,6 +235,17 @@ impl ExternalProcess {
 
     fn is_closed(&self) -> bool {
         !matches!(self.exit_status(), Ok(None))
+    }
+
+    fn terminate(&self) {
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(child) = child {
+            terminate_child(child, self.process_group_id);
+        }
     }
 
     pub(crate) async fn connect_local(self: &Arc<Self>, timeout: Duration) -> Result<AnyStream> {
@@ -288,31 +301,49 @@ impl ExternalProcess {
     }
 }
 
+fn ensure_local_listener_available(address: SocketAddr) -> Result<()> {
+    match std::net::TcpListener::bind(address) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            bail!("external SOCKS5 listener {address} is already in use")
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("check external SOCKS5 listener availability at {address}")),
+    }
+}
+
 impl Drop for ExternalProcess {
     fn drop(&mut self) {
         let Ok(child) = self.child.get_mut() else {
             return;
         };
-        let Some(mut child) = child.take() else {
+        let Some(child) = child.take() else {
             return;
         };
-        #[cfg(unix)]
-        if let Some(process_group_id) = self.process_group_id {
-            // The child remains owned and unreaped here, so its PID/PGID cannot
-            // be reused while the negative-PID group signal is issued.
-            unsafe {
-                libc::kill(-process_group_id, libc::SIGKILL);
-            }
-        }
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            });
-        } else {
-            let _ = child.start_kill();
+        terminate_child(child, self.process_group_id);
+    }
+}
+
+fn terminate_child(mut child: Child, process_group_id: Option<i32>) {
+    #[cfg(unix)]
+    if let Some(process_group_id) = process_group_id {
+        // The child remains owned and unreaped here, so its PID/PGID cannot be
+        // reused while the negative-PID group signal is issued.
+        unsafe {
+            libc::kill(-process_group_id, libc::SIGKILL);
         }
     }
+    let _ = child.start_kill();
+    for _ in 0..100 {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    let _ = child.try_wait();
 }
 
 struct OwnedExternalStream {
@@ -377,10 +408,28 @@ fn cached_process(key: &ProcessKey) -> Option<Arc<ExternalProcess>> {
     let mut pool = process_pool()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if pool.get(key).is_some_and(|process| process.is_closed()) {
-        pool.remove(key);
-    }
-    pool.get(key).cloned()
+    let removed = pool
+        .get(key)
+        .is_some_and(|process| process.is_closed())
+        .then(|| pool.remove(key))
+        .flatten();
+    let process = pool.get(key).cloned();
+    drop(pool);
+    drop(removed);
+    process
+}
+
+fn invalidate_process(key: &ProcessKey, process: &Arc<ExternalProcess>) {
+    let mut pool = process_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let removed = pool
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, process))
+        .then(|| pool.remove(key))
+        .flatten();
+    drop(pool);
+    drop(removed);
 }
 
 pub(crate) async fn process_reused(
@@ -405,13 +454,24 @@ pub(crate) async fn process_reused(
     let mut pool = process_pool()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    pool.retain(|_, process| !process.is_closed());
+    let closed = pool
+        .iter()
+        .filter(|(_, process)| process.is_closed())
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    let mut removed = closed
+        .into_iter()
+        .filter_map(|key| pool.remove(&key))
+        .collect::<Vec<_>>();
     if pool.len() >= MAX_POOLED_PROCESSES
         && let Some(candidate) = pool.keys().next().cloned()
+        && let Some(process) = pool.remove(&candidate)
     {
-        pool.remove(&candidate);
+        removed.push(process);
     }
     pool.insert(key, Arc::clone(&process));
+    drop(pool);
+    drop(removed);
     Ok(process)
 }
 
@@ -423,7 +483,54 @@ pub(crate) async fn dial_reused(
     target_port: u16,
     timeout: Duration,
 ) -> Result<AnyStream> {
-    let process = process_reused(scope, config, directories).await?;
+    let key = ProcessKey {
+        scope: scope.clone(),
+        config_digest: config.digest,
+        runtime_directory: directories.runtime_dir.clone(),
+    };
+    let process = process_reused(scope.clone(), Arc::clone(&config), directories).await?;
+    match dial_process(&process, target_host, target_port, timeout).await {
+        Ok(stream) => Ok(stream),
+        Err(first_error) => {
+            // A supervised proxy can disappear after `try_wait` reports it as
+            // live but before (or during) the SOCKS handshake. Discard that
+            // generation after any failed dial: a healthy local SOCKS server
+            // reports target failures in-band, so restarting it is safe and
+            // also prevents the next request from inheriting a stale listener.
+            if !process.is_closed() && is_target_rejection(&first_error) {
+                return Err(first_error);
+            }
+            debug!(error = %format_args!("{first_error:#}"), "external proxy dial failed; replacing supervised process");
+            invalidate_process(&key, &process);
+            process.terminate();
+            let retry = process_reused(scope, config, directories)
+                .await
+                .with_context(|| format!("replace external process after: {first_error:#}"))?;
+            let result = dial_process(&retry, target_host, target_port, timeout)
+                .await
+                .with_context(|| format!("external retry after: {first_error:#}"));
+            if result.is_err() {
+                invalidate_process(&key, &retry);
+            }
+            result
+        }
+    }
+}
+
+fn is_target_rejection(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .to_string()
+            .starts_with("SOCKS5 connect failed with code ")
+    })
+}
+
+async fn dial_process(
+    process: &Arc<ExternalProcess>,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<AnyStream> {
     let mut stream = process.connect_local(timeout).await?;
     tokio::time::timeout(timeout, async {
         super::socks5_handshake(&mut stream, None, None).await?;
@@ -435,10 +542,20 @@ pub(crate) async fn dial_reused(
 }
 
 pub(crate) fn clear_process_scopes(prefix: &str) {
-    process_pool()
+    let mut pool = process_pool()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .retain(|key, _| !key.scope.starts_with(prefix));
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let keys = pool
+        .keys()
+        .filter(|key| key.scope.starts_with(prefix))
+        .cloned()
+        .collect::<Vec<_>>();
+    let removed = keys
+        .into_iter()
+        .filter_map(|key| pool.remove(&key))
+        .collect::<Vec<_>>();
+    drop(pool);
+    drop(removed);
     if let Some(locks) = PROCESS_LOCKS.get() {
         locks
             .lock()
