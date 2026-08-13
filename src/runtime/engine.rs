@@ -13,7 +13,7 @@ use crate::runtime::control::{
     self, ControlPlane, ReloadRuntimeConfig, RuntimeSnapshot, TransparentControl,
 };
 use crate::runtime::inbound;
-use crate::runtime::listen::ListenerSecurityConfig;
+use crate::runtime::listen::{ListenerOverrides, ListenerSecurityConfig};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::{
     ControlSocketConfig, GatewayConfig, LinuxRouteConfig, ProxyAuth, RuntimeDirectories,
@@ -51,6 +51,9 @@ pub struct RunOptions {
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    pub wifi_access: Option<bool>,
+    pub wifi_http_port: Option<u16>,
+    pub mtproto_port: Option<u16>,
     pub api_socket: Option<ControlSocketConfig>,
     /// Watch the profile file for changes and hot-reload automatically.
     pub profile_watch: bool,
@@ -211,11 +214,15 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     opts.directories.validate_for_profile(&opts.profile)?;
     opts.directories.prepare()?;
     let listener_security = ListenerSecurityConfig::new(
-        opts.listen.clone(),
-        opts.mixed_port,
-        opts.http_port,
-        opts.socks_port,
-        opts.api_port,
+        ListenerOverrides {
+            host: opts.listen.clone(),
+            mixed_port: opts.mixed_port,
+            http_port: opts.http_port,
+            socks_port: opts.socks_port,
+            api_port: opts.api_port,
+            wifi_access: opts.wifi_access,
+            wifi_http_port: opts.wifi_http_port,
+        },
         opts.proxy_auth.is_some(),
     );
     // Initial load (also sets up tracing)
@@ -234,6 +241,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         &opts.directories,
         gateway_config.as_ref(),
         &listener_security,
+        opts.mtproto_port,
         &runtime_metrics,
     )
     .await?;
@@ -321,12 +329,16 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let plan = listener_security.plan(&snap.profile);
     let reload_config = ReloadRuntimeConfig::new(
         &plan,
+        &snap.profile,
         crate::runtime::EffectiveConfigOptions {
             listen: opts.listen.clone(),
             mixed_port: opts.mixed_port,
             http_port: opts.http_port,
             socks_port: opts.socks_port,
             api_port: opts.api_port,
+            wifi_access: opts.wifi_access,
+            wifi_http_port: opts.wifi_http_port,
+            mtproto_port: opts.mtproto_port,
             proxy_auth: opts.proxy_auth.clone(),
             limits: opts.limits,
             selects: Vec::new(),

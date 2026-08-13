@@ -1,5 +1,5 @@
 {
-  "schema_version": 6,
+  "schema_version": 7,
   "profile": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
   "directories": {
     "cache": "/var/cache/spike",

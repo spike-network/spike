@@ -306,6 +306,22 @@ struct RunArgs {
     /// Control API port (disabled unless an override or Profile enables it)
     #[arg(long, env = "SPIKE_API_PORT")]
     api_port: Option<u16>,
+    /// Enable or disable extra LAN/Wi-Fi listeners
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        env = "SPIKE_WIFI_ACCESS"
+    )]
+    wifi_access: Option<bool>,
+    /// LAN/Wi-Fi HTTP proxy port override
+    #[arg(long, env = "SPIKE_WIFI_HTTP_PORT")]
+    wifi_http_port: Option<u16>,
+    /// MTProto inbound port override (requires a configured `[MTProto]` section)
+    #[arg(long, env = "SPIKE_MTPROTO_PORT")]
+    mtproto_port: Option<u16>,
     /// Enable the control API on a Unix socket (default: runtime/control.sock)
     #[arg(
         long,
@@ -1178,6 +1194,9 @@ fn run() -> Result<ExitCode> {
                     http_port,
                     socks_port,
                     api_port,
+                    wifi_access: None,
+                    wifi_http_port: None,
+                    mtproto_port: None,
                     proxy_auth,
                     limits: limits.into_limits()?,
                     selects: parse_selects(selects)?,
@@ -1194,6 +1213,9 @@ fn run() -> Result<ExitCode> {
             http_port,
             socks_port,
             api_port,
+            wifi_access,
+            wifi_http_port,
+            mtproto_port,
             api_socket,
             api_socket_mode,
             no_profile_watch,
@@ -1274,6 +1296,9 @@ fn run() -> Result<ExitCode> {
                 http_port,
                 socks_port,
                 api_port,
+                wifi_access,
+                wifi_http_port,
+                mtproto_port,
                 api_socket,
                 profile_watch: !no_profile_watch,
                 log_format: log_format.into(),

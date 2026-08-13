@@ -52,6 +52,9 @@ impl TestRoot {
             .env_remove("SPIKE_LISTEN")
             .env_remove("SPIKE_HTTP_PORT")
             .env_remove("SPIKE_API_PORT")
+            .env_remove("SPIKE_WIFI_ACCESS")
+            .env_remove("SPIKE_WIFI_HTTP_PORT")
+            .env_remove("SPIKE_MTPROTO_PORT")
             .env_remove("SPIKE_MAX_CONNECTIONS")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -273,4 +276,128 @@ fn environment_can_supply_the_run_profile() {
 
     let mut runtime = RunningSpike::spawn(&mut command);
     runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, environment_port));
+}
+
+#[test]
+fn explicit_cli_can_disable_profile_wifi_access() {
+    let root = TestRoot::new();
+    let ports = reserve_distinct_ports(2);
+    let http_port = ports[0];
+    let wifi_port = ports[1];
+    let profile = root.0.join("wifi.conf");
+    fs::write(
+        &profile,
+        format!(
+            "[General]\n\
+             loglevel = error\n\
+             http-listen = 127.0.0.1:{http_port}\n\
+             allow-wifi-access = true\n\
+             wifi-access-http-port = {wifi_port}\n\
+             [Rule]\n\
+             FINAL,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    let mut command = root.command(&profile);
+    command.args(["--wifi-access=false"]);
+
+    let mut runtime = RunningSpike::spawn(&mut command);
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, http_port));
+    assert!(!can_connect((Ipv4Addr::LOCALHOST, wifi_port)));
+}
+
+#[test]
+fn environment_overrides_wifi_and_mtproto_profile_values() {
+    let root = TestRoot::new();
+    let ports = reserve_distinct_ports(5);
+    let http_port = ports[0];
+    let profile_wifi_port = ports[1];
+    let profile_mtproto_port = ports[2];
+    let environment_wifi_port = ports[3];
+    let environment_mtproto_port = ports[4];
+    let profile = root.0.join("wifi-mtproto-env.conf");
+    fs::write(
+        &profile,
+        format!(
+            "[General]\n\
+             loglevel = error\n\
+             http-listen = 127.0.0.1:{http_port}\n\
+             allow-wifi-access = false\n\
+             wifi-access-http-port = {profile_wifi_port}\n\
+             [MTProto]\n\
+             interface = 127.0.0.1\n\
+             port = {profile_mtproto_port}\n\
+             secret = 0123456789abcdef0123456789abcdef\n\
+             [Rule]\n\
+             FINAL,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    let mut command = root.command(&profile);
+    command
+        .env("SPIKE_WIFI_ACCESS", "true")
+        .env("SPIKE_WIFI_HTTP_PORT", environment_wifi_port.to_string())
+        .env("SPIKE_MTPROTO_PORT", environment_mtproto_port.to_string());
+
+    let mut runtime = RunningSpike::spawn(&mut command);
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, http_port));
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, environment_wifi_port));
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, environment_mtproto_port));
+    assert!(!can_connect((Ipv4Addr::LOCALHOST, profile_wifi_port)));
+    assert!(!can_connect((Ipv4Addr::LOCALHOST, profile_mtproto_port)));
+}
+
+#[test]
+fn cli_overrides_wifi_and_mtproto_ports() {
+    let root = TestRoot::new();
+    let ports = reserve_distinct_ports(7);
+    let http_port = ports[0];
+    let profile_wifi_port = ports[1];
+    let profile_mtproto_port = ports[2];
+    let environment_wifi_port = ports[3];
+    let environment_mtproto_port = ports[4];
+    let cli_wifi_port = ports[5];
+    let cli_mtproto_port = ports[6];
+    let profile = root.0.join("wifi-mtproto.conf");
+    fs::write(
+        &profile,
+        format!(
+            "[General]\n\
+             loglevel = error\n\
+             http-listen = 127.0.0.1:{http_port}\n\
+             allow-wifi-access = true\n\
+             wifi-access-http-port = {profile_wifi_port}\n\
+             [MTProto]\n\
+             interface = 127.0.0.1\n\
+             port = {profile_mtproto_port}\n\
+             secret = 0123456789abcdef0123456789abcdef\n\
+             [Rule]\n\
+             FINAL,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    let mut command = root.command(&profile);
+    command
+        .env("SPIKE_WIFI_ACCESS", "false")
+        .env("SPIKE_WIFI_HTTP_PORT", environment_wifi_port.to_string())
+        .env("SPIKE_MTPROTO_PORT", environment_mtproto_port.to_string())
+        .args([
+            "--wifi-access",
+            "--wifi-http-port",
+            &cli_wifi_port.to_string(),
+            "--mtproto-port",
+            &cli_mtproto_port.to_string(),
+        ]);
+
+    let mut runtime = RunningSpike::spawn(&mut command);
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, http_port));
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, cli_wifi_port));
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, cli_mtproto_port));
+    assert!(!can_connect((Ipv4Addr::LOCALHOST, profile_wifi_port)));
+    assert!(!can_connect((Ipv4Addr::LOCALHOST, profile_mtproto_port)));
+    assert!(!can_connect((Ipv4Addr::LOCALHOST, environment_wifi_port)));
+    assert!(!can_connect((
+        Ipv4Addr::LOCALHOST,
+        environment_mtproto_port
+    )));
 }

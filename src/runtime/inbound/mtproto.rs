@@ -85,8 +85,14 @@ pub struct MtprotoConfig {
 }
 
 impl MtprotoConfig {
-    pub fn from_profile(profile: &Profile) -> Result<Option<Self>> {
+    pub(crate) fn from_profile_with_port(
+        profile: &Profile,
+        port_override: Option<u16>,
+    ) -> Result<Option<Self>> {
         let Some(section) = profile.first_section("MTProto") else {
+            if port_override.is_some() {
+                bail!("MTProto port override requires a configured [MTProto] section");
+            }
             return Ok(None);
         };
         let mut interface = None;
@@ -102,12 +108,7 @@ impl MtprotoConfig {
             let v = value.trim();
             match key.to_ascii_lowercase().as_str() {
                 "interface" => interface = Some(v.to_string()),
-                "port" => {
-                    port = Some(
-                        v.parse::<u16>()
-                            .with_context(|| format!("MTProto port `{v}`"))?,
-                    );
-                }
+                "port" => port = Some(v.to_string()),
                 "secret" => secret_raw = Some(v.to_string()),
                 "ipv6" => {
                     ipv6 = matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on");
@@ -118,7 +119,15 @@ impl MtprotoConfig {
         }
 
         let interface = interface.context("[MTProto] missing interface")?;
-        let port = port.context("[MTProto] missing port")?;
+        let port = match port_override {
+            Some(port) => port,
+            None => {
+                let value = port.context("[MTProto] missing port")?;
+                value
+                    .parse::<u16>()
+                    .with_context(|| format!("MTProto port `{value}`"))?
+            }
+        };
         if port == 0 {
             bail!("[MTProto] port must be 1–65535");
         }
@@ -1522,10 +1531,52 @@ mod tests {
             },
         )
         .unwrap();
-        let cfg = MtprotoConfig::from_profile(&p).unwrap().unwrap();
+        let cfg = MtprotoConfig::from_profile_with_port(&p, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(cfg.port, 5753);
         assert!(cfg.ipv6);
         assert_eq!(cfg.listen_addr().unwrap().port(), 5753);
+
+        let overridden = MtprotoConfig::from_profile_with_port(&p, Some(6753))
+            .unwrap()
+            .unwrap();
+        assert_eq!(overridden.port, 6753);
+        assert_eq!(overridden.listen_addr().unwrap().port(), 6753);
+
+        let invalid_profile_port = crate::profile::parse_str(
+            "[MTProto]\ninterface = 127.0.0.1\nport = invalid\nsecret = 0123456789abcdef0123456789abcdef\n",
+            &crate::profile::ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            MtprotoConfig::from_profile_with_port(&invalid_profile_port, Some(6753))
+                .unwrap()
+                .unwrap()
+                .port,
+            6753
+        );
+    }
+
+    #[test]
+    fn port_override_requires_mtproto_section() {
+        let profile = crate::profile::parse_str(
+            "[Rule]\nFINAL,DIRECT\n",
+            &crate::profile::ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = MtprotoConfig::from_profile_with_port(&profile, Some(6753)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a configured [MTProto] section")
+        );
     }
 
     fn test_runtime(endpoints: Vec<DcEndpoint>) -> Arc<MtprotoRuntime> {

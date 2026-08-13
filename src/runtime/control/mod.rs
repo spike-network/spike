@@ -19,7 +19,7 @@ use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::group_test_tasks::GroupTestTaskManager;
-use crate::runtime::listen::{ListenPlan, ListenerSecurityConfig};
+use crate::runtime::listen::{ListenPlan, ListenerOverrides, ListenerSecurityConfig};
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
 use crate::runtime::provider::refresh::{
     ExternalProvider, ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL,
@@ -93,6 +93,7 @@ pub(crate) struct TransparentControl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StartupSettings {
     data_listeners: Vec<String>,
+    mtproto_listener: Option<String>,
     control_tcp: Option<String>,
     control_auth: Option<blake3::Hash>,
     control_dashboard: bool,
@@ -100,7 +101,11 @@ struct StartupSettings {
 }
 
 impl StartupSettings {
-    fn from_plan(plan: &ListenPlan) -> Result<Self> {
+    fn from_profile(
+        plan: &ListenPlan,
+        profile: &crate::profile::Profile,
+        mtproto_port: Option<u16>,
+    ) -> Result<Self> {
         let mut data_listeners: Vec<_> = plan
             .data_addrs()
             .into_iter()
@@ -116,8 +121,17 @@ impl StartupSettings {
         } else {
             None
         };
+        let mtproto_listener =
+            match crate::runtime::inbound::mtproto::MtprotoConfig::from_profile_with_port(
+                profile,
+                mtproto_port,
+            )? {
+                Some(config) => Some(config.listen_addr()?.to_string()),
+                None => None,
+            };
         Ok(Self {
             data_listeners,
+            mtproto_listener,
             control_tcp,
             control_auth: plan
                 .api_password
@@ -146,28 +160,37 @@ pub(crate) struct ReloadRuntimeConfig {
 impl ReloadRuntimeConfig {
     pub(crate) fn new(
         plan: &ListenPlan,
+        profile: &crate::profile::Profile,
         effective: crate::runtime::EffectiveConfigOptions,
     ) -> Result<Self> {
         let candidate_listener_security = ListenerSecurityConfig::new(
-            effective.listen.clone(),
-            effective.mixed_port,
-            effective.http_port,
-            effective.socks_port,
-            effective.api_port,
+            ListenerOverrides {
+                host: effective.listen.clone(),
+                mixed_port: effective.mixed_port,
+                http_port: effective.http_port,
+                socks_port: effective.socks_port,
+                api_port: effective.api_port,
+                wifi_access: effective.wifi_access,
+                wifi_http_port: effective.wifi_http_port,
+            },
             effective.proxy_auth.is_some(),
         );
         let active_listener_security =
             ListenerSecurityConfig::for_active_plan(plan.clone(), effective.proxy_auth.is_some());
         Ok(Self {
+            startup: StartupSettings::from_profile(plan, profile, effective.mtproto_port)?,
             effective,
-            startup: StartupSettings::from_plan(plan)?,
             candidate_listener_security,
             active_listener_security,
         })
     }
 
     fn candidate_startup(&self, profile: &crate::profile::Profile) -> Result<StartupSettings> {
-        StartupSettings::from_plan(&self.candidate_listener_security.plan(profile))
+        StartupSettings::from_profile(
+            &self.candidate_listener_security.plan(profile),
+            profile,
+            self.effective.mtproto_port,
+        )
     }
 }
 
@@ -429,6 +452,7 @@ impl ControlPlane {
                 candidate_listener_security: Some(
                     &self.transparent.reload_config.candidate_listener_security,
                 ),
+                mtproto_port: self.transparent.reload_config.effective.mtproto_port,
                 allow_stale_on_error: true,
                 force_provider_refresh: false,
                 policy_path_cache_only: true,
@@ -711,6 +735,7 @@ impl ControlPlane {
                 candidate_listener_security: Some(
                     &self.transparent.reload_config.candidate_listener_security,
                 ),
+                mtproto_port: self.transparent.reload_config.effective.mtproto_port,
                 allow_stale_on_error: !scheduled_provider_refresh,
                 force_provider_refresh,
                 policy_path_cache_only: !scheduled_provider_refresh,
@@ -1158,6 +1183,13 @@ fn reload_changes(
     );
     push_startup_change(
         &mut restart_required,
+        "listeners.mtproto",
+        &config.startup.mtproto_listener,
+        &candidate_startup.mtproto_listener,
+        |value| value.clone().unwrap_or_else(|| "disabled".into()),
+    );
+    push_startup_change(
+        &mut restart_required,
         "listeners.control_tcp",
         &config.startup.control_tcp,
         &candidate_startup.control_tcp,
@@ -1536,13 +1568,15 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
     }
 }
 
-pub async fn load_snapshot(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_snapshot(
     profile_path: &Path,
     selects: Vec<(String, String)>,
     stores: &RuntimeStores,
     directories: &crate::runtime::RuntimeDirectories,
     gateway_config: Option<&GatewayRuntimeConfig>,
     listener_security: &ListenerSecurityConfig,
+    mtproto_port: Option<u16>,
     runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<Arc<RuntimeSnapshot>> {
     load_snapshot_at_revision(
@@ -1556,6 +1590,7 @@ pub async fn load_snapshot(
             gateway_config,
             listener_security: Some(listener_security),
             candidate_listener_security: None,
+            mtproto_port,
             allow_stale_on_error: true,
             force_provider_refresh: false,
             policy_path_cache_only: true,
@@ -1577,6 +1612,7 @@ struct SnapshotLoadOptions<'a> {
     gateway_config: Option<&'a GatewayRuntimeConfig>,
     listener_security: Option<&'a ListenerSecurityConfig>,
     candidate_listener_security: Option<&'a ListenerSecurityConfig>,
+    mtproto_port: Option<u16>,
     allow_stale_on_error: bool,
     force_provider_refresh: bool,
     policy_path_cache_only: bool,
@@ -1755,7 +1791,10 @@ async fn load_snapshot_at_revision(
         Vec::new()
     };
 
-    let mtproto = match crate::runtime::inbound::mtproto::MtprotoConfig::from_profile(&profile) {
+    let mtproto = match crate::runtime::inbound::mtproto::MtprotoConfig::from_profile_with_port(
+        &profile,
+        options.mtproto_port,
+    ) {
         Ok(Some(cfg)) => {
             info!(
                 interface = %cfg.interface,

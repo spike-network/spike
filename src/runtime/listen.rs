@@ -40,35 +40,27 @@ pub struct ListenerSecurityConfig {
     shared_proxy_auth: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ListenerOverrides {
+    pub host: Option<String>,
+    pub mixed_port: Option<u16>,
+    pub http_port: Option<u16>,
+    pub socks_port: Option<u16>,
+    pub api_port: Option<u16>,
+    pub wifi_access: Option<bool>,
+    pub wifi_http_port: Option<u16>,
+}
+
 #[derive(Debug, Clone)]
 enum ListenerSecurityPlan {
-    Dynamic {
-        host_override: Option<String>,
-        mixed_override: Option<u16>,
-        http_override: Option<u16>,
-        socks_override: Option<u16>,
-        api_override: Option<u16>,
-    },
+    Dynamic(ListenerOverrides),
     Fixed(ListenPlan),
 }
 
 impl ListenerSecurityConfig {
-    pub fn new(
-        host_override: Option<String>,
-        mixed_override: Option<u16>,
-        http_override: Option<u16>,
-        socks_override: Option<u16>,
-        api_override: Option<u16>,
-        shared_proxy_auth: bool,
-    ) -> Self {
+    pub(crate) fn new(overrides: ListenerOverrides, shared_proxy_auth: bool) -> Self {
         Self {
-            plan: ListenerSecurityPlan::Dynamic {
-                host_override,
-                mixed_override,
-                http_override,
-                socks_override,
-                api_override,
-            },
+            plan: ListenerSecurityPlan::Dynamic(overrides),
             shared_proxy_auth,
         }
     }
@@ -82,20 +74,9 @@ impl ListenerSecurityConfig {
 
     pub fn plan(&self, profile: &Profile) -> ListenPlan {
         match &self.plan {
-            ListenerSecurityPlan::Dynamic {
-                host_override,
-                mixed_override,
-                http_override,
-                socks_override,
-                api_override,
-            } => ListenPlan::from_profile_and_overrides(
-                profile,
-                host_override.as_deref(),
-                *mixed_override,
-                *http_override,
-                *socks_override,
-                *api_override,
-            ),
+            ListenerSecurityPlan::Dynamic(overrides) => {
+                ListenPlan::from_profile_and_startup(profile, overrides)
+            }
             ListenerSecurityPlan::Fixed(plan) => plan.clone(),
         }
     }
@@ -165,6 +146,23 @@ impl ListenPlan {
         socks_override: Option<u16>,
         api_override: Option<u16>,
     ) -> Self {
+        Self::from_profile_and_startup(
+            profile,
+            &ListenerOverrides {
+                host: host_override.map(str::to_string),
+                mixed_port: mixed_override,
+                http_port: http_override,
+                socks_port: socks_override,
+                api_port: api_override,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn from_profile_and_startup(
+        profile: &Profile,
+        overrides: &ListenerOverrides,
+    ) -> Self {
         let general = GeneralSettings::from_profile(profile);
         let mut mixed = None;
         let mut http = None;
@@ -220,22 +218,22 @@ impl ListenPlan {
         // Explicit CLI/environment values override the Profile. Keeping the
         // host optional prevents the built-in loopback default from masking a
         // configured listen address.
-        if let Some(host_override) = host_override {
+        if let Some(host_override) = &overrides.host {
             host = host_override.to_string();
         }
-        if let Some(p) = mixed_override {
+        if let Some(p) = overrides.mixed_port {
             mixed = Some(p);
         }
-        if let Some(p) = http_override {
+        if let Some(p) = overrides.http_port {
             http = Some(p);
         }
-        if let Some(p) = socks_override {
+        if let Some(p) = overrides.socks_port {
             socks = Some(p);
         }
 
         // Startup port override wins; else use the configured controller.
         // No implicit default port; the controller is enabled only when configured.
-        let (api_host, api_port, api_password) = if let Some(port) = api_override {
+        let (api_host, api_port, api_password) = if let Some(port) = overrides.api_port {
             let ctrl = general.controller();
             (
                 ctrl.map(|c| c.host.clone()).unwrap_or_else(|| host.clone()),
@@ -254,9 +252,14 @@ impl ListenPlan {
             mixed = Some(6152);
         }
 
-        let (wifi_http_port, wifi_socks_port, wifi_http_auth) = if general.allow_wifi_access {
+        let wifi_access = overrides.wifi_access.unwrap_or(general.allow_wifi_access);
+        let (wifi_http_port, wifi_socks_port, wifi_http_auth) = if wifi_access {
             (
-                general.wifi_access_http_port.or(http).or(mixed),
+                overrides
+                    .wifi_http_port
+                    .or(general.wifi_access_http_port)
+                    .or(http)
+                    .or(mixed),
                 general.wifi_access_socks5_port.or(socks),
                 general.wifi_access_http_auth.clone(),
             )
@@ -659,5 +662,37 @@ mod tests {
                 .iter()
                 .any(|(a, k)| *k == "wifi-socks" && a.port() == 6153)
         );
+    }
+
+    #[test]
+    fn startup_can_disable_or_move_profile_wifi_listener() {
+        let profile = parse_str(
+            "[General]\nallow-wifi-access = true\nwifi-access-http-port = 2080\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let disabled = ListenPlan::from_profile_and_startup(
+            &profile,
+            &ListenerOverrides {
+                wifi_access: Some(false),
+                wifi_http_port: Some(3080),
+                ..Default::default()
+            },
+        );
+        assert_eq!(disabled.wifi_http_port, None);
+        assert_eq!(disabled.wifi_socks_port, None);
+
+        let moved = ListenPlan::from_profile_and_startup(
+            &profile,
+            &ListenerOverrides {
+                wifi_http_port: Some(3080),
+                ..Default::default()
+            },
+        );
+        assert_eq!(moved.wifi_http_port, Some(3080));
     }
 }

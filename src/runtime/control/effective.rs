@@ -7,7 +7,7 @@ use crate::profile::{
 use crate::runtime::control::compat::{CapabilityCategory, CapabilityStatus, capability_registry};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
 use crate::runtime::general::{GeneralSettings, HostList, LogLevel, SkipPattern};
-use crate::runtime::listen::ListenPlan;
+use crate::runtime::listen::{ListenPlan, ListenerOverrides};
 use crate::runtime::policy::{GroupDef, GroupKind, group_def_from_parsed};
 use crate::runtime::provider::remote_cache;
 use crate::runtime::{ProxyAuth, RuntimeDirectories, RuntimeLimits, outbound};
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
 
-pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 6;
+pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 7;
 const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone, Default)]
@@ -27,6 +27,9 @@ pub struct EffectiveConfigOptions {
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    pub wifi_access: Option<bool>,
+    pub wifi_http_port: Option<u16>,
+    pub mtproto_port: Option<u16>,
     pub proxy_auth: Option<ProxyAuth>,
     pub limits: RuntimeLimits,
     pub selects: Vec<(String, String)>,
@@ -208,13 +211,17 @@ pub fn effective_config(
 ) -> Result<EffectiveConfig> {
     options.limits.validate()?;
     let general = GeneralSettings::from_profile(profile);
-    let plan = ListenPlan::from_profile_and_overrides(
+    let plan = ListenPlan::from_profile_and_startup(
         profile,
-        options.listen.as_deref(),
-        options.mixed_port,
-        options.http_port,
-        options.socks_port,
-        options.api_port,
+        &ListenerOverrides {
+            host: options.listen.clone(),
+            mixed_port: options.mixed_port,
+            http_port: options.http_port,
+            socks_port: options.socks_port,
+            api_port: options.api_port,
+            wifi_access: options.wifi_access,
+            wifi_http_port: options.wifi_http_port,
+        },
     );
     plan.validate_security(
         options.proxy_auth.is_some(),
@@ -233,7 +240,12 @@ pub fn effective_config(
             state: options.directories.state_dir.display().to_string(),
             runtime: options.directories.runtime_dir.display().to_string(),
         },
-        listeners: effective_listeners(&plan, options.proxy_auth.is_some()),
+        listeners: effective_listeners(
+            &plan,
+            profile,
+            options.proxy_auth.is_some(),
+            options.mtproto_port,
+        )?,
         dns: effective_dns(&dns),
         outbounds: effective_outbounds(profile)?,
         groups: effective_groups(&groups, &options.selects),
@@ -246,7 +258,12 @@ pub fn effective_config(
     })
 }
 
-fn effective_listeners(plan: &ListenPlan, shared_auth: bool) -> Vec<EffectiveListener> {
+fn effective_listeners(
+    plan: &ListenPlan,
+    profile: &Profile,
+    shared_auth: bool,
+    mtproto_port: Option<u16>,
+) -> Result<Vec<EffectiveListener>> {
     let mut listeners: Vec<_> = plan
         .data_addrs()
         .into_iter()
@@ -268,7 +285,17 @@ fn effective_listeners(plan: &ListenPlan, shared_auth: bool) -> Vec<EffectiveLis
             .into(),
         });
     }
-    listeners
+    if let Some(config) = crate::runtime::inbound::mtproto::MtprotoConfig::from_profile_with_port(
+        profile,
+        mtproto_port,
+    )? {
+        listeners.push(EffectiveListener {
+            kind: "mtproto".into(),
+            address: config.listen_addr()?.to_string(),
+            authentication: "secret".into(),
+        });
+    }
+    Ok(listeners)
 }
 
 fn listener_authentication(kind: &str, plan: &ListenPlan, shared_auth: bool) -> &'static str {
