@@ -197,6 +197,7 @@ impl Drop for LinuxRouteCleanup {
 }
 
 pub async fn run(opts: RunOptions) -> Result<()> {
+    let mut opts = opts;
     ensure!(
         !(opts.tun.is_some() && opts.tproxy.is_some()),
         "Linux TUN and TPROXY capture cannot run together"
@@ -309,6 +310,11 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         dns_servers = snap.dns.config().servers.len(),
         "runtime snapshot ready"
     );
+    opts.tun = opts
+        .tun
+        .take()
+        .map(|config| config.resolve_profile_ipv6(&snap.profile))
+        .transpose()?;
     let gateway = snap.gateway.as_ref();
     let tproxy_plan = opts
         .tproxy

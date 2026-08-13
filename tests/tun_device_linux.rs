@@ -19,6 +19,7 @@ struct LinkState {
     mtu: u64,
     up: bool,
     ipv4_addresses: Vec<String>,
+    ipv6_addresses: Vec<String>,
 }
 
 struct PersistentLink {
@@ -68,6 +69,8 @@ impl RuntimeChild {
                 "1420",
                 "--tun-address",
                 "198.19.253.1/30",
+                "--tun-ipv6-address",
+                "fd00:6152:1::1/64",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -220,10 +223,29 @@ fn link_state(name: &str) -> LinkState {
         .collect::<Vec<_>>();
     ipv4_addresses.sort_unstable();
 
+    let addresses: Vec<Value> =
+        serde_json::from_slice(&ip_ok(&["-json", "-6", "address", "show", "dev", name]).stdout)
+            .unwrap();
+    let mut ipv6_addresses = addresses[0]["addr_info"]
+        .as_array()
+        .expect("address info is not an array")
+        .iter()
+        .filter(|address| address["family"] == "inet6" && address["scope"] == "global")
+        .map(|address| {
+            format!(
+                "{}/{}",
+                address["local"].as_str().expect("missing local address"),
+                address["prefixlen"].as_u64().expect("missing prefix")
+            )
+        })
+        .collect::<Vec<_>>();
+    ipv6_addresses.sort_unstable();
+
     LinkState {
         mtu: link["mtu"].as_u64().expect("missing link MTU"),
         up: flags.iter().any(|flag| flag == "UP"),
         ipv4_addresses,
+        ipv6_addresses,
     }
 }
 
@@ -252,6 +274,7 @@ fn privileged_tun_device_lifecycle() {
             mtu: 1420,
             up: true,
             ipv4_addresses: vec!["198.19.253.1/30".into()],
+            ipv6_addresses: vec!["fd00:6152:1::1/64".into()],
         }
     );
     let output = runtime.terminate_and_wait();
@@ -269,6 +292,7 @@ fn privileged_tun_device_lifecycle() {
         name: name.clone(),
         mtu: 1412,
         ipv4_address: "198.19.254.1/30".parse().unwrap(),
+        ipv6_address: Some("fd00:6152:2::1/64".parse().unwrap()),
     };
 
     let device = TunDevice::open(ephemeral_config.clone()).unwrap();
@@ -281,6 +305,7 @@ fn privileged_tun_device_lifecycle() {
             mtu: 1412,
             up: true,
             ipv4_addresses: vec!["198.19.254.1/30".into()],
+            ipv6_addresses: vec!["fd00:6152:2::1/64".into()],
         }
     );
     drop(device);
@@ -290,6 +315,7 @@ fn privileged_tun_device_lifecycle() {
     persistent_link.create();
     ip_ok(&["link", "set", "dev", &name, "mtu", "1400"]);
     ip_ok(&["address", "add", "198.19.254.5/30", "dev", &name]);
+    ip_ok(&["-6", "address", "add", "fd00:6152:3::1/64", "dev", &name]);
     ip_ok(&["link", "set", "dev", &name, "up"]);
 
     let persistent_state = link_state(&name);
@@ -298,6 +324,7 @@ fn privileged_tun_device_lifecycle() {
         name: name.clone(),
         mtu: 1400,
         ipv4_address: "198.19.254.5/30".parse().unwrap(),
+        ipv6_address: Some("fd00:6152:3::1/64".parse().unwrap()),
     };
 
     let mut mismatched = persistent_config.clone();

@@ -125,7 +125,7 @@ const fn registered(name: &'static str, status: CapabilityStatus) -> CapabilityR
 const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("loglevel", CapabilityStatus::Active),
     registered("ipv6", CapabilityStatus::Active),
-    registered("ipv6-vif", CapabilityStatus::ParseOnly),
+    registered("ipv6-vif", CapabilityStatus::Partial),
     registered("dns-server", CapabilityStatus::Active),
     registered("encrypted-dns-server", CapabilityStatus::Active),
     registered(
@@ -965,6 +965,10 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "controls IPv6 use in DNS and outbound connection resolution",
         ),
+        "ipv6-vif" => classified(
+            CapabilityStatus::Partial,
+            "configures a Linux TUN IPv6 address in disabled/off, auto, or always mode; IPv6 capture forwarding and policy routing are not yet implemented",
+        ),
         "dns-server" => classified(
             CapabilityStatus::Active,
             "configures plain UDP endpoints or persistent tcp:// DNS upstreams",
@@ -1076,7 +1080,6 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "replica"
         | "http-api-tls"
-        | "ipv6-vif"
         | "bypass-system"
         | "proxy-settings-interface"
         | "show-primary-interface-changed-notification"
@@ -2873,7 +2876,8 @@ enabled = true
             .iter()
             .find(|finding| finding.name == "ipv6-vif")
             .unwrap();
-        assert_eq!(ipv6.status, CapabilityStatus::ParseOnly);
+        assert_eq!(ipv6.status, CapabilityStatus::Partial);
+        assert!(ipv6.reason.contains("TUN IPv6 address"));
     }
     #[test]
     fn builtin_rulesets_report_their_runtime_limits() {

@@ -56,7 +56,7 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
     },
     GeneralKeySpec {
         name: "ipv6-vif",
-        kind: GeneralValueKind::Enum(&["off", "auto", "always"]),
+        kind: GeneralValueKind::Enum(&["disabled", "off", "auto", "always"]),
         platform: GeneralPlatform::All,
     },
     // --- DNS ---

@@ -64,8 +64,8 @@ pub use capture::tproxy::{
     TproxyPlanReport, current_effective_uid,
 };
 pub use capture::tun::{
-    DEFAULT_TUN_ADDRESS, DEFAULT_TUN_MTU, DEFAULT_TUN_NAME, TunDevice, TunDeviceConfig,
-    TunIpv4Address,
+    DEFAULT_TUN_ADDRESS, DEFAULT_TUN_IPV6_ADDRESS, DEFAULT_TUN_MTU, DEFAULT_TUN_NAME, TunDevice,
+    TunDeviceConfig, TunIpv4Address, TunIpv6Address,
 };
 pub use capture::{
     CAPTURE_PLAN_SCHEMA_VERSION, CaptureGatewayPlan, CaptureIpv4Plan, CaptureIpv6Mode,

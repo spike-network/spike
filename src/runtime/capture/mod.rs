@@ -337,13 +337,13 @@ fn parse_ipv6_mode(profile: &Profile, issues: &mut Vec<CapturePlanIssue>) -> Cap
         return CaptureIpv6Mode::Off;
     };
     match value.value.trim().to_ascii_lowercase().as_str() {
-        "off" => CaptureIpv6Mode::Off,
+        "off" | "disabled" => CaptureIpv6Mode::Off,
         "auto" => CaptureIpv6Mode::Auto,
         "always" => CaptureIpv6Mode::Always,
         _ => {
             issues.push(CapturePlanIssue::new(
                 value,
-                "expected one of off, auto, or always",
+                "expected one of disabled, off, auto, or always",
             ));
             CaptureIpv6Mode::Off
         }
@@ -605,6 +605,17 @@ mod tests {
         assert_eq!(plan.ipv6.mode, CaptureIpv6Mode::Off);
         assert!(plan.ipv6.default_route.is_none());
         assert!(plan.gateway.restricted_to_lan);
+    }
+
+    #[test]
+    fn accepts_documented_disabled_ipv6_mode_and_legacy_off_alias() {
+        for value in ["disabled", "off"] {
+            let report = compile(&format!(
+                "[General]\nipv6-vif = {value}\n[Rule]\nFINAL,DIRECT\n"
+            ));
+            assert!(report.ok, "{value}: {:?}", report.issues);
+            assert_eq!(report.plan.unwrap().ipv6.mode, CaptureIpv6Mode::Off);
+        }
     }
 
     #[test]

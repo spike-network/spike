@@ -1,15 +1,18 @@
 //! Linux TUN device creation and process-bound lifecycle management.
 
+use crate::profile::Profile;
+use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
 use anyhow::Result;
 #[cfg(any(target_os = "linux", test))]
 use anyhow::{Context, ensure};
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 pub const DEFAULT_TUN_NAME: &str = "spike0";
 pub const DEFAULT_TUN_MTU: u32 = 1500;
 pub const DEFAULT_TUN_ADDRESS: &str = "198.18.0.1/15";
+pub const DEFAULT_TUN_IPV6_ADDRESS: &str = "fd00:6152::1/64";
 const MIN_TUN_MTU: u32 = 576;
 const MAX_TUN_MTU: u32 = 65_535;
 
@@ -18,6 +21,7 @@ pub struct TunDeviceConfig {
     pub name: String,
     pub mtu: u32,
     pub ipv4_address: TunIpv4Address,
+    pub ipv6_address: Option<TunIpv6Address>,
 }
 
 impl Default for TunDeviceConfig {
@@ -28,6 +32,7 @@ impl Default for TunDeviceConfig {
             ipv4_address: DEFAULT_TUN_ADDRESS
                 .parse()
                 .expect("built-in TUN address must be valid"),
+            ipv6_address: None,
         }
     }
 }
@@ -42,6 +47,77 @@ impl TunDeviceConfig {
         }
         Ok(())
     }
+
+    pub(crate) fn resolve_profile_ipv6(mut self, profile: &Profile) -> Result<Self> {
+        if self.ipv6_address.is_some() {
+            return Ok(self);
+        }
+        let report = CapturePlanReport::compile(profile);
+        let plan = report.plan.ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot resolve TUN IPv6 mode from invalid capture plan: {}",
+                report
+                    .issues
+                    .iter()
+                    .map(|issue| format!("{} line {}: {}", issue.key, issue.line, issue.message))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })?;
+        let host_has_usable_ipv6 = host_has_usable_ipv6(&self.name);
+        self.resolve_ipv6_mode(plan.ipv6.mode, host_has_usable_ipv6);
+        Ok(self)
+    }
+
+    fn resolve_ipv6_mode(&mut self, mode: CaptureIpv6Mode, host_has_usable_ipv6: bool) {
+        let enabled = match mode {
+            CaptureIpv6Mode::Off => false,
+            CaptureIpv6Mode::Always => true,
+            CaptureIpv6Mode::Auto => host_has_usable_ipv6,
+        };
+        if enabled {
+            self.ipv6_address = Some(
+                DEFAULT_TUN_IPV6_ADDRESS
+                    .parse()
+                    .expect("built-in TUN IPv6 address must be valid"),
+            );
+        } else if mode == CaptureIpv6Mode::Auto {
+            tracing::info!(
+                interface = %self.name,
+                "ipv6-vif=auto left TUN IPv6 disabled because the namespace has no usable IPv6 default route"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_has_usable_ipv6(tun_name: &str) -> bool {
+    let has_address = std::fs::read_to_string("/proc/net/if_inet6")
+        .ok()
+        .is_some_and(|contents| {
+            contents.lines().any(|line| {
+                let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+                fields.len() >= 6 && fields[3] == "00" && fields[5] != "lo" && fields[5] != tun_name
+            })
+        });
+    has_address
+        && std::fs::read_to_string("/proc/net/ipv6_route")
+            .ok()
+            .is_some_and(|contents| {
+                contents.lines().any(|line| {
+                    let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+                    fields.len() >= 10
+                        && fields[0].bytes().all(|byte| byte == b'0')
+                        && fields[1] == "00"
+                        && fields[9] != "lo"
+                        && fields[9] != tun_name
+                })
+            })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_has_usable_ipv6(_tun_name: &str) -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,6 +187,57 @@ impl fmt::Display for TunIpv4Address {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TunIpv6Address {
+    address: Ipv6Addr,
+    prefix: u8,
+}
+
+impl TunIpv6Address {
+    pub fn new(address: Ipv6Addr, prefix: u8) -> std::result::Result<Self, String> {
+        if !(1..=128).contains(&prefix) {
+            return Err("TUN IPv6 prefix must be between 1 and 128".into());
+        }
+        if address.is_unspecified() || address.is_multicast() {
+            return Err("TUN IPv6 address must be a unicast host address".into());
+        }
+        Ok(Self { address, prefix })
+    }
+
+    pub fn address(self) -> Ipv6Addr {
+        self.address
+    }
+
+    pub fn prefix(self) -> u8 {
+        self.prefix
+    }
+}
+
+impl FromStr for TunIpv6Address {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        let (address, prefix) = value.trim().split_once('/').ok_or_else(|| {
+            "TUN IPv6 address must use CIDR notation, for example fd00:6152::1/64".to_string()
+        })?;
+        let address = address
+            .trim()
+            .parse::<Ipv6Addr>()
+            .map_err(|_| "TUN IPv6 address is not valid".to_string())?;
+        let prefix = prefix
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| "TUN IPv6 prefix is not an unsigned integer".to_string())?;
+        Self::new(address, prefix)
+    }
+}
+
+impl fmt::Display for TunIpv6Address {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.address, self.prefix)
+    }
+}
+
 /// An attached TUN queue. A newly created interface is non-persistent and the
 /// kernel removes it, together with its implicit address routes, when this
 /// value (or the process) releases the file descriptor.
@@ -140,7 +267,8 @@ impl TunDevice {
             tracing::info!(
                 interface = %config.name,
                 mtu = config.mtu,
-                address = %config.ipv4_address,
+                ipv4_address = %config.ipv4_address,
+                ipv6_address = config.ipv6_address.map(|address| address.to_string()),
                 created,
                 "Linux TUN device ready"
             );
@@ -250,6 +378,7 @@ struct LinkSnapshot {
     mtu: u32,
     up: bool,
     ipv4_addresses: Vec<TunIpv4Address>,
+    ipv6_addresses: Vec<TunIpv6Address>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -257,6 +386,7 @@ trait LinkOps {
     fn snapshot(&self, name: &str) -> Result<LinkSnapshot>;
     fn set_mtu(&self, name: &str, mtu: u32) -> Result<()>;
     fn set_ipv4_address(&self, name: &str, address: TunIpv4Address) -> Result<()>;
+    fn set_ipv6_address(&self, name: &str, address: TunIpv6Address) -> Result<()>;
     fn set_up(&self, name: &str) -> Result<()>;
 }
 
@@ -267,6 +397,10 @@ fn prepare_link(ops: &impl LinkOps, config: &TunDeviceConfig, created: bool) -> 
             .context("set TUN MTU")?;
         ops.set_ipv4_address(&config.name, config.ipv4_address)
             .context("set TUN IPv4 address")?;
+        if let Some(address) = config.ipv6_address {
+            ops.set_ipv6_address(&config.name, address)
+                .context("set TUN IPv6 address")?;
+        }
         ops.set_up(&config.name).context("bring TUN link up")?;
     }
 
@@ -286,6 +420,13 @@ fn prepare_link(ops: &impl LinkOps, config: &TunDeviceConfig, created: bool) -> 
         "existing TUN interface lacks address {} (Spike does not mutate reused interfaces)",
         config.ipv4_address
     );
+    if let Some(address) = config.ipv6_address {
+        ensure!(
+            snapshot.ipv6_addresses.contains(&address),
+            "existing TUN interface lacks address {} (Spike does not mutate reused interfaces)",
+            address
+        );
+    }
     Ok(())
 }
 
@@ -323,6 +464,7 @@ mod linux {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::PathBuf;
+    use std::process::Command;
 
     pub(super) struct LinuxLinkOps;
 
@@ -342,10 +484,14 @@ mod linux {
             let mut ipv4_addresses = ipv4_addresses(name)?;
             ipv4_addresses.sort_unstable();
             ipv4_addresses.dedup();
+            let mut ipv6_addresses = ipv6_addresses(name)?;
+            ipv6_addresses.sort_unstable();
+            ipv6_addresses.dedup();
             Ok(LinkSnapshot {
                 mtu,
                 up: flags & libc::IFF_UP as u32 != 0,
                 ipv4_addresses,
+                ipv6_addresses,
             })
         }
 
@@ -377,6 +523,23 @@ mod linux {
                 address.netmask(),
             )
             .with_context(|| format!("SIOCSIFNETMASK {name} {address}"))
+        }
+
+        fn set_ipv6_address(&self, name: &str, address: TunIpv6Address) -> Result<()> {
+            let output = Command::new("ip")
+                .env("LC_ALL", "C")
+                .args(["-6", "address", "add", &address.to_string(), "dev", name])
+                .output()
+                .with_context(|| {
+                    format!("run ip -6 address add {address} dev {name} (install iproute2)")
+                })?;
+            ensure!(
+                output.status.success(),
+                "ip -6 address add {address} dev {name} failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(4096)]).trim()
+            );
+            Ok(())
         }
 
         fn set_up(&self, name: &str) -> Result<()> {
@@ -539,6 +702,40 @@ mod linux {
         Ok(output)
     }
 
+    fn ipv6_addresses(name: &str) -> Result<Vec<TunIpv6Address>> {
+        let mut head = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut head) } != 0 {
+            return Err(io::Error::last_os_error()).context("getifaddrs");
+        }
+        let addresses = IfAddrs(head);
+        let mut output = Vec::new();
+        let mut current = addresses.0;
+        while !current.is_null() {
+            let entry = unsafe { &*current };
+            let matches_name = !entry.ifa_name.is_null()
+                && unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes() == name.as_bytes();
+            if matches_name
+                && !entry.ifa_addr.is_null()
+                && unsafe { (*entry.ifa_addr).sa_family as libc::c_int } == libc::AF_INET6
+                && !entry.ifa_netmask.is_null()
+            {
+                let address = unsafe { &*(entry.ifa_addr.cast::<libc::sockaddr_in6>()) };
+                let netmask = unsafe { &*(entry.ifa_netmask.cast::<libc::sockaddr_in6>()) };
+                let address = Ipv6Addr::from(address.sin6_addr.s6_addr);
+                let mask = u128::from_be_bytes(netmask.sin6_addr.s6_addr);
+                let prefix = contiguous_ipv6_prefix(mask)
+                    .with_context(|| format!("non-contiguous IPv6 netmask on {name}"))?;
+                output.push(
+                    TunIpv6Address::new(address, prefix)
+                        .map_err(anyhow::Error::msg)
+                        .with_context(|| format!("invalid IPv6 address reported for {name}"))?,
+                );
+            }
+            current = entry.ifa_next;
+        }
+        Ok(output)
+    }
+
     struct IfAddrs(*mut libc::ifaddrs);
 
     impl Drop for IfAddrs {
@@ -552,11 +749,23 @@ mod linux {
         ensure!(mask == prefix_mask(prefix), "netmask is not contiguous");
         Ok(prefix)
     }
+
+    fn contiguous_ipv6_prefix(mask: u128) -> Result<u8> {
+        let prefix = mask.leading_ones() as u8;
+        let expected = if prefix == 0 {
+            0
+        } else {
+            u128::MAX << (128 - prefix)
+        };
+        ensure!(mask == expected, "IPv6 netmask is not contiguous");
+        Ok(prefix)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{ParseOptions, parse_str};
     use std::cell::RefCell;
 
     #[derive(Debug)]
@@ -607,6 +816,12 @@ mod tests {
             Ok(())
         }
 
+        fn set_ipv6_address(&self, _name: &str, address: TunIpv6Address) -> Result<()> {
+            self.record("ipv6-address")?;
+            self.snapshot.borrow_mut().ipv6_addresses.push(address);
+            Ok(())
+        }
+
         fn set_up(&self, _name: &str) -> Result<()> {
             self.record("up")?;
             self.snapshot.borrow_mut().up = true;
@@ -619,7 +834,16 @@ mod tests {
             mtu: 0,
             up: false,
             ipv4_addresses: Vec::new(),
+            ipv6_addresses: Vec::new(),
         }
+    }
+
+    fn profile(general: &str) -> Profile {
+        parse_str(
+            &format!("[General]\n{general}\n[Rule]\nFINAL,DIRECT\n"),
+            &ParseOptions::default(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -634,6 +858,12 @@ mod tests {
         assert!(config.validate().unwrap_err().contains("MTU"));
         assert!("198.18.0.0/15".parse::<TunIpv4Address>().is_err());
         assert!("198.18.0.1".parse::<TunIpv4Address>().is_err());
+        assert!("::/64".parse::<TunIpv6Address>().is_err());
+        assert!("ff02::1/64".parse::<TunIpv6Address>().is_err());
+        assert_eq!(
+            "fd00:6152::1/64".parse::<TunIpv6Address>().unwrap(),
+            DEFAULT_TUN_IPV6_ADDRESS.parse().unwrap()
+        );
         assert_eq!(
             "198.18.0.1/15".parse::<TunIpv4Address>().unwrap(),
             TunDeviceConfig::default().ipv4_address
@@ -654,6 +884,56 @@ mod tests {
     }
 
     #[test]
+    fn newly_created_dual_stack_link_is_configured_then_verified() {
+        let ops = FakeLinkOps::new(empty_snapshot());
+        let config = TunDeviceConfig {
+            ipv6_address: Some(DEFAULT_TUN_IPV6_ADDRESS.parse().unwrap()),
+            ..TunDeviceConfig::default()
+        };
+
+        prepare_link(&ops, &config, true).unwrap();
+
+        assert_eq!(
+            ops.actions.into_inner(),
+            ["mtu", "address", "ipv6-address", "up", "snapshot"]
+        );
+    }
+
+    #[test]
+    fn resolves_profile_ipv6_modes_without_overriding_explicit_address() {
+        let expected: TunIpv6Address = DEFAULT_TUN_IPV6_ADDRESS.parse().unwrap();
+
+        let mut disabled = TunDeviceConfig::default();
+        disabled.resolve_ipv6_mode(CaptureIpv6Mode::Off, true);
+        assert_eq!(disabled.ipv6_address, None);
+
+        let mut unavailable_auto = TunDeviceConfig::default();
+        unavailable_auto.resolve_ipv6_mode(CaptureIpv6Mode::Auto, false);
+        assert_eq!(unavailable_auto.ipv6_address, None);
+
+        let mut available_auto = TunDeviceConfig::default();
+        available_auto.resolve_ipv6_mode(CaptureIpv6Mode::Auto, true);
+        assert_eq!(available_auto.ipv6_address, Some(expected));
+
+        let mut always = TunDeviceConfig::default();
+        always.resolve_ipv6_mode(CaptureIpv6Mode::Always, false);
+        assert_eq!(always.ipv6_address, Some(expected));
+
+        let explicit: TunIpv6Address = "fd00:6152:ffff::1/64".parse().unwrap();
+        let config = TunDeviceConfig {
+            ipv6_address: Some(explicit),
+            ..TunDeviceConfig::default()
+        };
+        assert_eq!(
+            config
+                .resolve_profile_ipv6(&profile("ipv6-vif=off"))
+                .unwrap()
+                .ipv6_address,
+            Some(explicit)
+        );
+    }
+
+    #[test]
     fn configuration_failure_stops_without_route_operations() {
         let ops = FakeLinkOps::new(empty_snapshot()).failing("address");
         let error = prepare_link(&ops, &TunDeviceConfig::default(), true).unwrap_err();
@@ -669,6 +949,7 @@ mod tests {
             mtu: config.mtu,
             up: true,
             ipv4_addresses: vec![config.ipv4_address],
+            ipv6_addresses: Vec::new(),
         });
 
         prepare_link(&ops, &config, false).unwrap();
@@ -683,6 +964,7 @@ mod tests {
             mtu: 1400,
             up: true,
             ipv4_addresses: vec![config.ipv4_address],
+            ipv6_addresses: Vec::new(),
         });
 
         let error = prepare_link(&ops, &config, false).unwrap_err();

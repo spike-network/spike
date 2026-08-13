@@ -15,7 +15,7 @@ use spike_core::runtime::{
     DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides,
     DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
     LinuxRouteConfig, LogFormat, ProxyAuth, RunOptions, RuntimeDirectories, RuntimeLimits,
-    TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig, TunIpv4Address,
+    TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig, TunIpv4Address, TunIpv6Address,
     current_effective_uid, doctor, effective_config, load_profile_with_cache, run as runtime_run,
 };
 use std::fmt;
@@ -377,6 +377,15 @@ struct RunArgs {
         hide_env_values = true
     )]
     tun_address: Option<TunIpv4Address>,
+    /// TUN IPv6 interface address (overrides ipv6-vif; default: fd00:6152::1/64)
+    #[arg(
+        long,
+        value_name = "CIDR",
+        requires = "tun",
+        env = "SPIKE_TUN_IPV6_ADDRESS",
+        hide_env_values = true
+    )]
+    tun_ipv6_address: Option<TunIpv6Address>,
     /// Transactionally install the capture plan in a dedicated Linux route table
     #[arg(long, requires = "tun", env = "SPIKE_TUN_AUTO_ROUTE")]
     tun_auto_route: bool,
@@ -1225,6 +1234,7 @@ fn run() -> Result<ExitCode> {
             tun_name,
             tun_mtu,
             tun_address,
+            tun_ipv6_address,
             tun_auto_route,
             tun_route_table,
             tun_route_priority,
@@ -1249,6 +1259,9 @@ fn run() -> Result<ExitCode> {
                 }
                 if let Some(address) = tun_address {
                     config.ipv4_address = address;
+                }
+                if let Some(address) = tun_ipv6_address {
+                    config.ipv6_address = Some(address);
                 }
                 config.validate().map_err(anyhow::Error::msg)?;
                 Some(config)

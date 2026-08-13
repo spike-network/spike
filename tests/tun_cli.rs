@@ -113,6 +113,7 @@ fn run_help_documents_device_only_tun_options() {
         "--tun-name <NAME>",
         "--tun-mtu <BYTES>",
         "--tun-address <CIDR>",
+        "--tun-ipv6-address <CIDR>",
         "--tun-auto-route",
         "--tun-route-table <TABLE>",
         "--tun-route-priority <PRIORITY>",
