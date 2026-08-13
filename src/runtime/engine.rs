@@ -236,6 +236,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     .chain(tun.ipv6_address.map(|address| address.address().into()))
             }),
         )
+        .with_tun(opts.tun.clone())
     });
     let runtime_metrics = crate::runtime::stats::RuntimeMetrics::new();
     let snap = control::load_snapshot(

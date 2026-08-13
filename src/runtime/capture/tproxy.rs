@@ -779,15 +779,7 @@ fn render_nft_script(
         "        type filter hook prerouting priority mangle; policy accept;".into(),
     ];
     render_safe_destination_returns(&mut lines, owner, "prerouting", ipv6.is_some());
-    if ipv6.is_some() {
-        lines.push(format!(
-            "        iifname != \"lo\" meta nfproto ipv6 limit rate 10/second burst 20 packets log prefix \"spike gateway IPv6 \" level warn comment \"{owner}:reject-ipv6-forwarded-log\""
-        ));
-        lines.push(format!(
-            "        iifname != \"lo\" meta nfproto ipv6 counter return comment \"{owner}:reject-ipv6-forwarded\""
-        ));
-    }
-    render_gateway_prerouting_guard(&mut lines, owner, gateway);
+    render_gateway_prerouting_guard(&mut lines, owner, gateway, ipv6.is_some());
     lines.push(format!(
         "        meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set {mark} accept comment \"{owner}:divert-tcp\""
     ));
@@ -904,7 +896,12 @@ fn render_nft_script(
     lines.join("\n")
 }
 
-fn render_gateway_prerouting_guard(lines: &mut Vec<String>, owner: &str, gateway: &GatewayPlan) {
+fn render_gateway_prerouting_guard(
+    lines: &mut Vec<String>,
+    owner: &str,
+    gateway: &GatewayPlan,
+    ipv6_enabled: bool,
+) {
     let mut interfaces = vec!["lo".to_string()];
     interfaces.extend(gateway.interfaces.iter().cloned());
     let interfaces = interfaces
@@ -919,16 +916,38 @@ fn render_gateway_prerouting_guard(lines: &mut Vec<String>, owner: &str, gateway
     lines.push(format!(
         "        {interface_guard} counter return comment \"{owner}:reject-interface\""
     ));
-    if gateway.client_cidrs != ["0.0.0.0/0"] && !gateway.client_cidrs.is_empty() {
+    let ipv4_cidrs = gateway.ipv4_client_cidrs().collect::<Vec<_>>();
+    if ipv4_cidrs.is_empty() && gateway.forwarding_enabled {
+        lines.push(format!(
+            "        iifname != \"lo\" meta nfproto ipv4 counter return comment \"{owner}:reject-source-family4\""
+        ));
+    } else if ipv4_cidrs != ["0.0.0.0/0"] && !ipv4_cidrs.is_empty() {
         let source_guard = format!(
             "iifname != \"lo\" ip saddr != {{ {} }}",
-            gateway.client_cidrs.join(", ")
+            ipv4_cidrs.join(", ")
         );
         lines.push(format!(
             "        {source_guard} limit rate 10/second burst 20 packets log prefix \"spike gateway source \" level warn comment \"{owner}:reject-source-log\""
         ));
         lines.push(format!(
             "        {source_guard} counter return comment \"{owner}:reject-source\""
+        ));
+    }
+    let ipv6_cidrs = gateway.ipv6_client_cidrs().collect::<Vec<_>>();
+    if ipv6_enabled && ipv6_cidrs.is_empty() && gateway.forwarding_enabled {
+        lines.push(format!(
+            "        iifname != \"lo\" meta nfproto ipv6 counter return comment \"{owner}:reject-source-family6\""
+        ));
+    } else if ipv6_enabled && ipv6_cidrs != ["::/0"] && !ipv6_cidrs.is_empty() {
+        let source_guard = format!(
+            "iifname != \"lo\" ip6 saddr != {{ {} }}",
+            ipv6_cidrs.join(", ")
+        );
+        lines.push(format!(
+            "        {source_guard} limit rate 10/second burst 20 packets log prefix \"spike gateway source6 \" level warn comment \"{owner}:reject-source6-log\""
+        ));
+        lines.push(format!(
+            "        {source_guard} counter return comment \"{owner}:reject-source6\""
         ));
     }
 }
@@ -1148,6 +1167,30 @@ mod tests {
     }
 
     #[test]
+    fn prerouting_guard_scopes_each_source_address_family() {
+        let source = profile("ipv6-vif = always");
+        let gateway = GatewayPlan::compile(
+            &source,
+            &GatewayConfig {
+                interfaces: vec!["eth0".into()],
+                client_cidrs: vec!["192.0.2.0/24".into(), "2001:db8:1::/64".into()],
+            },
+        )
+        .unwrap();
+        let report = TproxyPlanReport::compile(
+            &source,
+            Path::new("/etc/spike/Profile.conf"),
+            TproxyConfig::default(),
+            &gateway,
+            1000,
+        );
+        let script = &report.plan.unwrap().nftables.script;
+        assert!(script.contains("ip saddr != { 192.0.2.0/24 }"));
+        assert!(script.contains("ip6 saddr != { 2001:db8:1::/64 }"));
+        assert!(!script.contains("reject-ipv6-forwarded"));
+    }
+
+    #[test]
     fn manual_plan_enables_ipv6_without_changing_requirement_behavior() {
         let source = profile(
             "ipv6-vif = auto\n\
@@ -1189,7 +1232,7 @@ mod tests {
         let plan = report.plan.unwrap();
         assert_eq!(plan.nftables.family, "inet");
         assert!(plan.nftables.script.contains("ip6 daddr ::/0"));
-        assert!(plan.nftables.script.contains("reject-ipv6-forwarded"));
+        assert!(plan.nftables.script.contains("reject-interface"));
         assert_eq!(plan.policy_routing.apply_commands.len(), 4);
         assert_eq!(plan.policy_routing.rollback_commands.len(), 4);
         assert!(

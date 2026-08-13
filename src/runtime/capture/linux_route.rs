@@ -122,15 +122,21 @@ impl ManagedRoutePlan {
         }
 
         let ipv4_rules_per_scope = ipv4_specific.len().saturating_add(1);
-        let gateway_scopes = gateway
+        let ipv4_gateway_scopes = gateway
             .interfaces
             .len()
-            .saturating_mul(gateway.client_cidrs.len());
-        let ipv4_scope_count = 1_usize.saturating_add(gateway_scopes);
+            .saturating_mul(gateway.ipv4_client_cidrs().count());
+        let ipv4_scope_count = 1_usize.saturating_add(ipv4_gateway_scopes);
         let ipv4_rules =
             1_usize.saturating_add(ipv4_rules_per_scope.saturating_mul(ipv4_scope_count));
         let ipv6_rules = if tun.ipv6_address.is_some() {
-            1_usize.saturating_add(ipv6_specific.len().saturating_add(1))
+            let ipv6_rules_per_scope = ipv6_specific.len().saturating_add(1);
+            let ipv6_gateway_scopes = gateway
+                .interfaces
+                .len()
+                .saturating_mul(gateway.ipv6_client_cidrs().count());
+            1_usize
+                .saturating_add(ipv6_rules_per_scope.saturating_mul(1_usize + ipv6_gateway_scopes))
         } else {
             0
         };
@@ -173,10 +179,10 @@ impl ManagedRoutePlan {
         });
         let mut scopes = vec![("lo".to_string(), None)];
         for interface in &gateway.interfaces {
-            for source in &gateway.client_cidrs {
+            for source in gateway.ipv4_client_cidrs() {
                 scopes.push((
                     interface.clone(),
-                    (source != "0.0.0.0/0").then(|| source.clone()),
+                    (source != "0.0.0.0/0").then(|| source.to_string()),
                 ));
             }
         }
@@ -223,29 +229,41 @@ impl ManagedRoutePlan {
                 lookup: MAIN_ROUTE_TABLE,
                 protocol: SPIKE_ROUTE_PROTOCOL,
             });
+            let mut scopes = vec![("lo".to_string(), None)];
+            for interface in &gateway.interfaces {
+                for source in gateway.ipv6_client_cidrs() {
+                    scopes.push((
+                        interface.clone(),
+                        (source != "::/0").then(|| source.to_string()),
+                    ));
+                }
+            }
             let mut ipv6_priority = config.priority + 1;
-            for (destination, lookup) in &ipv6_specific {
+            for (incoming_interface, source) in scopes {
+                for (destination, lookup) in &ipv6_specific {
+                    objects.push(ManagedObject::Rule {
+                        family: AddressFamily::Ipv6,
+                        priority: ipv6_priority,
+                        source: source.clone(),
+                        destination: destination.to_string(),
+                        incoming_interface: Some(incoming_interface.clone()),
+                        lookup: *lookup,
+                        protocol: SPIKE_ROUTE_PROTOCOL,
+                    });
+                    ipv6_priority += 1;
+                }
                 objects.push(ManagedObject::Rule {
                     family: AddressFamily::Ipv6,
                     priority: ipv6_priority,
-                    source: None,
-                    destination: destination.to_string(),
-                    incoming_interface: Some("lo".into()),
-                    lookup: *lookup,
+                    source,
+                    destination: IpPrefix::IPV6_DEFAULT.to_string(),
+                    incoming_interface: Some(incoming_interface),
+                    lookup: config.table,
                     protocol: SPIKE_ROUTE_PROTOCOL,
                 });
                 ipv6_priority += 1;
             }
-            objects.push(ManagedObject::Rule {
-                family: AddressFamily::Ipv6,
-                priority: ipv6_priority,
-                source: None,
-                destination: IpPrefix::IPV6_DEFAULT.to_string(),
-                incoming_interface: Some("lo".into()),
-                lookup: config.table,
-                protocol: SPIKE_ROUTE_PROTOCOL,
-            });
-            debug_assert_eq!(ipv6_priority, ipv6_last_priority);
+            debug_assert_eq!(ipv6_priority - 1, ipv6_last_priority);
         }
         Ok(Self { objects })
     }
@@ -1738,6 +1756,45 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn route_plan_scopes_ipv6_forwarding_to_allowed_clients() {
+        let profile = profile("ipv6-vif=always");
+        let tun = TunDeviceConfig {
+            ipv6_address: Some("fd00:6152::1/64".parse().unwrap()),
+            ..TunDeviceConfig::default()
+        };
+        let gateway = GatewayPlan::compile(
+            &profile,
+            &GatewayConfig {
+                interfaces: vec!["eth0".into()],
+                client_cidrs: vec!["2001:db8:1::/64".into()],
+            },
+        )
+        .unwrap();
+        let plan =
+            ManagedRoutePlan::compile(&profile, &tun, LinuxRouteConfig::default(), 1000, &gateway)
+                .unwrap();
+        assert!(plan.objects.iter().any(|object| matches!(
+            object,
+            ManagedObject::Rule {
+                family: AddressFamily::Ipv6,
+                source: Some(source),
+                incoming_interface: Some(interface),
+                destination,
+                lookup: DEFAULT_LINUX_ROUTE_TABLE,
+                ..
+            } if source == "2001:db8:1::/64" && interface == "eth0" && destination == "::/0"
+        )));
+        assert!(!plan.objects.iter().any(|object| matches!(
+            object,
+            ManagedObject::Rule {
+                family: AddressFamily::Ipv4,
+                incoming_interface: Some(interface),
+                ..
+            } if interface == "eth0"
+        )));
     }
 
     #[test]

@@ -2,11 +2,13 @@
 
 use crate::profile::Profile;
 use crate::runtime::capture::gateway_restricted_to_lan;
+use crate::runtime::capture::tun::TunDeviceConfig;
+use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,12 +18,14 @@ const REJECTION_LOGS_PER_SECOND: u64 = 10;
 const REJECTION_COUNT_BITS: u32 = 16;
 const REJECTION_COUNT_MASK: u64 = (1 << REJECTION_COUNT_BITS) - 1;
 
-const DEFAULT_LAN_CLIENT_CIDRS: [&str; 5] = [
+const DEFAULT_LAN_CLIENT_CIDRS: [&str; 7] = [
     "10.0.0.0/8",
     "100.64.0.0/10",
     "169.254.0.0/16",
     "172.16.0.0/12",
     "192.168.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
 ];
 
 /// Immutable CLI boundary used by TUN auto-route and TPROXY plans.
@@ -35,6 +39,7 @@ pub struct GatewayConfig {
 pub(crate) struct GatewayRuntimeConfig {
     policy: GatewayConfig,
     trusted_local_ips: Vec<IpAddr>,
+    tun: Option<TunDeviceConfig>,
 }
 
 impl GatewayRuntimeConfig {
@@ -45,7 +50,13 @@ impl GatewayRuntimeConfig {
         Self {
             policy,
             trusted_local_ips: trusted_local_ips.into_iter().collect(),
+            tun: None,
         }
+    }
+
+    pub(crate) fn with_tun(mut self, tun: Option<TunDeviceConfig>) -> Self {
+        self.tun = tun;
+        self
     }
 }
 
@@ -111,15 +122,21 @@ impl GatewayPlan {
             .client_cidrs
             .iter()
             .map(|value| {
-                Ipv4Prefix::from_str(value)
+                IpPrefix::from_str(value)
                     .with_context(|| format!("invalid gateway client CIDR `{value}`"))
             })
             .collect::<Result<Vec<_>>>()?;
         explicit_cidrs.sort();
         explicit_cidrs.dedup();
-        if explicit_cidrs.contains(&Ipv4Prefix::DEFAULT) {
-            explicit_cidrs = vec![Ipv4Prefix::DEFAULT];
+        if explicit_cidrs.contains(&IpPrefix::IPV4_DEFAULT) {
+            explicit_cidrs.retain(|prefix| !matches!(prefix.address(), IpAddr::V4(_)));
+            explicit_cidrs.push(IpPrefix::IPV4_DEFAULT);
         }
+        if explicit_cidrs.contains(&IpPrefix::IPV6_DEFAULT) {
+            explicit_cidrs.retain(|prefix| !matches!(prefix.address(), IpAddr::V6(_)));
+            explicit_cidrs.push(IpPrefix::IPV6_DEFAULT);
+        }
+        explicit_cidrs.sort();
 
         let restricted_to_lan = gateway_restricted_to_lan(profile).map_err(|issue| {
             anyhow::anyhow!(
@@ -140,13 +157,13 @@ impl GatewayPlan {
                 GatewayClientRestriction::Lan,
                 DEFAULT_LAN_CLIENT_CIDRS
                     .iter()
-                    .map(|value| Ipv4Prefix::from_str(value).expect("static LAN CIDR is valid"))
+                    .map(|value| IpPrefix::from_str(value).expect("static LAN CIDR is valid"))
                     .collect(),
             )
         } else {
             (
                 GatewayClientRestriction::Unrestricted,
-                vec![Ipv4Prefix::DEFAULT],
+                vec![IpPrefix::IPV4_DEFAULT, IpPrefix::IPV6_DEFAULT],
             )
         };
 
@@ -189,13 +206,31 @@ impl GatewayPlan {
         ]
     }
 
-    pub(crate) fn client_prefixes(&self) -> impl Iterator<Item = Ipv4Prefix> + '_ {
+    pub(crate) fn client_prefixes(&self) -> impl Iterator<Item = IpPrefix> + '_ {
         self.client_cidrs
             .iter()
-            .map(|value| Ipv4Prefix::from_str(value).expect("gateway plan contains canonical CIDR"))
+            .map(|value| IpPrefix::from_str(value).expect("gateway plan contains canonical CIDR"))
     }
 
-    fn allows_forwarded_source(&self, source: Ipv4Addr) -> bool {
+    pub(crate) fn ipv4_client_cidrs(&self) -> impl Iterator<Item = &str> {
+        self.client_cidrs.iter().filter_map(|value| {
+            value
+                .split_once('/')
+                .and_then(|(address, _)| address.parse::<Ipv4Addr>().ok())
+                .map(|_| value.as_str())
+        })
+    }
+
+    pub(crate) fn ipv6_client_cidrs(&self) -> impl Iterator<Item = &str> {
+        self.client_cidrs.iter().filter_map(|value| {
+            value
+                .split_once('/')
+                .and_then(|(address, _)| address.parse::<Ipv6Addr>().ok())
+                .map(|_| value.as_str())
+        })
+    }
+
+    fn allows_forwarded_source(&self, source: IpAddr) -> bool {
         self.client_prefixes().any(|prefix| prefix.contains(source))
     }
 }
@@ -248,20 +283,35 @@ impl GatewayRuntimePolicy {
                 "gateway interface `{interface}` does not exist in this network namespace"
             );
             ensure!(
-                addresses.iter().any(|address| {
-                    address.name == *interface && matches!(address.ip(), IpAddr::V4(_))
-                }),
-                "gateway interface `{interface}` has no IPv4 address"
+                addresses.iter().any(|address| address.name == *interface),
+                "gateway interface `{interface}` has no IP address"
             );
         }
         if plan.forwarding_enabled {
-            check_ipv4_forwarding()?;
+            let ipv6_capture_enabled = CapturePlanReport::compile(profile)
+                .plan
+                .is_some_and(|capture| capture.ipv6.mode != CaptureIpv6Mode::Off);
+            let needs_ipv4 = plan
+                .client_prefixes()
+                .any(|prefix| matches!(prefix.address(), IpAddr::V4(_)));
+            let needs_ipv6 = plan
+                .client_prefixes()
+                .any(|prefix| matches!(prefix.address(), IpAddr::V6(_)))
+                && ipv6_capture_enabled;
+            check_forwarding(needs_ipv4, needs_ipv6)?;
         }
         let mut local_ips = addresses
             .into_iter()
             .map(|interface| interface.ip())
             .collect::<BTreeSet<_>>();
         local_ips.extend(config.trusted_local_ips.iter().copied());
+        if let Some(tun) = config.tun.clone() {
+            let tun = tun.resolve_profile_ipv6(profile)?;
+            local_ips.insert(IpAddr::V4(tun.ipv4_address.address()));
+            if let Some(address) = tun.ipv6_address {
+                local_ips.insert(IpAddr::V6(address.address()));
+            }
+        }
         Ok(Self {
             plan,
             local_ips,
@@ -283,13 +333,10 @@ impl GatewayRuntimePolicy {
         if source_ip.is_loopback() || self.local_ips.contains(&source_ip) {
             return Ok(GatewayClientScope::Local);
         }
-        let IpAddr::V4(source_ipv4) = source_ip else {
-            return self.reject(source, destination, capture, "ipv6-forwarding-not-enabled");
-        };
         if !self.plan.forwarding_enabled {
             return self.reject(source, destination, capture, "forwarding-not-enabled");
         }
-        if !self.plan.allows_forwarded_source(source_ipv4) {
+        if !self.plan.allows_forwarded_source(source_ip) {
             return self.reject(source, destination, capture, "source-cidr-not-allowed");
         }
         Ok(GatewayClientScope::Forwarded)
@@ -322,33 +369,42 @@ impl GatewayRuntimePolicy {
     }
 
     #[cfg(test)]
-    fn for_test(plan: GatewayPlan, local_ipv4: impl IntoIterator<Item = Ipv4Addr>) -> Self {
+    fn for_test(plan: GatewayPlan, local_ips: impl IntoIterator<Item = IpAddr>) -> Self {
         Self {
             plan,
-            local_ips: local_ipv4.into_iter().map(IpAddr::V4).collect(),
+            local_ips: local_ips.into_iter().collect(),
             rejection_window: AtomicU64::new(0),
         }
     }
 }
 
-fn check_ipv4_forwarding() -> Result<()> {
+fn check_forwarding(ipv4: bool, ipv6: bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let value = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
-            .context("read /proc/sys/net/ipv4/ip_forward")?;
-        ensure_ipv4_forwarding_enabled(&value)
+        if ipv4 {
+            let value = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+                .context("read /proc/sys/net/ipv4/ip_forward")?;
+            ensure_forwarding_enabled(&value, "net.ipv4.ip_forward")?;
+        }
+        if ipv6 {
+            let value = std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/forwarding")
+                .context("read /proc/sys/net/ipv6/conf/all/forwarding")?;
+            ensure_forwarding_enabled(&value, "net.ipv6.conf.all.forwarding")?;
+        }
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = (ipv4, ipv6);
         bail!("gateway forwarding is supported only on Linux")
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn ensure_ipv4_forwarding_enabled(value: &str) -> Result<()> {
+fn ensure_forwarding_enabled(value: &str, sysctl: &str) -> Result<()> {
     ensure!(
         value.trim() == "1",
-        "IPv4 forwarding is disabled; set net.ipv4.ip_forward=1 before enabling gateway interfaces"
+        "IP forwarding is disabled; set {sysctl}=1 before enabling gateway clients for this address family"
     );
     Ok(())
 }
@@ -400,58 +456,82 @@ fn validate_interface(interface: &str) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Ipv4Prefix {
-    network: u32,
+pub(crate) struct IpPrefix {
+    network: IpAddr,
     prefix: u8,
 }
 
-impl Ipv4Prefix {
-    pub(crate) const DEFAULT: Self = Self {
-        network: 0,
+impl IpPrefix {
+    pub(crate) const IPV4_DEFAULT: Self = Self {
+        network: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        prefix: 0,
+    };
+    pub(crate) const IPV6_DEFAULT: Self = Self {
+        network: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         prefix: 0,
     };
 
-    fn contains(self, address: Ipv4Addr) -> bool {
-        let mask = if self.prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - self.prefix)
-        };
-        u32::from(address) & mask == self.network
+    pub(crate) fn address(self) -> IpAddr {
+        self.network
+    }
+
+    fn contains(self, address: IpAddr) -> bool {
+        match (self.network, address) {
+            (IpAddr::V4(network), IpAddr::V4(address)) => {
+                u32::from(address) & ipv4_mask(self.prefix) == u32::from(network)
+            }
+            (IpAddr::V6(network), IpAddr::V6(address)) => {
+                u128::from(address) & ipv6_mask(self.prefix) == u128::from(network)
+            }
+            _ => false,
+        }
     }
 }
 
-impl FromStr for Ipv4Prefix {
+impl FromStr for IpPrefix {
     type Err = anyhow::Error;
 
     fn from_str(value: &str) -> Result<Self> {
         let value = value.trim();
         let (address, prefix) = match value.split_once('/') {
-            Some((address, prefix)) => (address.trim(), prefix.trim().parse::<u8>()?),
-            None => (value, 32),
+            Some((address, prefix)) => (address.trim(), Some(prefix.trim())),
+            None => (value, None),
         };
-        let address = address.parse::<Ipv4Addr>()?;
-        ensure!(prefix <= 32, "IPv4 prefix exceeds 32");
-        let mask = if prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix)
+        let address = address.parse::<IpAddr>()?;
+        let max = if address.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.map(str::parse).transpose()?.unwrap_or(max);
+        ensure!(prefix <= max, "IP prefix exceeds {max}");
+        let network = match address {
+            IpAddr::V4(address) => {
+                IpAddr::V4(Ipv4Addr::from(u32::from(address) & ipv4_mask(prefix)))
+            }
+            IpAddr::V6(address) => {
+                IpAddr::V6(Ipv6Addr::from(u128::from(address) & ipv6_mask(prefix)))
+            }
         };
-        Ok(Self {
-            network: u32::from(address) & mask,
-            prefix,
-        })
+        Ok(Self { network, prefix })
     }
 }
 
-impl fmt::Display for Ipv4Prefix {
+impl fmt::Display for IpPrefix {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{}/{}",
-            Ipv4Addr::from(self.network),
-            self.prefix
-        )
+        write!(formatter, "{}/{}", self.network, self.prefix)
+    }
+}
+
+fn ipv4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+fn ipv6_mask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
     }
 }
 
@@ -507,6 +587,20 @@ mod tests {
             GatewayClientRestriction::Explicit
         );
         assert_eq!(explicit.client_cidrs, ["192.168.1.0/24"]);
+
+        let dual_stack = GatewayPlan::compile(
+            &profile(""),
+            &GatewayConfig {
+                interfaces: vec!["eth0".into()],
+                client_cidrs: vec![
+                    "2001:db8:1::42/64".into(),
+                    "192.0.2.7/24".into(),
+                    "2001:db8:1::/64".into(),
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(dual_stack.client_cidrs, ["192.0.2.0/24", "2001:db8:1::/64"]);
     }
 
     #[test]
@@ -524,7 +618,7 @@ mod tests {
             plan.client_restriction,
             GatewayClientRestriction::Unrestricted
         );
-        assert_eq!(plan.client_cidrs, ["0.0.0.0/0"]);
+        assert_eq!(plan.client_cidrs, ["0.0.0.0/0", "::/0"]);
     }
 
     #[test]
@@ -563,7 +657,8 @@ mod tests {
             },
         )
         .unwrap();
-        let policy = GatewayRuntimePolicy::for_test(plan, [Ipv4Addr::new(203, 0, 113, 5)]);
+        let policy =
+            GatewayRuntimePolicy::for_test(plan, [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))]);
         let destination = "198.51.100.1:443".parse().unwrap();
         assert_eq!(
             policy
@@ -585,12 +680,44 @@ mod tests {
 
         let local_only = GatewayRuntimePolicy::for_test(
             GatewayPlan::compile(&profile(""), &GatewayConfig::default()).unwrap(),
-            [Ipv4Addr::new(203, 0, 113, 5)],
+            [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))],
         );
         let error = local_only
             .authorize("10.1.2.3:40000".parse().unwrap(), destination, "test")
             .unwrap_err();
         assert!(error.to_string().contains("forwarding-not-enabled"));
+    }
+
+    #[test]
+    fn runtime_policy_admits_only_configured_ipv6_clients() {
+        let plan = GatewayPlan::compile(
+            &profile(""),
+            &GatewayConfig {
+                interfaces: vec!["eth0".into()],
+                client_cidrs: vec!["2001:db8:1::/64".into()],
+            },
+        )
+        .unwrap();
+        let policy = GatewayRuntimePolicy::for_test(plan, []);
+        let destination = "[2001:db8:ffff::1]:443".parse().unwrap();
+        assert_eq!(
+            policy
+                .authorize(
+                    "[2001:db8:1::42]:40000".parse().unwrap(),
+                    destination,
+                    "test"
+                )
+                .unwrap(),
+            GatewayClientScope::Forwarded
+        );
+        let error = policy
+            .authorize(
+                "[2001:db8:2::42]:40000".parse().unwrap(),
+                destination,
+                "test",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("source-cidr-not-allowed"));
     }
 
     #[test]
@@ -653,18 +780,14 @@ mod tests {
                 "test",
             )
             .unwrap_err();
-        assert!(
-            forwarded
-                .to_string()
-                .contains("ipv6-forwarding-not-enabled")
-        );
+        assert!(forwarded.to_string().contains("forwarding-not-enabled"));
     }
 
     #[test]
     fn forwarding_sysctl_requires_the_enabled_value() {
-        ensure_ipv4_forwarding_enabled("1\n").unwrap();
+        ensure_forwarding_enabled("1\n", "net.ipv4.ip_forward").unwrap();
         for value in ["0\n", "2\n", "enabled\n", ""] {
-            let error = ensure_ipv4_forwarding_enabled(value).unwrap_err();
+            let error = ensure_forwarding_enabled(value, "net.ipv4.ip_forward").unwrap_err();
             assert!(error.to_string().contains("net.ipv4.ip_forward=1"));
         }
     }
