@@ -718,10 +718,54 @@ enum DriverCommand {
 }
 
 #[derive(Debug)]
-struct TunIcmpPacket {
-    source: Ipv4Addr,
-    destination: Ipv4Addr,
-    payload: Vec<u8>,
+enum TunIcmpPacket {
+    Ipv4 {
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        payload: Vec<u8>,
+    },
+    Ipv6 {
+        source: Ipv6Addr,
+        destination: Ipv6Addr,
+        payload: Vec<u8>,
+    },
+}
+
+impl TunIcmpPacket {
+    fn source(&self) -> IpAddr {
+        match self {
+            Self::Ipv4 { source, .. } => IpAddr::V4(*source),
+            Self::Ipv6 { source, .. } => IpAddr::V6(*source),
+        }
+    }
+
+    fn destination(&self) -> IpAddr {
+        match self {
+            Self::Ipv4 { destination, .. } => IpAddr::V4(*destination),
+            Self::Ipv6 { destination, .. } => IpAddr::V6(*destination),
+        }
+    }
+
+    fn message_type(&self) -> u8 {
+        match self {
+            Self::Ipv4 { payload, .. } | Self::Ipv6 { payload, .. } => payload[0],
+        }
+    }
+
+    fn into_parts(self) -> (IpAddr, IpAddr, Vec<u8>) {
+        match self {
+            Self::Ipv4 {
+                source,
+                destination,
+                payload,
+            } => (IpAddr::V4(source), IpAddr::V4(destination), payload),
+            Self::Ipv6 {
+                source,
+                destination,
+                payload,
+            } => (IpAddr::V6(source), IpAddr::V6(destination), payload),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -768,6 +812,7 @@ impl TunTcpRuntime {
                 packet_tx.clone(),
                 Arc::clone(&state),
                 config.mtu as usize,
+                config.ipv6_address.is_some(),
             )?;
             let task = tokio::spawn(async move {
                 let _readiness_guard = readiness_guard;
@@ -855,6 +900,13 @@ struct TunIcmpRuntime {
     task: JoinHandle<Result<()>>,
 }
 
+struct PendingIcmpEcho {
+    client: IpAddr,
+    identifier: [u8; 2],
+    sequence: [u8; 2],
+    created_at: Instant,
+}
+
 impl TunIcmpRuntime {
     #[cfg(target_os = "linux")]
     fn start(
@@ -862,24 +914,39 @@ impl TunIcmpRuntime {
         outbound: mpsc::Sender<Vec<u8>>,
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         mtu: usize,
+        ipv6_enabled: bool,
     ) -> Result<Self> {
         use std::os::fd::{FromRawFd, OwnedFd};
         use tokio::io::unix::AsyncFd;
 
-        let raw = unsafe {
-            libc::socket(
-                libc::AF_INET,
-                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                libc::IPPROTO_ICMP,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error()).context("open Linux ICMP ping socket");
+        fn open_socket(
+            domain: libc::c_int,
+            protocol: libc::c_int,
+            description: &str,
+        ) -> Result<AsyncFd<OwnedFd>> {
+            let raw = unsafe {
+                libc::socket(
+                    domain,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    protocol,
+                )
+            };
+            if raw < 0 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("open Linux {description} ping socket"));
+            }
+            AsyncFd::new(unsafe { OwnedFd::from_raw_fd(raw) })
+                .with_context(|| format!("register Linux {description} ping socket"))
         }
-        let socket = AsyncFd::new(unsafe { OwnedFd::from_raw_fd(raw) })
-            .context("register Linux ICMP ping socket")?;
+
+        let ipv4 = open_socket(libc::AF_INET, libc::IPPROTO_ICMP, "ICMP")?;
+        let ipv6 = ipv6_enabled
+            .then(|| open_socket(libc::AF_INET6, libc::IPPROTO_ICMPV6, "ICMPv6"))
+            .transpose()?;
         Ok(Self {
-            task: tokio::spawn(run_icmp_forwarder(incoming, outbound, state, mtu, socket)),
+            task: tokio::spawn(run_icmp_forwarder(
+                incoming, outbound, state, mtu, ipv4, ipv6,
+            )),
         })
     }
 
@@ -889,6 +956,7 @@ impl TunIcmpRuntime {
         _outbound: mpsc::Sender<Vec<u8>>,
         _state: Arc<ArcSwap<RuntimeSnapshot>>,
         _mtu: usize,
+        _ipv6_enabled: bool,
     ) -> Result<Self> {
         bail!("TUN ICMP forwarding is supported only on Linux")
     }
@@ -906,31 +974,33 @@ async fn run_icmp_forwarder(
     outbound: mpsc::Sender<Vec<u8>>,
     state: Arc<ArcSwap<RuntimeSnapshot>>,
     mtu: usize,
-    socket: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    ipv4_socket: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    ipv6_socket: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
 ) -> Result<()> {
-    use std::os::fd::AsRawFd;
-
-    struct PendingEcho {
-        client: Ipv4Addr,
-        identifier: [u8; 2],
-        sequence: [u8; 2],
-        created_at: Instant,
-    }
-
-    let mut receive_buffer = vec![0u8; u16::MAX as usize];
-    let mut pending = HashMap::<(Ipv4Addr, u16), PendingEcho>::new();
+    let mut ipv4_buffer = vec![0u8; u16::MAX as usize];
+    let mut ipv6_buffer = vec![0u8; u16::MAX as usize];
+    let mut pending = HashMap::<(IpAddr, u16), PendingIcmpEcho>::new();
     let mut next_sequence = rand::random::<u16>();
-    tracing::info!("Linux TUN IPv4 ICMP forwarding started");
+    tracing::info!(
+        families = if ipv6_socket.is_some() {
+            "IPv4+IPv6"
+        } else {
+            "IPv4"
+        },
+        "Linux TUN ICMP forwarding started"
+    );
     loop {
         tokio::select! {
             packet = incoming.recv() => {
                 let Some(packet) = packet else { break };
                 if !state.load().general.icmp_forwarding {
-                    tracing::debug!(source = %packet.source, destination = %packet.destination, "dropping TUN ICMP packet because forwarding is disabled");
+                    tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping TUN ICMP packet because forwarding is disabled");
                     continue;
                 }
-                if packet.payload.first().copied() != Some(8) {
-                    tracing::debug!(source = %packet.source, destination = %packet.destination, "dropping unsupported TUN ICMP message");
+                let supported = matches!(packet, TunIcmpPacket::Ipv4 { .. }) && packet.message_type() == 8
+                    || matches!(packet, TunIcmpPacket::Ipv6 { .. }) && packet.message_type() == 128;
+                if !supported {
+                    tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping unsupported TUN ICMP message");
                     continue;
                 }
                 pending.retain(|_, echo| echo.created_at.elapsed() < IPV4_FRAGMENT_TIMEOUT);
@@ -942,106 +1012,227 @@ async fn run_icmp_forwarder(
                 {
                     pending.remove(&key);
                 }
-                let mut payload = packet.payload;
+                let (source, destination, mut payload) = packet.into_parts();
                 let identifier = [payload[4], payload[5]];
                 let sequence = [payload[6], payload[7]];
                 let forwarded_sequence = next_sequence;
                 next_sequence = next_sequence.wrapping_add(1);
                 payload[6..8].copy_from_slice(&forwarded_sequence.to_be_bytes());
                 payload[2..4].fill(0);
-                let checksum = internet_checksum(&[&payload]);
-                payload[2..4].copy_from_slice(&checksum.to_be_bytes());
+                if source.is_ipv4() {
+                    let checksum = internet_checksum(&[&payload]);
+                    payload[2..4].copy_from_slice(&checksum.to_be_bytes());
+                }
                 pending.insert(
-                    (packet.destination, forwarded_sequence),
-                    PendingEcho {
-                        client: packet.source,
+                    (destination, forwarded_sequence),
+                    PendingIcmpEcho {
+                        client: source,
                         identifier,
                         sequence,
                         created_at: Instant::now(),
                     },
                 );
-                let address = libc::sockaddr_in {
-                    sin_family: libc::AF_INET as libc::sa_family_t,
-                    sin_port: 0,
-                    sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(packet.destination.octets()) },
-                    sin_zero: [0; 8],
+                let socket = match destination {
+                    IpAddr::V4(_) => &ipv4_socket,
+                    IpAddr::V6(_) => ipv6_socket.as_ref().expect("IPv6 packets require an IPv6 ping socket"),
                 };
-                loop {
-                    let sent = unsafe {
-                        libc::sendto(
-                            socket.get_ref().as_raw_fd(),
-                            payload.as_ptr().cast(),
-                            payload.len(),
-                            0,
-                            (&raw const address).cast(),
-                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                        )
-                    };
-                    if sent >= 0 {
-                        break;
-                    }
-                    let error = io::Error::last_os_error();
-                    if error.kind() != io::ErrorKind::WouldBlock {
-                        tracing::debug!(destination = %packet.destination, error = %error, "failed to forward TUN ICMP echo request");
-                        break;
-                    }
-                    let mut ready = socket.writable().await.context("wait for Linux ICMP socket write")?;
-                    ready.clear_ready();
+                tracing::debug!(%source, %destination, sequence = forwarded_sequence, "forwarding TUN ICMP echo request");
+                if let Err(error) = send_icmp_echo(socket, destination, &payload).await {
+                    pending.remove(&(destination, forwarded_sequence));
+                    tracing::debug!(%destination, error = %error, "failed to forward TUN ICMP echo request");
                 }
             }
-            ready = socket.readable() => {
-                let mut ready = ready.context("wait for Linux ICMP socket read")?;
-                loop {
-                    let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-                    let mut address_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-                    let read = unsafe {
-                        libc::recvfrom(
-                            socket.get_ref().as_raw_fd(),
-                            receive_buffer.as_mut_ptr().cast(),
-                            receive_buffer.len(),
-                            0,
-                            (&raw mut address).cast(),
-                            &raw mut address_len,
-                        )
-                    };
-                    if read < 0 {
-                        let error = io::Error::last_os_error();
-                        if error.kind() == io::ErrorKind::WouldBlock {
-                            ready.clear_ready();
-                            break;
-                        }
-                        return Err(error).context("receive Linux ICMP echo response");
-                    }
-                    let source = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
-                    let payload = &mut receive_buffer[..read as usize];
-                    if payload.len() < 8 || payload[0] != 0 {
-                        continue;
-                    }
-                    let forwarded_sequence = u16::from_be_bytes([payload[6], payload[7]]);
-                    let Some(echo) = pending.remove(&(source, forwarded_sequence)) else {
-                        continue;
-                    };
-                    payload[4..6].copy_from_slice(&echo.identifier);
-                    payload[6..8].copy_from_slice(&echo.sequence);
-                    payload[2..4].fill(0);
-                    let checksum = internet_checksum(&[payload]);
-                    payload[2..4].copy_from_slice(&checksum.to_be_bytes());
-                    for packet in encode_ipv4_icmp_packet(
-                        source,
-                        echo.client,
-                        payload,
-                        mtu,
-                        rand::random(),
-                    )? {
-                        if outbound.send(packet).await.is_err() {
-                            return Ok(());
-                        }
-                    }
-                }
+            reply = receive_icmp_echo(&ipv4_socket, &mut ipv4_buffer, false) => {
+                let (source, payload) = reply.context("receive Linux ICMP echo response")?;
+                emit_icmp_reply(source, payload, &mut pending, &outbound, mtu).await?;
+            }
+            reply = async {
+                receive_icmp_echo(
+                    ipv6_socket.as_ref().expect("enabled select branch has an IPv6 socket"),
+                    &mut ipv6_buffer,
+                    true,
+                ).await
+            }, if ipv6_socket.is_some() => {
+                let (source, payload) = reply.context("receive Linux ICMPv6 echo response")?;
+                emit_icmp_reply(source, payload, &mut pending, &outbound, mtu).await?;
             }
         }
     }
-    tracing::info!("Linux TUN IPv4 ICMP forwarding stopped");
+    tracing::info!("Linux TUN ICMP forwarding stopped");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn send_icmp_echo(
+    socket: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    destination: IpAddr,
+    payload: &[u8],
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    loop {
+        let sent = match destination {
+            IpAddr::V4(destination) => {
+                let address = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: 0,
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(destination.octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                unsafe {
+                    libc::sendto(
+                        socket.get_ref().as_raw_fd(),
+                        payload.as_ptr().cast(),
+                        payload.len(),
+                        0,
+                        (&raw const address).cast(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                }
+            }
+            IpAddr::V6(destination) => {
+                let address = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: 0,
+                    sin6_flowinfo: 0,
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: destination.octets(),
+                    },
+                    sin6_scope_id: 0,
+                };
+                unsafe {
+                    libc::sendto(
+                        socket.get_ref().as_raw_fd(),
+                        payload.as_ptr().cast(),
+                        payload.len(),
+                        0,
+                        (&raw const address).cast(),
+                        std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    )
+                }
+            }
+        };
+        if sent >= 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return Err(error).context("send Linux ICMP echo request");
+        }
+        let mut ready = socket
+            .writable()
+            .await
+            .context("wait for Linux ICMP socket write")?;
+        ready.clear_ready();
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn receive_icmp_echo(
+    socket: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    buffer: &mut [u8],
+    ipv6: bool,
+) -> Result<(IpAddr, Vec<u8>)> {
+    use std::os::fd::AsRawFd;
+
+    loop {
+        let mut ready = socket
+            .readable()
+            .await
+            .context("wait for Linux ICMP socket read")?;
+        let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut address_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let read = unsafe {
+            libc::recvfrom(
+                socket.get_ref().as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                0,
+                (&raw mut address).cast(),
+                &raw mut address_len,
+            )
+        };
+        if read >= 0 {
+            let source = if ipv6 {
+                if i32::from(address.ss_family) != libc::AF_INET6
+                    || usize::try_from(address_len).unwrap_or_default()
+                        < std::mem::size_of::<libc::sockaddr_in6>()
+                {
+                    bail!("Linux ICMPv6 ping socket returned an invalid source address");
+                }
+                let address = unsafe {
+                    (&raw const address)
+                        .cast::<libc::sockaddr_in6>()
+                        .read_unaligned()
+                };
+                IpAddr::V6(Ipv6Addr::from(address.sin6_addr.s6_addr))
+            } else {
+                if i32::from(address.ss_family) != libc::AF_INET
+                    || usize::try_from(address_len).unwrap_or_default()
+                        < std::mem::size_of::<libc::sockaddr_in>()
+                {
+                    bail!("Linux ICMP ping socket returned an invalid source address");
+                }
+                let address = unsafe {
+                    (&raw const address)
+                        .cast::<libc::sockaddr_in>()
+                        .read_unaligned()
+                };
+                IpAddr::V4(Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()))
+            };
+            return Ok((source, buffer[..read as usize].to_vec()));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            ready.clear_ready();
+            continue;
+        }
+        return Err(error).context("receive Linux ICMP echo response");
+    }
+}
+
+async fn emit_icmp_reply(
+    source: IpAddr,
+    mut payload: Vec<u8>,
+    pending: &mut HashMap<(IpAddr, u16), PendingIcmpEcho>,
+    outbound: &mpsc::Sender<Vec<u8>>,
+    mtu: usize,
+) -> Result<()> {
+    if payload.len() < 8
+        || !matches!(
+            (source, payload[0]),
+            (IpAddr::V4(_), 0) | (IpAddr::V6(_), 129)
+        )
+    {
+        return Ok(());
+    }
+    let forwarded_sequence = u16::from_be_bytes([payload[6], payload[7]]);
+    let Some(echo) = pending.remove(&(source, forwarded_sequence)) else {
+        tracing::debug!(%source, sequence = forwarded_sequence, "ignoring unmatched Linux ICMP ping socket reply");
+        return Ok(());
+    };
+    tracing::debug!(%source, client = %echo.client, sequence = forwarded_sequence, "returning TUN ICMP echo reply");
+    payload[4..6].copy_from_slice(&echo.identifier);
+    payload[6..8].copy_from_slice(&echo.sequence);
+    payload[2..4].fill(0);
+    let packet = match (source, echo.client) {
+        (IpAddr::V4(source), IpAddr::V4(client)) => {
+            let checksum = internet_checksum(&[&payload]);
+            payload[2..4].copy_from_slice(&checksum.to_be_bytes());
+            encode_ipv4_icmp_packet(source, client, &payload, mtu, rand::random())?
+        }
+        (IpAddr::V6(source), IpAddr::V6(client)) => {
+            vec![encode_ipv6_icmp_packet(source, client, &payload, mtu)?]
+        }
+        _ => return Ok(()),
+    };
+    for packet in packet {
+        if outbound.send(packet).await.is_err() {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -1915,9 +2106,41 @@ fn parse_ipv4_icmp_packet(
     {
         return Err("ICMP endpoints must be unicast IPv4 addresses");
     }
-    Ok(Some(TunIcmpPacket {
+    Ok(Some(TunIcmpPacket::Ipv4 {
         source,
         destination,
+        payload: payload.to_vec(),
+    }))
+}
+
+fn parse_ipv6_icmp_packet(
+    packet: &[u8],
+) -> std::result::Result<Option<TunIcmpPacket>, &'static str> {
+    let Some(transport) = parse_ipv6_transport(packet)? else {
+        return Ok(None);
+    };
+    if transport.next_header != 58 {
+        return Ok(None);
+    }
+    if transport.total_len < transport.offset + 8 {
+        return Err("IPv6 packet does not contain an ICMPv6 header");
+    }
+    if transport.source.is_unspecified()
+        || transport.source.is_multicast()
+        || transport.destination.is_unspecified()
+        || transport.destination.is_multicast()
+    {
+        return Err("ICMPv6 endpoints must be unicast IPv6 addresses");
+    }
+    let payload = &packet[transport.offset..transport.total_len];
+    let pseudo = ipv6_pseudo_header(transport.source, transport.destination, payload.len(), 58)
+        .map_err(|_| "ICMPv6 message length exceeds the supported packet size")?;
+    if internet_checksum(&[&pseudo, payload]) != 0 {
+        return Err("ICMPv6 checksum is invalid");
+    }
+    Ok(Some(TunIcmpPacket::Ipv6 {
+        source: transport.source,
+        destination: transport.destination,
         payload: payload.to_vec(),
     }))
 }
@@ -1956,6 +2179,40 @@ fn encode_ipv4_icmp_packet(
     } else {
         fragment_ipv4_packet(&packet, mtu)
     }
+}
+
+fn encode_ipv6_icmp_packet(
+    source: Ipv6Addr,
+    destination: Ipv6Addr,
+    payload: &[u8],
+    mtu: usize,
+) -> Result<Vec<u8>> {
+    if payload.len() < 8 {
+        bail!("cannot encode a malformed ICMPv6 message");
+    }
+    let total_len = 40usize
+        .checked_add(payload.len())
+        .context("ICMPv6 reply length overflow")?;
+    if total_len > mtu {
+        bail!("ICMPv6 reply exceeds TUN MTU {mtu}");
+    }
+    let mut packet = vec![0u8; total_len];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(
+        &u16::try_from(payload.len())
+            .context("ICMPv6 reply exceeds IPv6 payload length")?
+            .to_be_bytes(),
+    );
+    packet[6] = 58;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&source.octets());
+    packet[24..40].copy_from_slice(&destination.octets());
+    packet[40..].copy_from_slice(payload);
+    packet[42..44].fill(0);
+    let pseudo = ipv6_pseudo_header(source, destination, payload.len(), 58)?;
+    let checksum = internet_checksum(&[&pseudo, &packet[40..]]);
+    packet[42..44].copy_from_slice(&checksum.to_be_bytes());
+    Ok(packet)
 }
 
 fn internet_checksum(parts: &[&[u8]]) -> u16 {
@@ -2148,13 +2405,18 @@ fn enqueue_linux_packet(
     } else {
         packet
     };
-    match parse_ipv4_icmp_packet(&packet) {
+    let parsed_icmp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
+        parse_ipv6_icmp_packet(&packet)
+    } else {
+        parse_ipv4_icmp_packet(&packet)
+    };
+    match parsed_icmp {
         Ok(Some(icmp)) => {
             if accepting {
                 match icmp_tx.try_send(icmp) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(packet)) => {
-                        tracing::debug!(source = %packet.source, destination = %packet.destination, "dropping TUN ICMP packet because the bounded ingress queue is full");
+                        tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping TUN ICMP packet because the bounded ingress queue is full");
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         tracing::debug!("dropping TUN ICMP packet because the forwarder stopped");
@@ -2587,6 +2849,27 @@ mod tests {
         packet
     }
 
+    fn icmpv6_echo_packet(payload: &[u8]) -> Vec<u8> {
+        let source: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
+        let destination: Ipv6Addr = "2001:db8:2::20".parse().unwrap();
+        let icmp_len = 8 + payload.len();
+        let mut packet = vec![0u8; 40 + icmp_len];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+        packet[6] = 58;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&source.octets());
+        packet[24..40].copy_from_slice(&destination.octets());
+        packet[40] = 128;
+        packet[44..46].copy_from_slice(&17u16.to_be_bytes());
+        packet[46..48].copy_from_slice(&3u16.to_be_bytes());
+        packet[48..].copy_from_slice(payload);
+        let pseudo = ipv6_pseudo_header(source, destination, icmp_len, 58).unwrap();
+        let checksum = internet_checksum(&[&pseudo, &packet[40..]]);
+        packet[42..44].copy_from_slice(&checksum.to_be_bytes());
+        packet
+    }
+
     #[test]
     fn parses_initial_ipv4_tcp_syn_tuple() {
         let parsed = parse_ipv4_tcp_packet(&tcp_packet(0x02)).unwrap().unwrap();
@@ -2689,20 +2972,27 @@ mod tests {
         let request = parse_ipv4_icmp_packet(&icmp_echo_packet(b"ping"))
             .unwrap()
             .unwrap();
-        assert_eq!(request.source, Ipv4Addr::new(192, 0, 2, 10));
-        assert_eq!(request.destination, Ipv4Addr::new(198, 18, 0, 2));
-        assert_eq!(request.payload[0], 8);
+        let TunIcmpPacket::Ipv4 {
+            source,
+            destination,
+            payload,
+        } = request
+        else {
+            panic!("expected IPv4 ICMP packet");
+        };
+        assert_eq!(source, Ipv4Addr::new(192, 0, 2, 10));
+        assert_eq!(destination, Ipv4Addr::new(198, 18, 0, 2));
+        assert_eq!(payload[0], 8);
 
-        let mut reply = request.payload;
+        let mut reply = payload;
         reply[0] = 0;
         reply[2..4].fill(0);
         let checksum = internet_checksum(&[&reply]);
         reply[2..4].copy_from_slice(&checksum.to_be_bytes());
-        let packets =
-            encode_ipv4_icmp_packet(request.destination, request.source, &reply, 1500, 23).unwrap();
+        let packets = encode_ipv4_icmp_packet(destination, source, &reply, 1500, 23).unwrap();
         assert_eq!(packets.len(), 1);
-        assert_eq!(&packets[0][12..16], &request.destination.octets());
-        assert_eq!(&packets[0][16..20], &request.source.octets());
+        assert_eq!(&packets[0][12..16], &destination.octets());
+        assert_eq!(&packets[0][16..20], &source.octets());
         assert_eq!(packets[0][20], 0);
         assert_eq!(internet_checksum(&[&packets[0][..20]]), 0);
         assert_eq!(internet_checksum(&[&packets[0][20..]]), 0);
@@ -2713,6 +3003,39 @@ mod tests {
         let mut packet = icmp_echo_packet(b"ping");
         packet[22] ^= 0xff;
         assert!(parse_ipv4_icmp_packet(&packet).is_err());
+    }
+
+    #[test]
+    fn parses_and_encodes_ipv6_icmp_echo() {
+        let request = parse_ipv6_icmp_packet(&icmpv6_echo_packet(b"ping"))
+            .unwrap()
+            .unwrap();
+        let TunIcmpPacket::Ipv6 {
+            source,
+            destination,
+            mut payload,
+        } = request
+        else {
+            panic!("expected ICMPv6 packet");
+        };
+        assert_eq!(source, "2001:db8:1::10".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(destination, "2001:db8:2::20".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(payload[0], 128);
+
+        payload[0] = 129;
+        let packet = encode_ipv6_icmp_packet(destination, source, &payload, 1500).unwrap();
+        assert_eq!(packet[40], 129);
+        assert_eq!(&packet[8..24], &destination.octets());
+        assert_eq!(&packet[24..40], &source.octets());
+        let pseudo = ipv6_pseudo_header(destination, source, payload.len(), 58).unwrap();
+        assert_eq!(internet_checksum(&[&pseudo, &packet[40..]]), 0);
+    }
+
+    #[test]
+    fn rejects_malformed_ipv6_icmp_checksum() {
+        let mut packet = icmpv6_echo_packet(b"ping");
+        packet[42] ^= 0xff;
+        assert!(parse_ipv6_icmp_packet(&packet).is_err());
     }
 
     #[test]

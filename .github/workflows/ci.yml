@@ -361,6 +361,8 @@ jobs:
           sudo ip -n "${peer_namespace}" -6 address add "${peer_address_v6}" dev "${peer_link}"
           sudo ip -n "${namespace}" link set "${client_link}" up
           sudo ip -n "${peer_namespace}" link set "${peer_link}" up
+          sudo ip netns exec "${namespace}" \
+            sysctl -q -w net.ipv4.ping_group_range="0 2147483647"
           sudo ip netns exec "${namespace}" env \
             SPIKE_PRIVILEGED_TESTS=1 \
             "${TEST_BINARY}" \
@@ -412,6 +414,7 @@ jobs:
           sudo ip netns exec "${namespace}" env \
             SPIKE_PRIVILEGED_TESTS=1 \
             SPIKE_LOOP_PEER_ADDRESS="${peer_address}" \
+            SPIKE_LOOP_PEER_ADDRESS_V6="${peer_address_v6%/*}" \
             SPIKE_LOOP_PEER_INTERFACE="${client_link}" \
             SPIKE_LOOP_REFRESH_FILE="${refresh_file}" \
             "${LOOP_TEST_BINARY}" \

@@ -169,7 +169,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     ),
     registered("udp-priority", CapabilityStatus::Active),
     registered("block-quic", CapabilityStatus::Active),
-    registered("icmp-forwarding", CapabilityStatus::Partial),
+    registered("icmp-forwarding", CapabilityStatus::Active),
     registered("proxy-restricted-to-lan", CapabilityStatus::Active),
     registered("gateway-restricted-to-lan", CapabilityStatus::Active),
     registered("allow-wifi-access", CapabilityStatus::Active),
@@ -1075,8 +1075,8 @@ fn general_key_classification(name: &str) -> Classification {
             "drops classified QUIC datagrams on transparent TUN and TPROXY paths according to the global and resolved leaf policy modes",
         ),
         "icmp-forwarding" => classified(
-            CapabilityStatus::Partial,
-            "forwards IPv4 echo requests captured by Linux TUN through a direct ping socket; IPv6 and proxy-policy ICMP forwarding are not implemented",
+            CapabilityStatus::Active,
+            "forwards IPv4 and IPv6 echo requests captured by Linux TUN through family-specific direct ping sockets; ICMP does not traverse proxy policies",
         ),
         "replica"
         | "http-api-tls"

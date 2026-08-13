@@ -4,7 +4,8 @@
 
 use serde_json::Value;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
@@ -13,15 +14,18 @@ use std::time::{Duration, Instant};
 
 const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
 const PEER_ADDRESS_ENV: &str = "SPIKE_LOOP_PEER_ADDRESS";
+const PEER_ADDRESS_V6_ENV: &str = "SPIKE_LOOP_PEER_ADDRESS_V6";
 const ADVERTISE_ADDRESS_ENV: &str = "SPIKE_LOOP_ADVERTISE_ADDRESS";
 const PEER_INTERFACE_ENV: &str = "SPIKE_LOOP_PEER_INTERFACE";
 const READY_FILE_ENV: &str = "SPIKE_LOOP_READY_FILE";
 const REFRESH_FILE_ENV: &str = "SPIKE_LOOP_REFRESH_FILE";
+const CLIENT_HELPER_ENV: &str = "SPIKE_LOOP_CLIENT_HELPER";
 const PROXY_PORT: u16 = 18_080;
 const PROVIDER_PORT: u16 = 18_081;
 const DNS_PORT: u16 = 15_353;
 const SPIKE_ROUTE_PROTOCOL: &str = "242";
 const TUNNEL_PAYLOAD: &[u8] = b"spike-loop-exclusion-round-trip";
+const REJECT_TARGET_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x201, 0, 0, 0, 0, 0x77);
 
 struct TempRoot(PathBuf);
 
@@ -52,18 +56,20 @@ impl TempRoot {
         self.0.join("state")
     }
 
-    fn write_profile(&self, peer: Ipv4Addr) {
+    fn write_profile(&self, peer: Ipv4Addr, icmp_forwarding: bool) {
         std::fs::write(
             self.profile(),
             format!(
                 "[General]\n\
                  loglevel = info\n\
-                 icmp-forwarding = true\n\
+                 icmp-forwarding = {icmp_forwarding}\n\
+                 ipv6-vif = always\n\
                  read-etc-hosts = false\n\
                  dns-server = {peer}:{DNS_PORT}\n\
                  [Proxy Group]\n\
                  Remote = select, policy-path=http://{peer}:{PROVIDER_PORT}/policies, update-interval=1\n\
                  [Rule]\n\
+                 IP-CIDR6,2001:db8:201::/64,REJECT\n\
                  FINAL,Remote\n"
             ),
         )
@@ -108,6 +114,8 @@ impl RuntimeChild {
                 tun_name,
                 "--tun-address",
                 "198.20.0.1/30",
+                "--tun-ipv6-address",
+                "fd00:6152:20::1/64",
                 "--tun-auto-route",
                 "--tun-route-table",
                 &table.to_string(),
@@ -171,6 +179,13 @@ impl RuntimeChild {
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn reload(&self) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(["reload", "--url", &self.base_url])
+            .output()
+            .unwrap()
     }
 
     fn terminate(mut self) -> Output {
@@ -239,6 +254,13 @@ fn required_path(variable: &str) -> PathBuf {
 fn required_peer() -> Ipv4Addr {
     std::env::var(PEER_ADDRESS_ENV)
         .unwrap_or_else(|_| panic!("set {PEER_ADDRESS_ENV}"))
+        .parse()
+        .unwrap()
+}
+
+fn required_peer_v6() -> Ipv6Addr {
+    std::env::var(PEER_ADDRESS_V6_ENV)
+        .unwrap_or_else(|_| panic!("set {PEER_ADDRESS_V6_ENV}"))
         .parse()
         .unwrap()
 }
@@ -567,17 +589,86 @@ fn proxy_round_trip(runtime: &RuntimeChild) {
     assert_eq!(echoed, TUNNEL_PAYLOAD);
 }
 
-fn icmp_round_trip(peer: Ipv4Addr) {
-    let output = Command::new("ping")
-        .args(["-c", "1", "-W", "3", &peer.to_string()])
+fn run_icmp_client(peer: Ipv4Addr, peer_v6: Ipv6Addr, expect_success: bool) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "privileged_tun_unprivileged_icmp_client",
+            "--nocapture",
+        ])
+        .env(CLIENT_HELPER_ENV, "1")
+        .env(PEER_ADDRESS_ENV, peer.to_string())
+        .env(PEER_ADDRESS_V6_ENV, peer_v6.to_string())
+        .env(
+            "SPIKE_LOOP_ICMP_EXPECT_SUCCESS",
+            if expect_success { "1" } else { "0" },
+        )
+        .uid(65_534)
+        .gid(65_534)
         .output()
         .unwrap();
     assert!(
         output.status.success(),
-        "ICMP echo forwarding failed: stdout={} stderr={}",
+        "ICMP client failed: stdout={} stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn ping(address: &str, ipv6: bool) -> Output {
+    let mut command = Command::new("ping");
+    if ipv6 {
+        command.arg("-6");
+    } else {
+        command.arg("-4");
+    }
+    command
+        .args(["-c", "1", "-W", "1", address])
+        .output()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "runs as uid 65534 inside the isolated TUN namespace test"]
+fn privileged_tun_unprivileged_icmp_client() {
+    assert_privileged_environment();
+    assert_eq!(std::env::var(CLIENT_HELPER_ENV).as_deref(), Ok("1"));
+    // SAFETY: geteuid has no preconditions and does not mutate process state.
+    assert_eq!(unsafe { libc::geteuid() }, 65_534);
+    let peer = required_peer();
+    let peer_v6 = required_peer_v6();
+    let expect_success = std::env::var("SPIKE_LOOP_ICMP_EXPECT_SUCCESS").as_deref() == Ok("1");
+
+    for (address, ipv6) in [(peer.to_string(), false), (peer_v6.to_string(), true)] {
+        let output = ping(&address, ipv6);
+        assert_eq!(
+            output.status.success(),
+            expect_success,
+            "unexpected ping result for {address}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    if expect_success {
+        let target = SocketAddr::V6(SocketAddrV6::new(REJECT_TARGET_V6, 19_099, 0, 0));
+        let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        socket.connect(target).unwrap();
+        socket.send(b"reject-me").unwrap();
+        let mut response = [0_u8; 32];
+        let error = socket.recv(&mut response).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::PermissionDenied
+            ),
+            "IPv6 rejected UDP flow did not surface ICMPv6 unreachable: {error}"
+        );
+    }
 }
 
 fn ip(arguments: &[&str]) -> Output {
@@ -660,6 +751,7 @@ fn privileged_tun_outbound_loop_exclusion() {
     assert_privileged_environment();
     assert!(Path::new("/dev/net/tun").exists());
     let peer = required_peer();
+    let peer_v6 = required_peer_v6();
     let peer_interface =
         std::env::var(PEER_INTERFACE_ENV).unwrap_or_else(|_| panic!("set {PEER_INTERFACE_ENV}"));
     let refresh_gate = required_path(REFRESH_FILE_ENV);
@@ -672,7 +764,7 @@ fn privileged_tun_outbound_loop_exclusion() {
     let tun_name = format!("spl{process:x}");
     assert!(tun_name.len() <= 15);
     let root = TempRoot::new();
-    root.write_profile(peer);
+    root.write_profile(peer, true);
     let mut runtime = RuntimeChild::spawn(&root, &tun_name, table_id, priority);
 
     wait_for_group_members(&mut runtime, &["Provider-A"], "initial provider load");
@@ -683,7 +775,17 @@ fn privileged_tun_outbound_loop_exclusion() {
     wait_for_provider_refresh(&mut runtime);
     query_dns(&runtime);
     proxy_round_trip(&runtime);
-    icmp_round_trip(peer);
+    run_icmp_client(peer, peer_v6, true);
+    root.write_profile(peer, false);
+    let reload = runtime.reload();
+    assert!(
+        reload.status.success(),
+        "disable ICMP reload failed ({}): stdout={} stderr={}",
+        reload.status,
+        String::from_utf8_lossy(&reload.stdout),
+        String::from_utf8_lossy(&reload.stderr)
+    );
+    run_icmp_client(peer, peer_v6, false);
 
     let output = runtime.terminate();
     assert!(

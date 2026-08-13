@@ -43,6 +43,8 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "client_address_v6=\"2001:db8:200::1/64\"",
         "peer_address_v6=\"2001:db8:200::2/64\"",
         "SPIKE_LOOP_PEER_INTERFACE",
+        "SPIKE_LOOP_PEER_ADDRESS_V6",
+        "net.ipv4.ping_group_range",
         "trap cleanup EXIT",
         "sudo ip netns delete",
     ] {
