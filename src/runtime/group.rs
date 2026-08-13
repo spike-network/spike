@@ -31,6 +31,7 @@ pub(crate) const GROUP_PROBE_CONCURRENCY: usize = 64;
 /// How many group-test API tasks may run at once (e.g. Proxy + Netflix).
 pub(crate) const GROUP_TEST_MAX_ACTIVE_TASKS: usize = 8;
 const EMPTY_GROUP_SUBSTITUTE: &str = "SUBSTITUTE";
+const CYCLIC_GROUP_SUBSTITUTE: &str = "FAILED";
 
 /// How long a failed member stays deprioritized before optimistic retry.
 const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
@@ -759,6 +760,7 @@ pub struct PolicyEngine {
     state: RwLock<GroupRuntimeState>,
     probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
     empty_group_warnings: StdMutex<HashSet<String>>,
+    cyclic_group_warnings: StdMutex<HashSet<String>>,
     #[cfg(test)]
     probe_batch_test_hook: StdMutex<Option<Arc<ProbeBatchTestHook>>>,
     policy_generations: HashMap<String, AtomicU64>,
@@ -811,6 +813,7 @@ impl PolicyEngine {
             state: RwLock::new(GroupRuntimeState::default()),
             probe_flights: StdMutex::new(HashMap::new()),
             empty_group_warnings: StdMutex::new(HashSet::new()),
+            cyclic_group_warnings: StdMutex::new(HashSet::new()),
             #[cfg(test)]
             probe_batch_test_hook: StdMutex::new(None),
             policy_generations,
@@ -998,6 +1001,12 @@ impl PolicyEngine {
                     .then(|| self.policy_generations.get(&policy_identity_key("DIRECT")))
                     .flatten()
             })
+            .or_else(|| {
+                policy_key
+                    .eq_ignore_ascii_case(CYCLIC_GROUP_SUBSTITUTE)
+                    .then(|| self.policy_generations.get(&policy_identity_key("REJECT")))
+                    .flatten()
+            })
             .map(|generation| generation.load(Ordering::Acquire))
     }
 
@@ -1164,9 +1173,16 @@ impl PolicyEngine {
         if g.members.is_empty() && g.default_member.is_none() {
             return Some(EMPTY_GROUP_SUBSTITUTE.into());
         }
-        if let Some(selected) = self.state.read().await.selected.get(&g.name).cloned() {
+        let state = self.state.read().await;
+        if let Some(cycle) = self.selected_group_cycle(g, &state) {
+            drop(state);
+            self.warn_cyclic_group_substitute(&cycle);
+            return Some(CYCLIC_GROUP_SUBSTITUTE.into());
+        }
+        if let Some(selected) = state.selected.get(&g.name).cloned() {
             return Some(selected);
         }
+        drop(state);
         if g.kind == GroupKind::Fallback {
             return self.fallback_order(g).await.into_iter().next();
         }
@@ -1187,6 +1203,28 @@ impl PolicyEngine {
                 .cloned()
                 .or_else(|| g.members.first().cloned()),
             _ => g.members.first().cloned(),
+        }
+    }
+
+    fn selected_group_cycle(
+        &self,
+        root: &GroupDef,
+        state: &GroupRuntimeState,
+    ) -> Option<Vec<String>> {
+        let mut current = root.name.clone();
+        let mut visited = Vec::new();
+        loop {
+            if let Some(cycle_start) = visited
+                .iter()
+                .position(|candidate: &String| candidate.eq_ignore_ascii_case(&current))
+            {
+                let mut cycle = visited[cycle_start..].to_vec();
+                cycle.push(current);
+                return Some(cycle);
+            }
+            let group = self.table.find_group(&current)?;
+            visited.push(group.name.clone());
+            current = self.preview_group_member(group, "", "TCP", state).ok()?.0;
         }
     }
 
@@ -1243,6 +1281,24 @@ impl PolicyEngine {
         {
             let mut cycle = visited[cycle_start..].to_vec();
             cycle.push(policy.to_string());
+            let involves_group = cycle
+                .iter()
+                .any(|candidate| self.table.find_group(candidate).is_some());
+            if involves_group {
+                self.warn_cyclic_group_substitute(&cycle);
+                resolution.policy_chain.push(CYCLIC_GROUP_SUBSTITUTE.into());
+                resolution.groups.push(ControlRouteGroupStep {
+                    name: cycle.first().cloned().unwrap_or_else(|| policy.into()),
+                    kind: "failed".into(),
+                    selected: CYCLIC_GROUP_SUBSTITUTE.into(),
+                    stage: stage.into(),
+                    basis: "cyclic_group_substitute".into(),
+                });
+                if stage == "policy" {
+                    resolution.builtin_action = Some("reject".into());
+                }
+                return Ok(());
+            }
             bail!("policy chain cycle: {}", cycle.join(" -> "));
         }
 
@@ -1995,6 +2051,31 @@ impl PolicyEngine {
         }
     }
 
+    fn warn_cyclic_group_substitute(&self, cycle: &[String]) {
+        let identity = cycle
+            .first()
+            .map_or_else(|| "unknown".into(), |group| policy_identity_key(group));
+        let should_warn = self
+            .cyclic_group_warnings
+            .lock()
+            .map(|mut warned| warned.insert(identity))
+            .unwrap_or(true);
+        if should_warn {
+            warn!(
+                cycle = %cycle.join(" -> "),
+                policy = CYCLIC_GROUP_SUBSTITUTE,
+                "policy group reference cycle detected; substituting REJECT"
+            );
+        }
+    }
+
+    fn cyclic_group_reject_leaf(&self) -> Result<LeafPolicy> {
+        self.table
+            .find_leaf("REJECT")
+            .cloned()
+            .context("built-in REJECT policy is unavailable")
+    }
+
     async fn dial_http_group_member(
         self: &Arc<Self>,
         member: &str,
@@ -2037,6 +2118,28 @@ impl PolicyEngine {
         {
             let mut cycle = chain[cycle_start..].to_vec();
             cycle.push(policy.to_string());
+            if cycle
+                .iter()
+                .any(|candidate| self.table.find_group(candidate).is_some())
+            {
+                self.warn_cyclic_group_substitute(&cycle);
+                chain.push(CYCLIC_GROUP_SUBSTITUTE.into());
+                let reject = self.cyclic_group_reject_leaf()?;
+                let stream = self
+                    .dial_leaf(
+                        CYCLIC_GROUP_SUBSTITUTE,
+                        &reject,
+                        target_host,
+                        target_port,
+                        chain,
+                        dial_context,
+                    )
+                    .await?;
+                return Ok(HttpDial {
+                    stream,
+                    forward: None,
+                });
+            }
             bail!("policy chain cycle: {}", cycle.join(" -> "));
         }
         chain.push(policy.to_string());
@@ -2291,7 +2394,7 @@ impl PolicyEngine {
         target_host: &str,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<ResolvedUdpLeaf> {
-        self.resolve_udp_leaf_inner(policy, target_host, 0, resolver)
+        self.resolve_udp_leaf_inner(policy, target_host, Vec::new(), resolver)
             .await
     }
 
@@ -2334,6 +2437,18 @@ impl PolicyEngine {
             {
                 let mut cycle = visited[cycle_start..].to_vec();
                 cycle.push(current);
+                if cycle
+                    .iter()
+                    .any(|candidate| self.table.find_group(candidate).is_some())
+                {
+                    self.warn_cyclic_group_substitute(&cycle);
+                    return Ok(ResolvedUdpLeaf {
+                        leaf_name: CYCLIC_GROUP_SUBSTITUTE.into(),
+                        leaf: self.cyclic_group_reject_leaf()?,
+                        smart_group,
+                        group_choices,
+                    });
+                }
                 bail!("policy chain cycle: {}", cycle.join(" -> "));
             }
 
@@ -2507,12 +2622,26 @@ impl PolicyEngine {
         self: &'a Arc<Self>,
         policy: &'a str,
         target_host: &'a str,
-        depth: u8,
+        mut visited: Vec<String>,
         resolver: Option<Arc<DnsResolver>>,
     ) -> UdpLeafFuture<'a> {
         Box::pin(async move {
-            if depth >= MAX_POLICY_CHAIN_HOPS {
+            if visited.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
                 bail!("policy group nesting too deep at `{policy}`");
+            }
+            if let Some(cycle_start) = visited
+                .iter()
+                .position(|candidate| candidate.eq_ignore_ascii_case(policy))
+            {
+                let mut cycle = visited[cycle_start..].to_vec();
+                cycle.push(policy.to_string());
+                self.warn_cyclic_group_substitute(&cycle);
+                return Ok(ResolvedUdpLeaf {
+                    leaf_name: CYCLIC_GROUP_SUBSTITUTE.into(),
+                    leaf: self.cyclic_group_reject_leaf()?,
+                    smart_group: None,
+                    group_choices: Vec::new(),
+                });
             }
             if let Some(leaf) = self.table.find_leaf(policy) {
                 let leaf_name = canonical_policy_name(&self.table, policy)
@@ -2542,6 +2671,7 @@ impl PolicyEngine {
                     group_choices: Vec::new(),
                 });
             }
+            visited.push(group.name.clone());
 
             let manual_member = if group.kind.supports_manual_selection() {
                 self.state.read().await.selected.get(&group.name).cloned()
@@ -2594,7 +2724,7 @@ impl PolicyEngine {
             };
 
             let mut resolved = self
-                .resolve_udp_leaf_inner(&member, target_host, depth + 1, resolver)
+                .resolve_udp_leaf_inner(&member, target_host, visited, resolver)
                 .await
                 .with_context(|| format!("udp group `{}` member `{member}`", group.name))?;
             if let Some((_, leaf)) =
@@ -3112,6 +3242,24 @@ impl PolicyEngine {
         {
             let mut cycle = chain[cycle_start..].to_vec();
             cycle.push(policy.to_string());
+            if cycle
+                .iter()
+                .any(|candidate| self.table.find_group(candidate).is_some())
+            {
+                self.warn_cyclic_group_substitute(&cycle);
+                chain.push(CYCLIC_GROUP_SUBSTITUTE.into());
+                let reject = self.cyclic_group_reject_leaf()?;
+                return self
+                    .dial_leaf(
+                        CYCLIC_GROUP_SUBSTITUTE,
+                        &reject,
+                        target_host,
+                        target_port,
+                        chain,
+                        dial_context,
+                    )
+                    .await;
+            }
             bail!("policy chain cycle: {}", cycle.join(" -> "));
         }
         chain.push(policy.to_string());
@@ -6456,7 +6604,7 @@ G = select, Leaf, underlying-proxy=GroupEntry
     }
 
     #[tokio::test]
-    async fn group_underlying_cycle_reports_full_path() {
+    async fn group_underlying_cycle_uses_failed_reject_substitute() {
         let engine = engine_from_profile(
             r#"
 [Proxy]
@@ -6466,14 +6614,51 @@ G = select, Leaf, underlying-proxy=G
 "#,
         );
         let explanation = engine.explain_policy("G", "example.com", "TCP").await;
-        assert_eq!(explanation.policy_chain, ["G", "Leaf"]);
-        assert!(
-            explanation
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("G -> Leaf -> G")),
-            "{:?}",
-            explanation.error
+        assert_eq!(explanation.policy_chain, ["G", "Leaf", "FAILED"]);
+        assert_eq!(explanation.underlying_chain, ["FAILED"]);
+        assert!(explanation.error.is_none());
+        assert_eq!(explanation.groups.last().unwrap().selected, "FAILED");
+        assert_eq!(
+            explanation.groups.last().unwrap().basis,
+            "cyclic_group_substitute"
+        );
+    }
+
+    #[tokio::test]
+    async fn cyclic_groups_use_failed_reject_for_tcp_http_udp_and_explain() {
+        let engine = engine_from_profile("[Proxy Group]\nA = select, B\nB = select, A\n");
+
+        let explanation = engine.explain_policy("A", "example.test", "TCP").await;
+        assert_eq!(explanation.policy_chain, ["A", "B", "FAILED"]);
+        assert_eq!(explanation.builtin_action.as_deref(), Some("reject"));
+        assert!(explanation.error.is_none());
+        assert_eq!(explanation.groups.last().unwrap().selected, "FAILED");
+        assert_eq!(
+            engine.current_selection("A").await.as_deref(),
+            Some("FAILED")
+        );
+
+        let tcp = match engine.dial("A", "example.test", 443).await {
+            Ok(_) => panic!("cyclic group unexpectedly dialed"),
+            Err(error) => error,
+        };
+        assert!(format!("{tcp:#}").contains("rejected by policy"));
+        let http = match engine.dial_http("A", "example.test", 80).await {
+            Ok(_) => panic!("cyclic group unexpectedly dialed over HTTP"),
+            Err(error) => error,
+        };
+        assert!(format!("{http:#}").contains("rejected by policy"));
+        let udp = engine.resolve_udp_leaf("A", "example.test").await.unwrap();
+        assert_eq!(udp.leaf_name, "FAILED");
+        assert!(udp.leaf.outbound.is_reject());
+
+        assert_eq!(
+            engine
+                .cyclic_group_warnings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1
         );
     }
 
