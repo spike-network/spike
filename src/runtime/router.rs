@@ -1737,13 +1737,23 @@ impl Router {
 
     fn from_expand_report(report: crate::profile::ExpandReport, profile: &Profile) -> Self {
         let scripts = collect_scripts(profile);
+        let effective_final = report
+            .rules
+            .iter()
+            .rposition(|expanded| expanded.rule.rtype.eq_ignore_ascii_case("FINAL"));
         let rules: Vec<_> = report
             .rules
             .into_iter()
-            .map(|ExpandedRule { rule, .. }| CompiledMatchRule {
+            .enumerate()
+            .map(|(idx, ExpandedRule { rule, .. })| CompiledMatchRule {
                 value: rule.value.clone(),
                 pre_matching: has_flag(&rule.flags, "pre-matching"),
-                matcher: compile_rule(&rule),
+                matcher: if rule.rtype.eq_ignore_ascii_case("FINAL") && Some(idx) != effective_final
+                {
+                    MatchRule::Skip
+                } else {
+                    compile_rule(&rule)
+                },
             })
             .collect();
         let pre_matching_rules = rules
@@ -3660,6 +3670,37 @@ FINAL,DIRECT
             }),
             "🌐 Proxy"
         );
+    }
+
+    #[test]
+    fn last_final_rule_is_the_effective_fallback() {
+        let r = router(
+            "[Rule]\n\
+             FINAL,FIRST\n\
+             DOMAIN,between.example.test,BETWEEN\n\
+             FINAL,LAST\n",
+        );
+        let between = r.match_detail(
+            &RequestMeta {
+                host: "between.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(between.policy, "BETWEEN");
+        assert_eq!(between.rule_index, Some(1));
+
+        let fallback = r.match_detail(
+            &RequestMeta {
+                host: "unmatched.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(fallback.policy, "LAST");
+        assert_eq!(fallback.rule_index, Some(2));
     }
 
     #[test]
