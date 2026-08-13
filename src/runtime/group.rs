@@ -234,15 +234,20 @@ struct SmartCandidate {
 fn url_test_order(group: &GroupDef, state: &GroupRuntimeState) -> Vec<String> {
     let mut good: Vec<(String, u64)> = Vec::new();
     let mut unknown: Vec<String> = Vec::new();
-    let mut cooling: Vec<String> = Vec::new();
+    let mut unavailable: Vec<String> = Vec::new();
     for member in &group.members {
         let key = health_key(&group.name, member);
         match state.health.get(&key) {
-            Some(health) if health.alive && health.rtt_ms.is_some() => {
+            Some(health)
+                if health.alive
+                    && health
+                        .rtt_ms
+                        .is_some_and(|rtt| group_accepts_probe_score(group, rtt)) =>
+            {
                 good.push((member.clone(), health.rtt_ms.unwrap()));
             }
-            Some(health) if health.in_cooldown() || !health.alive => {
-                cooling.push(member.clone());
+            Some(health) if health.rtt_ms.is_some() || health.in_cooldown() || !health.alive => {
+                unavailable.push(member.clone());
             }
             _ => unknown.push(member.clone()),
         }
@@ -261,7 +266,7 @@ fn url_test_order(group: &GroupDef, state: &GroupRuntimeState) -> Vec<String> {
             }
         }
         order.extend(unknown);
-        order.extend(cooling);
+        order.extend(unavailable);
         return order;
     }
 
@@ -271,13 +276,31 @@ fn url_test_order(group: &GroupDef, state: &GroupRuntimeState) -> Vec<String> {
         .map(|(member, _)| member)
         .collect::<Vec<_>>();
     order.extend(unknown);
-    order.extend(cooling);
+    order.extend(unavailable);
     if order.is_empty()
         && let Some(default) = &group.default_member
     {
         order.push(default.clone());
     }
     order
+}
+
+fn group_accepts_probe_score(group: &GroupDef, rtt_ms: u64) -> bool {
+    group
+        .timeout
+        .is_none_or(|limit| Duration::from_millis(rtt_ms) < limit)
+}
+
+fn group_member_is_available(group: &GroupDef, state: &GroupRuntimeState, member: &str) -> bool {
+    state
+        .health
+        .get(&health_key(&group.name, member))
+        .is_none_or(|health| {
+            health.alive
+                && health
+                    .rtt_ms
+                    .is_none_or(|rtt| group_accepts_probe_score(group, rtt))
+        })
 }
 
 fn smart_order(
@@ -1356,12 +1379,7 @@ impl PolicyEngine {
                 let selected = group
                     .members
                     .iter()
-                    .find(|member| {
-                        state
-                            .health
-                            .get(&health_key(&group.name, member))
-                            .is_none_or(|health| health.alive)
-                    })
+                    .find(|member| group_member_is_available(group, state, member))
                     .cloned()
                     .or_else(|| group.members.first().cloned())
                     .or_else(|| group.default_member.clone())
@@ -1396,12 +1414,7 @@ impl PolicyEngine {
                 let alive = group
                     .members
                     .iter()
-                    .filter(|member| {
-                        state
-                            .health
-                            .get(&health_key(&group.name, member))
-                            .is_none_or(|health| health.alive)
-                    })
+                    .filter(|member| group_member_is_available(group, state, member))
                     .cloned()
                     .collect::<Vec<_>>();
                 let pool = if alive.is_empty() {
@@ -3364,9 +3377,9 @@ impl PolicyEngine {
             .health
             .get(&health_key(&group.name, primary))
             .and_then(|health| health.handshake_ms);
-        observed.map_or(group.dial_timeout(), |milliseconds| {
+        observed.map_or(self.dial_opts.timeout, |milliseconds| {
             Duration::from_secs_f64((milliseconds * 1.5 / 1_000.0).max(0.05))
-                .min(group.dial_timeout())
+                .min(self.dial_opts.timeout)
         })
     }
 
@@ -3395,7 +3408,7 @@ impl PolicyEngine {
             target_port,
             chain.clone(),
             group.underlying.clone(),
-            group.dial_timeout(),
+            self.dial_opts.timeout,
             dial_context.clone(),
         );
         let delay = tokio::time::sleep(backup_delay);
@@ -3456,7 +3469,7 @@ impl PolicyEngine {
                                     target_port,
                                     chain.clone(),
                                     group.underlying.clone(),
-                                    group.dial_timeout(),
+                                    self.dial_opts.timeout,
                                     dial_context.clone(),
                                 );
                             }
@@ -3475,7 +3488,7 @@ impl PolicyEngine {
                             target_port,
                             chain.clone(),
                             group.underlying.clone(),
-                            group.dial_timeout(),
+                            self.dial_opts.timeout,
                             dial_context.clone(),
                         );
                     }
@@ -3492,7 +3505,7 @@ impl PolicyEngine {
                         target_port,
                         chain.clone(),
                         group.underlying.clone(),
-                        group.dial_timeout(),
+                        self.dial_opts.timeout,
                         dial_context.clone(),
                     );
                 } else {
@@ -3529,7 +3542,7 @@ impl PolicyEngine {
             target_port,
             chain.clone(),
             group.underlying.clone(),
-            group.dial_timeout(),
+            self.dial_opts.timeout,
             dial_context.clone(),
         );
         let delay = tokio::time::sleep(backup_delay);
@@ -3584,7 +3597,7 @@ impl PolicyEngine {
                                     target_port,
                                     chain.clone(),
                                     group.underlying.clone(),
-                                    group.dial_timeout(),
+                                    self.dial_opts.timeout,
                                     dial_context.clone(),
                                 );
                             }
@@ -3602,7 +3615,7 @@ impl PolicyEngine {
                             target_port,
                             chain.clone(),
                             group.underlying.clone(),
-                            group.dial_timeout(),
+                            self.dial_opts.timeout,
                             dial_context.clone(),
                         );
                     }
@@ -3619,7 +3632,7 @@ impl PolicyEngine {
                         target_port,
                         chain.clone(),
                         group.underlying.clone(),
-                        group.dial_timeout(),
+                        self.dial_opts.timeout,
                         dial_context.clone(),
                     );
                 } else {
@@ -3802,9 +3815,7 @@ impl PolicyEngine {
         let mut alive = Vec::new();
         let mut dead = Vec::new();
         for m in &group.members {
-            let key = health_key(&group.name, m);
-            let is_alive = st.health.get(&key).map(|h| h.alive).unwrap_or(true);
-            if is_alive {
+            if group_member_is_available(group, &st, m) {
                 alive.push(m.clone());
             } else {
                 dead.push(m.clone());
@@ -3870,10 +3881,7 @@ impl PolicyEngine {
         group
             .members
             .iter()
-            .filter(|m| {
-                let key = health_key(&group.name, m);
-                st.health.get(&key).map(|h| h.alive).unwrap_or(true)
-            })
+            .filter(|member| group_member_is_available(group, &st, member))
             .cloned()
             .collect()
     }
@@ -4141,7 +4149,7 @@ impl PolicyEngine {
             leaf.test_udp
                 .clone()
                 .or_else(|| self.table.proxy_test_udp.clone())
-                .map(|target| (target, probe_timeout(&leaf, group, self.table.test_timeout)))
+                .map(|target| (target, probe_timeout(&leaf, self.table.test_timeout)))
         });
         let tcp_resolver = resolver.clone();
         let tcp = self.probe_member(group, member, tcp_resolver);
@@ -4270,7 +4278,7 @@ impl PolicyEngine {
         }
 
         let test_url = probe_test_url(&leaf, &self.table.proxy_test_url);
-        let to = probe_timeout(&leaf, group, self.table.test_timeout);
+        let to = probe_timeout(&leaf, self.table.test_timeout);
         // Wall-clock budget covers dial + two HEAD rounds (Surge test-timeout).
         // Reported RTT is the second keep-alive HEAD when reuse works.
         let result = timeout(to, probe_policy(self, group, member, test_url, resolver)).await;
@@ -5101,9 +5109,10 @@ fn probe_test_url<'a>(leaf: &'a LeafPolicy, global: &'a str) -> &'a str {
     leaf.test_url.as_deref().unwrap_or(global)
 }
 
-fn probe_timeout(leaf: &LeafPolicy, group: &GroupDef, global: Duration) -> Duration {
-    // Priority: leaf `test-timeout` > group `timeout=` > global `test-timeout`.
-    leaf.test_timeout.or(group.timeout).unwrap_or(global)
+fn probe_timeout(leaf: &LeafPolicy, global: Duration) -> Duration {
+    // Group `timeout=` filters candidates by their measured score; it never
+    // changes the wall-clock budget of an individual probe.
+    leaf.test_timeout.unwrap_or(global)
 }
 
 fn fnv_hash(s: &str) -> u64 {
@@ -7500,14 +7509,13 @@ Leaf = http, 127.0.0.1, 8080, test-url=http://leaf.example.test/204, test-timeou
 G = url-test, Leaf, url=http://group.example.test/204, timeout=5
 "#,
         );
-        let group = engine.table().find_group("G").unwrap();
         let leaf = engine.table().find_leaf("Leaf").unwrap();
         assert_eq!(
             probe_test_url(leaf, &engine.table().proxy_test_url),
             "http://leaf.example.test/204"
         );
         assert_eq!(
-            probe_timeout(leaf, group, engine.table().test_timeout),
+            probe_timeout(leaf, engine.table().test_timeout),
             Duration::from_secs(45)
         );
     }
@@ -7525,20 +7533,19 @@ Leaf = http, 127.0.0.1, 8080
 G = url-test, Leaf, url=http://group.example.test/204, timeout=5
 "#,
         );
-        let group = engine.table().find_group("G").unwrap();
         let leaf = engine.table().find_leaf("Leaf").unwrap();
         assert_eq!(
             probe_test_url(leaf, &engine.table().proxy_test_url),
             "http://general.example.test/204"
         );
         assert_eq!(
-            probe_timeout(leaf, group, engine.table().test_timeout),
-            Duration::from_secs(5)
+            probe_timeout(leaf, engine.table().test_timeout),
+            Duration::from_secs(2)
         );
     }
 
     #[test]
-    fn probe_timeout_priority_is_leaf_then_group_then_global() {
+    fn probe_timeout_priority_is_leaf_then_global() {
         let engine = engine_from_profile(
             r#"
 [General]
@@ -7554,29 +7561,68 @@ WithTimeout = url-test, Leaf, LeafExplicit, timeout=7
         let global = engine.table().test_timeout;
         assert_eq!(global, Duration::from_secs(2));
 
-        let no_timeout = engine.table().find_group("NoTimeout").unwrap();
         let with_timeout = engine.table().find_group("WithTimeout").unwrap();
         let leaf = engine.table().find_leaf("Leaf").unwrap();
         let leaf_explicit = engine.table().find_leaf("LeafExplicit").unwrap();
 
-        // No group timeout= → global test-timeout.
-        assert_eq!(
-            probe_timeout(leaf, no_timeout, global),
-            Duration::from_secs(2)
-        );
-        // Explicit group timeout= beats global.
-        assert_eq!(
-            probe_timeout(leaf, with_timeout, global),
-            Duration::from_secs(7)
-        );
+        // Group timeout= filters candidates and does not change a probe's budget.
+        assert_eq!(probe_timeout(leaf, global), Duration::from_secs(2));
         // Leaf test-timeout beats group and global.
+        assert_eq!(probe_timeout(leaf_explicit, global), Duration::from_secs(9));
+        assert_eq!(with_timeout.timeout, Some(Duration::from_secs(7)));
+    }
+
+    #[tokio::test]
+    async fn group_timeout_filters_automatic_group_candidates_by_probe_score() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Fast = http, 127.0.0.1, 8001
+Slow = http, 127.0.0.1, 8002
+[Proxy Group]
+Auto = url-test, Slow, Fast, timeout=1
+Fallback = fallback, Slow, Fast, timeout=1
+Balance = load-balance, Slow, Fast, timeout=1
+"#,
+        );
+        for group in ["Auto", "Fallback", "Balance"] {
+            engine.mark_alive(group, "Slow", Some(1_000)).await;
+            engine.mark_alive(group, "Fast", Some(999)).await;
+        }
+
+        let auto = engine.table().find_group("Auto").unwrap();
         assert_eq!(
-            probe_timeout(leaf_explicit, with_timeout, global),
-            Duration::from_secs(9)
+            engine
+                .url_test_dial_order(auto)
+                .await
+                .first()
+                .map(String::as_str),
+            Some("Fast")
         );
         assert_eq!(
-            probe_timeout(leaf_explicit, no_timeout, global),
-            Duration::from_secs(9)
+            engine
+                .fallback_order(engine.table().find_group("Fallback").unwrap())
+                .await
+                .first()
+                .map(String::as_str),
+            Some("Fast")
+        );
+        assert_eq!(
+            engine
+                .alive_members(engine.table().find_group("Balance").unwrap())
+                .await,
+            vec!["Fast"]
+        );
+
+        engine.mark_alive("Auto", "Fast", Some(1_000)).await;
+        assert_eq!(
+            engine
+                .url_test_dial_order(auto)
+                .await
+                .first()
+                .map(String::as_str),
+            Some("Slow"),
+            "when no tested member qualifies, configured order remains the fallback"
         );
     }
 

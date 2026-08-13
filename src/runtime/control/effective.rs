@@ -111,7 +111,7 @@ pub struct EffectiveGroup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub underlying_proxy: Option<String>,
     pub interval_ms: u64,
-    pub timeout_ms: u64,
+    pub timeout_ms: Option<u64>,
     pub tolerance_ms: u64,
     pub evaluate_before_use: bool,
     pub persistent: bool,
@@ -543,7 +543,7 @@ fn effective_groups(
                 selected_member,
                 underlying_proxy: group.underlying.clone(),
                 interval_ms: duration_ms(group.interval),
-                timeout_ms: duration_ms(group.dial_timeout()),
+                timeout_ms: group.timeout.map(duration_ms),
                 tolerance_ms: group.tolerance_ms,
                 evaluate_before_use: group.evaluate_before_use,
                 persistent: group.persistent,

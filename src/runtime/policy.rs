@@ -82,8 +82,10 @@ pub struct GroupDef {
     /// Groups whose members are imported into this group.
     include_other_groups: Vec<String>,
     pub interval: Duration,
-    /// Explicit group `timeout=` (seconds). `None` falls through to global
-    /// `test-timeout` for probes; dial/smart still use [`Self::dial_timeout`].
+    /// Optional maximum accepted probe score for automatic groups.
+    ///
+    /// This is deliberately separate from the per-policy/global
+    /// `test-timeout` wall-clock budget.
     pub timeout: Option<Duration>,
     pub tolerance_ms: u64,
     pub evaluate_before_use: bool,
@@ -107,11 +109,6 @@ impl GroupDef {
             .iter()
             .find(|rule| rule.matcher.is_match(member))
             .map_or(1.0, |rule| rule.adjustment)
-    }
-
-    /// Dial / smart connector budget when `timeout=` is unset (Surge-like 5s).
-    pub fn dial_timeout(&self) -> Duration {
-        self.timeout.unwrap_or(Duration::from_secs(5))
     }
 }
 
