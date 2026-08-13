@@ -79,6 +79,7 @@ impl SpikeProcess {
                 "run",
                 "--file",
                 profile.to_str().unwrap(),
+                "--no-profile-watch",
                 "--listen",
                 "127.0.0.1",
                 "--http-port",
@@ -121,6 +122,7 @@ impl SpikeProcess {
                 "run",
                 "--file",
                 profile.to_str().unwrap(),
+                "--no-profile-watch",
                 "--listen",
                 "127.0.0.1",
                 "--http-port",
@@ -711,6 +713,296 @@ async fn trust_tunnel_http3_datagram_underlying_interoperates() {
     network.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn trust_tunnel_h2_endurance() {
+    let network = DockerNetwork::start("trust-tunnel-h2-endurance", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = |name: &str| root.join("testdata/interop").join(name);
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "trust-tunnel-h2-endurance-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            fixture("nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let proxy = DockerService::start(
+        DockerServiceSpec::new(
+            "trust-tunnel-h2-endurance-server",
+            interop::reference_image("mihomo").unwrap(),
+        )
+        .network(&network)
+        .network_alias(TRUST_TUNNEL_HOST)
+        .publish(PublishedPort::tcp(TRUST_TUNNEL_PORT))
+        .mount_read_only(
+            fixture("mihomo-trust-tunnel.yaml"),
+            "/root/.config/mihomo/config.yaml",
+        )
+        .mount_read_only(
+            fixture("trojan-server.crt"),
+            "/root/.config/mihomo/server.crt",
+        )
+        .mount_read_only(
+            fixture("trojan-server.key"),
+            "/root/.config/mihomo/server.key",
+        )
+        .command(["-f", "/root/.config/mihomo/config.yaml"]),
+    )
+    .unwrap();
+    proxy
+        .wait_for_tcp(TRUST_TUNNEL_PORT, Duration::from_secs(30))
+        .unwrap();
+    let restart_relay = DockerService::start(
+        DockerServiceSpec::new(
+            "trust-tunnel-h2-endurance-restart-relay",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(RESTART_RELAY_PORT))
+        .command(["-L", "tcp://:8081/trust-tunnel.test:8443"]),
+    )
+    .unwrap();
+    restart_relay
+        .wait_for_tcp(RESTART_RELAY_PORT, Duration::from_secs(20))
+        .unwrap();
+    let underlying = DockerService::start(
+        DockerServiceSpec::new(
+            "trust-tunnel-h2-endurance-underlying",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(8080))
+        .command(["-L", "http://:8080"]),
+    )
+    .unwrap();
+    underlying
+        .wait_for_tcp(8080, Duration::from_secs(20))
+        .unwrap();
+
+    let server_port = restart_relay
+        .host_port(PublishedPort::tcp(RESTART_RELAY_PORT))
+        .unwrap();
+    let process = SpikeProcess::start(server_port, PASSWORD).await;
+    let chained =
+        SpikeProcess::start_chained(underlying.host_port(PublishedPort::tcp(8080)).unwrap()).await;
+    let mut live = open_connect(process.http_port).await;
+    let head = read_http_head(&mut live).await;
+    assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
+    assert_origin_keepalive_round_trip(&mut live, "h2 endurance live before workload").await;
+
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let wrong_auth = SpikeProcess::start(server_port, "wrong-password").await;
+    assert_connect_failure(wrong_auth.http_port, "h2 endurance wrong credentials").await;
+    drop(wrong_auth);
+    let mut restarts = 0usize;
+    for iteration in 0..iterations {
+        let mut tasks = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let spike_port = if operation % 2 == 0 {
+                process.http_port
+            } else {
+                chained.http_port
+            };
+            tasks.spawn(async move {
+                let case = format!("Trust Tunnel h2 endurance {iteration}/{operation}");
+                let mut tunnel = open_connect(spike_port).await;
+                let head = read_http_head(&mut tunnel).await;
+                assert!(
+                    head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+                    "{case}: {}",
+                    String::from_utf8_lossy(&head)
+                );
+                assert_origin_round_trip(&mut tunnel, &case).await;
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+
+        assert_origin_keepalive_round_trip(
+            &mut live,
+            &format!("h2 endurance live after batch {iteration}"),
+        )
+        .await;
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            drop(live);
+            restart_service(&proxy);
+            wait_for_service_log(
+                &proxy,
+                "TrustTunnel[trust-tunnel] proxy listening at: [::]:8443",
+                restarts + 2,
+                Duration::from_secs(30),
+            );
+            let mut recovered = open_connect(process.http_port).await;
+            let head = read_http_head(&mut recovered).await;
+            assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
+            assert_origin_round_trip(&mut recovered, "h2 endurance restart recovery").await;
+            live = open_connect(process.http_port).await;
+            let head = read_http_head(&mut live).await;
+            assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
+            assert_origin_keepalive_round_trip(&mut live, "h2 endurance replacement live tunnel")
+                .await;
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+    assert_origin_round_trip(&mut live, "h2 endurance live after workload").await;
+
+    drop(live);
+    drop(process);
+    drop(chained);
+    let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
+    assert!(
+        proxy_log.contains("metacubex/mihomo:v1.19.29@sha256:")
+            && proxy_log.contains("authorization failed"),
+        "{proxy_log}"
+    );
+    let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
+    assert!(
+        underlying_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{underlying_log}"
+    );
+    let restart_relay_log = std::fs::read_to_string(restart_relay.stop().unwrap()).unwrap();
+    assert!(
+        restart_relay_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{restart_relay_log}"
+    );
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(
+        origin_log.matches("GET / HTTP/1.1").count() >= 2 + iterations * concurrency + restarts,
+        "{origin_log}"
+    );
+    network.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker and the pinned official TrustTunnel endpoint; run only through the opt-in endurance runner"]
+async fn trust_tunnel_h3_endurance() {
+    let binary = std::env::var_os("SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT")
+        .map(PathBuf::from)
+        .expect("SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT must point to endpoint v1.0.33");
+    let network = DockerNetwork::start("trust-tunnel-h3-endurance", false).unwrap();
+    let endpoint = ContainerEndpoint::start(&binary, &network).await;
+    let echo = start_container_echo(&network);
+    let relay = start_ss_datagram_relay(&network);
+    let relay_port = relay.host_port(PublishedPort::udp(SS_RELAY_PORT)).unwrap();
+    let process =
+        SpikeProcess::start_chained_h3(TRUST_TUNNEL_HOST, TRUST_TUNNEL_PORT, relay_port).await;
+
+    let mut live = open_target_connect_to(process.http_port, CONTAINER_ECHO_NAME, 7).await;
+    let head = read_http_head(&mut live).await;
+    assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
+    assert_echo_round_trip(&mut live, b"h3-live-before", "h3 live before workload").await;
+
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let wrong_auth = SpikeProcess::start_h3_configured(
+        TRUST_TUNNEL_HOST,
+        TRUST_TUNNEL_PORT,
+        "wrong-password",
+        true,
+        Some(relay_port),
+    )
+    .await;
+    assert_target_connect_failure_to(
+        wrong_auth.http_port,
+        CONTAINER_ECHO_NAME,
+        7,
+        "h3 endurance wrong credentials",
+    )
+    .await;
+    drop(wrong_auth);
+    let mut restarts = 0usize;
+    for iteration in 0..iterations {
+        let mut tasks = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let http_port = process.http_port;
+            tasks.spawn(async move {
+                assert_h3_large_echo_round_trip(
+                    http_port,
+                    CONTAINER_ECHO_NAME,
+                    7,
+                    iteration * concurrency + operation,
+                )
+                .await;
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+
+        assert_echo_round_trip(
+            &mut live,
+            format!("h3-live-after-batch-{iteration}").as_bytes(),
+            "h3 live after batch",
+        )
+        .await;
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            drop(live);
+            endpoint.restart();
+            assert_h3_large_echo_round_trip(
+                process.http_port,
+                CONTAINER_ECHO_NAME,
+                7,
+                iterations * concurrency + restarts,
+            )
+            .await;
+            live = open_target_connect_to(process.http_port, CONTAINER_ECHO_NAME, 7).await;
+            let head = read_http_head(&mut live).await;
+            assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
+            assert_echo_round_trip(
+                &mut live,
+                b"h3-replacement-live",
+                "h3 replacement live tunnel",
+            )
+            .await;
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+    assert_echo_round_trip(&mut live, b"h3-live-after", "h3 live after workload").await;
+
+    drop(live);
+    drop(process);
+    let endpoint_log = endpoint.stop();
+    let expected_tunnels = 1 + iterations * concurrency + restarts;
+    assert!(
+        endpoint_log.matches("Successfully connected").count() >= expected_tunnels,
+        "H3 endurance workload was incomplete: {endpoint_log}"
+    );
+    assert!(
+        endpoint_log.contains("Authentication error")
+            && endpoint_log
+                .matches("Listening to UDP 0.0.0.0:8443")
+                .count()
+                > restarts,
+        "{endpoint_log}"
+    );
+    let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
+    assert!(
+        relay_log.contains("shadowsocks/shadowsocks-libev:v3.3.5@sha256:")
+            && relay_log.contains("[udp] server receive a packet"),
+        "{relay_log}"
+    );
+    let echo_log = std::fs::read_to_string(echo.stop().unwrap()).unwrap();
+    assert!(
+        echo_log.contains("library/nginx:1.27.5-alpine@sha256:"),
+        "{echo_log}"
+    );
+    network.stop().unwrap();
+}
+
 fn restart_service(service: &DockerService) {
     let output = Command::new("docker")
         .args(["restart", service.container_id()])
@@ -1065,6 +1357,16 @@ async fn assert_h3_large_echo_round_trip(
         .unwrap_or_else(|_| panic!("chained H3 tunnel {index}: large echo timed out"))
         .unwrap();
     assert_eq!(echoed, payload, "chained H3 tunnel {index}");
+}
+
+async fn assert_echo_round_trip(stream: &mut TcpStream, payload: &[u8], case: &str) {
+    stream.write_all(payload).await.unwrap();
+    let mut echoed = vec![0_u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut echoed))
+        .await
+        .unwrap_or_else(|_| panic!("{case}: echo timed out"))
+        .unwrap();
+    assert_eq!(echoed, payload, "{case}");
 }
 
 async fn open_target_connect(spike_port: u16, target_port: u16) -> TcpStream {

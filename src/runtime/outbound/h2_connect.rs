@@ -26,6 +26,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::debug;
 
 const DEFAULT_MAX_STREAMS: usize = 3;
+const MAX_POOL_KEYS: usize = 128;
+const MAX_SESSIONS_PER_KEY: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct H2ConnectConfig {
@@ -314,7 +316,17 @@ async fn get_or_create_session(
         .context("reserve new h2 session capacity")?;
     {
         let mut map = pool().lock().unwrap();
-        map.entry(key).or_default().push_back(PoolEntry {
+        if !map.contains_key(&key)
+            && map.len() >= MAX_POOL_KEYS
+            && let Some(evicted) = map.keys().next().cloned()
+        {
+            map.remove(&evicted);
+        }
+        let queue = map.entry(key).or_default();
+        while queue.len() >= MAX_SESSIONS_PER_KEY {
+            queue.pop_front();
+        }
+        queue.push_back(PoolEntry {
             session: session.clone(),
         });
     }
@@ -876,6 +888,52 @@ mod tests {
         drop(writer);
         assert_eq!(reader.recv_datagram().await.unwrap(), b"dns-query");
         stop_server.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn goaway_marks_session_unavailable_for_reuse() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await.unwrap();
+            connection.graceful_shutdown();
+            let _ = connection.accept().await;
+        });
+        let config = H2ConnectConfig {
+            server: "proxy.example.test".into(),
+            port: 443,
+            username: None,
+            password: None,
+            sni: None,
+            skip_cert_verify: false,
+            server_cert_fingerprint_sha256: None,
+            alpn: vec!["h2".into()],
+            client_identity: None,
+            server_cert_verify_name: None,
+            headers: None,
+            max_streams: 3,
+            trust_tunnel: false,
+        };
+        let session = H2Session::from_h2_io(&config, client_io).await.unwrap();
+        let reservation = session.try_reserve(3).unwrap();
+        let error = match session
+            .open_tunnel("target.example.test", 443, reservation)
+            .await
+        {
+            Ok(_) => panic!("h2 stream unexpectedly opened after GOAWAY"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("h2") || error.to_string().contains("connection"),
+            "{error:#}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while session.alive() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("h2 client driver did not observe GOAWAY");
         server.await.unwrap();
     }
 }
