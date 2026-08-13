@@ -4924,7 +4924,7 @@ fn system_resolver_message_blocking(query: &[u8]) -> Result<Vec<u8>> {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[link(name = "resolv")]
 unsafe extern "C" {
-    #[link_name = "__res_query"]
+    #[link_name = "res_query"]
     fn platform_res_query(
         name: *const std::ffi::c_char,
         class: std::ffi::c_int,
