@@ -163,7 +163,7 @@
       ],
       "selected_member": "Direct",
       "interval_ms": 600000,
-      "timeout_ms": 5000,
+      "timeout_ms": null,
       "tolerance_ms": 100,
       "evaluate_before_use": false,
       "persistent": false
