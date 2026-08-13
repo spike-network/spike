@@ -1096,12 +1096,6 @@ async fn run_linux_driver(
                     Some(DriverCommand::Shutdown) | None => break,
                 }
             }
-            packet = udp_outbound.recv(), if udp_priority && udp_outbound_open && pending_udp_outbound.is_none() => {
-                match packet {
-                    Some(packet) => pending_udp_outbound = Some(packet),
-                    None => udp_outbound_open = false,
-                }
-            }
             readiness = device.writable(), if outbound.is_some() => {
                 let packet = outbound.expect("writable branch requires an outbound packet");
                 let mut readiness = readiness.context("wait to write Linux TUN packet")?;
@@ -1126,8 +1120,9 @@ async fn run_linux_driver(
                     Err(_) => {}
                 }
             }
-            packet = udp_outbound.recv(), if !udp_priority && udp_outbound_open && can_enqueue_udp_reply && pending_udp_outbound.is_none() => {
+            packet = udp_outbound.recv(), if udp_outbound_open && pending_udp_outbound.is_none() && (udp_priority || can_enqueue_udp_reply) => {
                 match packet {
+                    Some(packet) if udp_priority => pending_udp_outbound = Some(packet),
                     Some(packet) => shared.lock()?.device.tx.push_back(packet),
                     None => udp_outbound_open = false,
                 }
