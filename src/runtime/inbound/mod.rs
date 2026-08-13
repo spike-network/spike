@@ -95,16 +95,6 @@ pub(crate) async fn resolve_policy_meta_with_process(
     if let Some(detail) = router.match_pre_matching(&meta, Some(geoip)) {
         return resolved_policy_from_detail(detail, dns, true, proxy_target, process);
     }
-    if let Some(p) = general.pre_rule_policy(&meta.host) {
-        return ResolvedPolicy {
-            policy: p.to_string(),
-            rule: "PRE-RULE".into(),
-            pre_matching_reject: false,
-            resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
-            proxy_target,
-            process,
-        };
-    }
     let detail = router.match_meta_async(meta, Some(dns), Some(geoip)).await;
     resolved_policy_from_detail(detail, dns, false, proxy_target, process)
 }

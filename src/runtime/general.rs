@@ -836,22 +836,6 @@ impl GeneralSettings {
         crate::profile::is_builtin_reject_policy(name)
     }
 
-    /// Pre-rule policy override. Returns `Some("DIRECT")` when the host is in
-    /// `skip-proxy` or is a simple hostname with that option enabled.
-    pub fn pre_rule_policy(&self, host: &str) -> Option<&'static str> {
-        if self.matches_skip_proxy(host) {
-            return Some("DIRECT");
-        }
-        if self.exclude_simple_hostnames && is_simple_hostname(host) {
-            return Some("DIRECT");
-        }
-        None
-    }
-
-    pub fn matches_skip_proxy(&self, host: &str) -> bool {
-        self.skip_proxy.iter().any(|p| p.matches(host))
-    }
-
     /// Whether an explicit proxy client is allowed under its LAN restriction.
     pub fn allow_client(&self, peer: std::net::SocketAddr) -> bool {
         if !self.proxy_restricted_to_lan {
@@ -911,19 +895,6 @@ fn is_lan_or_loopback_v4(v4: Ipv4Addr) -> bool {
         || (v4.octets()[0] == 169 && v4.octets()[1] == 254)
         // CGNAT 100.64.0.0/10
         || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
-}
-
-/// True for single-label names like `router` / `nas` (no dots, not an IP).
-fn is_simple_hostname(host: &str) -> bool {
-    let h = host.trim().trim_end_matches('.');
-    if h.is_empty() || h.contains('.') || h.contains(':') {
-        return false;
-    }
-    // IPs never count as simple hostnames
-    if h.parse::<IpAddr>().is_ok() {
-        return false;
-    }
-    true
 }
 
 fn parse_skip_proxy_list(v: &str) -> Vec<SkipPattern> {
@@ -1273,7 +1244,7 @@ mod tests {
     }
 
     #[test]
-    fn skip_proxy_match() {
+    fn skip_proxy_is_parsed_for_system_integration_only() {
         let p = parse_str(
             "[General]\nskip-proxy = 127.0.0.1, 192.168.0.0/16, localhost, *.local, *.cn\n[Rule]\nFINAL,REJECT\n",
             &ParseOptions {
@@ -1283,12 +1254,13 @@ mod tests {
         )
         .unwrap();
         let g = GeneralSettings::from_profile(&p);
-        assert_eq!(g.pre_rule_policy("127.0.0.1"), Some("DIRECT"));
-        assert_eq!(g.pre_rule_policy("192.168.1.20"), Some("DIRECT"));
-        assert_eq!(g.pre_rule_policy("localhost"), Some("DIRECT"));
-        assert_eq!(g.pre_rule_policy("printer.local"), Some("DIRECT"));
-        assert_eq!(g.pre_rule_policy("www.baidu.cn"), Some("DIRECT"));
-        assert_eq!(g.pre_rule_policy("example.com"), None);
+        assert_eq!(g.skip_proxy.len(), 5);
+        assert!(g.skip_proxy[0].matches("127.0.0.1"));
+        assert!(g.skip_proxy[1].matches("192.168.1.20"));
+        assert!(g.skip_proxy[2].matches("localhost"));
+        assert!(g.skip_proxy[3].matches("printer.local"));
+        assert!(g.skip_proxy[4].matches("www.baidu.cn"));
+        assert!(!g.skip_proxy.iter().any(|item| item.matches("example.com")));
     }
 
     #[test]
@@ -1303,10 +1275,6 @@ mod tests {
         .unwrap();
         let g = GeneralSettings::from_profile(&p);
         assert!(g.exclude_simple_hostnames);
-        assert_eq!(g.pre_rule_policy("router"), Some("DIRECT"));
-        assert_eq!(g.pre_rule_policy("nas"), Some("DIRECT"));
-        assert_eq!(g.pre_rule_policy("example.com"), None);
-        assert_eq!(g.pre_rule_policy("127.0.0.1"), None);
     }
 
     #[test]

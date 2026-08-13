@@ -2512,6 +2512,43 @@ mod tests {
         assert_eq!(route.rule, "DOMAIN#0");
     }
 
+    #[tokio::test]
+    async fn system_proxy_bypass_options_do_not_override_ordered_rules() {
+        let profile = parse_str(
+            "[General]\nskip-proxy = *.example.test\nexclude-simple-hostnames = true\n[Rule]\nFINAL,REJECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let router = Router::from_profile(&profile, PathBuf::from("."));
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let general = crate::runtime::general::GeneralSettings::from_profile(&profile);
+
+        for host in ["service.example.test", "router"] {
+            let route = crate::runtime::inbound::resolve_policy_meta(
+                &general,
+                &router,
+                &resolver,
+                &GeoDb::empty(),
+                RequestMeta {
+                    host: host.into(),
+                    port: 443,
+                    protocol: Some("TCP".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(route.policy, "REJECT", "{host}");
+            assert_eq!(route.rule, "FINAL#0", "{host}");
+        }
+    }
+
     #[test]
     fn domain_suffix_and_final() {
         let r = router(
