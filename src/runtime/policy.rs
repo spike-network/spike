@@ -23,6 +23,30 @@ use std::time::Duration;
 const POLICY_PATH_LOAD_CONCURRENCY: usize = 8;
 pub const SMART_PROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+#[cfg(test)]
+pub(crate) fn test_ca_pkcs12(password: &str) -> (String, Vec<u8>) {
+    let mut params = rcgen::CertificateParams::new(vec!["Spike Test CA".into()]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let key = rcgen::KeyPair::generate().unwrap();
+    let ca = rcgen::CertifiedIssuer::self_signed(params, key).unwrap();
+    let private_key = p12_keystore::PrivateKey::from_der(&ca.key().serialize_der()).unwrap();
+    let certificate = p12_keystore::Certificate::from_der(ca.der()).unwrap();
+    let chain = p12_keystore::PrivateKeyChain::new("control-ca", private_key, [certificate]);
+    let mut store = p12_keystore::KeyStore::new();
+    store.add_entry(
+        "control-ca",
+        p12_keystore::KeyStoreEntry::PrivateKeyChain(chain),
+    );
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(store.writer(password).write().unwrap());
+    (encoded, ca.der().to_vec())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupKind {
     Select,

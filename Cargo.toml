@@ -119,6 +119,12 @@ ctr = "0.10"
 salsa20 = "0.11"
 rc4 = "0.2"
 cipher = "0.5"
+rcgen = { version = "0.14", default-features = false, features = [
+  "crypto",
+  "pem",
+  "ring",
+  "x509-parser",
+] }
 crc32fast = "1"
 hmac = "0.13"
 blake2 = "0.10"
@@ -161,11 +167,6 @@ brotli = "8"
 brotli-decompressor = "5"
 criterion = "0.8"
 pretty_assertions = "1"
-rcgen = { version = "0.14", default-features = false, features = [
-  "crypto",
-  "pem",
-  "ring",
-] }
 
 [patch.crates-io]
 # h3 0.0.8 incorrectly emits :scheme and :path for ordinary CONNECT. Pin the

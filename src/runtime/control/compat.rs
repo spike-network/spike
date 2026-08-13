@@ -156,7 +156,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("proxy-test-udp", CapabilityStatus::Active),
     registered("external-controller-access", CapabilityStatus::Active),
     registered("http-api", CapabilityStatus::Active),
-    registered("http-api-tls", CapabilityStatus::ParseOnly),
+    registered("http-api-tls", CapabilityStatus::Active),
     registered("http-api-web-dashboard", CapabilityStatus::Active),
     registered("show-error-page", CapabilityStatus::Active),
     registered("show-error-page-for-reject", CapabilityStatus::Active),
@@ -1049,6 +1049,10 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "serves bounded UDP/TCP DNS and intercepts matching IPv4/IPv6 TUN and TPROXY destinations",
         ),
+        "http-api-tls" => classified(
+            CapabilityStatus::Active,
+            "serves the TCP control API over TLS with an address certificate signed by the configured [MITM] CA",
+        ),
         "gateway-restricted-to-lan" => classified(
             CapabilityStatus::Active,
             "defaults transparent gateway interfaces to LAN source CIDRs; explicit proxy listeners use proxy-restricted-to-lan instead",
@@ -1084,7 +1088,6 @@ fn general_key_classification(name: &str) -> Classification {
             "forwards IPv4 and IPv6 echo requests captured by Linux TUN through family-specific direct ping sockets; ICMP does not traverse proxy policies",
         ),
         "replica"
-        | "http-api-tls"
         | "bypass-system"
         | "proxy-settings-interface"
         | "show-primary-interface-changed-notification"

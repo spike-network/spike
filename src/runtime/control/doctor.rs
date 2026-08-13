@@ -1143,18 +1143,31 @@ fn check_api(profile: &Profile, plan: &ListenPlan, checks: &mut Vec<DoctorCheck>
             ]),
         );
     } else if profile_general_key_is_truthy(profile, "http-api-tls") {
-        checks.push(
-            DoctorCheck::new(
-                "api.security",
-                "api",
-                DoctorStatus::Warning,
-                "http-api-tls is parse-only; the control API remains cleartext HTTP",
-            )
-            .details([format!("bind={address}")])
-            .remediation([
-                "bind the API to 127.0.0.1 and put an authenticated TLS reverse proxy in front of it".into(),
-            ]),
-        );
+        match crate::runtime::control::tls::control_tls_config(profile, address) {
+            Ok(Some(_)) => checks.push(
+                DoctorCheck::new(
+                    "api.security",
+                    "api",
+                    DoctorStatus::Pass,
+                    "control API TLS is enabled",
+                )
+                .details([format!("bind={address}")])
+                .details(["certificate_source=mitm_ca".into()]),
+            ),
+            Ok(None) => unreachable!("truthy http-api-tls did not enable TLS"),
+            Err(error) => checks.push(
+                DoctorCheck::new(
+                    "api.security",
+                    "api",
+                    DoctorStatus::Fail,
+                    "control API TLS identity is invalid",
+                )
+                .details([format!("bind={address}"), format!("error={error}")])
+                .remediation([
+                    "configure a valid password-protected PKCS#12 CA with [MITM] ca-p12/ca-passphrase or ca-keystore-name".into(),
+                ]),
+            ),
+        }
     } else if address.ip().is_loopback() {
         checks.push(DoctorCheck::new(
             "api.security",

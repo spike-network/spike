@@ -7,6 +7,7 @@ pub(crate) mod effective;
 pub(crate) mod events;
 pub(crate) mod readiness;
 pub(crate) mod socket;
+pub(crate) mod tls;
 
 use crate::profile::ParseOptions;
 use crate::runtime::capture::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
@@ -83,6 +84,7 @@ pub struct RuntimeSnapshot {
     /// Optional Telegram MTProxy inbound (`[MTProto]`).
     pub mtproto: Option<Arc<crate::runtime::inbound::mtproto::MtprotoRuntime>>,
     pub(crate) port_forwarding: Arc<[crate::profile::PortForwardingConfig]>,
+    pub(crate) control_tls: Option<Arc<rustls::ServerConfig>>,
     pub(crate) selection_warnings: Vec<SelectionWarning>,
     pub(crate) provider_refresh: ProviderRefreshPlan,
 }
@@ -109,6 +111,7 @@ struct StartupSettings {
     port_forwarding: Vec<crate::profile::PortForwardingConfig>,
     control_tcp: Option<String>,
     control_auth: Option<blake3::Hash>,
+    control_tls: Option<blake3::Hash>,
     control_dashboard: bool,
     wifi_http_auth: Option<blake3::Hash>,
 }
@@ -143,6 +146,11 @@ impl StartupSettings {
                 None => None,
             };
         let port_forwarding = crate::profile::parse_port_forwarding(profile)?;
+        let control_tls = plan
+            .api_addr()
+            .filter(|_| plan.api_tls)
+            .map(|address| crate::runtime::control::tls::control_tls_fingerprint(profile, address))
+            .transpose()?;
         Ok(Self {
             data_listeners,
             mtproto_listener,
@@ -152,6 +160,7 @@ impl StartupSettings {
                 .api_password
                 .as_deref()
                 .map(|password| blake3::hash(password.as_bytes())),
+            control_tls,
             control_dashboard: plan.api_web_dashboard,
             wifi_http_auth: plan.wifi_http_auth.as_ref().map(|(username, password)| {
                 let mut hasher = blake3::Hasher::new();
@@ -1317,6 +1326,19 @@ fn reload_changes(
     );
     push_startup_change(
         &mut restart_required,
+        "control.tls",
+        &config.startup.control_tls,
+        &candidate_startup.control_tls,
+        |value| {
+            if value.is_some() {
+                "enabled".into()
+            } else {
+                "disabled".into()
+            }
+        },
+    );
+    push_startup_change(
+        &mut restart_required,
         "control.dashboard",
         &config.startup.control_dashboard,
         &candidate_startup.control_dashboard,
@@ -1814,6 +1836,32 @@ async fn load_snapshot_at_revision(
             .validate(&profile, general.proxy_restricted_to_lan)
             .context("validate listener security")?;
     }
+    if let Some(candidate) = options.candidate_listener_security {
+        let candidate = candidate.plan(&profile);
+        if candidate.api_tls
+            && let Some(address) = candidate.api_addr()
+        {
+            crate::runtime::control::tls::control_tls_config(&profile, address)
+                .context("validate candidate control API TLS")?;
+        }
+    }
+    let control_tls = match options.remote_policy {
+        Some(snapshot) => snapshot.control_tls.clone(),
+        None => {
+            let plan = options
+                .listener_security
+                .context("initial snapshot is missing listener security")?
+                .plan(&profile);
+            match (plan.api_tls, plan.api_addr()) {
+                (true, Some(address)) => {
+                    crate::runtime::control::tls::control_tls_config(&profile, address)
+                        .context("configure control API TLS")?
+                }
+                (true, None) => None,
+                (false, _) => None,
+            }
+        }
+    };
 
     let gateway = options
         .gateway_config
@@ -1996,6 +2044,7 @@ async fn load_snapshot_at_revision(
         hijack,
         mtproto,
         port_forwarding,
+        control_tls,
         selection_warnings,
         provider_refresh,
     }))
@@ -2108,6 +2157,7 @@ pub async fn serve_control_api(
     password: Option<String>,
     web_dashboard: bool,
     connection_permits: Arc<Semaphore>,
+    tls: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<()> {
     use tokio::net::TcpListener;
 
@@ -2122,13 +2172,33 @@ pub async fn serve_control_api(
     info!(
         %addr,
         auth = state.password.is_some(),
+        tls = tls.is_some(),
         web_dashboard,
         max_connections,
         "spike control API listening"
     );
     loop {
         let (socket, _) = listener.accept().await?;
-        serve_control_connection(socket, &app, &connection_permits).await;
+        if let Some(tls) = tls.as_ref() {
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(tls));
+            let app = app.clone();
+            let permits = Arc::clone(&connection_permits);
+            tokio::spawn(async move {
+                let permit = match permits.try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                };
+                match tokio::time::timeout(CONTROL_READ_TIMEOUT, acceptor.accept(socket)).await {
+                    Ok(Ok(socket)) => {
+                        serve_control_connection_with_permit(socket, &app, permit).await
+                    }
+                    Ok(Err(error)) => tracing::debug!(%error, "control API TLS handshake failed"),
+                    Err(_) => tracing::debug!("control API TLS handshake timed out"),
+                }
+            });
+        } else {
+            serve_control_connection(socket, &app, &connection_permits).await;
+        }
     }
 }
 
@@ -2181,6 +2251,16 @@ async fn serve_control_connection<Socket>(
             return;
         }
     };
+    serve_control_connection_with_permit(socket, app, permit).await;
+}
+
+async fn serve_control_connection_with_permit<Socket>(
+    socket: Socket,
+    app: &AxumRouter,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) where
+    Socket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let service = app
         .clone()
         .map_request(|request: hyper::Request<hyper::body::Incoming>| request.map(Body::new));

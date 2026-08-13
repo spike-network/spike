@@ -415,6 +415,8 @@ pub struct GeneralSettings {
     /// Prefer `http-api` when both are set.
     pub http_api: Option<ControllerAccess>,
     pub external_controller: Option<ControllerAccess>,
+    /// Serve the TCP control API over TLS using the configured MITM CA.
+    pub http_api_tls: bool,
     /// Serve a minimal HTML dashboard at `GET /` on the control API.
     pub http_api_web_dashboard: bool,
     /// When true, only accept clients from loopback / private LAN ranges.
@@ -493,6 +495,7 @@ impl Default for GeneralSettings {
             exclude_simple_hostnames: false,
             http_api: None,
             external_controller: None,
+            http_api_tls: false,
             http_api_web_dashboard: false,
             proxy_restricted_to_lan: false,
             gateway_restricted_to_lan: true,
@@ -584,6 +587,11 @@ impl GeneralSettings {
                 }
                 "external-controller-access" => {
                     s.external_controller = ControllerAccess::parse(v);
+                }
+                "http-api-tls" => {
+                    if let Some(enabled) = parse_bool(v) {
+                        s.http_api_tls = enabled;
+                    }
                 }
                 "http-api-web-dashboard" => {
                     if let Some(b) = parse_bool(v) {
@@ -783,8 +791,7 @@ impl GeneralSettings {
                 | "hide-vpn-icon"
                 | "debug-cpu-usage"
                 | "debug-memory-usage"
-                | "ipv6-vif"
-                | "http-api-tls" => {
+                | "ipv6-vif" => {
                     s.platform_noop_keys.push(key.to_ascii_lowercase());
                 }
                 _ => {}

@@ -18,6 +18,8 @@ pub struct ListenPlan {
     pub api_port: Option<u16>,
     /// Optional API password from `http-api` / `external-controller-access`.
     pub api_password: Option<String>,
+    /// Whether the TCP control API performs a TLS handshake.
+    pub api_tls: bool,
     /// From `http-api-web-dashboard`.
     pub api_web_dashboard: bool,
     /// Extra HTTP bind for `allow-wifi-access` (always `0.0.0.0`).
@@ -275,6 +277,7 @@ impl ListenPlan {
             api_host,
             api_port,
             api_password,
+            api_tls: general.http_api_tls,
             api_web_dashboard: general.http_api_web_dashboard,
             wifi_http_port,
             wifi_socks_port,

@@ -100,7 +100,7 @@ impl fmt::Debug for ControlAuth {
     }
 }
 
-/// One active data-plane listener exposed by `/status`.
+/// One active listener exposed by `/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlListener {
     /// Listener kind (`mixed`, `http`, `socks`, `wifi-http`, `wifi-socks`,

@@ -278,7 +278,12 @@ fn effective_listeners(
         .collect();
     if let Some(port) = plan.api_port {
         listeners.push(EffectiveListener {
-            kind: "control-api".into(),
+            kind: if plan.api_tls {
+                "control-api-tls"
+            } else {
+                "control-api"
+            }
+            .into(),
             address: format_host_port(&plan.api_host, port),
             authentication: if plan.api_password.is_some() {
                 "password"

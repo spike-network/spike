@@ -517,14 +517,21 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     ));
     if plan.api_port.is_some() {
         let addr = plan.api_addr().context("api listen addr")?;
+        let tls = state.load().control_tls.clone();
         let plane_api = Arc::clone(&plane);
         let password = plan.api_password.clone();
         let dashboard = plan.api_web_dashboard;
         let connection_permits = Arc::clone(&control_permits);
         control_tasks.spawn(async move {
-            if let Err(e) =
-                control::serve_control_api(plane_api, addr, password, dashboard, connection_permits)
-                    .await
+            if let Err(e) = control::serve_control_api(
+                plane_api,
+                addr,
+                password,
+                dashboard,
+                connection_permits,
+                tls,
+            )
+            .await
             {
                 error!(error = %e, "control API exited");
             }
