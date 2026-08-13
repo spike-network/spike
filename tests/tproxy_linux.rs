@@ -4,7 +4,9 @@
 
 use serde_json::Value;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{
+    Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket,
+};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -20,6 +22,8 @@ const SOCKS_TCP_PORT: u16 = 18_180;
 const SOCKS_UDP_PORT: u16 = 18_181;
 const TARGET_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 77);
 const TARGET_NETWORK: &str = "198.51.100.0/24";
+const TARGET_ADDRESS_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x198, 0, 0, 0, 0, 0x77);
+const TARGET_NETWORK_V6: &str = "2001:db8:198::/64";
 const TARGET_TCP_PORT: u16 = 19_080;
 const TARGET_UDP_PORT: u16 = 19_081;
 
@@ -52,7 +56,7 @@ impl TempRoot {
                 "[General]\n\
                  loglevel = info\n\
                  mixed-port = 0\n\
-                 ipv6-vif = off\n\
+                 ipv6-vif = always\n\
                  {excluded}\
                  [Proxy]\n\
                  Peer = socks5, {peer}, {SOCKS_TCP_PORT}, udp-relay=true\n\
@@ -100,6 +104,10 @@ impl SyntheticRoute {
             "ip",
             &["-4", "route", "add", TARGET_NETWORK, "dev", &interface],
         );
+        command_ok(
+            "ip",
+            &["-6", "route", "add", TARGET_NETWORK_V6, "dev", &interface],
+        );
         Self { interface }
     }
 }
@@ -109,6 +117,17 @@ impl Drop for SyntheticRoute {
         let _ = command(
             "ip",
             &["-4", "route", "del", TARGET_NETWORK, "dev", &self.interface],
+        );
+        let _ = command(
+            "ip",
+            &[
+                "-6",
+                "route",
+                "del",
+                TARGET_NETWORK_V6,
+                "dev",
+                &self.interface,
+            ],
         );
     }
 }
@@ -235,6 +254,7 @@ impl Drop for RuntimeChild {
 
 #[derive(Debug, Clone)]
 struct KernelPlan {
+    family: String,
     table: String,
     comment: String,
     script: String,
@@ -264,6 +284,7 @@ impl KernelPlan {
         assert_eq!(report["ok"], true, "invalid TPROXY report: {report}");
         let plan = &report["plan"];
         Self {
+            family: plan["nftables"]["family"].as_str().unwrap().into(),
             table: plan["nftables"]["table"].as_str().unwrap().into(),
             comment: plan["nftables"]["comment"].as_str().unwrap().into(),
             script: plan["nftables"]["script"].as_str().unwrap().into(),
@@ -281,14 +302,30 @@ impl KernelPlan {
     fn assert_present(&self) {
         let table = self.table_text().expect("owned nftables table is absent");
         assert!(table.contains(&format!("comment \"{}\"", self.comment)));
-        assert!(self.rule_present(), "owned TPROXY rule is absent");
-        assert!(self.route_present(), "owned TPROXY route is absent");
+        for family in ["-4", "-6"] {
+            assert!(
+                self.rule_present(family),
+                "owned {family} TPROXY rule is absent"
+            );
+            assert!(
+                self.route_present(family),
+                "owned {family} TPROXY route is absent"
+            );
+        }
     }
 
     fn assert_absent(&self) {
         assert!(self.table_text().is_none(), "owned nftables table remains");
-        assert!(!self.rule_present(), "owned TPROXY rule remains");
-        assert!(!self.route_present(), "owned TPROXY route remains");
+        for family in ["-4", "-6"] {
+            assert!(
+                !self.rule_present(family),
+                "owned {family} TPROXY rule remains"
+            );
+            assert!(
+                !self.route_present(family),
+                "owned {family} TPROXY route remains"
+            );
+        }
     }
 
     fn assert_table_contains(&self, expected: &str) {
@@ -300,8 +337,10 @@ impl KernelPlan {
     }
 
     fn apply_external(&self) {
-        command_ok_owned("ip", &self.route_arguments("add"));
-        command_ok_owned("ip", &self.rule_arguments("add"));
+        for family in ["-4", "-6"] {
+            command_ok_owned("ip", &self.route_arguments(family, "add"));
+            command_ok_owned("ip", &self.rule_arguments(family, "add"));
+        }
         nft_script_ok(&self.script, true);
         nft_script_ok(&self.script, false);
         self.assert_present();
@@ -314,19 +353,21 @@ impl KernelPlan {
                 "refusing to delete foreign nftables table {}",
                 self.table
             );
-            command_ok("nft", &["delete", "table", "ip", &self.table]);
+            command_ok("nft", &["delete", "table", &self.family, &self.table]);
         }
-        while self.rule_present() {
-            command_ok_owned("ip", &self.rule_arguments("del"));
-        }
-        while self.route_present() {
-            command_ok_owned("ip", &self.route_arguments("del"));
+        for family in ["-4", "-6"] {
+            while self.rule_present(family) {
+                command_ok_owned("ip", &self.rule_arguments(family, "del"));
+            }
+            while self.route_present(family) {
+                command_ok_owned("ip", &self.route_arguments(family, "del"));
+            }
         }
         self.assert_absent();
     }
 
     fn table_text(&self) -> Option<String> {
-        let output = command("nft", &["list", "table", "ip", &self.table]);
+        let output = command("nft", &["list", "table", &self.family, &self.table]);
         if output.status.success() {
             Some(String::from_utf8(output.stdout).unwrap())
         } else {
@@ -334,8 +375,8 @@ impl KernelPlan {
         }
     }
 
-    fn rule_present(&self) -> bool {
-        ip_rules().iter().any(|rule| {
+    fn rule_present(&self, family: &str) -> bool {
+        ip_rules(family).iter().any(|rule| {
             value_u32(&rule["priority"]) == Some(self.rule_priority)
                 && value_u32(&rule["fwmark"]) == Some(self.mark)
                 && rule.get("fwmask").and_then(value_u32).unwrap_or(u32::MAX) == self.mask
@@ -344,8 +385,8 @@ impl KernelPlan {
         })
     }
 
-    fn route_present(&self) -> bool {
-        ip_routes(self.route_table).iter().any(|route| {
+    fn route_present(&self, family: &str) -> bool {
+        ip_routes(family, self.route_table).iter().any(|route| {
             route.get("type").and_then(Value::as_str) == Some("local")
                 && matches!(
                     route.get("dst").and_then(Value::as_str),
@@ -356,13 +397,13 @@ impl KernelPlan {
         })
     }
 
-    fn route_arguments(&self, operation: &str) -> Vec<String> {
+    fn route_arguments(&self, family: &str, operation: &str) -> Vec<String> {
         vec![
-            "-4".into(),
+            family.into(),
             "route".into(),
             operation.into(),
             "local".into(),
-            "0.0.0.0/0".into(),
+            if family == "-6" { "::/0" } else { "0.0.0.0/0" }.into(),
             "dev".into(),
             "lo".into(),
             "table".into(),
@@ -372,9 +413,9 @@ impl KernelPlan {
         ]
     }
 
-    fn rule_arguments(&self, operation: &str) -> Vec<String> {
+    fn rule_arguments(&self, family: &str, operation: &str) -> Vec<String> {
         vec![
-            "-4".into(),
+            family.into(),
             "rule".into(),
             operation.into(),
             "priority".into(),
@@ -496,14 +537,21 @@ fn nft_script_ok(script: &str, check: bool) {
     assert_output_ok("nft --file -", &output);
 }
 
-fn ip_rules() -> Vec<Value> {
-    serde_json::from_slice(&command_ok("ip", &["-json", "-4", "rule", "show"]).stdout).unwrap()
+fn ip_rules(family: &str) -> Vec<Value> {
+    serde_json::from_slice(&command_ok("ip", &["-json", family, "rule", "show"]).stdout).unwrap()
 }
 
-fn ip_routes(table: u32) -> Vec<Value> {
+fn ip_routes(family: &str, table: u32) -> Vec<Value> {
     let output = command(
         "ip",
-        &["-json", "-4", "route", "show", "table", &table.to_string()],
+        &[
+            "-json",
+            family,
+            "route",
+            "show",
+            "table",
+            &table.to_string(),
+        ],
     );
     if !output.status.success()
         && String::from_utf8_lossy(&output.stderr).contains("FIB table does not exist")
@@ -569,6 +617,11 @@ fn read_socks_address(stream: &mut TcpStream, address_type: u8) -> (String, u16)
             stream.read_exact(&mut host).unwrap();
             String::from_utf8(host).unwrap()
         }
+        4 => {
+            let mut address = [0_u8; 16];
+            stream.read_exact(&mut address).unwrap();
+            Ipv6Addr::from(address).to_string()
+        }
         other => panic!("unexpected SOCKS5 address type {other}"),
     };
     let mut port = [0_u8; 2];
@@ -604,7 +657,10 @@ fn handle_socks_connection(mut stream: TcpStream, peer: Ipv4Addr) -> SocksEvent 
     let (host, port) = read_socks_address(&mut stream, request[3]);
     match request[1] {
         1 => {
-            assert_eq!(host, TARGET_ADDRESS.to_string());
+            assert!(
+                host == TARGET_ADDRESS.to_string() || host == TARGET_ADDRESS_V6.to_string(),
+                "unexpected SOCKS5 TCP target {host}"
+            );
             assert_eq!(port, TARGET_TCP_PORT);
             stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
             let mut length = [0_u8; 4];
@@ -643,21 +699,44 @@ fn handle_socks_connection(mut stream: TcpStream, peer: Ipv4Addr) -> SocksEvent 
 
 fn socks_udp_server(socket: UdpSocket) -> Vec<String> {
     let mut phases = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..6 {
         let mut packet = [0_u8; 2048];
         let (read, source) = socket.recv_from(&mut packet).unwrap();
-        assert!(read >= 10);
-        assert_eq!(&packet[..4], &[0, 0, 0, 1]);
-        assert_eq!(&packet[4..8], &TARGET_ADDRESS.octets());
-        assert_eq!(u16::from_be_bytes([packet[8], packet[9]]), TARGET_UDP_PORT);
-        let payload = &packet[10..read];
+        let (host, port, payload_offset) = parse_socks_udp_target(&packet[..read]);
+        assert!(
+            host == TARGET_ADDRESS.to_string() || host == TARGET_ADDRESS_V6.to_string(),
+            "unexpected SOCKS5 UDP target {host}"
+        );
+        assert_eq!(port, TARGET_UDP_PORT);
+        let payload = &packet[payload_offset..read];
         phases.push(String::from_utf8(payload.to_vec()).unwrap());
-        let mut response = packet[..10].to_vec();
+        let mut response = packet[..payload_offset].to_vec();
         response.extend_from_slice(b"echo:");
         response.extend_from_slice(payload);
         socket.send_to(&response, source).unwrap();
     }
     phases
+}
+
+fn parse_socks_udp_target(packet: &[u8]) -> (String, u16, usize) {
+    assert!(packet.len() >= 4, "short SOCKS5 UDP packet");
+    assert_eq!(&packet[..3], &[0, 0, 0]);
+    match packet[3] {
+        1 => {
+            assert!(packet.len() >= 10, "short IPv4 SOCKS5 UDP packet");
+            let host = Ipv4Addr::new(packet[4], packet[5], packet[6], packet[7]).to_string();
+            let port = u16::from_be_bytes([packet[8], packet[9]]);
+            (host, port, 10)
+        }
+        4 => {
+            assert!(packet.len() >= 22, "short IPv6 SOCKS5 UDP packet");
+            let mut address = [0_u8; 16];
+            address.copy_from_slice(&packet[4..20]);
+            let port = u16::from_be_bytes([packet[20], packet[21]]);
+            (Ipv6Addr::from(address).to_string(), port, 22)
+        }
+        address_type => panic!("unexpected SOCKS5 UDP address type {address_type}"),
+    }
 }
 
 #[test]
@@ -674,7 +753,7 @@ fn privileged_tproxy_peer_service() {
     std::fs::write(&ready, b"ready\n").unwrap();
 
     let mut handlers = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..12 {
         let (stream, _) = listener.accept().unwrap();
         handlers.push(std::thread::spawn(move || {
             handle_socks_connection(stream, peer)
@@ -691,9 +770,29 @@ fn privileged_tproxy_peer_service() {
     let mut udp_phases = udp_thread.join().unwrap();
     tcp_phases.sort();
     udp_phases.sort();
-    assert_eq!(tcp_phases, ["managed", "manual", "recovered"]);
-    assert_eq!(udp_phases, ["managed", "manual", "recovered"]);
-    assert_eq!(udp_controls, 3);
+    assert_eq!(
+        tcp_phases,
+        [
+            "managed-v4",
+            "managed-v6",
+            "manual-v4",
+            "manual-v6",
+            "recovered-v4",
+            "recovered-v6",
+        ]
+    );
+    assert_eq!(
+        udp_phases,
+        [
+            "managed-v4",
+            "managed-v6",
+            "manual-v4",
+            "manual-v6",
+            "recovered-v4",
+            "recovered-v6",
+        ]
+    );
+    assert_eq!(udp_controls, 6);
 }
 
 #[test]
@@ -705,7 +804,19 @@ fn privileged_tproxy_unprivileged_client() {
     assert_eq!(unsafe { libc::geteuid() }, 65_534);
     let phase = std::env::var(PHASE_ENV).unwrap();
 
-    let tcp_target = SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_TCP_PORT));
+    exercise_tproxy_target(
+        &format!("{phase}-v4"),
+        SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_TCP_PORT)),
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+    );
+    exercise_tproxy_target(
+        &format!("{phase}-v6"),
+        SocketAddr::V6(SocketAddrV6::new(TARGET_ADDRESS_V6, TARGET_TCP_PORT, 0, 0)),
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+    );
+}
+
+fn exercise_tproxy_target(phase: &str, tcp_target: SocketAddr, udp_bind: SocketAddr) {
     let mut tcp = TcpStream::connect_timeout(&tcp_target, Duration::from_secs(10)).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(10)))
@@ -719,8 +830,8 @@ fn privileged_tproxy_unprivileged_client() {
         [b"echo:".as_slice(), phase.as_bytes()].concat()
     );
 
-    let udp_target = SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_UDP_PORT));
-    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let udp_target = SocketAddr::new(tcp_target.ip(), TARGET_UDP_PORT);
+    let udp = UdpSocket::bind(udp_bind).unwrap();
     udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     udp.set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();

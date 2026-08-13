@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::{Command, Output, Stdio};
 
-const TPROXY_STATE_SCHEMA_VERSION: u32 = 1;
+const TPROXY_STATE_SCHEMA_VERSION: u32 = 2;
 const MAX_TPROXY_STATE_BYTES: usize = 64 * 1024;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_DELETE_ATTEMPTS: usize = 16;
@@ -51,6 +51,7 @@ impl ManagedTproxyPlan {
         let resources = ManagedTproxyResources {
             owner: plan.owner,
             table: plan.nftables.table,
+            nft_family: plan.nftables.family,
             comment: plan.nftables.comment,
             listener_port: plan.listener_port,
             mark: plan.policy_routing.mark,
@@ -58,6 +59,7 @@ impl ManagedTproxyPlan {
             route_table: plan.policy_routing.table,
             rule_priority: plan.policy_routing.priority,
             protocol: plan.policy_routing.protocol,
+            ipv6_enabled: plan.ipv6_enabled,
         };
         resources.validate(profile_path, effective_uid)?;
         Ok(Self {
@@ -71,6 +73,8 @@ impl ManagedTproxyPlan {
 struct ManagedTproxyResources {
     owner: String,
     table: String,
+    #[serde(default = "default_nft_family")]
+    nft_family: String,
     comment: String,
     listener_port: u16,
     mark: u32,
@@ -78,6 +82,12 @@ struct ManagedTproxyResources {
     route_table: u32,
     rule_priority: u32,
     protocol: u8,
+    #[serde(default)]
+    ipv6_enabled: bool,
+}
+
+fn default_nft_family() -> String {
+    "ip".into()
 }
 
 impl ManagedTproxyResources {
@@ -109,6 +119,10 @@ impl ManagedTproxyResources {
         ensure!(
             self.table == format!("spike_{}", &self.owner[..16]),
             "TPROXY journal contains a foreign nftables table"
+        );
+        ensure!(
+            self.nft_family == if self.ipv6_enabled { "inet" } else { "ip" },
+            "TPROXY journal contains an inconsistent nftables family"
         );
         ensure!(
             self.comment == format!("spike:{}", self.owner),
@@ -197,7 +211,7 @@ impl LinuxTproxyManager {
             );
             tracing::warn!(
                 uid = manager.effective_uid,
-                "Linux TPROXY loop exclusion bypasses capture for every IPv4 socket owned by the effective UID"
+                "Linux TPROXY loop exclusion bypasses capture for every IPv4/IPv6 socket owned by the effective UID"
             );
             Ok(manager)
         }
@@ -446,7 +460,7 @@ fn read_journal(path: &Path) -> Result<Option<TproxyJournal>> {
     let journal: TproxyJournal =
         serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
     ensure!(
-        journal.schema_version == TPROXY_STATE_SCHEMA_VERSION,
+        matches!(journal.schema_version, 1 | TPROXY_STATE_SCHEMA_VERSION),
         "TPROXY state {} has unsupported schema version {}",
         path.display(),
         journal.schema_version
@@ -541,7 +555,7 @@ impl TproxyOps for SystemTproxyOps {
         currently_owned: Option<&ManagedTproxyResources>,
     ) -> Result<()> {
         let resources = &desired.resources;
-        match nft_table_comment(&resources.table)? {
+        match nft_table_comment(&resources.nft_family, &resources.table)? {
             None => ensure!(
                 currently_owned.is_none(),
                 "owned nftables table {} disappeared",
@@ -568,6 +582,15 @@ impl TproxyOps for SystemTproxyOps {
                 resources.route_table
             );
         }
+        if resources.ipv6_enabled {
+            for route in list_routes_v6(resources.route_table)? {
+                ensure!(
+                    currently_owned.is_some_and(|current| route.matches(current)),
+                    "IPv6 route table {} contains a non-Spike route; choose another --tproxy-route-table",
+                    resources.route_table
+                );
+            }
+        }
 
         for rule in list_rules()? {
             if rule.priority == resources.rule_priority {
@@ -584,6 +607,25 @@ impl TproxyOps for SystemTproxyOps {
                 );
             }
         }
+        if resources.ipv6_enabled {
+            for rule in list_rules_v6()? {
+                if rule.priority == resources.rule_priority {
+                    ensure!(
+                        currently_owned.is_some_and(|current| rule.matches(current)),
+                        "IPv6 policy rule priority {} is occupied; choose another --tproxy-rule-priority",
+                        rule.priority
+                    );
+                } else if rule.priority < resources.rule_priority
+                    && rule.matches_mark(resources.mark)
+                {
+                    bail!(
+                        "IPv6 policy rule priority {} already captures TPROXY mark {:#010x}; choose an earlier --tproxy-rule-priority or another --tproxy-mark",
+                        rule.priority,
+                        resources.mark
+                    );
+                }
+            }
+        }
 
         let script = match currently_owned {
             Some(current) => replace_nft_script(current, desired)?,
@@ -594,21 +636,31 @@ impl TproxyOps for SystemTproxyOps {
     }
 
     fn add_route(&self, resources: &ManagedTproxyResources) -> Result<()> {
-        if list_routes(resources.route_table)?
+        if !list_routes(resources.route_table)?
             .iter()
             .any(|route| route.matches(resources))
         {
-            return Ok(());
+            run_ip(&route_arguments("add", resources)).context("add managed TPROXY local route")?;
         }
-        run_ip(&route_arguments("add", resources)).context("add managed TPROXY local route")?;
+        if resources.ipv6_enabled
+            && !list_routes_v6(resources.route_table)?
+                .iter()
+                .any(|route| route.matches(resources))
+        {
+            run_ip(&route_arguments_v6("add", resources))
+                .context("add managed IPv6 TPROXY local route")?;
+        }
         Ok(())
     }
 
     fn add_rule(&self, resources: &ManagedTproxyResources) -> Result<()> {
-        if list_rules()?.iter().any(|rule| rule.matches(resources)) {
-            return Ok(());
+        if !list_rules()?.iter().any(|rule| rule.matches(resources)) {
+            run_ip(&rule_arguments("add", resources)).context("add managed TPROXY mark rule")?;
         }
-        run_ip(&rule_arguments("add", resources)).context("add managed TPROXY mark rule")?;
+        if resources.ipv6_enabled && !list_rules_v6()?.iter().any(|rule| rule.matches(resources)) {
+            run_ip(&rule_arguments_v6("add", resources))
+                .context("add managed IPv6 TPROXY mark rule")?;
+        }
         Ok(())
     }
 
@@ -629,7 +681,7 @@ impl TproxyOps for SystemTproxyOps {
 
     fn delete_table(&self, resources: &ManagedTproxyResources) -> Result<()> {
         for _ in 0..MAX_DELETE_ATTEMPTS {
-            let Some(comment) = nft_table_comment(&resources.table)? else {
+            let Some(comment) = nft_table_comment(&resources.nft_family, &resources.table)? else {
                 return Ok(());
             };
             ensure!(
@@ -641,7 +693,7 @@ impl TproxyOps for SystemTproxyOps {
             run_nft(&[
                 "delete".into(),
                 "table".into(),
-                "ip".into(),
+                resources.nft_family.clone(),
                 resources.table.clone(),
             ])
             .context("delete managed TPROXY nftables table")?;
@@ -653,6 +705,19 @@ impl TproxyOps for SystemTproxyOps {
     }
 
     fn delete_rule(&self, resources: &ManagedTproxyResources) -> Result<()> {
+        if resources.ipv6_enabled {
+            for _ in 0..MAX_DELETE_ATTEMPTS {
+                if !list_rules_v6()?.iter().any(|rule| rule.matches(resources)) {
+                    break;
+                }
+                run_ip(&rule_arguments_v6("del", resources))
+                    .context("delete managed IPv6 TPROXY mark rule")?;
+            }
+            ensure!(
+                !list_rules_v6()?.iter().any(|rule| rule.matches(resources)),
+                "managed IPv6 TPROXY policy rule still exists after {MAX_DELETE_ATTEMPTS} delete attempts"
+            );
+        }
         for _ in 0..MAX_DELETE_ATTEMPTS {
             if !list_rules()?.iter().any(|rule| rule.matches(resources)) {
                 return Ok(());
@@ -663,6 +728,24 @@ impl TproxyOps for SystemTproxyOps {
     }
 
     fn delete_route(&self, resources: &ManagedTproxyResources) -> Result<()> {
+        if resources.ipv6_enabled {
+            for _ in 0..MAX_DELETE_ATTEMPTS {
+                if !list_routes_v6(resources.route_table)?
+                    .iter()
+                    .any(|route| route.matches(resources))
+                {
+                    break;
+                }
+                run_ip(&route_arguments_v6("del", resources))
+                    .context("delete managed IPv6 TPROXY local route")?;
+            }
+            ensure!(
+                !list_routes_v6(resources.route_table)?
+                    .iter()
+                    .any(|route| route.matches(resources)),
+                "managed IPv6 TPROXY local route still exists after {MAX_DELETE_ATTEMPTS} delete attempts"
+            );
+        }
         for _ in 0..MAX_DELETE_ATTEMPTS {
             if !list_routes(resources.route_table)?
                 .iter()
@@ -687,14 +770,14 @@ fn replace_nft_script(
         "cannot atomically replace a TPROXY table with different ownership identifiers"
     );
     Ok(format!(
-        "delete table ip {}\n{}",
-        current.table, desired.nft_script
+        "delete table {} {}\n{}",
+        current.nft_family, current.table, desired.nft_script
     ))
 }
 
 #[cfg(target_os = "linux")]
 fn ensure_table_owner(resources: &ManagedTproxyResources) -> Result<()> {
-    let comment = nft_table_comment(&resources.table)?
+    let comment = nft_table_comment(&resources.nft_family, &resources.table)?
         .with_context(|| format!("nftables table {} was not created", resources.table))?;
     ensure!(
         comment == resources.comment,
@@ -723,6 +806,14 @@ fn route_arguments(operation: &str, resources: &ManagedTproxyResources) -> Vec<S
 }
 
 #[cfg(target_os = "linux")]
+fn route_arguments_v6(operation: &str, resources: &ManagedTproxyResources) -> Vec<String> {
+    let mut arguments = route_arguments(operation, resources);
+    arguments[0] = "-6".into();
+    arguments[4] = "::/0".into();
+    arguments
+}
+
+#[cfg(target_os = "linux")]
 fn rule_arguments(operation: &str, resources: &ManagedTproxyResources) -> Vec<String> {
     vec![
         "-4".into(),
@@ -740,6 +831,13 @@ fn rule_arguments(operation: &str, resources: &ManagedTproxyResources) -> Vec<St
 }
 
 #[cfg(target_os = "linux")]
+fn rule_arguments_v6(operation: &str, resources: &ManagedTproxyResources) -> Vec<String> {
+    let mut arguments = rule_arguments(operation, resources);
+    arguments[0] = "-6".into();
+    arguments
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct KernelRoute {
     kind: Option<String>,
@@ -752,7 +850,7 @@ struct KernelRoute {
 impl KernelRoute {
     fn matches(&self, resources: &ManagedTproxyResources) -> bool {
         self.kind.as_deref() == Some("local")
-            && self.destination == "0.0.0.0/0"
+            && (self.destination == "0.0.0.0/0" || self.destination == "::/0")
             && self.interface.as_deref() == Some("lo")
             && self.protocol == Some(u32::from(resources.protocol))
     }
@@ -760,9 +858,19 @@ impl KernelRoute {
 
 #[cfg(target_os = "linux")]
 fn list_routes(table: u32) -> Result<Vec<KernelRoute>> {
+    list_routes_for_family("-4", table)
+}
+
+#[cfg(target_os = "linux")]
+fn list_routes_v6(table: u32) -> Result<Vec<KernelRoute>> {
+    list_routes_for_family("-6", table)
+}
+
+#[cfg(target_os = "linux")]
+fn list_routes_for_family(family: &str, table: u32) -> Result<Vec<KernelRoute>> {
     let arguments = vec![
         "-json".into(),
-        "-4".into(),
+        family.into(),
         "route".into(),
         "show".into(),
         "table".into(),
@@ -785,6 +893,7 @@ fn list_routes(table: u32) -> Result<Vec<KernelRoute>> {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
             destination: match value.get("dst").and_then(serde_json::Value::as_str) {
+                Some("default") | None if family == "-6" => "::/0".into(),
                 Some("default") | None => "0.0.0.0/0".into(),
                 Some(destination) => destination.into(),
             },
@@ -825,7 +934,17 @@ impl KernelRule {
 
 #[cfg(target_os = "linux")]
 fn list_rules() -> Result<Vec<KernelRule>> {
-    let arguments = vec!["-json".into(), "-4".into(), "rule".into(), "show".into()];
+    list_rules_for_family("-4")
+}
+
+#[cfg(target_os = "linux")]
+fn list_rules_v6() -> Result<Vec<KernelRule>> {
+    list_rules_for_family("-6")
+}
+
+#[cfg(target_os = "linux")]
+fn list_rules_for_family(family: &str) -> Result<Vec<KernelRule>> {
+    let arguments = vec!["-json".into(), family.into(), "rule".into(), "show".into()];
     let output = run_ip(&arguments)?;
     let values: Vec<serde_json::Value> = parse_bounded_json(&output.stdout, "ip rule JSON")?;
     Ok(values
@@ -843,7 +962,7 @@ fn list_rules() -> Result<Vec<KernelRule>> {
 }
 
 #[cfg(target_os = "linux")]
-fn nft_table_comment(table: &str) -> Result<Option<String>> {
+fn nft_table_comment(family: &str, table: &str) -> Result<Option<String>> {
     let tables = run_nft(&["--json".into(), "list".into(), "tables".into()])?;
     let document: serde_json::Value = parse_bounded_json(&tables.stdout, "nft list tables JSON")?;
     let exists = document
@@ -853,7 +972,7 @@ fn nft_table_comment(table: &str) -> Result<Option<String>> {
         .flatten()
         .filter_map(|entry| entry.get("table"))
         .any(|entry| {
-            entry.get("family").and_then(serde_json::Value::as_str) == Some("ip")
+            entry.get("family").and_then(serde_json::Value::as_str) == Some(family)
                 && entry.get("name").and_then(serde_json::Value::as_str) == Some(table)
         });
     if !exists {
@@ -862,9 +981,9 @@ fn nft_table_comment(table: &str) -> Result<Option<String>> {
     // nftables 1.0.6 omits a table's comment from its JSON form even though
     // the text form retains it. Parse only the table header, before any chain
     // or rule comment, under LC_ALL=C.
-    let output = run_nft(&["list".into(), "table".into(), "ip".into(), table.into()])?;
+    let output = run_nft(&["list".into(), "table".into(), family.into(), table.into()])?;
     let text = std::str::from_utf8(&output.stdout).context("nft table output is not UTF-8")?;
-    let declaration = format!("table ip {table} {{");
+    let declaration = format!("table {family} {table} {{");
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     ensure!(
         lines.next() == Some(declaration.as_str()),
@@ -1264,6 +1383,66 @@ mod tests {
         foreign.comment = "spike:foreign".into();
         let error = foreign.validate(&profile_path, 1000).unwrap_err();
         assert!(error.to_string().contains("owner comment"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn version_one_journal_defaults_to_ipv4_resources() {
+        let root = temp_root("journal-v1");
+        let profile_path = root.join("Profile.conf");
+        let state_path = root.join("state/linux-tproxy/owner.json");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let source = profile("");
+        let plan = ManagedTproxyPlan::compile(
+            &source,
+            &profile_path,
+            TproxyConfig::default(),
+            &gateway(&source),
+            1000,
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(TproxyJournal {
+            schema_version: 1,
+            namespace_inode: 7,
+            effective_uid: 1000,
+            resources: plan.resources,
+        })
+        .unwrap();
+        let resources = value["resources"].as_object_mut().unwrap();
+        resources.remove("nft_family");
+        resources.remove("ipv6_enabled");
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        std::fs::write(&state_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let journal = read_journal(&state_path).unwrap().unwrap();
+        assert_eq!(journal.resources.nft_family, "ip");
+        assert!(!journal.resources.ipv6_enabled);
+        journal.resources.validate(&profile_path, 1000).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dual_stack_resources_use_inet_table_and_ipv6_lifecycle() {
+        let root = temp_root("dual-stack");
+        let profile_path = root.join("Profile.conf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let source = profile("ipv6-vif = always");
+        let plan = ManagedTproxyPlan::compile(
+            &source,
+            &profile_path,
+            TproxyConfig {
+                mode: crate::runtime::capture::tproxy::TproxyMode::Managed,
+                ..TproxyConfig::default()
+            },
+            &gateway(&source),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(plan.resources.nft_family, "inet");
+        assert!(plan.resources.ipv6_enabled);
+        assert!(plan.nft_script.contains("table inet"));
+        assert!(plan.nft_script.contains("ip6 daddr ::/0"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

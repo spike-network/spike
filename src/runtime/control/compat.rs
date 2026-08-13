@@ -639,7 +639,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "Linux TUN routes require --tun-auto-route; TUN captures local IPv4/IPv6 TCP/UDP while TPROXY and forwarded gateway admission remain IPv4-only; MITM is absent".into(),
+            "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local IPv4/IPv6 TCP/UDP while forwarded gateway admission remains IPv4-only; MITM is absent".into(),
         ],
     }
 }
@@ -967,7 +967,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "ipv6-vif" => classified(
             CapabilityStatus::Partial,
-            "configures Linux TUN IPv6 addressing, local TCP/UDP/DNS forwarding, and family-scoped policy routing in disabled/off, auto, or always mode; IPv6 fake IPs, fragments, ICMP, forwarded admission, and TPROXY remain pending",
+            "configures Linux TUN IPv6 addressing and TPROXY IPv6 listeners plus local TCP/UDP/DNS, fake IPs, fragments, and family-scoped policy routing in disabled/off, auto, or always mode; ICMPv6 and forwarded IPv6 admission remain pending",
         ),
         "dns-server" => classified(
             CapabilityStatus::Active,
@@ -1042,7 +1042,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "hijack-dns" => classified(
             CapabilityStatus::Active,
-            "serves bounded UDP/TCP DNS and intercepts matching IPv4 TUN/TPROXY destinations",
+            "serves bounded UDP/TCP DNS and intercepts matching IPv4/IPv6 TUN and TPROXY destinations",
         ),
         "gateway-restricted-to-lan" => classified(
             CapabilityStatus::Active,
@@ -1060,7 +1060,7 @@ fn general_key_classification(name: &str) -> Classification {
         }
         "bypass-tun" | "tun-excluded-routes" | "tun-included-routes" => classified(
             CapabilityStatus::Partial,
-            "applies to opt-in IPv4 policy routes under --tun-auto-route and to manual/managed TPROXY nftables plans, both with effective-UID loop exclusion",
+            "applies to opt-in IPv4/IPv6 policy routes under --tun-auto-route and to manual/managed TPROXY nftables plans, both with effective-UID loop exclusion",
         ),
         "udp-policy-not-supported-behaviour" => classified(
             CapabilityStatus::Active,

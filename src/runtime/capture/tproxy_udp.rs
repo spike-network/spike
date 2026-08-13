@@ -1,4 +1,4 @@
-//! Bounded IPv4 UDP sessions accepted through a Linux TPROXY socket.
+//! Bounded IPv4/IPv6 UDP sessions accepted through Linux TPROXY sockets.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::runtime::capture::tproxy::{

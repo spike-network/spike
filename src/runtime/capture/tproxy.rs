@@ -10,9 +10,9 @@ use serde::Serialize;
 #[cfg(target_os = "linux")]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "linux")]
-use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
+use std::net::{SocketAddrV4, SocketAddrV6};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use tokio::io::Interest;
 use tokio::net::{TcpListener, UdpSocket};
 
 /// Version of the machine-readable `spike tproxy-plan --json` contract.
-pub const TPROXY_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const TPROXY_PLAN_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_TPROXY_PORT: u16 = 6154;
 pub const DEFAULT_TPROXY_MARK: u32 = 0x0053_504b;
 pub const DEFAULT_TPROXY_ROUTE_TABLE: u32 = 20_261;
@@ -102,6 +102,8 @@ pub struct TproxyPlan {
     pub ipv6_enabled: bool,
     pub included_routes: Vec<String>,
     pub excluded_routes: Vec<String>,
+    pub ipv6_included_routes: Vec<String>,
+    pub ipv6_excluded_routes: Vec<String>,
     pub gateway: GatewayPlan,
     pub nftables: TproxyNftPlan,
     pub policy_routing: TproxyPolicyRoutingPlan,
@@ -130,7 +132,7 @@ pub struct TproxyPolicyRoutingPlan {
 }
 
 impl TproxyPlanReport {
-    /// Compile an IPv4 TPROXY plan without changing nftables or policy routes.
+    /// Compile a dual-stack TPROXY plan without changing nftables or policy routes.
     ///
     /// Requirement and platform markers deliberately retain the capture
     /// compiler's current non-evaluated behavior.
@@ -160,14 +162,6 @@ impl TproxyPlanReport {
                 issues,
             };
         };
-        if config.mode == TproxyMode::Managed && capture.ipv6.mode != CaptureIpv6Mode::Off {
-            issues.push(CapturePlanIssue {
-                key: "ipv6-vif".into(),
-                line: 0,
-                value: capture.ipv6.mode.as_str().into(),
-                message: "managed IPv6 TPROXY capture is not available yet; use manual mode or set ipv6-vif=off".into(),
-            });
-        }
         if !issues.is_empty() {
             return Self {
                 schema_version: TPROXY_PLAN_SCHEMA_VERSION,
@@ -186,8 +180,14 @@ impl TproxyPlanReport {
             config,
             effective_uid,
             gateway,
-            &capture.ipv4.included_routes,
-            &capture.ipv4.excluded_routes,
+            TproxyCaptureRoutes {
+                ipv4_included: &capture.ipv4.included_routes,
+                ipv4_excluded: &capture.ipv4.excluded_routes,
+                ipv6: (capture.ipv6.mode != CaptureIpv6Mode::Off).then_some((
+                    capture.ipv6.included_routes.as_slice(),
+                    capture.ipv6.excluded_routes.as_slice(),
+                )),
+            },
         );
         let mark = format_mark(config.mark);
         let mask = format_mark(TPROXY_MARK_MASK);
@@ -199,8 +199,29 @@ impl TproxyPlanReport {
             "ip -4 rule add priority {} fwmark {mark}/{mask} lookup {} protocol {}",
             config.rule_priority, config.route_table, TPROXY_ROUTE_PROTOCOL
         );
-        let delete_rule = rule.replacen(" rule add ", " rule del ", 1);
-        let delete_route = route.replacen(" route add ", " route del ", 1);
+        let mut apply_commands = vec![route.clone(), rule.clone()];
+        let mut rollback_commands = vec![
+            rule.replacen(" rule add ", " rule del ", 1),
+            route.replacen(" route add ", " route del ", 1),
+        ];
+        if capture.ipv6.mode != CaptureIpv6Mode::Off {
+            let route = format!(
+                "ip -6 route add table {} local ::/0 dev lo proto {}",
+                config.route_table, TPROXY_ROUTE_PROTOCOL
+            );
+            let rule = format!(
+                "ip -6 rule add priority {} fwmark {mark}/{mask} lookup {} protocol {}",
+                config.rule_priority, config.route_table, TPROXY_ROUTE_PROTOCOL
+            );
+            apply_commands.extend([route.clone(), rule.clone()]);
+            rollback_commands.splice(
+                0..0,
+                [
+                    rule.replacen(" rule add ", " rule del ", 1),
+                    route.replacen(" route add ", " route del ", 1),
+                ],
+            );
+        }
         Self {
             schema_version: TPROXY_PLAN_SCHEMA_VERSION,
             ok: true,
@@ -211,13 +232,27 @@ impl TproxyPlanReport {
                 ipv6_enabled: capture.ipv6.mode != CaptureIpv6Mode::Off,
                 included_routes: capture.ipv4.included_routes,
                 excluded_routes: capture.ipv4.excluded_routes,
+                ipv6_included_routes: capture.ipv6.included_routes,
+                ipv6_excluded_routes: capture.ipv6.excluded_routes,
                 gateway: gateway.clone(),
                 nftables: TproxyNftPlan {
-                    family: "ip".into(),
+                    family: if capture.ipv6.mode == CaptureIpv6Mode::Off {
+                        "ip"
+                    } else {
+                        "inet"
+                    }
+                    .into(),
                     table: table.clone(),
                     comment,
                     script,
-                    rollback_command: format!("nft delete table ip {table}"),
+                    rollback_command: format!(
+                        "nft delete table {} {table}",
+                        if capture.ipv6.mode == CaptureIpv6Mode::Off {
+                            "ip"
+                        } else {
+                            "inet"
+                        }
+                    ),
                 },
                 policy_routing: TproxyPolicyRoutingPlan {
                     mark: config.mark,
@@ -225,8 +260,8 @@ impl TproxyPlanReport {
                     table: config.route_table,
                     priority: config.rule_priority,
                     protocol: TPROXY_ROUTE_PROTOCOL,
-                    apply_commands: vec![route, rule],
-                    rollback_commands: vec![delete_rule, delete_route],
+                    apply_commands,
+                    rollback_commands,
                 },
                 profile_path: profile_path.to_path_buf(),
             }),
@@ -250,6 +285,8 @@ impl TproxyPlan {
             ),
             format!("ipv4.include={}", format_routes(&self.included_routes)),
             format!("ipv4.exclude={}", format_routes(&self.excluded_routes)),
+            format!("ipv6.include={}", format_routes(&self.ipv6_included_routes)),
+            format!("ipv6.exclude={}", format_routes(&self.ipv6_excluded_routes)),
             format!(
                 "gateway.forwarding={} interfaces={} client-cidrs={}",
                 self.gateway.forwarding_enabled,
@@ -690,17 +727,28 @@ pub(crate) fn tproxy_owner_id(
     hasher.finalize().to_hex()[..24].to_string()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TproxyCaptureRoutes<'a> {
+    ipv4_included: &'a [String],
+    ipv4_excluded: &'a [String],
+    ipv6: Option<(&'a [String], &'a [String])>,
+}
+
 fn render_nft_script(
     table: &str,
     owner: &str,
     config: TproxyConfig,
     effective_uid: u32,
     gateway: &GatewayPlan,
-    included: &[String],
-    excluded: &[String],
+    routes: TproxyCaptureRoutes<'_>,
 ) -> String {
+    let TproxyCaptureRoutes {
+        ipv4_included,
+        ipv4_excluded,
+        ipv6,
+    } = routes;
     let mark = format_mark(config.mark);
-    let mut specific = included
+    let mut ipv4_specific = ipv4_included
         .iter()
         .map(|route| {
             (
@@ -708,14 +756,14 @@ fn render_nft_script(
                 true,
             )
         })
-        .chain(excluded.iter().map(|route| {
+        .chain(ipv4_excluded.iter().map(|route| {
             (
                 Ipv4Prefix::from_str(route).expect("capture route is canonical"),
                 false,
             )
         }))
         .collect::<Vec<_>>();
-    specific.sort_by(|(left, left_include), (right, right_include)| {
+    ipv4_specific.sort_by(|(left, left_include), (right, right_include)| {
         right
             .prefix
             .cmp(&left.prefix)
@@ -723,18 +771,27 @@ fn render_nft_script(
             .then_with(|| right_include.cmp(left_include))
     });
 
+    let family = if ipv6.is_some() { "inet" } else { "ip" };
     let mut lines = vec![
-        format!("table ip {table} {{"),
+        format!("table {family} {table} {{"),
         format!("    comment \"{owner}\""),
         "    chain prerouting {".into(),
         "        type filter hook prerouting priority mangle; policy accept;".into(),
     ];
-    render_safe_destination_returns(&mut lines, owner, "prerouting");
+    render_safe_destination_returns(&mut lines, owner, "prerouting", ipv6.is_some());
+    if ipv6.is_some() {
+        lines.push(format!(
+            "        iifname != \"lo\" meta nfproto ipv6 limit rate 10/second burst 20 packets log prefix \"spike gateway IPv6 \" level warn comment \"{owner}:reject-ipv6-forwarded-log\""
+        ));
+        lines.push(format!(
+            "        iifname != \"lo\" meta nfproto ipv6 counter return comment \"{owner}:reject-ipv6-forwarded\""
+        ));
+    }
     render_gateway_prerouting_guard(&mut lines, owner, gateway);
     lines.push(format!(
         "        meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set {mark} accept comment \"{owner}:divert-tcp\""
     ));
-    for (prefix, include) in &specific {
+    for (prefix, include) in &ipv4_specific {
         if *include {
             render_tproxy_rules(&mut lines, owner, &prefix.to_string(), config.port, &mark);
         } else {
@@ -744,14 +801,48 @@ fn render_nft_script(
         }
     }
     render_tproxy_rules(&mut lines, owner, "0.0.0.0/0", config.port, &mark);
+    if let Some((included, excluded)) = ipv6 {
+        let mut specific = included
+            .iter()
+            .map(|route| {
+                (
+                    Ipv6Prefix::from_str(route).expect("capture route is canonical"),
+                    true,
+                )
+            })
+            .chain(excluded.iter().map(|route| {
+                (
+                    Ipv6Prefix::from_str(route).expect("capture route is canonical"),
+                    false,
+                )
+            }))
+            .collect::<Vec<_>>();
+        specific.sort_by(|(left, left_include), (right, right_include)| {
+            right
+                .prefix
+                .cmp(&left.prefix)
+                .then_with(|| left.network.cmp(&right.network))
+                .then_with(|| right_include.cmp(left_include))
+        });
+        for (prefix, include) in &specific {
+            if *include {
+                render_tproxy_rules(&mut lines, owner, &prefix.to_string(), config.port, &mark);
+            } else {
+                lines.push(format!(
+                    "        ip6 daddr {prefix} return comment \"{owner}:exclude:{prefix}\""
+                ));
+            }
+        }
+        render_tproxy_rules(&mut lines, owner, "::/0", config.port, &mark);
+    }
     lines.extend([
         "    }".into(),
         "    chain output {".into(),
         "        type route hook output priority mangle; policy accept;".into(),
         format!("        meta skuid {effective_uid} return comment \"{owner}:exclude-owner-uid\""),
     ]);
-    render_safe_destination_returns(&mut lines, owner, "output");
-    for (prefix, include) in &specific {
+    render_safe_destination_returns(&mut lines, owner, "output", ipv6.is_some());
+    for (prefix, include) in &ipv4_specific {
         if *include {
             lines.push(format!(
                 "        ip daddr {prefix} meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:include-output:{prefix}\""
@@ -762,9 +853,49 @@ fn render_nft_script(
             ));
         }
     }
+    if let Some((included, excluded)) = ipv6 {
+        let mut specific = included
+            .iter()
+            .map(|route| {
+                (
+                    Ipv6Prefix::from_str(route).expect("capture route is canonical"),
+                    true,
+                )
+            })
+            .chain(excluded.iter().map(|route| {
+                (
+                    Ipv6Prefix::from_str(route).expect("capture route is canonical"),
+                    false,
+                )
+            }))
+            .collect::<Vec<_>>();
+        specific.sort_by(|(left, left_include), (right, right_include)| {
+            right
+                .prefix
+                .cmp(&left.prefix)
+                .then_with(|| left.network.cmp(&right.network))
+                .then_with(|| right_include.cmp(left_include))
+        });
+        for (prefix, include) in &specific {
+            if *include {
+                lines.push(format!(
+                    "        ip6 daddr {prefix} meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:include-output:{prefix}\""
+                ));
+            } else {
+                lines.push(format!(
+                    "        ip6 daddr {prefix} return comment \"{owner}:exclude-output:{prefix}\""
+                ));
+            }
+        }
+    }
+    if ipv6.is_some() {
+        lines.push(format!(
+            "        ip6 daddr ::/0 meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:capture-output-ipv6\""
+        ));
+    }
     lines.extend([
         format!(
-            "        meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:capture-output\""
+            "        ip daddr 0.0.0.0/0 meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:capture-output-ipv4\""
         ),
         "    }".into(),
         "}".into(),
@@ -802,7 +933,12 @@ fn render_gateway_prerouting_guard(lines: &mut Vec<String>, owner: &str, gateway
     }
 }
 
-fn render_safe_destination_returns(lines: &mut Vec<String>, owner: &str, chain: &str) {
+fn render_safe_destination_returns(
+    lines: &mut Vec<String>,
+    owner: &str,
+    chain: &str,
+    ipv6_enabled: bool,
+) {
     lines.push(format!(
         "        fib daddr type local return comment \"{owner}:exclude-local-{chain}\""
     ));
@@ -817,12 +953,24 @@ fn render_safe_destination_returns(lines: &mut Vec<String>, owner: &str, chain: 
             "        ip daddr {prefix} return comment \"{owner}:exclude-safe-{chain}:{prefix}\""
         ));
     }
+    if ipv6_enabled {
+        for prefix in ["::/128", "::1/128", "fe80::/10", "ff00::/8"] {
+            lines.push(format!(
+                "        ip6 daddr {prefix} return comment \"{owner}:exclude-safe-{chain}:{prefix}\""
+            ));
+        }
+    }
 }
 
 fn render_tproxy_rules(lines: &mut Vec<String>, owner: &str, prefix: &str, port: u16, mark: &str) {
+    let (address_expression, family) = if prefix.contains(':') {
+        ("ip6 daddr", "ip6")
+    } else {
+        ("ip daddr", "ip")
+    };
     for protocol in ["tcp", "udp"] {
         lines.push(format!(
-            "        ip daddr {prefix} meta l4proto {protocol} tproxy to :{port} meta mark set {mark} accept comment \"{owner}:capture-{protocol}:{prefix}\""
+            "        {address_expression} {prefix} meta l4proto {protocol} tproxy {family} to :{port} meta mark set {mark} accept comment \"{owner}:capture-{protocol}:{prefix}\""
         ));
     }
 }
@@ -868,6 +1016,40 @@ impl fmt::Display for Ipv4Prefix {
             formatter,
             "{}/{}",
             Ipv4Addr::from(self.network),
+            self.prefix
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ipv6Prefix {
+    network: u128,
+    prefix: u8,
+}
+
+impl FromStr for Ipv6Prefix {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let (address, prefix) = value
+            .split_once('/')
+            .ok_or_else(|| anyhow::anyhow!("IPv6 prefix requires CIDR notation"))?;
+        let address = address.parse::<Ipv6Addr>()?;
+        let prefix = prefix.parse::<u8>()?;
+        ensure!(prefix <= 128, "IPv6 prefix exceeds 128");
+        Ok(Self {
+            network: u128::from(address),
+            prefix,
+        })
+    }
+}
+
+impl fmt::Display for Ipv6Prefix {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}/{}",
+            Ipv6Addr::from(self.network),
             self.prefix
         )
     }
@@ -954,7 +1136,7 @@ mod tests {
         let source_exit = script
             .find("iifname != \"lo\" ip saddr != { 192.168.0.0/16 } counter return")
             .unwrap();
-        let capture = script.find("tproxy to").unwrap();
+        let capture = script.find("tproxy ip to").unwrap();
         assert!(interface_log < interface_exit);
         assert!(interface_exit < source_log);
         assert!(source_log < source_exit);
@@ -990,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_plan_rejects_ipv6_until_kernel_lifecycle_is_dual_stack() {
+    fn managed_plan_emits_dual_stack_kernel_lifecycle() {
         let source = profile("ipv6-vif = always");
         let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
         let report = TproxyPlanReport::compile(
@@ -1003,12 +1185,24 @@ mod tests {
             &gateway,
             1000,
         );
-        assert!(!report.ok);
+        assert!(report.ok, "{:?}", report.issues);
+        let plan = report.plan.unwrap();
+        assert_eq!(plan.nftables.family, "inet");
+        assert!(plan.nftables.script.contains("ip6 daddr ::/0"));
+        assert!(plan.nftables.script.contains("reject-ipv6-forwarded"));
+        assert_eq!(plan.policy_routing.apply_commands.len(), 4);
+        assert_eq!(plan.policy_routing.rollback_commands.len(), 4);
         assert!(
-            report
-                .issues
+            plan.policy_routing
+                .apply_commands
                 .iter()
-                .any(|issue| issue.message.contains("managed IPv6 TPROXY"))
+                .any(|command| command.starts_with("ip -6 route add"))
+        );
+        assert!(
+            plan.policy_routing
+                .apply_commands
+                .iter()
+                .any(|command| command.starts_with("ip -6 rule add"))
         );
     }
 

@@ -1,4 +1,4 @@
-//! Non-privileged CLI contracts for IPv4 TPROXY planning and mode selection.
+//! Non-privileged CLI contracts for TPROXY planning and mode selection.
 
 use serde_json::Value;
 use std::fs;
@@ -88,7 +88,7 @@ fn tproxy_plan_json_is_auditable_and_owner_scoped() {
     );
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["schema_version"], 2);
     assert_eq!(report["ok"], true);
     let plan = &report["plan"];
     assert_eq!(plan["effective_uid"], 1000);
@@ -109,7 +109,7 @@ fn tproxy_plan_json_is_auditable_and_owner_scoped() {
     assert_eq!(plan["nftables"]["comment"], format!("spike:{owner}"));
     let script = plan["nftables"]["script"].as_str().unwrap();
     assert!(script.contains("meta skuid 1000 return"));
-    assert!(script.contains("tproxy to :16154"));
+    assert!(script.contains("tproxy ip to :16154"));
     assert!(script.contains("meta mark set 0x00001234"));
     assert!(script.contains("iifname != { \"lo\", \"eth0\" } counter return"));
     assert!(script.contains("ip saddr != { 192.168.1.0/24 } counter return"));
