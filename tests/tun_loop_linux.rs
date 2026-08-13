@@ -17,14 +17,21 @@ const PEER_ADDRESS_ENV: &str = "SPIKE_LOOP_PEER_ADDRESS";
 const PEER_ADDRESS_V6_ENV: &str = "SPIKE_LOOP_PEER_ADDRESS_V6";
 const ADVERTISE_ADDRESS_ENV: &str = "SPIKE_LOOP_ADVERTISE_ADDRESS";
 const PEER_INTERFACE_ENV: &str = "SPIKE_LOOP_PEER_INTERFACE";
+const GATEWAY_INTERFACE_ENV: &str = "SPIKE_LOOP_GATEWAY_INTERFACE";
+const GATEWAY_CLIENT_NAMESPACE_ENV: &str = "SPIKE_LOOP_GATEWAY_CLIENT_NAMESPACE";
 const READY_FILE_ENV: &str = "SPIKE_LOOP_READY_FILE";
 const REFRESH_FILE_ENV: &str = "SPIKE_LOOP_REFRESH_FILE";
 const CLIENT_HELPER_ENV: &str = "SPIKE_LOOP_CLIENT_HELPER";
+const GATEWAY_CLIENT_HELPER_ENV: &str = "SPIKE_LOOP_GATEWAY_CLIENT_HELPER";
+const GATEWAY_CLIENT_PHASE_ENV: &str = "SPIKE_LOOP_GATEWAY_CLIENT_PHASE";
 const PROXY_PORT: u16 = 18_080;
 const PROVIDER_PORT: u16 = 18_081;
+const UDP_PORT: u16 = 18_082;
 const DNS_PORT: u16 = 15_353;
 const SPIKE_ROUTE_PROTOCOL: &str = "242";
 const TUNNEL_PAYLOAD: &[u8] = b"spike-loop-exclusion-round-trip";
+const GATEWAY_TCP_TARGET: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 80);
+const GATEWAY_DNS_TARGET: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 53);
 const REJECT_TARGET_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x201, 0, 0, 0, 0, 0x77);
 
 struct TempRoot(PathBuf);
@@ -65,11 +72,13 @@ impl TempRoot {
                  icmp-forwarding = {icmp_forwarding}\n\
                  ipv6-vif = always\n\
                  read-etc-hosts = false\n\
+                 hijack-dns = *:53\n\
                  dns-server = {peer}:{DNS_PORT}\n\
                  [Proxy Group]\n\
                  Remote = select, policy-path=http://{peer}:{PROVIDER_PORT}/policies, update-interval=1\n\
                  [Rule]\n\
                  IP-CIDR6,2001:db8:201::/64,REJECT\n\
+                 DEST-PORT,{UDP_PORT},DIRECT\n\
                  FINAL,Remote\n"
             ),
         )
@@ -90,7 +99,13 @@ struct RuntimeChild {
 }
 
 impl RuntimeChild {
-    fn spawn(root: &TempRoot, tun_name: &str, table: u32, priority: u32) -> Self {
+    fn spawn(
+        root: &TempRoot,
+        tun_name: &str,
+        table: u32,
+        priority: u32,
+        gateway_interface: &str,
+    ) -> Self {
         let mixed_port = reserve_port();
         let api_port = reserve_port();
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
@@ -121,6 +136,10 @@ impl RuntimeChild {
                 &table.to_string(),
                 "--tun-route-priority",
                 &priority.to_string(),
+                "--gateway-interface",
+                gateway_interface,
+                "--gateway-client-cidr",
+                "10.201.0.0/30",
                 "--shutdown-deadline",
                 "2",
             ])
@@ -284,7 +303,9 @@ fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
     let mut buffer = [0_u8; 1024];
     while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
         let read = stream.read(&mut buffer).unwrap();
-        assert!(read > 0, "HTTP peer closed before the request head");
+        if read == 0 {
+            return bytes;
+        }
         bytes.extend_from_slice(&buffer[..read]);
         assert!(bytes.len() <= 16 * 1024, "HTTP request head is too large");
     }
@@ -311,6 +332,9 @@ fn provider_server(
                         .set_write_timeout(Some(Duration::from_secs(3)))
                         .unwrap();
                     let request = read_http_head(&mut stream);
+                    if request.is_empty() {
+                        continue;
+                    }
                     assert!(
                         String::from_utf8_lossy(&request).starts_with("GET /policies "),
                         "unexpected provider request: {}",
@@ -357,11 +381,15 @@ fn proxy_server(
                         .set_write_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
                     let request = read_http_head(&mut stream);
+                    if request.is_empty() {
+                        continue;
+                    }
+                    let request = String::from_utf8_lossy(&request);
                     assert!(
-                        String::from_utf8_lossy(&request)
-                            .starts_with("CONNECT loop-target.invalid:443 "),
+                        request.starts_with("CONNECT loop-target.invalid:443 ")
+                            || request.starts_with(&format!("CONNECT {GATEWAY_TCP_TARGET}:443 ")),
                         "unexpected proxy request: {}",
-                        String::from_utf8_lossy(&request)
+                        request
                     );
                     stream
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -416,6 +444,30 @@ fn dns_server(
     })
 }
 
+fn udp_server(
+    peer: Ipv4Addr,
+    stop: Arc<AtomicBool>,
+    completed: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<()> {
+    let socket = UdpSocket::bind((peer, UDP_PORT)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let mut buffer = [0_u8; 2048];
+        while !stop.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buffer) {
+                Ok((read, source)) => {
+                    socket.send_to(&buffer[..read], source).unwrap();
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("UDP receive failed: {error}"),
+            }
+        }
+    })
+}
+
 fn dns_question_end(query: &[u8]) -> usize {
     let mut cursor = 12;
     loop {
@@ -447,6 +499,7 @@ fn privileged_loop_peer_services() {
     let stop = Arc::new(AtomicBool::new(false));
     let proxy_completed = Arc::new(AtomicU64::new(0));
     let dns_completed = Arc::new(AtomicU64::new(0));
+    let udp_completed = Arc::new(AtomicU64::new(0));
     let provider_refreshed = Arc::new(AtomicU64::new(0));
     let provider = provider_server(
         peer,
@@ -457,20 +510,30 @@ fn privileged_loop_peer_services() {
     );
     let proxy = proxy_server(peer, Arc::clone(&stop), Arc::clone(&proxy_completed));
     let dns = dns_server(peer, Arc::clone(&stop), Arc::clone(&dns_completed));
+    let udp = udp_server(peer, Arc::clone(&stop), Arc::clone(&udp_completed));
     std::fs::write(&ready_file, b"ready\n").unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(45);
-    while proxy_completed.load(Ordering::Relaxed) == 0
-        || dns_completed.load(Ordering::Relaxed) == 0
+    while proxy_completed.load(Ordering::Relaxed) < 4
+        || dns_completed.load(Ordering::Relaxed) < 2
+        || udp_completed.load(Ordering::Relaxed) < 3
         || provider_refreshed.load(Ordering::Relaxed) == 0
     {
-        assert!(Instant::now() < deadline, "peer services timed out");
+        assert!(
+            Instant::now() < deadline,
+            "peer services timed out: proxy={} dns={} udp={} refresh={}",
+            proxy_completed.load(Ordering::Relaxed),
+            dns_completed.load(Ordering::Relaxed),
+            udp_completed.load(Ordering::Relaxed),
+            provider_refreshed.load(Ordering::Relaxed)
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     stop.store(true, Ordering::Relaxed);
     provider.join().unwrap();
     proxy.join().unwrap();
     dns.join().unwrap();
+    udp.join().unwrap();
 }
 
 fn group_members(groups: &Value) -> Vec<String> {
@@ -629,6 +692,79 @@ fn ping(address: &str, ipv6: bool) -> Output {
         .unwrap()
 }
 
+fn gateway_client_round_trip() {
+    assert_eq!(std::env::var(GATEWAY_CLIENT_HELPER_ENV).as_deref(), Ok("1"));
+    let peer = required_peer();
+    let phase = std::env::var(GATEWAY_CLIENT_PHASE_ENV)
+        .unwrap_or_else(|_| panic!("set {GATEWAY_CLIENT_PHASE_ENV}"));
+
+    let mut stream = TcpStream::connect((GATEWAY_TCP_TARGET, 443)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(TUNNEL_PAYLOAD).unwrap();
+    let mut echoed = vec![0_u8; TUNNEL_PAYLOAD.len()];
+    stream.read_exact(&mut echoed).unwrap();
+    assert_eq!(echoed, TUNNEL_PAYLOAD);
+
+    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    udp.send_to(TUNNEL_PAYLOAD, (peer, UDP_PORT)).unwrap();
+    let mut response = [0_u8; 128];
+    let (read, source) = udp.recv_from(&mut response).unwrap();
+    assert_eq!(source, SocketAddr::from((peer, UDP_PORT)));
+    assert_eq!(&response[..read], TUNNEL_PAYLOAD);
+
+    let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in [phase.as_str(), "gateway", "example", "test"] {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    udp.send_to(&query, (GATEWAY_DNS_TARGET, 53)).unwrap();
+    let (read, source) = udp.recv_from(&mut response).unwrap();
+    assert_eq!(source, SocketAddr::from((GATEWAY_DNS_TARGET, 53)));
+    assert!(read >= 12);
+    assert_eq!(&response[..2], &[0x12, 0x34]);
+    assert_eq!(&response[6..8], &[0, 1]);
+}
+
+#[test]
+#[ignore = "runs as a forwarded client in the third privileged namespace"]
+fn privileged_tun_gateway_client() {
+    assert_privileged_environment();
+    gateway_client_round_trip();
+}
+
+fn run_gateway_client(phase: &str) {
+    let namespace = std::env::var(GATEWAY_CLIENT_NAMESPACE_ENV)
+        .unwrap_or_else(|_| panic!("set {GATEWAY_CLIENT_NAMESPACE_ENV}"));
+    let output = Command::new("ip")
+        .args(["netns", "exec", &namespace, "env"])
+        .arg(format!("{PRIVILEGED_TEST_ENV}=1"))
+        .arg(format!("{GATEWAY_CLIENT_HELPER_ENV}=1"))
+        .arg(format!("{GATEWAY_CLIENT_PHASE_ENV}={phase}"))
+        .arg(format!("{PEER_ADDRESS_ENV}={}", required_peer()))
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "privileged_tun_gateway_client",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "gateway client failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 #[ignore = "runs as uid 65534 inside the isolated TUN namespace test"]
 fn privileged_tun_unprivileged_icmp_client() {
@@ -745,6 +881,17 @@ fn wait_for_route_cleanup(table_id: u32, priority: u32, state: &Path) {
     }
 }
 
+fn runtime_reload(runtime: &RuntimeChild) {
+    let output = runtime.reload();
+    assert!(
+        output.status.success(),
+        "reload failed ({}): stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 #[ignore = "requires a TUN-capable namespace connected by veth to privileged_loop_peer_services"]
 fn privileged_tun_outbound_loop_exclusion() {
@@ -754,6 +901,8 @@ fn privileged_tun_outbound_loop_exclusion() {
     let peer_v6 = required_peer_v6();
     let peer_interface =
         std::env::var(PEER_INTERFACE_ENV).unwrap_or_else(|_| panic!("set {PEER_INTERFACE_ENV}"));
+    let gateway_interface = std::env::var(GATEWAY_INTERFACE_ENV)
+        .unwrap_or_else(|_| panic!("set {GATEWAY_INTERFACE_ENV}"));
     let refresh_gate = required_path(REFRESH_FILE_ENV);
     assert!(!refresh_gate.exists(), "refresh gate must start absent");
     let _refresh_cleanup = RemoveFile(refresh_gate.clone());
@@ -765,7 +914,7 @@ fn privileged_tun_outbound_loop_exclusion() {
     assert!(tun_name.len() <= 15);
     let root = TempRoot::new();
     root.write_profile(peer, true);
-    let mut runtime = RuntimeChild::spawn(&root, &tun_name, table_id, priority);
+    let mut runtime = RuntimeChild::spawn(&root, &tun_name, table_id, priority, &gateway_interface);
 
     wait_for_group_members(&mut runtime, &["Provider-A"], "initial provider load");
     assert_uid_bypass_rule(priority);
@@ -775,16 +924,11 @@ fn privileged_tun_outbound_loop_exclusion() {
     wait_for_provider_refresh(&mut runtime);
     query_dns(&runtime);
     proxy_round_trip(&runtime);
+    run_gateway_client("initial");
     run_icmp_client(peer, peer_v6, true);
     root.write_profile(peer, false);
-    let reload = runtime.reload();
-    assert!(
-        reload.status.success(),
-        "disable ICMP reload failed ({}): stdout={} stderr={}",
-        reload.status,
-        String::from_utf8_lossy(&reload.stdout),
-        String::from_utf8_lossy(&reload.stderr)
-    );
+    runtime_reload(&runtime);
+    run_gateway_client("reload");
     run_icmp_client(peer, peer_v6, false);
 
     let output = runtime.terminate();
@@ -802,5 +946,23 @@ fn privileged_tun_outbound_loop_exclusion() {
     );
     assert!(logs.contains("Linux TUN route plan applied"), "{logs}");
     assert!(logs.contains("Linux TUN route plan rolled back"), "{logs}");
+    wait_for_route_cleanup(table_id, priority, &root.state());
+
+    let mut restarted =
+        RuntimeChild::spawn(&root, &tun_name, table_id, priority, &gateway_interface);
+    wait_for_group_members(
+        &mut restarted,
+        &["Provider-B"],
+        "second startup provider load",
+    );
+    run_gateway_client("restart");
+    let output = restarted.terminate();
+    assert!(
+        output.status.success(),
+        "second Spike SIGTERM failed ({}): stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     wait_for_route_cleanup(table_id, priority, &root.state());
 }
