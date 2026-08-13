@@ -1070,10 +1070,13 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "drops classified QUIC datagrams on transparent TUN and TPROXY paths according to the global and resolved leaf policy modes",
         ),
+        "icmp-forwarding" => classified(
+            CapabilityStatus::Partial,
+            "forwards IPv4 echo requests captured by Linux TUN through a direct ping socket; IPv6 and proxy-policy ICMP forwarding are not implemented",
+        ),
         "replica"
         | "http-api-tls"
         | "ipv6-vif"
-        | "icmp-forwarding"
         | "bypass-system"
         | "proxy-settings-interface"
         | "show-primary-interface-changed-notification"
