@@ -32,7 +32,7 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     let mut address = unsafe { std::mem::zeroed::<libc::sockaddr_nl>() };
     address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
     address.nl_pid = 0;
-    address.nl_groups = groups;
+    address.nl_groups = groups as u32;
     let bound = unsafe {
         libc::bind(
             fd.as_raw_fd(),
@@ -59,6 +59,8 @@ async fn wait_and_drain(
     fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     buffer: &mut [u8],
 ) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
     loop {
         let mut ready = fd.readable().await?;
         match recv_events(fd.get_ref().as_raw_fd(), buffer) {
