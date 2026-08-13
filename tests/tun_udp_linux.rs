@@ -178,8 +178,13 @@ impl UdpServer {
             .unwrap();
         let address = socket.local_addr().unwrap();
         let thread = std::thread::spawn(move || {
-            let mut buffer = [0u8; 2048];
-            for expected in [b"ordinary-one".as_slice(), b"ordinary-two".as_slice()] {
+            let mut buffer = [0u8; 8_192];
+            let large_payload = vec![0x5a; 4_000];
+            for expected in [
+                b"ordinary-one".as_slice(),
+                b"ordinary-two".as_slice(),
+                large_payload.as_slice(),
+            ] {
                 let (read, peer) = socket.recv_from(&mut buffer).unwrap();
                 assert_eq!(&buffer[..read], expected);
                 let mut response = b"echo:".to_vec();
@@ -264,7 +269,7 @@ fn connected_client(target: SocketAddr) -> UdpSocket {
 
 fn exchange(socket: &UdpSocket, request: &[u8]) -> Vec<u8> {
     socket.send(request).unwrap();
-    let mut response = vec![0u8; 2048];
+    let mut response = vec![0u8; 8_192];
     let read = socket.recv(&mut response).unwrap();
     response.truncate(read);
     response
@@ -362,6 +367,14 @@ fn privileged_tun_udp_datagram_dns_and_idle_recovery() {
     assert_ne!(second_id, first_id);
     let second = wait_for_recent(&runtime, second_id);
     assert_eq!(second["ok"], true);
+
+    let large_payload = vec![0x5a; 4_000];
+    let mut expected_large_response = b"echo:".to_vec();
+    expected_large_response.extend_from_slice(&large_payload);
+    assert_eq!(
+        exchange(&echo_client, &large_payload),
+        expected_large_response
+    );
 
     let response = exchange(&dns_client, &query);
     assert!(response.len() > 12);

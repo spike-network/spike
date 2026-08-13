@@ -14,7 +14,7 @@ use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
@@ -34,11 +34,250 @@ const MAX_DRIVER_SLEEP: Duration = Duration::from_secs(1);
 const UDP_PACKET_CHANNEL_SIZE: usize = 256;
 /// Maximum consecutive UDP packets while TCP egress is also ready.
 const UDP_PRIORITY_BURST: usize = 8;
+const IPV4_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_IPV4_FRAGMENT_DATAGRAMS: usize = 256;
+const MAX_IPV4_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TunEgressClass {
     Tcp,
     Udp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Ipv4FragmentKey {
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    protocol: u8,
+    identification: u16,
+}
+
+struct Ipv4FragmentDatagram {
+    created_at: Instant,
+    header: Option<Vec<u8>>,
+    fragments: BTreeMap<usize, Vec<u8>>,
+    total_payload_len: Option<usize>,
+    buffered_bytes: usize,
+}
+
+impl Ipv4FragmentDatagram {
+    fn new(now: Instant) -> Self {
+        Self {
+            created_at: now,
+            header: None,
+            fragments: BTreeMap::new(),
+            total_payload_len: None,
+            buffered_bytes: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Ipv4FragmentReassembler {
+    datagrams: HashMap<Ipv4FragmentKey, Ipv4FragmentDatagram>,
+    buffered_bytes: usize,
+}
+
+impl Ipv4FragmentReassembler {
+    fn push(&mut self, packet: Vec<u8>, now: Instant) -> Result<Option<Vec<u8>>, &'static str> {
+        self.prune_expired(now);
+        let metadata = ipv4_fragment_metadata(&packet)?;
+        let Some(metadata) = metadata else {
+            return Ok(Some(packet));
+        };
+        if !self.datagrams.contains_key(&metadata.key)
+            && self.datagrams.len() >= MAX_IPV4_FRAGMENT_DATAGRAMS
+        {
+            self.evict_oldest();
+        }
+        let datagram = self
+            .datagrams
+            .entry(metadata.key)
+            .or_insert_with(|| Ipv4FragmentDatagram::new(now));
+        let payload = packet[metadata.header_len..metadata.total_len].to_vec();
+        let payload_end = metadata
+            .offset
+            .checked_add(payload.len())
+            .ok_or("IPv4 fragment offset overflow")?;
+        let reassembled_header_len = datagram
+            .header
+            .as_ref()
+            .map_or(metadata.header_len, Vec::len);
+        if payload_end > usize::from(u16::MAX) - reassembled_header_len {
+            self.remove(&metadata.key);
+            return Err("IPv4 fragmented datagram exceeds the maximum packet length");
+        }
+        if datagram
+            .total_payload_len
+            .is_some_and(|total| payload_end > total)
+        {
+            self.remove(&metadata.key);
+            return Err("IPv4 fragment exceeds the final datagram length");
+        }
+        if datagram.fragments.iter().any(|(&offset, existing)| {
+            let existing_end = offset + existing.len();
+            metadata.offset < existing_end && offset < payload_end
+        }) {
+            self.remove(&metadata.key);
+            return Err("overlapping IPv4 fragments are not accepted");
+        }
+        if metadata.offset == 0 {
+            if datagram
+                .header
+                .as_ref()
+                .is_some_and(|header| header != &packet[..metadata.header_len])
+            {
+                self.remove(&metadata.key);
+                return Err("conflicting first IPv4 fragment headers");
+            }
+            datagram.header = Some(packet[..metadata.header_len].to_vec());
+        }
+        if !metadata.more_fragments {
+            if datagram
+                .total_payload_len
+                .is_some_and(|total| total != payload_end)
+                || datagram
+                    .fragments
+                    .iter()
+                    .any(|(&offset, fragment)| offset.saturating_add(fragment.len()) > payload_end)
+            {
+                self.remove(&metadata.key);
+                return Err("conflicting final IPv4 fragment lengths");
+            }
+            datagram.total_payload_len = Some(payload_end);
+        }
+        datagram.buffered_bytes += payload.len();
+        self.buffered_bytes += payload.len();
+        datagram.fragments.insert(metadata.offset, payload);
+        if self.buffered_bytes > MAX_IPV4_FRAGMENT_BYTES {
+            self.remove(&metadata.key);
+            return Err("IPv4 fragment reassembly memory limit reached");
+        }
+        let complete = datagram.header.is_some()
+            && datagram.total_payload_len.is_some_and(|total| {
+                let mut cursor = 0usize;
+                for (&offset, fragment) in &datagram.fragments {
+                    if offset != cursor {
+                        return false;
+                    }
+                    cursor += fragment.len();
+                }
+                cursor == total
+            });
+        if !complete {
+            return Ok(None);
+        }
+        let mut datagram = self
+            .datagrams
+            .remove(&metadata.key)
+            .expect("complete fragment datagram must remain present");
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(datagram.buffered_bytes);
+        let mut packet = datagram
+            .header
+            .take()
+            .expect("complete datagram has header");
+        let header_len = packet.len();
+        for (_, fragment) in datagram.fragments {
+            packet.extend_from_slice(&fragment);
+        }
+        let total_len =
+            u16::try_from(packet.len()).map_err(|_| "reassembled IPv4 packet is too large")?;
+        packet[2..4].copy_from_slice(&total_len.to_be_bytes());
+        packet[6..8].copy_from_slice(&0u16.to_be_bytes());
+        packet[10..12].fill(0);
+        let checksum = internet_checksum(&[&packet[..header_len]]);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+        Ok(Some(packet))
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let expired: Vec<Ipv4FragmentKey> = self
+            .datagrams
+            .iter()
+            .filter(|(_, datagram)| {
+                now.duration_since(datagram.created_at) >= IPV4_FRAGMENT_TIMEOUT
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            self.remove(&key);
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some(key) = self
+            .datagrams
+            .iter()
+            .min_by_key(|(_, datagram)| datagram.created_at)
+            .map(|(key, _)| *key)
+        {
+            self.remove(&key);
+        }
+    }
+
+    fn remove(&mut self, key: &Ipv4FragmentKey) {
+        if let Some(datagram) = self.datagrams.remove(key) {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(datagram.buffered_bytes);
+        }
+    }
+}
+
+struct Ipv4FragmentMetadata {
+    key: Ipv4FragmentKey,
+    header_len: usize,
+    total_len: usize,
+    offset: usize,
+    more_fragments: bool,
+}
+
+fn ipv4_fragment_metadata(
+    packet: &[u8],
+) -> std::result::Result<Option<Ipv4FragmentMetadata>, &'static str> {
+    let Some(version_and_header_length) = packet.first().copied() else {
+        return Err("empty IP packet");
+    };
+    if version_and_header_length >> 4 != 4 {
+        return Ok(None);
+    }
+    if packet.len() < 20 {
+        return Err("IPv4 packet is shorter than its minimum header");
+    }
+    let header_len = usize::from(version_and_header_length & 0x0f) * 4;
+    if header_len < 20 || packet.len() < header_len {
+        return Err("IPv4 header length is invalid");
+    }
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_len < header_len || total_len > packet.len() {
+        return Err("IPv4 total length is invalid");
+    }
+    let flags_and_offset = u16::from_be_bytes([packet[6], packet[7]]);
+    if flags_and_offset & 0x8000 != 0 {
+        return Err("IPv4 reserved fragment flag is set");
+    }
+    if flags_and_offset & 0x4000 != 0 && flags_and_offset & 0x3fff != 0 {
+        return Err("IPv4 packet sets DF while fragmented");
+    }
+    let more_fragments = flags_and_offset & 0x2000 != 0;
+    let offset = usize::from(flags_and_offset & 0x1fff) * 8;
+    if !more_fragments && offset == 0 {
+        return Ok(None);
+    }
+    let payload_len = total_len - header_len;
+    if payload_len == 0 || (more_fragments && payload_len % 8 != 0) {
+        return Err("IPv4 non-final fragment payload must be non-empty and 8-byte aligned");
+    }
+    Ok(Some(Ipv4FragmentMetadata {
+        key: Ipv4FragmentKey {
+            source: Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]),
+            destination: Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
+            protocol: packet[9],
+            identification: u16::from_be_bytes([packet[4], packet[5]]),
+        },
+        header_len,
+        total_len,
+        offset,
+        more_fragments,
+    }))
 }
 
 #[derive(Debug, Default)]
@@ -107,20 +346,23 @@ pub(crate) struct TunPacketSink {
 
 impl TunPacketSink {
     pub(crate) fn max_udp_payload(&self) -> usize {
-        self.mtu.saturating_sub(28)
+        usize::from(u16::MAX).saturating_sub(28)
     }
 
     pub(crate) async fn send_udp_reply(&self, flow: TunUdpFlow, payload: &[u8]) -> Result<()> {
-        let packet = encode_ipv4_udp_reply(
+        let packets = encode_ipv4_udp_reply(
             flow,
             payload,
             self.mtu,
             self.next_ipv4_id.fetch_add(1, Ordering::Relaxed),
         )?;
-        self.packets
-            .send(packet)
-            .await
-            .map_err(|_| anyhow::anyhow!("Linux TUN packet writer stopped"))
+        for packet in packets {
+            self.packets
+                .send(packet)
+                .await
+                .map_err(|_| anyhow::anyhow!("Linux TUN packet writer stopped"))?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn send_udp_admin_prohibited(
@@ -725,23 +967,18 @@ fn encode_ipv4_udp_reply(
     payload: &[u8],
     mtu: usize,
     ipv4_id: u16,
-) -> Result<Vec<u8>> {
+) -> Result<Vec<Vec<u8>>> {
     let total_length = 20usize
         .checked_add(8)
         .and_then(|length| length.checked_add(payload.len()))
         .context("UDP reply length overflow")?;
-    if total_length > mtu {
-        bail!(
-            "UDP reply is {total_length} bytes, larger than TUN MTU {mtu}; IPv4 fragmentation is not supported"
-        );
-    }
     let total_length_u16 = u16::try_from(total_length).context("UDP reply exceeds IPv4 length")?;
     let udp_length = u16::try_from(8 + payload.len()).context("UDP reply exceeds UDP length")?;
     let mut packet = vec![0u8; total_length];
     packet[0] = 0x45;
     packet[2..4].copy_from_slice(&total_length_u16.to_be_bytes());
     packet[4..6].copy_from_slice(&ipv4_id.to_be_bytes());
-    packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    packet[6..8].copy_from_slice(&if total_length > mtu { 0 } else { 0x4000u16 }.to_be_bytes());
     packet[8] = 64;
     packet[9] = 17;
     packet[12..16].copy_from_slice(&flow.destination.ip().octets());
@@ -768,7 +1005,60 @@ fn encode_ipv4_udp_reply(
         }
         .to_be_bytes(),
     );
-    Ok(packet)
+    if total_length <= mtu {
+        return Ok(vec![packet]);
+    }
+    fragment_ipv4_packet(&packet, mtu)
+}
+
+fn fragment_ipv4_packet(packet: &[u8], mtu: usize) -> Result<Vec<Vec<u8>>> {
+    let Some(metadata) = ipv4_fragment_metadata(packet).map_err(anyhow::Error::msg)? else {
+        if packet.len() < 20 || packet[0] >> 4 != 4 {
+            bail!("cannot fragment a non-IPv4 packet");
+        }
+        let header_len = usize::from(packet[0] & 0x0f) * 4;
+        if header_len < 20 || header_len > packet.len() {
+            bail!("cannot fragment an IPv4 packet with an invalid header");
+        }
+        let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+        if total_len != packet.len() {
+            bail!("cannot fragment an IPv4 packet with an invalid total length");
+        }
+        let flags_and_offset = u16::from_be_bytes([packet[6], packet[7]]);
+        if flags_and_offset & 0x4000 != 0 {
+            bail!("cannot fragment an IPv4 packet with DF set");
+        }
+        let fragment_payload_len = (mtu.saturating_sub(header_len) / 8) * 8;
+        if fragment_payload_len == 0 {
+            bail!("TUN MTU {mtu} is too small for IPv4 fragmentation");
+        }
+        let payload = &packet[header_len..total_len];
+        let mut fragments = Vec::with_capacity(payload.len().div_ceil(fragment_payload_len));
+        for (index, chunk) in payload.chunks(fragment_payload_len).enumerate() {
+            let offset = index * fragment_payload_len;
+            let more_fragments = offset + chunk.len() < payload.len();
+            let fragment_len = header_len + chunk.len();
+            let mut fragment = Vec::with_capacity(fragment_len);
+            fragment.extend_from_slice(&packet[..header_len]);
+            fragment.extend_from_slice(chunk);
+            fragment[2..4].copy_from_slice(
+                &u16::try_from(fragment_len)
+                    .context("IPv4 fragment length overflow")?
+                    .to_be_bytes(),
+            );
+            let offset_units =
+                u16::try_from(offset / 8).context("IPv4 fragment offset overflow")?;
+            let flags_and_offset = (if more_fragments { 0x2000 } else { 0 }) | offset_units;
+            fragment[6..8].copy_from_slice(&flags_and_offset.to_be_bytes());
+            fragment[10..12].fill(0);
+            let checksum = internet_checksum(&[&fragment[..header_len]]);
+            fragment[10..12].copy_from_slice(&checksum.to_be_bytes());
+            fragments.push(fragment);
+        }
+        return Ok(fragments);
+    };
+    let _ = metadata;
+    bail!("cannot fragment an already fragmented IPv4 packet")
 }
 
 fn encode_ipv4_udp_admin_prohibited(
@@ -938,9 +1228,18 @@ fn enqueue_linux_packet(
     shared: &Arc<SharedStack>,
     semaphore: &Arc<Semaphore>,
     udp_tx: &mpsc::Sender<TunUdpDatagram>,
+    fragments: &mut Ipv4FragmentReassembler,
     accepting: bool,
     packet: Vec<u8>,
 ) -> Result<()> {
+    let packet = match fragments.push(packet, Instant::now()) {
+        Ok(Some(packet)) => packet,
+        Ok(None) => return Ok(()),
+        Err(reason) => {
+            tracing::debug!(reason, "dropping malformed TUN IPv4 fragment");
+            return Ok(());
+        }
+    };
     match parse_ipv4_udp_packet(&packet) {
         Ok(Some(datagram)) => {
             if accepting {
@@ -1030,8 +1329,10 @@ async fn run_linux_driver(
     let mut udp_outbound_open = true;
     let mut pending_udp_outbound = None;
     let mut egress_scheduler = TunEgressScheduler::default();
+    let mut fragments = Ipv4FragmentReassembler::default();
     tracing::info!(interface = %interface_name, "Linux TUN IPv4 forwarding started");
     loop {
+        fragments.prune_expired(Instant::now());
         let (accepted, delay) = poll_stack(&shared)?;
         for connection in accepted {
             if accepting {
@@ -1136,6 +1437,7 @@ async fn run_linux_driver(
                             &shared,
                             &semaphore,
                             &udp_tx,
+                            &mut fragments,
                             accepting,
                             read_buffer[..read].to_vec(),
                         )?;
@@ -1260,8 +1562,10 @@ mod tests {
             source: "192.0.2.10:41000".parse().unwrap(),
             destination: "198.18.0.2:53".parse().unwrap(),
         };
-        let packet = encode_ipv4_udp_reply(flow, b"response", 1500, 7).unwrap();
-        let reply = parse_ipv4_udp_packet(&packet).unwrap().unwrap();
+        let packets = encode_ipv4_udp_reply(flow, b"response", 1500, 7).unwrap();
+        assert_eq!(packets.len(), 1);
+        let packet = &packets[0];
+        let reply = parse_ipv4_udp_packet(packet).unwrap().unwrap();
         assert_eq!(reply.flow.source, flow.destination);
         assert_eq!(reply.flow.destination, flow.source);
         assert_eq!(reply.payload, b"response");
@@ -1300,11 +1604,98 @@ mod tests {
             source: "192.0.2.10:41000".parse().unwrap(),
             destination: "198.18.0.2:53".parse().unwrap(),
         };
-        assert!(encode_ipv4_udp_reply(flow, &[0; 1473], 1500, 0).is_err());
+        let fragments = encode_ipv4_udp_reply(flow, &[0; 1473], 1500, 0).unwrap();
+        assert_eq!(fragments.len(), 2);
 
         let mut invalid = udp_packet(b"query");
         invalid[24..26].copy_from_slice(&8u16.to_be_bytes());
         assert!(parse_ipv4_udp_packet(&invalid).is_err());
+    }
+
+    #[test]
+    fn reassembles_out_of_order_ipv4_udp_fragments() {
+        let flow = TunUdpFlow {
+            source: "192.0.2.10:41000".parse().unwrap(),
+            destination: "198.18.0.2:53".parse().unwrap(),
+        };
+        let payload = vec![0x5a; 4_000];
+        let fragments = encode_ipv4_udp_reply(flow, &payload, 1500, 17).unwrap();
+        assert_eq!(fragments.len(), 3);
+        assert!(fragments[..2].iter().all(|fragment| u16::from_be_bytes([
+            fragment[6],
+            fragment[7]
+        ]) & 0x2000
+            != 0));
+        assert_eq!(
+            u16::from_be_bytes([fragments[2][6], fragments[2][7]]) & 0x2000,
+            0
+        );
+        let mut reassembler = Ipv4FragmentReassembler::default();
+        let now = Instant::now();
+        assert!(
+            reassembler
+                .push(fragments[2].clone(), now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reassembler
+                .push(fragments[0].clone(), now)
+                .unwrap()
+                .is_none()
+        );
+        let packet = reassembler
+            .push(fragments[1].clone(), now)
+            .unwrap()
+            .expect("all fragments should complete the packet");
+        let datagram = parse_ipv4_udp_packet(&packet).unwrap().unwrap();
+        assert_eq!(datagram.flow.source, flow.destination);
+        assert_eq!(datagram.flow.destination, flow.source);
+        assert_eq!(datagram.payload, payload);
+        assert_eq!(internet_checksum(&[&packet[..20]]), 0);
+    }
+
+    #[test]
+    fn drops_overlapping_and_expired_ipv4_fragment_sets() {
+        let flow = TunUdpFlow {
+            source: "192.0.2.10:41000".parse().unwrap(),
+            destination: "198.18.0.2:53".parse().unwrap(),
+        };
+        let fragments = encode_ipv4_udp_reply(flow, &[0x33; 2_000], 600, 18).unwrap();
+        let mut overlap = fragments[1].clone();
+        overlap[6..8].copy_from_slice(&0x2001u16.to_be_bytes());
+        overlap[10..12].fill(0);
+        let checksum = internet_checksum(&[&overlap[..20]]);
+        overlap[10..12].copy_from_slice(&checksum.to_be_bytes());
+        let now = Instant::now();
+        let mut reassembler = Ipv4FragmentReassembler::default();
+        assert!(
+            reassembler
+                .push(fragments[0].clone(), now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(reassembler.push(overlap, now).is_err());
+        assert!(reassembler.datagrams.is_empty());
+        assert_eq!(reassembler.buffered_bytes, 0);
+
+        assert!(
+            reassembler
+                .push(fragments[0].clone(), now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reassembler
+                .push(
+                    fragments[1].clone(),
+                    now + IPV4_FRAGMENT_TIMEOUT + Duration::from_millis(1),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reassembler.datagrams.len(), 1);
+        assert_eq!(reassembler.buffered_bytes, fragments[1].len() - 20);
     }
 
     #[test]
