@@ -33,6 +33,7 @@ fn base_images_and_release_build_are_reproducibly_pinned() {
     assert_pinned_image(build_arg("RUST_IMAGE"), "rust:1.97.1-slim-bookworm");
     assert_pinned_image(build_arg("RUNTIME_IMAGE"), "debian:bookworm-20260713-slim");
     assert!(DOCKERFILE.contains("cargo build --locked --release"));
+    assert!(DOCKERFILE.contains("ENV SPIKE_BUILD_GIT_COMMIT=${REVISION}"));
     assert_eq!(build_arg("IPROUTE2_VERSION"), "6.1.0-3");
     assert_eq!(build_arg("NFTABLES_VERSION"), "1.0.6-2+deb12u2");
     assert!(DOCKERFILE.contains("iproute2=${IPROUTE2_VERSION}"));

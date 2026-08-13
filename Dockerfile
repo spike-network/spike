@@ -15,6 +15,9 @@ RUN npm run build
 
 FROM ${RUST_IMAGE} AS builder
 
+ARG REVISION=unknown
+ENV SPIKE_BUILD_GIT_COMMIT=${REVISION}
+
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY build.rs ./
