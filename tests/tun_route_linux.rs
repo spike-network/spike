@@ -32,19 +32,36 @@ impl TempRoot {
         self.0.join("state")
     }
 
-    fn write_profile(&self, included: &[&str], excluded: &[&str]) {
+    fn write_profile(
+        &self,
+        ipv4_included: &[&str],
+        ipv4_excluded: &[&str],
+        ipv6_included: &[&str],
+        ipv6_excluded: &[&str],
+    ) {
         std::fs::write(
             self.profile(),
             format!(
                 "[General]\n\
                  loglevel = info\n\
                  mixed-port = 0\n\
+                 ipv6-vif = always\n\
                  tun-included-routes = {}\n\
                  tun-excluded-routes = {}\n\
                  [Rule]\n\
                  FINAL,REJECT\n",
-                included.join(", "),
-                excluded.join(", ")
+                ipv4_included
+                    .iter()
+                    .chain(ipv6_included)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                ipv4_excluded
+                    .iter()
+                    .chain(ipv6_excluded)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         )
         .unwrap();
@@ -81,6 +98,8 @@ impl RuntimeChild {
                 name,
                 "--tun-address",
                 "198.19.252.1/30",
+                "--tun-ipv6-address",
+                "fd00:6152:4::1/64",
                 "--tun-auto-route",
                 "--tun-route-table",
                 &table.to_string(),
@@ -234,15 +253,15 @@ impl ForeignObjects {
 
     fn assert_present(&self) {
         assert!(
-            rules().iter().any(|rule| {
+            rules("-4").iter().any(|rule| {
                 numeric(rule.get("priority")) == Some(self.rule_priority)
-                    && rule_destination(rule) == "192.0.2.0/24"
+                    && rule_destination(rule, "-4") == "192.0.2.0/24"
                     && table(rule.get("table")) == Some(254)
                     && rule.get("protocol").is_none()
             }),
             "foreign rule disappeared"
         );
-        assert_eq!(route_table(self.route_table).len(), 1);
+        assert_eq!(route_table("-4", self.route_table).len(), 1);
     }
 }
 
@@ -301,13 +320,21 @@ fn ip_ok(arguments: &[&str]) -> Output {
     output
 }
 
-fn rules() -> Vec<Value> {
-    serde_json::from_slice(&ip_ok(&["-json", "-4", "rule", "show"]).stdout).unwrap()
+fn rules(family: &str) -> Vec<Value> {
+    serde_json::from_slice(&ip_ok(&["-json", family, "rule", "show"]).stdout).unwrap()
 }
 
-fn route_table(table: u32) -> Vec<Value> {
+fn route_table(family: &str, table: u32) -> Vec<Value> {
     serde_json::from_slice(
-        &ip_ok(&["-json", "-4", "route", "show", "table", &table.to_string()]).stdout,
+        &ip_ok(&[
+            "-json",
+            family,
+            "route",
+            "show",
+            "table",
+            &table.to_string(),
+        ])
+        .stdout,
     )
     .unwrap()
 }
@@ -327,22 +354,22 @@ fn table(value: Option<&Value>) -> Option<u32> {
     }
 }
 
-fn rule_destination(rule: &Value) -> String {
+fn rule_destination(rule: &Value, family: &str) -> String {
     let Some(destination) = rule.get("dst").and_then(Value::as_str) else {
-        return "0.0.0.0/0".into();
+        return if family == "-4" { "0.0.0.0/0" } else { "::/0" }.into();
     };
     if destination.contains('/') {
         destination.into()
     } else {
         format!(
             "{destination}/{}",
-            numeric(rule.get("dstlen")).unwrap_or(32)
+            numeric(rule.get("dstlen")).unwrap_or(if family == "-4" { 32 } else { 128 })
         )
     }
 }
 
-fn managed_rule_signatures(priority: u32) -> Vec<String> {
-    let mut signatures = rules()
+fn managed_rule_signatures(family: &str, priority: u32) -> Vec<String> {
+    let mut signatures = rules(family)
         .into_iter()
         .filter(|rule| {
             rule.get("protocol").and_then(Value::as_str) == Some(SPIKE_ROUTE_PROTOCOL)
@@ -351,7 +378,7 @@ fn managed_rule_signatures(priority: u32) -> Vec<String> {
         .map(|rule| {
             let selector = match (numeric(rule.get("uid_start")), numeric(rule.get("uid_end"))) {
                 (Some(start), Some(end)) => format!("uid:{start}-{end}"),
-                _ => rule_destination(&rule),
+                _ => rule_destination(&rule, family),
             };
             format!(
                 "{}:{selector}:{}",
@@ -379,15 +406,30 @@ fn expected_signatures(priority: u32, entries: &[(&str, u32)]) -> Vec<String> {
         .collect()
 }
 
-fn wait_for_plan(runtime: &mut RuntimeChild, table_id: u32, priority: u32, expected: &[String]) {
+fn wait_for_plan(
+    runtime: &mut RuntimeChild,
+    table_id: u32,
+    priority: u32,
+    ipv4_expected: &[String],
+    ipv6_expected: &[String],
+) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let routes = route_table(table_id);
-        let route_ready = routes.iter().any(|route| {
+        let ipv4_routes = route_table("-4", table_id);
+        let ipv6_routes = route_table("-6", table_id);
+        let ipv4_ready = ipv4_routes.iter().any(|route| {
             route.get("dst").and_then(Value::as_str) == Some("default")
                 && route.get("protocol").and_then(Value::as_str) == Some(SPIKE_ROUTE_PROTOCOL)
         });
-        if route_ready && managed_rule_signatures(priority) == expected {
+        let ipv6_ready = ipv6_routes.iter().any(|route| {
+            route.get("dst").and_then(Value::as_str) == Some("default")
+                && route.get("protocol").and_then(Value::as_str) == Some(SPIKE_ROUTE_PROTOCOL)
+        });
+        if ipv4_ready
+            && ipv6_ready
+            && managed_rule_signatures("-4", priority) == ipv4_expected
+            && managed_rule_signatures("-6", priority) == ipv6_expected
+        {
             return;
         }
         runtime.assert_running("route plan convergence");
@@ -452,8 +494,10 @@ fn journal_files(state: &Path) -> Vec<PathBuf> {
 fn wait_for_clean(table_id: u32, priority: u32, state: &Path) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if route_table(table_id).is_empty()
-            && managed_rule_signatures(priority).is_empty()
+        if route_table("-4", table_id).is_empty()
+            && route_table("-6", table_id).is_empty()
+            && managed_rule_signatures("-4", priority).is_empty()
+            && managed_rule_signatures("-6", priority).is_empty()
             && journal_files(state).is_empty()
         {
             return;
@@ -503,7 +547,12 @@ fn privileged_tun_routes_reload_rollback_and_crash_recovery() {
     let tun_name = format!("spr{process:x}");
     assert!(tun_name.len() <= 15);
     let root = TempRoot::new();
-    root.write_profile(&["10.1.0.0/16"], &["10.0.0.0/8"]);
+    root.write_profile(
+        &["10.1.0.0/16"],
+        &["10.0.0.0/8"],
+        &["2001:db8:1::/48"],
+        &["2001:db8::/32"],
+    );
     let foreign = ForeignObjects::install(foreign_priority, foreign_table);
 
     let initial = expected_signatures(
@@ -514,13 +563,26 @@ fn privileged_tun_routes_reload_rollback_and_crash_recovery() {
             ("0.0.0.0/0", table_id),
         ],
     );
+    let ipv6_initial = expected_signatures(
+        priority,
+        &[
+            ("2001:db8:1::/48", table_id),
+            ("2001:db8::/32", 254),
+            ("::/0", table_id),
+        ],
+    );
     let mut runtime = RuntimeChild::spawn(&root, &tun_name, api_port, table_id, priority);
     runtime.wait_for_api(api_port);
-    wait_for_plan(&mut runtime, table_id, priority, &initial);
+    wait_for_plan(&mut runtime, table_id, priority, &initial, &ipv6_initial);
     foreign.assert_present();
     assert_eq!(journal_files(&root.state()).len(), 1);
 
-    root.write_profile(&["172.16.1.0/24"], &["172.16.0.0/12"]);
+    root.write_profile(
+        &["172.16.1.0/24"],
+        &["172.16.0.0/12"],
+        &["2001:db8:2::/48"],
+        &["2001:db8::/32"],
+    );
     runtime.signal(libc::SIGHUP);
     let reloaded = expected_signatures(
         priority,
@@ -530,7 +592,15 @@ fn privileged_tun_routes_reload_rollback_and_crash_recovery() {
             ("0.0.0.0/0", table_id),
         ],
     );
-    wait_for_plan(&mut runtime, table_id, priority, &reloaded);
+    let ipv6_reloaded = expected_signatures(
+        priority,
+        &[
+            ("2001:db8:2::/48", table_id),
+            ("2001:db8::/32", 254),
+            ("::/0", table_id),
+        ],
+    );
+    wait_for_plan(&mut runtime, table_id, priority, &reloaded, &ipv6_reloaded);
     // The profile write also wakes the file watcher, so it can enqueue a
     // second successful reload behind SIGHUP. Establish the baseline only
     // after both reload paths have gone quiet.
@@ -548,7 +618,12 @@ fn privileged_tun_routes_reload_rollback_and_crash_recovery() {
         "lookup",
         "main",
     ]);
-    root.write_profile(&["172.16.1.128/25", "172.16.1.0/24"], &["172.16.0.0/12"]);
+    root.write_profile(
+        &["172.16.1.128/25", "172.16.1.0/24"],
+        &["172.16.0.0/12"],
+        &["2001:db8:2:1::/64", "2001:db8:2::/48"],
+        &["2001:db8::/32"],
+    );
     let failed_reload = runtime.reload();
     assert!(
         !failed_reload.status.success(),
@@ -557,11 +632,12 @@ fn privileged_tun_routes_reload_rollback_and_crash_recovery() {
         String::from_utf8_lossy(&failed_reload.stderr)
     );
     assert_eq!(runtime.revision(), stable_revision);
-    assert_eq!(managed_rule_signatures(priority), reloaded);
+    assert_eq!(managed_rule_signatures("-4", priority), reloaded);
+    assert_eq!(managed_rule_signatures("-6", priority), ipv6_reloaded);
     assert!(
-        rules().iter().any(|rule| {
+        rules("-4").iter().any(|rule| {
             numeric(rule.get("priority")) == Some(conflicting_priority)
-                && rule_destination(rule) == "198.51.100.0/24"
+                && rule_destination(rule, "-4") == "198.51.100.0/24"
                 && rule.get("protocol").is_none()
         }),
         "failed reload removed a foreign rule"
@@ -581,7 +657,8 @@ fn privileged_tun_routes_reload_rollback_and_crash_recovery() {
     let crash = runtime.crash();
     assert!(!crash.status.success());
     assert_eq!(journal_files(&root.state()).len(), 1);
-    assert_eq!(managed_rule_signatures(priority), reloaded);
+    assert_eq!(managed_rule_signatures("-4", priority), reloaded);
+    assert_eq!(managed_rule_signatures("-6", priority), ipv6_reloaded);
 
     let recovered = expected_signatures(
         priority,
@@ -592,9 +669,24 @@ fn privileged_tun_routes_reload_rollback_and_crash_recovery() {
             ("0.0.0.0/0", table_id),
         ],
     );
+    let ipv6_recovered = expected_signatures(
+        priority,
+        &[
+            ("2001:db8:2:1::/64", table_id),
+            ("2001:db8:2::/48", table_id),
+            ("2001:db8::/32", 254),
+            ("::/0", table_id),
+        ],
+    );
     let mut restarted = RuntimeChild::spawn(&root, &tun_name, api_port, table_id, priority);
     restarted.wait_for_api(api_port);
-    wait_for_plan(&mut restarted, table_id, priority, &recovered);
+    wait_for_plan(
+        &mut restarted,
+        table_id,
+        priority,
+        &recovered,
+        &ipv6_recovered,
+    );
     assert_eq!(journal_files(&root.state()).len(), 1);
     foreign.assert_present();
 
@@ -632,7 +724,7 @@ fn privileged_tun_routes_reload_rollback_and_crash_recovery() {
     ));
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("contains a non-Spike route"));
-    let collision = route_table(table_id);
+    let collision = route_table("-4", table_id);
     assert_eq!(collision.len(), 1);
     assert_eq!(collision[0]["type"], "blackhole");
     ip_ok(&[

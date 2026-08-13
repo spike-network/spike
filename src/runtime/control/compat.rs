@@ -967,7 +967,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "ipv6-vif" => classified(
             CapabilityStatus::Partial,
-            "configures a Linux TUN IPv6 address in disabled/off, auto, or always mode; IPv6 capture forwarding and policy routing are not yet implemented",
+            "configures Linux TUN IPv6 addressing and family-scoped policy routing in disabled/off, auto, or always mode; IPv6 packet forwarding and TPROXY are not yet implemented",
         ),
         "dns-server" => classified(
             CapabilityStatus::Active,
