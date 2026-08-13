@@ -265,7 +265,10 @@ fn unix_control_supports_auth_cli_permissions_and_tcp_coexistence() {
         String::from_utf8_lossy(&route.stderr)
     );
     let route: Value = serde_json::from_slice(&route.stdout).unwrap();
-    assert_eq!(route["schema_version"], 1);
+    assert_eq!(
+        route["schema_version"],
+        spike_core::runtime::CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION
+    );
     assert_eq!(route["rule_policy"], "PROXY");
     assert_eq!(route["resolution"]["builtin_action"], "direct");
     assert_status_retry(&[
