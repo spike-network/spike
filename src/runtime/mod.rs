@@ -15,6 +15,7 @@ mod group_test_tasks;
 mod inbound;
 mod limits;
 mod listen;
+mod network_change;
 mod outbound;
 mod policy;
 mod provider;
@@ -84,11 +85,11 @@ pub use control::client::{
     ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask, ControlGroupTestTaskMetrics,
     ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlLatencyBucket,
     ControlLatencyHistogram, ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs,
-    ControlMatchedRule, ControlMetrics, ControlProvider, ControlProviderRefresh,
-    ControlProviderRefreshRequest, ControlProviderRefreshResult, ControlProviders,
-    ControlReadiness, ControlReadinessCheck, ControlReadinessStatus, ControlReload,
-    ControlReloadChange, ControlReloadClassification, ControlReloadIssue, ControlReloadPreview,
-    ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
+    ControlMatchedRule, ControlMetrics, ControlNetworkChange, ControlProvider,
+    ControlProviderRefresh, ControlProviderRefreshRequest, ControlProviderRefreshResult,
+    ControlProviders, ControlReadiness, ControlReadinessCheck, ControlReadinessStatus,
+    ControlReload, ControlReloadChange, ControlReloadClassification, ControlReloadIssue,
+    ControlReloadPreview, ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
     ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup, ControlSmartMember,
     ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTrafficMetrics,
 };

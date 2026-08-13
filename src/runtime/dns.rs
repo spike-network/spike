@@ -1205,7 +1205,7 @@ pub struct DnsResolver {
     inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightEntry>>>,
     /// Monotonic ids handed to singleflight flights for entry comparison.
     flight_ids: AtomicU64,
-    http: reqwest::Client,
+    http: arc_swap::ArcSwap<reqwest::Client>,
     tcp_pool: PlainTcpPool,
     dot_pool: DotPool,
     doq_pool: SessionCache<DoqSessionKey, DoqSession>,
@@ -1315,17 +1315,7 @@ impl DnsResolver {
                 "dns: dedicated DNS was explicitly configured but no supported upstream is usable; target queries will fail closed"
             );
         }
-        let mut builder = reqwest::Client::builder()
-            .timeout(QUERY_TIMEOUT)
-            .pool_max_idle_per_host(4);
-        // Preconfigure rustls with bundled webpki roots: reqwest's default
-        // rustls path loads the system CA store and fails where it does not
-        // exist (slim container images).
-        builder = match cached_tls_config(cfg.skip_cert_verify, true) {
-            Ok(tls) => builder.use_preconfigured_tls((*tls).clone()),
-            Err(_) => builder.use_rustls_tls(),
-        };
-        let http = builder.build().expect("DoH HTTP client must build");
+        let http = dns_http_client(cfg.skip_cert_verify);
         Arc::new_cyclic(|weak_self| Self {
             weak_self: weak_self.clone(),
             cfg,
@@ -1339,7 +1329,7 @@ impl DnsResolver {
             fake_store,
             inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             flight_ids: AtomicU64::new(0),
-            http,
+            http: arc_swap::ArcSwap::from_pointee(http),
             tcp_pool: PlainTcpPool::default(),
             dot_pool: DotPool::default(),
             doq_pool: SessionCache::new(DOQ_POOL_CAPACITY),
@@ -1833,6 +1823,34 @@ impl DnsResolver {
             cache_entries_removed,
             fake_ip_entries_removed,
         }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) async fn invalidate_network_state(&self) -> usize {
+        let cache_entries_removed = {
+            let mut cache = self.cache.write().await;
+            let removed = cache.len();
+            cache.clear();
+            self.cache_epoch.fetch_add(1, Ordering::Release);
+            removed
+        };
+        self.refreshing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.inflight.lock().await.clear();
+        self.bootstrap_addresses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.tcp_pool.clear();
+        self.dot_pool.clear();
+        self.doq_pool.retain(|_| false);
+        self.doh3_pool.retain(|_| false);
+        self.outbound_dns_pool.clear();
+        self.http
+            .store(Arc::new(dns_http_client(self.cfg.skip_cert_verify)));
+        cache_entries_removed
     }
 
     pub(crate) async fn metrics(&self) -> DnsMetricsSnapshot {
@@ -2507,8 +2525,8 @@ impl DnsResolver {
             }
             EncryptedUpstream::Doh { url } => {
                 let safe_url = redact_dns_endpoint(url);
-                let resp = self
-                    .http
+                let http = self.http.load_full();
+                let resp = http
                     .post(url)
                     .header("content-type", "application/dns-message")
                     .header("accept", "application/dns-message")
@@ -3439,6 +3457,20 @@ async fn parse_doh_body(response: hyper::Response<hyper::body::Incoming>) -> Res
     Ok(bytes)
 }
 
+fn dns_http_client(skip_cert_verify: bool) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .timeout(QUERY_TIMEOUT)
+        .pool_max_idle_per_host(4);
+    // Preconfigure rustls with bundled webpki roots: reqwest's default
+    // rustls path loads the system CA store and fails where it does not
+    // exist (slim container images).
+    builder = match cached_tls_config(skip_cert_verify, true) {
+        Ok(tls) => builder.use_preconfigured_tls((*tls).clone()),
+        Err(_) => builder.use_rustls_tls(),
+    };
+    builder.build().expect("DoH HTTP client must build")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DohHttpProtocol {
     Http1,
@@ -3574,6 +3606,14 @@ struct PlainTcpPool {
 }
 
 impl PlainTcpPool {
+    #[cfg(any(target_os = "linux", test))]
+    fn clear(&self) {
+        self.connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
     fn take(&self, key: &(String, u16)) -> Option<TcpStream> {
         let mut pool = self
             .connections
@@ -3887,6 +3927,14 @@ struct DotPool {
 }
 
 impl DotPool {
+    #[cfg(any(target_os = "linux", test))]
+    fn clear(&self) {
+        self.connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
     fn take(&self, key: &DotKey) -> Option<DotStream> {
         let mut pool = self
             .connections
@@ -3946,6 +3994,14 @@ struct OutboundDnsConnPool {
 }
 
 impl OutboundDnsConnPool {
+    #[cfg(any(target_os = "linux", test))]
+    fn clear(&self) {
+        self.connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
     fn take(&self, key: &str, policy: &str, generation: u64) -> Option<OutboundDnsConn> {
         let mut pool = self
             .connections
@@ -7960,6 +8016,34 @@ mod tests {
         assert!(aaaa.addresses.is_empty());
         assert_eq!(aaaa.steps[0].stage, "fake-ip");
         assert_eq!(aaaa.steps[0].status, "aaaa-suppressed");
+    }
+
+    #[tokio::test]
+    async fn network_change_clears_real_cache_but_preserves_fake_ip_leases() {
+        let resolver = DnsResolver::new(DnsConfig {
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        });
+        resolver.cache.write().await.insert(
+            "cached.example.test".into(),
+            CacheEntry {
+                ips: vec!["203.0.113.1".parse().unwrap()],
+                expires: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        let fake = resolver
+            .allocate_fake_ip("fake.example.test")
+            .await
+            .unwrap();
+        let removed = resolver.invalidate_network_state().await;
+
+        assert_eq!(removed, 1);
+        assert!(resolver.cache.read().await.is_empty());
+        assert_eq!(
+            resolver.fake_ip_domain(fake).await.as_deref(),
+            Some("fake.example.test")
+        );
     }
 
     #[tokio::test]

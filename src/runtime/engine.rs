@@ -471,6 +471,14 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         let plane_refresh = Arc::clone(&plane);
         tokio::spawn(control::run_provider_refresh_scheduler(plane_refresh))
     };
+    let network_change_task = {
+        let plane_network = Arc::clone(&plane);
+        tokio::spawn(async move {
+            if let Err(error) = crate::runtime::network_change::run(plane_network).await {
+                error!(%error, "network change listener exited");
+            }
+        })
+    };
 
     // Control API
     let mut control_tasks = JoinSet::new();
@@ -800,6 +808,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     control_tasks.abort_all();
     while control_tasks.join_next().await.is_some() {}
     provider_refresh_task.abort();
+    network_change_task.abort();
     signal_reload_task.abort();
     if let Some(task) = profile_watch_task {
         task.abort();

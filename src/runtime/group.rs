@@ -958,6 +958,62 @@ impl PolicyEngine {
         crate::runtime::outbound::external::clear_process_scopes(&prefix);
     }
 
+    /// Invalidate decisions and long-lived transports tied to the previous
+    /// network path while preserving explicit operator selections.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) async fn invalidate_network_state(&self) {
+        let automatic_groups = self
+            .table
+            .groups
+            .values()
+            .filter(|group| {
+                matches!(
+                    group.kind,
+                    GroupKind::UrlTest
+                        | GroupKind::Fallback
+                        | GroupKind::LoadBalance
+                        | GroupKind::Smart
+                )
+            })
+            .map(|group| group.name.clone())
+            .collect::<Vec<_>>();
+        let automatic_keys = automatic_groups
+            .iter()
+            .map(|group| policy_identity_key(group))
+            .collect::<HashSet<_>>();
+        let mut state = self.state.write().await;
+        state.health.retain(|key, _| {
+            let Some(separator) = key.find("\\0") else {
+                return true;
+            };
+            !automatic_keys.contains(&policy_identity_key(&key[..separator]))
+        });
+        state
+            .last_eval
+            .retain(|group, _| !automatic_keys.contains(&policy_identity_key(group)));
+        state
+            .url_test_winner
+            .retain(|group, _| !automatic_keys.contains(&policy_identity_key(group)));
+        state
+            .smart_last_selected
+            .retain(|group, _| !automatic_keys.contains(&policy_identity_key(group)));
+        state.smart_sites.retain(|key, _| {
+            key.split_once('\0')
+                .is_none_or(|(group, _)| !automatic_keys.contains(&policy_identity_key(group)))
+        });
+        state.smart_sites_by_age.retain(|(_, key)| {
+            key.split_once('\0')
+                .is_none_or(|(group, _)| !automatic_keys.contains(&policy_identity_key(group)))
+        });
+        state.sticky.clear();
+        drop(state);
+
+        for group in automatic_groups {
+            self.bump_policy_generation(&group);
+        }
+        self.clear_policy_scoped_sessions();
+    }
+
     fn bump_policy_generation(&self, group: &str) {
         let root = policy_identity_key(group);
         if !self.policy_generations.contains_key(&root) {
@@ -8032,6 +8088,38 @@ Balance = load-balance, Slow, Fast, timeout=1
             Some("Slow"),
             "when no tested member qualifies, configured order remains the fallback"
         );
+    }
+
+    #[tokio::test]
+    async fn network_change_invalidates_automatic_state_but_keeps_manual_selection() {
+        let engine = engine_from_profile(
+            "[Proxy Group]\nChosen = select, DIRECT, REJECT\nAuto = url-test, DIRECT, REJECT\n",
+        );
+        engine.select_member("Chosen", "REJECT").await.unwrap();
+        engine.select_member("Auto", "REJECT").await.unwrap();
+        engine.mark_alive("Auto", "DIRECT", Some(20)).await;
+        engine
+            .state
+            .write()
+            .await
+            .last_eval
+            .insert("Auto".into(), Instant::now());
+        let generation = engine.policy_generation("Auto").unwrap();
+
+        engine.invalidate_network_state().await;
+
+        let state = engine.state.read().await;
+        assert!(!state.health.contains_key(&health_key("Auto", "DIRECT")));
+        assert!(!state.last_eval.contains_key("Auto"));
+        assert_eq!(
+            state.selected.get("Chosen").map(String::as_str),
+            Some("REJECT")
+        );
+        assert_eq!(
+            state.selected.get("Auto").map(String::as_str),
+            Some("REJECT")
+        );
+        assert_ne!(engine.policy_generation("Auto").unwrap(), generation);
     }
 
     #[tokio::test]

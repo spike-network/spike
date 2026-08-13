@@ -1,0 +1,113 @@
+//! Operating-system network change notifications.
+
+use crate::runtime::control::ControlPlane;
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io;
+    use std::mem::size_of;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use tokio::io::unix::AsyncFd;
+    use tokio::time::{Duration, sleep};
+
+    const DEBOUNCE: Duration = Duration::from_millis(250);
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error()).context("open route netlink socket");
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let groups = libc::RTMGRP_LINK
+        | libc::RTMGRP_IPV4_IFADDR
+        | libc::RTMGRP_IPV6_IFADDR
+        | libc::RTMGRP_IPV4_ROUTE
+        | libc::RTMGRP_IPV6_ROUTE;
+    let mut address = unsafe { std::mem::zeroed::<libc::sockaddr_nl>() };
+    address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    address.nl_pid = 0;
+    address.nl_groups = groups;
+    let bound = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const address).cast::<libc::sockaddr>(),
+            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if bound < 0 {
+        return Err(io::Error::last_os_error()).context("bind route netlink socket");
+    }
+    let fd = AsyncFd::new(fd).context("register route netlink socket")?;
+    let mut buffer = [0_u8; 16 * 1024];
+
+    loop {
+        wait_and_drain(&fd, &mut buffer).await?;
+        sleep(DEBOUNCE).await;
+        drain_ready(&fd, &mut buffer)?;
+        plane.handle_network_change("netlink").await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_and_drain(
+    fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    buffer: &mut [u8],
+) -> std::io::Result<()> {
+    loop {
+        let mut ready = fd.readable().await?;
+        match recv_events(fd.get_ref().as_raw_fd(), buffer) {
+            Ok(()) => {
+                ready.clear_ready();
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                ready.clear_ready();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn drain_ready(
+    fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    buffer: &mut [u8],
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        match recv_events(fd.get_ref().as_raw_fd(), buffer) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn recv_events(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> std::io::Result<()> {
+    let received = unsafe {
+        libc::recv(
+            fd,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if received >= 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub(crate) async fn run(_plane: Arc<ControlPlane>) -> anyhow::Result<()> {
+    std::future::pending().await
+}

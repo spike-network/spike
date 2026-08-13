@@ -109,6 +109,16 @@ pub struct ControlListener {
     pub address: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlNetworkChange {
+    pub supported: bool,
+    pub events_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_changed_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_source: Option<String>,
+}
+
 /// Stable `/status` response consumed by `spike status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlStatus {
@@ -130,6 +140,8 @@ pub struct ControlStatus {
     pub gateway: Option<GatewayPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_refresh: Option<ControlProviderRefresh>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_change: Option<ControlNetworkChange>,
 }
 
 /// Overall and per-check state returned by `/ready`.

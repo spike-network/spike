@@ -2166,6 +2166,23 @@ fn print_control_status(status: &ControlStatus) {
             println!("provider_refresh_last_success_unix: {last_success_unix}");
         }
     }
+    if let Some(network) = &status.network_change {
+        println!(
+            "network_change: {} events={}",
+            if network.supported {
+                "supported"
+            } else {
+                "unsupported"
+            },
+            network.events_total
+        );
+        if let Some(changed_at) = network.last_changed_unix_ms {
+            println!("network_change_last_unix_ms: {changed_at}");
+        }
+        if let Some(source) = &network.last_source {
+            println!("network_change_source: {source}");
+        }
+    }
 }
 
 fn print_control_reload(reload: &ControlReload) {

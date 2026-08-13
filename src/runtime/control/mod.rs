@@ -45,6 +45,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -54,6 +55,15 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::RequestBodyTimeoutLayer;
 use tracing::{error, info, warn};
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unix_time_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
 
 /// Immutable snapshot swapped on reload.
 pub struct RuntimeSnapshot {
@@ -229,6 +239,8 @@ pub struct ControlPlane {
     selection_lock: tokio::sync::Mutex<()>,
     transparent: TransparentControl,
     readiness: Arc<RuntimeReadiness>,
+    network_change_events: AtomicU64,
+    last_network_change: StdMutex<Option<(u64, String)>>,
 }
 
 #[derive(Clone)]
@@ -289,6 +301,50 @@ impl ControlPlane {
             selection_lock: tokio::sync::Mutex::new(()),
             transparent,
             readiness,
+            network_change_events: AtomicU64::new(0),
+            last_network_change: StdMutex::new(None),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) async fn handle_network_change(&self, source: &str) {
+        let snap = self.state.load_full();
+        let dns_cache_entries_removed = snap.dns.invalidate_network_state().await;
+        snap.engine.invalidate_network_state().await;
+        let changed_at = unix_time_millis();
+        let events_total = self.network_change_events.fetch_add(1, Ordering::Relaxed) + 1;
+        *self
+            .last_network_change
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((changed_at, source.to_string()));
+        self.events.publish(
+            "network.changed",
+            serde_json::json!({
+                "revision": snap.revision,
+                "source": source,
+                "events_total": events_total,
+                "dns_cache_entries_removed": dns_cache_entries_removed,
+            }),
+        );
+        info!(
+            source,
+            events_total, dns_cache_entries_removed, "network change invalidated runtime state"
+        );
+    }
+
+    pub(crate) fn network_change_status(&self) -> crate::runtime::ControlNetworkChange {
+        let last = self
+            .last_network_change
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        crate::runtime::ControlNetworkChange {
+            supported: cfg!(target_os = "linux"),
+            events_total: self.network_change_events.load(Ordering::Relaxed),
+            last_changed_unix_ms: last.as_ref().map(|(changed_at, _)| *changed_at),
+            last_source: last.map(|(_, source)| source),
         }
     }
 
@@ -2266,6 +2322,7 @@ async fn control_status(State(state): State<ControlApiState>) -> Response {
         listeners: state.plane.listeners(),
         gateway: snap.gateway.as_ref().map(|gateway| gateway.plan().clone()),
         provider_refresh: Some(state.plane.provider_refresh_status()),
+        network_change: Some(state.plane.network_change_status()),
     };
     control_json(StatusCode::OK, status)
 }
