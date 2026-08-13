@@ -65,6 +65,8 @@ impl RuntimeChild {
                 "1500",
                 "--tun-address",
                 "198.18.0.1/15",
+                "--tun-ipv6-address",
+                "fd00:6152:6::1/64",
                 "--max-connections",
                 "1",
                 "--udp-session-idle-timeout",
@@ -399,8 +401,8 @@ fn privileged_tun_udp_datagram_dns_and_idle_recovery() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(logs.contains("Linux TUN IPv4 forwarding started"));
-    assert!(logs.contains("Linux TUN IPv4 UDP session manager started"));
-    assert!(logs.contains("Linux TUN IPv4 UDP session manager stopped"));
-    assert!(logs.contains("Linux TUN IPv4 forwarding stopped"));
+    assert!(logs.contains("Linux TUN forwarding started"));
+    assert!(logs.contains("Linux TUN UDP session manager started"));
+    assert!(logs.contains("Linux TUN UDP session manager stopped"));
+    assert!(logs.contains("Linux TUN forwarding stopped"));
 }

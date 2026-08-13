@@ -74,6 +74,8 @@ impl RuntimeChild {
                 "1500",
                 "--tun-address",
                 "198.18.0.1/15",
+                "--tun-ipv6-address",
+                "fd00:6152:7::1/64",
                 "--max-connections",
                 "4",
                 "--shutdown-deadline",

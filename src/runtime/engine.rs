@@ -231,7 +231,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let gateway_config = transparent_capture.then(|| {
         GatewayRuntimeConfig::new(
             opts.gateway.clone(),
-            opts.tun.iter().map(|tun| tun.ipv4_address.address()),
+            opts.tun.iter().flat_map(|tun| {
+                std::iter::once(tun.ipv4_address.address().into())
+                    .chain(tun.ipv6_address.map(|address| address.address().into()))
+            }),
         )
     });
     let runtime_metrics = crate::runtime::stats::RuntimeMetrics::new();

@@ -639,7 +639,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "Linux TUN routes require --tun-auto-route; IPv4 TUN/TPROXY gateway admission supports explicit interface/CIDR boundaries; IPv6 capture and MITM are absent".into(),
+            "Linux TUN routes require --tun-auto-route; TUN captures local IPv4/IPv6 TCP/UDP while TPROXY and forwarded gateway admission remain IPv4-only; MITM is absent".into(),
         ],
     }
 }
@@ -967,7 +967,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "ipv6-vif" => classified(
             CapabilityStatus::Partial,
-            "configures Linux TUN IPv6 addressing and family-scoped policy routing in disabled/off, auto, or always mode; IPv6 packet forwarding and TPROXY are not yet implemented",
+            "configures Linux TUN IPv6 addressing, local TCP/UDP/DNS forwarding, and family-scoped policy routing in disabled/off, auto, or always mode; IPv6 fake IPs, fragments, ICMP, forwarded admission, and TPROXY remain pending",
         ),
         "dns-server" => classified(
             CapabilityStatus::Active,

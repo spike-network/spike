@@ -66,6 +66,8 @@ impl RuntimeChild {
                 "1500",
                 "--tun-address",
                 "198.18.0.1/15",
+                "--tun-ipv6-address",
+                "fd00:6152:5::1/64",
                 "--tcp-idle-timeout",
                 "20",
                 "--shutdown-deadline",
@@ -371,7 +373,7 @@ fn privileged_tun_tcp_roundtrip_half_close_backpressure_and_cancellation() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(logs.contains("Linux TUN IPv4 forwarding started"));
-    assert!(logs.contains("Linux TUN IPv4 forwarding stopped"));
+    assert!(logs.contains("Linux TUN forwarding started"));
+    assert!(logs.contains("Linux TUN forwarding stopped"));
     assert!(logs.contains("shutdown connection drain complete"));
 }

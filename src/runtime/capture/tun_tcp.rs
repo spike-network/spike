@@ -1,4 +1,4 @@
-//! IPv4 TCP/UDP flow adaptation around one Linux TUN queue.
+//! Dual-stack TCP/UDP flow adaptation around one Linux TUN queue.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::runtime::control::RuntimeSnapshot;
@@ -16,7 +16,7 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -322,8 +322,8 @@ pub(crate) struct TunAcceptedConnection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TunUdpFlow {
-    pub source: SocketAddrV4,
-    pub destination: SocketAddrV4,
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
 }
 
 #[derive(Debug)]
@@ -346,16 +346,19 @@ pub(crate) struct TunPacketSink {
 
 impl TunPacketSink {
     pub(crate) fn max_udp_payload(&self) -> usize {
-        usize::from(u16::MAX).saturating_sub(28)
+        usize::from(u16::MAX).saturating_sub(48)
     }
 
     pub(crate) async fn send_udp_reply(&self, flow: TunUdpFlow, payload: &[u8]) -> Result<()> {
-        let packets = encode_ipv4_udp_reply(
-            flow,
-            payload,
-            self.mtu,
-            self.next_ipv4_id.fetch_add(1, Ordering::Relaxed),
-        )?;
+        let packets = match flow.source {
+            SocketAddr::V4(_) => encode_ipv4_udp_reply(
+                flow,
+                payload,
+                self.mtu,
+                self.next_ipv4_id.fetch_add(1, Ordering::Relaxed),
+            )?,
+            SocketAddr::V6(_) => vec![encode_ipv6_udp_reply(flow, payload, self.mtu)?],
+        };
         for packet in packets {
             self.packets
                 .send(packet)
@@ -370,12 +373,15 @@ impl TunPacketSink {
         flow: TunUdpFlow,
         payload: &[u8],
     ) -> Result<()> {
-        let packet = encode_ipv4_udp_admin_prohibited(
-            flow,
-            payload,
-            self.mtu,
-            self.next_ipv4_id.fetch_add(1, Ordering::Relaxed),
-        )?;
+        let packet = match flow.source {
+            SocketAddr::V4(_) => encode_ipv4_udp_admin_prohibited(
+                flow,
+                payload,
+                self.mtu,
+                self.next_ipv4_id.fetch_add(1, Ordering::Relaxed),
+            )?,
+            SocketAddr::V6(_) => encode_ipv6_udp_admin_prohibited(flow, payload, self.mtu)?,
+        };
         self.packets
             .send(packet)
             .await
@@ -718,8 +724,8 @@ async fn run_icmp_forwarder(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
-    source: SocketAddrV4,
-    destination: SocketAddrV4,
+    source: SocketAddr,
+    destination: SocketAddr,
 }
 
 struct FlowRecord {
@@ -751,12 +757,26 @@ impl StackState {
             addresses
                 .push(IpCidr::new(IpAddress::Ipv4(address), prefix))
                 .expect("one IPv4 address must fit in smoltcp interface storage");
+            if let Some(address) = config.ipv6_address {
+                addresses
+                    .push(IpCidr::new(
+                        IpAddress::Ipv6(address.address()),
+                        address.prefix(),
+                    ))
+                    .expect("one IPv6 address must fit in smoltcp interface storage");
+            }
         });
         interface.set_any_ip(true);
         interface
             .routes_mut()
             .add_default_ipv4_route(address)
             .context("install in-memory AnyIP route for TUN TCP stack")?;
+        if config.ipv6_address.is_some() {
+            interface
+                .routes_mut()
+                .add_default_ipv6_route(Ipv6Addr::UNSPECIFIED)
+                .context("install in-memory IPv6 AnyIP route for TUN TCP stack")?;
+        }
         Ok(Self {
             interface,
             device,
@@ -777,7 +797,7 @@ impl StackState {
         let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
         socket.set_nagle_enabled(false);
         let endpoint = IpEndpoint::new(
-            IpAddress::Ipv4(*flow.destination.ip()),
+            IpAddress::from(flow.destination.ip()),
             flow.destination.port(),
         );
         socket
@@ -852,8 +872,8 @@ impl StackState {
                     .expect("unaccepted flow must retain its connection permit");
                 accepted.push(TunAcceptedConnection {
                     stream: TunTcpStream::new(Arc::clone(shared), flow, handle),
-                    source: SocketAddr::V4(flow.source),
-                    destination: SocketAddr::V4(flow.destination),
+                    source: flow.source,
+                    destination: flow.destination,
                     permit,
                 });
             } else if (!record.accepted && closed)
@@ -1170,11 +1190,174 @@ fn parse_ipv4_udp_packet(
     }
     Ok(Some(TunUdpDatagram {
         flow: TunUdpFlow {
-            source: SocketAddrV4::new(source_ip, source_port),
-            destination: SocketAddrV4::new(destination_ip, destination_port),
+            source: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
+            destination: SocketAddr::V4(SocketAddrV4::new(destination_ip, destination_port)),
         },
         payload: udp[8..].to_vec(),
     }))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ipv6Transport {
+    next_header: u8,
+    offset: usize,
+    total_len: usize,
+    source: Ipv6Addr,
+    destination: Ipv6Addr,
+}
+
+fn parse_ipv6_transport(packet: &[u8]) -> std::result::Result<Option<Ipv6Transport>, &'static str> {
+    if packet.first().is_none_or(|byte| byte >> 4 != 6) {
+        return Ok(None);
+    }
+    if packet.len() < 40 {
+        return Err("IPv6 packet is shorter than its fixed header");
+    }
+    let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let total_len = 40usize
+        .checked_add(payload_len)
+        .ok_or("IPv6 payload length overflow")?;
+    if total_len > packet.len() {
+        return Err("IPv6 payload length exceeds the captured packet");
+    }
+    let mut next_header = packet[6];
+    let mut offset = 40usize;
+    for _ in 0..8 {
+        match next_header {
+            0 | 43 | 60 => {
+                if offset + 2 > total_len {
+                    return Err("truncated IPv6 extension header");
+                }
+                let header_len = (usize::from(packet[offset + 1]) + 1) * 8;
+                if header_len < 8 || offset + header_len > total_len {
+                    return Err("invalid IPv6 extension header length");
+                }
+                next_header = packet[offset];
+                offset += header_len;
+            }
+            44 => return Ok(None),
+            51 => {
+                if offset + 2 > total_len {
+                    return Err("truncated IPv6 authentication header");
+                }
+                let header_len = (usize::from(packet[offset + 1]) + 2) * 4;
+                if header_len < 8 || offset + header_len > total_len {
+                    return Err("invalid IPv6 authentication header length");
+                }
+                next_header = packet[offset];
+                offset += header_len;
+            }
+            50 | 59 => return Ok(None),
+            _ => {
+                let source = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap());
+                let destination = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap());
+                return Ok(Some(Ipv6Transport {
+                    next_header,
+                    offset,
+                    total_len,
+                    source,
+                    destination,
+                }));
+            }
+        }
+    }
+    Err("IPv6 extension header chain is too deep")
+}
+
+fn parse_ipv6_udp_packet(
+    packet: &[u8],
+) -> std::result::Result<Option<TunUdpDatagram>, &'static str> {
+    let Some(transport) = parse_ipv6_transport(packet)? else {
+        return Ok(None);
+    };
+    if transport.next_header != 17 {
+        return Ok(None);
+    }
+    if transport.total_len < transport.offset + 8 {
+        return Err("IPv6 packet does not contain a UDP header");
+    }
+    let udp = &packet[transport.offset..transport.total_len];
+    let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+    if udp_len < 8 || udp_len != udp.len() {
+        return Err("IPv6 UDP length is invalid");
+    }
+    let source_port = u16::from_be_bytes([udp[0], udp[1]]);
+    let destination_port = u16::from_be_bytes([udp[2], udp[3]]);
+    if !valid_unicast_ip_endpoint(IpAddr::V6(transport.source), source_port)
+        || !valid_unicast_ip_endpoint(IpAddr::V6(transport.destination), destination_port)
+    {
+        return Err("IPv6 UDP flow endpoints must be unicast addresses and nonzero ports");
+    }
+    let pseudo_header = ipv6_pseudo_header(transport.source, transport.destination, udp_len, 17)
+        .map_err(|_| "IPv6 UDP pseudo-header length exceeds the supported packet size")?;
+    if internet_checksum(&[&pseudo_header, udp]) != 0 {
+        return Err("IPv6 UDP checksum is invalid");
+    }
+    Ok(Some(TunUdpDatagram {
+        flow: TunUdpFlow {
+            source: SocketAddr::V6(SocketAddrV6::new(transport.source, source_port, 0, 0)),
+            destination: SocketAddr::V6(SocketAddrV6::new(
+                transport.destination,
+                destination_port,
+                0,
+                0,
+            )),
+        },
+        payload: udp[8..].to_vec(),
+    }))
+}
+
+fn ipv6_pseudo_header(
+    source: Ipv6Addr,
+    destination: Ipv6Addr,
+    payload_len: usize,
+    next_header: u8,
+) -> Result<[u8; 40]> {
+    let mut pseudo = [0u8; 40];
+    pseudo[..16].copy_from_slice(&source.octets());
+    pseudo[16..32].copy_from_slice(&destination.octets());
+    pseudo[32..36].copy_from_slice(
+        &u32::try_from(payload_len)
+            .context("IPv6 upper-layer payload length overflow")?
+            .to_be_bytes(),
+    );
+    pseudo[39] = next_header;
+    Ok(pseudo)
+}
+
+fn encode_ipv6_udp_reply(flow: TunUdpFlow, payload: &[u8], mtu: usize) -> Result<Vec<u8>> {
+    let (SocketAddr::V6(source), SocketAddr::V6(destination)) = (flow.source, flow.destination)
+    else {
+        bail!("IPv6 UDP reply requires an IPv6 flow");
+    };
+    let udp_len = 8usize
+        .checked_add(payload.len())
+        .context("IPv6 UDP reply length overflow")?;
+    let packet_len = 40usize
+        .checked_add(udp_len)
+        .context("IPv6 UDP packet length overflow")?;
+    if packet_len > mtu {
+        bail!("IPv6 UDP reply exceeds TUN MTU {mtu}; IPv6 fragmentation is not yet enabled");
+    }
+    let mut packet = vec![0u8; packet_len];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(
+        &u16::try_from(udp_len)
+            .context("IPv6 UDP payload exceeds the fixed header length field")?
+            .to_be_bytes(),
+    );
+    packet[6] = 17;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&destination.ip().octets());
+    packet[24..40].copy_from_slice(&source.ip().octets());
+    packet[40..42].copy_from_slice(&destination.port().to_be_bytes());
+    packet[42..44].copy_from_slice(&source.port().to_be_bytes());
+    packet[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    packet[48..].copy_from_slice(payload);
+    let pseudo = ipv6_pseudo_header(*destination.ip(), *source.ip(), udp_len, 17)?;
+    let checksum = internet_checksum(&[&pseudo, &packet[40..]]);
+    packet[46..48].copy_from_slice(&if checksum == 0 { u16::MAX } else { checksum }.to_be_bytes());
+    Ok(packet)
 }
 
 fn encode_ipv4_udp_reply(
@@ -1183,6 +1366,10 @@ fn encode_ipv4_udp_reply(
     mtu: usize,
     ipv4_id: u16,
 ) -> Result<Vec<Vec<u8>>> {
+    let (SocketAddr::V4(source), SocketAddr::V4(destination)) = (flow.source, flow.destination)
+    else {
+        bail!("IPv4 UDP reply requires an IPv4 flow");
+    };
     let total_length = 20usize
         .checked_add(8)
         .and_then(|length| length.checked_add(payload.len()))
@@ -1196,10 +1383,10 @@ fn encode_ipv4_udp_reply(
     packet[6..8].copy_from_slice(&if total_length > mtu { 0 } else { 0x4000u16 }.to_be_bytes());
     packet[8] = 64;
     packet[9] = 17;
-    packet[12..16].copy_from_slice(&flow.destination.ip().octets());
-    packet[16..20].copy_from_slice(&flow.source.ip().octets());
-    packet[20..22].copy_from_slice(&flow.destination.port().to_be_bytes());
-    packet[22..24].copy_from_slice(&flow.source.port().to_be_bytes());
+    packet[12..16].copy_from_slice(&destination.ip().octets());
+    packet[16..20].copy_from_slice(&source.ip().octets());
+    packet[20..22].copy_from_slice(&destination.port().to_be_bytes());
+    packet[22..24].copy_from_slice(&source.port().to_be_bytes());
     packet[24..26].copy_from_slice(&udp_length.to_be_bytes());
     packet[28..].copy_from_slice(payload);
 
@@ -1207,8 +1394,8 @@ fn encode_ipv4_udp_reply(
     packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
 
     let mut pseudo_header = [0u8; 12];
-    pseudo_header[..4].copy_from_slice(&flow.destination.ip().octets());
-    pseudo_header[4..8].copy_from_slice(&flow.source.ip().octets());
+    pseudo_header[..4].copy_from_slice(&destination.ip().octets());
+    pseudo_header[4..8].copy_from_slice(&source.ip().octets());
     pseudo_header[9] = 17;
     pseudo_header[10..12].copy_from_slice(&udp_length.to_be_bytes());
     let udp_checksum = internet_checksum(&[&pseudo_header, &packet[20..]]);
@@ -1282,6 +1469,10 @@ fn encode_ipv4_udp_admin_prohibited(
     mtu: usize,
     ipv4_id: u16,
 ) -> Result<Vec<u8>> {
+    let (SocketAddr::V4(source), SocketAddr::V4(destination)) = (flow.source, flow.destination)
+    else {
+        bail!("IPv4 ICMP error requires an IPv4 flow");
+    };
     // RFC 792 ICMP errors quote the original IPv4 header plus at least the
     // first 64 payload bits. Bound the quote by the TUN MTU.
     let quote_payload_len = payload.len().min(mtu.saturating_sub(56));
@@ -1297,8 +1488,8 @@ fn encode_ipv4_udp_admin_prohibited(
     packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
     packet[8] = 64;
     packet[9] = 1;
-    packet[12..16].copy_from_slice(&flow.destination.ip().octets());
-    packet[16..20].copy_from_slice(&flow.source.ip().octets());
+    packet[12..16].copy_from_slice(&destination.ip().octets());
+    packet[16..20].copy_from_slice(&source.ip().octets());
 
     packet[20] = 3; // Destination Unreachable
     packet[21] = 13; // Communication Administratively Prohibited
@@ -1309,10 +1500,10 @@ fn encode_ipv4_udp_admin_prohibited(
     quoted[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
     quoted[8] = 64;
     quoted[9] = 17;
-    quoted[12..16].copy_from_slice(&flow.source.ip().octets());
-    quoted[16..20].copy_from_slice(&flow.destination.ip().octets());
-    quoted[20..22].copy_from_slice(&flow.source.port().to_be_bytes());
-    quoted[22..24].copy_from_slice(&flow.destination.port().to_be_bytes());
+    quoted[12..16].copy_from_slice(&source.ip().octets());
+    quoted[16..20].copy_from_slice(&destination.ip().octets());
+    quoted[20..22].copy_from_slice(&source.port().to_be_bytes());
+    quoted[22..24].copy_from_slice(&destination.port().to_be_bytes());
     quoted[24..26].copy_from_slice(&((8 + quote_payload_len) as u16).to_be_bytes());
     quoted[28..].copy_from_slice(&payload[..quote_payload_len]);
     let quoted_ip_checksum = internet_checksum(&[&quoted[..20]]);
@@ -1322,6 +1513,50 @@ fn encode_ipv4_udp_admin_prohibited(
     packet[22..24].copy_from_slice(&icmp_checksum.to_be_bytes());
     let ip_checksum = internet_checksum(&[&packet[..20]]);
     packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+    Ok(packet)
+}
+
+fn encode_ipv6_udp_admin_prohibited(
+    flow: TunUdpFlow,
+    payload: &[u8],
+    mtu: usize,
+) -> Result<Vec<u8>> {
+    let (SocketAddr::V6(source), SocketAddr::V6(destination)) = (flow.source, flow.destination)
+    else {
+        bail!("IPv6 ICMP error requires an IPv6 flow");
+    };
+    let quote_payload_len = payload.len().min(mtu.saturating_sub(96));
+    let quoted_len = 48 + quote_payload_len;
+    let icmp_len = 8 + quoted_len;
+    let packet_len = 40 + icmp_len;
+    if packet_len > mtu {
+        bail!("TUN MTU {mtu} is too small for an ICMPv6 unreachable response");
+    }
+    let mut packet = vec![0u8; packet_len];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+    packet[6] = 58;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&destination.ip().octets());
+    packet[24..40].copy_from_slice(&source.ip().octets());
+    packet[40] = 1; // Destination Unreachable
+    packet[41] = 1; // Communication with destination administratively prohibited
+
+    let quoted = &mut packet[48..];
+    quoted[0] = 0x60;
+    quoted[4..6].copy_from_slice(&((8 + quote_payload_len) as u16).to_be_bytes());
+    quoted[6] = 17;
+    quoted[7] = 64;
+    quoted[8..24].copy_from_slice(&source.ip().octets());
+    quoted[24..40].copy_from_slice(&destination.ip().octets());
+    quoted[40..42].copy_from_slice(&source.port().to_be_bytes());
+    quoted[42..44].copy_from_slice(&destination.port().to_be_bytes());
+    quoted[44..46].copy_from_slice(&((8 + quote_payload_len) as u16).to_be_bytes());
+    quoted[48..].copy_from_slice(&payload[..quote_payload_len]);
+
+    let pseudo = ipv6_pseudo_header(*destination.ip(), *source.ip(), icmp_len, 58)?;
+    let checksum = internet_checksum(&[&pseudo, &packet[40..]]);
+    packet[42..44].copy_from_slice(&checksum.to_be_bytes());
     Ok(packet)
 }
 
@@ -1421,6 +1656,13 @@ fn valid_unicast_endpoint(ip: Ipv4Addr, port: u16) -> bool {
     port != 0 && !ip.is_unspecified() && !ip.is_multicast() && ip != Ipv4Addr::BROADCAST
 }
 
+fn valid_unicast_ip_endpoint(ip: IpAddr, port: u16) -> bool {
+    match ip {
+        IpAddr::V4(ip) => valid_unicast_endpoint(ip, port),
+        IpAddr::V6(ip) => port != 0 && !ip.is_unspecified() && !ip.is_multicast(),
+    }
+}
+
 fn parse_ipv4_tcp_packet(
     packet: &[u8],
 ) -> std::result::Result<Option<ParsedTcpPacket>, &'static str> {
@@ -1465,10 +1707,48 @@ fn parse_ipv4_tcp_packet(
     let flags = tcp[13];
     Ok(Some(ParsedTcpPacket {
         flow: FlowKey {
-            source: SocketAddrV4::new(source_ip, source_port),
-            destination: SocketAddrV4::new(destination_ip, destination_port),
+            source: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
+            destination: SocketAddr::V4(SocketAddrV4::new(destination_ip, destination_port)),
         },
         initial_syn: flags & 0x02 != 0 && flags & 0x10 == 0,
+    }))
+}
+
+fn parse_ipv6_tcp_packet(
+    packet: &[u8],
+) -> std::result::Result<Option<ParsedTcpPacket>, &'static str> {
+    let Some(transport) = parse_ipv6_transport(packet)? else {
+        return Ok(None);
+    };
+    if transport.next_header != 6 {
+        return Ok(None);
+    }
+    if transport.total_len < transport.offset + 20 {
+        return Err("IPv6 packet does not contain a TCP header");
+    }
+    let tcp = &packet[transport.offset..transport.total_len];
+    let tcp_header_len = usize::from(tcp[12] >> 4) * 4;
+    if tcp_header_len < 20 || tcp_header_len > tcp.len() {
+        return Err("IPv6 TCP header length is invalid");
+    }
+    let source_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let destination_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    if !valid_unicast_ip_endpoint(IpAddr::V6(transport.source), source_port)
+        || !valid_unicast_ip_endpoint(IpAddr::V6(transport.destination), destination_port)
+    {
+        return Err("IPv6 TCP flow endpoints must be unicast addresses and nonzero ports");
+    }
+    Ok(Some(ParsedTcpPacket {
+        flow: FlowKey {
+            source: SocketAddr::V6(SocketAddrV6::new(transport.source, source_port, 0, 0)),
+            destination: SocketAddr::V6(SocketAddrV6::new(
+                transport.destination,
+                destination_port,
+                0,
+                0,
+            )),
+        },
+        initial_syn: tcp[13] & 0x02 != 0 && tcp[13] & 0x10 == 0,
     }))
 }
 
@@ -1523,13 +1803,17 @@ fn enqueue_linux_packet(
     accepting: bool,
     packet: Vec<u8>,
 ) -> Result<()> {
-    let packet = match fragments.push(packet, Instant::now()) {
-        Ok(Some(packet)) => packet,
-        Ok(None) => return Ok(()),
-        Err(reason) => {
-            tracing::debug!(reason, "dropping malformed TUN IPv4 fragment");
-            return Ok(());
+    let packet = if packet.first().is_some_and(|byte| byte >> 4 == 4) {
+        match fragments.push(packet, Instant::now()) {
+            Ok(Some(packet)) => packet,
+            Ok(None) => return Ok(()),
+            Err(reason) => {
+                tracing::debug!(reason, "dropping malformed TUN IPv4 fragment");
+                return Ok(());
+            }
         }
+    } else {
+        packet
     };
     match parse_ipv4_icmp_packet(&packet) {
         Ok(Some(icmp)) => {
@@ -1552,7 +1836,12 @@ fn enqueue_linux_packet(
             return Ok(());
         }
     }
-    match parse_ipv4_udp_packet(&packet) {
+    let parsed_udp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
+        parse_ipv6_udp_packet(&packet)
+    } else {
+        parse_ipv4_udp_packet(&packet)
+    };
+    match parsed_udp {
         Ok(Some(datagram)) => {
             if accepting {
                 match udp_tx.try_send(datagram) {
@@ -1577,7 +1866,12 @@ fn enqueue_linux_packet(
             return Ok(());
         }
     }
-    let parsed = match parse_ipv4_tcp_packet(&packet) {
+    let parsed_tcp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
+        parse_ipv6_tcp_packet(&packet)
+    } else {
+        parse_ipv4_tcp_packet(&packet)
+    };
+    let parsed = match parsed_tcp {
         Ok(Some(parsed)) => parsed,
         Ok(None) => return Ok(()),
         Err(reason) => {
@@ -1643,7 +1937,7 @@ async fn run_linux_driver(
     let mut pending_udp_outbound = None;
     let mut egress_scheduler = TunEgressScheduler::default();
     let mut fragments = Ipv4FragmentReassembler::default();
-    tracing::info!(interface = %interface_name, "Linux TUN IPv4 forwarding started");
+    tracing::info!(interface = %interface_name, "Linux TUN forwarding started");
     loop {
         fragments.prune_expired(Instant::now());
         let (accepted, delay) = poll_stack(&shared)?;
@@ -1764,7 +2058,7 @@ async fn run_linux_driver(
             _ = tokio::time::sleep(delay) => {}
         }
     }
-    tracing::info!(interface = %interface_name, "Linux TUN IPv4 forwarding stopped");
+    tracing::info!(interface = %interface_name, "Linux TUN forwarding stopped");
     Ok(())
 }
 
@@ -1846,6 +2140,44 @@ mod tests {
         packet
     }
 
+    fn ipv6_udp_packet(payload: &[u8]) -> Vec<u8> {
+        let source: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
+        let destination: Ipv6Addr = "fd00:6152::2".parse().unwrap();
+        let udp_len = 8 + payload.len();
+        let mut packet = vec![0u8; 40 + udp_len];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        packet[6] = 17;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&source.octets());
+        packet[24..40].copy_from_slice(&destination.octets());
+        packet[40..42].copy_from_slice(&41_000u16.to_be_bytes());
+        packet[42..44].copy_from_slice(&53u16.to_be_bytes());
+        packet[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        packet[48..].copy_from_slice(payload);
+        let pseudo = ipv6_pseudo_header(source, destination, udp_len, 17).unwrap();
+        let checksum = internet_checksum(&[&pseudo, &packet[40..]]);
+        packet[46..48].copy_from_slice(&checksum.to_be_bytes());
+        packet
+    }
+
+    fn ipv6_tcp_packet(flags: u8) -> Vec<u8> {
+        let source: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
+        let destination: Ipv6Addr = "2001:db8:2::20".parse().unwrap();
+        let mut packet = vec![0u8; 60];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&20u16.to_be_bytes());
+        packet[6] = 6;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&source.octets());
+        packet[24..40].copy_from_slice(&destination.octets());
+        packet[40..42].copy_from_slice(&41_000u16.to_be_bytes());
+        packet[42..44].copy_from_slice(&443u16.to_be_bytes());
+        packet[52] = 5 << 4;
+        packet[53] = flags;
+        packet
+    }
+
     fn icmp_echo_packet(payload: &[u8]) -> Vec<u8> {
         let total_length = 28 + payload.len();
         let mut packet = vec![0u8; total_length];
@@ -1889,6 +2221,79 @@ mod tests {
         assert_eq!(datagram.flow.source, "192.0.2.10:41000".parse().unwrap());
         assert_eq!(datagram.flow.destination, "198.18.0.2:53".parse().unwrap());
         assert_eq!(datagram.payload, b"query");
+    }
+
+    #[test]
+    fn parses_ipv6_tcp_and_udp_tuples() {
+        let tcp = parse_ipv6_tcp_packet(&ipv6_tcp_packet(0x02))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tcp.flow.source, "[2001:db8:1::10]:41000".parse().unwrap());
+        assert_eq!(
+            tcp.flow.destination,
+            "[2001:db8:2::20]:443".parse().unwrap()
+        );
+        assert!(tcp.initial_syn);
+
+        let udp = parse_ipv6_udp_packet(&ipv6_udp_packet(b"query"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(udp.flow.source, "[2001:db8:1::10]:41000".parse().unwrap());
+        assert_eq!(udp.flow.destination, "[fd00:6152::2]:53".parse().unwrap());
+        assert_eq!(udp.payload, b"query");
+    }
+
+    #[test]
+    fn encodes_ipv6_udp_reply_and_admin_prohibited() {
+        let request = parse_ipv6_udp_packet(&ipv6_udp_packet(b"query"))
+            .unwrap()
+            .unwrap();
+        let reply = encode_ipv6_udp_reply(request.flow, b"response", 1500).unwrap();
+        let decoded = parse_ipv6_udp_packet(&reply).unwrap().unwrap();
+        assert_eq!(decoded.flow.source, request.flow.destination);
+        assert_eq!(decoded.flow.destination, request.flow.source);
+        assert_eq!(decoded.payload, b"response");
+
+        let rejected = encode_ipv6_udp_admin_prohibited(request.flow, b"query", 1500).unwrap();
+        assert_eq!(rejected[6], 58);
+        assert_eq!(&rejected[40..42], &[1, 1]);
+        let source: Ipv6Addr = "fd00:6152::2".parse().unwrap();
+        let destination: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
+        let pseudo = ipv6_pseudo_header(source, destination, rejected.len() - 40, 58).unwrap();
+        assert_eq!(internet_checksum(&[&pseudo, &rejected[40..]]), 0);
+    }
+
+    #[test]
+    fn parses_bounded_ipv6_extension_headers_and_defers_fragments() {
+        let base = ipv6_udp_packet(b"query");
+        let mut extended = vec![0u8; base.len() + 8];
+        extended[..40].copy_from_slice(&base[..40]);
+        extended[4..6].copy_from_slice(&((base.len() - 40 + 8) as u16).to_be_bytes());
+        extended[6] = 60;
+        extended[40] = 17;
+        extended[41] = 0;
+        extended[48..].copy_from_slice(&base[40..]);
+        assert!(parse_ipv6_udp_packet(&extended).unwrap().is_some());
+
+        extended[6] = 44;
+        assert!(parse_ipv6_udp_packet(&extended).unwrap().is_none());
+    }
+
+    #[test]
+    fn dual_stack_smoltcp_interface_accepts_ipv6_transparent_listener() {
+        let config = TunDeviceConfig {
+            ipv6_address: Some("fd00:6152::1/64".parse().unwrap()),
+            ..TunDeviceConfig::default()
+        };
+        let mut stack = StackState::new(&config).unwrap();
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.try_acquire_owned().unwrap();
+        let flow = FlowKey {
+            source: "[2001:db8:1::10]:41000".parse().unwrap(),
+            destination: "[2001:db8:2::20]:443".parse().unwrap(),
+        };
+        stack.add_listener(flow, permit).unwrap();
+        assert!(stack.flows.contains_key(&flow));
     }
 
     #[test]
@@ -1937,9 +2342,15 @@ mod tests {
         assert_eq!(reply.payload, b"response");
         assert_eq!(internet_checksum(&[&packet[..20]]), 0);
 
+        let SocketAddr::V4(source) = flow.source else {
+            unreachable!()
+        };
+        let SocketAddr::V4(destination) = flow.destination else {
+            unreachable!()
+        };
         let mut pseudo_header = [0u8; 12];
-        pseudo_header[..4].copy_from_slice(&flow.destination.ip().octets());
-        pseudo_header[4..8].copy_from_slice(&flow.source.ip().octets());
+        pseudo_header[..4].copy_from_slice(&destination.ip().octets());
+        pseudo_header[4..8].copy_from_slice(&source.ip().octets());
         pseudo_header[9] = 17;
         pseudo_header[10..12].copy_from_slice(&packet[24..26]);
         assert_eq!(internet_checksum(&[&pseudo_header, &packet[20..]]), 0);
@@ -1952,14 +2363,20 @@ mod tests {
             destination: "198.18.0.2:443".parse().unwrap(),
         };
         let packet = encode_ipv4_udp_admin_prohibited(flow, b"client payload", 1500, 9).unwrap();
+        let SocketAddr::V4(source) = flow.source else {
+            unreachable!()
+        };
+        let SocketAddr::V4(destination) = flow.destination else {
+            unreachable!()
+        };
         assert_eq!(packet[9], 1);
-        assert_eq!(&packet[12..16], &flow.destination.ip().octets());
-        assert_eq!(&packet[16..20], &flow.source.ip().octets());
+        assert_eq!(&packet[12..16], &destination.ip().octets());
+        assert_eq!(&packet[16..20], &source.ip().octets());
         assert_eq!(&packet[20..22], &[3, 13]);
         assert_eq!(internet_checksum(&[&packet[..20]]), 0);
         assert_eq!(internet_checksum(&[&packet[20..]]), 0);
-        assert_eq!(&packet[40..44], &flow.source.ip().octets());
-        assert_eq!(&packet[44..48], &flow.destination.ip().octets());
+        assert_eq!(&packet[40..44], &source.ip().octets());
+        assert_eq!(&packet[44..48], &destination.ip().octets());
         assert_eq!(&packet[48..50], &flow.source.port().to_be_bytes());
         assert_eq!(&packet[50..52], &flow.destination.port().to_be_bytes());
     }

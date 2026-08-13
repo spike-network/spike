@@ -34,17 +34,17 @@ pub struct GatewayConfig {
 #[derive(Debug, Clone)]
 pub(crate) struct GatewayRuntimeConfig {
     policy: GatewayConfig,
-    trusted_local_ipv4: Vec<Ipv4Addr>,
+    trusted_local_ips: Vec<IpAddr>,
 }
 
 impl GatewayRuntimeConfig {
     pub(crate) fn new(
         policy: GatewayConfig,
-        trusted_local_ipv4: impl IntoIterator<Item = Ipv4Addr>,
+        trusted_local_ips: impl IntoIterator<Item = IpAddr>,
     ) -> Self {
         Self {
             policy,
-            trusted_local_ipv4: trusted_local_ipv4.into_iter().collect(),
+            trusted_local_ips: trusted_local_ips.into_iter().collect(),
         }
     }
 }
@@ -230,7 +230,7 @@ impl GatewayClientScope {
 #[derive(Debug)]
 pub(crate) struct GatewayRuntimePolicy {
     plan: GatewayPlan,
-    local_ipv4: BTreeSet<Ipv4Addr>,
+    local_ips: BTreeSet<IpAddr>,
     rejection_window: AtomicU64,
 }
 
@@ -257,17 +257,14 @@ impl GatewayRuntimePolicy {
         if plan.forwarding_enabled {
             check_ipv4_forwarding()?;
         }
-        let mut local_ipv4 = addresses
+        let mut local_ips = addresses
             .into_iter()
-            .filter_map(|interface| match interface.ip() {
-                IpAddr::V4(address) => Some(address),
-                IpAddr::V6(_) => None,
-            })
+            .map(|interface| interface.ip())
             .collect::<BTreeSet<_>>();
-        local_ipv4.extend(config.trusted_local_ipv4.iter().copied());
+        local_ips.extend(config.trusted_local_ips.iter().copied());
         Ok(Self {
             plan,
-            local_ipv4,
+            local_ips,
             rejection_window: AtomicU64::new(0),
         })
     }
@@ -282,16 +279,17 @@ impl GatewayRuntimePolicy {
         destination: SocketAddr,
         capture: &'static str,
     ) -> Result<GatewayClientScope> {
-        let IpAddr::V4(source_ip) = source.ip() else {
-            return self.reject(source, destination, capture, "non-ipv4-source");
-        };
-        if source_ip.is_loopback() || self.local_ipv4.contains(&source_ip) {
+        let source_ip = source.ip();
+        if source_ip.is_loopback() || self.local_ips.contains(&source_ip) {
             return Ok(GatewayClientScope::Local);
         }
+        let IpAddr::V4(source_ipv4) = source_ip else {
+            return self.reject(source, destination, capture, "ipv6-forwarding-not-enabled");
+        };
         if !self.plan.forwarding_enabled {
             return self.reject(source, destination, capture, "forwarding-not-enabled");
         }
-        if !self.plan.allows_forwarded_source(source_ip) {
+        if !self.plan.allows_forwarded_source(source_ipv4) {
             return self.reject(source, destination, capture, "source-cidr-not-allowed");
         }
         Ok(GatewayClientScope::Forwarded)
@@ -327,7 +325,7 @@ impl GatewayRuntimePolicy {
     fn for_test(plan: GatewayPlan, local_ipv4: impl IntoIterator<Item = Ipv4Addr>) -> Self {
         Self {
             plan,
-            local_ipv4: local_ipv4.into_iter().collect(),
+            local_ips: local_ipv4.into_iter().map(IpAddr::V4).collect(),
             rejection_window: AtomicU64::new(0),
         }
     }
@@ -619,9 +617,13 @@ mod tests {
     #[test]
     fn runtime_activation_trusts_the_configured_tun_source_before_device_creation() {
         let tun_address = Ipv4Addr::new(198, 18, 0, 1);
+        let tun_ipv6 = "fd00:6152::1".parse().unwrap();
         let policy = GatewayRuntimePolicy::activate(
             &profile(""),
-            &GatewayRuntimeConfig::new(GatewayConfig::default(), [tun_address]),
+            &GatewayRuntimeConfig::new(
+                GatewayConfig::default(),
+                [IpAddr::V4(tun_address), IpAddr::V6(tun_ipv6)],
+            ),
         )
         .unwrap();
         assert_eq!(
@@ -633,6 +635,28 @@ mod tests {
                 )
                 .unwrap(),
             GatewayClientScope::Local
+        );
+        assert_eq!(
+            policy
+                .authorize(
+                    SocketAddr::new(IpAddr::V6(tun_ipv6), 40_000),
+                    "[2001:db8::1]:443".parse().unwrap(),
+                    "test",
+                )
+                .unwrap(),
+            GatewayClientScope::Local
+        );
+        let forwarded = policy
+            .authorize(
+                "[2001:db8::10]:40000".parse().unwrap(),
+                "[2001:db8::1]:443".parse().unwrap(),
+                "test",
+            )
+            .unwrap_err();
+        assert!(
+            forwarded
+                .to_string()
+                .contains("ipv6-forwarding-not-enabled")
         );
     }
 

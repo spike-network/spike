@@ -1,4 +1,4 @@
-//! Bounded IPv4 UDP sessions for datagrams captured by the Linux TUN driver.
+//! Bounded dual-stack UDP sessions captured by the Linux TUN driver.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::runtime::capture::tun_tcp::{TunPacketSink, TunUdpDatagram, TunUdpFlow, TunUdpIo};
@@ -18,7 +18,6 @@ use crate::runtime::udp_relay::{
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -180,7 +179,7 @@ async fn run_manager(
     let mut maintenance = tokio::time::interval(CLOSED_SESSION_PRUNE_INTERVAL);
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
-    tracing::info!("Linux TUN IPv4 UDP session manager started");
+    tracing::info!("Linux TUN UDP session manager started");
 
     let outcome = loop {
         tokio::select! {
@@ -216,8 +215,8 @@ async fn run_manager(
                 };
                 if gateway
                     .authorize(
-                        SocketAddr::V4(datagram.flow.source),
-                        SocketAddr::V4(datagram.flow.destination),
+                        datagram.flow.source,
+                        datagram.flow.destination,
                         "TUN",
                     )
                     .is_err()
@@ -226,7 +225,7 @@ async fn run_manager(
                 }
                 if snapshot
                     .dns
-                    .should_hijack(SocketAddr::V4(datagram.flow.destination))
+                    .should_hijack(datagram.flow.destination)
                 {
                     let permit = match Arc::clone(&dns_permits).try_acquire_owned() {
                         Ok(permit) => permit,
@@ -290,7 +289,7 @@ async fn run_manager(
             tracing::debug!(error = %error, "TUN UDP session reaper failed during shutdown");
         }
     }
-    tracing::info!("Linux TUN IPv4 UDP session manager stopped");
+    tracing::info!("Linux TUN UDP session manager stopped");
     outcome
 }
 
@@ -333,10 +332,7 @@ async fn handle_datagram(
         );
     }
 
-    let fake_domain = snapshot
-        .dns
-        .fake_ip_domain((*destination.ip()).into())
-        .await;
+    let fake_domain = snapshot.dns.fake_ip_domain(destination.ip()).await;
     let host = fake_domain
         .clone()
         .unwrap_or_else(|| destination.ip().to_string());
@@ -347,8 +343,8 @@ async fn handle_datagram(
     let meta = RequestMeta {
         host: host.clone(),
         port: destination.port(),
-        ip: fake_domain.is_none().then_some((*destination.ip()).into()),
-        src_ip: Some((*datagram.flow.source.ip()).into()),
+        ip: fake_domain.is_none().then_some(destination.ip()),
+        src_ip: Some(datagram.flow.source.ip()),
         src_port: Some(datagram.flow.source.port()),
         protocol: Some(protocol.into()),
         network_ssid: std::env::var("SPIKE_SSID")
