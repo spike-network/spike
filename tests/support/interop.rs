@@ -120,12 +120,30 @@ pub fn soak_restart_every() -> usize {
     usize_from_env("SPIKE_INTEROP_SOAK_RESTART_EVERY", 5)
 }
 
+/// Idle window exercised by protocol endurance cases.
+pub fn soak_idle_seconds() -> u64 {
+    u64_from_env("SPIKE_INTEROP_IDLE_SECONDS", 2)
+}
+
 fn usize_from_env(variable: &str, default: usize) -> usize {
     std::env::var(variable)
         .ok()
         .map(|value| {
             value
                 .parse::<usize>()
+                .ok()
+                .filter(|value| *value > 0)
+                .unwrap_or_else(|| panic!("{variable} must be a positive integer"))
+        })
+        .unwrap_or(default)
+}
+
+fn u64_from_env(variable: &str, default: u64) -> u64 {
+    std::env::var(variable)
+        .ok()
+        .map(|value| {
+            value
+                .parse::<u64>()
                 .ok()
                 .filter(|value| *value > 0)
                 .unwrap_or_else(|| panic!("{variable} must be a positive integer"))
@@ -735,6 +753,14 @@ impl DockerService {
         log_result?;
         remove_result?;
         Ok(self.log_path.clone())
+    }
+
+    /// Restart the pinned reference container while preserving its identity,
+    /// private-network addresses, and published ports.
+    pub fn restart(&mut self) -> Result<()> {
+        let output = docker_output(["restart", self.container_id.as_str()])?;
+        ensure_command_success("docker restart", &output)?;
+        self.refresh_host_ports()
     }
 
     fn resolve_host_port(&self, port: PublishedPort) -> Result<u16> {

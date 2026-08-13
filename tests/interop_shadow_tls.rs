@@ -46,8 +46,11 @@ struct SpikeProcess {
 
 impl SpikeProcess {
     async fn start(version: ShadowVersion, server_port: u16, password: &str) -> Self {
+        Self::start_profile(write_profile(version, server_port, password)).await
+    }
+
+    async fn start_profile(profile: PathBuf) -> Self {
         let http_port = reserve_tcp_port();
-        let profile = write_profile(version, server_port, password);
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -57,6 +60,8 @@ impl SpikeProcess {
                 "127.0.0.1",
                 "--http-port",
                 &http_port.to_string(),
+                "--tcp-idle-timeout",
+                &interop::tcp_idle_timeout_seconds(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -203,6 +208,154 @@ async fn shadow_tls_v2_v3_auth_and_tcp_interoperate() {
     network.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Linux and Docker; run only through the opt-in endurance runner"]
+async fn shadow_tls_chain_endurance() {
+    let network = DockerNetwork::start("shadow-tls-endurance", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "shadow-tls-endurance-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let shadowsocks = DockerService::start(
+        DockerServiceSpec::new(
+            "shadow-tls-endurance-data",
+            interop::reference_image("shadowsocks-rust").unwrap(),
+        )
+        .network(&network)
+        .network_alias("shadow-data.example.test")
+        .mount_read_only(
+            root.join("testdata/interop/shadowsocks-rust.json"),
+            "/etc/shadowsocks-rust/config.json",
+        ),
+    )
+    .unwrap();
+    let handshake = DockerService::start(
+        DockerServiceSpec::new(
+            "shadow-tls-endurance-handshake",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .network_alias(SHADOW_SNI)
+        .command(["-L", "http+tls://:443"]),
+    )
+    .unwrap();
+    let underlay = DockerService::start(
+        DockerServiceSpec::new(
+            "shadow-tls-endurance-underlay",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(8080))
+        .command(["-L", "http://spike:interop-password@:8080"]),
+    )
+    .unwrap();
+    underlay
+        .wait_for_tcp(8080, Duration::from_secs(20))
+        .unwrap();
+    let mut shadow = DockerService::start(
+        DockerServiceSpec::new(
+            "shadow-tls-endurance-server",
+            interop::reference_image("shadow-tls").unwrap(),
+        )
+        .network(&network)
+        .network_alias("shadow-tls-endurance.example.test")
+        .publish(PublishedPort::tcp(ShadowVersion::V3.container_port()))
+        .environment("MODE", "server")
+        .environment(
+            "LISTEN",
+            format!("0.0.0.0:{}", ShadowVersion::V3.container_port()),
+        )
+        .environment("SERVER", "shadow-data.example.test:8388")
+        .environment("TLS", format!("{SHADOW_SNI}:443"))
+        .environment("PASSWORD", SHADOW_PASSWORD)
+        .environment("V3", "1")
+        .environment("STRICT", "1"),
+    )
+    .unwrap();
+    shadow
+        .wait_for_tcp(ShadowVersion::V3.container_port(), Duration::from_secs(20))
+        .unwrap();
+    let underlay_port = underlay.host_port(PublishedPort::tcp(8080)).unwrap();
+    let mut process = SpikeProcess::start_profile(write_chain_profile(underlay_port)).await;
+
+    let mut live = open_tcp_tunnel(process.http_port, "ShadowTLS chained idle").await;
+    tokio::time::sleep(Duration::from_secs(interop::soak_idle_seconds())).await;
+    assert_http_response(&mut live, "ShadowTLS chained idle").await;
+
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let mut restarts = 0usize;
+    for iteration in 0..iterations {
+        let mut operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let port = process.http_port;
+            operations.spawn(async move {
+                assert_tcp_round_trip(
+                    port,
+                    &format!("ShadowTLS chained endurance {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            shadow.restart().unwrap();
+            shadow
+                .wait_for_tcp(ShadowVersion::V3.container_port(), Duration::from_secs(20))
+                .unwrap();
+            process = SpikeProcess::start_profile(write_chain_profile(underlay_port)).await;
+            assert_tcp_round_trip_eventually(
+                process.http_port,
+                "ShadowTLS chained restart recovery",
+            )
+            .await;
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+
+    drop(process);
+    let shadow_log = std::fs::read_to_string(shadow.stop().unwrap()).unwrap();
+    assert!(
+        shadow_log.contains("ihciah/shadow-tls:v0.2.25@sha256:"),
+        "{shadow_log}"
+    );
+    let underlay_log = std::fs::read_to_string(underlay.stop().unwrap()).unwrap();
+    assert!(
+        underlay_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{underlay_log}"
+    );
+    let shadowsocks_log = std::fs::read_to_string(shadowsocks.stop().unwrap()).unwrap();
+    assert!(
+        shadowsocks_log.contains("ssserver-rust:v1.24.0@sha256:"),
+        "{shadowsocks_log}"
+    );
+    let handshake_log = std::fs::read_to_string(handshake.stop().unwrap()).unwrap();
+    assert!(
+        handshake_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{handshake_log}"
+    );
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(
+        origin_log.matches("GET / HTTP/1.1").count() >= 1 + iterations * concurrency + restarts,
+        "{origin_log}"
+    );
+    network.stop().unwrap();
+}
+
 fn write_profile(version: ShadowVersion, server_port: u16, password: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-shadow-tls-v{}-{}-{}.conf",
@@ -227,6 +380,31 @@ fn write_profile(version: ShadowVersion, server_port: u16, password: &str) -> Pa
     path
 }
 
+fn write_chain_profile(underlay_port: u16) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "spike-interop-shadow-tls-chain-{}-{}.conf",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(
+        &path,
+        format!(
+            "[General]\n\
+             loglevel = error\n\
+             [Proxy]\n\
+             Underlay = http, 127.0.0.1, {underlay_port}, spike, interop-password\n\
+             Reference = ss, shadow-tls-endurance.example.test, 9443, encrypt-method=aes-128-gcm, password=interop-password, shadow-tls-password={SHADOW_PASSWORD}, shadow-tls-version=3, shadow-tls-sni={SHADOW_SNI}, skip-cert-verify=true, underlying-proxy=Underlay\n\
+             [Rule]\n\
+             FINAL,Reference\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
 fn reserve_tcp_port() -> u16 {
     std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
@@ -236,6 +414,33 @@ fn reserve_tcp_port() -> u16 {
 }
 
 async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
+    let mut stream = open_tcp_tunnel(spike_port, case).await;
+    assert_http_response(&mut stream, case).await;
+}
+
+async fn assert_tcp_round_trip_eventually(spike_port: u16, case: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let Some(mut stream) = try_open_tcp_tunnel(spike_port, case).await else {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{case}: chain did not recover"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        assert_http_response(&mut stream, case).await;
+        return;
+    }
+}
+
+async fn open_tcp_tunnel(spike_port: u16, case: &str) -> TcpStream {
+    try_open_tcp_tunnel(spike_port, case)
+        .await
+        .unwrap_or_else(|| panic!("{case}: Spike rejected the tunnel"))
+}
+
+async fn try_open_tcp_tunnel(spike_port: u16, case: &str) -> Option<TcpStream> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
@@ -247,11 +452,11 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
         .await
         .unwrap();
     let head = read_http_head(&mut stream, case).await;
-    assert!(
-        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
-        "{case}: {}",
-        String::from_utf8_lossy(&head)
-    );
+    head.starts_with(b"HTTP/1.1 200 Connection Established\r\n")
+        .then_some(stream)
+}
+
+async fn assert_http_response(stream: &mut TcpStream, case: &str) {
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
         .await

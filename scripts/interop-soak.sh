@@ -34,9 +34,9 @@ readonly case_header=$'suite\tfamily\tfeature\ttest_target\texact_test\tworkload
 # suite|family|feature|test target|exact test name|workloads
 # Protocol-specific endurance tests replace these reference cases one at a time.
 readonly cases=(
-    "standard-proxy|standard-proxy|interop-standard-proxy|interop_standard_proxy|http_and_socks5_reference_servers_interoperate|tcp,auth"
-    "shadowsocks|shadowsocks|interop-shadowsocks|interop_shadowsocks|shadowsocks_2017_2022_and_simple_obfs_interoperate|tcp,udp,auth"
-    "shadow-tls|shadow-tls|interop-shadow-tls|interop_shadow_tls|shadow_tls_v2_v3_auth_and_tcp_interoperate|tcp,auth"
+    "standard-proxy|standard-proxy|interop-standard-proxy|interop_standard_proxy|standard_proxy_chain_endurance|tcp,concurrency,long-connection,restart,three-hop-chain"
+    "shadowsocks|shadowsocks|interop-shadowsocks|interop_shadowsocks|shadowsocks_chain_endurance|tcp,concurrency,long-connection,restart,three-hop-chain"
+    "shadow-tls|shadow-tls|interop-shadow-tls|interop_shadow_tls|shadow_tls_chain_endurance|tcp,concurrency,long-connection,restart,chained"
     "ssh|ssh|interop-ssh|interop_ssh|ssh_channel_endurance|tcp,multi-channel,long-connection,idle,restart,chained"
     "wireguard|wireguard|interop-wireguard|interop_wireguard|wireguard_l3_endurance|tcp,udp,dns,multi-peer,fragmentation,endpoint-refresh,chained"
     "tailscale|tailscale|interop-tailscale|interop_tailscale|tailscale_userspace_endurance|tcp,udp,magic-dns,daemon-restart,identity,derp-only,exit-node,idle,cleanup"
@@ -486,6 +486,7 @@ run_case() (
     export SPIKE_INTEROP_SOAK_LONG_CONNECTION_SECONDS="${long_connection_seconds}"
     export SPIKE_INTEROP_SOAK_RESTART_INTERVAL_SECONDS="${restart_interval_seconds}"
     export SPIKE_INTEROP_SOAK_RESTART_EVERY="${restart_every}"
+    export SPIKE_INTEROP_IDLE_SECONDS="${idle_seconds}"
 
     printf '\n[%s] round=%d suite=%s workloads=%s\n' \
         "$(date -u +%FT%TZ)" "${round}" "${suite}" "${workloads}"

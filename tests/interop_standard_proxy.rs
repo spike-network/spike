@@ -76,16 +76,20 @@ impl SpikeProcess {
         skip_cert_verify: bool,
         client_pkcs12: Option<&str>,
     ) -> Self {
-        let port = reserve_tcp_port();
-        let socks_port = reserve_tcp_port();
-        let profile = write_profile(
+        Self::start_profile(write_profile(
             kind,
             server,
             proxy_port,
             password,
             skip_cert_verify,
             client_pkcs12,
-        );
+        ))
+        .await
+    }
+
+    async fn start_profile(profile: PathBuf) -> Self {
+        let port = reserve_tcp_port();
+        let socks_port = reserve_tcp_port();
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args([
                 "run",
@@ -97,6 +101,8 @@ impl SpikeProcess {
                 &port.to_string(),
                 "--socks-port",
                 &socks_port.to_string(),
+                "--tcp-idle-timeout",
+                &interop::tcp_idle_timeout_seconds(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -125,6 +131,132 @@ impl SpikeProcess {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("Spike listener on {} did not become ready", self.port);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Linux and Docker; run only through the opt-in endurance runner"]
+async fn standard_proxy_chain_endurance() {
+    let network = DockerNetwork::start("standard-proxy-endurance", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "standard-proxy-endurance-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias("origin.test")
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let mut proxy = DockerService::start(
+        DockerServiceSpec::new(
+            "standard-proxy-endurance-server",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(8080))
+        .publish(PublishedPort::tcp(8443))
+        .publish(PublishedPort::tcp(1081))
+        .command([
+            "-L",
+            "http://spike:interop-password@:8080",
+            "-L",
+            "http+tls://spike:interop-password@:8443",
+            "-L",
+            "socks5+tls://spike:interop-password@:1081?notls=true",
+        ]),
+    )
+    .unwrap();
+    for port in [8080, 8443, 1081] {
+        proxy.wait_for_tcp(port, Duration::from_secs(20)).unwrap();
+    }
+    let mut foundation_port = proxy.host_port(PublishedPort::tcp(8080)).unwrap();
+    let mut process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
+
+    let (mut live, head) = connect_response(process.port, "origin.test", 80).await;
+    assert_status(&head, 200, ProxyKind::Https, "three-hop idle tunnel");
+    tokio::time::sleep(Duration::from_secs(interop::soak_idle_seconds())).await;
+    assert_http_response(&mut live, ProxyKind::Https, "three-hop idle tunnel").await;
+
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let mut restarts = 0usize;
+    for iteration in 0..iterations {
+        let mut operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let port = process.port;
+            operations.spawn(async move {
+                assert_tcp_round_trip(
+                    port,
+                    "origin.test",
+                    80,
+                    ProxyKind::Https,
+                    &format!("three-hop endurance {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            proxy.restart().unwrap();
+            for port in [8080, 8443, 1081] {
+                proxy.wait_for_tcp(port, Duration::from_secs(20)).unwrap();
+            }
+            foundation_port = proxy.host_port(PublishedPort::tcp(8080)).unwrap();
+            process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
+            assert_tcp_round_trip_eventually(
+                process.port,
+                ProxyKind::Https,
+                "three-hop restart recovery",
+            )
+            .await;
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+
+    drop(process);
+    let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
+    assert!(
+        proxy_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{proxy_log}"
+    );
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(
+        origin_log.matches("GET / HTTP/1.1").count() >= 1 + iterations * concurrency + restarts,
+        "{origin_log}"
+    );
+    network.stop().unwrap();
+}
+
+async fn assert_tcp_round_trip_eventually(spike_port: u16, kind: ProxyKind, case: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (mut stream, head) = connect_response(spike_port, "origin.test", 80).await;
+        let status = status_code(&head);
+        if status == Some(200) {
+            assert_http_response(&mut stream, kind, case).await;
+            return;
+        }
+        assert_eq!(
+            status,
+            Some(502),
+            "{kind:?} {case}: {}",
+            String::from_utf8_lossy(&head)
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{kind:?} {case} did not recover"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -483,6 +615,32 @@ fn write_profile(
     path
 }
 
+fn write_chain_profile(foundation_port: u16) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "spike-interop-standard-chain-{}-{}.conf",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(
+        &path,
+        format!(
+            "[General]\n\
+             loglevel = error\n\
+             [Proxy]\n\
+             Foundation = http, 127.0.0.1, {foundation_port}, {USERNAME}, {PASSWORD}\n\
+             Middle = socks5-tls, 127.0.0.1, 1081, {USERNAME}, {PASSWORD}, sni=localhost, skip-cert-verify=true, underlying-proxy=Foundation\n\
+             Exit = https, 127.0.0.1, 8443, {USERNAME}, {PASSWORD}, sni=localhost, skip-cert-verify=true, underlying-proxy=Middle\n\
+             [Rule]\n\
+             FINAL,Exit\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
 async fn assert_tcp_round_trip(
     spike_port: u16,
     target: &str,
@@ -492,6 +650,10 @@ async fn assert_tcp_round_trip(
 ) {
     let (mut stream, head) = connect_response(spike_port, target, target_port).await;
     assert_status(&head, 200, kind, target_label);
+    assert_http_response(&mut stream, kind, target_label).await;
+}
+
+async fn assert_http_response(stream: &mut TcpStream, kind: ProxyKind, target_label: &str) {
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
         .await
@@ -626,11 +788,15 @@ fn socks5_udp_payload(packet: &[u8]) -> Vec<u8> {
 }
 
 fn assert_status(head: &[u8], expected: u16, kind: ProxyKind, case: &str) {
+    let status = status_code(head);
     let head = String::from_utf8_lossy(head);
-    let status = head
-        .lines()
+    assert_eq!(status, Some(expected), "{kind:?} {case}: {head}");
+}
+
+fn status_code(head: &[u8]) -> Option<u16> {
+    let head = String::from_utf8_lossy(head);
+    head.lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|status| status.parse::<u16>().ok());
-    assert_eq!(status, Some(expected), "{kind:?} {case}: {head}");
+        .and_then(|status| status.parse::<u16>().ok())
 }
