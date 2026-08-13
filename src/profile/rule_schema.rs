@@ -107,6 +107,11 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
         modifiers: &[],
     },
     RuleTypeSchema {
+        name: "PROCESS-CGROUP",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
         name: "SRC-IP",
         arity: RuleArity::ValuePolicy,
         modifiers: &[],

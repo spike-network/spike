@@ -8,7 +8,7 @@ use crate::runtime::capture::udp_session_table::{
 use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
-use crate::runtime::inbound::{group_for_policy, proxy_target_host, resolve_policy_meta};
+use crate::runtime::inbound::{group_for_policy, proxy_target_host};
 use crate::runtime::router::{RequestMeta, classify_udp_protocol};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::udp_relay::{
@@ -213,16 +213,16 @@ async fn run_manager(
                     );
                     continue;
                 };
-                if gateway
+                let client_scope = match gateway
                     .authorize(
                         datagram.flow.source,
                         datagram.flow.destination,
                         "TUN",
                     )
-                    .is_err()
                 {
-                    continue;
-                }
+                    Ok(scope) => scope,
+                    Err(_) => continue,
+                };
                 if snapshot
                     .dns
                     .should_hijack(datagram.flow.destination)
@@ -269,6 +269,7 @@ async fn run_manager(
                     &packet_sink,
                     &mut sessions,
                     &mut reapers,
+                    client_scope,
                 ).await {
                     tracing::debug!(error = %error, "dropping TUN UDP datagram");
                 }
@@ -303,6 +304,7 @@ async fn handle_datagram(
     packet_sink: &TunPacketSink,
     sessions: &mut HashMap<TunUdpFlow, ManagedSession>,
     reapers: &mut JoinSet<()>,
+    client_scope: crate::runtime::capture::gateway::GatewayClientScope,
 ) -> Result<()> {
     retire_closed_flow(
         sessions,
@@ -340,7 +342,16 @@ async fn handle_datagram(
         || classify_udp_protocol(&datagram.payload, destination.port()),
         |session| session.route.protocol,
     );
-    let meta = RequestMeta {
+    let process = snapshot
+        .process_metadata
+        .resolve(
+            crate::runtime::process::TransportProtocol::Udp,
+            datagram.flow.source,
+            destination,
+            client_scope,
+        )
+        .await;
+    let mut meta = RequestMeta {
         host: host.clone(),
         port: destination.port(),
         ip: fake_domain.is_none().then_some(destination.ip()),
@@ -352,12 +363,14 @@ async fn handle_datagram(
             .filter(|value| !value.is_empty()),
         ..Default::default()
     };
-    let route = resolve_policy_meta(
+    process.apply_to_request(&mut meta);
+    let route = crate::runtime::inbound::resolve_policy_meta_with_process(
         &snapshot.general,
         &snapshot.router,
         &snapshot.dns,
         &snapshot.geoip,
         meta,
+        Some(process.control()),
     )
     .await;
     let proxy_target = route.proxy_target;
@@ -519,6 +532,7 @@ async fn handle_datagram(
                 host: host.clone(),
                 port: destination.port(),
                 kind: "tun-udp-session",
+                process: route.process.clone(),
             },
             UdpSessionRoute {
                 engine: Arc::clone(&snapshot.engine),

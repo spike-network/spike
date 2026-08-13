@@ -10,7 +10,7 @@ use crate::runtime::capture::udp_session_table::{
 use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
-use crate::runtime::inbound::{group_for_policy, proxy_target_host, resolve_policy_meta};
+use crate::runtime::inbound::{group_for_policy, proxy_target_host};
 use crate::runtime::router::{RequestMeta, classify_udp_protocol};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::udp_relay::{
@@ -266,16 +266,16 @@ async fn run_manager(
                     );
                     continue;
                 };
-                if gateway
+                let client_scope = match gateway
                     .authorize(
                         datagram.source,
                         datagram.destination,
                         "TPROXY",
                     )
-                    .is_err()
                 {
-                    continue;
-                }
+                    Ok(scope) => scope,
+                    Err(_) => continue,
+                };
                 if snapshot
                     .dns
                     .should_hijack(datagram.destination)
@@ -326,6 +326,7 @@ async fn run_manager(
                     &mut pending,
                     &mut establishing,
                     &mut reapers,
+                    client_scope,
                 ) {
                     tracing::debug!(error = %error, "dropping TPROXY UDP datagram");
                 }
@@ -367,6 +368,7 @@ fn handle_datagram(
     pending: &mut HashMap<TransparentUdpFlow, PendingFlow>,
     establishing: &mut JoinSet<(TransparentUdpFlow, Result<EstablishOutcome>)>,
     reapers: &mut JoinSet<()>,
+    client_scope: crate::runtime::capture::gateway::GatewayClientScope,
 ) -> Result<()> {
     let flow = TransparentUdpFlow {
         source: datagram.source,
@@ -394,6 +396,7 @@ fn handle_datagram(
                 semaphore,
                 idle_timeout,
                 Some(session.route.clone()),
+                client_scope,
                 pending,
                 establishing,
             );
@@ -417,6 +420,7 @@ fn handle_datagram(
         semaphore,
         idle_timeout,
         None,
+        client_scope,
         pending,
         establishing,
     );
@@ -437,6 +441,7 @@ fn spawn_establish(
     semaphore: &Arc<Semaphore>,
     idle_timeout: Duration,
     previous: Option<SessionRouteState>,
+    client_scope: crate::runtime::capture::gateway::GatewayClientScope,
     pending: &mut HashMap<TransparentUdpFlow, PendingFlow>,
     establishing: &mut JoinSet<(TransparentUdpFlow, Result<EstablishOutcome>)>,
 ) {
@@ -459,6 +464,7 @@ fn spawn_establish(
             semaphore,
             idle_timeout,
             previous,
+            client_scope,
         )
         .await;
         (flow, outcome)
@@ -477,12 +483,22 @@ async fn establish_session(
     semaphore: Arc<Semaphore>,
     idle_timeout: Duration,
     previous: Option<SessionRouteState>,
+    client_scope: crate::runtime::capture::gateway::GatewayClientScope,
 ) -> Result<EstablishOutcome> {
     let fake_domain = snapshot.dns.fake_ip_domain(destination.ip()).await;
     let host = fake_domain
         .clone()
         .unwrap_or_else(|| destination.ip().to_string());
-    let meta = RequestMeta {
+    let process = snapshot
+        .process_metadata
+        .resolve(
+            crate::runtime::process::TransportProtocol::Udp,
+            source,
+            destination,
+            client_scope,
+        )
+        .await;
+    let mut meta = RequestMeta {
         host: host.clone(),
         port: destination.port(),
         ip: fake_domain.is_none().then_some(destination.ip()),
@@ -494,12 +510,14 @@ async fn establish_session(
             .filter(|value| !value.is_empty()),
         ..Default::default()
     };
-    let route = resolve_policy_meta(
+    process.apply_to_request(&mut meta);
+    let route = crate::runtime::inbound::resolve_policy_meta_with_process(
         &snapshot.general,
         &snapshot.router,
         &snapshot.dns,
         &snapshot.geoip,
         meta,
+        Some(process.control()),
     )
     .await;
     let proxy_target = route.proxy_target;
@@ -600,6 +618,7 @@ async fn establish_session(
             host: host.clone(),
             port: destination.port(),
             kind: "tproxy-udp-session",
+            process: route.process.clone(),
         },
         UdpSessionRoute {
             engine: Arc::clone(&snapshot.engine),

@@ -1635,6 +1635,9 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
                 destination_ip,
                 user_agent,
                 url: request_url,
+                process_name: None,
+                process_path: None,
+                process_cgroup: None,
             };
             match client
                 .into_client(&directories.runtime_dir)

@@ -204,6 +204,7 @@ fn index_config_start(s: &str) -> Option<usize> {
         "URL-REGEX,",
         "PROCESS-NAME,",
         "PROCESS-PATH,",
+        "PROCESS-CGROUP,",
         "SRC-IP,",
         "SRC-PORT,",
         "IN-PORT,",

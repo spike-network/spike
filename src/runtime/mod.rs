@@ -18,6 +18,7 @@ mod listen;
 mod network_change;
 mod outbound;
 mod policy;
+mod process;
 mod provider;
 mod reject;
 mod router;
@@ -85,13 +86,13 @@ pub use control::client::{
     ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask, ControlGroupTestTaskMetrics,
     ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlLatencyBucket,
     ControlLatencyHistogram, ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs,
-    ControlMatchedRule, ControlMetrics, ControlNetworkChange, ControlProvider,
-    ControlProviderRefresh, ControlProviderRefreshRequest, ControlProviderRefreshResult,
-    ControlProviders, ControlReadiness, ControlReadinessCheck, ControlReadinessStatus,
-    ControlReload, ControlReloadChange, ControlReloadClassification, ControlReloadIssue,
-    ControlReloadPreview, ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
-    ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup, ControlSmartMember,
-    ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTrafficMetrics,
+    ControlMatchedRule, ControlMetrics, ControlNetworkChange, ControlProcessMetadata,
+    ControlProvider, ControlProviderRefresh, ControlProviderRefreshRequest,
+    ControlProviderRefreshResult, ControlProviders, ControlReadiness, ControlReadinessCheck,
+    ControlReadinessStatus, ControlReload, ControlReloadChange, ControlReloadClassification,
+    ControlReloadIssue, ControlReloadPreview, ControlRouteContext, ControlRouteExplainRequest,
+    ControlRouteExplanation, ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup,
+    ControlSmartMember, ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTrafficMetrics,
 };
 pub use control::compat::{
     COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,

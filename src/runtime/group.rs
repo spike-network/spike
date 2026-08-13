@@ -923,12 +923,11 @@ impl PolicyEngine {
                 continue;
             }
 
-            if let Some(saved) = saved_group.last_eval_unix_ms {
-                if now_unix_ms.saturating_sub(saved) < duration_millis(group.interval)
-                    && let Some(saved) = instant_from_unix_ms(saved, now, now_unix_ms)
-                {
-                    state.last_eval.insert(group.name.clone(), saved);
-                }
+            if let Some(saved) = saved_group.last_eval_unix_ms
+                && now_unix_ms.saturating_sub(saved) < duration_millis(group.interval)
+                && let Some(saved) = instant_from_unix_ms(saved, now, now_unix_ms)
+            {
+                state.last_eval.insert(group.name.clone(), saved);
             }
             restore_group_choice(
                 &mut state.url_test_winner,
@@ -6639,7 +6638,8 @@ mod tests {
 
     #[tokio::test]
     async fn smart_scheduler_starts_due_group_once_without_business_traffic() {
-        let engine = engine_from_profile("[Proxy Group]\nSmart = smart, REJECT\n");
+        let engine =
+            engine_from_profile("[Proxy]\nLeaf = direct\n[Proxy Group]\nSmart = smart, Leaf\n");
         let hook = install_probe_batch_hook(&engine);
 
         engine.schedule_smart_probes(None).await;

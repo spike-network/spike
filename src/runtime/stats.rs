@@ -374,6 +374,7 @@ struct LiveConn {
     cancellation: watch::Sender<ConnectionCancellation>,
     cancellation_reason: ConnectionCancellation,
     activity: ConnectionActivityMarker,
+    process: Option<crate::runtime::ControlProcessMetadata>,
 }
 
 /// Snapshot of a live connection for policy retest (Surge-style mismatch kill).
@@ -511,6 +512,7 @@ impl ConnectionLog {
                 cancellation,
                 cancellation_reason: ConnectionCancellation::None,
                 activity: activity.clone(),
+                process: None,
             },
         );
         state.started_total = state.started_total.saturating_add(1);
@@ -534,6 +536,26 @@ impl ConnectionLog {
             id,
             cancellation: receiver,
             activity,
+        }
+    }
+
+    pub(crate) async fn set_process_metadata(
+        &self,
+        id: u64,
+        process: Option<crate::runtime::ControlProcessMetadata>,
+    ) {
+        let event_process = process.clone();
+        let mut state = self.state.write().await;
+        if let Some(connection) = state.live.get_mut(&id) {
+            connection.process = process;
+            state.sequence = state.sequence.saturating_add(1);
+            drop(state);
+            if let Some(events) = &self.events {
+                events.publish(
+                    "connection.process-resolved",
+                    serde_json::json!({ "id": id, "process": event_process }),
+                );
+            }
         }
     }
 
@@ -595,6 +617,7 @@ impl ConnectionLog {
                 kill_requested: connection.cancellation_reason == ConnectionCancellation::Control,
                 upload_bytes: connection.activity.bytes().0,
                 download_bytes: connection.activity.bytes().1,
+                process: connection.process,
             };
             state.recent.push_front(record.clone());
             while state.recent.len() > self.max_recent {
@@ -742,6 +765,7 @@ impl ConnectionLog {
                 kill_requested: connection.cancellation_reason == ConnectionCancellation::Control,
                 upload_bytes: connection.activity.bytes().0,
                 download_bytes: connection.activity.bytes().1,
+                process: connection.process.clone(),
             })
             .collect();
         let recent = state.recent.iter().cloned().collect();
@@ -957,6 +981,45 @@ mod auth_tests {
                 active_download_bytes: 0,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn process_metadata_survives_connection_completion() {
+        let log = ConnectionLog::new(16);
+        let connection = log
+            .start(
+                "127.0.0.1:10000".into(),
+                "example.test".into(),
+                443,
+                "DIRECT".into(),
+                "tun-tcp",
+            )
+            .await;
+        let id = connection.id();
+        log.set_process_metadata(
+            id,
+            Some(crate::runtime::ControlProcessMetadata {
+                pid: Some(42),
+                uid: Some(1000),
+                name: Some("mock-client".into()),
+                path: Some("/usr/bin/mock-client".into()),
+                cgroup: Some("/mock.slice".into()),
+                container: None,
+                lookup: "matched".into(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            log.snapshot().await.1[0]
+                .process
+                .as_ref()
+                .and_then(|process| process.name.as_deref()),
+            Some("mock-client")
+        );
+        log.finish(id, true, None).await;
+        let (_, live, recent) = log.snapshot().await;
+        assert!(live.is_empty());
+        assert_eq!(recent[0].process.as_ref().unwrap().lookup, "matched");
     }
 
     #[tokio::test]

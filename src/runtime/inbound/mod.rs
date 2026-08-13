@@ -41,6 +41,8 @@ pub(crate) struct ResolvedPolicy {
     /// A direct local IP mapping to encode in the final proxy protocol while
     /// retaining the original hostname for rule and group selection.
     pub proxy_target: Option<IpAddr>,
+    /// Best-effort process metadata supplied by transparent inbounds.
+    pub process: Option<crate::runtime::ControlProcessMetadata>,
 }
 
 fn resolved_policy_from_detail(
@@ -48,6 +50,7 @@ fn resolved_policy_from_detail(
     dns: &Arc<DnsResolver>,
     pre_matching: bool,
     proxy_target: Option<IpAddr>,
+    process: Option<crate::runtime::ControlProcessMetadata>,
 ) -> ResolvedPolicy {
     let resolved_addresses = if detail.resolved_addresses.is_unresolved() {
         ResolvedAddresses::deferred(Arc::clone(dns))
@@ -63,6 +66,7 @@ fn resolved_policy_from_detail(
         pre_matching_reject: pre_matching,
         policy: detail.policy,
         proxy_target,
+        process,
     }
 }
 
@@ -73,12 +77,23 @@ pub(crate) async fn resolve_policy_meta(
     geoip: &GeoDb,
     meta: RequestMeta,
 ) -> ResolvedPolicy {
+    resolve_policy_meta_with_process(general, router, dns, geoip, meta, None).await
+}
+
+pub(crate) async fn resolve_policy_meta_with_process(
+    general: &GeneralSettings,
+    router: &Router,
+    dns: &Arc<DnsResolver>,
+    geoip: &GeoDb,
+    meta: RequestMeta,
+    process: Option<crate::runtime::ControlProcessMetadata>,
+) -> ResolvedPolicy {
     let proxy_target = general
         .use_local_host_item_for_proxy
         .then(|| dns.local_proxy_target(&meta.host))
         .flatten();
     if let Some(detail) = router.match_pre_matching(&meta, Some(geoip)) {
-        return resolved_policy_from_detail(detail, dns, true, proxy_target);
+        return resolved_policy_from_detail(detail, dns, true, proxy_target, process);
     }
     if let Some(p) = general.pre_rule_policy(&meta.host) {
         return ResolvedPolicy {
@@ -87,10 +102,11 @@ pub(crate) async fn resolve_policy_meta(
             pre_matching_reject: false,
             resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
             proxy_target,
+            process,
         };
     }
     let detail = router.match_meta_async(meta, Some(dns), Some(geoip)).await;
-    resolved_policy_from_detail(detail, dns, false, proxy_target)
+    resolved_policy_from_detail(detail, dns, false, proxy_target, process)
 }
 
 pub(crate) fn group_for_policy(engine: &PolicyEngine, policy: &str) -> String {

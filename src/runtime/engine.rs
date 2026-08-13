@@ -1096,6 +1096,7 @@ fn track_tun_connection(
                 Arc::clone(&snap.general),
                 Arc::clone(&snap.dns),
                 Arc::clone(&snap.geoip),
+                Arc::clone(&snap.process_metadata),
                 gateway,
                 tcp_idle_timeout,
                 "tun-tcp",
@@ -1151,6 +1152,7 @@ fn track_tproxy_connection(
                 Arc::clone(&snap.general),
                 Arc::clone(&snap.dns),
                 Arc::clone(&snap.geoip),
+                Arc::clone(&snap.process_metadata),
                 gateway,
                 tcp_idle_timeout,
                 "tproxy-tcp",
@@ -1177,6 +1179,7 @@ async fn handle_transparent_tcp<S>(
     general: Arc<crate::runtime::general::GeneralSettings>,
     dns: Arc<crate::runtime::dns::DnsResolver>,
     geoip: Arc<crate::runtime::geoip::GeoDb>,
+    process_resolver: Arc<crate::runtime::process::ProcessMetadataResolver>,
     gateway: Arc<crate::runtime::capture::gateway::GatewayRuntimePolicy>,
     tcp_idle_timeout: Duration,
     kind: &'static str,
@@ -1201,6 +1204,8 @@ where
             destination,
             conn_log,
             dns,
+            process_resolver,
+            client_scope,
             dns_kind,
             capture,
         )
@@ -1210,7 +1215,15 @@ where
     let host = fake_domain
         .clone()
         .unwrap_or_else(|| destination.ip().to_string());
-    let meta = crate::runtime::router::RequestMeta {
+    let process = process_resolver
+        .resolve(
+            crate::runtime::process::TransportProtocol::Tcp,
+            source,
+            destination,
+            client_scope,
+        )
+        .await;
+    let mut meta = crate::runtime::router::RequestMeta {
         host: host.clone(),
         port: destination.port(),
         ip: fake_domain.is_none().then_some(destination.ip()),
@@ -1222,7 +1235,16 @@ where
             .filter(|value| !value.is_empty()),
         ..Default::default()
     };
-    let route = inbound::resolve_policy_meta(&general, &router, &dns, &geoip, meta).await;
+    process.apply_to_request(&mut meta);
+    let route = inbound::resolve_policy_meta_with_process(
+        &general,
+        &router,
+        &dns,
+        &geoip,
+        meta,
+        Some(process.control()),
+    )
+    .await;
     let policy_name = route.policy.clone();
     let (activity, activity_receiver) = inbound::ConnectionActivity::channel();
     let mut connection = conn_log
@@ -1235,6 +1257,9 @@ where
         )
         .await;
     let connection_id = connection.id();
+    conn_log
+        .set_process_metadata(connection_id, route.process.clone())
+        .await;
     activity.bind(connection_id, connection.activity_marker());
     inbound::record_data_plane_request(connection_id, &route, &host);
     if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
@@ -1346,12 +1371,15 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_transparent_dns_tcp<S>(
     client: S,
     source: SocketAddr,
     destination: SocketAddr,
     conn_log: Arc<ConnectionLog>,
     dns: Arc<crate::runtime::dns::DnsResolver>,
+    process_resolver: Arc<crate::runtime::process::ProcessMetadataResolver>,
+    client_scope: crate::runtime::capture::gateway::GatewayClientScope,
     kind: &'static str,
     capture: &'static str,
 ) -> Result<()>
@@ -1368,6 +1396,17 @@ where
         )
         .await;
     let connection_id = connection.id();
+    let process = process_resolver
+        .resolve(
+            crate::runtime::process::TransportProtocol::Tcp,
+            source,
+            destination,
+            client_scope,
+        )
+        .await;
+    conn_log
+        .set_process_metadata(connection_id, Some(process.control()))
+        .await;
     let span = tracing::Span::current();
     span.record("connection", connection_id);
     span.record("policy", "DNS");

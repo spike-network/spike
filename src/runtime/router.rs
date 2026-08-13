@@ -188,6 +188,8 @@ pub struct RequestMeta {
     pub http_host: Option<String>,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
+    /// Linux cgroup path for locally captured transparent traffic.
+    pub process_cgroup: Option<String>,
     /// True when DNS lookup was attempted and failed.
     pub dns_failed: bool,
     /// Optional Wi-Fi SSID (SUBNET,SSID:…); may come from env SPIKE_SSID.
@@ -267,6 +269,10 @@ enum MatchRule {
         policy: String,
     },
     ProcessPath {
+        pattern: String,
+        policy: String,
+    },
+    ProcessCgroup {
         pattern: String,
         policy: String,
     },
@@ -363,6 +369,9 @@ enum MatchCond {
         pattern: String,
     },
     ProcessPath {
+        pattern: String,
+    },
+    ProcessCgroup {
         pattern: String,
     },
     SrcIp {
@@ -676,6 +685,10 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
             pattern: value.to_string(),
             policy,
         },
+        "PROCESS-CGROUP" => MatchRule::ProcessCgroup {
+            pattern: value.to_string(),
+            policy,
+        },
         "SRC-IP" => {
             if let Some(net) = IpNet::parse(value) {
                 MatchRule::SrcIp { net, policy }
@@ -861,6 +874,7 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
         MatchRule::UrlRegex { re, extended, .. } => MatchCond::UrlRegex { re, extended },
         MatchRule::ProcessName { pattern, .. } => MatchCond::ProcessName { pattern },
         MatchRule::ProcessPath { pattern, .. } => MatchCond::ProcessPath { pattern },
+        MatchRule::ProcessCgroup { pattern, .. } => MatchCond::ProcessCgroup { pattern },
         MatchRule::SrcIp { net, .. } => MatchCond::SrcIp { net },
         MatchRule::SrcPort { ports, .. } => MatchCond::SrcPort { ports },
         MatchRule::InPort { ports, .. } => MatchCond::InPort { ports },
@@ -1274,6 +1288,12 @@ impl<'a> MatchCtx<'a> {
                 .as_ref()
                 .map(|n| glob_match(pattern, n))
                 .unwrap_or(false),
+            MatchCond::ProcessCgroup { pattern } => self
+                .meta
+                .process_cgroup
+                .as_ref()
+                .map(|cgroup| glob_match(pattern, cgroup))
+                .unwrap_or(false),
             MatchCond::SrcIp { net } => {
                 self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false)
             }
@@ -1339,6 +1359,12 @@ impl<'a> MatchCtx<'a> {
                 .process_path
                 .as_ref()
                 .map(|n| glob_match(pattern, n))
+                .unwrap_or(false),
+            MatchRule::ProcessCgroup { pattern, .. } => self
+                .meta
+                .process_cgroup
+                .as_ref()
+                .map(|cgroup| glob_match(pattern, cgroup))
                 .unwrap_or(false),
             MatchRule::SrcIp { net, .. } => {
                 self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false)
@@ -1491,6 +1517,7 @@ fn rule_policy(rule: &MatchRule) -> Option<&str> {
         | MatchRule::UrlRegex { policy, .. }
         | MatchRule::ProcessName { policy, .. }
         | MatchRule::ProcessPath { policy, .. }
+        | MatchRule::ProcessCgroup { policy, .. }
         | MatchRule::SrcIp { policy, .. }
         | MatchRule::SrcPort { policy, .. }
         | MatchRule::InPort { policy, .. }
@@ -1520,6 +1547,7 @@ fn rule_type_name(r: &MatchRule) -> &'static str {
         MatchRule::UrlRegex { .. } => "URL-REGEX",
         MatchRule::ProcessName { .. } => "PROCESS-NAME",
         MatchRule::ProcessPath { .. } => "PROCESS-PATH",
+        MatchRule::ProcessCgroup { .. } => "PROCESS-CGROUP",
         MatchRule::SrcIp { .. } => "SRC-IP",
         MatchRule::SrcPort { .. } => "SRC-PORT",
         MatchRule::InPort { .. } => "IN-PORT",
@@ -3530,6 +3558,28 @@ FINAL,DIRECT
                 ..Default::default()
             }),
             "PROXY"
+        );
+    }
+
+    #[test]
+    fn process_cgroup_extension() {
+        let r = router("[Rule]\nPROCESS-CGROUP,/workloads/*.scope,PROXY\nFINAL,DIRECT\n");
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                process_cgroup: Some("/workloads/mock.scope".into()),
+                ..Default::default()
+            }),
+            "PROXY"
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "DIRECT"
         );
     }
 

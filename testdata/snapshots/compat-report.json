@@ -5,8 +5,8 @@
   "summary": {
     "total": 26,
     "active": 10,
-    "partial": 8,
-    "parse_only": 5,
+    "partial": 9,
+    "parse_only": 4,
     "unsupported": 3
   },
   "capabilities": [
@@ -170,7 +170,7 @@
       "category": "group",
       "name": "smart",
       "status": "partial",
-      "reason": "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, and sparse probes are implemented without persistent runtime history",
+      "reason": "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, fixed-schedule sparse probes, and bounded persistent runtime history are implemented",
       "subject": "Adaptive",
       "source": "<string>",
       "line": 15
@@ -203,8 +203,8 @@
     {
       "category": "rule",
       "name": "PROCESS-NAME",
-      "status": "parse-only",
-      "reason": "current explicit inbounds do not collect process metadata",
+      "status": "partial",
+      "reason": "Linux local TUN and TPROXY traffic receives bounded best-effort process metadata; explicit and forwarded traffic has no originating process",
       "source": "<string>",
       "line": 19
     },

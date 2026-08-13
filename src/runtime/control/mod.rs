@@ -74,6 +74,7 @@ pub struct RuntimeSnapshot {
     pub engine: Arc<PolicyEngine>,
     pub dns: Arc<DnsResolver>,
     pub geoip: Arc<GeoDb>,
+    pub(crate) process_metadata: Arc<crate::runtime::process::ProcessMetadataResolver>,
     pub(crate) gateway: Option<Arc<GatewayRuntimePolicy>>,
     pub profile_path: PathBuf,
     pub loaded_at_unix: u64,
@@ -1734,6 +1735,7 @@ struct SnapshotLoadOptions<'a> {
     runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_snapshot_at_revision(
     profile_path: &Path,
     selects: Vec<(String, String)>,
@@ -1953,6 +1955,10 @@ async fn load_snapshot_at_revision(
         engine,
         dns,
         geoip,
+        process_metadata: options.remote_policy.map_or_else(
+            || Arc::new(crate::runtime::process::ProcessMetadataResolver::default()),
+            |snapshot| Arc::clone(&snapshot.process_metadata),
+        ),
         gateway,
         profile_path: profile_path.to_path_buf(),
         loaded_at_unix,
@@ -3151,6 +3157,9 @@ async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes
         protocol: Some(protocol.clone()),
         user_agent: request.user_agent.clone(),
         url: request.url.clone(),
+        process_name: request.process_name.clone(),
+        process_path: request.process_path.clone(),
+        process_cgroup: request.process_cgroup.clone(),
         ..Default::default()
     };
     let detail = snap
@@ -3185,6 +3194,9 @@ async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes
             destination_ip: request.destination_ip,
             user_agent: request.user_agent,
             url: request.url,
+            process_name: request.process_name,
+            process_path: request.process_path,
+            process_cgroup: request.process_cgroup,
         },
         matched_rule,
         rule_policy: detail.policy,

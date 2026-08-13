@@ -223,8 +223,9 @@ const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("IP-ASN", CapabilityStatus::Partial),
     registered("USER-AGENT", CapabilityStatus::Partial),
     registered("URL-REGEX", CapabilityStatus::Partial),
-    registered("PROCESS-NAME", CapabilityStatus::ParseOnly),
-    registered("PROCESS-PATH", CapabilityStatus::ParseOnly),
+    registered("PROCESS-NAME", CapabilityStatus::Partial),
+    registered("PROCESS-PATH", CapabilityStatus::Partial),
+    registered("PROCESS-CGROUP", CapabilityStatus::Partial),
     registered("SRC-IP", CapabilityStatus::Active),
     registered("SRC-PORT", CapabilityStatus::Active),
     registered("IN-PORT", CapabilityStatus::Active),
@@ -1137,9 +1138,9 @@ fn rule_classification(name: &str) -> Classification {
             CapabilityStatus::Partial,
             "inline, local, and cached remote sets load at startup or reload only",
         ),
-        "PROCESS-NAME" | "PROCESS-PATH" => classified(
-            CapabilityStatus::ParseOnly,
-            "current explicit inbounds do not collect process metadata",
+        "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-CGROUP" => classified(
+            CapabilityStatus::Partial,
+            "Linux local TUN and TPROXY traffic receives bounded best-effort process metadata; explicit and forwarded traffic has no originating process",
         ),
         "IN-PORT" => classified(
             CapabilityStatus::Active,
