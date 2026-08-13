@@ -316,19 +316,21 @@ impl ControlPlane {
             .collect()
     }
 
-    pub fn start_group_test(
+    pub async fn start_group_test(
         &self,
         group: &str,
         member: Option<&str>,
     ) -> Result<crate::runtime::ControlGroupTestTask> {
         let snap = self.state.load_full();
-        self.group_tests.start(
-            Arc::clone(&snap.engine),
-            Arc::clone(&snap.dns),
-            snap.revision,
-            group,
-            member,
-        )
+        self.group_tests
+            .start(
+                Arc::clone(&snap.engine),
+                Arc::clone(&snap.dns),
+                snap.revision,
+                group,
+                member,
+            )
+            .await
     }
 
     pub fn group_test_task(&self, id: u64) -> Option<crate::runtime::ControlGroupTestTask> {
@@ -2870,7 +2872,7 @@ async fn control_group_test_start(State(state): State<ControlApiState>, body: By
     if group.is_empty() {
         return control_error(StatusCode::BAD_REQUEST, "missing group");
     }
-    match state.plane.start_group_test(group, member) {
+    match state.plane.start_group_test(group, member).await {
         Ok(task) => control_json(StatusCode::ACCEPTED, task),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }

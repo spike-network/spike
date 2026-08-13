@@ -69,7 +69,7 @@ impl GroupTestTaskManager {
         })
     }
 
-    pub(crate) fn start(
+    pub(crate) async fn start(
         self: &Arc<Self>,
         engine: Arc<PolicyEngine>,
         resolver: Arc<DnsResolver>,
@@ -84,7 +84,7 @@ impl GroupTestTaskManager {
             .with_context(|| format!("unknown group `{group}`"))?;
         let (requested, configured, testing_all) = group_members(&definition, member)?;
         // Nested groups expand to a flat leaf list; de-duped for a global pool.
-        let leaves = engine.expand_probe_targets(configured);
+        let leaves = engine.expand_probe_targets(configured).await;
         let total = leaves.len();
         if total == 0 {
             bail!("group `{}` has no probe targets", definition.name);
@@ -523,6 +523,7 @@ mod tests {
                 "G",
                 Some("DIRECT"),
             )
+            .await
             .unwrap();
         assert_eq!(task.status, ControlGroupTestTaskStatus::Queued);
         assert!(manager.cancel(task.id).unwrap().cancel_requested);

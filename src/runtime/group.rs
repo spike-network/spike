@@ -1621,7 +1621,7 @@ impl PolicyEngine {
             }
             members
         };
-        let leaves = self.expand_probe_targets(configured);
+        let leaves = self.expand_probe_targets(configured).await;
         if leaves.is_empty() {
             bail!("group `{}` has no members", group.name);
         }
@@ -1635,12 +1635,24 @@ impl PolicyEngine {
         Ok(results)
     }
 
-    /// Expand group-typed members to leaf policy names (recursive, de-duplicated).
-    pub(crate) fn expand_probe_targets(&self, names: Vec<String>) -> Vec<String> {
+    /// Expand group-typed members to effective leaf probe targets.
+    ///
+    /// Selection groups contribute only their current member. Automatic groups
+    /// contribute their whole member set and are aggregated after the probe.
+    pub(crate) async fn expand_probe_targets(&self, names: Vec<String>) -> Vec<String> {
+        let state = self.state.read().await;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for name in names {
-            expand_probe_target(self.table(), &name, &mut out, &mut seen, 0);
+            expand_probe_target(
+                self.table(),
+                &state,
+                &name,
+                &mut out,
+                &mut seen,
+                &mut HashSet::new(),
+                0,
+            );
         }
         out
     }
@@ -1655,21 +1667,32 @@ impl PolicyEngine {
         state.last_eval.insert(group.name.clone(), Instant::now());
         drop(state);
 
-        let mut route_changed = self.finalize_auto_group_selection(group).await;
+        let mut route_changed = false;
 
-        // Children first so intermediate groups can aggregate nested winners.
-        let nested = collect_nested_auto_groups(self.table(), group);
+        // Children first so every group-typed member has an effective health
+        // sample before its parent performs automatic selection.
+        let nested = {
+            let state = self.state.read().await;
+            collect_nested_groups(self.table(), &state, group)
+        };
         for nested_group in nested {
-            self.sync_nested_member_health_from_parent(group, &nested_group)
-                .await;
-            if self.finalize_auto_group_selection(&nested_group).await {
+            self.sync_group_member_health(&nested_group).await;
+            if is_auto_group_kind(nested_group.kind)
+                && self.finalize_auto_group_selection(&nested_group).await
+            {
                 route_changed = true;
             }
-            self.state
-                .write()
-                .await
-                .last_eval
-                .insert(nested_group.name.clone(), Instant::now());
+            if is_auto_group_kind(nested_group.kind) {
+                self.state
+                    .write()
+                    .await
+                    .last_eval
+                    .insert(nested_group.name.clone(), Instant::now());
+            }
+        }
+        self.sync_group_member_health(group).await;
+        if self.finalize_auto_group_selection(group).await {
+            route_changed = true;
         }
 
         if route_changed {
@@ -1740,56 +1763,36 @@ impl PolicyEngine {
         removed
     }
 
-    /// For nested auto groups whose members are themselves groups, synthesize
-    /// member health from the parent test's leaf probe results.
-    async fn sync_nested_member_health_from_parent(&self, parent: &GroupDef, nested: &GroupDef) {
-        let table = self.table();
+    /// Synthesize health for group-typed members from each nested group's
+    /// effective test result after its leaves have been probed.
+    async fn sync_group_member_health(&self, group: &GroupDef) {
         let state = self.state.read().await;
-        let mut updates: Vec<(String, bool, Option<u64>)> = Vec::new();
-        for member in nested.members.iter().chain(nested.default_member.iter()) {
-            if let Some(health) = state.health.get(&health_key(&parent.name, member))
-                && health.checked_at.is_some()
-            {
-                // Direct leaf (or previously recorded member) under parent.
-                updates.push((member.clone(), health.alive, health.rtt_ms));
-                continue;
-            }
-            if table.find_group(member).is_none() {
-                continue;
-            }
-            // Aggregate expanded leaves probed under the parent group key.
-            let mut leaves = Vec::new();
-            let mut seen = HashSet::new();
-            expand_probe_target(table, member, &mut leaves, &mut seen, 0);
-            let mut any_checked = false;
-            let mut any_alive = false;
-            let mut best_rtt: Option<u64> = None;
-            for leaf in leaves {
-                let Some(health) = state.health.get(&health_key(&parent.name, &leaf)) else {
-                    continue;
-                };
-                if health.checked_at.is_none() {
-                    continue;
-                }
-                any_checked = true;
-                if health.alive {
-                    any_alive = true;
-                    if let Some(rtt) = health.rtt_ms {
-                        best_rtt = Some(best_rtt.map_or(rtt, |best| best.min(rtt)));
-                    }
-                }
-            }
-            if any_checked {
-                updates.push((member.clone(), any_alive, best_rtt));
-            }
-        }
+        let updates = group
+            .members
+            .iter()
+            .chain(group.default_member.iter())
+            .filter_map(|member| {
+                let nested = self.table.find_group(member)?;
+                effective_group_probe_health(nested, &state).map(|health| (member.clone(), health))
+            })
+            .collect::<Vec<_>>();
         drop(state);
 
-        for (member, alive, rtt) in updates {
-            if alive {
-                self.mark_alive(&nested.name, &member, rtt).await;
+        for (member, health) in updates {
+            if health.alive {
+                self.mark_alive(&group.name, &member, health.rtt_ms).await;
             } else {
-                self.mark_dead(&nested.name, &member).await;
+                self.mark_dead(&group.name, &member).await;
+            }
+            let mut state = self.state.write().await;
+            let member_health = state
+                .health
+                .entry(health_key(&group.name, &member))
+                .or_default();
+            member_health.last_probe = health.last_probe;
+            member_health.last_udp_probe = health.last_udp_probe;
+            if let Some(checked_at) = health.checked_at {
+                member_health.checked_at = Some(checked_at);
             }
         }
     }
@@ -4052,7 +4055,7 @@ impl PolicyEngine {
         let members = if group.kind == GroupKind::Smart {
             self.smart_probe_members(group.as_ref()).await
         } else {
-            group.members.clone()
+            self.expand_probe_targets(group.members.clone()).await
         };
         let mut iter = members.into_iter();
         // Background health probes share the global leaf concurrency pool.
@@ -4080,15 +4083,7 @@ impl PolicyEngine {
                 });
             }
         }
-        // Background interval probes only reselect *this* group. Nested
-        // expansion + reselection is reserved for explicit Test all, which
-        // fans out leaf health under the parent key.
-        let mut state = self.state.write().await;
-        state.last_eval.insert(group.name.clone(), Instant::now());
-        drop(state);
-        if self.finalize_auto_group_selection(group.as_ref()).await {
-            self.clear_policy_scoped_sessions();
-        }
+        self.finalize_group_test(group.as_ref()).await;
     }
 
     #[cfg(test)]
@@ -4673,25 +4668,53 @@ impl AsyncWrite for SmartObservedStream {
     }
 }
 
-/// Recursively collect leaf policies for probing. Group names expand to their
-/// configured members (which may themselves be groups).
+/// Recursively collect effective leaf policies for probing.
 fn expand_probe_target(
     table: &PolicyTable,
+    state: &GroupRuntimeState,
     name: &str,
     out: &mut Vec<String>,
     seen: &mut HashSet<String>,
+    visiting: &mut HashSet<String>,
     depth: u8,
 ) {
     if depth > MAX_POLICY_CHAIN_HOPS {
         return;
     }
     if let Some(nested) = table.find_group(name) {
-        for member in nested.members.iter().chain(nested.default_member.iter()) {
-            expand_probe_target(table, member, out, seen, depth.saturating_add(1));
+        let identity = policy_identity_key(&nested.name);
+        if !visiting.insert(identity.clone()) {
+            return;
         }
+        if matches!(nested.kind, GroupKind::Select | GroupKind::Other) {
+            if let Some(member) = current_probe_choice(nested, state) {
+                expand_probe_target(
+                    table,
+                    state,
+                    &member,
+                    out,
+                    seen,
+                    visiting,
+                    depth.saturating_add(1),
+                );
+            }
+        } else {
+            for member in nested.members.iter().chain(nested.default_member.iter()) {
+                expand_probe_target(
+                    table,
+                    state,
+                    member,
+                    out,
+                    seen,
+                    visiting,
+                    depth.saturating_add(1),
+                );
+            }
+        }
+        visiting.remove(&identity);
         return;
     }
-    if seen.insert(name.to_string()) {
+    if seen.insert(policy_identity_key(name)) {
         out.push(name.to_string());
     }
 }
@@ -4699,22 +4722,122 @@ fn expand_probe_target(
 fn is_auto_group_kind(kind: GroupKind) -> bool {
     matches!(
         kind,
-        GroupKind::UrlTest | GroupKind::Fallback | GroupKind::Smart
+        GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance | GroupKind::Smart
     )
 }
 
-/// Nested automatic groups under `root`, children before parents (post-order).
-fn collect_nested_auto_groups(table: &PolicyTable, root: &GroupDef) -> Vec<GroupDef> {
+#[derive(Clone)]
+struct EffectiveGroupProbeHealth {
+    alive: bool,
+    rtt_ms: Option<u64>,
+    checked_at: Option<Instant>,
+    last_probe: Option<GroupProbeSnapshot>,
+    last_udp_probe: Option<GroupUdpProbeSnapshot>,
+}
+
+fn effective_group_probe_health(
+    group: &GroupDef,
+    state: &GroupRuntimeState,
+) -> Option<EffectiveGroupProbeHealth> {
+    if let Some(selected) = state.selected.get(&group.name)
+        && let Some(health) = state.health.get(&health_key(&group.name, selected))
+    {
+        return Some(EffectiveGroupProbeHealth {
+            alive: health.alive,
+            rtt_ms: health.rtt_ms,
+            checked_at: health.checked_at,
+            last_probe: health.last_probe.clone(),
+            last_udp_probe: health.last_udp_probe.clone(),
+        });
+    }
+    if group.kind != GroupKind::LoadBalance {
+        let member = current_probe_choice(group, state)?;
+        let health = state.health.get(&health_key(&group.name, &member))?;
+        return Some(EffectiveGroupProbeHealth {
+            alive: health.alive,
+            rtt_ms: health.rtt_ms,
+            checked_at: health.checked_at,
+            last_probe: health.last_probe.clone(),
+            last_udp_probe: health.last_udp_probe.clone(),
+        });
+    }
+
+    let available = group
+        .members
+        .iter()
+        .filter_map(|member| state.health.get(&health_key(&group.name, member)))
+        .filter(|health| {
+            health.checked_at.is_some()
+                && health.alive
+                && health
+                    .rtt_ms
+                    .is_none_or(|rtt| group_accepts_probe_score(group, rtt))
+        })
+        .collect::<Vec<_>>();
+    let checked_at = group
+        .members
+        .iter()
+        .filter_map(|member| state.health.get(&health_key(&group.name, member)))
+        .filter_map(|health| health.checked_at)
+        .max()?;
+    let rtts = available
+        .iter()
+        .filter_map(|health| health.rtt_ms)
+        .collect::<Vec<_>>();
+    let rtt_ms = (!rtts.is_empty()).then(|| {
+        let total = rtts.iter().map(|rtt| u128::from(*rtt)).sum::<u128>();
+        u64::try_from(total / rtts.len() as u128).unwrap_or(u64::MAX)
+    });
+    let checked_at_unix_ms = available
+        .iter()
+        .filter_map(|health| health.last_probe.as_ref())
+        .map(|snapshot| snapshot.checked_at_unix_ms)
+        .max()
+        .unwrap_or_else(unix_time_ms);
+    let udp_rtts = available
+        .iter()
+        .filter_map(|health| health.last_udp_probe.as_ref())
+        .filter(|snapshot| snapshot.ok)
+        .filter_map(|snapshot| snapshot.latency_ms)
+        .collect::<Vec<_>>();
+    let udp_latency_ms = (!udp_rtts.is_empty()).then(|| {
+        let total = udp_rtts.iter().map(|rtt| u128::from(*rtt)).sum::<u128>();
+        u64::try_from(total / udp_rtts.len() as u128).unwrap_or(u64::MAX)
+    });
+    Some(EffectiveGroupProbeHealth {
+        alive: !available.is_empty(),
+        rtt_ms,
+        checked_at: Some(checked_at),
+        last_probe: Some(GroupProbeSnapshot {
+            ok: !available.is_empty(),
+            latency_ms: rtt_ms,
+            checked_at_unix_ms,
+        }),
+        last_udp_probe: (!udp_rtts.is_empty()).then_some(GroupUdpProbeSnapshot {
+            ok: true,
+            latency_ms: udp_latency_ms,
+            checked_at_unix_ms,
+        }),
+    })
+}
+
+/// Nested groups under `root`, children before parents (post-order).
+fn collect_nested_groups(
+    table: &PolicyTable,
+    state: &GroupRuntimeState,
+    root: &GroupDef,
+) -> Vec<GroupDef> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for member in root.members.iter().chain(root.default_member.iter()) {
-        collect_nested_auto_groups_into(table, member, &mut out, &mut seen, 0);
+        collect_nested_groups_into(table, state, member, &mut out, &mut seen, 0);
     }
     out
 }
 
-fn collect_nested_auto_groups_into(
+fn collect_nested_groups_into(
     table: &PolicyTable,
+    state: &GroupRuntimeState,
     name: &str,
     out: &mut Vec<GroupDef>,
     seen: &mut HashSet<String>,
@@ -4730,12 +4853,16 @@ fn collect_nested_auto_groups_into(
     if !seen.insert(key) {
         return;
     }
-    for member in group.members.iter().chain(group.default_member.iter()) {
-        collect_nested_auto_groups_into(table, member, out, seen, depth.saturating_add(1));
+    if matches!(group.kind, GroupKind::Select | GroupKind::Other) {
+        if let Some(member) = current_probe_choice(group, state) {
+            collect_nested_groups_into(table, state, &member, out, seen, depth.saturating_add(1));
+        }
+    } else {
+        for member in group.members.iter().chain(group.default_member.iter()) {
+            collect_nested_groups_into(table, state, member, out, seen, depth.saturating_add(1));
+        }
     }
-    if is_auto_group_kind(group.kind) {
-        out.push(group.clone());
-    }
+    out.push(group.clone());
 }
 
 fn group_has_probe_samples(group: &GroupDef, state: &GroupRuntimeState) -> bool {
@@ -5685,22 +5812,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn expand_probe_targets_walks_nested_groups_to_leaves() {
+    #[tokio::test]
+    async fn expand_probe_targets_uses_select_choice_and_all_automatic_members() {
         let engine = engine_from_profile(
             "[Proxy]\n\
              LeafA = direct\n\
              LeafB = direct\n\
              LeafC = direct\n\
              [Proxy Group]\n\
-             Child = select, LeafA, LeafB\n\
-             Parent = select, Child, LeafC\n",
+             Chosen = select, LeafA, LeafB\n\
+             Automatic = load-balance, LeafB, LeafC\n\
+             Parent = select, Chosen, Automatic\n",
         );
-        let expanded = engine.expand_probe_targets(vec!["Parent".into()]);
-        assert_eq!(expanded, vec!["LeafA", "LeafB", "LeafC"]);
-        let one = engine.expand_probe_targets(vec!["Child".into()]);
-        assert_eq!(one, vec!["LeafA", "LeafB"]);
-        let leaf = engine.expand_probe_targets(vec!["LeafA".into()]);
+        engine.select_member("Chosen", "LeafB").await.unwrap();
+        engine.select_member("Parent", "Automatic").await.unwrap();
+
+        let expanded = engine.expand_probe_targets(vec!["Parent".into()]).await;
+        assert_eq!(expanded, vec!["LeafB", "LeafC"]);
+        let selected = engine.expand_probe_targets(vec!["Chosen".into()]).await;
+        assert_eq!(selected, vec!["LeafB"]);
+        let leaf = engine.expand_probe_targets(vec!["LeafA".into()]).await;
         assert_eq!(leaf, vec!["LeafA"]);
     }
 
@@ -5759,6 +5890,42 @@ mod tests {
             engine.current_selection("NestedFallback").await.as_deref(),
             Some("Fast"),
             "fallback should clear a dead override so the first alive member wins"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_group_health_uses_selected_policy_or_load_balance_mean() {
+        let engine = engine_from_profile(
+            "[Proxy]\n\
+             A = direct\n\
+             B = direct\n\
+             [Proxy Group]\n\
+             Selected = select, A, B\n\
+             Balanced = load-balance, A, B\n\
+             Parent = url-test, Selected, Balanced\n",
+        );
+        engine.select_member("Selected", "B").await.unwrap();
+        engine.mark_alive("Selected", "A", Some(10)).await;
+        engine.mark_alive("Selected", "B", Some(40)).await;
+        engine.mark_alive("Balanced", "A", Some(20)).await;
+        engine.mark_alive("Balanced", "B", Some(60)).await;
+
+        let parent = engine.table().find_group("Parent").unwrap();
+        engine.finalize_group_test(parent).await;
+        let state = engine.state.read().await;
+        assert_eq!(
+            state
+                .health
+                .get(&health_key("Parent", "Selected"))
+                .and_then(|health| health.rtt_ms),
+            Some(40)
+        );
+        assert_eq!(
+            state
+                .health
+                .get(&health_key("Parent", "Balanced"))
+                .and_then(|health| health.rtt_ms),
+            Some(40)
         );
     }
 
