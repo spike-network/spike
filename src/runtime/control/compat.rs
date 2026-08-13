@@ -362,6 +362,7 @@ const GROUP_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("interval", CapabilityStatus::Active),
     registered("timeout", CapabilityStatus::Active),
     registered("evaluate-before-use", CapabilityStatus::Active),
+    registered("underlying-proxy", CapabilityStatus::Active),
     registered("tolerance", CapabilityStatus::Active),
     registered("persistent", CapabilityStatus::Active),
     registered("default", CapabilityStatus::Active),
@@ -1850,6 +1851,14 @@ fn group_parameter_classification(
     }
 
     match name {
+        "underlying-proxy" if value.trim().is_empty() => classified(
+            CapabilityStatus::Unsupported,
+            "empty underlying-proxy cannot identify an underlying policy",
+        ),
+        "underlying-proxy" => classified(
+            CapabilityStatus::Active,
+            "applies the underlying policy to concrete proxy members selected through this group",
+        ),
         "evaluate-before-use" if matches!(group_type, "url-test" | "url" | "smart") => classified(
             CapabilityStatus::Active,
             "controls synchronous first-use probing for this automatic group",

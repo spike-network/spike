@@ -39,6 +39,7 @@ pub const COMMON_GROUP_PARAMS: &[&str] = &[
     "interval",
     "timeout",
     "evaluate-before-use",
+    "underlying-proxy",
 ];
 
 pub static GROUP_TYPES: &[GroupTypeSchema] = &[
@@ -376,6 +377,29 @@ fn validate_one_group(
                     });
                 }
             }
+            "underlying-proxy" => {
+                if val.trim().is_empty() {
+                    diags.push(Diagnostic {
+                        severity: sev(schema_as_error),
+                        message: format!(
+                            "proxy group `{name}`: parameter `{key}` expects a policy name"
+                        ),
+                        line: Some(line),
+                        file: file.clone(),
+                        section: Some("Proxy Group".into()),
+                    });
+                } else if check_members && !policy_exists(policies, val) {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        message: format!(
+                            "proxy group `{name}` underlying-proxy references undefined policy `{val}`"
+                        ),
+                        line: Some(line),
+                        file: file.clone(),
+                        section: Some("Proxy Group".into()),
+                    });
+                }
+            }
             "include-other-group" => {
                 let raw = val.trim().trim_matches('"');
                 for g in raw.split(',') {
@@ -575,6 +599,33 @@ mod tests {
         assert_eq!(g.type_name, "url-test");
         assert_eq!(g.members, vec!["ProxyA", "ProxyB"]);
         assert_eq!(g.params.get("tolerance").map(String::as_str), Some("100"));
+    }
+
+    #[test]
+    fn group_underlying_proxy_is_parsed_and_validated() {
+        let profile = parse_str(
+            "[Proxy]\nLeaf = http, proxy.example.test, 8080\nEntry = socks5, entry.example.test, 1080\n[Proxy Group]\nG = select, Leaf, underlying-proxy=Entry\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let group = profile
+            .sections_named("Proxy Group")
+            .next()
+            .and_then(|section| section.entries.first())
+            .and_then(|entry| match entry {
+                Entry::Named { body, .. } => parse_group_body(body).ok(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            group.params.get("underlying-proxy").map(String::as_str),
+            Some("Entry")
+        );
+        let diagnostics = validate_groups(&profile, &policies_from(&profile), false, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[test]

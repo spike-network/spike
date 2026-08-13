@@ -441,6 +441,9 @@ pub struct ControlGroup {
     pub selected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_member: Option<String>,
+    /// Underlying policy applied when this group selects a concrete proxy member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlying_proxy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart: Option<ControlSmartGroup>,
 }

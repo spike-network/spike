@@ -940,6 +940,7 @@ impl ControlPlane {
                 hidden: g.hidden,
                 selected,
                 override_member,
+                underlying_proxy: g.underlying.clone(),
                 smart,
             });
         }

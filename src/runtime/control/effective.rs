@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
 
-pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 7;
+pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 8;
 const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone, Default)]
@@ -108,6 +108,8 @@ pub struct EffectiveGroup {
     pub members: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_member: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub underlying_proxy: Option<String>,
     pub interval_ms: u64,
     pub timeout_ms: u64,
     pub tolerance_ms: u64,
@@ -535,6 +537,7 @@ fn effective_groups(
                 type_name: group_kind_name(group.kind).into(),
                 members: group.members.clone(),
                 selected_member,
+                underlying_proxy: group.underlying.clone(),
                 interval_ms: duration_ms(group.interval),
                 timeout_ms: duration_ms(group.dial_timeout()),
                 tolerance_ms: group.tolerance_ms,

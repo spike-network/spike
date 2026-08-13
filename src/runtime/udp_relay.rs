@@ -1738,6 +1738,38 @@ pub(crate) fn open_policy_probe_datagram<'a>(
     })
 }
 
+/// Open an already resolved concrete leaf for a group-scoped health probe.
+pub(crate) async fn open_leaf_probe_datagram(
+    engine: &Arc<PolicyEngine>,
+    leaf_name: &str,
+    leaf: LeafPolicy,
+    chain: Vec<String>,
+    idle_timeout: Duration,
+    dial_options: DialOptions,
+    probe_resolver: Option<Arc<DnsResolver>>,
+) -> Result<PolicyDatagram> {
+    if leaf.outbound.is_reject() || !leaf.outbound.udp_capable() {
+        bail!("policy `{leaf_name}` does not support UDP relay");
+    }
+    open_leaf_datagram(
+        engine,
+        leaf_name,
+        leaf,
+        chain,
+        idle_timeout,
+        dial_options,
+        OpenDatagramContext {
+            smart: None,
+            resolvers: DatagramResolvers {
+                target: None,
+                probe: probe_resolver,
+                suppress_smart_failure: Arc::new(AtomicBool::new(true)),
+            },
+        },
+    )
+    .await
+}
+
 fn open_policy_datagram_inner<'a>(
     engine: &'a Arc<PolicyEngine>,
     policy: &'a str,

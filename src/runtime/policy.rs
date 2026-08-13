@@ -89,6 +89,8 @@ pub struct GroupDef {
     pub evaluate_before_use: bool,
     pub persistent: bool,
     pub default_member: Option<String>,
+    /// Underlying policy applied to concrete proxy members selected through this group.
+    pub underlying: Option<String>,
     /// External policy list URL or local path.
     pub policy_path: Option<String>,
     pub policy_path_update_interval: Duration,
@@ -702,6 +704,17 @@ impl PolicyTable {
         for name in groups {
             register_policy_name(&mut names, name, PolicyNameKind::Group)?;
         }
+        for group in self.groups.values() {
+            if let Some(underlying) = group.underlying.as_deref()
+                && self.find_leaf(underlying).is_none()
+                && self.find_group(underlying).is_none()
+            {
+                bail!(
+                    "proxy group `{}` references unknown underlying policy `{underlying}`",
+                    group.name
+                );
+            }
+        }
         Ok(())
     }
 
@@ -905,6 +918,7 @@ pub(super) fn group_def_from_parsed(
     let persistent = param_true(&g.params, "persistent");
     let hidden = param_true(&g.params, "hidden");
     let default_member = param(&g.params, "default").map(|s| s.to_string());
+    let underlying = param(&g.params, "underlying-proxy").map(str::to_string);
     let policy_path = param(&g.params, "policy-path").map(|s| s.to_string());
     // update-interval applies to policy-path refresh; default 24h
     let policy_path_update_interval = param(&g.params, "update-interval")
@@ -944,6 +958,7 @@ pub(super) fn group_def_from_parsed(
         evaluate_before_use,
         persistent,
         default_member,
+        underlying,
         policy_path,
         policy_path_update_interval,
         policy_regex_filter,
