@@ -93,6 +93,7 @@ fn tproxy_plan_json_is_auditable_and_owner_scoped() {
     let plan = &report["plan"];
     assert_eq!(plan["effective_uid"], 1000);
     assert_eq!(plan["listener_port"], 16154);
+    assert_eq!(plan["ipv6_enabled"], false);
     assert_eq!(plan["policy_routing"]["mark"], 0x1234);
     assert_eq!(plan["policy_routing"]["table"], 22061);
     assert_eq!(plan["policy_routing"]["priority"], 12000);
@@ -150,7 +151,7 @@ fn tproxy_plan_text_includes_apply_and_exact_rollback_steps() {
 }
 
 #[test]
-fn tproxy_plan_rejects_ipv6_capture() {
+fn manual_tproxy_plan_reports_ipv6_listener() {
     let root = TempRoot::new("ipv6", "[General]\nipv6-vif = auto\n[Rule]\nFINAL,DIRECT\n");
     let output = root
         .command("tproxy-plan")
@@ -158,13 +159,11 @@ fn tproxy_plan_rejects_ipv6_capture() {
         .arg(root.profile())
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(0));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["ok"], false);
-    assert!(report.get("plan").is_none());
-    assert!(report["issues"].as_array().unwrap().iter().any(|issue| {
-        issue["key"] == "ipv6-vif" && issue["message"].as_str().unwrap().contains("IPv4 only")
-    }));
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["plan"]["ipv6_enabled"], true);
+    assert!(report["issues"].as_array().unwrap().is_empty());
 }
 
 #[test]

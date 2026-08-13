@@ -1,4 +1,4 @@
-//! Auditable IPv4 nftables TPROXY planning and runtime configuration.
+//! Auditable nftables TPROXY planning and dual-stack runtime sockets.
 
 use crate::profile::Profile;
 use crate::runtime::capture::gateway::GatewayPlan;
@@ -10,7 +10,9 @@ use serde::Serialize;
 #[cfg(target_os = "linux")]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -97,6 +99,7 @@ pub struct TproxyPlan {
     pub owner: String,
     pub effective_uid: u32,
     pub listener_port: u16,
+    pub ipv6_enabled: bool,
     pub included_routes: Vec<String>,
     pub excluded_routes: Vec<String>,
     pub gateway: GatewayPlan,
@@ -157,15 +160,12 @@ impl TproxyPlanReport {
                 issues,
             };
         };
-        if capture.ipv6.mode != CaptureIpv6Mode::Off
-            || !capture.ipv6.included_routes.is_empty()
-            || !capture.ipv6.excluded_routes.is_empty()
-        {
+        if config.mode == TproxyMode::Managed && capture.ipv6.mode != CaptureIpv6Mode::Off {
             issues.push(CapturePlanIssue {
                 key: "ipv6-vif".into(),
                 line: 0,
                 value: capture.ipv6.mode.as_str().into(),
-                message: "TPROXY currently supports IPv4 only; set ipv6-vif=off".into(),
+                message: "managed IPv6 TPROXY capture is not available yet; use manual mode or set ipv6-vif=off".into(),
             });
         }
         if !issues.is_empty() {
@@ -208,6 +208,7 @@ impl TproxyPlanReport {
                 owner,
                 effective_uid,
                 listener_port: config.port,
+                ipv6_enabled: capture.ipv6.mode != CaptureIpv6Mode::Off,
                 included_routes: capture.ipv4.included_routes,
                 excluded_routes: capture.ipv4.excluded_routes,
                 gateway: gateway.clone(),
@@ -239,7 +240,14 @@ impl TproxyPlan {
         vec![
             format!("owner={}", self.owner),
             format!("effective-uid={}", self.effective_uid),
-            format!("listener=0.0.0.0:{} tcp+udp", self.listener_port),
+            format!(
+                "listener={} tcp+udp",
+                if self.ipv6_enabled {
+                    format!("0.0.0.0:{},[::]:{}", self.listener_port, self.listener_port)
+                } else {
+                    format!("0.0.0.0:{}", self.listener_port)
+                }
+            ),
             format!("ipv4.include={}", format_routes(&self.included_routes)),
             format!("ipv4.exclude={}", format_routes(&self.excluded_routes)),
             format!(
@@ -265,41 +273,29 @@ impl TproxyPlan {
 }
 
 pub(crate) struct TproxyListeners {
-    pub(crate) tcp: TcpListener,
-    pub(crate) udp: UdpSocket,
+    pub(crate) tcp: Vec<TcpListener>,
+    pub(crate) udp: Vec<UdpSocket>,
 }
 
 impl TproxyListeners {
-    pub(crate) fn bind(config: TproxyConfig) -> Result<Self> {
+    pub(crate) fn bind(config: TproxyConfig, ipv6_enabled: bool) -> Result<Self> {
         config.validate()?;
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = config;
+            let _ = (config, ipv6_enabled);
             bail!("TPROXY listeners are supported only on Linux");
         }
         #[cfg(target_os = "linux")]
         {
-            let address = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.port);
-            let tcp = transparent_socket(Type::STREAM, Protocol::TCP)?;
-            tcp.bind(&SockAddr::from(address))
-                .with_context(|| format!("bind transparent TCP listener at {address}"))?;
-            tcp.listen(1024)
-                .context("listen on transparent TCP socket")?;
-            let tcp = TcpListener::from_std(tcp.into())
-                .context("register transparent TCP listener with Tokio")?;
-
-            let udp = transparent_socket(Type::DGRAM, Protocol::UDP)?;
-            set_bool_socket_option(
-                udp.as_raw_fd(),
-                libc::IPPROTO_IP,
-                libc::IP_RECVORIGDSTADDR,
-                true,
-            )
-            .context("enable IP_RECVORIGDSTADDR on transparent UDP listener")?;
-            udp.bind(&SockAddr::from(address))
-                .with_context(|| format!("bind transparent UDP listener at {address}"))?;
-            let udp = UdpSocket::from_std(udp.into())
-                .context("register transparent UDP listener with Tokio")?;
+            let ipv4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.port));
+            let mut tcp = vec![bind_transparent_tcp(ipv4)?];
+            let mut udp = vec![bind_transparent_udp(ipv4)?];
+            if ipv6_enabled {
+                let ipv6 =
+                    SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, config.port, 0, 0));
+                tcp.push(bind_transparent_tcp(ipv6)?);
+                udp.push(bind_transparent_udp(ipv6)?);
+            }
             Ok(Self { tcp, udp })
         }
     }
@@ -307,8 +303,8 @@ impl TproxyListeners {
 
 #[derive(Debug)]
 pub(crate) struct TproxyUdpDatagram {
-    pub(crate) source: SocketAddrV4,
-    pub(crate) destination: SocketAddrV4,
+    pub(crate) source: SocketAddr,
+    pub(crate) destination: SocketAddr,
     pub(crate) payload: Vec<u8>,
 }
 
@@ -334,13 +330,13 @@ pub(crate) async fn recv_tproxy_udp(
 }
 
 pub(crate) struct TproxyUdpReplySocket {
-    source: SocketAddrV4,
-    client: SocketAddrV4,
+    source: SocketAddr,
+    client: SocketAddr,
     socket: UdpSocket,
 }
 
 impl TproxyUdpReplySocket {
-    pub(crate) fn bind(source: SocketAddrV4, client: SocketAddrV4) -> Result<Self> {
+    pub(crate) fn bind(source: SocketAddr, client: SocketAddr) -> Result<Self> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (source, client);
@@ -348,7 +344,19 @@ impl TproxyUdpReplySocket {
         }
         #[cfg(target_os = "linux")]
         {
-            let socket = transparent_socket(Type::DGRAM, Protocol::UDP)?;
+            ensure!(
+                source.is_ipv4() == client.is_ipv4(),
+                "transparent UDP reply source and client address families differ"
+            );
+            let socket = transparent_socket(
+                if source.is_ipv4() {
+                    Domain::IPV4
+                } else {
+                    Domain::IPV6
+                },
+                Type::DGRAM,
+                Protocol::UDP,
+            )?;
             socket
                 .bind(&SockAddr::from(source))
                 .with_context(|| format!("bind transparent UDP reply source {source}"))?;
@@ -377,8 +385,8 @@ impl TproxyUdpReplySocket {
 }
 
 pub(crate) async fn send_tproxy_udp_reply(
-    source: SocketAddrV4,
-    client: SocketAddrV4,
+    source: SocketAddr,
+    client: SocketAddr,
     payload: &[u8],
 ) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
@@ -395,15 +403,78 @@ pub(crate) async fn send_tproxy_udp_reply(
 }
 
 #[cfg(target_os = "linux")]
-fn transparent_socket(socket_type: Type, protocol: Protocol) -> Result<Socket> {
-    let socket = Socket::new(Domain::IPV4, socket_type, Some(protocol))
-        .context("create IPv4 transparent socket")?;
+fn bind_transparent_tcp(address: SocketAddr) -> Result<TcpListener> {
+    let socket = transparent_socket(
+        if address.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        },
+        Type::STREAM,
+        Protocol::TCP,
+    )?;
+    socket
+        .bind(&SockAddr::from(address))
+        .with_context(|| format!("bind transparent TCP listener at {address}"))?;
+    socket
+        .listen(1024)
+        .context("listen on transparent TCP socket")?;
+    TcpListener::from_std(socket.into()).context("register transparent TCP listener with Tokio")
+}
+
+#[cfg(target_os = "linux")]
+fn bind_transparent_udp(address: SocketAddr) -> Result<UdpSocket> {
+    let domain = if address.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = transparent_socket(domain, Type::DGRAM, Protocol::UDP)?;
+    let (level, option, label) = if address.is_ipv4() {
+        (
+            libc::IPPROTO_IP,
+            libc::IP_RECVORIGDSTADDR,
+            "IP_RECVORIGDSTADDR",
+        )
+    } else {
+        (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_RECVORIGDSTADDR,
+            "IPV6_RECVORIGDSTADDR",
+        )
+    };
+    set_bool_socket_option(socket.as_raw_fd(), level, option, true)
+        .with_context(|| format!("enable {label} on transparent UDP listener"))?;
+    socket
+        .bind(&SockAddr::from(address))
+        .with_context(|| format!("bind transparent UDP listener at {address}"))?;
+    UdpSocket::from_std(socket.into()).context("register transparent UDP listener with Tokio")
+}
+
+#[cfg(target_os = "linux")]
+fn transparent_socket(domain: Domain, socket_type: Type, protocol: Protocol) -> Result<Socket> {
+    let family = if domain == Domain::IPV4 {
+        "IPv4"
+    } else {
+        "IPv6"
+    };
+    let socket = Socket::new(domain, socket_type, Some(protocol))
+        .with_context(|| format!("create {family} transparent socket"))?;
     socket
         .set_reuse_address(true)
         .context("set SO_REUSEADDR on transparent socket")?;
-    socket
-        .set_ip_transparent_v4(true)
-        .context("set IP_TRANSPARENT (requires CAP_NET_ADMIN or CAP_NET_RAW)")?;
+    if domain == Domain::IPV4 {
+        socket
+            .set_ip_transparent_v4(true)
+            .context("set IP_TRANSPARENT (requires CAP_NET_ADMIN or CAP_NET_RAW)")?;
+    } else {
+        socket
+            .set_only_v6(true)
+            .context("set IPV6_V6ONLY on transparent socket")?;
+        socket
+            .set_ip_transparent_v6(true)
+            .context("set IPV6_TRANSPARENT (requires CAP_NET_ADMIN or CAP_NET_RAW)")?;
+    }
     socket
         .set_nonblocking(true)
         .context("set transparent socket nonblocking")?;
@@ -442,7 +513,7 @@ fn recv_tproxy_udp_now(
     payload: &mut [u8],
 ) -> std::io::Result<TproxyUdpDatagram> {
     let mut source = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
-    let mut control = [0_u8; 128];
+    let mut control = [0_usize; 32];
     let mut iovec = libc::iovec {
         iov_base: payload.as_mut_ptr().cast(),
         iov_len: payload.len(),
@@ -453,7 +524,7 @@ fn recv_tproxy_udp_now(
     message.msg_iov = &raw mut iovec;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = control.len();
+    message.msg_controllen = std::mem::size_of_val(&control);
 
     // SAFETY: message points to initialized writable buffers that remain live
     // for the duration of recvmsg; fd belongs to the registered UDP socket.
@@ -461,10 +532,10 @@ fn recv_tproxy_udp_now(
     if read < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if message.msg_flags & libc::MSG_TRUNC != 0 {
+    if message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "transparent UDP datagram exceeded the receive buffer",
+            "transparent UDP datagram or original-destination metadata was truncated",
         ));
     }
     let read = usize::try_from(read).map_err(|_| {
@@ -474,23 +545,37 @@ fn recv_tproxy_udp_now(
         )
     })?;
     // SAFETY: recvmsg initialized msg_name up to msg_namelen on success.
-    let source = unsafe { sockaddr_storage_v4(source.assume_init(), message.msg_namelen)? };
+    let source = unsafe { sockaddr_storage(source.assume_init(), message.msg_namelen)? };
     let mut destination = None;
     // SAFETY: recvmsg populated the control buffer and its recorded length;
     // CMSG_* walks only headers within that buffer.
     unsafe {
         let mut header = libc::CMSG_FIRSTHDR(&raw const message);
         while !header.is_null() {
-            if (*header).cmsg_level == libc::IPPROTO_IP
-                && (*header).cmsg_type == libc::IP_ORIGDSTADDR
-                && (*header).cmsg_len
-                    >= libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in>() as u32) as usize
-            {
-                let address = libc::CMSG_DATA(header)
-                    .cast::<libc::sockaddr_in>()
-                    .read_unaligned();
-                destination = Some(sockaddr_in_v4(address)?);
-                break;
+            match ((*header).cmsg_level, (*header).cmsg_type) {
+                (libc::IPPROTO_IP, libc::IP_ORIGDSTADDR)
+                    if (*header).cmsg_len
+                        >= libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in>() as u32)
+                            as usize =>
+                {
+                    let address = libc::CMSG_DATA(header)
+                        .cast::<libc::sockaddr_in>()
+                        .read_unaligned();
+                    destination = Some(SocketAddr::V4(sockaddr_in_v4(address)?));
+                    break;
+                }
+                (libc::IPPROTO_IPV6, libc::IPV6_ORIGDSTADDR)
+                    if (*header).cmsg_len
+                        >= libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in6>() as u32)
+                            as usize =>
+                {
+                    let address = libc::CMSG_DATA(header)
+                        .cast::<libc::sockaddr_in6>()
+                        .read_unaligned();
+                    destination = Some(SocketAddr::V6(sockaddr_in_v6(address)?));
+                    break;
+                }
+                _ => {}
             }
             header = libc::CMSG_NXTHDR(&raw const message, header);
         }
@@ -498,9 +583,15 @@ fn recv_tproxy_udp_now(
     let destination = destination.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "transparent UDP datagram omitted IP_ORIGDSTADDR",
+            "transparent UDP datagram omitted original-destination metadata",
         )
     })?;
+    if source.is_ipv4() != destination.is_ipv4() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transparent UDP source and original destination address families differ",
+        ));
+    }
     Ok(TproxyUdpDatagram {
         source,
         destination,
@@ -509,25 +600,35 @@ fn recv_tproxy_udp_now(
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn sockaddr_storage_v4(
+unsafe fn sockaddr_storage(
     address: libc::sockaddr_storage,
     length: libc::socklen_t,
-) -> std::io::Result<SocketAddrV4> {
-    if usize::try_from(length).unwrap_or_default() < std::mem::size_of::<libc::sockaddr_in>()
-        || i32::from(address.ss_family) != libc::AF_INET
-    {
-        return Err(std::io::Error::new(
+) -> std::io::Result<SocketAddr> {
+    let length = usize::try_from(length).unwrap_or_default();
+    match i32::from(address.ss_family) {
+        libc::AF_INET if length >= std::mem::size_of::<libc::sockaddr_in>() => {
+            // SAFETY: family and length prove that storage starts with sockaddr_in.
+            let address = unsafe {
+                (&raw const address)
+                    .cast::<libc::sockaddr_in>()
+                    .read_unaligned()
+            };
+            sockaddr_in_v4(address).map(SocketAddr::V4)
+        }
+        libc::AF_INET6 if length >= std::mem::size_of::<libc::sockaddr_in6>() => {
+            // SAFETY: family and length prove that storage starts with sockaddr_in6.
+            let address = unsafe {
+                (&raw const address)
+                    .cast::<libc::sockaddr_in6>()
+                    .read_unaligned()
+            };
+            sockaddr_in_v6(address).map(SocketAddr::V6)
+        }
+        _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "transparent UDP source is not IPv4",
-        ));
+            "transparent UDP source has an unsupported address family",
+        )),
     }
-    // SAFETY: family and length prove that the storage begins with sockaddr_in.
-    let address = unsafe {
-        (&raw const address)
-            .cast::<libc::sockaddr_in>()
-            .read_unaligned()
-    };
-    sockaddr_in_v4(address)
 }
 
 #[cfg(target_os = "linux")]
@@ -541,6 +642,22 @@ fn sockaddr_in_v4(address: libc::sockaddr_in) -> std::io::Result<SocketAddrV4> {
     Ok(SocketAddrV4::new(
         Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)),
         u16::from_be(address.sin_port),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn sockaddr_in_v6(address: libc::sockaddr_in6) -> std::io::Result<SocketAddrV6> {
+    if i32::from(address.sin6_family) != libc::AF_INET6 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transparent UDP address is not IPv6",
+        ));
+    }
+    Ok(SocketAddrV6::new(
+        Ipv6Addr::from(address.sin6_addr.s6_addr),
+        u16::from_be(address.sin6_port),
+        address.sin6_flowinfo,
+        address.sin6_scope_id,
     ))
 }
 
@@ -849,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_rejects_ipv6_without_changing_requirement_behavior() {
+    fn manual_plan_enables_ipv6_without_changing_requirement_behavior() {
         let source = profile(
             "ipv6-vif = auto\n\
              tun-included-routes = 203.0.113.0/24 #!REQUIREMENT SYSTEM==\"macOS\"",
@@ -862,18 +979,36 @@ mod tests {
             &gateway,
             1000,
         );
-        assert!(!report.ok);
-        assert!(
-            report
-                .issues
-                .iter()
-                .any(|issue| issue.message.contains("IPv4 only"))
-        );
+        assert!(report.ok, "{:?}", report.issues);
+        assert!(report.plan.unwrap().ipv6_enabled);
         assert!(
             !report
                 .issues
                 .iter()
                 .any(|issue| issue.key.contains("REQUIREMENT"))
+        );
+    }
+
+    #[test]
+    fn managed_plan_rejects_ipv6_until_kernel_lifecycle_is_dual_stack() {
+        let source = profile("ipv6-vif = always");
+        let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
+        let report = TproxyPlanReport::compile(
+            &source,
+            Path::new("/etc/spike/Profile.conf"),
+            TproxyConfig {
+                mode: TproxyMode::Managed,
+                ..TproxyConfig::default()
+            },
+            &gateway,
+            1000,
+        );
+        assert!(!report.ok);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("managed IPv6 TPROXY"))
         );
     }
 
@@ -887,5 +1022,40 @@ mod tests {
             mode: TproxyMode::Managed,
         };
         assert!(config.validate().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn converts_ipv6_original_destination_with_scope() {
+        let expected: Ipv6Addr = "2001:db8::25".parse().unwrap();
+        let converted = sockaddr_in_v6(libc::sockaddr_in6 {
+            sin6_family: libc::AF_INET6 as libc::sa_family_t,
+            sin6_port: 53_u16.to_be(),
+            sin6_flowinfo: 17,
+            sin6_addr: libc::in6_addr {
+                s6_addr: expected.octets(),
+            },
+            sin6_scope_id: 9,
+        })
+        .unwrap();
+        assert_eq!(converted.ip(), &expected);
+        assert_eq!(converted.port(), 53);
+        assert_eq!(converted.flowinfo(), 17);
+        assert_eq!(converted.scope_id(), 9);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_mismatched_ipv6_sockaddr_family() {
+        assert!(
+            sockaddr_in_v6(libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET as libc::sa_family_t,
+                sin6_port: 0,
+                sin6_flowinfo: 0,
+                sin6_addr: libc::in6_addr { s6_addr: [0; 16] },
+                sin6_scope_id: 0,
+            })
+            .is_err()
+        );
     }
 }

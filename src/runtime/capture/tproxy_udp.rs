@@ -20,7 +20,7 @@ use crate::runtime::udp_relay::{
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -212,7 +212,7 @@ async fn run_manager(
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
     let mut recv_buf = vec![0_u8; u16::MAX as usize];
-    tracing::info!("Linux TPROXY IPv4 UDP session manager started");
+    tracing::info!("Linux TPROXY UDP session manager started");
 
     let outcome = loop {
         tokio::select! {
@@ -268,8 +268,8 @@ async fn run_manager(
                 };
                 if gateway
                     .authorize(
-                        SocketAddr::V4(datagram.source),
-                        SocketAddr::V4(datagram.destination),
+                        datagram.source,
+                        datagram.destination,
                         "TPROXY",
                     )
                     .is_err()
@@ -278,7 +278,7 @@ async fn run_manager(
                 }
                 if snapshot
                     .dns
-                    .should_hijack(SocketAddr::V4(datagram.destination))
+                    .should_hijack(datagram.destination)
                 {
                     let permit = match Arc::clone(&dns_permits).try_acquire_owned() {
                         Ok(permit) => permit,
@@ -349,7 +349,7 @@ async fn run_manager(
             tracing::debug!(error = %error, "TPROXY UDP session reaper failed during shutdown");
         }
     }
-    tracing::info!("Linux TPROXY IPv4 UDP session manager stopped");
+    tracing::info!("Linux TPROXY UDP session manager stopped");
     outcome
 }
 
@@ -428,8 +428,8 @@ fn handle_datagram(
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_establish(
-    source: SocketAddrV4,
-    destination: SocketAddrV4,
+    source: SocketAddr,
+    destination: SocketAddr,
     protocol: &'static str,
     flow: TransparentUdpFlow,
     snapshot: Arc<RuntimeSnapshot>,
@@ -469,8 +469,8 @@ fn spawn_establish(
 /// Runs off the manager task; only this flow waits on it.
 #[allow(clippy::too_many_arguments)]
 async fn establish_session(
-    source: SocketAddrV4,
-    destination_v4: SocketAddrV4,
+    source: SocketAddr,
+    destination: SocketAddr,
     protocol: &'static str,
     snapshot: Arc<RuntimeSnapshot>,
     conn_log: Arc<ConnectionLog>,
@@ -478,7 +478,6 @@ async fn establish_session(
     idle_timeout: Duration,
     previous: Option<SessionRouteState>,
 ) -> Result<EstablishOutcome> {
-    let destination = SocketAddr::V4(destination_v4);
     let fake_domain = snapshot.dns.fake_ip_domain(destination.ip()).await;
     let host = fake_domain
         .clone()
@@ -487,7 +486,7 @@ async fn establish_session(
         host: host.clone(),
         port: destination.port(),
         ip: fake_domain.is_none().then_some(destination.ip()),
-        src_ip: Some(IpAddr::V4(*source.ip())),
+        src_ip: Some(source.ip()),
         src_port: Some(source.port()),
         protocol: Some(protocol.into()),
         network_ssid: std::env::var("SPIKE_SSID")
@@ -593,7 +592,7 @@ async fn establish_session(
     let permit = semaphore
         .try_acquire_owned()
         .map_err(|_| anyhow::anyhow!("connection limit reached for TPROXY UDP flow"))?;
-    let reply = Arc::new(TproxyUdpReplySocket::bind(destination_v4, source)?);
+    let reply = Arc::new(TproxyUdpReplySocket::bind(destination, source)?);
     let outbound = open_udp_session(
         UdpReplySink::Transparent(reply),
         UdpSessionLog {
@@ -681,8 +680,8 @@ fn apply_establish_outcome(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TransparentUdpFlow {
-    source: std::net::SocketAddrV4,
-    destination: std::net::SocketAddrV4,
+    source: SocketAddr,
+    destination: SocketAddr,
 }
 
 #[cfg(test)]

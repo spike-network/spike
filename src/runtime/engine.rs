@@ -389,27 +389,33 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         )),
         None => None,
     };
-    let (tproxy_tcp_listener, mut tproxy_udp_runtime) = match opts.tproxy {
+    let (tproxy_tcp_listeners, mut tproxy_udp_runtimes) = match opts.tproxy {
         Some(config) => {
-            let TproxyListeners { tcp, udp } = TproxyListeners::bind(config)?;
+            let ipv6_enabled = tproxy_plan.as_ref().is_some_and(|plan| plan.ipv6_enabled);
+            let TproxyListeners { tcp, udp } = TproxyListeners::bind(config, ipv6_enabled)?;
             info!(
-                address = %format_args!("0.0.0.0:{}", config.port),
+                port = config.port,
+                families = if ipv6_enabled { "IPv4+IPv6" } else { "IPv4" },
                 mode = config.mode.as_str(),
                 "Linux TPROXY TCP and UDP listeners ready"
             );
             (
-                Some(tcp),
-                Some(TproxyUdpRuntime::start(
-                    udp,
-                    Arc::clone(&state),
-                    Arc::clone(&conn_log),
-                    Arc::clone(&conn_sem),
-                    opts.limits.udp_session_idle_timeout,
-                    readiness.capture_guard(),
-                )),
+                tcp,
+                udp.into_iter()
+                    .map(|socket| {
+                        TproxyUdpRuntime::start(
+                            socket,
+                            Arc::clone(&state),
+                            Arc::clone(&conn_log),
+                            Arc::clone(&conn_sem),
+                            opts.limits.udp_session_idle_timeout,
+                            readiness.capture_guard(),
+                        )
+                    })
+                    .collect(),
             )
         }
-        None => (None, None),
+        None => (Vec::new(), Vec::new()),
     };
     let linux_routes = match (opts.routes, opts.tun.clone()) {
         (Some(config), Some(tun)) => Some(Arc::new(StdMutex::new(LinuxRouteManager::activate(
@@ -594,7 +600,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
 
     if addrs.is_empty()
         && tun_runtime.is_none()
-        && tproxy_tcp_listener.is_none()
+        && tproxy_tcp_listeners.is_empty()
         && mtproto_listen.is_none()
     {
         anyhow::bail!("no listen ports configured");
@@ -627,7 +633,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
 
     let explicit_listeners_enabled = !listeners.is_empty();
-    let tproxy_tcp_enabled = tproxy_tcp_listener.is_some();
+    let tproxy_tcp_enabled = !tproxy_tcp_listeners.is_empty();
     let mut listener_tasks = JoinSet::new();
     let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
     let (tproxy_accepted_tx, mut tproxy_accepted_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -685,7 +691,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         });
     }
     drop(accepted_tx);
-    if let Some(listener) = tproxy_tcp_listener {
+    for listener in tproxy_tcp_listeners {
         let sem = Arc::clone(&conn_sem);
         let tproxy_accepted_tx = tproxy_accepted_tx.clone();
         let readiness_guard = readiness.capture_guard();
@@ -709,9 +715,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 };
                 let _ = socket.set_nodelay(true);
                 let destination = match socket.local_addr() {
-                    Ok(destination) if destination.is_ipv4() => destination,
+                    Ok(destination) if destination.is_ipv4() == peer.is_ipv4() => destination,
                     Ok(destination) => {
-                        tracing::warn!(%peer, %destination, "dropping non-IPv4 TPROXY TCP flow");
+                        tracing::warn!(%peer, %destination, "dropping TPROXY TCP flow with mismatched address families");
                         continue;
                     }
                     Err(error) => {
@@ -809,7 +815,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     if let Some(runtime) = tun_udp_runtime.as_mut() {
         runtime.stop_accepting().await?;
     }
-    if let Some(runtime) = tproxy_udp_runtime.as_mut() {
+    for runtime in &mut tproxy_udp_runtimes {
         runtime.stop_accepting().await?;
     }
     listener_tasks.abort_all();
@@ -892,7 +898,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     if let Some(runtime) = tun_runtime {
         runtime.shutdown().await?;
     }
-    if let Some(runtime) = tproxy_udp_runtime {
+    for runtime in tproxy_udp_runtimes {
         runtime.shutdown().await?;
     }
     drop(state);
