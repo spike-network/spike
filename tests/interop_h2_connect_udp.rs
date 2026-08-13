@@ -251,6 +251,80 @@ async fn h2_connect_udp_rejects_auth_and_missing_extended_connect() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Go 1.26.5; run only through the opt-in endurance runner"]
+async fn h2_connect_udp_endurance() {
+    let mut reference = ReferenceServer::start(true, true).await;
+    let echo = UdpEcho::start().await;
+    let config = config(reference.port, "mock-pass");
+    let iterations = soak_iterations();
+    let concurrency = soak_concurrency();
+    let restart_every = soak_restart_every();
+    let mut restarts = 0usize;
+
+    for iteration in 0..iterations {
+        let mut tunnels = Vec::with_capacity(concurrency);
+        for _ in 0..concurrency {
+            tunnels.push(
+                dial_h2_connect_udp(&config, "127.0.0.1", echo.port, DialOptions::default())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for (operation, tunnel) in tunnels.into_iter().enumerate() {
+            tasks.spawn(async move {
+                let (mut send, mut receive) = tunnel.split();
+                let payload = format!("h2-udp-endurance-{iteration}-{operation}").into_bytes();
+                send.send_datagram(&payload).await.unwrap();
+                assert_eq!(receive.recv_datagram().await.unwrap(), payload);
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            reference.restart();
+            reference.wait_after_restart().await;
+            let tunnel =
+                dial_h2_connect_udp(&config, "127.0.0.1", echo.port, DialOptions::default())
+                    .await
+                    .unwrap();
+            let (mut send, mut receive) = tunnel.split();
+            send.send_datagram(b"restart-recovery").await.unwrap();
+            assert_eq!(receive.recv_datagram().await.unwrap(), b"restart-recovery");
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+}
+
+fn soak_concurrency() -> usize {
+    positive_env("SPIKE_INTEROP_SOAK_CONCURRENCY", 8)
+}
+
+fn soak_iterations() -> usize {
+    positive_env("SPIKE_INTEROP_SOAK_ITERATIONS", 10)
+}
+
+fn soak_restart_every() -> usize {
+    positive_env("SPIKE_INTEROP_SOAK_RESTART_EVERY", 5)
+}
+
+fn positive_env(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|value| *value > 0)
+                .unwrap_or_else(|| panic!("{name} must be a positive integer"))
+        })
+        .unwrap_or(default)
+}
+
 fn config(port: u16, password: &str) -> H2ConnectConfig {
     H2ConnectConfig {
         server: "127.0.0.1".into(),

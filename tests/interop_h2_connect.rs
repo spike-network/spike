@@ -58,6 +58,7 @@ impl SpikeProcess {
                 "run",
                 "--file",
                 profile.to_str().unwrap(),
+                "--no-profile-watch",
                 "--listen",
                 "127.0.0.1",
                 "--http-port",
@@ -287,6 +288,93 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
         15,
         "{origin_log}"
     );
+    network.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn h2_connect_mux_endurance() {
+    let network = DockerNetwork::start("h2-connect-endurance", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "h2-connect-endurance-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let mut proxy = DockerService::start(
+        DockerServiceSpec::new(
+            "h2-connect-endurance-server",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .network_alias(H2_HOST)
+        .publish(PublishedPort::tcp(H2_PORT))
+        .command(["-DD", "-L", "http2://spike:interop-password@:8443"]),
+    )
+    .unwrap();
+    proxy
+        .wait_for_tcp(H2_PORT, Duration::from_secs(30))
+        .unwrap();
+    let mut server_port = proxy.host_port(PublishedPort::tcp(H2_PORT)).unwrap();
+    let mut process = SpikeProcess::start(server_port, PASSWORD).await;
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let mut restarts = 0usize;
+
+    for iteration in 0..iterations {
+        let mut tasks = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let http_port = process.http_port;
+            tasks.spawn(async move {
+                let mut tunnel = open_connect(http_port).await;
+                let head = read_http_head(&mut tunnel).await;
+                assert!(
+                    head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
+                    "h2 endurance {iteration}/{operation}: {}",
+                    String::from_utf8_lossy(&head)
+                );
+                assert_origin_round_trip(
+                    &mut tunnel,
+                    &format!("h2 endurance {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            restart_service(&proxy);
+            proxy.refresh_host_ports().unwrap();
+            proxy
+                .wait_for_tcp(H2_PORT, Duration::from_secs(30))
+                .unwrap();
+            server_port = proxy.host_port(PublishedPort::tcp(H2_PORT)).unwrap();
+            process = SpikeProcess::start(server_port, PASSWORD).await;
+            let mut tunnel = open_connect(process.http_port).await;
+            let head = read_http_head(&mut tunnel).await;
+            assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
+            assert_origin_round_trip(&mut tunnel, "h2 endurance restart recovery").await;
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+
+    drop(process);
+    let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
+    assert!(proxy_log.contains("gogost/gost:3.2.6@sha256:"));
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(origin_log.matches("GET / HTTP/1.1").count() >= iterations * concurrency);
     network.stop().unwrap();
 }
 
