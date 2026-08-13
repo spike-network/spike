@@ -181,9 +181,9 @@ enum Commands {
         /// Profile to validate; omit to inspect host prerequisites with defaults
         #[arg(short = 'f', long = "file")]
         file: Option<PathBuf>,
-        /// Listen address (default 127.0.0.1)
-        #[arg(long, default_value = "127.0.0.1")]
-        listen: String,
+        /// Listen address (default: Profile address / 127.0.0.1)
+        #[arg(long)]
+        listen: Option<String>,
         /// Mixed port override
         #[arg(long)]
         mixed_port: Option<u16>,
@@ -210,9 +210,9 @@ enum Commands {
     Effective {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
-        /// Listen address (default 127.0.0.1)
-        #[arg(long, default_value = "127.0.0.1")]
-        listen: String,
+        /// Listen address (default: Profile address / 127.0.0.1)
+        #[arg(long)]
+        listen: Option<String>,
         /// Mixed port override
         #[arg(long)]
         mixed_port: Option<u16>,
@@ -235,88 +235,7 @@ enum Commands {
         selects: Vec<String>,
     },
     /// Run the headless proxy runtime using a profile
-    Run {
-        #[arg(short = 'f', long = "file")]
-        file: PathBuf,
-        /// Listen address (default 127.0.0.1)
-        #[arg(long, default_value = "127.0.0.1")]
-        listen: String,
-        /// Mixed port override (default: conf mixed-port / 6152)
-        #[arg(long)]
-        mixed_port: Option<u16>,
-        /// HTTP proxy port override (also reads conf `port` / `http-port`)
-        #[arg(long)]
-        http_port: Option<u16>,
-        /// SOCKS5 port override (also reads conf `socks-port`)
-        #[arg(long)]
-        socks_port: Option<u16>,
-        /// Control API port (disabled unless CLI or profile enables it)
-        #[arg(long)]
-        api_port: Option<u16>,
-        /// Enable the control API on a Unix socket (default: runtime/control.sock)
-        #[arg(long, value_name = "PATH", num_args = 0..=1)]
-        api_socket: Option<Option<PathBuf>>,
-        /// Unix control socket permissions in octal (default: 0600)
-        #[arg(
-            long,
-            value_name = "MODE",
-            requires = "api_socket",
-            value_parser = parse_socket_mode
-        )]
-        api_socket_mode: Option<u32>,
-        /// Disable automatic hot-reload of the profile on file changes
-        #[arg(long)]
-        no_profile_watch: bool,
-        /// Runtime log encoding
-        #[arg(long, value_enum, default_value_t = LogFormatArg::Text)]
-        log_format: LogFormatArg,
-        /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
-        #[arg(long, value_name = "USERNAME:PASSWORD")]
-        proxy_auth: Option<ProxyAuth>,
-        /// Create or attach a Linux TUN device
-        #[arg(long)]
-        tun: bool,
-        /// TUN interface name (default: spike0)
-        #[arg(long, value_name = "NAME", requires = "tun")]
-        tun_name: Option<String>,
-        /// TUN MTU (default: 1500)
-        #[arg(long, value_name = "BYTES", requires = "tun")]
-        tun_mtu: Option<u32>,
-        /// TUN IPv4 interface address (default: 198.18.0.1/15)
-        #[arg(long, value_name = "CIDR", requires = "tun")]
-        tun_address: Option<TunIpv4Address>,
-        /// Transactionally install the capture plan in a dedicated Linux route table
-        #[arg(long, requires = "tun")]
-        tun_auto_route: bool,
-        /// Dedicated Linux route table used by --tun-auto-route
-        #[arg(long, value_name = "TABLE", requires = "tun_auto_route")]
-        tun_route_table: Option<u32>,
-        /// First Linux policy-rule priority used by --tun-auto-route
-        #[arg(long, value_name = "PRIORITY", requires = "tun_auto_route")]
-        tun_route_priority: Option<u32>,
-        /// Bind an IPv4 transparent TCP/UDP listener on this port
-        #[arg(long, value_name = "PORT", conflicts_with = "tun")]
-        tproxy_port: Option<u16>,
-        /// Leave nftables external (default) or manage the generated plan
-        #[arg(long, value_enum, requires = "tproxy_port")]
-        tproxy_mode: Option<TproxyModeArg>,
-        /// Packet mark used by TPROXY policy routing (decimal or 0x...)
-        #[arg(long, value_parser = parse_u32_auto, requires = "tproxy_port")]
-        tproxy_mark: Option<u32>,
-        /// Dedicated local-route table used by TPROXY
-        #[arg(long, requires = "tproxy_port")]
-        tproxy_route_table: Option<u32>,
-        /// Policy-rule priority used by TPROXY
-        #[arg(long, requires = "tproxy_port")]
-        tproxy_rule_priority: Option<u32>,
-        #[command(flatten)]
-        gateway: GatewayArgs,
-        #[command(flatten)]
-        limits: RuntimeLimitArgs,
-        /// Select group member at start: `--select PROXY=HK` (repeatable)
-        #[arg(long = "select", value_name = "GROUP=MEMBER")]
-        selects: Vec<String>,
-    },
+    Run(RunArgs),
     /// Inspect and control proxy groups
     Group {
         #[command(subcommand)]
@@ -361,6 +280,172 @@ enum Commands {
         #[command(subcommand)]
         command: RuleCmd,
     },
+}
+
+#[derive(Args, Debug)]
+struct RunArgs {
+    #[arg(
+        short = 'f',
+        long = "file",
+        env = "SPIKE_PROFILE",
+        hide_env_values = true
+    )]
+    file: PathBuf,
+    /// Listen address (default: Profile address / 127.0.0.1)
+    #[arg(long, env = "SPIKE_LISTEN")]
+    listen: Option<String>,
+    /// Mixed port override (default: Profile mixed-port / 6152)
+    #[arg(long, env = "SPIKE_MIXED_PORT")]
+    mixed_port: Option<u16>,
+    /// HTTP proxy port override (also reads Profile `port` / `http-port`)
+    #[arg(long, env = "SPIKE_HTTP_PORT")]
+    http_port: Option<u16>,
+    /// SOCKS5 port override (also reads Profile `socks-port`)
+    #[arg(long, env = "SPIKE_SOCKS_PORT")]
+    socks_port: Option<u16>,
+    /// Control API port (disabled unless an override or Profile enables it)
+    #[arg(long, env = "SPIKE_API_PORT")]
+    api_port: Option<u16>,
+    /// Enable the control API on a Unix socket (default: runtime/control.sock)
+    #[arg(
+        long,
+        value_name = "PATH",
+        num_args = 0..=1,
+        env = "SPIKE_API_SOCKET",
+        hide_env_values = true
+    )]
+    api_socket: Option<Option<PathBuf>>,
+    /// Unix control socket permissions in octal (default: 0600)
+    #[arg(
+        long,
+        value_name = "MODE",
+        requires = "api_socket",
+        value_parser = parse_socket_mode,
+        env = "SPIKE_API_SOCKET_MODE"
+    )]
+    api_socket_mode: Option<u32>,
+    /// Disable automatic hot-reload of the profile on file changes
+    #[arg(long, env = "SPIKE_NO_PROFILE_WATCH")]
+    no_profile_watch: bool,
+    /// Runtime log encoding
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = LogFormatArg::Text,
+        env = "SPIKE_LOG_FORMAT"
+    )]
+    log_format: LogFormatArg,
+    /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
+    #[arg(
+        long,
+        value_name = "USERNAME:PASSWORD",
+        env = "SPIKE_PROXY_AUTH",
+        hide_env_values = true
+    )]
+    proxy_auth: Option<ProxyAuth>,
+    /// Create or attach a Linux TUN device
+    #[arg(long, env = "SPIKE_TUN")]
+    tun: bool,
+    /// TUN interface name (default: spike0)
+    #[arg(long, value_name = "NAME", requires = "tun", env = "SPIKE_TUN_NAME")]
+    tun_name: Option<String>,
+    /// TUN MTU (default: 1500)
+    #[arg(long, value_name = "BYTES", requires = "tun", env = "SPIKE_TUN_MTU")]
+    tun_mtu: Option<u32>,
+    /// TUN IPv4 interface address (default: 198.18.0.1/15)
+    #[arg(
+        long,
+        value_name = "CIDR",
+        requires = "tun",
+        env = "SPIKE_TUN_ADDRESS",
+        hide_env_values = true
+    )]
+    tun_address: Option<TunIpv4Address>,
+    /// Transactionally install the capture plan in a dedicated Linux route table
+    #[arg(long, requires = "tun", env = "SPIKE_TUN_AUTO_ROUTE")]
+    tun_auto_route: bool,
+    /// Dedicated Linux route table used by --tun-auto-route
+    #[arg(
+        long,
+        value_name = "TABLE",
+        requires = "tun_auto_route",
+        env = "SPIKE_TUN_ROUTE_TABLE"
+    )]
+    tun_route_table: Option<u32>,
+    /// First Linux policy-rule priority used by --tun-auto-route
+    #[arg(
+        long,
+        value_name = "PRIORITY",
+        requires = "tun_auto_route",
+        env = "SPIKE_TUN_ROUTE_PRIORITY"
+    )]
+    tun_route_priority: Option<u32>,
+    /// Bind an IPv4 transparent TCP/UDP listener on this port
+    #[arg(
+        long,
+        value_name = "PORT",
+        conflicts_with = "tun",
+        env = "SPIKE_TPROXY_PORT"
+    )]
+    tproxy_port: Option<u16>,
+    /// Leave nftables external (default) or manage the generated plan
+    #[arg(long, value_enum, requires = "tproxy_port", env = "SPIKE_TPROXY_MODE")]
+    tproxy_mode: Option<TproxyModeArg>,
+    /// Packet mark used by TPROXY policy routing (decimal or 0x...)
+    #[arg(
+        long,
+        value_parser = parse_u32_auto,
+        requires = "tproxy_port",
+        env = "SPIKE_TPROXY_MARK"
+    )]
+    tproxy_mark: Option<u32>,
+    /// Dedicated local-route table used by TPROXY
+    #[arg(long, requires = "tproxy_port", env = "SPIKE_TPROXY_ROUTE_TABLE")]
+    tproxy_route_table: Option<u32>,
+    /// Policy-rule priority used by TPROXY
+    #[arg(long, requires = "tproxy_port", env = "SPIKE_TPROXY_RULE_PRIORITY")]
+    tproxy_rule_priority: Option<u32>,
+    #[command(flatten)]
+    gateway: RunGatewayArgs,
+    #[command(flatten)]
+    limits: RunRuntimeLimitArgs,
+    /// Select group member at start: `--select PROXY=HK` (repeatable)
+    #[arg(
+        long = "select",
+        value_name = "GROUP=MEMBER",
+        value_delimiter = ';',
+        env = "SPIKE_SELECT"
+    )]
+    selects: Vec<String>,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+struct RunGatewayArgs {
+    /// Allow forwarded IPv4 clients arriving on this interface (repeatable)
+    #[arg(
+        long = "gateway-interface",
+        value_name = "IFACE",
+        value_delimiter = ',',
+        env = "SPIKE_GATEWAY_INTERFACE"
+    )]
+    interfaces: Vec<String>,
+    /// Restrict forwarded clients to this IPv4 CIDR (repeatable; requires an interface)
+    #[arg(
+        long = "gateway-client-cidr",
+        value_name = "CIDR",
+        value_delimiter = ',',
+        env = "SPIKE_GATEWAY_CLIENT_CIDR"
+    )]
+    client_cidrs: Vec<String>,
+}
+
+impl RunGatewayArgs {
+    fn into_config(self) -> GatewayConfig {
+        GatewayConfig {
+            interfaces: self.interfaces,
+            client_cidrs: self.client_cidrs,
+        }
+    }
 }
 
 #[derive(Args, Clone, Debug)]
@@ -513,6 +598,25 @@ struct RuntimeLimitArgs {
     shutdown_deadline: u64,
 }
 
+#[derive(Args, Clone, Copy, Debug, Default)]
+struct RunRuntimeLimitArgs {
+    /// Maximum concurrent data connections (default: 4096)
+    #[arg(long, value_name = "COUNT", env = "SPIKE_MAX_CONNECTIONS")]
+    max_connections: Option<usize>,
+    /// Maximum concurrent control API connections (default: 64)
+    #[arg(long, value_name = "COUNT", env = "SPIKE_MAX_CONTROL_CONNECTIONS")]
+    max_control_connections: Option<usize>,
+    /// Close a TCP data connection after this many idle seconds (default: 300)
+    #[arg(long, value_name = "SECONDS", env = "SPIKE_TCP_IDLE_TIMEOUT")]
+    tcp_idle_timeout: Option<u64>,
+    /// Close an idle SOCKS5 or TUN UDP outbound session after this many seconds (default: 120)
+    #[arg(long, value_name = "SECONDS", env = "SPIKE_UDP_SESSION_IDLE_TIMEOUT")]
+    udp_session_idle_timeout: Option<u64>,
+    /// Wait this many seconds for active data connections during shutdown (default: 10)
+    #[arg(long, value_name = "SECONDS", env = "SPIKE_SHUTDOWN_DEADLINE")]
+    shutdown_deadline: Option<u64>,
+}
+
 impl RuntimeLimitArgs {
     fn into_limits(self) -> Result<RuntimeLimits> {
         let limits = RuntimeLimits {
@@ -524,6 +628,27 @@ impl RuntimeLimitArgs {
         };
         limits.validate()?;
         Ok(limits)
+    }
+}
+
+impl RunRuntimeLimitArgs {
+    fn into_limits(self) -> Result<RuntimeLimits> {
+        RuntimeLimitArgs {
+            max_connections: self.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS),
+            max_control_connections: self
+                .max_control_connections
+                .unwrap_or(DEFAULT_MAX_CONTROL_CONNECTIONS),
+            tcp_idle_timeout: self
+                .tcp_idle_timeout
+                .unwrap_or(DEFAULT_TCP_IDLE_TIMEOUT.as_secs()),
+            udp_session_idle_timeout: self
+                .udp_session_idle_timeout
+                .unwrap_or(DEFAULT_UDP_SESSION_IDLE_TIMEOUT.as_secs()),
+            shutdown_deadline: self
+                .shutdown_deadline
+                .unwrap_or(DEFAULT_SHUTDOWN_DEADLINE.as_secs()),
+        }
+        .into_limits()
     }
 }
 
@@ -1062,7 +1187,7 @@ fn run() -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&config)?);
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Run {
+        Commands::Run(RunArgs {
             file,
             listen,
             mixed_port,
@@ -1089,7 +1214,7 @@ fn run() -> Result<ExitCode> {
             gateway,
             limits,
             selects,
-        } => {
+        }) => {
             // Tracing is initialised inside runtime after reading [General] loglevel.
             let parsed_selects = parse_selects(selects)?;
             let tun = if tun {

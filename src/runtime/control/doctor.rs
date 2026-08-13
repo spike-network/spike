@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 /// Version of the machine-readable `spike doctor --json` contract.
 pub const DOCTOR_SCHEMA_VERSION: u32 = 2;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DoctorOptions {
     pub profile: Option<PathBuf>,
     pub directories: RuntimeDirectories,
-    pub listen: String,
+    pub listen: Option<String>,
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
@@ -31,22 +31,6 @@ pub struct DoctorOptions {
     pub proxy_auth: Option<ProxyAuth>,
     /// Treat Linux gateway prerequisites as required instead of advisory.
     pub gateway: bool,
-}
-
-impl Default for DoctorOptions {
-    fn default() -> Self {
-        Self {
-            profile: None,
-            directories: RuntimeDirectories::default(),
-            listen: "127.0.0.1".into(),
-            mixed_port: None,
-            http_port: None,
-            socks_port: None,
-            api_port: None,
-            proxy_auth: None,
-            gateway: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -142,9 +126,9 @@ pub async fn doctor(options: DoctorOptions) -> DoctorReport {
     let profile = loaded_profile.as_ref().unwrap_or(&fallback);
     let general = GeneralSettings::from_profile(profile);
     let dns = DnsConfig::from_general(profile, &general);
-    let plan = ListenPlan::from_profile_and_cli(
+    let plan = ListenPlan::from_profile_and_overrides(
         profile,
-        &options.listen,
+        options.listen.as_deref(),
         options.mixed_port,
         options.http_port,
         options.socks_port,

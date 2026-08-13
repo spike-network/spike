@@ -44,7 +44,9 @@ pub enum LogFormat {
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub profile: PathBuf,
-    pub listen: String,
+    /// Explicit CLI/environment listener host override. `None` preserves the
+    /// Profile host and ultimately falls back to loopback.
+    pub listen: Option<String>,
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,

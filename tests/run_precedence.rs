@@ -1,0 +1,276 @@
+//! End-to-end contract for `run` startup option precedence.
+
+use serde_json::Value;
+use std::fs;
+use std::io::Read;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "spike-run-precedence-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn profile(&self, port: u16) -> PathBuf {
+        let path = self.0.join("profile.conf");
+        fs::write(
+            &path,
+            format!(
+                "[General]\n\
+                 loglevel = error\n\
+                 http-listen = 127.0.0.2:{port}\n\
+                 [Rule]\n\
+                 FINAL,DIRECT\n"
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn command(&self, profile: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+        command
+            .arg("run")
+            .arg("--file")
+            .arg(profile)
+            .arg("--cache-dir")
+            .arg(self.0.join("cache"))
+            .arg("--state-dir")
+            .arg(self.0.join("state"))
+            .arg("--runtime-dir")
+            .arg(self.0.join("runtime"))
+            .env_remove("SPIKE_LISTEN")
+            .env_remove("SPIKE_HTTP_PORT")
+            .env_remove("SPIKE_API_PORT")
+            .env_remove("SPIKE_MAX_CONNECTIONS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn directories(&self, command: &mut Command) {
+        command
+            .arg("--cache-dir")
+            .arg(self.0.join("cache"))
+            .arg("--state-dir")
+            .arg(self.0.join("state"))
+            .arg("--runtime-dir")
+            .arg(self.0.join("runtime"));
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct RunningSpike(Child);
+
+impl RunningSpike {
+    fn spawn(command: &mut Command) -> Self {
+        Self(command.spawn().unwrap())
+    }
+
+    fn wait_for_tcp(&mut self, address: (Ipv4Addr, u16)) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if TcpStream::connect(address).is_ok() {
+                return;
+            }
+            if let Some(status) = self.0.try_wait().unwrap() {
+                let mut stderr = String::new();
+                self.0
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut stderr)
+                    .unwrap();
+                panic!("Spike exited before listener startup: {status}: {}", stderr);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "listener {address:?} did not start"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for RunningSpike {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn reserve_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn reserve_distinct_ports(count: usize) -> Vec<u16> {
+    let listeners = (0..count)
+        .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .collect::<Vec<_>>();
+    listeners
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect()
+}
+
+fn can_connect(address: (Ipv4Addr, u16)) -> bool {
+    TcpStream::connect_timeout(&address.into(), Duration::from_millis(100)).is_ok()
+}
+
+#[test]
+fn environment_overrides_profile_listener_values() {
+    let root = TestRoot::new();
+    let ports = reserve_distinct_ports(2);
+    let profile_port = ports[0];
+    let environment_port = ports[1];
+    let profile = root.profile(profile_port);
+    let mut command = root.command(&profile);
+    command
+        .env("SPIKE_LISTEN", "127.0.0.1")
+        .env("SPIKE_HTTP_PORT", environment_port.to_string());
+
+    let mut runtime = RunningSpike::spawn(&mut command);
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, environment_port));
+    assert!(
+        !can_connect((Ipv4Addr::new(127, 0, 0, 2), profile_port)),
+        "Profile listener remained active after environment overrides"
+    );
+}
+
+#[test]
+fn explicit_cli_overrides_environment_and_profile_values() {
+    let root = TestRoot::new();
+    let ports = reserve_distinct_ports(3);
+    let profile_port = ports[0];
+    let environment_port = ports[1];
+    let cli_port = ports[2];
+    let profile = root.profile(profile_port);
+    let mut command = root.command(&profile);
+    command
+        .env("SPIKE_LISTEN", "127.0.0.2")
+        .env("SPIKE_HTTP_PORT", environment_port.to_string())
+        .args([
+            "--listen",
+            "127.0.0.1",
+            "--http-port",
+            &cli_port.to_string(),
+        ]);
+
+    let mut runtime = RunningSpike::spawn(&mut command);
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, cli_port));
+    assert!(
+        !can_connect((Ipv4Addr::new(127, 0, 0, 2), environment_port)),
+        "environment listener remained active after explicit CLI overrides"
+    );
+}
+
+#[test]
+fn run_only_environment_variables_do_not_change_effective() {
+    let root = TestRoot::new();
+    let ports = reserve_distinct_ports(2);
+    let profile_port = ports[0];
+    let environment_port = ports[1];
+    let profile = root.profile(profile_port);
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .arg("effective")
+        .arg("--file")
+        .arg(&profile)
+        .env("SPIKE_LISTEN", "127.0.0.1")
+        .env("SPIKE_HTTP_PORT", environment_port.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let effective: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        effective["listeners"][0]["address"],
+        format!("127.0.0.2:{profile_port}")
+    );
+}
+
+#[test]
+fn explicit_cli_runtime_limit_overrides_environment() {
+    let root = TestRoot::new();
+    let profile = root.profile(reserve_port());
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .arg("run")
+        .arg("--file")
+        .arg(profile)
+        .env("SPIKE_MAX_CONNECTIONS", "not-a-number")
+        .args([
+            "--max-connections",
+            "7",
+            "--tun-name",
+            "invalid-without-tun",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--tun-name <NAME>") && stderr.contains("--tun"),
+        "CLI did not override the invalid environment value: {stderr}"
+    );
+    assert!(!stderr.contains("SPIKE_MAX_CONNECTIONS"), "{stderr}");
+}
+
+#[test]
+fn invalid_runtime_limit_environment_value_is_rejected() {
+    let root = TestRoot::new();
+    let profile = root.profile(reserve_port());
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .arg("run")
+        .arg("--file")
+        .arg(profile)
+        .env("SPIKE_MAX_CONNECTIONS", "not-a-number")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("--max-connections <COUNT>"), "{stderr}");
+    assert!(stderr.contains("not-a-number"), "{stderr}");
+}
+
+#[test]
+fn environment_can_supply_the_run_profile() {
+    let root = TestRoot::new();
+    let ports = reserve_distinct_ports(2);
+    let profile_port = ports[0];
+    let environment_port = ports[1];
+    let profile = root.profile(profile_port);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .arg("run")
+        .env("SPIKE_PROFILE", profile)
+        .env("SPIKE_LISTEN", "127.0.0.1")
+        .env("SPIKE_HTTP_PORT", environment_port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    root.directories(&mut command);
+
+    let mut runtime = RunningSpike::spawn(&mut command);
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, environment_port));
+}

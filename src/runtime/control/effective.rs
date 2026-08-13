@@ -20,9 +20,9 @@ use std::path::Path;
 pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 6;
 const REDACTED: &str = "<redacted>";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EffectiveConfigOptions {
-    pub listen: String,
+    pub listen: Option<String>,
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
@@ -31,22 +31,6 @@ pub struct EffectiveConfigOptions {
     pub limits: RuntimeLimits,
     pub selects: Vec<(String, String)>,
     pub directories: RuntimeDirectories,
-}
-
-impl Default for EffectiveConfigOptions {
-    fn default() -> Self {
-        Self {
-            listen: "127.0.0.1".into(),
-            mixed_port: None,
-            http_port: None,
-            socks_port: None,
-            api_port: None,
-            proxy_auth: None,
-            limits: RuntimeLimits::default(),
-            selects: Vec::new(),
-            directories: RuntimeDirectories::default(),
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -224,9 +208,9 @@ pub fn effective_config(
 ) -> Result<EffectiveConfig> {
     options.limits.validate()?;
     let general = GeneralSettings::from_profile(profile);
-    let plan = ListenPlan::from_profile_and_cli(
+    let plan = ListenPlan::from_profile_and_overrides(
         profile,
-        &options.listen,
+        options.listen.as_deref(),
         options.mixed_port,
         options.http_port,
         options.socks_port,

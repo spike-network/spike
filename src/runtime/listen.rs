@@ -1,4 +1,4 @@
-//! Resolve listen addresses from profile `[General]` + CLI overrides.
+//! Resolve listener addresses from Profile values and startup overrides.
 
 use crate::profile::{Entry, Profile};
 use crate::runtime::general::GeneralSettings;
@@ -43,31 +43,31 @@ pub struct ListenerSecurityConfig {
 #[derive(Debug, Clone)]
 enum ListenerSecurityPlan {
     Dynamic {
-        cli_host: String,
-        cli_mixed: Option<u16>,
-        cli_http: Option<u16>,
-        cli_socks: Option<u16>,
-        cli_api: Option<u16>,
+        host_override: Option<String>,
+        mixed_override: Option<u16>,
+        http_override: Option<u16>,
+        socks_override: Option<u16>,
+        api_override: Option<u16>,
     },
     Fixed(ListenPlan),
 }
 
 impl ListenerSecurityConfig {
     pub fn new(
-        cli_host: String,
-        cli_mixed: Option<u16>,
-        cli_http: Option<u16>,
-        cli_socks: Option<u16>,
-        cli_api: Option<u16>,
+        host_override: Option<String>,
+        mixed_override: Option<u16>,
+        http_override: Option<u16>,
+        socks_override: Option<u16>,
+        api_override: Option<u16>,
         shared_proxy_auth: bool,
     ) -> Self {
         Self {
             plan: ListenerSecurityPlan::Dynamic {
-                cli_host,
-                cli_mixed,
-                cli_http,
-                cli_socks,
-                cli_api,
+                host_override,
+                mixed_override,
+                http_override,
+                socks_override,
+                api_override,
             },
             shared_proxy_auth,
         }
@@ -83,13 +83,18 @@ impl ListenerSecurityConfig {
     pub fn plan(&self, profile: &Profile) -> ListenPlan {
         match &self.plan {
             ListenerSecurityPlan::Dynamic {
-                cli_host,
-                cli_mixed,
-                cli_http,
-                cli_socks,
-                cli_api,
-            } => ListenPlan::from_profile_and_cli(
-                profile, cli_host, *cli_mixed, *cli_http, *cli_socks, *cli_api,
+                host_override,
+                mixed_override,
+                http_override,
+                socks_override,
+                api_override,
+            } => ListenPlan::from_profile_and_overrides(
+                profile,
+                host_override.as_deref(),
+                *mixed_override,
+                *http_override,
+                *socks_override,
+                *api_override,
             ),
             ListenerSecurityPlan::Fixed(plan) => plan.clone(),
         }
@@ -142,11 +147,29 @@ impl ListenPlan {
         cli_socks: Option<u16>,
         cli_api: Option<u16>,
     ) -> Self {
+        Self::from_profile_and_overrides(
+            profile,
+            Some(cli_host),
+            cli_mixed,
+            cli_http,
+            cli_socks,
+            cli_api,
+        )
+    }
+
+    pub fn from_profile_and_overrides(
+        profile: &Profile,
+        host_override: Option<&str>,
+        mixed_override: Option<u16>,
+        http_override: Option<u16>,
+        socks_override: Option<u16>,
+        api_override: Option<u16>,
+    ) -> Self {
         let general = GeneralSettings::from_profile(profile);
         let mut mixed = None;
         let mut http = None;
         let mut socks = None;
-        let mut host = cli_host.to_string();
+        let mut host = "127.0.0.1".to_string();
 
         if let Some(section) = profile.first_section("General") {
             for entry in &section.entries {
@@ -194,20 +217,25 @@ impl ListenPlan {
             }
         }
 
-        // CLI overrides
-        if let Some(p) = cli_mixed {
+        // Explicit CLI/environment values override the Profile. Keeping the
+        // host optional prevents the built-in loopback default from masking a
+        // configured listen address.
+        if let Some(host_override) = host_override {
+            host = host_override.to_string();
+        }
+        if let Some(p) = mixed_override {
             mixed = Some(p);
         }
-        if let Some(p) = cli_http {
+        if let Some(p) = http_override {
             http = Some(p);
         }
-        if let Some(p) = cli_socks {
+        if let Some(p) = socks_override {
             socks = Some(p);
         }
 
-        // API: CLI port wins; else conf http-api / external-controller-access.
-        // No implicit default port (Surge only enables when configured).
-        let (api_host, api_port, api_password) = if let Some(port) = cli_api {
+        // Startup port override wins; else use the configured controller.
+        // No implicit default port; the controller is enabled only when configured.
+        let (api_host, api_port, api_password) = if let Some(port) = api_override {
             let ctrl = general.controller();
             (
                 ctrl.map(|c| c.host.clone()).unwrap_or_else(|| host.clone()),
@@ -404,6 +432,34 @@ mod tests {
     }
 
     #[test]
+    fn explicit_host_override_wins_over_profile_host() {
+        let profile = parse_str(
+            "[General]\nhttp-listen = 127.0.0.2:1235\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let configured =
+            ListenPlan::from_profile_and_overrides(&profile, None, None, None, None, None);
+        assert_eq!(configured.host, "127.0.0.2");
+        assert_eq!(configured.http_port, Some(1235));
+
+        let overridden = ListenPlan::from_profile_and_overrides(
+            &profile,
+            Some("127.0.0.1"),
+            None,
+            Some(2235),
+            None,
+            None,
+        );
+        assert_eq!(overridden.host, "127.0.0.1");
+        assert_eq!(overridden.http_port, Some(2235));
+    }
+
+    #[test]
     fn api_from_http_api_conf() {
         let p = parse_str(
             "[General]\nhttp-api = secret@0.0.0.0:6159\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
@@ -531,8 +587,7 @@ mod tests {
             },
         )
         .unwrap();
-        let active =
-            ListenPlan::from_profile_and_cli(&initial, "127.0.0.1", None, None, None, None);
+        let active = ListenPlan::from_profile_and_overrides(&initial, None, None, None, None, None);
         let security = ListenerSecurityConfig::for_active_plan(active, false);
         assert!(security.validate(&candidate, false).is_err());
     }
