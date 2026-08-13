@@ -55,12 +55,12 @@ fn strict_compat_allows_active_and_partial_capabilities() {
 }
 
 #[test]
-fn strict_compat_rejects_remaining_parse_only_parameters_and_modifiers() {
+fn strict_compat_rejects_inapplicable_parameters_and_parse_only_modifiers() {
     let output = check("compat-parameters.conf", &["--compat-strict"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(
         stderr(&output).contains(
-            "compat error: proxy parameter `interface` (Edge): parameter is accepted by the proxy schema but not consumed"
+            "compat error: proxy parameter `ecn` (Edge): ECN has no effect on this non-QUIC, non-layer-3 proxy transport"
         ),
         "{}",
         stderr(&output)
