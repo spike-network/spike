@@ -368,6 +368,7 @@ impl SpikeProcess {
                 "run",
                 "--file",
                 profile.to_str().unwrap(),
+                "--no-profile-watch",
                 "--listen",
                 "127.0.0.1",
                 "--http-port",
@@ -816,6 +817,199 @@ async fn masque_udp_auth_recovery_and_datagram_underlying_interoperate() {
     resources.finish();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Go 1.26.5; run only through the opt-in endurance runner"]
+async fn masque_h3_endurance() {
+    let mut reference = MatrixReferenceProxy::start().await;
+    let tcp_echo = TcpEcho::start().await;
+    let udp_echo = UdpEcho::start().await;
+    let hop_a = UdpForwarder::start(reference.port).await;
+    let hop_b = UdpForwarder::start(reference.port).await;
+    let process = SpikeProcess::start(
+        "127.0.0.1",
+        hop_a.port,
+        SpikeOptions {
+            username: Some(USERNAME),
+            password: Some(PASSWORD),
+            client_pkcs12: Some(&reference.fixture.client_pkcs12),
+            hopping: Some((hop_a.port, hop_b.port)),
+            ..SpikeOptions::default()
+        },
+    )
+    .await;
+
+    let mut live = open_tcp_tunnel(process.http_port, tcp_echo.port, "endurance hopping").await;
+    let hop_cycles = positive_env("SPIKE_INTEROP_MASQUE_HOP_CYCLES", 4);
+    for cycle in 0..hop_cycles {
+        let payload = format!("MASQUE live hopping cycle {cycle}").into_bytes();
+        live.write_all(&payload).await.unwrap();
+        let mut echoed = vec![0_u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(10), live.read_exact(&mut echoed))
+            .await
+            .expect("MASQUE live hopping response timed out")
+            .unwrap();
+        assert_eq!(echoed, payload);
+        if cycle + 1 < hop_cycles {
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+        }
+    }
+    drop(live);
+    assert!(hop_a.packet_count() > 0, "first hopping port was unused");
+    assert!(hop_b.packet_count() > 0, "second hopping port was unused");
+
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let mut restarts = 0usize;
+    for iteration in 0..iterations {
+        let mut tasks = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let http_port = process.http_port;
+            let socks_port = process.socks_port;
+            let tcp_port = tcp_echo.port;
+            let udp_port = udp_echo.port;
+            tasks.spawn(async move {
+                let case = format!("MASQUE H3 endurance {iteration}/{operation}");
+                assert_tcp_round_trip(http_port, tcp_port, &case).await;
+                let association = Socks5UdpAssociation::connect(socks_port, &case).await;
+                association
+                    .round_trip(
+                        udp_port,
+                        format!("masque-h3-udp-{iteration}-{operation}").as_bytes(),
+                    )
+                    .await;
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            reference.restart().await;
+            assert_tcp_round_trip(
+                process.http_port,
+                tcp_echo.port,
+                "MASQUE H3 restart recovery",
+            )
+            .await;
+            let recovered =
+                Socks5UdpAssociation::connect(process.socks_port, "MASQUE UDP restart recovery")
+                    .await;
+            recovered
+                .round_trip(udp_echo.port, b"masque-udp-restart-recovery")
+                .await;
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+
+    let log = reference.read_log();
+    let expected_tcp = 1 + iterations * concurrency + restarts;
+    let expected_udp = iterations * concurrency + restarts;
+    assert!(
+        log.matches("CONNECT accepted").count() >= expected_tcp,
+        "ordinary CONNECT workload was incomplete: {log}"
+    );
+    assert!(
+        log.matches("CONNECT-UDP accepted").count() >= expected_udp,
+        "CONNECT-UDP workload was incomplete: {log}"
+    );
+    assert_eq!(
+        log.matches("connection opened id=").count(),
+        2 * (restarts + 1),
+        "TCP and UDP scopes created unexpected extra QUIC sessions: {log}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Go 1.26.5 and Docker; run only through the opt-in endurance runner"]
+async fn masque_chained_datagram_endurance() {
+    let fixture = MtlsFixture::generate();
+    let (resources, masque_host, masque_port, relay_port, reference) =
+        DockerResources::start_datagram_path(&fixture).await;
+    let process = SpikeProcess::start(
+        &masque_host,
+        masque_port,
+        SpikeOptions {
+            username: Some(USERNAME),
+            password: Some(PASSWORD),
+            client_pkcs12: Some(&fixture.client_pkcs12),
+            underlying: Some(("127.0.0.1", relay_port)),
+            ..SpikeOptions::default()
+        },
+    )
+    .await;
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let mut restarts = 0usize;
+
+    for iteration in 0..iterations {
+        let mut tasks = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let http_port = process.http_port;
+            let socks_port = process.socks_port;
+            tasks.spawn(async move {
+                let case = format!("chained MASQUE endurance {iteration}/{operation}");
+                assert_tcp_round_trip(http_port, CONTAINER_TCP_ECHO_PORT, &case).await;
+                let association = Socks5UdpAssociation::connect(socks_port, &case).await;
+                association
+                    .round_trip_with_retries(
+                        CONTAINER_UDP_ECHO_PORT,
+                        format!("masque-chained-udp-{iteration}-{operation}").as_bytes(),
+                    )
+                    .await;
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            restart_container(&reference.service);
+            reference
+                .service
+                .wait_for_udp(8_443, Duration::from_secs(20))
+                .unwrap();
+            assert_tcp_round_trip(
+                process.http_port,
+                CONTAINER_TCP_ECHO_PORT,
+                "chained MASQUE restart recovery",
+            )
+            .await;
+            let recovered = Socks5UdpAssociation::connect(
+                process.socks_port,
+                "chained MASQUE UDP restart recovery",
+            )
+            .await;
+            recovered
+                .round_trip_with_retries(CONTAINER_UDP_ECHO_PORT, b"chained-restart-recovery")
+                .await;
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+
+    drop(process);
+    let reference_log = std::fs::read_to_string(reference.service.stop().unwrap()).unwrap();
+    assert!(
+        reference_log.matches("CONNECT accepted").count() >= iterations * concurrency + restarts,
+        "chained ordinary CONNECT workload was incomplete: {reference_log}"
+    );
+    assert!(
+        reference_log.matches("CONNECT-UDP accepted").count()
+            >= iterations * concurrency + restarts,
+        "chained CONNECT-UDP workload was incomplete: {reference_log}"
+    );
+    assert_eq!(
+        reference_log.matches("connection opened id=").count(),
+        2 * (restarts + 1),
+        "chained TCP and UDP scopes created unexpected extra QUIC sessions: {reference_log}"
+    );
+    let _ = std::fs::remove_file(reference.binary);
+    resources.finish();
+}
+
 struct Socks5UdpAssociation {
     _control: TcpStream,
     socket: UdpSocket,
@@ -861,6 +1055,26 @@ impl Socks5UdpAssociation {
             .unwrap();
         response.truncate(length);
         assert_eq!(socks5_udp_payload(&response), payload);
+    }
+
+    async fn round_trip_with_retries(&self, destination_port: u16, payload: &[u8]) {
+        let mut packet = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+        packet.extend_from_slice(&destination_port.to_be_bytes());
+        packet.extend_from_slice(payload);
+        let mut response = vec![0_u8; 65_535];
+        for _ in 0..5 {
+            self.socket
+                .send_to(&packet, (Ipv4Addr::LOCALHOST, self.relay_port))
+                .await
+                .unwrap();
+            if let Ok(Ok(length)) =
+                tokio::time::timeout(Duration::from_secs(3), self.socket.recv(&mut response)).await
+                && socks5_udp_payload(&response[..length]) == payload
+            {
+                return;
+            }
+        }
+        panic!("MASQUE UDP response did not arrive after retries");
     }
 }
 
@@ -997,6 +1211,32 @@ fn one_connection_served_at_least(log: &str, operation: &str, minimum: usize) ->
         *counts.entry(connection.to_string()).or_default() += 1;
     }
     counts.values().any(|count| *count >= minimum)
+}
+
+fn restart_container(service: &DockerService) {
+    let output = Command::new("docker")
+        .args(["restart", service.container_id()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "docker restart failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn positive_env(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|value| *value > 0)
+                .unwrap_or_else(|| panic!("{name} must be a positive integer"))
+        })
+        .unwrap_or(default)
 }
 
 fn write_profile(server: &str, server_port: u16, options: &SpikeOptions<'_>) -> PathBuf {

@@ -37,6 +37,8 @@ type H3SendStream = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes
 type H3RecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 
 const MAX_CACHED_SESSIONS: usize = 128;
+const MAX_SESSIONS_PER_POOL: usize = 16;
+const DEFAULT_MAX_STREAMS: usize = 128;
 const POLICY_QUIC_MTU: u16 = 1200;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_STREAM_WRITE_CHUNK: usize = 64 * 1024;
@@ -367,7 +369,8 @@ impl H3SessionPool {
         let permit = Arc::clone(&session.streams)
             .try_acquire_owned()
             .context("reserve new HTTP/3 stream capacity")?;
-        self.sessions.lock().await.push_back(Arc::clone(&session));
+        let mut sessions = self.sessions.lock().await;
+        push_bounded(&mut sessions, Arc::clone(&session), MAX_SESSIONS_PER_POOL);
         Ok((session, permit))
     }
 
@@ -395,6 +398,14 @@ impl H3SessionPool {
             .await
             .retain(|session| !Arc::ptr_eq(session, target));
     }
+}
+
+fn push_bounded<T>(queue: &mut VecDeque<T>, value: T, capacity: usize) {
+    debug_assert!(capacity > 0);
+    while queue.len() >= capacity {
+        queue.pop_front();
+    }
+    queue.push_back(value);
 }
 
 fn clone_request(request: &Request<()>) -> Result<Request<()>> {
@@ -475,7 +486,7 @@ impl H3Session {
             datagram_flows,
             dead,
             streams: Arc::new(Semaphore::new(if config.max_streams == 0 {
-                Semaphore::MAX_PERMITS
+                DEFAULT_MAX_STREAMS
             } else {
                 config.max_streams
             })),
@@ -1333,17 +1344,33 @@ mod tests {
             )
             .await
             .unwrap();
+            let session = Arc::clone(&dns_tunnel.guard.session);
+            assert_eq!(session.streams.available_permits(), DEFAULT_MAX_STREAMS - 2);
+            assert_eq!(session.datagram_flows.read().unwrap().len(), 2);
             let (dns_writer, mut dns_reader) = dns_tunnel.split();
             let (time_writer, mut time_reader) = time_tunnel.split();
             dns_writer.send_datagram(b"dns-query").unwrap();
             time_writer.send_datagram(b"time-query").unwrap();
             assert_eq!(dns_reader.recv_datagram().await.unwrap(), b"dns-response");
             assert_eq!(time_reader.recv_datagram().await.unwrap(), b"time-response");
+            drop(dns_writer);
+            drop(dns_reader);
+            drop(time_writer);
+            drop(time_reader);
+            assert!(session.datagram_flows.read().unwrap().is_empty());
+            assert_eq!(session.streams.available_permits(), DEFAULT_MAX_STREAMS);
             let _ = finished_tx.send(());
             server.await.unwrap();
         })
         .await
         .expect("HTTP/3 CONNECT-UDP test timed out");
+    }
+
+    #[test]
+    fn session_queue_retains_only_the_newest_bounded_entries() {
+        let mut queue = VecDeque::from([1, 2, 3]);
+        push_bounded(&mut queue, 4, 3);
+        assert_eq!(queue, VecDeque::from([2, 3, 4]));
     }
 
     #[tokio::test]

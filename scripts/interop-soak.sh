@@ -47,7 +47,8 @@ readonly cases=(
     "h2-connect-udp|h2-connect|interop-h2-connect|interop_h2_connect_udp|h2_connect_udp_endurance|udp,mux,restart,capsules"
     "trust-tunnel-h2|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_auth_headers_and_session_reuse_interoperate|tcp,long-connection,restart"
     "trust-tunnel-h3|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_http3_datagram_underlying_interoperates|tcp,chained,restart"
-    "masque|masque|interop-masque|interop_masque|masque_connect_udp_interoperates_with_quic_go|tcp,udp,restart"
+    "masque-h3|masque|interop-masque|interop_masque|masque_h3_endurance|tcp,udp,hopping,restart"
+    "masque-chained|masque|interop-masque|interop_masque|masque_chained_datagram_endurance|tcp,udp,chained,restart,netem"
     "trojan|trojan|interop-trojan|interop_trojan|trojan_tls_udp_websocket_auth_and_certificate_interoperate|tcp,udp,long-connection,restart"
     "vmess|vmess|interop-vmess|interop_vmess|vmess_tcp_udp_endurance|tcp,udp,aead,legacy,tls,websocket,restart"
     "hysteria2|hysteria2|interop-hysteria2|interop_hysteria2|hysteria2_quic_endurance|tcp,udp,restart,netem"
@@ -638,6 +639,7 @@ export SPIKE_INTEROP_VMESS_IDLE_SECONDS="${idle_seconds}"
 export SPIKE_INTEROP_ANYTLS_IDLE_SECONDS="${idle_seconds}"
 export SPIKE_INTEROP_HYSTERIA2_HOP_CYCLES="${hop_cycles}"
 export SPIKE_INTEROP_TUIC_HOP_CYCLES="${hop_cycles}"
+export SPIKE_INTEROP_MASQUE_HOP_CYCLES="${hop_cycles}"
 export SPIKE_INTEROP_TCP_IDLE_TIMEOUT_SECONDS="${tcp_idle_timeout_seconds}"
 
 if [[ -n "${toolchain}" ]]; then
