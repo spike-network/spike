@@ -168,10 +168,10 @@ impl DnsConfig {
     pub fn from_general(profile: &Profile, general: &GeneralSettings) -> Self {
         let host = parse_host_section(profile);
         let hijack = parse_hijack_config(general.hijack_dns.as_deref());
-        let (servers, mut dedicated, tcp_configured, use_system_resolvers) =
+        let (servers, mut dedicated, dedicated_configured, use_system_resolvers) =
             parse_dns_server_list(general.dns_server.as_deref(), general.ipv6);
         let failed_servers = parse_dns_fallback_list(general.dns_failed_server.as_deref());
-        let encrypted_configured = tcp_configured
+        let encrypted_configured = dedicated_configured
             || general
                 .encrypted_dns_server
                 .as_deref()
@@ -248,11 +248,11 @@ fn parse_dns_server_list(
     ipv6: bool,
 ) -> (Vec<SocketAddr>, Vec<EncryptedUpstream>, bool, bool) {
     let mut plain = Vec::new();
-    let mut tcp = Vec::new();
-    let mut tcp_configured = false;
+    let mut dedicated = Vec::new();
+    let mut dedicated_configured = false;
     let mut use_system_resolvers = raw.is_none();
     let Some(raw) = raw else {
-        return (plain, tcp, tcp_configured, use_system_resolvers);
+        return (plain, dedicated, dedicated_configured, use_system_resolvers);
     };
     for part in raw.split(',') {
         let endpoint = part.trim();
@@ -263,11 +263,14 @@ fn parse_dns_server_list(
             use_system_resolvers = true;
             continue;
         }
-        if endpoint.to_ascii_lowercase().starts_with("tcp://") {
-            tcp_configured = true;
-            if let Some(upstream) = parse_tcp_dns_endpoint(endpoint) {
-                tcp.push(upstream);
-            }
+        let scheme = endpoint
+            .split_once("://")
+            .map(|(scheme, _)| scheme.to_ascii_lowercase());
+        if scheme.as_deref().is_some_and(|scheme| {
+            matches!(scheme, "tcp" | "http" | "https" | "h3" | "tls" | "quic")
+        }) {
+            dedicated_configured = true;
+            dedicated.extend(parse_encrypted_list(Some(endpoint)));
             continue;
         }
         let host = endpoint.split('%').next().unwrap_or(endpoint);
@@ -283,7 +286,7 @@ fn parse_dns_server_list(
     }
     plain.sort();
     plain.dedup();
-    (plain, tcp, tcp_configured, use_system_resolvers)
+    (plain, dedicated, dedicated_configured, use_system_resolvers)
 }
 
 fn parse_dns_fallback_list(raw: Option<&str>) -> Vec<DnsFallbackUpstream> {
@@ -6275,7 +6278,7 @@ mod tests {
     fn dns_server_parse_separates_udp_and_tcp_endpoints() {
         let (plain, tcp, configured, use_system) = parse_dns_server_list(
             Some(
-                "192.0.2.53, tcp://dns.example:5353, tcp://[2001:db8::53], system, [2001:db8::54]:53",
+                "192.0.2.53, tcp://dns.example:5353, tcp://[2001:db8::53], https://doh.example.test/dns-query, h3://doh3.example.test/dns-query, tls://dot.example.test, quic://doq.example.test, system, [2001:db8::54]:53",
             ),
             false,
         );
@@ -6292,6 +6295,16 @@ mod tests {
             EncryptedUpstream::Tcp { host, port }
                 if host == "2001:db8::53" && *port == 53
         ));
+        assert!(
+            matches!(&tcp[2], EncryptedUpstream::Doh { url } if url == "https://doh.example.test/dns-query")
+        );
+        assert!(
+            matches!(&tcp[3], EncryptedUpstream::Doh3 { url } if url == "h3://doh3.example.test/dns-query")
+        );
+        assert!(matches!(&tcp[4], EncryptedUpstream::Dot { sni, .. } if sni == "dot.example.test"));
+        assert!(
+            matches!(&tcp[5], EncryptedUpstream::Doq { host, port } if host == "doq.example.test" && *port == 853)
+        );
         let (_, invalid, configured, use_system) =
             parse_dns_server_list(Some("tcp://dns.example/path"), false);
         assert!(configured, "invalid TCP intent must remain fail-closed");
