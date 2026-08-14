@@ -761,32 +761,41 @@ impl PolicyTable {
         Ok(())
     }
 
-    fn validate_smart_group_constraints(&self) -> Result<()> {
+    fn validate_smart_group_constraints(&mut self) -> Result<()> {
+        let group_names = self
+            .groups
+            .keys()
+            .map(|name| name.to_ascii_lowercase())
+            .collect::<HashSet<_>>();
+        let leaf_names = self
+            .leaves
+            .keys()
+            .map(|name| name.to_ascii_lowercase())
+            .collect::<HashSet<_>>();
+
         for group in self
             .groups
-            .values()
+            .values_mut()
             .filter(|group| group.kind == GroupKind::Smart)
         {
-            for member in &group.members {
-                if self.find_group(member).is_some() {
-                    bail!(
-                        "smart policy group `{}` cannot use policy group `{member}` as a member",
-                        group.name
-                    );
+            let mut usable = Vec::with_capacity(group.members.len());
+            for member in std::mem::take(&mut group.members) {
+                let normalized = member.to_ascii_lowercase();
+                if group_names.contains(&normalized)
+                    || member.eq_ignore_ascii_case("DIRECT")
+                    || is_builtin_reject_policy(&member)
+                {
+                    continue;
                 }
-                let Some(_) = self.find_leaf(member) else {
+                if !leaf_names.contains(&normalized) {
                     bail!(
                         "smart policy group `{}` references unknown leaf policy `{member}`",
                         group.name
                     );
-                };
-                if member.eq_ignore_ascii_case("DIRECT") || is_builtin_reject_policy(member) {
-                    bail!(
-                        "smart policy group `{}` cannot use internal policy `{member}` as a member",
-                        group.name
-                    );
                 }
+                usable.push(member);
             }
+            group.members = usable;
         }
 
         for group in self.groups.values().filter(|group| {
@@ -3261,36 +3270,38 @@ Target = select, Source, include-other-group=Source
     }
 
     #[test]
-    fn smart_group_rejects_internal_and_nested_members() {
-        for source in [
-            r#"
-[Proxy]
-A = http, 127.0.0.1, 8080
-[Proxy Group]
-Adaptive = smart, A, DIRECT
-"#,
+    fn smart_group_ignores_internal_and_nested_members() {
+        let profile = parse_str(
             r#"
 [Proxy]
 A = http, 127.0.0.1, 8080
 [Proxy Group]
 Child = select, A
-Adaptive = smart, Child
+Adaptive = smart, DIRECT, Child, REJECT, A
 "#,
-        ] {
-            let profile = parse_str(
-                source,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let error = PolicyTable::from_profile(&profile).unwrap_err();
-            assert!(
-                error.to_string().contains("smart policy group"),
-                "unexpected error: {error:#}"
-            );
-        }
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        assert_eq!(table.find_group("Adaptive").unwrap().members, ["A"]);
+    }
+
+    #[test]
+    fn smart_group_still_rejects_unknown_members() {
+        let profile = parse_str(
+            "[Proxy]\nA = http, 127.0.0.1, 8080\n[Proxy Group]\nAdaptive = smart, A, Missing\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
+        assert!(error.to_string().contains("unknown leaf policy `Missing`"));
     }
 
     #[test]
