@@ -46,6 +46,7 @@ use tracing::{Instrument, debug, info, warn};
 
 const DEFAULT_TTL: Duration = Duration::from_secs(300);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_FAMILY_RESPONSE_GRACE: Duration = Duration::from_millis(500);
 const MAX_DNS_CACHE_ENTRIES: usize = 4096;
 const MAX_FAKE_IP_ENTRIES: usize = 65_536;
 const FAKE_IP_LEASE: Duration = Duration::from_secs(60 * 60);
@@ -2602,19 +2603,26 @@ impl DnsResolver {
             DnsFallbackUpstream::Udp(server) => query_udp(*server, host, self.cfg.ipv6).await,
             DnsFallbackUpstream::Tcp { host: server, port } => {
                 let query_v4 = build_query(host, 1)?;
-                let mut v4 = self
-                    .tcp_exchange_direct(server, *port, &query_v4)
-                    .await
-                    .and_then(|response| parse_answers(&response, 1))?;
-                if self.cfg.ipv6 {
-                    let query_v6 = build_query(host, 28)?;
-                    let v6 = self
-                        .tcp_exchange_direct(server, *port, &query_v6)
+                if !self.cfg.ipv6 {
+                    return self
+                        .tcp_exchange_direct(server, *port, &query_v4)
                         .await
-                        .and_then(|response| parse_answers(&response, 28))?;
-                    v4 = merge_address_answers(v4, v6)?;
+                        .and_then(|response| parse_answers(&response, 1));
                 }
-                Ok(v4)
+                let query_v6 = build_query(host, 28)?;
+                query_address_families(
+                    async {
+                        self.tcp_exchange_direct(server, *port, &query_v4)
+                            .await
+                            .and_then(|response| parse_answers(&response, 1))
+                    },
+                    async {
+                        self.tcp_exchange_direct(server, *port, &query_v6)
+                            .await
+                            .and_then(|response| parse_answers(&response, 28))
+                    },
+                )
+                .await
             }
         }
     }
@@ -2657,11 +2665,11 @@ impl DnsResolver {
             return self.exchange_validated(up, &q, 1).await;
         }
         let q6 = build_query(name, 28)?;
-        let (v4, v6) = tokio::join!(
+        query_address_families(
             self.exchange_validated(up, &q, 1),
-            self.exchange_validated(up, &q6, 28)
-        );
-        merge_address_answers(v4?, v6?)
+            self.exchange_validated(up, &q6, 28),
+        )
+        .await
     }
 
     async fn exchange_validated(
@@ -5009,8 +5017,7 @@ async fn query_udp(server: SocketAddr, name: &str, want_v6: bool) -> Result<Addr
     }
     let q6 = build_query(name, 28)?;
     // Two serial RTTs per lookup add up; query both families concurrently.
-    let (v4, v6) = tokio::join!(udp_exchange(server, &q, 1), udp_exchange(server, &q6, 28));
-    merge_address_answers(v4?, v6?)
+    query_address_families(udp_exchange(server, &q, 1), udp_exchange(server, &q6, 28)).await
 }
 
 /// Resolve one policy endpoint using the configured system DNS servers while
@@ -5049,11 +5056,11 @@ async fn query_udp_on_interface(
         return udp_exchange_on_interface(server, &query_v4, 1, binding).await;
     }
     let query_v6 = build_query(name, 28)?;
-    let (v4, v6) = tokio::join!(
+    query_address_families(
         udp_exchange_on_interface(server, &query_v4, 1, binding),
-        udp_exchange_on_interface(server, &query_v6, 28, binding)
-    );
-    merge_address_answers(v4?, v6?)
+        udp_exchange_on_interface(server, &query_v6, 28, binding),
+    )
+    .await
 }
 
 async fn udp_exchange_on_interface(
@@ -5536,14 +5543,64 @@ fn parse_answers(msg: &[u8], want_type: u16) -> Result<AddressAnswer> {
     })
 }
 
-fn merge_address_answers(mut first: AddressAnswer, second: AddressAnswer) -> Result<AddressAnswer> {
+async fn query_address_families<V4, V6>(v4: V4, v6: V6) -> Result<AddressAnswer>
+where
+    V4: std::future::Future<Output = Result<AddressAnswer>>,
+    V6: std::future::Future<Output = Result<AddressAnswer>>,
+{
+    tokio::pin!(v4);
+    tokio::pin!(v6);
+    tokio::select! {
+        v4_result = &mut v4 => {
+            if v4_result.as_ref().is_ok_and(|answer| !answer.ips.is_empty()) {
+                return match tokio::time::timeout(DNS_FAMILY_RESPONSE_GRACE, &mut v6).await {
+                    Ok(v6_result) => merge_address_results(v4_result, v6_result),
+                    Err(_) => {
+                        debug!(family = "AAAA", "DNS family response grace elapsed; returning partial answer");
+                        v4_result
+                    }
+                };
+            }
+            merge_address_results(v4_result, v6.await)
+        }
+        v6_result = &mut v6 => {
+            if v6_result.as_ref().is_ok_and(|answer| !answer.ips.is_empty()) {
+                return match tokio::time::timeout(DNS_FAMILY_RESPONSE_GRACE, &mut v4).await {
+                    Ok(v4_result) => merge_address_results(v4_result, v6_result),
+                    Err(_) => {
+                        debug!(family = "A", "DNS family response grace elapsed; returning partial answer");
+                        v6_result
+                    }
+                };
+            }
+            merge_address_results(v4.await, v6_result)
+        }
+    }
+}
+
+fn merge_address_results(
+    v4: Result<AddressAnswer>,
+    v6: Result<AddressAnswer>,
+) -> Result<AddressAnswer> {
+    match (v4, v6) {
+        (Ok(v4), Ok(v6)) => Ok(merge_address_answers(v4, v6)),
+        (Ok(v4), Err(_)) if !v4.ips.is_empty() => Ok(v4),
+        (Err(_), Ok(v6)) if !v6.ips.is_empty() => Ok(v6),
+        (Ok(_), Err(error)) | (Err(error), Ok(_)) => Err(error),
+        (Err(v4_error), Err(v6_error)) => {
+            Err(v6_error.context(format!("A query also failed: {v4_error:#}")))
+        }
+    }
+}
+
+fn merge_address_answers(mut first: AddressAnswer, second: AddressAnswer) -> AddressAnswer {
     first.ips.extend(second.ips);
     first.ttl = match (first.ttl, second.ttl) {
         (Some(first), Some(second)) => Some(first.min(second)),
         (Some(ttl), None) | (None, Some(ttl)) => Some(ttl),
         (None, None) => None,
     };
-    Ok(first)
+    first
 }
 
 fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
@@ -8718,6 +8775,44 @@ mod tests {
             vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 61))]
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dual_stack_query_returns_partial_answer_after_family_grace() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            query_address_families(
+                async {
+                    Ok(AddressAnswer {
+                        ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 62))],
+                        ttl: Some(Duration::from_secs(60)),
+                    })
+                },
+                std::future::pending::<Result<AddressAnswer>>(),
+            ),
+        )
+        .await
+        .expect("a successful family must not wait for the full query timeout")
+        .unwrap();
+
+        assert_eq!(result.ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 62))]);
+        assert_eq!(result.ttl, Some(Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn dual_stack_query_keeps_success_when_other_family_fails() {
+        let result =
+            query_address_families(async { Err(anyhow::anyhow!("A lookup failed")) }, async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(AddressAnswer {
+                    ips: vec![IpAddr::V6("2001:db8::62".parse().unwrap())],
+                    ttl: Some(Duration::from_secs(30)),
+                })
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(result.ips, vec!["2001:db8::62".parse::<IpAddr>().unwrap()]);
     }
 
     #[tokio::test]
