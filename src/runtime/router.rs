@@ -788,8 +788,17 @@ fn parse_logical_list(value: &str) -> Vec<MatchCond> {
     let s = value.trim();
     // Strip one layer of surrounding parentheses
     let s = strip_outer_parens(s);
-    // If still starts with ((  — split top-level comma groups each wrapped in ()
-    let items = split_paren_groups(s);
+    // A single condition such as `(NOT, (DOMAIN-SUFFIX, example.test))`
+    // reaches the nested NOT compiler as `DOMAIN-SUFFIX, example.test` after
+    // its only pair of parentheses is removed. Keep that CSV tuple intact;
+    // splitting it at the comma would compile the NOT child as `Never`, making
+    // the negation match every request. Lists retain parentheses around each
+    // child and are still split at their depth-zero commas.
+    let items = if s.starts_with('(') {
+        split_paren_groups(s)
+    } else {
+        vec![s.to_string()]
+    };
     items
         .into_iter()
         .map(|item| compile_cond_from_text(&item))
@@ -3751,6 +3760,8 @@ DOMAIN,only.example,REJECT
 [Rule]
 AND,((DOMAIN-SUFFIX,example.com),(DEST-PORT,443)),SPECIAL
 OR,((DOMAIN,a.test),(DOMAIN,b.test)),ORHIT
+AND,((DOMAIN-KEYWORD,media),(NOT, (DOMAIN-SUFFIX,video.example.test))),MEDIA
+DOMAIN-SUFFIX,video.example.test,VIDEO
 NOT,((DOMAIN-SUFFIX,blocked.com)),OK
 FINAL,DIRECT
 "#,
@@ -3770,6 +3781,22 @@ FINAL,DIRECT
                 ..Default::default()
             }),
             "ORHIT"
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "media.example.test".into(),
+                port: 80,
+                ..Default::default()
+            }),
+            "MEDIA"
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "media.video.example.test".into(),
+                port: 80,
+                ..Default::default()
+            }),
+            "VIDEO"
         );
         // NOT matches when domain is NOT blocked.com
         assert_eq!(
