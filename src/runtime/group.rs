@@ -2326,15 +2326,17 @@ impl PolicyEngine {
             GroupKind::Fallback => self.clear_override_if_unhealthy(group).await,
             GroupKind::Smart => {
                 let cleared = self.clear_override_if_unhealthy(group).await;
-                let winner_changed = if let Some(winner) = {
+                if let Some(winner) = {
                     let state = self.state.read().await;
                     probe_based_winner(group, &state)
                 } {
-                    self.set_smart_last_selected(&group.name, &winner).await
-                } else {
-                    false
-                };
-                cleared || winner_changed
+                    let _ = self.set_smart_last_selected(&group.name, &winner).await;
+                }
+                // Smart chooses per connection and keeps per-site memory; its
+                // displayed last-selected member is not a deterministic active
+                // route. A probe changing only that display value must not
+                // invalidate sessions or kill established streams.
+                cleared
             }
             _ => false,
         }
@@ -2435,9 +2437,6 @@ impl PolicyEngine {
         }
         drop(state);
         if changed {
-            self.bump_policy_generation(group);
-            self.retest_active_connection_policy_and_kill_mismatch()
-                .await;
             self.mark_group_runtime_dirty();
         }
         changed
@@ -8035,6 +8034,27 @@ Balance = load-balance, A, B
         };
         assert_eq!(health.smart_score(1.0), Some(150.0));
         assert_eq!(health.score_loss_ratio(), 0.01);
+    }
+
+    #[tokio::test]
+    async fn smart_display_selection_does_not_invalidate_active_routes() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+        );
+        let generation = engine.policy_generation("Adaptive").unwrap();
+
+        assert!(engine.set_smart_last_selected("Adaptive", "B").await);
+        assert_eq!(
+            engine.current_selection("Adaptive").await.as_deref(),
+            Some("B")
+        );
+        assert_eq!(engine.policy_generation("Adaptive"), Some(generation));
     }
 
     #[test]
