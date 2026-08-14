@@ -3434,7 +3434,11 @@ impl PolicyEngine {
             );
         }
         if let Outbound::WireGuard(config) = &leaf.outbound {
-            let underlying = leaf.underlying.clone();
+            let underlying = leaf
+                .underlying
+                .as_deref()
+                .filter(|policy| !policy.eq_ignore_ascii_case("DIRECT"))
+                .map(str::to_string);
             let scope = format!(
                 "{:p}:{policy}:{}",
                 Arc::as_ptr(self),

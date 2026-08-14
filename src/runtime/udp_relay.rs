@@ -1861,7 +1861,11 @@ async fn open_leaf_datagram(
     let opts = leaf.physical_dial_options(dial_options);
 
     let wireguard_session = if let Outbound::WireGuard(config) = &leaf.outbound {
-        let underlying = leaf.underlying.clone();
+        let underlying = leaf
+            .underlying
+            .as_deref()
+            .filter(|policy| !policy.eq_ignore_ascii_case("DIRECT"))
+            .map(str::to_string);
         if let Some(underlying) = underlying.as_deref()
             && let Some(cycle_start) = chain
                 .iter()

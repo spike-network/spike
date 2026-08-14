@@ -50,6 +50,7 @@ const MAX_SOCKET_BIND_ATTEMPTS: usize = 32;
 const INITIALIZATION_ALLOWANCE: Duration = Duration::from_secs(10);
 const DRIVER_COMMAND_QUEUE: usize = 16;
 const MAX_STATUS_ERROR_CHARS: usize = 512;
+const HANDSHAKE_TRAFFIC_CLASS: u32 = 0x88;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct AllowedIp {
@@ -848,7 +849,7 @@ async fn run_direct_peer(
                 let Some(packet) = packet else {
                     return;
                 };
-                if let Err(error) = socket.send(&packet).await {
+                if let Err(error) = send_direct_peer_packet(&socket, &packet).await {
                     record_peer_error(&runtime, peer, &error.to_string());
                     let _ = incoming.send(PeerEvent::Error {
                         peer,
@@ -910,6 +911,63 @@ async fn run_direct_peer(
             }
         }
     }
+}
+
+fn is_handshake_packet(packet: &[u8]) -> bool {
+    matches!(packet.first(), Some(1..=3))
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
+async fn send_direct_peer_packet(socket: &UdpSocket, packet: &[u8]) -> io::Result<usize> {
+    if !is_handshake_packet(packet) {
+        return socket.send(packet).await;
+    }
+    let ipv6 = socket.peer_addr()?.is_ipv6();
+    let previous = if ipv6 {
+        socket.tclass_v6()?
+    } else {
+        socket.tos_v4()?
+    };
+    if ipv6 {
+        socket.set_tclass_v6(HANDSHAKE_TRAFFIC_CLASS)?;
+    } else {
+        socket.set_tos_v4(HANDSHAKE_TRAFFIC_CLASS)?;
+    }
+    let sent = socket.send(packet).await;
+    let restored = if ipv6 {
+        socket.set_tclass_v6(previous)
+    } else {
+        socket.set_tos_v4(previous)
+    };
+    match (sent, restored) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(io::Error::new(
+            error.kind(),
+            format!("restore WireGuard endpoint traffic class: {error}"),
+        )),
+        (Ok(sent), Ok(())) => Ok(sent),
+    }
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+)))]
+async fn send_direct_peer_packet(socket: &UdpSocket, packet: &[u8]) -> io::Result<usize> {
+    socket.send(packet).await
 }
 
 async fn run_policy_peer(
@@ -2524,6 +2582,100 @@ mod tests {
         let cleared = normalize_layer3_ecn(bytes::Bytes::from(packet), EcnMode::Off);
         assert_eq!(cleared[0], 0x6a);
         assert_eq!(cleared[1], 0xc3);
+    }
+
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))]
+    #[tokio::test]
+    async fn direct_handshake_uses_af41_without_marking_tunnel_data() {
+        let receiver = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        socket2::SockRef::from(&receiver)
+            .set_recv_tos_v4(true)
+            .unwrap();
+        let endpoint = receiver.local_addr().unwrap();
+        let received = tokio::task::spawn_blocking(move || {
+            [
+                receive_ipv4_traffic_class(&receiver),
+                receive_ipv4_traffic_class(&receiver),
+            ]
+        });
+
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        sender.connect(endpoint).await.unwrap();
+        sender.set_tos_v4(0x20).unwrap();
+        send_direct_peer_packet(&sender, &[1, 0, 0, 0])
+            .await
+            .unwrap();
+        assert_eq!(sender.tos_v4().unwrap(), 0x20);
+        send_direct_peer_packet(&sender, &[4, 0, 0, 0])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            received.await.unwrap(),
+            [HANDSHAKE_TRAFFIC_CLASS as u8, 0x20]
+        );
+    }
+
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))]
+    fn receive_ipv4_traffic_class(socket: &std::net::UdpSocket) -> u8 {
+        use std::os::fd::AsRawFd;
+
+        let mut payload = [0_u8; 64];
+        let mut control = [0_usize; 8];
+        let mut vector = libc::iovec {
+            iov_base: payload.as_mut_ptr().cast(),
+            iov_len: payload.len(),
+        };
+        // SAFETY: all pointers in `message` refer to live, writable local
+        // buffers for the duration of the blocking recvmsg call.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = &mut vector;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = std::mem::size_of_val(&control).try_into().unwrap();
+        // SAFETY: the socket descriptor and msghdr remain valid for the call.
+        let received = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, 0) };
+        assert!(
+            received > 0,
+            "receive marked UDP packet: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: libc validates the recorded control length and each call is
+        // bounded by the control buffer stored in `message`.
+        let mut header = unsafe { libc::CMSG_FIRSTHDR(&message) };
+        while !header.is_null() {
+            // SAFETY: `header` came from the CMSG traversal helpers above.
+            let matches = unsafe {
+                (*header).cmsg_level == libc::IPPROTO_IP
+                    && matches!((*header).cmsg_type, libc::IP_TOS | libc::IP_RECVTOS)
+            };
+            if matches {
+                // SAFETY: an IP_TOS control message contains at least one byte.
+                return unsafe { *libc::CMSG_DATA(header).cast::<u8>() };
+            }
+            // SAFETY: same bounded traversal invariant as CMSG_FIRSTHDR.
+            header = unsafe { libc::CMSG_NXTHDR(&message, header) };
+        }
+        panic!("received UDP packet without IP_TOS metadata");
     }
 
     #[test]
