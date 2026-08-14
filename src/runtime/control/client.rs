@@ -28,6 +28,7 @@ pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_OUTBOUND_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_POLICIES_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -163,6 +164,79 @@ pub struct ControlStatus {
     pub network_change: Option<ControlNetworkChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<ControlOutbound>,
+}
+
+/// Stable policy inventory and protocol-specific runtime diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPolicies {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub policies: Vec<ControlPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPolicy {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub udp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlying_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<ControlTailscaleStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTailscaleStatus {
+    /// `idle`, `starting`, `ready`, or `failed`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_state: Option<String>,
+    pub control_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    pub active_connections: usize,
+    /// `direct_or_relay` or `derp_only`.
+    pub transport: String,
+    pub exit_node_selector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_exit_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_derp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_dns_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_servers: Vec<String>,
+    pub health_issues: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<ControlTailscalePeerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTailscalePeerStatus {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    pub online: bool,
+    pub active: bool,
+    /// `direct`, `relay`, `unknown`, or `offline`.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handshake: Option<String>,
+    pub exit_node_candidate: bool,
 }
 
 /// Overall and per-check state returned by `/ready`.
@@ -1029,6 +1103,16 @@ impl ControlApiClient {
     pub fn outbound(&self) -> Result<ControlOutbound, ControlClientError> {
         let outbound: ControlOutbound = self.get_json("outbound")?;
         validate_control_outbound(outbound)
+    }
+
+    pub fn policies(&self) -> Result<ControlPolicies, ControlClientError> {
+        let policies: ControlPolicies = self.get_json("policies")?;
+        if policies.schema_version != CONTROL_POLICIES_SCHEMA_VERSION || !policies.ok {
+            return Err(ControlClientError::InvalidStatus(
+                "policy inventory response invariants are invalid".into(),
+            ));
+        }
+        Ok(policies)
     }
 
     pub fn set_outbound(

@@ -45,6 +45,8 @@ const DYNAMIC_ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_DNS_CACHE_ENTRIES: usize = 1024;
+const MAX_STATUS_ADDRESSES: usize = 16;
+const MAX_STATUS_PEERS: usize = 256;
 
 pub(crate) type UnderlyingDial = Arc<
     dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = Result<AnyStream>> + Send + 'static>>
@@ -661,6 +663,7 @@ impl Drop for TailscaleSessionLease {
 pub(crate) struct TailscaleSession {
     socks_address: SocketAddr,
     child: Mutex<Option<Child>>,
+    binaries: Binaries,
     runtime_socket: RuntimeSocket,
     activity: Arc<SessionActivity>,
     _policy_proxy: Option<PolicyHttpProxy>,
@@ -669,6 +672,46 @@ pub(crate) struct TailscaleSession {
     custom_dns: Vec<SocketAddr>,
     prefer_ipv6: bool,
     dns_cache: Mutex<HashMap<String, DnsCacheEntry>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TailscaleRuntimeStatus {
+    pub state: String,
+    pub backend_state: Option<String>,
+    pub control_host: String,
+    pub configured_hostname: Option<String>,
+    pub hostname: Option<String>,
+    pub dns_name: Option<String>,
+    pub addresses: Vec<String>,
+    pub active_connections: usize,
+    pub transport: String,
+    pub exit_node_selector: String,
+    pub selected_exit_node: Option<String>,
+    pub home_derp: Option<String>,
+    pub magic_dns_suffix: Option<String>,
+    pub dns_servers: Vec<String>,
+    pub health_issues: usize,
+    pub peers: Vec<TailscalePeerStatus>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TailscalePeerStatus {
+    pub name: String,
+    pub addresses: Vec<String>,
+    pub online: bool,
+    pub active: bool,
+    pub path: String,
+    pub endpoint: Option<String>,
+    pub relay: Option<String>,
+    pub last_handshake: Option<String>,
+    pub exit_node_candidate: bool,
+}
+
+enum TailscaleProcessState {
+    Idle,
+    Running,
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -825,6 +868,7 @@ impl TailscaleSession {
         let session = Arc::new(Self {
             socks_address,
             child: Mutex::new(Some(child)),
+            binaries: binaries.clone(),
             runtime_socket,
             activity: Arc::new(SessionActivity::new()),
             _policy_proxy: policy_proxy,
@@ -861,6 +905,24 @@ impl TailscaleSession {
         child
             .as_mut()
             .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+    }
+
+    fn process_state(&self) -> TailscaleProcessState {
+        let Ok(mut child) = self.child.lock() else {
+            return TailscaleProcessState::Failed("Tailscale process state lock failed".into());
+        };
+        let Some(child) = child.as_mut() else {
+            return TailscaleProcessState::Idle;
+        };
+        match child.try_wait() {
+            Ok(None) => TailscaleProcessState::Running,
+            Ok(Some(status)) => {
+                TailscaleProcessState::Failed(format!("Tailscale daemon exited with {status}"))
+            }
+            Err(error) => {
+                TailscaleProcessState::Failed(format!("inspect Tailscale daemon: {error}"))
+            }
+        }
     }
 
     pub(crate) fn socks_address(&self) -> SocketAddr {
@@ -1459,6 +1521,215 @@ fn invalidate_session(key: &PoolKey, session: &Arc<TailscaleSession>) {
     {
         pool.remove(key);
     }
+}
+
+fn configured_runtime_status(
+    config: &TailscaleConfig,
+    chained_transport: bool,
+) -> TailscaleRuntimeStatus {
+    let control_host = config
+        .control_url
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| {
+            uri.authority()
+                .map(|authority| authority.host().to_string())
+        })
+        .unwrap_or_else(|| "invalid".into());
+    let exit_node_selector = match &config.exit_node {
+        ExitNodeSelector::None => "none".into(),
+        ExitNodeSelector::Auto => "auto".into(),
+        ExitNodeSelector::Explicit(selector) => selector.clone(),
+    };
+    TailscaleRuntimeStatus {
+        state: "idle".into(),
+        backend_state: None,
+        control_host,
+        configured_hostname: config.hostname.clone(),
+        hostname: None,
+        dns_name: None,
+        addresses: Vec::new(),
+        active_connections: 0,
+        transport: if config.derp_only || chained_transport {
+            "derp_only".into()
+        } else {
+            "direct_or_relay".into()
+        },
+        exit_node_selector,
+        selected_exit_node: None,
+        home_derp: None,
+        magic_dns_suffix: None,
+        dns_servers: config.dns_servers.iter().map(ToString::to_string).collect(),
+        health_issues: 0,
+        peers: Vec::new(),
+        error: None,
+    }
+}
+
+pub(crate) async fn runtime_status(
+    scope: &str,
+    config: &TailscaleConfig,
+    directories: &RuntimeDirectories,
+    chained_transport: bool,
+    timeout: Duration,
+) -> TailscaleRuntimeStatus {
+    let mut report = configured_runtime_status(config, chained_transport);
+    let session = session_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(key, _)| {
+            key.scope == scope
+                && key.config_digest == config.config_digest
+                && key.state_dir == directories.state_dir
+                && key.runtime_dir == directories.runtime_dir
+        })
+        .map(|(_, session)| Arc::clone(session));
+    let Some(session) = session else {
+        return report;
+    };
+    report.active_connections = session.activity.active.load(Ordering::Acquire);
+    match session.process_state() {
+        TailscaleProcessState::Idle => return report,
+        TailscaleProcessState::Failed(error) => {
+            report.state = "failed".into();
+            report.error = Some(bounded_status_text(&error));
+            return report;
+        }
+        TailscaleProcessState::Running => report.state = "starting".into(),
+    }
+
+    match query_daemon_status(
+        &session.binaries,
+        &session.runtime_socket.path,
+        timeout,
+        "runtime status",
+    )
+    .await
+    {
+        Ok(status) => populate_runtime_status(&mut report, &status),
+        Err(error) => {
+            report.state = "failed".into();
+            report.error = Some(bounded_status_text(&format!("{error:#}")));
+        }
+    }
+    report
+}
+
+fn populate_runtime_status(report: &mut TailscaleRuntimeStatus, value: &serde_json::Value) {
+    report.backend_state = value
+        .get("BackendState")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    report.state = match report.backend_state.as_deref() {
+        Some("Running") => "ready",
+        Some("Starting") | None => "starting",
+        Some("NeedsLogin") | Some("Stopped") | Some("NoState") => "failed",
+        Some(_) => "starting",
+    }
+    .into();
+    report.addresses = status_strings(value.get("TailscaleIPs"));
+    let local = value.get("Self").unwrap_or(&serde_json::Value::Null);
+    report.hostname = status_string(local.get("HostName"));
+    report.dns_name = status_string(local.get("DNSName"));
+    if report.addresses.is_empty() {
+        report.addresses = status_strings(local.get("TailscaleIPs"));
+    }
+    report.home_derp = status_string(local.get("Relay"));
+    report.magic_dns_suffix = value
+        .get("CurrentTailnet")
+        .and_then(|tailnet| status_string(tailnet.get("MagicDNSSuffix")));
+    report.health_issues = value
+        .get("Health")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    report.selected_exit_node = value.get("ExitNodeStatus").and_then(|status| {
+        status_string(status.get("DNSName"))
+            .or_else(|| status_string(status.get("HostName")))
+            .or_else(|| {
+                status_strings(status.get("TailscaleIPs"))
+                    .into_iter()
+                    .next()
+            })
+    });
+    let mut peers = value
+        .get("Peer")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(|peers| peers.values())
+        .map(|peer| {
+            let endpoint = status_string(peer.get("CurAddr"));
+            let relay = status_string(peer.get("Relay"));
+            let online = peer
+                .get("Online")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let path = if endpoint.is_some() {
+                "direct"
+            } else if relay.is_some() {
+                "relay"
+            } else if online {
+                "unknown"
+            } else {
+                "offline"
+            };
+            TailscalePeerStatus {
+                name: status_string(peer.get("DNSName"))
+                    .or_else(|| status_string(peer.get("HostName")))
+                    .unwrap_or_else(|| "unnamed".into()),
+                addresses: status_strings(peer.get("TailscaleIPs")),
+                online,
+                active: peer
+                    .get("Active")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                path: path.into(),
+                endpoint,
+                relay,
+                last_handshake: status_string(peer.get("LastHandshake"))
+                    .filter(|value| !value.starts_with("0001-")),
+                exit_node_candidate: peer
+                    .get("ExitNodeOption")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            }
+        })
+        .collect::<Vec<_>>();
+    peers.sort_by(|left, right| left.name.cmp(&right.name));
+    peers.truncate(MAX_STATUS_PEERS);
+    report.peers = peers;
+}
+
+fn status_string(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(bounded_status_text)
+}
+
+fn status_strings(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| status_string(Some(value)))
+        .take(MAX_STATUS_ADDRESSES)
+        .collect()
+}
+
+fn bounded_status_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(512)
+        .collect()
 }
 
 pub(crate) async fn session_reused(
@@ -2468,6 +2739,57 @@ mod tests {
             ["100.64.0.11", "100.64.0.10", "100.64.0.9"]
         );
         assert_eq!(native_probe_targets(&status, true)[0], "fd7a:115c:a1e0::11");
+    }
+
+    #[test]
+    fn runtime_status_exposes_paths_without_identity_material() {
+        let config = parse_config(
+            "auth-key = mock-auth-key\ncontrol-url = https://control.example.test/path?token=mock-secret\nhostname = spike-node\nexit-node = auto",
+        )
+        .unwrap();
+        let mut report = configured_runtime_status(&config, true);
+        populate_runtime_status(
+            &mut report,
+            &serde_json::json!({
+                "BackendState": "Running",
+                "TailscaleIPs": ["100.64.0.1"],
+                "Self": {
+                    "HostName": "spike-node",
+                    "DNSName": "spike-node.example-tailnet.ts.net.",
+                    "Relay": "mock-relay"
+                },
+                "CurrentTailnet": { "MagicDNSSuffix": "example-tailnet.ts.net" },
+                "ExitNodeStatus": { "TailscaleIPs": ["100.64.0.9"] },
+                "Health": ["mock warning"],
+                "Peer": {
+                    "nodekey:private-material": {
+                        "DNSName": "direct.example-tailnet.ts.net.",
+                        "TailscaleIPs": ["100.64.0.10"],
+                        "Online": true,
+                        "Active": true,
+                        "CurAddr": "203.0.113.10:41641",
+                        "ExitNodeOption": true
+                    },
+                    "nodekey:also-private": {
+                        "HostName": "relay-peer",
+                        "TailscaleIPs": ["100.64.0.11"],
+                        "Online": true,
+                        "Relay": "mock-relay"
+                    }
+                }
+            }),
+        );
+        assert_eq!(report.state, "ready");
+        assert_eq!(report.control_host, "control.example.test");
+        assert_eq!(report.transport, "derp_only");
+        assert_eq!(report.selected_exit_node.as_deref(), Some("100.64.0.9"));
+        assert_eq!(report.health_issues, 1);
+        assert_eq!(report.peers[0].path, "direct");
+        assert_eq!(report.peers[1].path, "relay");
+        let debug = format!("{report:?}");
+        assert!(!debug.contains("mock-auth-key"));
+        assert!(!debug.contains("mock-secret"));
+        assert!(!debug.contains("nodekey:"));
     }
 
     #[test]

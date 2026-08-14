@@ -57,6 +57,9 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::RequestBodyTimeoutLayer;
 use tracing::{error, info, warn};
 
+const POLICY_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+const POLICY_STATUS_CONCURRENCY: usize = 4;
+
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn unix_time_millis() -> u64 {
@@ -1116,6 +1119,83 @@ impl ControlPlane {
         }
     }
 
+    pub async fn list_policies(&self) -> crate::runtime::ControlPolicies {
+        let snap = self.state.load_full();
+        let engine_scope = format!("{:p}", Arc::as_ptr(&snap.engine));
+        let directories = snap.engine.runtime_directories().clone();
+        let policies = snap
+            .engine
+            .table()
+            .leaves
+            .iter()
+            .map(|(name, leaf)| {
+                let tailscale = match &leaf.outbound {
+                    crate::runtime::outbound::Outbound::Tailscale(config) => {
+                        Some(Arc::clone(config))
+                    }
+                    _ => None,
+                };
+                (
+                    name.clone(),
+                    leaf.outbound.kind().to_string(),
+                    leaf.outbound.udp_capable(),
+                    leaf.underlying.clone(),
+                    tailscale,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut policies = stream::iter(policies)
+            .map(|(name, policy_type, udp, underlying, tailscale)| {
+                let engine_scope = engine_scope.clone();
+                let directories = directories.clone();
+                async move {
+                    let tailscale = match tailscale {
+                        Some(config) => {
+                            let chained = underlying
+                                .as_deref()
+                                .is_some_and(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
+                            let scope = format!(
+                                "{engine_scope}:{name}:{}",
+                                underlying.as_deref().unwrap_or("DIRECT")
+                            );
+                            let status = crate::runtime::outbound::tailscale::runtime_status(
+                                &scope,
+                                &config,
+                                &directories,
+                                chained,
+                                POLICY_STATUS_TIMEOUT,
+                            )
+                            .await;
+                            Some(control_tailscale_status(status))
+                        }
+                        None => None,
+                    };
+                    crate::runtime::ControlPolicy {
+                        name,
+                        r#type: policy_type,
+                        udp,
+                        underlying_proxy: underlying,
+                        tailscale,
+                    }
+                }
+            })
+            .buffer_unordered(POLICY_STATUS_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        policies.sort_by(|left, right| {
+            left.name
+                .to_ascii_lowercase()
+                .cmp(&right.name.to_ascii_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        crate::runtime::ControlPolicies {
+            schema_version: crate::runtime::CONTROL_POLICIES_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            policies,
+        }
+    }
+
     pub async fn test_group(
         &self,
         group: &str,
@@ -1194,6 +1274,44 @@ impl ControlPlane {
         };
         self.events.publish("dns.flushed", &flushed);
         flushed
+    }
+}
+
+fn control_tailscale_status(
+    status: crate::runtime::outbound::tailscale::TailscaleRuntimeStatus,
+) -> crate::runtime::ControlTailscaleStatus {
+    crate::runtime::ControlTailscaleStatus {
+        state: status.state,
+        backend_state: status.backend_state,
+        control_host: status.control_host,
+        configured_hostname: status.configured_hostname,
+        hostname: status.hostname,
+        dns_name: status.dns_name,
+        addresses: status.addresses,
+        active_connections: status.active_connections,
+        transport: status.transport,
+        exit_node_selector: status.exit_node_selector,
+        selected_exit_node: status.selected_exit_node,
+        home_derp: status.home_derp,
+        magic_dns_suffix: status.magic_dns_suffix,
+        dns_servers: status.dns_servers,
+        health_issues: status.health_issues,
+        peers: status
+            .peers
+            .into_iter()
+            .map(|peer| crate::runtime::ControlTailscalePeerStatus {
+                name: peer.name,
+                addresses: peer.addresses,
+                online: peer.online,
+                active: peer.active,
+                path: peer.path,
+                endpoint: peer.endpoint,
+                relay: peer.relay,
+                last_handshake: peer.last_handshake,
+                exit_node_candidate: peer.exit_node_candidate,
+            })
+            .collect(),
+        error: status.error,
     }
 }
 
@@ -2353,6 +2471,7 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/health", get(control_health))
         .route("/ready", get(control_readiness))
         .route("/status", get(control_status))
+        .route("/policies", get(control_policies))
         .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/connections", get(control_connections))
         .route("/connections/{id}", delete(control_connection_kill))
@@ -2572,6 +2691,10 @@ async fn control_status(State(state): State<ControlApiState>) -> Response {
 
 async fn control_outbound(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.outbound())
+}
+
+async fn control_policies(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.list_policies().await)
 }
 
 async fn control_outbound_set(State(state): State<ControlApiState>, body: Bytes) -> Response {

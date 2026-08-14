@@ -249,6 +249,30 @@ fn unix_control_supports_auth_cli_permissions_and_tcp_coexistence() {
     );
     let groups: Value = serde_json::from_slice(&groups.stdout).unwrap();
     assert_eq!(groups["groups"][0]["name"], "PROXY");
+    let policies = spike_output(&[
+        "policy",
+        "list",
+        "--socket",
+        socket.to_str().unwrap(),
+        "--bearer",
+        "control-secret",
+        "--json",
+    ]);
+    assert!(
+        policies.status.success(),
+        "{}",
+        String::from_utf8_lossy(&policies.stderr)
+    );
+    let policies: Value = serde_json::from_slice(&policies.stdout).unwrap();
+    assert_eq!(policies["schema_version"], 1);
+    assert_eq!(policies["ok"], true);
+    assert!(
+        policies["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|policy| policy["name"] == "DIRECT" && policy["type"] == "direct")
+    );
     let route = spike_output(&[
         "rule",
         "match",

@@ -7,17 +7,18 @@ use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CapturePlanReport, CompatReport,
     ControlApiClient, ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections,
     ControlDnsFlush, ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
-    ControlGroups, ControlOutbound, ControlOutboundRequest, ControlReload, ControlReloadPreview,
-    ControlRouteExplainRequest, ControlRouteExplanation, ControlSocketConfig, ControlStatus,
-    DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME, DEFAULT_LINUX_ROUTE_PRIORITY,
-    DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS,
-    DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT,
-    DEFAULT_TPROXY_ROUTE_TABLE, DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-    DirectoryOverrides, DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig,
-    GatewayPlan, LinuxRouteConfig, LogFormat, OutboundMode, ProxyAuth, RunOptions,
-    RuntimeDirectories, RuntimeLimits, TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig,
-    TunIpv4Address, TunIpv6Address, current_effective_uid, doctor, effective_config,
-    load_profile_with_cache, run as runtime_run,
+    ControlGroups, ControlOutbound, ControlOutboundRequest, ControlPolicies, ControlReload,
+    ControlReloadPreview, ControlRouteExplainRequest, ControlRouteExplanation, ControlSocketConfig,
+    ControlStatus, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
+    DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
+    DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
+    DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides,
+    DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
+    LinuxRouteConfig, LogFormat, OutboundMode, ProxyAuth, RunOptions, RuntimeDirectories,
+    RuntimeLimits, TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig, TunIpv4Address,
+    TunIpv6Address, current_effective_uid, doctor, effective_config, load_profile_with_cache,
+    run as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -241,6 +242,11 @@ enum Commands {
     Group {
         #[command(subcommand)]
         command: GroupCmd,
+    },
+    /// Inspect configured policies and protocol runtime state
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCmd,
     },
     /// Inspect or change process-wide outbound routing mode
     Outbound {
@@ -821,6 +827,18 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PolicyCmd {
+    /// List policies and protocol-specific runtime diagnostics
+    List {
+        #[command(flatten)]
+        client: ControlClientArgs,
+        /// Print the stable policy inventory as JSON
         #[arg(long)]
         json: bool,
     },
@@ -1444,9 +1462,29 @@ fn run() -> Result<ExitCode> {
         }
         Commands::Connection { command } => run_connection_command(command, &directories),
         Commands::Group { command } => run_group_command(command, &directories),
+        Commands::Policy { command } => run_policy_command(command, &directories),
         Commands::Outbound { command } => run_outbound_command(command, &directories),
         Commands::Dns { command } => run_dns_command(command, &directories),
         Commands::Rule { command } => run_rule_command(command, &directories),
+    }
+}
+
+fn run_policy_command(command: PolicyCmd, directories: &RuntimeDirectories) -> Result<ExitCode> {
+    match command {
+        PolicyCmd::List { client, json } => match client
+            .into_client(&directories.runtime_dir)
+            .and_then(|client| client.policies())
+        {
+            Ok(policies) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&policies)?);
+                } else {
+                    print_control_policies(&policies);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(error) => Ok(report_control_error(error)),
+        },
     }
 }
 
@@ -2122,6 +2160,39 @@ fn print_control_groups(groups: &ControlGroups) {
             group.members.len(),
             display_members(&group.members)
         );
+    }
+}
+
+fn print_control_policies(policies: &ControlPolicies) {
+    println!("revision: {}", policies.revision);
+    println!("policies: {}", policies.policies.len());
+    for policy in &policies.policies {
+        if let Some(status) = &policy.tailscale {
+            println!(
+                "{}  type={}  udp={}  underlying={}  state={}  transport={}  active={}  peers={}{}",
+                policy.name,
+                policy.r#type,
+                policy.udp,
+                policy.underlying_proxy.as_deref().unwrap_or("DIRECT"),
+                status.state,
+                status.transport,
+                status.active_connections,
+                status.peers.len(),
+                status
+                    .error
+                    .as_deref()
+                    .map(|error| format!("  error={}", single_line(error)))
+                    .unwrap_or_default()
+            );
+        } else {
+            println!(
+                "{}  type={}  udp={}  underlying={}",
+                policy.name,
+                policy.r#type,
+                policy.udp,
+                policy.underlying_proxy.as_deref().unwrap_or("DIRECT")
+            );
+        }
     }
 }
 
