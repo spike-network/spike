@@ -294,10 +294,11 @@ async fn run_manager(
                     let resolver = Arc::clone(&snapshot.dns);
                     reapers.spawn(async move {
                         let _permit = permit;
-                        match crate::runtime::dns::answer_udp_query(
+                        match crate::runtime::dns::answer_udp_query_for_client(
                             &resolver,
                             &datagram.payload,
                             u16::MAX as usize,
+                            datagram.source.ip(),
                         ).await {
                             Ok(Some(response)) => {
                                 if let Err(error) = send_tproxy_udp_reply(

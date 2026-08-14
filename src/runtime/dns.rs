@@ -1750,7 +1750,17 @@ impl DnsResolver {
     }
 
     /// Resolve for DNS hijack answers: may return fake-IP unless always-real-ip.
+    #[cfg(test)]
     pub async fn resolve_for_client(&self, host: &str, qtype: u16) -> Vec<IpAddr> {
+        self.resolve_for_client_family(host, qtype, None).await
+    }
+
+    async fn resolve_for_client_family(
+        &self,
+        host: &str,
+        qtype: u16,
+        client_family: Option<FakeIpFamily>,
+    ) -> Vec<IpAddr> {
         let host_l = normalize_name(host);
         if self.must_real_ip(host, 0) || !self.cfg.fake_ip_enabled {
             let mut ips = self.resolve_inner(host, false).await;
@@ -1769,6 +1779,9 @@ impl DnsResolver {
                 return self.resolve_inner(&host_l, false).await;
             }
         };
+        if client_family.is_some_and(|client_family| client_family != family) {
+            return Vec::new();
+        }
         if !matches!(qtype, 1 | 28) {
             return self.resolve_inner(&host_l, false).await;
         }
@@ -4541,7 +4554,14 @@ async fn run_hijack_udp(
                 tasks.spawn(
                     async move {
                         let _permit = permit;
-                        match answer_udp_query(&resolver, &req, MAX_UDP_DNS_PAYLOAD).await {
+                        match answer_udp_query_for_client(
+                            &resolver,
+                            &req,
+                            MAX_UDP_DNS_PAYLOAD,
+                            peer.ip(),
+                        )
+                        .await
+                        {
                             Ok(Some(resp)) => {
                                 let _ = sock.send_to(&resp, peer).await;
                             }
@@ -4588,7 +4608,9 @@ async fn run_hijack_tcp(
                 tasks.spawn(
                     async move {
                         let _permit = permit;
-                        if let Err(error) = serve_hijack_tcp_stream(stream, &resolver).await {
+                        if let Err(error) =
+                            serve_hijack_tcp_stream_for_client(stream, &resolver, peer.ip()).await
+                        {
                             debug!(%error, "hijack DNS TCP connection failed");
                         }
                     }
@@ -4608,16 +4630,44 @@ fn try_hijack_permit(permits: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
     Arc::clone(permits).try_acquire_owned().ok()
 }
 
+#[cfg(test)]
 pub(crate) async fn serve_hijack_tcp_stream<S>(mut stream: S, resolver: &DnsResolver) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    serve_hijack_tcp_stream_inner(&mut stream, resolver, None).await
+}
+
+pub(crate) async fn serve_hijack_tcp_stream_for_client<S>(
+    mut stream: S,
+    resolver: &DnsResolver,
+    client_ip: IpAddr,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let family = match client_ip {
+        IpAddr::V4(_) => FakeIpFamily::Ipv4,
+        IpAddr::V6(_) => FakeIpFamily::Ipv6,
+    };
+    serve_hijack_tcp_stream_inner(&mut stream, resolver, Some(family)).await
+}
+
+async fn serve_hijack_tcp_stream_inner<S>(
+    stream: &mut S,
+    resolver: &DnsResolver,
+    client_family: Option<FakeIpFamily>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     loop {
-        let Some(request) = read_dns_tcp_frame(&mut stream).await? else {
+        let Some(request) = read_dns_tcp_frame(stream).await? else {
             stream.shutdown().await?;
             return Ok(());
         };
-        let Some(response) = answer_query(resolver, &request).await? else {
+        let Some(response) = answer_query_for_family(resolver, &request, client_family).await?
+        else {
             continue;
         };
         let length =
@@ -4657,12 +4707,35 @@ where
     Ok(Some(request))
 }
 
+#[cfg(test)]
 pub(crate) async fn answer_udp_query(
     resolver: &DnsResolver,
     request: &[u8],
     transport_limit: usize,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(response) = answer_query(resolver, request).await? else {
+    answer_udp_query_inner(resolver, request, transport_limit, None).await
+}
+
+pub(crate) async fn answer_udp_query_for_client(
+    resolver: &DnsResolver,
+    request: &[u8],
+    transport_limit: usize,
+    client_ip: IpAddr,
+) -> Result<Option<Vec<u8>>> {
+    let family = match client_ip {
+        IpAddr::V4(_) => FakeIpFamily::Ipv4,
+        IpAddr::V6(_) => FakeIpFamily::Ipv6,
+    };
+    answer_udp_query_inner(resolver, request, transport_limit, Some(family)).await
+}
+
+async fn answer_udp_query_inner(
+    resolver: &DnsResolver,
+    request: &[u8],
+    transport_limit: usize,
+    client_family: Option<FakeIpFamily>,
+) -> Result<Option<Vec<u8>>> {
+    let Some(response) = answer_query_for_family(resolver, request, client_family).await? else {
         return Ok(None);
     };
     let limit = dns_udp_payload_limit(request)?.min(transport_limit);
@@ -4672,7 +4745,16 @@ pub(crate) async fn answer_udp_query(
     truncate_dns_response(&response).map(Some)
 }
 
+#[cfg(test)]
 async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Option<Vec<u8>>> {
+    answer_query_for_family(resolver, req, None).await
+}
+
+async fn answer_query_for_family(
+    resolver: &DnsResolver,
+    req: &[u8],
+    client_family: Option<FakeIpFamily>,
+) -> Result<Option<Vec<u8>>> {
     if req.len() < 12 {
         bail!("short query");
     }
@@ -4725,7 +4807,7 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Option<Vec<u
         };
     }
     let ips = resolver
-        .resolve_for_client(&question.name, question.qtype)
+        .resolve_for_client_family(&question.name, question.qtype, client_family)
         .await;
 
     // Build response: copy question, add answers
@@ -8232,6 +8314,50 @@ mod tests {
         assert_eq!(ipv6, vec!["fd00:6152::2".parse::<IpAddr>().unwrap()]);
         assert_eq!(resolver.resolve_for_client("dual.example", 1).await, ipv4);
         assert_eq!(resolver.resolve_for_client("dual.example", 28).await, ipv6);
+    }
+
+    #[tokio::test]
+    async fn fake_ip_responder_limits_answers_to_client_transport_family() {
+        let resolver = DnsResolver::new(DnsConfig {
+            ipv6: true,
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        });
+
+        let a_query = build_query("family.example.test", 1).unwrap();
+        let a_over_ipv6 = answer_query_for_family(&resolver, &a_query, Some(FakeIpFamily::Ipv6))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(u16::from_be_bytes([a_over_ipv6[6], a_over_ipv6[7]]), 0);
+
+        let a_over_ipv4 = answer_query_for_family(&resolver, &a_query, Some(FakeIpFamily::Ipv4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(u16::from_be_bytes([a_over_ipv4[6], a_over_ipv4[7]]), 1);
+
+        let aaaa_query = build_query("family.example.test", 28).unwrap();
+        let aaaa_over_ipv4 =
+            answer_query_for_family(&resolver, &aaaa_query, Some(FakeIpFamily::Ipv4))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            u16::from_be_bytes([aaaa_over_ipv4[6], aaaa_over_ipv4[7]]),
+            0
+        );
+
+        let aaaa_over_ipv6 =
+            answer_query_for_family(&resolver, &aaaa_query, Some(FakeIpFamily::Ipv6))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            u16::from_be_bytes([aaaa_over_ipv6[6], aaaa_over_ipv6[7]]),
+            1
+        );
     }
 
     #[test]

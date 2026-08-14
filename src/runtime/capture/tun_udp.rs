@@ -242,10 +242,11 @@ async fn run_manager(
                     let sink = packet_sink.clone();
                     reapers.spawn(async move {
                         let _permit = permit;
-                        match crate::runtime::dns::answer_udp_query(
+                        match crate::runtime::dns::answer_udp_query_for_client(
                             &resolver,
                             &datagram.payload,
                             sink.max_udp_payload(),
+                            datagram.flow.source.ip(),
                         ).await {
                             Ok(Some(response)) => {
                                 if let Err(error) = sink.send_udp_reply(datagram.flow, &response).await {

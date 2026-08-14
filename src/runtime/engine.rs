@@ -1585,7 +1585,11 @@ where
         "transparent DNS TCP flow"
     );
     let result = connection
-        .run(crate::runtime::dns::serve_hijack_tcp_stream(client, &dns))
+        .run(crate::runtime::dns::serve_hijack_tcp_stream_for_client(
+            client,
+            &dns,
+            source.ip(),
+        ))
         .await;
     let killed = connection.kill_requested();
     conn_log
