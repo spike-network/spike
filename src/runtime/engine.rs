@@ -254,6 +254,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         gateway_config.as_ref(),
         &listener_security,
         opts.mtproto_port,
+        opts.tproxy.is_some(),
         &runtime_metrics,
     )
     .await?;
@@ -482,7 +483,13 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.directories.clone(),
         stores,
         Arc::clone(&events),
-        TransparentControl::new(linux_routes, linux_tproxy, gateway_config, reload_config),
+        TransparentControl::new(
+            linux_routes,
+            linux_tproxy,
+            opts.tproxy.is_some(),
+            gateway_config,
+            reload_config,
+        ),
         Arc::clone(&readiness),
     ));
     events.publish(

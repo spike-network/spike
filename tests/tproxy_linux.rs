@@ -62,7 +62,7 @@ impl TempRoot {
                  mixed-port = 0\n\
                  ipv6 = true\n\
                  ipv6-vif = always\n\
-                 hijack-dns = {TARGET_ADDRESS}:{TARGET_DNS_PORT}, [{TARGET_ADDRESS_V6}]:{TARGET_DNS_PORT}\n\
+                 hijack-dns = *:53\n\
                  {excluded}\
                  [Host]\n\
                  gateway.example.test = 192.0.2.1, 2001:db8::1\n\

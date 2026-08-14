@@ -103,6 +103,7 @@ pub(crate) struct SelectionWarning {
 pub(crate) struct TransparentControl {
     routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
     tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
+    tproxy_active: bool,
     gateway_config: Option<GatewayRuntimeConfig>,
     reload_config: ReloadRuntimeConfig,
 }
@@ -225,12 +226,14 @@ impl TransparentControl {
     pub(crate) fn new(
         routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
         tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
+        tproxy_active: bool,
         gateway_config: Option<GatewayRuntimeConfig>,
         reload_config: ReloadRuntimeConfig,
     ) -> Self {
         Self {
             routes,
             tproxy,
+            tproxy_active,
             gateway_config,
             reload_config,
         }
@@ -613,6 +616,7 @@ impl ControlPlane {
                 require_complete_policy_paths: false,
                 activate_runtime_state: false,
                 activate_selection_state: false,
+                hijack_listener_reuse_address: self.transparent.tproxy_active,
                 remote_policy: Some(&current),
                 reuse_geoip: Some(&current.geoip),
                 runtime_metrics: &runtime_metrics,
@@ -897,6 +901,7 @@ impl ControlPlane {
                 require_complete_policy_paths: scheduled_provider_refresh,
                 activate_runtime_state: true,
                 activate_selection_state: false,
+                hijack_listener_reuse_address: self.transparent.tproxy_active,
                 remote_policy: Some(&current),
                 reuse_geoip: None,
                 runtime_metrics: &runtime_metrics,
@@ -1962,6 +1967,7 @@ pub(crate) async fn load_snapshot(
     gateway_config: Option<&GatewayRuntimeConfig>,
     listener_security: &ListenerSecurityConfig,
     mtproto_port: Option<u16>,
+    tproxy_active: bool,
     runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<Arc<RuntimeSnapshot>> {
     load_snapshot_at_revision(
@@ -1985,6 +1991,7 @@ pub(crate) async fn load_snapshot(
             require_complete_policy_paths: false,
             activate_runtime_state: true,
             activate_selection_state: true,
+            hijack_listener_reuse_address: tproxy_active,
             remote_policy: None,
             reuse_geoip: None,
             runtime_metrics,
@@ -2007,6 +2014,7 @@ struct SnapshotLoadOptions<'a> {
     require_complete_policy_paths: bool,
     activate_runtime_state: bool,
     activate_selection_state: bool,
+    hijack_listener_reuse_address: bool,
     remote_policy: Option<&'a RuntimeSnapshot>,
     reuse_geoip: Option<&'a Arc<GeoDb>>,
     runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
@@ -2203,7 +2211,10 @@ async fn load_snapshot_at_revision(
     }
     // hijack-dns UDP/TCP listeners (may require CAP_NET_BIND_SERVICE for :53)
     let hijack = if options.activate_runtime_state {
-        crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns))
+        crate::runtime::dns::spawn_hijack_servers(
+            Arc::clone(&dns),
+            options.hijack_listener_reuse_address,
+        )
     } else {
         HijackServers::empty()
     };

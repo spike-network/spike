@@ -34,6 +34,7 @@ use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -4497,13 +4498,13 @@ impl Drop for HijackServers {
 }
 
 /// Spawn paired UDP/TCP DNS listeners for `hijack-dns`.
-pub fn spawn_hijack_servers(resolver: Arc<DnsResolver>) -> HijackServers {
+pub fn spawn_hijack_servers(resolver: Arc<DnsResolver>, reuse_udp_address: bool) -> HijackServers {
     let mut aborts = Vec::new();
     for bind in &resolver.cfg.hijack_binds {
         let bind = *bind;
         let resolver = Arc::clone(&resolver);
         let handle = tokio::spawn(async move {
-            if let Err(e) = run_hijack_pair(bind, resolver).await {
+            if let Err(e) = run_hijack_pair(bind, resolver, reuse_udp_address).await {
                 warn!(%bind, error = %e, "dns hijack listener exited");
             }
         });
@@ -4532,10 +4533,12 @@ fn domain_servers_for<'a>(
     None
 }
 
-async fn run_hijack_pair(bind: SocketAddr, resolver: Arc<DnsResolver>) -> Result<()> {
-    let udp = UdpSocket::bind(bind)
-        .await
-        .with_context(|| format!("bind UDP hijack-dns {bind}"))?;
+async fn run_hijack_pair(
+    bind: SocketAddr,
+    resolver: Arc<DnsResolver>,
+    reuse_udp_address: bool,
+) -> Result<()> {
+    let udp = bind_hijack_udp(bind, reuse_udp_address)?;
     let local = udp.local_addr()?;
     let tcp = TcpListener::bind(local)
         .await
@@ -4547,6 +4550,41 @@ async fn run_hijack_pair(bind: SocketAddr, resolver: Arc<DnsResolver>) -> Result
         run_hijack_tcp(tcp, resolver, permits),
     )?;
     Ok(())
+}
+
+fn bind_hijack_udp(bind: SocketAddr, reuse_address: bool) -> Result<UdpSocket> {
+    if !reuse_address {
+        let socket = std::net::UdpSocket::bind(bind)
+            .with_context(|| format!("bind UDP hijack-dns {bind}"))?;
+        socket
+            .set_nonblocking(true)
+            .context("set hijack-dns UDP socket nonblocking")?;
+        return UdpSocket::from_std(socket).context("register hijack-dns UDP socket with Tokio");
+    }
+
+    let domain = if bind.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .with_context(|| format!("create reusable UDP hijack-dns socket for {bind}"))?;
+    socket
+        .set_reuse_address(true)
+        .context("set SO_REUSEADDR on UDP hijack-dns socket")?;
+    if bind.is_ipv6() {
+        socket
+            .set_only_v6(true)
+            .context("set IPV6_V6ONLY on UDP hijack-dns socket")?;
+    }
+    socket
+        .set_nonblocking(true)
+        .context("set hijack-dns UDP socket nonblocking")?;
+    socket
+        .bind(&bind.into())
+        .with_context(|| format!("bind reusable UDP hijack-dns {bind}"))?;
+    let socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(socket).context("register reusable hijack-dns UDP socket with Tokio")
 }
 
 async fn run_hijack_udp(
