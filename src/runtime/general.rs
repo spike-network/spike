@@ -782,6 +782,8 @@ impl GeneralSettings {
                 | "use-default-policy-if-wifi-not-primary"
                 | "wifi-assist"
                 | "all-networks"
+                | "all-hybrid"
+                | "allow-hotspot-access"
                 | "compatibility-mode"
                 | "auto-suspend"
                 | "include-all-networks"
@@ -789,6 +791,8 @@ impl GeneralSettings {
                 | "include-apns"
                 | "include-cellular-services"
                 | "hide-vpn-icon"
+                | "set-system-socks-proxy"
+                | "subnet-exp-wifi-always-match"
                 | "debug-cpu-usage"
                 | "debug-memory-usage"
                 | "ipv6-vif" => {
@@ -1178,6 +1182,27 @@ mod tests {
                 .iter()
                 .any(|key| key == "dns-failed-server")
         );
+    }
+
+    #[test]
+    fn current_platform_settings_are_recorded_as_noops() {
+        let profile = parse_str(
+            "[General]\nallow-hotspot-access=true\nall-hybrid=true\nset-system-socks-proxy=false\nsubnet-exp-wifi-always-match=true\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let settings = GeneralSettings::from_profile(&profile);
+        for key in [
+            "allow-hotspot-access",
+            "all-hybrid",
+            "set-system-socks-proxy",
+            "subnet-exp-wifi-always-match",
+        ] {
+            assert!(
+                settings.platform_noop_keys.iter().any(|item| item == key),
+                "missing no-op marker for {key}"
+            );
+        }
     }
 
     #[test]

@@ -259,6 +259,11 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
         platform: GeneralPlatform::Ios,
     },
     GeneralKeySpec {
+        name: "allow-hotspot-access",
+        kind: GeneralValueKind::Bool,
+        platform: GeneralPlatform::Ios,
+    },
+    GeneralKeySpec {
         name: "wifi-access-http-port",
         kind: GeneralValueKind::Integer,
         platform: GeneralPlatform::Ios,
@@ -280,6 +285,11 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
     },
     GeneralKeySpec {
         name: "all-networks",
+        kind: GeneralValueKind::Bool,
+        platform: GeneralPlatform::Ios,
+    },
+    GeneralKeySpec {
+        name: "all-hybrid",
         kind: GeneralValueKind::Bool,
         platform: GeneralPlatform::Ios,
     },
@@ -316,6 +326,16 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
     },
     GeneralKeySpec {
         name: "read-etc-hosts",
+        kind: GeneralValueKind::Bool,
+        platform: GeneralPlatform::Mac,
+    },
+    GeneralKeySpec {
+        name: "set-system-socks-proxy",
+        kind: GeneralValueKind::Bool,
+        platform: GeneralPlatform::Mac,
+    },
+    GeneralKeySpec {
+        name: "subnet-exp-wifi-always-match",
         kind: GeneralValueKind::Bool,
         platform: GeneralPlatform::Mac,
     },
@@ -594,6 +614,17 @@ mod tests {
         assert!(is_known_general_key("doh-follow-outbound-mode"));
         assert!(is_known_general_key("doh-skip-cert-verification"));
         assert!(is_known_general_key("block-quic"));
+        for key in [
+            "allow-hotspot-access",
+            "all-hybrid",
+            "set-system-socks-proxy",
+            "subnet-exp-wifi-always-match",
+        ] {
+            assert!(
+                is_known_general_key(key),
+                "missing current platform key {key}"
+            );
+        }
         assert!(!is_known_general_key("not-a-real-key-xyz"));
     }
 

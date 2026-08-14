@@ -173,11 +173,13 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("proxy-restricted-to-lan", CapabilityStatus::Active),
     registered("gateway-restricted-to-lan", CapabilityStatus::Active),
     registered("allow-wifi-access", CapabilityStatus::Active),
+    registered("allow-hotspot-access", CapabilityStatus::ParseOnly),
     registered("wifi-access-http-port", CapabilityStatus::Active),
     registered("wifi-access-socks5-port", CapabilityStatus::Active),
     registered("wifi-access-http-auth", CapabilityStatus::Active),
     registered("wifi-assist", CapabilityStatus::ParseOnly),
     registered("all-networks", CapabilityStatus::ParseOnly),
+    registered("all-hybrid", CapabilityStatus::ParseOnly),
     registered("compatibility-mode", CapabilityStatus::ParseOnly),
     registered("auto-suspend", CapabilityStatus::ParseOnly),
     registered(
@@ -191,6 +193,8 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("proxy-settings-interface", CapabilityStatus::ParseOnly),
     registered("network-framework", CapabilityStatus::ParseOnly),
     registered("read-etc-hosts", CapabilityStatus::Active),
+    registered("set-system-socks-proxy", CapabilityStatus::ParseOnly),
+    registered("subnet-exp-wifi-always-match", CapabilityStatus::ParseOnly),
     registered("http-listen", CapabilityStatus::Active),
     registered("socks5-listen", CapabilityStatus::Active),
     registered("port", CapabilityStatus::Active),
@@ -1100,6 +1104,8 @@ fn general_key_classification(name: &str) -> Classification {
         | "use-default-policy-if-wifi-not-primary"
         | "wifi-assist"
         | "all-networks"
+        | "all-hybrid"
+        | "allow-hotspot-access"
         | "compatibility-mode"
         | "auto-suspend"
         | "include-all-networks"
@@ -1107,6 +1113,8 @@ fn general_key_classification(name: &str) -> Classification {
         | "include-apns"
         | "include-cellular-services"
         | "hide-vpn-icon"
+        | "set-system-socks-proxy"
+        | "subnet-exp-wifi-always-match"
         | "debug-cpu-usage"
         | "debug-memory-usage" => classified(
             CapabilityStatus::ParseOnly,
@@ -2901,6 +2909,30 @@ enabled = true
             "future-rule-option",
             CapabilityStatus::Unsupported,
         );
+    }
+
+    #[test]
+    fn current_platform_settings_are_reported_parse_only() {
+        let profile = parse_str(
+            "[General]\nallow-hotspot-access=true\nall-hybrid=true\nset-system-socks-proxy=false\nsubnet-exp-wifi-always-match=true\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        for key in [
+            "allow-hotspot-access",
+            "all-hybrid",
+            "set-system-socks-proxy",
+            "subnet-exp-wifi-always-match",
+        ] {
+            assert_finding_status(
+                &findings,
+                CapabilityCategory::GeneralKey,
+                key,
+                CapabilityStatus::ParseOnly,
+            );
+        }
     }
 
     #[test]
