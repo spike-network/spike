@@ -570,7 +570,7 @@ impl ControlPlane {
     }
 
     pub async fn reload(&self) -> Result<crate::runtime::ControlReload> {
-        match self.reload_snapshot(false, false).await {
+        match self.reload_snapshot(false, false, false).await {
             Ok(reload) => {
                 self.provider_refresh_notify.notify_one();
                 self.events.publish("runtime.reloaded", &reload);
@@ -702,6 +702,14 @@ impl ControlPlane {
             completed_at_unix_ms: None,
             revision: None,
             error: None,
+            provider_results: inventory
+                .iter()
+                .map(|provider| crate::runtime::ControlProviderRefreshItem {
+                    provider_id: provider.id.clone(),
+                    status: crate::runtime::ControlProviderRefreshItemStatus::Pending,
+                    error: None,
+                })
+                .collect(),
         };
         {
             let mut tasks = self
@@ -727,7 +735,7 @@ impl ControlPlane {
             let result = plane
                 .force_refresh_providers_request(provider_id.as_deref())
                 .await;
-            plane.finish_provider_refresh_task(id, result);
+            plane.finish_provider_refresh_task(id, result, &inventory);
         });
         Ok(task)
     }
@@ -750,6 +758,7 @@ impl ControlPlane {
             crate::runtime::ControlProviderRefreshResult,
             ProviderRefreshRequestError,
         >,
+        before: &[ExternalProvider],
     ) {
         let mut tasks = self
             .provider_refresh_tasks
@@ -759,6 +768,15 @@ impl ControlPlane {
             return;
         };
         task.completed_at_unix_ms = Some(unix_time_millis());
+        let error = result.as_ref().err().map(bounded_provider_refresh_error);
+        let after = self.list_providers().providers;
+        task.provider_results = provider_refresh_results(
+            before,
+            &after,
+            task.provider_id.as_deref(),
+            result.is_ok(),
+            error.as_deref(),
+        );
         match result {
             Ok(refreshed) => {
                 task.status = crate::runtime::ControlProviderRefreshTaskStatus::Succeeded;
@@ -820,9 +838,10 @@ impl ControlPlane {
                 self.prefetch_external_provider(provider)
                     .await
                     .map_err(ProviderRefreshRequestError::Failed)?;
-                // Prefetch already force-fetched the target; reload without
-                // force so other still-fresh caches are not re-pulled.
-                self.refresh_providers(false)
+                // Prefetch already force-fetched the target. Rebuild strictly
+                // from caches so an unrelated stale provider is not pulled as
+                // a side effect of this single-source operation.
+                self.activate_provider_caches()
                     .await
                     .map_err(ProviderRefreshRequestError::Failed)
             } else {
@@ -959,8 +978,9 @@ impl ControlPlane {
         .await
         .with_context(|| {
             format!(
-                "force-fetch {} provider {}",
+                "force-fetch {} provider {} from {}",
                 provider.type_name,
+                provider.id,
                 crate::runtime::provider::remote_cache::redact_remote_url(&provider.source)
             )
         })?;
@@ -971,13 +991,18 @@ impl ControlPlane {
         &self,
         force_refresh: bool,
     ) -> Result<crate::runtime::ControlReload> {
-        self.reload_snapshot(true, force_refresh).await
+        self.reload_snapshot(true, force_refresh, false).await
+    }
+
+    async fn activate_provider_caches(&self) -> Result<crate::runtime::ControlReload> {
+        self.reload_snapshot(true, false, true).await
     }
 
     async fn reload_snapshot(
         &self,
         scheduled_provider_refresh: bool,
         force_provider_refresh: bool,
+        provider_cache_only: bool,
     ) -> Result<crate::runtime::ControlReload> {
         let _reload_guard = self.reload_lock.lock().await;
         let current = self.state.load_full();
@@ -1001,10 +1026,10 @@ impl ControlPlane {
                     &self.transparent.reload_config.candidate_listener_security,
                 ),
                 mtproto_port: self.transparent.reload_config.effective.mtproto_port,
-                allow_stale_on_error: !scheduled_provider_refresh,
+                allow_stale_on_error: provider_cache_only || !scheduled_provider_refresh,
                 force_provider_refresh,
-                policy_path_cache_only: !scheduled_provider_refresh,
-                remote_cache_only: false,
+                policy_path_cache_only: provider_cache_only || !scheduled_provider_refresh,
+                remote_cache_only: provider_cache_only,
                 remote_cache_writes: true,
                 require_complete_policy_paths: scheduled_provider_refresh,
                 activate_runtime_state: true,
@@ -1854,6 +1879,59 @@ fn bounded_provider_refresh_error(error: &ProviderRefreshRequestError) -> String
         other => other.to_string(),
     };
     detail.chars().take(512).collect()
+}
+
+fn provider_refresh_results(
+    before: &[ExternalProvider],
+    after: &[crate::runtime::ControlProvider],
+    selected_id: Option<&str>,
+    task_succeeded: bool,
+    task_error: Option<&str>,
+) -> Vec<crate::runtime::ControlProviderRefreshItem> {
+    before
+        .iter()
+        .map(|provider| {
+            let refreshed = task_succeeded
+                && selected_id.is_none_or(|selected| selected == provider.id)
+                || !task_succeeded
+                    && after
+                        .iter()
+                        .find(|candidate| candidate.id == provider.id)
+                        .is_some_and(|candidate| {
+                            candidate.last_updated_unix.is_some()
+                                && candidate.last_updated_unix != provider.last_updated_unix
+                        });
+            let failed = !task_succeeded
+                && task_error.is_some_and(|error| provider_error_mentions(provider, error));
+            let status = if failed {
+                crate::runtime::ControlProviderRefreshItemStatus::Failed
+            } else if refreshed {
+                crate::runtime::ControlProviderRefreshItemStatus::Succeeded
+            } else {
+                crate::runtime::ControlProviderRefreshItemStatus::Skipped
+            };
+            crate::runtime::ControlProviderRefreshItem {
+                provider_id: provider.id.clone(),
+                status,
+                error: failed.then(|| task_error.unwrap_or_default().to_string()),
+            }
+        })
+        .collect()
+}
+
+fn provider_error_mentions(provider: &ExternalProvider, error: &str) -> bool {
+    if error.contains(&format!("provider {}", provider.id)) {
+        return true;
+    }
+    let source = if crate::runtime::provider::remote_cache::looks_like_url(&provider.source) {
+        crate::runtime::provider::remote_cache::redact_remote_url(&provider.source)
+    } else {
+        provider.source.clone()
+    };
+    match provider.group.as_deref() {
+        Some(group) => error.contains(group) && error.contains(&source),
+        None => error.to_ascii_lowercase().contains("ruleset") && error.contains(&source),
+    }
 }
 
 fn control_provider_from_external(
@@ -3773,6 +3851,116 @@ mod tests {
         )
         .unwrap();
         PolicyTable::from_profile(&profile).unwrap()
+    }
+
+    fn external_provider(
+        id: &str,
+        type_name: &str,
+        source: &str,
+        group: Option<&str>,
+        updated: u64,
+    ) -> ExternalProvider {
+        ExternalProvider {
+            id: id.into(),
+            type_name: type_name.into(),
+            source: source.into(),
+            source_kind: "remote".into(),
+            group: group.map(str::to_string),
+            status: "ready".into(),
+            last_updated_unix: Some(updated),
+            update_interval_seconds: 3600,
+        }
+    }
+
+    fn control_provider(
+        provider: &ExternalProvider,
+        updated: u64,
+    ) -> crate::runtime::ControlProvider {
+        crate::runtime::ControlProvider {
+            id: provider.id.clone(),
+            type_name: provider.type_name.clone(),
+            source: provider.source.clone(),
+            source_kind: provider.source_kind.clone(),
+            group: provider.group.clone(),
+            status: "ready".into(),
+            last_updated_unix: Some(updated),
+            update_interval_seconds: provider.update_interval_seconds,
+        }
+    }
+
+    #[test]
+    fn provider_refresh_results_do_not_spread_aggregate_failure() {
+        use crate::runtime::ControlProviderRefreshItemStatus::{Failed, Skipped, Succeeded};
+
+        let updated = external_provider(
+            "policy-group-updated",
+            "policy-group",
+            "https://updated.example.test/list",
+            Some("Updated"),
+            10,
+        );
+        let failed = external_provider(
+            "policy-group-failed",
+            "policy-group",
+            "https://failed.example.test/list",
+            Some("Failed"),
+            10,
+        );
+        let skipped = external_provider(
+            "ruleset-skipped",
+            "ruleset",
+            "https://rules.example.test/list",
+            None,
+            10,
+        );
+        let before = vec![updated.clone(), failed.clone(), skipped.clone()];
+        let after = vec![
+            control_provider(&updated, 11),
+            control_provider(&failed, 10),
+            control_provider(&skipped, 10),
+        ];
+        let failed_source =
+            crate::runtime::provider::remote_cache::redact_remote_url(&failed.source);
+        let error =
+            format!("policy-path loading failed: Failed: {failed_source}: connection error");
+
+        let results = provider_refresh_results(&before, &after, None, false, Some(&error));
+        assert_eq!(results[0].status, Succeeded);
+        assert_eq!(results[0].error, None);
+        assert_eq!(results[1].status, Failed);
+        assert_eq!(results[1].error.as_deref(), Some(error.as_str()));
+        assert_eq!(results[2].status, Skipped);
+        assert_eq!(results[2].error, None);
+    }
+
+    #[test]
+    fn successful_single_refresh_marks_only_the_selected_source() {
+        use crate::runtime::ControlProviderRefreshItemStatus::{Skipped, Succeeded};
+
+        let selected = external_provider(
+            "policy-group-selected",
+            "policy-group",
+            "https://selected.example.test/list",
+            Some("Selected"),
+            10,
+        );
+        let unrelated = external_provider(
+            "ruleset-unrelated",
+            "ruleset",
+            "https://rules.example.test/list",
+            None,
+            10,
+        );
+        let before = vec![selected.clone(), unrelated.clone()];
+        let after = vec![
+            control_provider(&selected, 11),
+            control_provider(&unrelated, 10),
+        ];
+
+        let results =
+            provider_refresh_results(&before, &after, Some("policy-group-selected"), true, None);
+        assert_eq!(results[0].status, Succeeded);
+        assert_eq!(results[1].status, Skipped);
     }
 
     #[test]

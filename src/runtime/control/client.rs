@@ -25,7 +25,7 @@ pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
-pub const CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_OUTBOUND_SCHEMA_VERSION: u32 = 1;
@@ -356,6 +356,24 @@ pub enum ControlProviderRefreshTaskStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlProviderRefreshItemStatus {
+    Pending,
+    Succeeded,
+    Failed,
+    Skipped,
+}
+
+/// Outcome for one source participating in an operator refresh task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviderRefreshItem {
+    pub provider_id: String,
+    pub status: ControlProviderRefreshItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// One asynchronous operator-requested provider refresh.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlProviderRefreshTask {
@@ -371,6 +389,10 @@ pub struct ControlProviderRefreshTask {
     pub revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Per-source outcome. A failed aggregate task can still contain sources
+    /// that refreshed successfully before another source stopped activation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_results: Vec<ControlProviderRefreshItem>,
 }
 
 /// One external policy-path or remote ruleset source.
@@ -1691,6 +1713,20 @@ impl ControlApiClient {
 fn validate_provider_refresh_task(
     task: &ControlProviderRefreshTask,
 ) -> Result<(), ControlClientError> {
+    let valid_provider_results = task.provider_results.iter().all(|result| {
+        !result.provider_id.is_empty()
+            && match result.status {
+                ControlProviderRefreshItemStatus::Pending => {
+                    task.status == ControlProviderRefreshTaskStatus::Running
+                        && result.error.is_none()
+                }
+                ControlProviderRefreshItemStatus::Succeeded
+                | ControlProviderRefreshItemStatus::Skipped => result.error.is_none(),
+                ControlProviderRefreshItemStatus::Failed => {
+                    result.error.as_ref().is_some_and(|error| !error.is_empty())
+                }
+            }
+    });
     let valid_status = match task.status {
         ControlProviderRefreshTaskStatus::Running => {
             task.completed_at_unix_ms.is_none() && task.revision.is_none() && task.error.is_none()
@@ -1707,6 +1743,7 @@ fn validate_provider_refresh_task(
     if task.schema_version != CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION
         || task.id == 0
         || task.started_at_unix_ms == 0
+        || !valid_provider_results
         || !valid_status
     {
         return Err(ControlClientError::InvalidReload(

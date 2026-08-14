@@ -513,8 +513,16 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
     let started = runtime.start_refresh_task();
     assert_eq!(started.status(), reqwest::StatusCode::ACCEPTED);
     let started: Value = serde_json::from_str(&started.text().unwrap()).unwrap();
-    assert_eq!(started["schema_version"], 1);
+    assert_eq!(started["schema_version"], 2);
     assert_eq!(started["status"], "running");
+    assert_eq!(started["provider_results"].as_array().unwrap().len(), 2);
+    assert!(
+        started["provider_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|result| result["status"] == "pending")
+    );
     let task_id = started["id"].as_u64().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -529,7 +537,52 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
     };
     assert!(completed["completed_at_unix_ms"].as_u64().unwrap() > 0);
     assert!(completed["revision"].as_u64().unwrap() > initial_revision);
+    assert!(
+        completed["provider_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|result| result["status"] == "succeeded")
+    );
     assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
+
+    server.serve_invalid_policy();
+    let failed: Value = serde_json::from_str(
+        &runtime
+            .start_refresh_task()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap(),
+    )
+    .unwrap();
+    let failed_task_id = failed["id"].as_u64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let failed = loop {
+        let task = runtime.refresh_task(failed_task_id);
+        if task["status"] == "failed" {
+            break task;
+        }
+        assert_eq!(task["status"], "running", "{task}");
+        assert!(Instant::now() < deadline, "provider refresh task timed out");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let results = failed["provider_results"].as_array().unwrap();
+    assert!(results.iter().any(|result| {
+        result["provider_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("policy-group-"))
+            && result["status"] == "failed"
+            && result["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+    }));
+    assert!(results.iter().any(|result| {
+        result["provider_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("ruleset-"))
+            && result["status"] == "skipped"
+    }));
 }
 
 #[test]
