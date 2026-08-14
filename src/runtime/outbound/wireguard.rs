@@ -27,7 +27,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use ts_netstack_smoltcp::netcore::smoltcp::phy::Medium;
 use ts_netstack_smoltcp::netcore::{Channel, HasChannel, NetstackControl};
@@ -47,6 +47,8 @@ const ENDPOINT_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const EPHEMERAL_PORT_START: u16 = 49_152;
 const EPHEMERAL_PORT_COUNT: u16 = 16_384;
 const MAX_SOCKET_BIND_ATTEMPTS: usize = 32;
+const INITIALIZATION_ALLOWANCE: Duration = Duration::from_secs(10);
+const DRIVER_COMMAND_QUEUE: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct AllowedIp {
@@ -179,6 +181,10 @@ impl fmt::Debug for WireGuardConfig {
 impl WireGuardConfig {
     pub(crate) fn peers(&self) -> &[WireGuardPeerConfig] {
         &self.peers
+    }
+
+    pub(crate) fn uses_native_probe(&self) -> bool {
+        self.dns_servers.is_empty()
     }
 
     fn local_ip_for(&self, remote: IpAddr) -> Option<IpAddr> {
@@ -744,6 +750,18 @@ enum PeerEvent {
     Error { peer: usize, reason: String },
 }
 
+enum DriverCommand {
+    Probe {
+        started: Instant,
+        response: oneshot::Sender<std::result::Result<u64, String>>,
+    },
+}
+
+struct PendingProbe {
+    started: Instant,
+    response: oneshot::Sender<std::result::Result<u64, String>>,
+}
+
 async fn run_direct_peer(
     peer: usize,
     config: WireGuardPeerConfig,
@@ -957,20 +975,76 @@ async fn send_peer_packet(
         .map_err(|_| anyhow::anyhow!("WireGuard peer transport {peer} stopped"))
 }
 
+#[allow(clippy::too_many_arguments)] // driver inputs are independently owned runtime channels
 async fn run_wireguard_driver(
     config: Arc<WireGuardConfig>,
     mut pipe: WakingPipe,
     mut peers: Vec<TunnelPeer>,
     peer_transports: Vec<mpsc::Sender<Vec<u8>>>,
     mut peer_events: mpsc::Receiver<PeerEvent>,
+    mut commands: mpsc::Receiver<DriverCommand>,
     healthy: Arc<AtomicBool>,
     ecn: EcnMode,
 ) {
     let mut timer = tokio::time::interval(TIMER_INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pending_probes: Vec<PendingProbe> = Vec::new();
     let result = async {
         loop {
             tokio::select! {
+                command = commands.recv() => {
+                    let Some(command) = command else {
+                        return Ok(());
+                    };
+                    match command {
+                        DriverCommand::Probe { started, response } => {
+                            let mut sent = 0usize;
+                            let mut failures = Vec::new();
+                            for peer in 0..peers.len() {
+                                let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
+                                match own_tunn_result(
+                                    peers[peer]
+                                        .tunnel
+                                        .format_handshake_initiation(&mut output, true),
+                                ) {
+                                    OwnedTunnResult::Network(packet) => {
+                                        match send_peer_packet(
+                                            peer,
+                                            packet,
+                                            &peers,
+                                            &peer_transports,
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => sent += 1,
+                                            Err(error) => failures.push(format!(
+                                                "peer {peer}: {error:#}"
+                                            )),
+                                        }
+                                    }
+                                    OwnedTunnResult::Done => failures.push(format!(
+                                        "peer {peer}: handshake initiation produced no packet"
+                                    )),
+                                    OwnedTunnResult::Error(error) => failures.push(format!(
+                                        "peer {peer}: {error}"
+                                    )),
+                                    OwnedTunnResult::Tunnel(_, _) => failures.push(format!(
+                                        "peer {peer}: handshake initiation returned tunnel data"
+                                    )),
+                                }
+                            }
+                            if sent == 0 {
+                                let _ = response.send(Err(format!(
+                                    "WireGuard could not start a peer handshake: {}",
+                                    failures.join("; ")
+                                )));
+                            } else {
+                                pending_probes.retain(|probe| !probe.response.is_closed());
+                                pending_probes.push(PendingProbe { started, response });
+                            }
+                        }
+                    }
+                }
                 packet = pipe.rx.recv_async() => {
                     let Some(packet) = packet else {
                         return Ok(());
@@ -1005,10 +1079,12 @@ async fn run_wireguard_driver(
                             bail!("WireGuard peer {peer} transport failed: {reason}");
                         }
                         PeerEvent::Packet { peer, mut packet } => {
+                            let is_handshake_response = packet.first() == Some(&2);
                             if peers[peer].config.client_id.is_some() && packet.len() >= 4 {
                                 packet[1..4].fill(0);
                             }
                             let mut input = packet.as_slice();
+                            let mut accepted_handshake = false;
                             loop {
                                 let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
                                 let result = peers[peer]
@@ -1019,6 +1095,7 @@ async fn run_wireguard_driver(
                                     OwnedTunnResult::Done => break,
                                     OwnedTunnResult::Network(packet) => {
                                         send_peer_packet(peer, packet, &peers, &peer_transports).await?;
+                                        accepted_handshake |= is_handshake_response;
                                     }
                                     OwnedTunnResult::Tunnel(packet, source) => {
                                         if peers[peer].config.allows(source) {
@@ -1037,10 +1114,23 @@ async fn run_wireguard_driver(
                                     }
                                 }
                             }
+                            if accepted_handshake {
+                                for probe in pending_probes.drain(..) {
+                                    let latency_ms = probe
+                                        .started
+                                        .elapsed()
+                                        .as_millis()
+                                        .max(1)
+                                        .min(u128::from(u64::MAX))
+                                        as u64;
+                                    let _ = probe.response.send(Ok(latency_ms));
+                                }
+                            }
                         }
                     }
                 }
                 _ = timer.tick() => {
+                    pending_probes.retain(|probe| !probe.response.is_closed());
                     for peer in 0..peers.len() {
                         let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
                         let result = peers[peer].tunnel.update_timers(&mut output);
@@ -1071,6 +1161,7 @@ async fn run_wireguard_driver(
 pub(crate) struct WireGuardSession {
     config: Arc<WireGuardConfig>,
     command: Channel,
+    driver_commands: mpsc::Sender<DriverCommand>,
     healthy: Arc<AtomicBool>,
     next_port: AtomicU16,
     dns_cache: RwLock<HashMap<String, DnsCacheEntry>>,
@@ -1189,18 +1280,21 @@ impl WireGuardSession {
             })
             .collect();
         let healthy = Arc::new(AtomicBool::new(true));
+        let (driver_commands, driver_command_rx) = mpsc::channel(DRIVER_COMMAND_QUEUE);
         let driver_task = tokio::spawn(run_wireguard_driver(
             Arc::clone(&config),
             network_pipe,
             peers,
             peer_senders,
             peer_events,
+            driver_command_rx,
             Arc::clone(&healthy),
             ecn,
         ));
         Ok(Arc::new(Self {
             config,
             command,
+            driver_commands,
             healthy,
             next_port: AtomicU16::new(rand::random()),
             dns_cache: RwLock::new(HashMap::new()),
@@ -1309,6 +1403,22 @@ impl WireGuardSession {
 
     pub(crate) async fn open_udp(self: &Arc<Self>) -> Result<WireGuardUdp> {
         WireGuardUdp::new(Arc::clone(self)).await
+    }
+
+    async fn native_probe(&self, timeout: Duration) -> Result<u64> {
+        let (response, result) = oneshot::channel();
+        self.driver_commands
+            .send(DriverCommand::Probe {
+                started: Instant::now(),
+                response,
+            })
+            .await
+            .context("WireGuard session driver stopped before native probe")?;
+        tokio::time::timeout(timeout, result)
+            .await
+            .context("WireGuard native peer handshake timed out")?
+            .context("WireGuard session driver stopped during native probe")?
+            .map_err(anyhow::Error::msg)
     }
 }
 
@@ -1440,6 +1550,26 @@ where
     let session = WireGuardSession::start(config, transports, ecn).await?;
     store_session(key, Arc::clone(&session));
     Ok(session)
+}
+
+pub(crate) async fn native_probe_reused<F, Fut>(
+    scope: String,
+    config: Arc<WireGuardConfig>,
+    ecn: EcnMode,
+    make_transports: F,
+    probe_timeout: Duration,
+) -> Result<u64>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<Vec<PeerTransport>>> + Send,
+{
+    let budget = probe_timeout.saturating_add(INITIALIZATION_ALLOWANCE);
+    tokio::time::timeout(budget, async {
+        let session = session_reused(scope, config, ecn, make_transports).await?;
+        session.native_probe(probe_timeout).await
+    })
+    .await
+    .context("WireGuard native probe exceeded initialization and probe budget")?
 }
 
 pub(crate) fn clear_session_scopes(prefix: &str) {
@@ -1933,6 +2063,48 @@ mod tests {
         assert!(!debug.contains(&key(1)));
         assert!(!debug.contains(&key(2)));
         assert!(!debug.contains(&key(4)));
+        assert!(!config.uses_native_probe());
+    }
+
+    #[tokio::test]
+    async fn native_probe_completes_on_first_valid_peer_handshake() {
+        let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let endpoint = server_socket.local_addr().unwrap();
+        let client_private = x25519::StaticSecret::from([1_u8; 32]);
+        let client_public = x25519::PublicKey::from(&client_private);
+        let server_private = x25519::StaticSecret::from([2_u8; 32]);
+        let server_public = x25519::PublicKey::from(&server_private);
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {endpoint})",
+            base64::engine::general_purpose::STANDARD.encode(client_private.to_bytes()),
+            base64::engine::general_purpose::STANDARD.encode(server_public.as_bytes()),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+        assert!(config.uses_native_probe());
+
+        let server = tokio::spawn(async move {
+            let mut tunnel = Tunn::new(server_private, client_public, None, None, 77, None);
+            let mut received = vec![0_u8; 2048];
+            let (length, client) = server_socket.recv_from(&mut received).await.unwrap();
+            assert_eq!(received[0], 1, "expected a handshake initiation");
+            let mut output = vec![0_u8; 2048];
+            let response = tunnel.decapsulate(Some(client.ip()), &received[..length], &mut output);
+            let TunnResult::WriteToNetwork(response) = response else {
+                panic!("expected a handshake response");
+            };
+            server_socket.send_to(response, client).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let transports = prepare_direct_transports(&config, None).await.unwrap();
+        let session = WireGuardSession::start(config, transports, EcnMode::Off)
+            .await
+            .unwrap();
+        let latency = session.native_probe(Duration::from_secs(2)).await.unwrap();
+        assert!(latency >= 1);
+        server.await.unwrap();
     }
 
     #[test]

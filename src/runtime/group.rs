@@ -4859,7 +4859,7 @@ impl PolicyEngine {
         resolver: Option<Arc<DnsResolver>>,
     ) -> (Result<u64>, Option<GroupUdpProbeResult>) {
         let udp_config = self.table.find_leaf(member).cloned().and_then(|leaf| {
-            if uses_native_tailscale_probe(&leaf) {
+            if uses_native_tailscale_probe(&leaf) || uses_native_wireguard_probe(&leaf) {
                 return None;
             }
             leaf.test_udp
@@ -5010,7 +5010,12 @@ impl PolicyEngine {
 
         let test_url = probe_test_url(&leaf, &self.table.proxy_test_url);
         let to = probe_timeout(&leaf, self.table.test_timeout);
-        let result = if let Outbound::Tailscale(config) = &leaf.outbound
+        let result = if let Outbound::WireGuard(config) = &leaf.outbound
+            && uses_native_wireguard_probe(&leaf)
+        {
+            self.probe_wireguard_native(group, member, &leaf, config, to, resolver)
+                .await
+        } else if let Outbound::Tailscale(config) = &leaf.outbound
             && uses_native_tailscale_probe(&leaf)
         {
             self.probe_tailscale_native(group, member, &leaf, config, to, resolver)
@@ -5038,6 +5043,70 @@ impl PolicyEngine {
                 Err(e)
             }
         }
+    }
+
+    async fn probe_wireguard_native(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        policy: &str,
+        leaf: &LeafPolicy,
+        config: &Arc<crate::runtime::outbound::wireguard::WireGuardConfig>,
+        probe_timeout: Duration,
+        probe_resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<u64> {
+        let underlying = leaf
+            .underlying
+            .as_deref()
+            .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
+            .map(str::to_string);
+        let scope = format!(
+            "{:p}:{policy}:{}",
+            Arc::as_ptr(self),
+            underlying.as_deref().unwrap_or("DIRECT")
+        );
+        let config = Arc::clone(config);
+        let chain = vec![group.name.clone(), policy.to_string()];
+        crate::runtime::outbound::wireguard::native_probe_reused(
+            scope,
+            Arc::clone(&config),
+            leaf.physical_dial_options(self.dial_opts).ecn,
+            || async {
+                if let Some(underlying) = underlying.as_deref() {
+                    let mut transports = Vec::with_capacity(config.peers().len());
+                    for peer in config.peers() {
+                        let datagram = crate::runtime::udp_relay::open_policy_datagram(
+                            self,
+                            underlying,
+                            peer.endpoint_host(),
+                            chain.clone(),
+                            crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                            leaf.physical_dial_options(self.dial_opts),
+                            probe_resolver.clone(),
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "WireGuard underlying-proxy `{underlying}` to {}:{}",
+                                peer.endpoint_host(),
+                                peer.endpoint_port()
+                            )
+                        })?;
+                        transports.push(
+                            crate::runtime::outbound::wireguard::PeerTransport::Policy(datagram),
+                        );
+                    }
+                    Ok(transports)
+                } else {
+                    crate::runtime::outbound::wireguard::prepare_direct_transports(
+                        &config,
+                        probe_resolver,
+                    )
+                    .await
+                }
+            },
+            probe_timeout,
+        )
+        .await
     }
 
     async fn probe_tailscale_native(
@@ -6090,6 +6159,13 @@ fn uses_native_tailscale_probe(leaf: &LeafPolicy) -> bool {
     matches!(
         &leaf.outbound,
         Outbound::Tailscale(config) if leaf.test_url.is_none() && config.uses_native_probe()
+    )
+}
+
+fn uses_native_wireguard_probe(leaf: &LeafPolicy) -> bool {
+    matches!(
+        &leaf.outbound,
+        Outbound::WireGuard(config) if leaf.test_url.is_none() && config.uses_native_probe()
     )
 }
 
@@ -9217,6 +9293,38 @@ FINAL,Tailnet
             format!("{error:#}").contains("policy chain cycle: Tailnet -> Tailnet"),
             "unexpected error: {error:#}"
         );
+    }
+
+    #[test]
+    fn wireguard_native_probe_requires_peer_to_peer_defaults() {
+        let engine = engine_from_profile(
+            r#"
+[General]
+proxy-test-url = http://probe.example.test/
+[Proxy]
+Peer = wireguard, section-name=peer
+Gateway = wireguard, section-name=gateway
+Explicit = wireguard, section-name=peer, test-url=http://inside.example.test/
+[WireGuard peer]
+private-key = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+self-ip = 192.0.2.2
+peer = (public-key = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips = 192.0.2.0/24, endpoint = 203.0.113.2:51820)
+[WireGuard gateway]
+private-key = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+self-ip = 198.51.100.2
+dns-server = 198.51.100.1
+peer = (public-key = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips = 0.0.0.0/0, endpoint = 203.0.113.3:51820)
+"#,
+        );
+        assert!(uses_native_wireguard_probe(
+            engine.table().find_leaf("Peer").unwrap()
+        ));
+        assert!(!uses_native_wireguard_probe(
+            engine.table().find_leaf("Gateway").unwrap()
+        ));
+        assert!(!uses_native_wireguard_probe(
+            engine.table().find_leaf("Explicit").unwrap()
+        ));
     }
 
     #[tokio::test]

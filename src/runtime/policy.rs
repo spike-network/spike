@@ -1202,12 +1202,12 @@ fn leaf_from_proxy_body_with_keystore(
         .transpose()?
         .unwrap_or_default();
     let outbound = outbound_from_parsed(&p, keystore, profile)?;
-    if matches!(outbound, Outbound::Tailscale(_))
+    if matches!(outbound, Outbound::WireGuard(_) | Outbound::Tailscale(_))
         && test_url
             .as_deref()
             .is_some_and(|url| !url.starts_with("http://"))
     {
-        bail!("Tailscale test-url must use plain HTTP");
+        bail!("layer-3 policy test-url must use plain HTTP");
     }
     if interface.is_some() && matches!(outbound, Outbound::WireGuard(_) | Outbound::Tailscale(_)) {
         bail!(
@@ -2798,7 +2798,7 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_test_url_requires_plain_http() {
+    fn layer3_test_url_requires_plain_http() {
         for (url, accepted) in [
             ("http://probe.example.test/", true),
             ("https://probe.example.test/", false),
@@ -2806,6 +2806,26 @@ mod tests {
             let profile = parse_str(
                 &format!(
                     "[Proxy]\nTailnet = tailscale, section-name=mock-tailnet, test-url={url}\n[Tailscale mock-tailnet]\nauth-key=mock-secret\n"
+                ),
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                PolicyTable::from_profile(&profile).is_ok(),
+                accepted,
+                "{url}"
+            );
+
+            let profile = parse_str(
+                &format!(
+                    "[Proxy]\nTunnel = wireguard, section-name=mock-tunnel, test-url={url}\n\
+                     [WireGuard mock-tunnel]\n\
+                     private-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n\
+                     self-ip=192.0.2.2\n\
+                     peer=(public-key=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips=192.0.2.0/24, endpoint=203.0.113.2:51820)\n"
                 ),
                 &ParseOptions {
                     expand_includes: false,
