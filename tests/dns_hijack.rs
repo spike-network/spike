@@ -65,6 +65,12 @@ impl TempProfile {
         .unwrap();
         Self(path)
     }
+
+    fn replace_real_address(&self, address: Ipv4Addr) {
+        let profile = std::fs::read_to_string(&self.0).unwrap();
+        let profile = profile.replace("real.test = 192.0.2.7", &format!("real.test = {address}"));
+        std::fs::write(&self.0, profile).unwrap();
+    }
 }
 
 impl Drop for TempProfile {
@@ -115,6 +121,21 @@ impl RuntimeChild {
         let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
         assert_eq!(result, 0, "send SIGTERM");
         self.child.take().unwrap().wait_with_output().unwrap()
+    }
+
+    fn reload(&mut self) {
+        let child = self.child.as_ref().unwrap();
+        // SAFETY: the child PID belongs to this test and remains alive here.
+        let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+        assert_eq!(result, 0, "send SIGHUP");
+    }
+
+    fn assert_running(&mut self) {
+        let status = self.child.as_mut().unwrap().try_wait().unwrap();
+        assert!(
+            status.is_none(),
+            "Spike exited during DNS reload: {status:?}"
+        );
     }
 }
 
@@ -266,16 +287,22 @@ fn with_edns(mut query: Vec<u8>, payload_size: u16) -> Vec<u8> {
 }
 
 fn udp_exchange(address: SocketAddr, query: &[u8]) -> Vec<u8> {
+    try_udp_exchange(address, query, Duration::from_secs(5)).unwrap()
+}
+
+fn try_udp_exchange(
+    address: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+) -> std::io::Result<Vec<u8>> {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    socket.send_to(query, address).unwrap();
+    socket.set_read_timeout(Some(timeout))?;
+    socket.send_to(query, address)?;
     let mut response = vec![0u8; 4096];
-    let (read, peer) = socket.recv_from(&mut response).unwrap();
+    let (read, peer) = socket.recv_from(&mut response)?;
     assert_eq!(peer, address);
     response.truncate(read);
-    response
+    Ok(response)
 }
 
 fn tcp_exchange(address: SocketAddr, query: &[u8]) -> Vec<u8> {
@@ -317,7 +344,7 @@ fn udp_and_tcp_hijack_return_fake_real_and_large_answers() {
     let dns_port = reserve_dns_port();
     let dns_address = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_port));
     let profile = TempProfile::new(dns_port);
-    let runtime = RuntimeChild::start(&profile, dns_address);
+    let mut runtime = RuntimeChild::start(&profile, dns_address);
 
     let fake_query = query("fake.example.test");
     let fake_udp = udp_exchange(dns_address, &fake_query);
@@ -351,6 +378,30 @@ fn udp_and_tcp_hijack_return_fake_real_and_large_answers() {
     let tcp = tcp_exchange(dns_address, &large_query);
     assert!(tcp.len() > 512);
     assert_eq!(answer_count(&tcp), 80);
+
+    let reloaded_address = Ipv4Addr::new(192, 0, 2, 8);
+    profile.replace_real_address(reloaded_address);
+    runtime.reload();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = try_udp_exchange(dns_address, &real_query, Duration::from_millis(100))
+            && answer_count(&response) == 1
+            && first_ipv4_answer(&response) == reloaded_address
+        {
+            break;
+        }
+        runtime.assert_running();
+        assert!(
+            Instant::now() < deadline,
+            "DNS UDP listener did not activate the reloaded resolver"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        first_ipv4_answer(&tcp_exchange(dns_address, &real_query)),
+        reloaded_address,
+        "DNS TCP listener disappeared or retained the old resolver after reload"
+    );
 
     let output = runtime.terminate_and_wait();
     assert!(
