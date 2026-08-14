@@ -31,48 +31,42 @@ pub struct RemoteRuleset {
 // expansion attaches the policy and modifiers from the referencing RULE-SET.
 // Source: https://manual.nssurge.com/rule/ruleset.html
 const SYSTEM_RULESET: &[&str] = &[
-    "USER-AGENT,*com.apple.mobileme.fmip1",
-    "USER-AGENT,*WeatherFoundation*",
-    "USER-AGENT,%E5%9C%B0%E5%9B%BE*",
-    "USER-AGENT,%E8%AE%BE%E7%BD%AE*",
-    "USER-AGENT,com.apple.geod*",
-    "USER-AGENT,com.apple.Maps",
-    "USER-AGENT,FindMyFriends*",
-    "USER-AGENT,FindMyiPhone*",
-    "USER-AGENT,FMDClient*",
-    "USER-AGENT,FMFD*",
-    "USER-AGENT,fmflocatord*",
-    "USER-AGENT,geod*",
-    "USER-AGENT,locationd*",
-    "USER-AGENT,Maps*",
     "DOMAIN,api.smoot.apple.com",
     "DOMAIN,captive.apple.com",
+    "DOMAIN,xp.apple.com",
     "DOMAIN,configuration.apple.com",
     "DOMAIN,guzzoni.apple.com",
     "DOMAIN,smp-device-content.apple.com",
-    "DOMAIN,xp.apple.com",
-    "DOMAIN-SUFFIX,ess.apple.com",
-    "DOMAIN-SUFFIX,push-apple.com.akadns.net",
-    "DOMAIN-SUFFIX,push.apple.com",
     "DOMAIN,aod.itunes.apple.com",
     "DOMAIN,mesu.apple.com",
     "DOMAIN,api.smoot.apple.cn",
     "DOMAIN,gs-loc.apple.com",
     "DOMAIN,mvod.itunes.apple.com",
     "DOMAIN,streamingaudio.itunes.apple.com",
+    "DOMAIN-SUFFIX,ess.apple.com",
+    "DOMAIN-SUFFIX,push-apple.com.akadns.net",
+    "DOMAIN-SUFFIX,push.apple.com",
     "DOMAIN-SUFFIX,lcdn-locator.apple.com",
     "DOMAIN-SUFFIX,lcdn-registration.apple.com",
     "DOMAIN-SUFFIX,ls.apple.com",
     "PROCESS-NAME,trustd",
+    "PROCESS-NAME,netbiosd",
 ];
 
 const LAN_RULESET: &[&str] = &[
     "DOMAIN-SUFFIX,local",
-    "IP-CIDR,192.168.0.0/16",
+    "IP-CIDR,0.0.0.0/8",
     "IP-CIDR,10.0.0.0/8",
-    "IP-CIDR,172.16.0.0/12",
-    "IP-CIDR,127.0.0.0/8",
     "IP-CIDR,100.64.0.0/10",
+    "IP-CIDR,127.0.0.0/8",
+    "IP-CIDR,169.254.0.0/16",
+    "IP-CIDR,172.16.0.0/12",
+    "IP-CIDR,192.0.0.0/24",
+    "IP-CIDR,192.0.2.0/24",
+    "IP-CIDR,192.168.0.0/16",
+    "IP-CIDR,224.0.0.0/4",
+    "IP-CIDR6,::1/128",
+    "IP-CIDR6,fc00::/7",
     "IP-CIDR6,fe80::/10",
 ];
 
@@ -1147,6 +1141,13 @@ mod tests {
         assert!(report.rules.iter().any(|expanded| {
             expanded.rule.rtype == "PROCESS-NAME"
                 && expanded.rule.value.as_deref() == Some("trustd")
+        }));
+        assert!(report.rules.iter().any(|expanded| {
+            expanded.rule.rtype == "PROCESS-NAME"
+                && expanded.rule.value.as_deref() == Some("netbiosd")
+        }));
+        assert!(report.rules.iter().all(|expanded| {
+            expanded.origin != "builtin:SYSTEM" || expanded.rule.rtype != "USER-AGENT"
         }));
         assert_eq!(
             report

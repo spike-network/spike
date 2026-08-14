@@ -3288,11 +3288,18 @@ FINAL,DIRECT
 
         for host in [
             "printer.local",
+            "0.0.0.1",
             "192.168.1.10",
             "10.42.0.1",
             "172.31.255.254",
             "127.0.0.1",
             "100.127.0.1",
+            "169.254.20.10",
+            "192.0.0.42",
+            "192.0.2.42",
+            "224.0.0.251",
+            "::1",
+            "fc00::1",
             "fe80::1",
         ] {
             assert_eq!(
@@ -3577,19 +3584,29 @@ FINAL,DIRECT
             },
             RequestMeta {
                 host: "unrelated.example".into(),
-                port: 80,
-                user_agent: Some("WeatherFoundation/1.0".into()),
+                port: 443,
+                process_name: Some("trustd".into()),
                 ..Default::default()
             },
             RequestMeta {
                 host: "unrelated.example".into(),
-                port: 443,
-                process_name: Some("trustd".into()),
+                port: 445,
+                process_name: Some("netbiosd".into()),
                 ..Default::default()
             },
         ] {
             assert_eq!(r.match_policy(&meta), "SYSTEM_DIRECT");
         }
+
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "unrelated.example".into(),
+                port: 80,
+                user_agent: Some("WeatherFoundation/1.0".into()),
+                ..Default::default()
+            }),
+            "PROXY"
+        );
     }
 
     #[test]

@@ -800,7 +800,7 @@ fn scan_rule_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
                     } else if name.eq_ignore_ascii_case("SYSTEM") {
                         Some(classified(
                             CapabilityStatus::Partial,
-                            "built-in SYSTEM rules expand to the published domain, user-agent, and process rules; explicit inbounds lack process metadata",
+                            "built-in SYSTEM rules expand to the published domain and process rules; explicit inbounds lack process metadata",
                         ))
                     } else {
                         None
