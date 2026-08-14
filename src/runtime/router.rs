@@ -940,17 +940,19 @@ fn collect_scripts(profile: &Profile) -> HashMap<String, String> {
 
 // --- matching ---
 
-fn glob_match(pattern: &str, text: &str) -> bool {
-    // Simple * and ? glob, case-insensitive
+fn glob_match_with_case(pattern: &str, text: &str, ascii_case_insensitive: bool) -> bool {
+    // Simple * and ? glob.
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
-    fn rec(p: &[char], t: &[char]) -> bool {
+    fn rec(p: &[char], t: &[char], ascii_case_insensitive: bool) -> bool {
         let mut i = 0;
         let mut j = 0;
         let mut star = None;
         let mut match_i = 0;
         while j < t.len() {
-            if i < p.len() && (p[i] == '?' || p[i].eq_ignore_ascii_case(&t[j])) {
+            let equal = i < p.len()
+                && (p[i] == t[j] || (ascii_case_insensitive && p[i].eq_ignore_ascii_case(&t[j])));
+            if i < p.len() && (p[i] == '?' || equal) {
                 i += 1;
                 j += 1;
             } else if i < p.len() && p[i] == '*' {
@@ -970,7 +972,30 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         }
         i == p.len()
     }
-    rec(&pat, &txt)
+    rec(&pat, &txt, ascii_case_insensitive)
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    glob_match_with_case(pattern, text, true)
+}
+
+fn case_sensitive_glob_match(pattern: &str, text: &str) -> bool {
+    glob_match_with_case(pattern, text, false)
+}
+
+fn process_name_match(pattern: &str, meta: &RequestMeta) -> bool {
+    if pattern.starts_with('/') {
+        return meta.process_path.as_deref().is_some_and(|path| {
+            if pattern.ends_with('/') {
+                path.starts_with(pattern)
+            } else {
+                case_sensitive_glob_match(pattern, path)
+            }
+        });
+    }
+    meta.process_name
+        .as_deref()
+        .is_some_and(|name| case_sensitive_glob_match(pattern, name))
 }
 
 fn domain_match(host: &str, rule: &str) -> bool {
@@ -1246,26 +1271,21 @@ impl<'a> MatchCtx<'a> {
                 .meta
                 .user_agent
                 .as_ref()
-                .map(|ua| glob_match(pattern, ua))
+                .map(|ua| case_sensitive_glob_match(pattern, ua))
                 .unwrap_or(false),
             MatchCond::UrlRegex { re, extended } => self.url_regex_match(re, *extended),
-            MatchCond::ProcessName { pattern } => self
-                .meta
-                .process_name
-                .as_ref()
-                .map(|n| glob_match(pattern, n))
-                .unwrap_or(false),
+            MatchCond::ProcessName { pattern } => process_name_match(pattern, self.meta),
             MatchCond::ProcessPath { pattern } => self
                 .meta
                 .process_path
                 .as_ref()
-                .map(|n| glob_match(pattern, n))
+                .map(|n| case_sensitive_glob_match(pattern, n))
                 .unwrap_or(false),
             MatchCond::ProcessCgroup { pattern } => self
                 .meta
                 .process_cgroup
                 .as_ref()
-                .map(|cgroup| glob_match(pattern, cgroup))
+                .map(|cgroup| case_sensitive_glob_match(pattern, cgroup))
                 .unwrap_or(false),
             MatchCond::SrcIp { net } => {
                 self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false)
@@ -1320,26 +1340,21 @@ impl<'a> MatchCtx<'a> {
                 .meta
                 .user_agent
                 .as_ref()
-                .map(|ua| glob_match(pattern, ua))
+                .map(|ua| case_sensitive_glob_match(pattern, ua))
                 .unwrap_or(false),
             MatchRule::UrlRegex { re, extended, .. } => self.url_regex_match(re, *extended),
-            MatchRule::ProcessName { pattern, .. } => self
-                .meta
-                .process_name
-                .as_ref()
-                .map(|n| glob_match(pattern, n))
-                .unwrap_or(false),
+            MatchRule::ProcessName { pattern, .. } => process_name_match(pattern, self.meta),
             MatchRule::ProcessPath { pattern, .. } => self
                 .meta
                 .process_path
                 .as_ref()
-                .map(|n| glob_match(pattern, n))
+                .map(|n| case_sensitive_glob_match(pattern, n))
                 .unwrap_or(false),
             MatchRule::ProcessCgroup { pattern, .. } => self
                 .meta
                 .process_cgroup
                 .as_ref()
-                .map(|cgroup| glob_match(pattern, cgroup))
+                .map(|cgroup| case_sensitive_glob_match(pattern, cgroup))
                 .unwrap_or(false),
             MatchRule::SrcIp { net, .. } => {
                 self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false)
@@ -3701,6 +3716,15 @@ DOMAIN,only.example,REJECT
             }),
             "REJECT"
         );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "a.com".into(),
+                port: 80,
+                user_agent: Some("Mozilla chrome/120".into()),
+                ..Default::default()
+            }),
+            "DIRECT"
+        );
     }
 
     #[test]
@@ -3885,22 +3909,29 @@ FINAL,DIRECT
     }
 
     #[test]
-    fn process_name() {
-        let r = router("[Rule]\nPROCESS-NAME,curl,PROXY\nFINAL,DIRECT\n");
-        assert_eq!(
-            r.match_policy(&RequestMeta {
-                host: "x.com".into(),
-                port: 80,
-                process_name: Some("curl".into()),
-                ..Default::default()
-            }),
-            "PROXY"
+    fn process_name_supports_filename_path_and_bundle_modes() {
+        let meta = RequestMeta {
+            host: "x.com".into(),
+            port: 80,
+            process_name: Some("curl".into()),
+            process_path: Some("/usr/bin/curl".into()),
+            ..Default::default()
+        };
+        let r = router(
+            "[Rule]\nPROCESS-NAME,Curl*,WRONG_CASE\nPROCESS-NAME,/opt/*,WRONG_PATH\nPROCESS-NAME,/usr/bin/,PREFIX\nFINAL,DIRECT\n",
         );
+        assert_eq!(r.match_policy(&meta), "PREFIX");
+
+        let exact_path = router("[Rule]\nPROCESS-NAME,/usr/*/curl,PATH\nFINAL,DIRECT\n");
+        assert_eq!(exact_path.match_policy(&meta), "PATH");
+
+        let filename = router("[Rule]\nPROCESS-NAME,cu?l,NAME\nFINAL,DIRECT\n");
+        assert_eq!(filename.match_policy(&meta), "NAME");
     }
 
     #[test]
     fn process_cgroup_extension() {
-        let r = router("[Rule]\nPROCESS-CGROUP,/workloads/*.scope,PROXY\nFINAL,DIRECT\n");
+        let r = router("[Rule]\nPROCESS-CGROUP,/workloads/mock*.scope,PROXY\nFINAL,DIRECT\n");
         assert_eq!(
             r.match_policy(&RequestMeta {
                 host: "example.test".into(),
@@ -3909,6 +3940,15 @@ FINAL,DIRECT
                 ..Default::default()
             }),
             "PROXY"
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                process_cgroup: Some("/workloads/Mock.scope".into()),
+                ..Default::default()
+            }),
+            "DIRECT"
         );
         assert_eq!(
             r.match_policy(&RequestMeta {
