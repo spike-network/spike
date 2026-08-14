@@ -113,6 +113,9 @@ pub struct DnsConfig {
     /// The profile explicitly enabled a dedicated upstream, even if every
     /// configured endpoint was invalid and therefore could not be parsed.
     pub encrypted_configured: bool,
+    /// The system resolver participates only when `dns-server` is absent or
+    /// explicitly contains the `system` entry.
+    pub use_system_resolvers: bool,
     pub skip_cert_verify: bool,
     pub allow_svcb: bool,
     /// When true, encrypted DNS endpoint connections follow rules and policy selection.
@@ -142,6 +145,7 @@ impl Default for DnsConfig {
             failed_servers: Vec::new(),
             encrypted: Vec::new(),
             encrypted_configured: false,
+            use_system_resolvers: true,
             skip_cert_verify: false,
             allow_svcb: false,
             follow_outbound: false,
@@ -164,8 +168,8 @@ impl DnsConfig {
     pub fn from_general(profile: &Profile, general: &GeneralSettings) -> Self {
         let host = parse_host_section(profile);
         let hijack = parse_hijack_config(general.hijack_dns.as_deref());
-        let (servers, mut dedicated, tcp_configured) =
-            parse_dns_server_list(general.dns_server.as_deref());
+        let (servers, mut dedicated, tcp_configured, use_system_resolvers) =
+            parse_dns_server_list(general.dns_server.as_deref(), general.ipv6);
         let failed_servers = parse_dns_fallback_list(general.dns_failed_server.as_deref());
         let encrypted_configured = tcp_configured
             || general
@@ -188,6 +192,7 @@ impl DnsConfig {
             failed_servers,
             encrypted: dedicated,
             encrypted_configured,
+            use_system_resolvers,
             static_hosts: host.static_hosts,
             domain_servers: host.domain_servers,
             host_mappings: host.mappings,
@@ -238,16 +243,24 @@ fn encrypted_dns_is_explicitly_enabled(raw: &str) -> bool {
     !raw.is_empty() && !raw.eq_ignore_ascii_case("off")
 }
 
-fn parse_dns_server_list(raw: Option<&str>) -> (Vec<SocketAddr>, Vec<EncryptedUpstream>, bool) {
+fn parse_dns_server_list(
+    raw: Option<&str>,
+    ipv6: bool,
+) -> (Vec<SocketAddr>, Vec<EncryptedUpstream>, bool, bool) {
     let mut plain = Vec::new();
     let mut tcp = Vec::new();
     let mut tcp_configured = false;
+    let mut use_system_resolvers = raw.is_none();
     let Some(raw) = raw else {
-        return (plain, tcp, tcp_configured);
+        return (plain, tcp, tcp_configured, use_system_resolvers);
     };
     for part in raw.split(',') {
         let endpoint = part.trim();
-        if endpoint.is_empty() || endpoint.eq_ignore_ascii_case("system") {
+        if endpoint.is_empty() {
+            continue;
+        }
+        if endpoint.eq_ignore_ascii_case("system") {
+            use_system_resolvers = true;
             continue;
         }
         if endpoint.to_ascii_lowercase().starts_with("tcp://") {
@@ -259,12 +272,18 @@ fn parse_dns_server_list(raw: Option<&str>) -> (Vec<SocketAddr>, Vec<EncryptedUp
         }
         let host = endpoint.split('%').next().unwrap_or(endpoint);
         if let Ok(ip) = host.parse::<IpAddr>() {
-            plain.push(SocketAddr::new(ip, 53));
-        } else if let Ok(address) = host.parse::<SocketAddr>() {
+            if ipv6 || ip.is_ipv4() {
+                plain.push(SocketAddr::new(ip, 53));
+            }
+        } else if let Ok(address) = host.parse::<SocketAddr>()
+            && (ipv6 || address.is_ipv4())
+        {
             plain.push(address);
         }
     }
-    (plain, tcp, tcp_configured)
+    plain.sort();
+    plain.dedup();
+    (plain, tcp, tcp_configured, use_system_resolvers)
 }
 
 fn parse_dns_fallback_list(raw: Option<&str>) -> Vec<DnsFallbackUpstream> {
@@ -1524,24 +1543,27 @@ impl DnsResolver {
             }
         }
 
-        match system_dns_servers() {
-            Ok(system_servers) => match race_first_response(
-                system_servers
-                    .into_iter()
-                    .map(|server| udp_exchange_message(server, query)),
-            )
-            .await
-            {
-                Ok(response) => return Ok(response),
-                Err(error) => last_error = Some(error.context("system DNS servers failed")),
-            },
-            Err(error) => {
-                last_error = Some(match last_error {
-                    Some(previous) => {
-                        error.context(format!("previous DNS tier failed: {previous:#}"))
-                    }
-                    None => error,
-                })
+        if self.cfg.use_system_resolvers {
+            match system_dns_servers() {
+                Ok(system_servers) => match race_first_response(
+                    system_servers
+                        .into_iter()
+                        .filter(|server| self.cfg.ipv6 || server.is_ipv4())
+                        .map(|server| udp_exchange_message(server, query)),
+                )
+                .await
+                {
+                    Ok(response) => return Ok(response),
+                    Err(error) => last_error = Some(error.context("system DNS servers failed")),
+                },
+                Err(error) => {
+                    last_error = Some(match last_error {
+                        Some(previous) => {
+                            error.context(format!("previous DNS tier failed: {previous:#}"))
+                        }
+                        None => error,
+                    })
+                }
             }
         }
 
@@ -2411,6 +2433,8 @@ impl DnsResolver {
         if ips.is_empty() {
             if self.encrypted_dns_enabled() {
                 record_dns_step(&mut steps, true, "system", "blocked-encrypted", started);
+            } else if !self.cfg.use_system_resolvers {
+                record_dns_step(&mut steps, true, "system", "unconfigured", started);
             } else {
                 match tokio::net::lookup_host((host, 0)).await {
                     Ok(addresses) => {
@@ -6249,10 +6273,14 @@ mod tests {
 
     #[test]
     fn dns_server_parse_separates_udp_and_tcp_endpoints() {
-        let (plain, tcp, configured) = parse_dns_server_list(Some(
-            "192.0.2.53, tcp://dns.example:5353, tcp://[2001:db8::53], system",
-        ));
+        let (plain, tcp, configured, use_system) = parse_dns_server_list(
+            Some(
+                "192.0.2.53, tcp://dns.example:5353, tcp://[2001:db8::53], system, [2001:db8::54]:53",
+            ),
+            false,
+        );
         assert!(configured);
+        assert!(use_system);
         assert_eq!(plain, ["192.0.2.53:53".parse().unwrap()]);
         assert!(matches!(
             &tcp[0],
@@ -6264,9 +6292,12 @@ mod tests {
             EncryptedUpstream::Tcp { host, port }
                 if host == "2001:db8::53" && *port == 53
         ));
-        let (_, invalid, configured) = parse_dns_server_list(Some("tcp://dns.example/path"));
+        let (_, invalid, configured, use_system) =
+            parse_dns_server_list(Some("tcp://dns.example/path"), false);
         assert!(configured, "invalid TCP intent must remain fail-closed");
         assert!(invalid.is_empty());
+        assert!(!use_system);
+        assert!(parse_dns_server_list(None, false).3);
 
         let profile = parse_str(
             "[General]\ndns-server = 192.0.2.53, tcp://dns.example:5353\n",
@@ -6279,12 +6310,30 @@ mod tests {
         let general = GeneralSettings::from_profile(&profile);
         let config = DnsConfig::from_general(&profile, &general);
         assert!(config.encrypted_configured);
+        assert!(!config.use_system_resolvers);
         assert_eq!(config.servers, ["192.0.2.53:53".parse().unwrap()]);
         assert!(matches!(
             &config.encrypted[0],
             EncryptedUpstream::Tcp { host, port }
                 if host == "dns.example" && *port == 5353
         ));
+    }
+
+    #[tokio::test]
+    async fn explicit_dns_servers_do_not_fall_back_to_the_system_resolver() {
+        let resolver = DnsResolver::new(DnsConfig {
+            use_system_resolvers: false,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        assert!(resolver.resolve("localhost").await.is_empty());
+
+        let resolver = DnsResolver::new(DnsConfig {
+            use_system_resolvers: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        assert!(!resolver.resolve("localhost").await.is_empty());
     }
 
     #[tokio::test]
