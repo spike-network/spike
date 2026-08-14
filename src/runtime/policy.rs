@@ -1202,6 +1202,13 @@ fn leaf_from_proxy_body_with_keystore(
         .transpose()?
         .unwrap_or_default();
     let outbound = outbound_from_parsed(&p, keystore, profile)?;
+    if matches!(outbound, Outbound::Tailscale(_))
+        && test_url
+            .as_deref()
+            .is_some_and(|url| !url.starts_with("http://"))
+    {
+        bail!("Tailscale test-url must use plain HTTP");
+    }
     if interface.is_some() && matches!(outbound, Outbound::WireGuard(_) | Outbound::Tailscale(_)) {
         bail!(
             "interface binding is not supported by {} policies",
@@ -2788,6 +2795,30 @@ mod tests {
         let error =
             leaf_from_proxy_body("http, 1.2.3.4, 8080, test-timeout=eventually").unwrap_err();
         assert!(error.to_string().contains("invalid test-timeout"));
+    }
+
+    #[test]
+    fn tailscale_test_url_requires_plain_http() {
+        for (url, accepted) in [
+            ("http://probe.example.test/", true),
+            ("https://probe.example.test/", false),
+        ] {
+            let profile = parse_str(
+                &format!(
+                    "[Proxy]\nTailnet = tailscale, section-name=mock-tailnet, test-url={url}\n[Tailscale mock-tailnet]\nauth-key=mock-secret\n"
+                ),
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                PolicyTable::from_profile(&profile).is_ok(),
+                accepted,
+                "{url}"
+            );
+        }
     }
 
     #[test]

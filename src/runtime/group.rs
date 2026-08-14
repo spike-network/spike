@@ -4859,6 +4859,9 @@ impl PolicyEngine {
         resolver: Option<Arc<DnsResolver>>,
     ) -> (Result<u64>, Option<GroupUdpProbeResult>) {
         let udp_config = self.table.find_leaf(member).cloned().and_then(|leaf| {
+            if uses_native_tailscale_probe(&leaf) {
+                return None;
+            }
             leaf.test_udp
                 .clone()
                 .or_else(|| self.table.proxy_test_udp.clone())
@@ -4978,7 +4981,18 @@ impl PolicyEngine {
         member: &str,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<u64> {
-        let leaf = match self.resolve_to_leaf(member, 0) {
+        let group_underlying = group
+            .members
+            .iter()
+            .any(|configured| configured.eq_ignore_ascii_case(member))
+            .then_some(group.underlying.as_deref())
+            .flatten();
+        let leaf = match self
+            .concrete_member_with_underlying(member, group_underlying)
+            .map(|(_, leaf)| leaf)
+            .map(Ok)
+            .unwrap_or_else(|| self.resolve_to_leaf(member, 0))
+        {
             Ok(o) => o,
             Err(e) => {
                 self.mark_dead(&group.name, member).await;
@@ -4996,32 +5010,89 @@ impl PolicyEngine {
 
         let test_url = probe_test_url(&leaf, &self.table.proxy_test_url);
         let to = probe_timeout(&leaf, self.table.test_timeout);
-        // Wall-clock budget covers dial + two HEAD rounds (Surge test-timeout).
-        // Reported RTT is the second keep-alive HEAD when reuse works.
-        let result = timeout(to, probe_policy(self, group, member, test_url, resolver)).await;
+        let result = if let Outbound::Tailscale(config) = &leaf.outbound
+            && uses_native_tailscale_probe(&leaf)
+        {
+            self.probe_tailscale_native(group, member, &leaf, config, to, resolver)
+                .await
+        } else {
+            // Wall-clock budget covers dial + two HEAD rounds. Reported RTT is
+            // the second keep-alive HEAD when reuse works.
+            timeout(to, probe_policy(self, group, member, test_url, resolver))
+                .await
+                .map_err(|_| anyhow::anyhow!("probe timeout"))?
+        };
         match result {
-            Ok(Ok(rtt)) => {
+            Ok(rtt) => {
                 self.mark_alive(&group.name, member, Some(rtt)).await;
                 self.fanout_probe_health(&group.name, member, true, Some(rtt))
                     .await;
                 debug!(group = %group.name, %member, %rtt, "probe ok");
                 Ok(rtt)
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 warn!(group = %group.name, %member, error = %e, "probe failed");
                 self.mark_dead(&group.name, member).await;
                 self.fanout_probe_health(&group.name, member, false, None)
                     .await;
                 Err(e)
             }
-            Err(_) => {
-                warn!(group = %group.name, %member, "probe timeout");
-                self.mark_dead(&group.name, member).await;
-                self.fanout_probe_health(&group.name, member, false, None)
-                    .await;
-                bail!("probe timeout");
-            }
         }
+    }
+
+    async fn probe_tailscale_native(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        policy: &str,
+        leaf: &LeafPolicy,
+        config: &Arc<crate::runtime::outbound::tailscale::TailscaleConfig>,
+        probe_timeout: Duration,
+        probe_resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<u64> {
+        let underlying = leaf
+            .underlying
+            .as_deref()
+            .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
+            .map(str::to_string);
+        let scope = format!(
+            "{:p}:{policy}:{}",
+            Arc::as_ptr(self),
+            underlying.as_deref().unwrap_or("DIRECT")
+        );
+        let chain = vec![group.name.clone(), policy.to_string()];
+        let underlying_dial = underlying.map(|underlying| {
+            let engine = Arc::downgrade(self);
+            let chain = chain.clone();
+            let probe_resolver = probe_resolver.clone();
+            Arc::new(move |host: String, port: u16| {
+                let engine = engine.clone();
+                let underlying = underlying.clone();
+                let chain = chain.clone();
+                let probe_resolver = probe_resolver.clone();
+                Box::pin(async move {
+                    let engine = engine
+                        .upgrade()
+                        .context("Tailscale policy engine stopped")?;
+                    engine
+                        .dial_chained(&underlying, &host, port, chain, probe_resolver)
+                        .await
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<AnyStream>> + Send + 'static>,
+                    >
+            }) as crate::runtime::outbound::tailscale::UnderlyingDial
+        });
+        crate::runtime::outbound::tailscale::native_probe_reused(
+            scope,
+            Arc::clone(config),
+            &self.directories,
+            leaf.physical_dial_options(self.dial_opts),
+            underlying_dial,
+            self.tailscale_route_sink(policy, config),
+            self.tailscale_control_dial(policy),
+            probe_timeout,
+        )
+        .await
     }
 
     /// Mirror leaf probe health into every group that lists `member` directly.
@@ -6013,6 +6084,13 @@ fn migrate_group_choice(
 
 fn probe_test_url<'a>(leaf: &'a LeafPolicy, global: &'a str) -> &'a str {
     leaf.test_url.as_deref().unwrap_or(global)
+}
+
+fn uses_native_tailscale_probe(leaf: &LeafPolicy) -> bool {
+    matches!(
+        &leaf.outbound,
+        Outbound::Tailscale(config) if leaf.test_url.is_none() && config.uses_native_probe()
+    )
 }
 
 fn probe_timeout(leaf: &LeafPolicy, global: Duration) -> Duration {

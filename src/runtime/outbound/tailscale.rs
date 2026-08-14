@@ -153,6 +153,10 @@ impl TailscaleConfig {
     pub(crate) fn auto_add_magic_dns_rule(&self) -> bool {
         self.auto_add_magic_dns_rule
     }
+
+    pub(crate) fn uses_native_probe(&self) -> bool {
+        self.exit_node == ExitNodeSelector::None
+    }
 }
 
 /// Compile one Surge `[Tailscale name]` section into a runtime configuration.
@@ -1010,6 +1014,57 @@ impl TailscaleSession {
         Ok(order_addresses(addresses, self.prefer_ipv6))
     }
 
+    async fn native_probe(&self, timeout: Duration) -> Result<u64> {
+        let binaries = Binaries::resolve()?;
+        let status = query_daemon_status(
+            &binaries,
+            &self.runtime_socket.path,
+            timeout,
+            "native connectivity probe",
+        )
+        .await?;
+        let targets = native_probe_targets(&status, self.prefer_ipv6);
+        if !targets.is_empty() {
+            let mut probes = tokio::task::JoinSet::new();
+            for target in targets.into_iter().take(4) {
+                let binary = binaries.tailscale.clone();
+                let socket_path = self.runtime_socket.path.clone();
+                probes.spawn(async move {
+                    run_peer_probe(&binary, &socket_path, &target, timeout).await
+                });
+            }
+            let mut failures = Vec::new();
+            while let Some(result) = probes.join_next().await {
+                match result {
+                    Ok(Ok(latency_ms)) => {
+                        probes.abort_all();
+                        return Ok(latency_ms);
+                    }
+                    Ok(Err(error)) => failures.push(format!("{error:#}")),
+                    Err(error) => failures.push(format!("probe task failed: {error}")),
+                }
+            }
+            bail!(
+                "Tailscale native peer probes failed: {}",
+                failures.join("; ")
+            );
+        }
+
+        let relay = status
+            .get("Self")
+            .and_then(|value| value.get("Relay"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .context("Tailscale has no online peer or home DERP relay to probe")?;
+        run_home_derp_probe(
+            &binaries.tailscale,
+            &self.runtime_socket.path,
+            relay,
+            timeout,
+        )
+        .await
+    }
+
     async fn resolve_custom_dns(&self, host: &str) -> Result<Vec<IpAddr>> {
         let query_types = if self.prefer_ipv6 { [28, 1] } else { [1, 28] };
         let mut addresses = Vec::new();
@@ -1093,6 +1148,200 @@ impl TailscaleSession {
         stream.read_exact(&mut response).await?;
         Ok(parse_dns_response(&response, id, query_type)?.addresses)
     }
+}
+
+async fn query_daemon_status(
+    binaries: &Binaries,
+    socket_path: &Path,
+    timeout: Duration,
+    purpose: &str,
+) -> Result<serde_json::Value> {
+    let output = tokio::time::timeout(
+        timeout,
+        Command::new(&binaries.tailscale)
+            .arg(format!("--socket={}", socket_path.display()))
+            .arg("status")
+            .arg("--json")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .with_context(|| format!("Tailscale {purpose} status query timed out"))?
+    .with_context(|| format!("query Tailscale status for {purpose}"))?;
+    ensure!(
+        output.status.success(),
+        "Tailscale {purpose} status failed with {}",
+        output.status
+    );
+    serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("parse Tailscale {purpose} status JSON"))
+}
+
+fn native_probe_targets(value: &serde_json::Value, prefer_ipv6: bool) -> Vec<String> {
+    let mut peers = value
+        .get("Peer")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(|peers| peers.values())
+        .filter(|peer| {
+            peer.get("Online")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                && !peer
+                    .get("Expired")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+        })
+        .filter_map(|peer| {
+            let mut addresses = peer
+                .get("TailscaleIPs")
+                .and_then(serde_json::Value::as_array)?
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(|address| address.parse::<IpAddr>().ok())
+                .collect::<Vec<_>>();
+            addresses.sort_by_key(|address| match (prefer_ipv6, address) {
+                (true, IpAddr::V6(_)) | (false, IpAddr::V4(_)) => 0,
+                _ => 1,
+            });
+            let address = addresses.first()?.to_string();
+            let direct = peer
+                .get("CurAddr")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.is_empty());
+            let active = peer
+                .get("Active")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let name = peer
+                .get("DNSName")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| peer.get("HostName").and_then(serde_json::Value::as_str))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            Some((!direct, !active, name, address))
+        })
+        .collect::<Vec<_>>();
+    peers.sort();
+    let mut targets = peers
+        .into_iter()
+        .map(|(_, _, _, address)| address)
+        .collect::<Vec<_>>();
+    targets.dedup();
+    targets
+}
+
+async fn run_peer_probe(
+    binary: &OsString,
+    socket_path: &Path,
+    target: &str,
+    timeout: Duration,
+) -> Result<u64> {
+    let output = tokio::time::timeout(
+        timeout,
+        Command::new(binary)
+            .arg(format!("--socket={}", socket_path.display()))
+            .arg("ping")
+            .arg("--c=1")
+            .arg("--until-direct=false")
+            .arg(format!("--timeout={}ms", timeout.as_millis()))
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .with_context(|| format!("Tailscale peer probe to {target} timed out"))?
+    .with_context(|| format!("run Tailscale peer probe to {target}"))?;
+    ensure!(
+        output.status.success(),
+        "Tailscale peer probe to {target} failed with {}",
+        output.status
+    );
+    parse_ping_latency_ms(&String::from_utf8_lossy(&output.stdout))
+        .with_context(|| format!("parse Tailscale peer probe result for {target}"))
+}
+
+async fn run_home_derp_probe(
+    binary: &OsString,
+    socket_path: &Path,
+    relay: &str,
+    timeout: Duration,
+) -> Result<u64> {
+    let started = Instant::now();
+    let output = tokio::time::timeout(
+        timeout,
+        Command::new(binary)
+            .arg(format!("--socket={}", socket_path.display()))
+            .arg("debug")
+            .arg("derp")
+            .arg(relay)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .with_context(|| format!("Tailscale home DERP probe for {relay} timed out"))?
+    .with_context(|| format!("run Tailscale home DERP probe for {relay}"))?;
+    ensure!(
+        output.status.success(),
+        "Tailscale home DERP probe for {relay} failed with {}",
+        output.status
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("parse Tailscale home DERP probe JSON")?;
+    let errors = report
+        .get("Errors")
+        .and_then(serde_json::Value::as_array)
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    ensure!(
+        errors.is_empty(),
+        "Tailscale home DERP probe failed: {}",
+        errors.join("; ")
+    );
+    Ok(started
+        .elapsed()
+        .as_millis()
+        .max(1)
+        .min(u128::from(u64::MAX)) as u64)
+}
+
+fn parse_ping_latency_ms(output: &str) -> Result<u64> {
+    let token = output
+        .lines()
+        .find_map(|line| line.rsplit_once(" in ").map(|(_, value)| value.trim()))
+        .context("Tailscale ping output has no latency")?;
+    let (number, multiplier) = if let Some(number) = token.strip_suffix("ms") {
+        (number, 1.0)
+    } else if let Some(number) = token.strip_suffix("us") {
+        (number, 0.001)
+    } else if let Some(number) = token.strip_suffix("µs") {
+        (number, 0.001)
+    } else if let Some(number) = token.strip_suffix("ns") {
+        (number, 0.000_001)
+    } else if let Some(number) = token.strip_suffix('s') {
+        (number, 1_000.0)
+    } else {
+        bail!("unsupported Tailscale ping duration `{token}`");
+    };
+    let milliseconds = number
+        .parse::<f64>()
+        .with_context(|| format!("invalid Tailscale ping duration `{token}`"))?
+        * multiplier;
+    ensure!(
+        milliseconds.is_finite() && milliseconds >= 0.0,
+        "invalid Tailscale ping duration `{token}`"
+    );
+    Ok(milliseconds.ceil().max(1.0).min(u64::MAX as f64) as u64)
 }
 
 fn order_addresses(mut addresses: Vec<IpAddr>, prefer_ipv6: bool) -> Vec<String> {
@@ -1263,6 +1512,35 @@ pub(crate) async fn session_reused(
     }
     pool.insert(key, Arc::clone(&session));
     Ok(session)
+}
+
+#[allow(clippy::too_many_arguments)] // session routing context mirrors normal Tailscale dials
+pub(crate) async fn native_probe_reused(
+    scope: String,
+    config: Arc<TailscaleConfig>,
+    directories: &RuntimeDirectories,
+    dial_options: super::DialOptions,
+    underlying_dial: Option<UnderlyingDial>,
+    dynamic_route_sink: Option<DynamicRouteSink>,
+    control_dial: Option<UnderlyingDial>,
+    probe_timeout: Duration,
+) -> Result<u64> {
+    let budget = probe_timeout.saturating_add(INITIALIZATION_ALLOWANCE);
+    tokio::time::timeout(budget, async {
+        let session = session_reused(
+            scope,
+            config,
+            directories,
+            dial_options,
+            underlying_dial,
+            dynamic_route_sink,
+            control_dial,
+        )
+        .await?;
+        session.native_probe(probe_timeout).await
+    })
+    .await
+    .context("Tailscale native probe exceeded initialization and probe budget")?
 }
 
 #[allow(clippy::too_many_arguments)] // policy session context and target are independent inputs
@@ -2137,6 +2415,74 @@ mod tests {
             }
         });
         assert!(automatic_exit_node(&ambiguous).is_err());
+    }
+
+    #[test]
+    fn native_probe_is_only_used_without_an_exit_node() {
+        assert!(
+            parse_config("auth-key = mock-auth-key")
+                .unwrap()
+                .uses_native_probe()
+        );
+        assert!(
+            !parse_config("auth-key = mock-auth-key\nexit-node = auto")
+                .unwrap()
+                .uses_native_probe()
+        );
+        assert!(
+            !parse_config("auth-key = mock-auth-key\nexit-node = peer.example.test")
+                .unwrap()
+                .uses_native_probe()
+        );
+    }
+
+    #[test]
+    fn native_probe_prefers_direct_active_peers_and_requested_family() {
+        let status = serde_json::json!({
+            "Peer": {
+                "nodekey:relay": {
+                    "Online": true,
+                    "Active": true,
+                    "Relay": "mock",
+                    "TailscaleIPs": ["100.64.0.9", "fd7a:115c:a1e0::9"]
+                },
+                "nodekey:direct-idle": {
+                    "Online": true,
+                    "CurAddr": "203.0.113.9:41641",
+                    "TailscaleIPs": ["100.64.0.10"]
+                },
+                "nodekey:direct-active": {
+                    "Online": true,
+                    "Active": true,
+                    "CurAddr": "203.0.113.10:41641",
+                    "TailscaleIPs": ["100.64.0.11", "fd7a:115c:a1e0::11"]
+                },
+                "nodekey:offline": {
+                    "Online": false,
+                    "TailscaleIPs": ["100.64.0.12"]
+                }
+            }
+        });
+        assert_eq!(
+            native_probe_targets(&status, false),
+            ["100.64.0.11", "100.64.0.10", "100.64.0.9"]
+        );
+        assert_eq!(native_probe_targets(&status, true)[0], "fd7a:115c:a1e0::11");
+    }
+
+    #[test]
+    fn parses_official_ping_latency_units() {
+        assert_eq!(
+            parse_ping_latency_ms("pong from peer (100.64.0.9) via DERP(mock) in 1.023s\n")
+                .unwrap(),
+            1023
+        );
+        assert_eq!(
+            parse_ping_latency_ms("pong from peer (100.64.0.9) via 203.0.113.9:41641 in 88.2ms\n")
+                .unwrap(),
+            89
+        );
+        assert!(parse_ping_latency_ms("no reply\n").is_err());
     }
 
     #[test]
