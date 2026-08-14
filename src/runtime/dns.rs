@@ -918,10 +918,10 @@ fn matching_host_mapping<'a>(mappings: &'a [HostMapping], host: &str) -> Option<
         .map(|(_, mapping)| mapping)
 }
 
-#[derive(Clone)]
 struct CacheEntry {
     ips: Vec<IpAddr>,
     expires: Instant,
+    last_access: AtomicU64,
 }
 
 fn insert_cache_entry(
@@ -937,7 +937,7 @@ fn insert_cache_entry(
         && cache.len() >= max_entries
         && let Some(oldest) = cache
             .iter()
-            .min_by_key(|(_, cached)| cached.expires)
+            .min_by_key(|(_, cached)| cached.last_access.load(Ordering::Relaxed))
             .map(|(name, _)| name.clone())
     {
         cache.remove(&oldest);
@@ -1264,6 +1264,7 @@ pub struct DnsResolver {
     weak_self: Weak<DnsResolver>,
     cfg: DnsConfig,
     cache: RwLock<HashMap<String, CacheEntry>>,
+    cache_clock: AtomicU64,
     cache_resolver_id: u64,
     cache_epoch: AtomicU64,
     refreshing: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
@@ -1390,6 +1391,7 @@ impl DnsResolver {
             weak_self: weak_self.clone(),
             cfg,
             cache: RwLock::new(HashMap::new()),
+            cache_clock: AtomicU64::new(1),
             cache_resolver_id: NEXT_DNS_RESOLVER_ID.fetch_add(1, Ordering::Relaxed),
             cache_epoch: AtomicU64::new(1),
             refreshing: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -2042,6 +2044,10 @@ impl DnsResolver {
             // may finish, but cannot repopulate the cleared cache afterwards.
             let epoch = self.cache_epoch.load(Ordering::Acquire);
             if let Some(entry) = cache.get(&original_host) {
+                entry.last_access.store(
+                    self.cache_clock.fetch_add(1, Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
                 let now = Instant::now();
                 if entry.expires > now {
                     record_dns_step(&mut steps, trace, "cache", "hit", started);
@@ -2247,6 +2253,7 @@ impl DnsResolver {
             CacheEntry {
                 ips,
                 expires: now + ttl,
+                last_access: AtomicU64::new(self.cache_clock.fetch_add(1, Ordering::Relaxed)),
             },
             MAX_DNS_CACHE_ENTRIES,
         );
@@ -8035,6 +8042,7 @@ mod tests {
             CacheEntry {
                 ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21))],
                 expires: Instant::now() - Duration::from_secs(1),
+                last_access: AtomicU64::new(1),
             },
         );
 
@@ -8106,6 +8114,7 @@ mod tests {
             CacheEntry {
                 ips: vec![stale_address],
                 expires: Instant::now() - Duration::from_secs(1),
+                last_access: AtomicU64::new(1),
             },
         );
 
@@ -8226,23 +8235,35 @@ mod tests {
     }
 
     #[test]
-    fn dns_cache_evicts_expired_and_oldest_entries() {
+    fn dns_cache_evicts_least_recently_used_entries() {
         let now = Instant::now();
         let mut cache = HashMap::new();
-        for (name, seconds) in [("one", 10), ("two", 20), ("three", 30)] {
+        for (name, seconds, access) in [("one", 10, 1), ("two", 20, 2)] {
             insert_cache_entry(
                 &mut cache,
                 name.to_string(),
                 CacheEntry {
                     ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
                     expires: now + Duration::from_secs(seconds),
+                    last_access: AtomicU64::new(access),
                 },
                 2,
             );
         }
+        cache["one"].last_access.store(3, Ordering::Relaxed);
+        insert_cache_entry(
+            &mut cache,
+            "three".into(),
+            CacheEntry {
+                ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                expires: now + Duration::from_secs(30),
+                last_access: AtomicU64::new(4),
+            },
+            2,
+        );
         assert_eq!(cache.len(), 2);
-        assert!(!cache.contains_key("one"));
-        assert!(cache.contains_key("two"));
+        assert!(cache.contains_key("one"));
+        assert!(!cache.contains_key("two"));
         assert!(cache.contains_key("three"));
     }
 
@@ -8304,6 +8325,7 @@ mod tests {
             CacheEntry {
                 ips: vec!["203.0.113.8".parse().unwrap()],
                 expires: Instant::now() + DEFAULT_TTL,
+                last_access: AtomicU64::new(1),
             },
         );
 
@@ -8349,6 +8371,7 @@ mod tests {
             CacheEntry {
                 ips: vec!["203.0.113.1".parse().unwrap()],
                 expires: Instant::now() + Duration::from_secs(60),
+                last_access: AtomicU64::new(1),
             },
         );
         let fake = resolver
