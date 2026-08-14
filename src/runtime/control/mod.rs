@@ -1997,6 +1997,7 @@ async fn load_snapshot_at_revision(
     .await
     .context("load rulesets")?;
     let router = Arc::new(router);
+    engine.attach_runtime_router(&router);
     info!(rulesets_loaded, "remote ruleset load finished");
     let provider_refresh =
         ProviderRefreshPlan::from_profile(&profile, engine.table(), &directories.cache_dir);
@@ -2034,6 +2035,9 @@ async fn load_snapshot_at_revision(
             Arc::clone(&geoip),
         )
     };
+    if options.activate_runtime_state {
+        engine.warm_dynamic_policy_routes(Arc::clone(&dns)).await;
+    }
     // hijack-dns UDP/TCP listeners (may require CAP_NET_BIND_SERVICE for :53)
     let hijack = if options.activate_runtime_state {
         crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns))

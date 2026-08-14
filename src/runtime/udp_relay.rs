@@ -1979,6 +1979,7 @@ async fn open_leaf_datagram(
                 engine.runtime_directories(),
                 opts,
                 underlying_dial,
+                engine.tailscale_route_sink(leaf_name, config),
             )
             .await?,
         )

@@ -794,6 +794,7 @@ pub struct PolicyEngine {
     metrics: Arc<RuntimeMetrics>,
     /// Optional live connection table for Surge-style mismatch kills on select.
     connection_log: StdMutex<Option<Arc<ConnectionLog>>>,
+    runtime_router: StdMutex<Option<std::sync::Weak<crate::runtime::router::Router>>>,
 }
 
 impl PolicyEngine {
@@ -847,6 +848,7 @@ impl PolicyEngine {
             directories,
             metrics,
             connection_log: StdMutex::new(None),
+            runtime_router: StdMutex::new(None),
         })
     }
 
@@ -1239,6 +1241,109 @@ impl PolicyEngine {
     pub(crate) fn attach_connection_log(&self, conn_log: Arc<ConnectionLog>) {
         if let Ok(mut slot) = self.connection_log.lock() {
             *slot = Some(conn_log);
+        }
+    }
+
+    pub(crate) fn attach_runtime_router(&self, router: &Arc<crate::runtime::router::Router>) {
+        if let Ok(mut slot) = self.runtime_router.lock() {
+            *slot = Some(Arc::downgrade(router));
+        }
+    }
+
+    pub(crate) fn tailscale_route_sink(
+        &self,
+        policy: &str,
+        config: &crate::runtime::outbound::tailscale::TailscaleConfig,
+    ) -> Option<crate::runtime::outbound::tailscale::DynamicRouteSink> {
+        if !config.auto_add_magic_dns_rule() {
+            return None;
+        }
+        let router = self
+            .runtime_router
+            .lock()
+            .ok()
+            .and_then(|router| router.clone())?;
+        Some(crate::runtime::outbound::tailscale::DynamicRouteSink::new(
+            router, policy,
+        ))
+    }
+
+    /// Start policies which must discover dynamic routes before traffic is
+    /// matched. Other Tailscale policies remain lazy.
+    pub(crate) async fn warm_dynamic_policy_routes(
+        self: &Arc<Self>,
+        probe_resolver: Arc<DnsResolver>,
+    ) {
+        for (policy, leaf) in &self.table.leaves {
+            let Outbound::Tailscale(config) = &leaf.outbound else {
+                continue;
+            };
+            let Some(route_sink) = self.tailscale_route_sink(policy, config) else {
+                continue;
+            };
+            if leaf.shadow_tls.is_some() {
+                warn!(
+                    policy,
+                    "Tailscale dynamic route warm-up skipped for invalid ShadowTLS policy"
+                );
+                continue;
+            }
+            let underlying = leaf
+                .underlying
+                .as_deref()
+                .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
+                .map(str::to_string);
+            let scope = format!(
+                "{:p}:{policy}:{}",
+                Arc::as_ptr(self),
+                underlying.as_deref().unwrap_or("DIRECT")
+            );
+            let underlying_dial = underlying.map(|underlying| {
+                let engine = Arc::downgrade(self);
+                let probe_resolver = Arc::clone(&probe_resolver);
+                Arc::new(move |host: String, port: u16| {
+                    let engine = engine.clone();
+                    let underlying = underlying.clone();
+                    let probe_resolver = Arc::clone(&probe_resolver);
+                    Box::pin(async move {
+                        let engine = engine
+                            .upgrade()
+                            .context("Tailscale policy engine stopped")?;
+                        engine
+                            .dial_chained(
+                                &underlying,
+                                &host,
+                                port,
+                                Vec::new(),
+                                Some(probe_resolver),
+                            )
+                            .await
+                    })
+                        as std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<Output = Result<AnyStream>>
+                                    + Send
+                                    + 'static,
+                            >,
+                        >
+                }) as crate::runtime::outbound::tailscale::UnderlyingDial
+            });
+            if let Err(error) = crate::runtime::outbound::tailscale::session_reused(
+                scope,
+                Arc::clone(config),
+                &self.directories,
+                leaf.physical_dial_options(self.dial_opts),
+                underlying_dial,
+                Some(route_sink),
+            )
+            .await
+            {
+                warn!(
+                    policy,
+                    error = %format!("{error:#}"),
+                    "Tailscale dynamic route warm-up failed; policy remains available on demand"
+                );
+            }
         }
     }
 
@@ -3368,6 +3473,7 @@ impl PolicyEngine {
                     target_port,
                     leaf_dial_opts,
                     underlying_dial,
+                    self.tailscale_route_sink(policy, config),
                 )
                 .await,
                 policy,

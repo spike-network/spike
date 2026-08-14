@@ -41,12 +41,60 @@ const INITIALIZATION_ALLOWANCE: Duration = Duration::from_secs(10);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const EXIT_NODE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POLICY_PROXY_HEADER_LIMIT: usize = 16 * 1024;
+const DYNAMIC_ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(crate) type UnderlyingDial = Arc<
     dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = Result<AnyStream>> + Send + 'static>>
         + Send
         + Sync,
 >;
+
+#[derive(Debug)]
+pub(crate) struct DynamicRouteSink {
+    router: Weak<crate::runtime::router::Router>,
+    policy: String,
+    owner: u64,
+}
+
+impl Clone for DynamicRouteSink {
+    fn clone(&self) -> Self {
+        Self {
+            router: self.router.clone(),
+            policy: self.policy.clone(),
+            owner: rand::random(),
+        }
+    }
+}
+
+impl DynamicRouteSink {
+    pub(crate) fn new(router: Weak<crate::runtime::router::Router>, policy: &str) -> Self {
+        Self {
+            router,
+            policy: policy.to_string(),
+            owner: rand::random(),
+        }
+    }
+
+    fn replace(&self, routes: crate::runtime::router::DynamicPolicyRoutes) -> bool {
+        let Some(router) = self.router.upgrade() else {
+            return false;
+        };
+        router.replace_dynamic_policy_routes(&self.policy, self.owner, routes);
+        true
+    }
+
+    fn clear(&self) {
+        if let Some(router) = self.router.upgrade() {
+            router.clear_dynamic_policy_routes(&self.policy, self.owner);
+        }
+    }
+}
+
+impl Drop for DynamicRouteSink {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 #[derive(Clone)]
 pub struct TailscaleConfig {
@@ -90,6 +138,12 @@ impl fmt::Debug for TailscaleConfig {
             .field("dns_servers", &self.dns_servers)
             .field("mtu", &self.mtu)
             .finish()
+    }
+}
+
+impl TailscaleConfig {
+    pub(crate) fn auto_add_magic_dns_rule(&self) -> bool {
+        self.auto_add_magic_dns_rule
     }
 }
 
@@ -583,6 +637,7 @@ pub(crate) struct TailscaleSession {
     runtime_socket: RuntimeSocket,
     activity: Arc<SessionActivity>,
     _policy_proxy: Option<PolicyHttpProxy>,
+    _dynamic_route_sink: Option<Arc<DynamicRouteSink>>,
 }
 
 impl fmt::Debug for TailscaleSession {
@@ -603,6 +658,7 @@ impl TailscaleSession {
         directories: &RuntimeDirectories,
         dial_options: super::DialOptions,
         underlying_dial: Option<UnderlyingDial>,
+        dynamic_route_sink: Option<DynamicRouteSink>,
     ) -> Result<Arc<Self>> {
         let timeout = dial_options.timeout;
         if dial_options.ecn.enables_layer3() {
@@ -618,7 +674,7 @@ impl TailscaleSession {
 
         let socket_id = hex_prefix(&key.config_digest, 12);
         let runtime_socket = allocate_socket_path(&directories.runtime_dir, &socket_id)?;
-        let socket_path = &runtime_socket.path;
+        let socket_path = runtime_socket.path.clone();
 
         let control_host = config
             .control_url
@@ -694,7 +750,7 @@ impl TailscaleSession {
         let socks_address = wait_for_socks_listener(&mut child, stderr, timeout).await?;
 
         if let Err(error) =
-            configure_daemon(binaries, config, socket_path, &state_directory, timeout).await
+            configure_daemon(binaries, config, &socket_path, &state_directory, timeout).await
         {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -721,7 +777,18 @@ impl TailscaleSession {
             runtime_socket,
             activity: Arc::new(SessionActivity::new()),
             _policy_proxy: policy_proxy,
+            _dynamic_route_sink: dynamic_route_sink.map(Arc::new),
         });
+        if let Some(sink) = session._dynamic_route_sink.as_ref() {
+            refresh_dynamic_routes(binaries, &socket_path, sink, timeout).await?;
+            spawn_dynamic_route_monitor(
+                binaries.clone(),
+                socket_path,
+                Arc::clone(sink),
+                timeout,
+                Arc::downgrade(&session),
+            );
+        }
         session.spawn_idle_reaper(config.idle_keepalive);
         Ok(session)
     }
@@ -769,6 +836,9 @@ impl TailscaleSession {
                 };
                 if let Some(child) = child.take() {
                     terminate_child(child);
+                }
+                if let Some(sink) = session._dynamic_route_sink.as_ref() {
+                    sink.clear();
                 }
                 debug!(
                     idle_seconds = idle_keepalive.as_secs(),
@@ -916,6 +986,7 @@ pub(crate) async fn session_reused(
     directories: &RuntimeDirectories,
     dial_options: super::DialOptions,
     underlying_dial: Option<UnderlyingDial>,
+    dynamic_route_sink: Option<DynamicRouteSink>,
 ) -> Result<Arc<TailscaleSession>> {
     let binaries = Binaries::resolve()?;
     let key = PoolKey {
@@ -942,6 +1013,7 @@ pub(crate) async fn session_reused(
         directories,
         dial_options,
         underlying_dial,
+        dynamic_route_sink,
     )
     .await?;
     let mut pool = session_pool()
@@ -957,6 +1029,7 @@ pub(crate) async fn session_reused(
     Ok(session)
 }
 
+#[allow(clippy::too_many_arguments)] // policy session context and target are independent inputs
 pub(crate) async fn dial_reused(
     scope: String,
     config: Arc<TailscaleConfig>,
@@ -965,6 +1038,7 @@ pub(crate) async fn dial_reused(
     target_port: u16,
     dial_options: super::DialOptions,
     underlying_dial: Option<UnderlyingDial>,
+    dynamic_route_sink: Option<DynamicRouteSink>,
 ) -> Result<AnyStream> {
     let binaries = Binaries::resolve()?;
     let key = PoolKey {
@@ -976,12 +1050,14 @@ pub(crate) async fn dial_reused(
         tailscale: binaries.tailscale,
         ecn: dial_options.ecn,
     };
+    let retry_route_sink = dynamic_route_sink.clone();
     let session = session_reused(
         scope.clone(),
         Arc::clone(&config),
         directories,
         dial_options,
         underlying_dial.clone(),
+        dynamic_route_sink,
     )
     .await?;
     match session
@@ -997,8 +1073,15 @@ pub(crate) async fn dial_reused(
                 "Tailscale daemon exited during SOCKS5 dial; rebuilding session"
             );
             invalidate_session(&key, &session);
-            let retry =
-                session_reused(scope, config, directories, dial_options, underlying_dial).await?;
+            let retry = session_reused(
+                scope,
+                config,
+                directories,
+                dial_options,
+                underlying_dial,
+                retry_route_sink,
+            )
+            .await?;
             retry
                 .connect(target_host, target_port, dial_options.timeout)
                 .await
@@ -1217,6 +1300,105 @@ fn automatic_exit_node(value: &serde_json::Value) -> Result<String> {
         candidates.len()
     );
     Ok(candidates.remove(0))
+}
+
+async fn refresh_dynamic_routes(
+    binaries: &Binaries,
+    socket_path: &Path,
+    sink: &DynamicRouteSink,
+    timeout: Duration,
+) -> Result<()> {
+    let output = tokio::time::timeout(
+        timeout,
+        Command::new(&binaries.tailscale)
+            .arg(format!("--socket={}", socket_path.display()))
+            .arg("status")
+            .arg("--json")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .context("Tailscale dynamic route status query timed out")?
+    .context("query Tailscale status for dynamic routes")?;
+    ensure!(
+        output.status.success(),
+        "Tailscale dynamic route status failed with {}",
+        output.status
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("parse Tailscale dynamic route status")?;
+    let routes = dynamic_routes_from_status(&value);
+    let route_count = routes.addresses.len();
+    let suffix_count = routes.domain_suffixes.len();
+    ensure!(sink.replace(routes), "Tailscale route consumer stopped");
+    debug!(
+        policy = %sink.policy,
+        route_count,
+        suffix_count,
+        "refreshed Tailscale dynamic policy routes"
+    );
+    Ok(())
+}
+
+fn spawn_dynamic_route_monitor(
+    binaries: Binaries,
+    socket_path: PathBuf,
+    sink: Arc<DynamicRouteSink>,
+    timeout: Duration,
+    session: Weak<TailscaleSession>,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(DYNAMIC_ROUTE_POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let Some(session) = session.upgrade() else {
+                return;
+            };
+            if session.is_closed() {
+                sink.clear();
+                return;
+            }
+            drop(session);
+            if let Err(error) =
+                refresh_dynamic_routes(&binaries, &socket_path, &sink, timeout).await
+            {
+                warn!(
+                    policy = %sink.policy,
+                    error = %format!("{error:#}"),
+                    "refresh Tailscale dynamic policy routes failed; retaining previous routes"
+                );
+            }
+        }
+    });
+}
+
+fn dynamic_routes_from_status(
+    value: &serde_json::Value,
+) -> crate::runtime::router::DynamicPolicyRoutes {
+    let mut routes = crate::runtime::router::DynamicPolicyRoutes::default();
+    if let Some(suffix) = value
+        .get("CurrentTailnet")
+        .and_then(|tailnet| tailnet.get("MagicDNSSuffix"))
+        .and_then(serde_json::Value::as_str)
+        .map(|suffix| suffix.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|suffix| !suffix.is_empty())
+    {
+        routes.domain_suffixes.push(suffix);
+    }
+    if let Some(peers) = value.get("Peer").and_then(serde_json::Value::as_object) {
+        routes.addresses.extend(peers.values().flat_map(|peer| {
+            peer.get("TailscaleIPs")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(|address| address.parse::<IpAddr>().ok())
+        }));
+    }
+    routes
 }
 
 struct AuthKeyFile {
@@ -1453,6 +1635,29 @@ mod tests {
             }
         });
         assert!(automatic_exit_node(&ambiguous).is_err());
+    }
+
+    #[test]
+    fn extracts_only_magic_dns_suffix_and_visible_peer_addresses() {
+        let status = serde_json::json!({
+            "CurrentTailnet": { "MagicDNSSuffix": "Example-Tailnet.TS.NET." },
+            "Peer": {
+                "nodekey:one": {
+                    "TailscaleIPs": ["100.64.0.9", "fd7a:115c:a1e0::9"],
+                    "PrimaryRoutes": ["10.20.0.0/16", "0.0.0.0/0"]
+                },
+                "nodekey:bad": { "TailscaleIPs": ["not-an-ip"] }
+            }
+        });
+        let routes = dynamic_routes_from_status(&status);
+        assert_eq!(routes.domain_suffixes, ["example-tailnet.ts.net"]);
+        assert_eq!(routes.addresses.len(), 2);
+        assert!(routes.addresses.contains(&"100.64.0.9".parse().unwrap()));
+        assert!(
+            routes
+                .addresses
+                .contains(&"fd7a:115c:a1e0::9".parse().unwrap())
+        );
     }
 
     #[tokio::test]

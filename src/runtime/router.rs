@@ -18,7 +18,7 @@ use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Result, bail};
 use futures_util::stream::{self, StreamExt};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -52,6 +52,19 @@ pub struct Router {
     /// Process-local routing mode. This is deliberately outside the profile
     /// AST and copied into replacement snapshots during a hot reload.
     outbound: Arc<RwLock<OutboundState>>,
+    dynamic_routes: Arc<RwLock<BTreeMap<String, OwnedDynamicPolicyRoutes>>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DynamicPolicyRoutes {
+    pub domain_suffixes: Vec<String>,
+    pub addresses: Vec<IpAddr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedDynamicPolicyRoutes {
+    owner: u64,
+    routes: DynamicPolicyRoutes,
 }
 
 /// Process-wide rule evaluation mode controlled through the runtime API.
@@ -1728,7 +1741,83 @@ impl Router {
             first_resolving_cidr_rule,
             unindexed_rules,
             outbound: Arc::new(RwLock::new(OutboundState::default())),
+            dynamic_routes: Arc::new(RwLock::new(BTreeMap::new())),
         }
+    }
+
+    pub(crate) fn replace_dynamic_policy_routes(
+        &self,
+        policy: &str,
+        owner: u64,
+        mut routes: DynamicPolicyRoutes,
+    ) {
+        routes.domain_suffixes.sort();
+        routes.domain_suffixes.dedup();
+        routes.addresses.sort();
+        routes.addresses.dedup();
+        let mut dynamic = self
+            .dynamic_routes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if routes.domain_suffixes.is_empty() && routes.addresses.is_empty() {
+            if dynamic
+                .get(policy)
+                .is_some_and(|routes| routes.owner == owner)
+            {
+                dynamic.remove(policy);
+            }
+        } else {
+            dynamic.insert(
+                policy.to_string(),
+                OwnedDynamicPolicyRoutes { owner, routes },
+            );
+        }
+    }
+
+    pub(crate) fn clear_dynamic_policy_routes(&self, policy: &str, owner: u64) {
+        let mut dynamic = self
+            .dynamic_routes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if dynamic
+            .get(policy)
+            .is_some_and(|routes| routes.owner == owner)
+        {
+            dynamic.remove(policy);
+        }
+    }
+
+    fn dynamic_policy(&self, host: &str, ip: Option<IpAddr>) -> Option<String> {
+        let routes = self
+            .dynamic_routes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        routes.iter().find_map(|(policy, owned)| {
+            (ip.is_some_and(|ip| owned.routes.addresses.binary_search(&ip).is_ok())
+                || owned
+                    .routes
+                    .domain_suffixes
+                    .iter()
+                    .any(|suffix| domain_suffix_match(host, suffix)))
+            .then(|| policy.clone())
+        })
+    }
+
+    fn dynamic_override(
+        &self,
+        host: &str,
+        ip: Option<IpAddr>,
+        resolved_addresses: ResolvedAddresses,
+    ) -> Option<MatchDetail> {
+        let policy = self.dynamic_policy(host, ip)?;
+        Some(MatchDetail {
+            policy,
+            rule_index: None,
+            rule_type: "DYNAMIC-POLICY".into(),
+            rule_value: None,
+            resolved_ip: ip.map(|address| address.to_string()),
+            resolved_addresses,
+        })
     }
 
     /// Return the active process-wide outbound mode and remembered global
@@ -1875,6 +1964,10 @@ impl Router {
             |ip| ResolvedAddresses::resolved([ip]),
         );
         if let Some(detail) = self.outbound_override(meta.ip, resolved_addresses.clone()) {
+            return detail;
+        }
+        if let Some(detail) = self.dynamic_override(&host_cmp, meta.ip, resolved_addresses.clone())
+        {
             return detail;
         }
 
@@ -2063,6 +2156,9 @@ impl Router {
         if let Some(detail) = self.outbound_override(ip, resolved_addresses.clone()) {
             return detail;
         }
+        if let Some(detail) = self.dynamic_override(&host_cmp, ip, resolved_addresses.clone()) {
+            return detail;
+        }
         let indexed_hit = self.indexed_hit(&host_cmp, ip, 0);
         let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host_cmp);
         let detail = self
@@ -2079,6 +2175,9 @@ impl Router {
             |ip| ResolvedAddresses::resolved([ip]),
         );
         if let Some(detail) = self.outbound_override(ip, resolved_addresses.clone()) {
+            return detail;
+        }
+        if let Some(detail) = self.dynamic_override(&host_cmp, ip, resolved_addresses.clone()) {
             return detail;
         }
         let indexed_hit = self.indexed_hit(&host_cmp, ip, 0);
@@ -2500,6 +2599,70 @@ mod tests {
             Some("Preferred")
         );
         assert_eq!(dropped.outbound_mode(), (OutboundMode::Rule, None));
+    }
+
+    #[test]
+    fn dynamic_policy_routes_precede_profile_rules_but_follow_outbound_mode() {
+        let router = router("[Rule]\nFINAL,REJECT\n");
+        let routes = DynamicPolicyRoutes {
+            domain_suffixes: vec!["tailnet.example.test".into()],
+            addresses: vec![
+                "100.64.0.9".parse().unwrap(),
+                "fd7a:115c:a1e0::9".parse().unwrap(),
+            ],
+        };
+        router.replace_dynamic_policy_routes("Tailnet", 7, routes);
+
+        let domain = router.match_detail(
+            &RequestMeta {
+                host: "peer.tailnet.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(domain.policy, "Tailnet");
+        assert_eq!(domain.rule_type, "DYNAMIC-POLICY");
+        for host in ["100.64.0.9", "fd7a:115c:a1e0::9"] {
+            assert_eq!(
+                router.match_policy(&RequestMeta {
+                    host: host.into(),
+                    port: 443,
+                    ..Default::default()
+                }),
+                "Tailnet"
+            );
+        }
+
+        router.set_outbound_mode(OutboundMode::Direct, None);
+        assert_eq!(
+            router.match_policy(&RequestMeta {
+                host: "peer.tailnet.example.test".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "DIRECT"
+        );
+
+        router.clear_dynamic_policy_routes("Tailnet", 6);
+        router.set_outbound_mode(OutboundMode::Rule, None);
+        assert_eq!(
+            router.match_policy(&RequestMeta {
+                host: "100.64.0.9".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "Tailnet"
+        );
+        router.clear_dynamic_policy_routes("Tailnet", 7);
+        assert_eq!(
+            router.match_policy(&RequestMeta {
+                host: "100.64.0.9".into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "REJECT"
+        );
     }
 
     #[test]
