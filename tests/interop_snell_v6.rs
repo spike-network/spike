@@ -19,6 +19,8 @@ const PASSWORD: &str = "interop-password";
 const SERVER_VERSION: &str = "v6.0.0rc";
 const SERVER_BIN_SHA256: &str = "02fa15ac1e18cde6a3e072eeb5d15328c7fd759dbefb1e77e33891a71a1202ae";
 const SERVER_PORT: u16 = 8392; // v4/v5 tests use 8388-8391
+const SERVER_HOST: &str = "snell-v6.test";
+const HTTP_RELAY_PORT: u16 = 8080;
 const DOWNLOAD_URL: &str = "https://dl.nssurge.com/snell/snell-server-v6.0.0rc-linux-amd64.zip";
 
 const ECHO_HOST: &str = "host.test";
@@ -110,6 +112,7 @@ impl SnellServer {
                 interop::reference_image("debian-snell-runtime").unwrap(),
             )
             .network(network)
+            .network_alias(SERVER_HOST)
             .publish(PublishedPort::tcp(SERVER_PORT))
             .mount_read_only(&bin, "/snell/snell-server")
             .mount_read_only(&conf, "/conf/snell.conf")
@@ -176,6 +179,21 @@ struct SpikeProcess {
 
 impl SpikeProcess {
     async fn start(server_port: u16, mode: &str, reuse: bool) -> Self {
+        Self::start_with_endpoint("127.0.0.1", server_port, mode, reuse, None).await
+    }
+
+    async fn start_chained(http_relay_port: u16, mode: &str, reuse: bool) -> Self {
+        Self::start_with_endpoint(SERVER_HOST, SERVER_PORT, mode, reuse, Some(http_relay_port))
+            .await
+    }
+
+    async fn start_with_endpoint(
+        server_host: &str,
+        server_port: u16,
+        mode: &str,
+        reuse: bool,
+        http_relay_port: Option<u16>,
+    ) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
         while socks_port == http_port {
@@ -190,11 +208,18 @@ impl SpikeProcess {
             std::process::id()
         ));
         let reuse_param = if reuse { ", reuse=true" } else { "" };
+        let (foundation, underlying_param) = match http_relay_port {
+            Some(port) => (
+                format!("Foundation = http, 127.0.0.1, {port}\n"),
+                ", underlying-proxy=Foundation",
+            ),
+            None => (String::new(), ""),
+        };
         std::fs::write(
             &profile,
             format!(
                 "[General]\nloglevel = debug\n\
-                 [Proxy]\nV6 = snell, 127.0.0.1, {server_port}, psk={PASSWORD}, version=6, mode={mode}{reuse_param}\n\
+                 [Proxy]\n{foundation}V6 = snell, {server_host}, {server_port}, psk={PASSWORD}, version=6, mode={mode}{reuse_param}{underlying_param}\n\
                  [Rule]\nFINAL,V6\n"
             ),
         )
@@ -315,6 +340,22 @@ async fn echo_round_trip(spike_http_port: u16, echo_port: u16) {
 async fn snell_v6_three_modes_interoperate() {
     let network = DockerNetwork::start("snell-v6", false).unwrap();
     let echo = start_echo_service(&network);
+    let relay = DockerService::start(
+        DockerServiceSpec::new(
+            "snell-v6-http-relay",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(HTTP_RELAY_PORT))
+        .command(["-L", "http://:8080"]),
+    )
+    .unwrap();
+    relay
+        .wait_for_tcp(HTTP_RELAY_PORT, Duration::from_secs(30))
+        .unwrap();
+    let relay_port = relay
+        .host_port(PublishedPort::tcp(HTTP_RELAY_PORT))
+        .unwrap();
 
     for mode in ["default", "unshaped", "unsafe-raw"] {
         let server = SnellServer::start(&network, mode);
@@ -326,8 +367,17 @@ async fn snell_v6_three_modes_interoperate() {
         let spike_reuse = SpikeProcess::start(server_port, mode, true).await;
         echo_round_trip(spike_reuse.http_port, ECHO_PORT).await;
         echo_round_trip(spike_reuse.http_port, ECHO_PORT).await;
+
+        let spike_chained = SpikeProcess::start_chained(relay_port, mode, true).await;
+        echo_round_trip(spike_chained.http_port, ECHO_PORT).await;
+        udp_round_trip(spike_chained.socks_port).await;
     }
 
+    let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
+    assert!(
+        relay_log.contains("gogost/gost:3.2.6@sha256:"),
+        "{relay_log}"
+    );
     drop(echo);
     network.stop().unwrap();
 }
