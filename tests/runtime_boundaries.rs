@@ -573,6 +573,20 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
             .contains("no remote")
     );
 
+    let provider_refresh_task = raw_control_request(
+        api_port,
+        b"POST /provider-refreshes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    assert!(provider_refresh_task.starts_with(b"HTTP/1.1 409 Conflict\r\n"));
+
+    let missing_provider_refresh_task = raw_control_request(
+        api_port,
+        b"GET /provider-refreshes/999 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(missing_provider_refresh_task.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+
     for (request, status, silent_rejection_allowed) in [
         (
             "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),

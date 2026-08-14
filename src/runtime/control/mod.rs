@@ -59,9 +59,8 @@ use tracing::{error, info, warn};
 
 const POLICY_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const POLICY_STATUS_CONCURRENCY: usize = 4;
+const MAX_PROVIDER_REFRESH_TASKS: usize = 32;
 
-#[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn unix_time_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -253,6 +252,8 @@ pub struct ControlPlane {
     provider_refresh_state: ProviderRefreshState,
     provider_refresh_notify: tokio::sync::Notify,
     provider_refresh_lock: tokio::sync::Mutex<()>,
+    provider_refresh_tasks: StdMutex<BTreeMap<u64, crate::runtime::ControlProviderRefreshTask>>,
+    provider_refresh_task_ids: AtomicU64,
     reload_lock: tokio::sync::Mutex<()>,
     outbound_lock: tokio::sync::Mutex<()>,
     selection_lock: tokio::sync::Mutex<()>,
@@ -323,6 +324,8 @@ impl ControlPlane {
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
             provider_refresh_notify: tokio::sync::Notify::new(),
             provider_refresh_lock: tokio::sync::Mutex::new(()),
+            provider_refresh_tasks: StdMutex::new(BTreeMap::new()),
+            provider_refresh_task_ids: AtomicU64::new(0),
             reload_lock: tokio::sync::Mutex::new(()),
             outbound_lock: tokio::sync::Mutex::new(()),
             selection_lock: tokio::sync::Mutex::new(()),
@@ -657,6 +660,115 @@ impl ControlPlane {
             ok: true,
             refreshing,
             providers,
+        }
+    }
+
+    pub(crate) fn start_provider_refresh_task(
+        self: &Arc<Self>,
+        provider_id: Option<String>,
+    ) -> std::result::Result<crate::runtime::ControlProviderRefreshTask, ProviderRefreshRequestError>
+    {
+        if self.provider_refresh_status().refreshing {
+            return Err(ProviderRefreshRequestError::Busy);
+        }
+        let snap = self.current();
+        let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
+        let inventory = list_external_providers(
+            &snap.profile,
+            snap.engine.table(),
+            &self.directories.cache_dir,
+            base_dir,
+        );
+        if inventory.is_empty() {
+            return Err(ProviderRefreshRequestError::Disabled);
+        }
+        if provider_id
+            .as_deref()
+            .is_some_and(|id| find_external_provider(&inventory, id).is_none())
+        {
+            return Err(ProviderRefreshRequestError::NotFound);
+        }
+
+        let id = self
+            .provider_refresh_task_ids
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let task = crate::runtime::ControlProviderRefreshTask {
+            schema_version: crate::runtime::CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION,
+            id,
+            status: crate::runtime::ControlProviderRefreshTaskStatus::Running,
+            provider_id: provider_id.clone(),
+            started_at_unix_ms: unix_time_millis(),
+            completed_at_unix_ms: None,
+            revision: None,
+            error: None,
+        };
+        {
+            let mut tasks = self
+                .provider_refresh_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if tasks.values().any(|task| {
+                task.status == crate::runtime::ControlProviderRefreshTaskStatus::Running
+            }) {
+                return Err(ProviderRefreshRequestError::Busy);
+            }
+            while tasks.len() >= MAX_PROVIDER_REFRESH_TASKS {
+                let Some(oldest) = tasks.keys().next().copied() else {
+                    break;
+                };
+                tasks.remove(&oldest);
+            }
+            tasks.insert(id, task.clone());
+        }
+
+        let plane = Arc::clone(self);
+        tokio::spawn(async move {
+            let result = plane
+                .force_refresh_providers_request(provider_id.as_deref())
+                .await;
+            plane.finish_provider_refresh_task(id, result);
+        });
+        Ok(task)
+    }
+
+    pub(crate) fn provider_refresh_task(
+        &self,
+        id: u64,
+    ) -> Option<crate::runtime::ControlProviderRefreshTask> {
+        self.provider_refresh_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    fn finish_provider_refresh_task(
+        &self,
+        id: u64,
+        result: std::result::Result<
+            crate::runtime::ControlProviderRefreshResult,
+            ProviderRefreshRequestError,
+        >,
+    ) {
+        let mut tasks = self
+            .provider_refresh_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(task) = tasks.get_mut(&id) else {
+            return;
+        };
+        task.completed_at_unix_ms = Some(unix_time_millis());
+        match result {
+            Ok(refreshed) => {
+                task.status = crate::runtime::ControlProviderRefreshTaskStatus::Succeeded;
+                task.revision = Some(refreshed.reload.revision);
+                task.error = None;
+            }
+            Err(error) => {
+                task.status = crate::runtime::ControlProviderRefreshTaskStatus::Failed;
+                task.error = Some(bounded_provider_refresh_error(&error));
+            }
         }
     }
 
@@ -1736,6 +1848,14 @@ pub(crate) enum ProviderRefreshRequestError {
     Failed(anyhow::Error),
 }
 
+fn bounded_provider_refresh_error(error: &ProviderRefreshRequestError) -> String {
+    let detail = match error {
+        ProviderRefreshRequestError::Failed(error) => format!("{error:#}"),
+        other => other.to_string(),
+    };
+    detail.chars().take(512).collect()
+}
+
 fn control_provider_from_external(
     provider: ExternalProvider,
     refreshing: bool,
@@ -2549,6 +2669,11 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/metrics.json", get(control_metrics_json))
         .route("/providers", get(control_providers))
         .route("/providers/refresh", post(control_provider_refresh))
+        .route("/provider-refreshes", post(control_provider_refresh_start))
+        .route(
+            "/provider-refreshes/{id}",
+            get(control_provider_refresh_task),
+        )
         .route("/rules/match", get(control_rule_match))
         .route("/rules/explain", post(control_route_explain))
         // Embedded spike-web SPA assets (`http-api-web-dashboard` only).
@@ -3264,16 +3389,9 @@ async fn control_providers(State(state): State<ControlApiState>) -> Response {
 }
 
 async fn control_provider_refresh(State(state): State<ControlApiState>, body: Bytes) -> Response {
-    let id = if body.is_empty() {
-        None
-    } else {
-        match parse_json_value(&body) {
-            Ok(value) => value
-                .get("id")
-                .and_then(|value| value.as_str())
-                .map(str::to_owned),
-            Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
-        }
+    let id = match parse_provider_refresh_id(&body) {
+        Ok(id) => id,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
     };
     match state
         .plane
@@ -3292,6 +3410,50 @@ async fn control_provider_refresh(State(state): State<ControlApiState>, body: By
             control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
         }
     }
+}
+
+async fn control_provider_refresh_start(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let provider_id = match parse_provider_refresh_id(&body) {
+        Ok(id) => id,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    match state.plane.start_provider_refresh_task(provider_id) {
+        Ok(task) => control_json(StatusCode::ACCEPTED, task),
+        Err(error @ ProviderRefreshRequestError::Disabled)
+        | Err(error @ ProviderRefreshRequestError::Busy) => {
+            control_error(StatusCode::CONFLICT, error.to_string())
+        }
+        Err(error @ ProviderRefreshRequestError::NotFound) => {
+            control_error(StatusCode::NOT_FOUND, error.to_string())
+        }
+        Err(ProviderRefreshRequestError::Failed(error)) => {
+            control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+        }
+    }
+}
+
+async fn control_provider_refresh_task(
+    State(state): State<ControlApiState>,
+    AxumPath(id): AxumPath<u64>,
+) -> Response {
+    match state.plane.provider_refresh_task(id) {
+        Some(task) => control_json(StatusCode::OK, task),
+        None => control_error(StatusCode::NOT_FOUND, "provider refresh task not found"),
+    }
+}
+
+fn parse_provider_refresh_id(body: &[u8]) -> std::result::Result<Option<String>, String> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let value = parse_json_value(body)?;
+    Ok(value
+        .get("id")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned))
 }
 
 async fn control_group_select(

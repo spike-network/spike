@@ -25,6 +25,7 @@ pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_OUTBOUND_SCHEMA_VERSION: u32 = 1;
@@ -345,6 +346,31 @@ pub struct ControlProviderRefreshResult {
     /// Fresh inventory after a successful refresh (mtime/status).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<ControlProvider>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlProviderRefreshTaskStatus {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// One asynchronous operator-requested provider refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviderRefreshTask {
+    pub schema_version: u32,
+    pub id: u64,
+    pub status: ControlProviderRefreshTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    pub started_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One external policy-path or remote ruleset source.
@@ -1318,6 +1344,29 @@ impl ControlApiClient {
         Ok(refreshed)
     }
 
+    pub fn start_provider_refresh_task(
+        &self,
+        request: &ControlProviderRefreshRequest,
+    ) -> Result<ControlProviderRefreshTask, ControlClientError> {
+        let task: ControlProviderRefreshTask = if request.id.is_some() {
+            self.post_json_body("provider-refreshes", request)?
+        } else {
+            self.post_json("provider-refreshes")?
+        };
+        validate_provider_refresh_task(&task)?;
+        Ok(task)
+    }
+
+    pub fn provider_refresh_task(
+        &self,
+        id: u64,
+    ) -> Result<ControlProviderRefreshTask, ControlClientError> {
+        let task: ControlProviderRefreshTask =
+            self.get_json(&format!("provider-refreshes/{id}"))?;
+        validate_provider_refresh_task(&task)?;
+        Ok(task)
+    }
+
     pub fn groups(&self) -> Result<ControlGroups, ControlClientError> {
         let groups: ControlGroups = self.get_json("groups")?;
         validate_group_payload(groups.schema_version, groups.ok, "group list")?;
@@ -1637,6 +1686,34 @@ impl ControlApiClient {
             None => endpoint.to_string(),
         }
     }
+}
+
+fn validate_provider_refresh_task(
+    task: &ControlProviderRefreshTask,
+) -> Result<(), ControlClientError> {
+    let valid_status = match task.status {
+        ControlProviderRefreshTaskStatus::Running => {
+            task.completed_at_unix_ms.is_none() && task.revision.is_none() && task.error.is_none()
+        }
+        ControlProviderRefreshTaskStatus::Succeeded => {
+            task.completed_at_unix_ms.is_some() && task.revision.is_some() && task.error.is_none()
+        }
+        ControlProviderRefreshTaskStatus::Failed => {
+            task.completed_at_unix_ms.is_some()
+                && task.revision.is_none()
+                && task.error.as_ref().is_some_and(|error| !error.is_empty())
+        }
+    };
+    if task.schema_version != CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION
+        || task.id == 0
+        || task.started_at_unix_ms == 0
+        || !valid_status
+    {
+        return Err(ControlClientError::InvalidReload(
+            "provider refresh task response invariants are invalid".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn classification_for_changes(

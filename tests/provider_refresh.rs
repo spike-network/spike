@@ -309,6 +309,35 @@ impl RunningSpike {
             .unwrap()
     }
 
+    fn start_refresh_task(&self) -> reqwest::blocking::Response {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{}/provider-refreshes", self.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+    }
+
+    fn refresh_task(&self, id: u64) -> Value {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{}/provider-refreshes/{id}", self.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .map(|body| serde_json::from_str(&body).unwrap())
+            .unwrap()
+    }
+
     fn expire_ruleset_cache(&self) {
         let directory = self.root.join("cache/spike/ruleset");
         let paths: Vec<_> = std::fs::read_dir(&directory)
@@ -470,6 +499,37 @@ fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
     assert_eq!(status["provider_refresh"]["last_result"], "error");
     assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
     assert_eq!(runtime.dns_addresses("operator.example"), ["192.0.2.44"]);
+}
+
+#[test]
+fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    let mut runtime = RunningSpike::start_with_interval(&server, 60);
+    wait_for_member(&mut runtime, &server, "Node-A");
+    let initial_revision = runtime.status()["revision"].as_u64().unwrap();
+
+    server.serve_policy("Node-B");
+    let started = runtime.start_refresh_task();
+    assert_eq!(started.status(), reqwest::StatusCode::ACCEPTED);
+    let started: Value = serde_json::from_str(&started.text().unwrap()).unwrap();
+    assert_eq!(started["schema_version"], 1);
+    assert_eq!(started["status"], "running");
+    let task_id = started["id"].as_u64().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let completed = loop {
+        let task = runtime.refresh_task(task_id);
+        if task["status"] == "succeeded" {
+            break task;
+        }
+        assert_eq!(task["status"], "running", "{task}");
+        assert!(Instant::now() < deadline, "provider refresh task timed out");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(completed["completed_at_unix_ms"].as_u64().unwrap() > 0);
+    assert!(completed["revision"].as_u64().unwrap() > initial_revision);
+    assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
 }
 
 #[test]
