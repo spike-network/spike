@@ -143,6 +143,16 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
         modifiers: &[],
     },
     RuleTypeSchema {
+        name: "CELLULAR-RADIO",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
+        name: "CELLULAR-CARRIER",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
         name: "SUBNET",
         arity: RuleArity::ValuePolicy,
         modifiers: &[],
@@ -209,6 +219,8 @@ const PRE_MATCHING_RULE_TYPES: &[&str] = &[
     "SRC-IP",
     "SRC-PORT",
     "DEST-PORT",
+    "CELLULAR-RADIO",
+    "CELLULAR-CARRIER",
     "SUBNET",
     "RULE-SET",
     "AND",
@@ -624,6 +636,44 @@ fn validate_parsed_rule(
                     section: Some("Rule".into()),
                 });
             }
+            "CELLULAR-RADIO"
+                if !matches!(
+                    val.as_str(),
+                    "GPRS"
+                        | "Edge"
+                        | "WCDMA"
+                        | "HSDPA"
+                        | "HSUPA"
+                        | "CDMA1x"
+                        | "CDMAEVDORev0"
+                        | "CDMAEVDORevA"
+                        | "CDMAEVDORevB"
+                        | "eHRPD"
+                        | "HRPD"
+                        | "LTE"
+                        | "NRNSA"
+                        | "NR"
+                ) =>
+            {
+                diags.push(Diagnostic {
+                    severity: sev(schema_as_error),
+                    message: format!("CELLULAR-RADIO value `{val}` is not a recognized radio type"),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Rule".into()),
+                });
+            }
+            "CELLULAR-CARRIER"
+                if val.is_empty() || !val.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                diags.push(Diagnostic {
+                    severity: sev(schema_as_error),
+                    message: format!("CELLULAR-CARRIER value `{val}` must contain MCC+MNC digits"),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Rule".into()),
+                });
+            }
             _ => {}
         }
     }
@@ -949,6 +999,33 @@ mod tests {
                 validate_rules(&profile, &profile.all_policy_names(), true, true, true);
             assert!(diagnostics.is_empty(), "rejected {value}: {diagnostics:?}");
         }
+    }
+
+    #[test]
+    fn validates_cellular_rule_values() {
+        let profile = crate::profile::parse_str(
+            "[Rule]\nCELLULAR-RADIO,LTE,DIRECT\nCELLULAR-RADIO,Edge,DIRECT\nCELLULAR-CARRIER,310260,DIRECT\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let (diagnostics, _) =
+            validate_rules(&profile, &profile.all_policy_names(), true, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let invalid = crate::profile::parse_str(
+            "[Rule]\nCELLULAR-RADIO,lte,DIRECT\nCELLULAR-CARRIER,carrier,DIRECT\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let (diagnostics, _) =
+            validate_rules(&invalid, &invalid.all_policy_names(), true, true, true);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .count(),
+            2
+        );
     }
 
     #[test]

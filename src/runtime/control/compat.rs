@@ -234,6 +234,8 @@ const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("DEST-PORT", CapabilityStatus::Active),
     registered("PROTOCOL", CapabilityStatus::Active),
     registered("HOSTNAME-TYPE", CapabilityStatus::Active),
+    registered("CELLULAR-RADIO", CapabilityStatus::Partial),
+    registered("CELLULAR-CARRIER", CapabilityStatus::Partial),
     registered("SUBNET", CapabilityStatus::Partial),
     registered("SCRIPT", CapabilityStatus::Partial),
     registered("RULE-SET", CapabilityStatus::Partial),
@@ -1138,7 +1140,11 @@ fn rule_classification(name: &str) -> Classification {
         ),
         "SUBNET" => classified(
             CapabilityStatus::Partial,
-            "supports local interface CIDRs and optional SPIKE_SSID but not all network metadata",
+            "uses the current Linux interface snapshot plus optional injected Wi-Fi and cellular metadata",
+        ),
+        "CELLULAR-RADIO" | "CELLULAR-CARRIER" => classified(
+            CapabilityStatus::Partial,
+            "matches injected Linux cellular metadata and does not fabricate unavailable platform state",
         ),
         "SCRIPT" => classified(
             CapabilityStatus::Partial,

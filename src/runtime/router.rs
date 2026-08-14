@@ -245,6 +245,9 @@ pub struct RequestMeta {
     pub dns_failed: bool,
     /// Optional Wi-Fi SSID (SUBNET,SSID:…); may come from env SPIKE_SSID.
     pub network_ssid: Option<String>,
+    /// Optional per-request network snapshot. Normal inbounds use the cached
+    /// host snapshot; tests and future gateway metadata sources can override it.
+    pub(crate) network: Option<crate::runtime::network::NetworkSnapshot>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -351,6 +354,14 @@ enum MatchRule {
         kind: HostnameType,
         policy: String,
     },
+    CellularRadio {
+        radio: String,
+        policy: String,
+    },
+    CellularCarrier {
+        carrier: String,
+        policy: String,
+    },
     Subnet {
         expr: Option<NetworkExpression>,
         policy: String,
@@ -443,6 +454,12 @@ enum MatchCond {
     },
     HostnameType {
         kind: HostnameType,
+    },
+    CellularRadio {
+        radio: String,
+    },
+    CellularCarrier {
+        carrier: String,
     },
     Subnet {
         expr: Option<NetworkExpression>,
@@ -726,6 +743,14 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
         "HOSTNAME-TYPE" => HostnameType::parse(value).map_or(MatchRule::Skip, |kind| {
             MatchRule::HostnameType { kind, policy }
         }),
+        "CELLULAR-RADIO" => MatchRule::CellularRadio {
+            radio: value.to_string(),
+            policy,
+        },
+        "CELLULAR-CARRIER" => MatchRule::CellularCarrier {
+            carrier: value.to_string(),
+            policy,
+        },
         "SUBNET" => MatchRule::Subnet {
             expr: NetworkExpression::parse(value).ok(),
             policy,
@@ -886,6 +911,8 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
         MatchRule::DestPort { ports, .. } => MatchCond::DestPort { ports },
         MatchRule::Protocol { proto, .. } => MatchCond::Protocol { proto },
         MatchRule::HostnameType { kind, .. } => MatchCond::HostnameType { kind },
+        MatchRule::CellularRadio { radio, .. } => MatchCond::CellularRadio { radio },
+        MatchRule::CellularCarrier { carrier, .. } => MatchCond::CellularCarrier { carrier },
         MatchRule::Subnet { expr, .. } => MatchCond::Subnet { expr },
         MatchRule::Script { name, .. } => MatchCond::Script { name },
         MatchRule::And { children, .. } => MatchCond::And { children },
@@ -1040,16 +1067,36 @@ fn is_quic_packet(payload: &[u8], destination_port: u16) -> bool {
     }
 }
 
-fn subnet_match(expr: &Option<NetworkExpression>, meta: &RequestMeta) -> bool {
-    let Some(expr) = expr else {
-        return false;
-    };
-    let mut network = crate::runtime::network::current();
+fn request_network(meta: &RequestMeta) -> crate::runtime::network::NetworkSnapshot {
+    let mut network = meta
+        .network
+        .clone()
+        .unwrap_or_else(crate::runtime::network::current);
     if let Some(ssid) = meta.network_ssid.as_deref().filter(|ssid| !ssid.is_empty()) {
         network.ssid = Some(ssid.to_string());
         network.network_type = Some(crate::runtime::network::NetworkType::Wifi);
     }
+    network
+}
+
+fn subnet_match(expr: &Option<NetworkExpression>, meta: &RequestMeta) -> bool {
+    let Some(expr) = expr else {
+        return false;
+    };
+    let network = request_network(meta);
     expr.matches(&network)
+}
+
+fn cellular_radio_match(expected: &str, meta: &RequestMeta) -> bool {
+    let network = request_network(meta);
+    network.network_type != Some(crate::runtime::network::NetworkType::Wifi)
+        && network.cellular_radio.as_deref() == Some(expected)
+}
+
+fn cellular_carrier_match(expected: &str, meta: &RequestMeta) -> bool {
+    let network = request_network(meta);
+    network.network_type != Some(crate::runtime::network::NetworkType::Wifi)
+        && network.mccmnc.as_deref() == Some(expected)
 }
 
 fn script_match(scripts: &HashMap<String, String>, name: &str, meta: &RequestMeta) -> bool {
@@ -1234,6 +1281,8 @@ impl<'a> MatchCtx<'a> {
             MatchCond::DestPort { ports } => ports.contains(self.meta.port),
             MatchCond::Protocol { proto } => protocol_match(self.meta.protocol.as_deref(), proto),
             MatchCond::HostnameType { kind } => kind.matches(host),
+            MatchCond::CellularRadio { radio } => cellular_radio_match(radio, self.meta),
+            MatchCond::CellularCarrier { carrier } => cellular_carrier_match(carrier, self.meta),
             MatchCond::Subnet { expr } => subnet_match(expr, self.meta),
             MatchCond::Script { name } => script_match(self.scripts, name, self.meta),
             MatchCond::And { children } => children.iter().all(|c| self.cond(c)),
@@ -1308,6 +1357,10 @@ impl<'a> MatchCtx<'a> {
                 protocol_match(self.meta.protocol.as_deref(), proto)
             }
             MatchRule::HostnameType { kind, .. } => kind.matches(self.host),
+            MatchRule::CellularRadio { radio, .. } => cellular_radio_match(radio, self.meta),
+            MatchRule::CellularCarrier { carrier, .. } => {
+                cellular_carrier_match(carrier, self.meta)
+            }
             MatchRule::Subnet { expr, .. } => subnet_match(expr, self.meta),
             MatchRule::Script { name, .. } => script_match(self.scripts, name, self.meta),
             MatchRule::And { children, .. } => children.iter().all(|c| self.cond(c)),
@@ -1453,6 +1506,8 @@ fn rule_policy(rule: &MatchRule) -> Option<&str> {
         | MatchRule::DestPort { policy, .. }
         | MatchRule::Protocol { policy, .. }
         | MatchRule::HostnameType { policy, .. }
+        | MatchRule::CellularRadio { policy, .. }
+        | MatchRule::CellularCarrier { policy, .. }
         | MatchRule::Subnet { policy, .. }
         | MatchRule::Script { policy, .. }
         | MatchRule::And { policy, .. }
@@ -1483,6 +1538,8 @@ fn rule_type_name(r: &MatchRule) -> &'static str {
         MatchRule::DestPort { .. } => "DEST-PORT",
         MatchRule::Protocol { .. } => "PROTOCOL",
         MatchRule::HostnameType { .. } => "HOSTNAME-TYPE",
+        MatchRule::CellularRadio { .. } => "CELLULAR-RADIO",
+        MatchRule::CellularCarrier { .. } => "CELLULAR-CARRIER",
         MatchRule::Subnet { .. } => "SUBNET",
         MatchRule::Script { .. } => "SCRIPT",
         MatchRule::And { .. } => "AND",
@@ -4004,6 +4061,50 @@ FINAL,DIRECT
             }),
             "PROXY"
         );
+    }
+
+    #[test]
+    fn cellular_rules_match_injected_network_metadata() {
+        let network = crate::runtime::network::NetworkSnapshot {
+            network_type: Some(crate::runtime::network::NetworkType::Cellular),
+            mccmnc: Some("310260".into()),
+            cellular_radio: Some("LTE".into()),
+            ..Default::default()
+        };
+        let meta = RequestMeta {
+            host: "service.example.test".into(),
+            port: 443,
+            network: Some(network.clone()),
+            ..Default::default()
+        };
+
+        let carrier = router(
+            "[Rule]\nCELLULAR-CARRIER,310260,CARRIER\nCELLULAR-RADIO,LTE,RADIO\nFINAL,DIRECT\n",
+        );
+        assert_eq!(carrier.match_policy(&meta), "CARRIER");
+
+        let radio = router("[Rule]\nCELLULAR-RADIO,LTE,RADIO\nFINAL,DIRECT\n");
+        assert_eq!(radio.match_policy(&meta), "RADIO");
+
+        let logical = router(
+            "[Rule]\nAND,((CELLULAR-RADIO,LTE),(CELLULAR-CARRIER,310260)),BOTH\nFINAL,DIRECT\n",
+        );
+        assert_eq!(logical.match_policy(&meta), "BOTH");
+
+        let early = router("[Rule]\nCELLULAR-CARRIER,310260,REJECT,pre-matching\nFINAL,DIRECT\n");
+        assert_eq!(
+            early.match_pre_matching(&meta, None).unwrap().rule_type,
+            "CELLULAR-CARRIER"
+        );
+
+        let wifi = RequestMeta {
+            network: Some(crate::runtime::network::NetworkSnapshot {
+                network_type: Some(crate::runtime::network::NetworkType::Wifi),
+                ..network
+            }),
+            ..meta
+        };
+        assert_eq!(carrier.match_policy(&wifi), "DIRECT");
     }
 
     #[test]

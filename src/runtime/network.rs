@@ -20,6 +20,7 @@ pub(crate) struct NetworkSnapshot {
     pub(crate) routers: Vec<IpAddr>,
     pub(crate) network_type: Option<NetworkType>,
     pub(crate) mccmnc: Option<String>,
+    pub(crate) cellular_radio: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +141,7 @@ fn capture() -> NetworkSnapshot {
     let ssid = env_value("SPIKE_SSID");
     let bssid = env_value("SPIKE_BSSID");
     let mccmnc = env_value("SPIKE_MCCMNC");
+    let cellular_radio = env_value("SPIKE_CELLULAR_RADIO");
     let (routers, default_interface) = default_routes();
     let mut network_type = env_value("SPIKE_NETWORK_TYPE")
         .as_deref()
@@ -157,6 +159,7 @@ fn capture() -> NetworkSnapshot {
         routers,
         network_type,
         mccmnc,
+        cellular_radio,
     }
 }
 
@@ -305,6 +308,7 @@ mod tests {
             routers: vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
             network_type: Some(NetworkType::Wifi),
             mccmnc: Some("310260".into()),
+            cellular_radio: Some("LTE".into()),
         };
         assert!(
             NetworkExpression::parse("SSID:Office-*")
