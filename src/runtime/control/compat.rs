@@ -204,6 +204,8 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("socks-listen-port", CapabilityStatus::Active),
     registered("dns-failed-server", CapabilityStatus::Active),
     registered("doh-server", CapabilityStatus::Active),
+    registered("doh-skip-cert-verification", CapabilityStatus::Active),
+    registered("doh-follow-outbound-mode", CapabilityStatus::Active),
     registered("include-all-networks", CapabilityStatus::ParseOnly),
     registered("include-local-networks", CapabilityStatus::ParseOnly),
     registered("include-apns", CapabilityStatus::ParseOnly),
@@ -982,11 +984,11 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "configures TCP DNS, DoH, DoH3, DoT, or DoQ upstreams",
         ),
-        "encrypted-dns-skip-cert-verification" => classified(
+        "encrypted-dns-skip-cert-verification" | "doh-skip-cert-verification" => classified(
             CapabilityStatus::Active,
             "controls certificate verification for encrypted DNS",
         ),
-        "encrypted-dns-follow-outbound-mode" => classified(
+        "encrypted-dns-follow-outbound-mode" | "doh-follow-outbound-mode" => classified(
             CapabilityStatus::Active,
             "routes TCP DNS, DoH, DoH3, DoT, and DoQ endpoint connections through ordered rules and policies",
         ),

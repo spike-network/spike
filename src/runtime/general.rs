@@ -742,12 +742,12 @@ impl GeneralSettings {
                 "encrypted-dns-server" | "doh-server" => {
                     s.encrypted_dns_server = Some(v.to_string());
                 }
-                "encrypted-dns-follow-outbound-mode" => {
+                "encrypted-dns-follow-outbound-mode" | "doh-follow-outbound-mode" => {
                     if let Some(b) = parse_bool(v) {
                         s.encrypted_dns_follow_outbound_mode = b;
                     }
                 }
-                "encrypted-dns-skip-cert-verification" => {
+                "encrypted-dns-skip-cert-verification" | "doh-skip-cert-verification" => {
                     if let Some(b) = parse_bool(v) {
                         s.encrypted_dns_skip_cert_verify = b;
                     }
@@ -966,6 +966,21 @@ mod tests {
         .unwrap();
         let g = GeneralSettings::from_profile(&p);
         assert_eq!(g.loglevel, LogLevel::Info);
+    }
+
+    #[test]
+    fn legacy_doh_flags_feed_encrypted_dns_settings() {
+        let profile = parse_str(
+            "[General]\ndoh-follow-outbound-mode=true\ndoh-skip-cert-verification=true\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let settings = GeneralSettings::from_profile(&profile);
+        assert!(settings.encrypted_dns_follow_outbound_mode);
+        assert!(settings.encrypted_dns_skip_cert_verify);
     }
 
     #[test]

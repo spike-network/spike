@@ -387,6 +387,16 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
         platform: GeneralPlatform::All,
     },
     GeneralKeySpec {
+        name: "doh-skip-cert-verification",
+        kind: GeneralValueKind::Bool,
+        platform: GeneralPlatform::All,
+    },
+    GeneralKeySpec {
+        name: "doh-follow-outbound-mode",
+        kind: GeneralValueKind::Bool,
+        platform: GeneralPlatform::All,
+    },
+    GeneralKeySpec {
         name: "include-all-networks",
         kind: GeneralValueKind::Bool,
         platform: GeneralPlatform::All,
@@ -581,6 +591,8 @@ mod tests {
     fn known_keys() {
         assert!(is_known_general_key("loglevel"));
         assert!(is_known_general_key("DNS-Server"));
+        assert!(is_known_general_key("doh-follow-outbound-mode"));
+        assert!(is_known_general_key("doh-skip-cert-verification"));
         assert!(is_known_general_key("block-quic"));
         assert!(!is_known_general_key("not-a-real-key-xyz"));
     }
