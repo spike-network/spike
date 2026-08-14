@@ -5,8 +5,7 @@
 //! AND/OR/NOT, FINAL (+ dns-failed), with DNS resolve and no-resolve.
 
 use crate::profile::{
-    ExpandOptions, ExpandedRule, Profile, Severity, collect_remote_ruleset_urls,
-    expand_profile_rules,
+    ExpandOptions, ExpandedRule, Profile, Severity, collect_remote_rulesets, expand_profile_rules,
 };
 use crate::profile::{ParsedRule, parse_rule_line, split_rule_csv};
 use crate::runtime::dns::DnsResolver;
@@ -1607,21 +1606,22 @@ impl Router {
         update_interval: Duration,
         fetch_policy: &remote_cache::RemoteFetchPolicy,
     ) -> Result<(Self, HashMap<String, String>, usize)> {
-        let urls = collect_remote_ruleset_urls(profile);
+        let resources = collect_remote_rulesets(profile, update_interval);
         let mut remote_texts = HashMap::new();
         let mut load_errors = Vec::new();
         let mut loaded = 0usize;
-        let loads = stream::iter(urls.into_iter().map(|url| {
+        let loads = stream::iter(resources.into_iter().map(|resource| {
             let base_dir = &base_dir;
             let remote_opts = &remote_opts;
             async move {
+                let url = resource.url;
                 let safe_url = remote_cache::redact_remote_url(&url);
                 let result = remote_cache::load_text_with_policy(
                     &url,
                     base_dir,
                     "ruleset",
                     "ruleset",
-                    update_interval,
+                    resource.update_interval.unwrap_or(Duration::MAX),
                     remote_opts,
                     fetch_policy,
                 )

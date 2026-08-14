@@ -1,6 +1,6 @@
 //! Background refresh planning and observable scheduler state.
 
-use crate::profile::{Profile, collect_remote_ruleset_urls};
+use crate::profile::{DEFAULT_RULESET_UPDATE_INTERVAL, Profile, collect_remote_rulesets};
 use crate::runtime::ControlProviderRefresh;
 use crate::runtime::policy::PolicyTable;
 use crate::runtime::provider::remote_cache;
@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub(crate) const RULESET_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const RULESET_REFRESH_INTERVAL: Duration = DEFAULT_RULESET_UPDATE_INTERVAL;
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_REFRESH_SLEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const MAX_JITTER: Duration = Duration::from_secs(60);
@@ -47,10 +47,13 @@ impl ProviderRefreshPlan {
             plan.consider(remaining, interval);
         }
 
-        for url in collect_remote_ruleset_urls(profile) {
-            let interval = RULESET_REFRESH_INTERVAL;
-            let remaining = remote_cache::next_refresh_after(cache_root, "ruleset", &url, interval);
+        for resource in collect_remote_rulesets(profile, RULESET_REFRESH_INTERVAL) {
             plan.ruleset_providers += 1;
+            let Some(interval) = resource.update_interval else {
+                continue;
+            };
+            let remaining =
+                remote_cache::next_refresh_after(cache_root, "ruleset", &resource.url, interval);
             plan.consider(remaining, interval);
         }
 
@@ -58,7 +61,7 @@ impl ProviderRefreshPlan {
     }
 
     pub(crate) fn enabled(self) -> bool {
-        self.policy_providers > 0 || self.ruleset_providers > 0
+        self.next_refresh_after.is_some() && self.interval.is_some()
     }
 
     fn consider(&mut self, remaining: Duration, interval: Duration) {
@@ -289,7 +292,8 @@ pub(crate) fn list_external_providers(
         });
     }
 
-    for source in collect_remote_ruleset_urls(profile) {
+    for resource in collect_remote_rulesets(profile, RULESET_REFRESH_INTERVAL) {
+        let source = resource.url;
         let last_updated_unix = remote_cache::cache_mtime_unix(cache_root, "ruleset", &source);
         providers.push(ExternalProvider {
             id: provider_id("ruleset", "", &source),
@@ -303,7 +307,10 @@ pub(crate) fn list_external_providers(
                 "missing".into()
             },
             last_updated_unix,
-            update_interval_seconds: RULESET_REFRESH_INTERVAL.as_secs(),
+            update_interval_seconds: resource
+                .update_interval
+                .map(|interval| interval.as_secs())
+                .unwrap_or(0),
         });
     }
 
@@ -340,7 +347,7 @@ mod tests {
              Remote = select, policy-path=https://provider.invalid/list, update-interval=5\n\
              Local = select, policy-path=local.list, update-interval=2\n\
              [Rule]\n\
-             RULE-SET,https://rules.invalid/list,DIRECT\n\
+             RULE-SET,https://rules.invalid/list,DIRECT,update-interval=7\n\
              FINAL,DIRECT\n",
             &ParseOptions {
                 expand_includes: false,
@@ -362,6 +369,12 @@ mod tests {
                 .any(|p| p.type_name == "policy-group" && p.source_kind == "local")
         );
         assert!(list.iter().any(|p| p.type_name == "ruleset"));
+        assert_eq!(
+            list.iter()
+                .find(|provider| provider.type_name == "ruleset")
+                .map(|provider| provider.update_interval_seconds),
+            Some(7)
+        );
         assert!(list.iter().all(|p| p.status == "missing"));
         let remote = list
             .iter()
@@ -380,7 +393,7 @@ mod tests {
              Remote = select, policy-path=https://provider.invalid/list, update-interval=5\n\
              Local = select, policy-path=local.list, update-interval=2\n\
              [Rule]\n\
-             RULE-SET,https://rules.invalid/list,DIRECT\n\
+             RULE-SET,https://rules.invalid/list,DIRECT,update-interval=3\n\
              FINAL,DIRECT\n",
             &ParseOptions {
                 expand_includes: false,
@@ -396,8 +409,35 @@ mod tests {
         assert!(plan.enabled());
         assert_eq!(plan.policy_providers, 1);
         assert_eq!(plan.ruleset_providers, 1);
-        assert_eq!(plan.interval, Some(Duration::from_secs(5)));
-        assert!(plan.next_refresh_after <= Some(Duration::from_secs(5)));
+        assert_eq!(plan.interval, Some(Duration::from_secs(3)));
+        assert!(plan.next_refresh_after <= Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn disabled_ruleset_refresh_remains_visible_without_scheduling() {
+        let profile = parse_str(
+            "[Rule]\n\
+             DOMAIN-SET,https://rules.invalid/domains,DIRECT,update-interval=-1\n\
+             FINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        let cache_root = std::env::temp_dir().join("spike-provider-disabled-refresh-test");
+
+        let plan = ProviderRefreshPlan::from_profile(&profile, &table, &cache_root);
+        assert!(!plan.enabled());
+        assert_eq!(plan.ruleset_providers, 1);
+        assert_eq!(plan.next_refresh_after, None);
+        assert_eq!(plan.interval, None);
+
+        let providers =
+            list_external_providers(&profile, &table, &cache_root, &std::env::temp_dir());
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].update_interval_seconds, 0);
     }
 
     #[test]

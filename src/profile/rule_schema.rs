@@ -713,6 +713,24 @@ fn validate_parsed_rule(
         }
     }
 
+    for (key, value) in &rule.params {
+        if key.eq_ignore_ascii_case("update-interval")
+            && matches!(schema.name, "RULE-SET" | "DOMAIN-SET")
+            && value.trim().parse::<i64>().is_err()
+        {
+            diags.push(Diagnostic {
+                severity: sev(schema_as_error),
+                message: format!(
+                    "{} update-interval `{value}` must be an integer number of seconds",
+                    schema.name
+                ),
+                line: Some(line),
+                file: file.clone(),
+                section: Some("Rule".into()),
+            });
+        }
+    }
+
     if rule
         .flags
         .iter()
@@ -741,8 +759,14 @@ fn validate_parsed_rule(
         }
     }
 
-    // kv params — currently none standard; warn
+    // Preserve unknown key=value parameters, but report them so compatibility
+    // checks do not imply runtime semantics that are not implemented.
     for (k, _) in &rule.params {
+        if k.eq_ignore_ascii_case("update-interval")
+            && matches!(schema.name, "RULE-SET" | "DOMAIN-SET")
+        {
+            continue;
+        }
         diags.push(Diagnostic {
             severity: Severity::Warning,
             message: format!("unrecognized rule parameter `{k}=...`"),
@@ -1026,6 +1050,33 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn validates_remote_set_update_intervals() {
+        let profile = crate::profile::parse_str(
+            "[Rule]\n\
+             RULE-SET,https://sets.example.test/rules.list,DIRECT,update-interval=60\n\
+             DOMAIN-SET,https://sets.example.test/domains.list,DIRECT,update-interval=-1\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let (diagnostics, _) =
+            validate_rules(&profile, &profile.all_policy_names(), true, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let invalid = crate::profile::parse_str(
+            "[Rule]\n\
+             RULE-SET,https://sets.example.test/rules.list,DIRECT,update-interval=daily\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let (diagnostics, _) =
+            validate_rules(&invalid, &invalid.all_policy_names(), true, true, true);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.message.contains("must be an integer")
+        }));
     }
 
     #[test]

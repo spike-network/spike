@@ -830,15 +830,13 @@ fn scan_rule_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
                     Some(entry.line()),
                 );
             }
-            for (parameter, _) in &rule.params {
+            for (parameter, value) in &rule.params {
+                let parameter = parameter.to_ascii_lowercase();
                 push_classified(
                     findings,
                     CapabilityCategory::RuleModifier,
-                    parameter.to_ascii_lowercase(),
-                    classified(
-                        CapabilityStatus::Unsupported,
-                        "key=value rule parameters are preserved but have no registered runtime semantics",
-                    ),
+                    parameter.clone(),
+                    rule_parameter_classification(&rule_type, &parameter, value),
                     Some(rule_type.clone()),
                     entry.file().map(display_path),
                     Some(entry.line()),
@@ -855,6 +853,29 @@ fn scan_rule_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
             entry,
         ),
     }
+}
+
+fn rule_parameter_classification(rule_type: &str, name: &str, value: &str) -> Classification {
+    if name == "update-interval" && matches!(rule_type, "RULE-SET" | "DOMAIN-SET") {
+        return match value.trim().parse::<i64>() {
+            Ok(seconds) if seconds < 0 => classified(
+                CapabilityStatus::Active,
+                "negative interval disables automatic refresh while retaining manual refresh",
+            ),
+            Ok(_) => classified(
+                CapabilityStatus::Active,
+                "parameter configures the cached remote set refresh interval",
+            ),
+            Err(_) => classified(
+                CapabilityStatus::Unsupported,
+                "remote set update interval must be an integer number of seconds",
+            ),
+        };
+    }
+    classified(
+        CapabilityStatus::Unsupported,
+        "key=value rule parameter is preserved but has no registered runtime semantics",
+    )
 }
 
 fn push_classified(
@@ -2472,6 +2493,36 @@ enabled = true
                 CapabilityStatus::Active,
             );
         }
+    }
+
+    #[test]
+    fn remote_set_update_intervals_are_reported_per_occurrence() {
+        let profile = parse_str(
+            "[Rule]\n\
+             RULE-SET,https://sets.example.test/rules.list,DIRECT,update-interval=60\n\
+             DOMAIN-SET,https://sets.example.test/domains.list,DIRECT,update-interval=-1\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+        let matches = findings
+            .iter()
+            .filter(|finding| {
+                finding.category == CapabilityCategory::RuleModifier
+                    && finding.name == "update-interval"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 2);
+        assert!(
+            matches
+                .iter()
+                .all(|finding| finding.status == CapabilityStatus::Active)
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|finding| finding.reason.contains("disables automatic refresh"))
+        );
     }
 
     #[test]

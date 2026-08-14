@@ -41,7 +41,8 @@ pub use rule_schema::{
     lookup_rule_type, parse_rule_line, split_rule_csv, supports_pre_matching, validate_rules,
 };
 pub use ruleset::{
-    BUILTIN_RULESETS, ExpandOptions, ExpandReport, ExpandedRule, collect_remote_ruleset_urls,
-    expand_profile_rules, expand_set_reference, host_set_reference, validate_rulesets,
+    BUILTIN_RULESETS, DEFAULT_RULESET_UPDATE_INTERVAL, ExpandOptions, ExpandReport, ExpandedRule,
+    RemoteRuleset, collect_remote_ruleset_urls, collect_remote_rulesets, expand_profile_rules,
+    expand_set_reference, host_set_reference, validate_rulesets,
 };
 pub use validate::{ValidateOptions, validate};

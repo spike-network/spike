@@ -14,9 +14,18 @@ use crate::profile::rule_schema::{
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Built-in ruleset names that do not map to files.
 pub const BUILTIN_RULESETS: &[&str] = &["SYSTEM", "LAN"];
+pub const DEFAULT_RULESET_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRuleset {
+    pub url: String,
+    /// `None` means automatic refresh is disabled for every reference to URL.
+    pub update_interval: Option<Duration>,
+}
 
 // Surge's published built-in ruleset snapshots. Keep these entries policy-free:
 // expansion attaches the policy and modifiers from the referencing RULE-SET.
@@ -719,9 +728,12 @@ pub fn validate_rulesets(profile: &Profile, options: &ExpandOptions) -> Vec<Diag
     diagnostics
 }
 
-/// Collect remote RULE-SET / DOMAIN-SET URLs from rules and `[Host]` bindings.
-pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
-    let mut urls = Vec::new();
+/// Collect remote RULE-SET / DOMAIN-SET resources and their effective refresh interval.
+pub fn collect_remote_rulesets(
+    profile: &Profile,
+    default_interval: Duration,
+) -> Vec<RemoteRuleset> {
+    let mut resources = Vec::new();
     for section in profile.sections_named("Rule") {
         for entry in &section.entries {
             let Entry::List { value, .. } = entry else {
@@ -735,11 +747,18 @@ pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
             {
                 continue;
             }
-            if let Some(v) = &parsed.value
-                && looks_like_url(v)
-                && !urls.iter().any(|u: &String| u == v)
+            if let Some(url) = &parsed.value
+                && looks_like_url(url)
             {
-                urls.push(v.clone());
+                let interval = parsed
+                    .params
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("update-interval"))
+                    .and_then(|(_, value)| value.trim().parse::<i64>().ok())
+                    .map_or(Some(default_interval), |seconds| {
+                        (seconds >= 0).then(|| Duration::from_secs(seconds.max(1).unsigned_abs()))
+                    });
+                merge_remote_ruleset(&mut resources, url, interval);
             }
         }
     }
@@ -752,12 +771,35 @@ pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
             let Some((_, reference)) = host_set_reference(name) else {
                 continue;
             };
-            if looks_like_url(reference) && !urls.iter().any(|url| url == reference) {
-                urls.push(reference.to_string());
+            if looks_like_url(reference) {
+                merge_remote_ruleset(&mut resources, reference, Some(default_interval));
             }
         }
     }
-    urls
+    resources
+}
+
+fn merge_remote_ruleset(resources: &mut Vec<RemoteRuleset>, url: &str, interval: Option<Duration>) {
+    if let Some(existing) = resources.iter_mut().find(|resource| resource.url == url) {
+        existing.update_interval = match (existing.update_interval, interval) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(enabled), None) | (None, Some(enabled)) => Some(enabled),
+            (None, None) => None,
+        };
+    } else {
+        resources.push(RemoteRuleset {
+            url: url.to_string(),
+            update_interval: interval,
+        });
+    }
+}
+
+/// Collect only the remote URLs for callers that do not schedule refreshes.
+pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
+    collect_remote_rulesets(profile, DEFAULT_RULESET_UPDATE_INTERVAL)
+        .into_iter()
+        .map(|resource| resource.url)
+        .collect()
 }
 
 #[cfg(test)]
@@ -908,6 +950,48 @@ mod tests {
             [
                 "https://sets.example.test/rules.list".to_string(),
                 "https://sets.example.test/domains.list".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_inventory_merges_effective_update_intervals() {
+        let profile = crate::profile::parse_str(
+            "[Host]\n\
+             DOMAIN-SET:https://sets.example.test/hosts.list = 192.0.2.10\n\
+             [Rule]\n\
+             RULE-SET,https://sets.example.test/shared.list,DIRECT,update-interval=-1\n\
+             DOMAIN-SET,https://sets.example.test/shared.list,DIRECT,update-interval=120\n\
+             RULE-SET,https://sets.example.test/shared.list,DIRECT,update-interval=60\n\
+             RULE-SET,https://sets.example.test/disabled.list,DIRECT,update-interval=-1\n\
+             DOMAIN-SET,https://sets.example.test/zero.list,DIRECT,update-interval=0\n\
+             FINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            collect_remote_rulesets(&profile, Duration::from_secs(300)),
+            [
+                RemoteRuleset {
+                    url: "https://sets.example.test/shared.list".into(),
+                    update_interval: Some(Duration::from_secs(60)),
+                },
+                RemoteRuleset {
+                    url: "https://sets.example.test/disabled.list".into(),
+                    update_interval: None,
+                },
+                RemoteRuleset {
+                    url: "https://sets.example.test/zero.list".into(),
+                    update_interval: Some(Duration::from_secs(1)),
+                },
+                RemoteRuleset {
+                    url: "https://sets.example.test/hosts.list".into(),
+                    update_interval: Some(Duration::from_secs(300)),
+                },
             ]
         );
     }
