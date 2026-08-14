@@ -319,7 +319,7 @@ fn udp_and_tcp_hijack_return_fake_real_and_large_answers() {
     let profile = TempProfile::new(dns_port);
     let runtime = RuntimeChild::start(&profile, dns_address);
 
-    let fake_query = query("localhost");
+    let fake_query = query("fake.example.test");
     let fake_udp = udp_exchange(dns_address, &fake_query);
     let fake_tcp = tcp_exchange(dns_address, &fake_query);
     let fake_ip = first_ipv4_answer(&fake_udp);

@@ -5,9 +5,10 @@
 //! 2. `[Host]` static A/AAAA
 //! 3. `/etc/hosts` when enabled
 //! 4. Per-domain `server:` from `[Host]`
-//! 5. Encrypted DNS (DoH / DoH3 / DoT / DoQ) when configured
-//! 6. Plain `dns-server=` UDP (only when encrypted DNS is not configured)
-//! 7. System resolver (only when encrypted DNS is not configured)
+//! 5. System resolver for simple hostnames and `.local`
+//! 6. Encrypted DNS (DoH / DoH3 / DoT / DoQ) when configured
+//! 7. Plain `dns-server=` UDP (only when encrypted DNS is not configured)
+//! 8. System resolver (only when encrypted DNS is not configured)
 //!
 //! `always-real-ip`: hosts that must never use fake-IP answers (hijack path).
 //! `hijack-dns`: serve UDP/TCP DNS and intercept matching captured flows.
@@ -1490,9 +1491,11 @@ impl DnsResolver {
     /// retain their original semantics.
     async fn relay_message(&self, query: &[u8], host: &str) -> Result<Vec<u8>> {
         let mut last_error = None;
+        let mut explicit_resolver = false;
 
         match self.host_lookup(host) {
             HostLookup::Resolvers { resolvers, .. } => {
+                explicit_resolver = true;
                 match self.relay_host_resolvers(resolvers, query).await {
                     Ok(response) => return Ok(response),
                     Err(error) => last_error = Some(error.context("domain DNS servers failed")),
@@ -1501,6 +1504,7 @@ impl DnsResolver {
             HostLookup::Invalid => bail!("invalid [Host] mapping for `{host}`"),
             HostLookup::None { .. } if self.cfg.host_mappings.is_empty() => {
                 if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, host) {
+                    explicit_resolver = true;
                     match race_first_response(
                         servers
                             .iter()
@@ -1516,6 +1520,12 @@ impl DnsResolver {
                 }
             }
             HostLookup::None { .. } | HostLookup::Addresses { .. } => {}
+        }
+
+        if !explicit_resolver && uses_system_hostname_resolver(host) {
+            return system_resolver_message(query)
+                .await
+                .context("system resolver failed for special hostname");
         }
 
         if self.encrypted_dns_enabled() {
@@ -1676,6 +1686,9 @@ impl DnsResolver {
         if host.parse::<IpAddr>().is_ok() {
             return true;
         }
+        if uses_system_hostname_resolver(host) {
+            return true;
+        }
         if matches!(self.host_lookup(host), HostLookup::Addresses { .. }) {
             return true;
         }
@@ -1693,6 +1706,7 @@ impl DnsResolver {
     /// recursive endpoint resolution. Global dedicated/plain/system DNS and
     /// `/etc/hosts` remain available.
     pub(crate) async fn resolve_proxy_server(&self, host: &str) -> Vec<IpAddr> {
+        let absolute_simple = is_absolute_simple_name(host);
         let host = normalize_name(host);
         if host.is_empty() {
             return Vec::new();
@@ -1709,8 +1723,13 @@ impl DnsResolver {
             Vec::new()
         };
         if ips.is_empty() {
+            let query_name = if absolute_simple {
+                format!("{host}.")
+            } else {
+                host.clone()
+            };
             ips = self
-                .run_upstream_chain_inner(&host, false)
+                .run_upstream_chain_inner(&query_name, false)
                 .await
                 .ips
                 .clone();
@@ -1730,8 +1749,8 @@ impl DnsResolver {
     /// Resolve for DNS hijack answers: may return fake-IP unless always-real-ip.
     pub async fn resolve_for_client(&self, host: &str, qtype: u16) -> Vec<IpAddr> {
         let host_l = normalize_name(host);
-        if self.must_real_ip(&host_l, 0) || !self.cfg.fake_ip_enabled {
-            let mut ips = self.resolve_inner(&host_l, false).await;
+        if self.must_real_ip(host, 0) || !self.cfg.fake_ip_enabled {
+            let mut ips = self.resolve_inner(host, false).await;
             if qtype == 1 {
                 ips.retain(|i| i.is_ipv4());
             } else if qtype == 28 {
@@ -1963,8 +1982,14 @@ impl DnsResolver {
     }
 
     async fn resolve_real_with_trace(&self, host: &str, trace: bool) -> RealResolution {
-        let original_host = normalize_name(host);
-        let host_lookup = self.host_lookup(&original_host);
+        let normalized_host = normalize_name(host);
+        let absolute_simple = is_absolute_simple_name(host);
+        let original_host = if absolute_simple {
+            format!("{normalized_host}.")
+        } else {
+            normalized_host.clone()
+        };
+        let host_lookup = self.host_lookup(&normalized_host);
         let host = match &host_lookup {
             HostLookup::None { name }
             | HostLookup::Addresses { name, .. }
@@ -2087,7 +2112,12 @@ impl DnsResolver {
         // callers replay them for diagnostics.
         let mut led_upstream = true;
         if ips.is_empty() {
-            let (outcome, joined) = self.resolve_upstream_singleflight(&host).await;
+            let upstream_host = if absolute_simple && host == normalized_host {
+                original_host.as_str()
+            } else {
+                host.as_str()
+            };
+            let (outcome, joined) = self.resolve_upstream_singleflight(upstream_host).await;
             led_upstream = !joined;
             if trace {
                 steps.extend(outcome.steps.iter().cloned());
@@ -2155,6 +2185,8 @@ impl DnsResolver {
     }
 
     async fn resolve_uncached(&self, host: &str) -> Arc<UpstreamOutcome> {
+        let normalized_host = normalize_name(host);
+        let absolute_simple = is_absolute_simple_name(host);
         let lookup = self.host_lookup(host);
         let mut ips = match lookup {
             HostLookup::Addresses { addresses, .. } => addresses.to_vec(),
@@ -2187,7 +2219,12 @@ impl DnsResolver {
                 steps: Vec::new(),
             });
         }
-        self.resolve_upstream_singleflight(lookup_name).await.0
+        let query_name = if absolute_simple && lookup_name == normalized_host {
+            host
+        } else {
+            lookup_name
+        };
+        self.resolve_upstream_singleflight(query_name).await.0
     }
 
     async fn store_positive_cache(
@@ -2300,8 +2337,9 @@ impl DnsResolver {
         } else {
             None
         };
+        let normalized_host = normalize_name(host);
         let legacy_servers = (apply_host_mapping && self.cfg.host_mappings.is_empty())
-            .then(|| domain_servers_for(&self.cfg.domain_servers, host))
+            .then(|| domain_servers_for(&self.cfg.domain_servers, &normalized_host))
             .flatten();
         if let Some(resolvers) = mapped_resolvers {
             let (found, failed) = self.query_host_resolvers(resolvers, host).await;
@@ -2351,6 +2389,43 @@ impl DnsResolver {
         } else {
             record_dns_step(&mut steps, true, "domain-server", "skipped", started);
         }
+
+        // Unqualified names need the system search domain, while `.local`
+        // needs the system resolver library so NSS/mDNS integrations remain
+        // available. An explicit `[Host] server:` mapping above still wins.
+        // This tier is authoritative: local names must not leak to public or
+        // dedicated upstreams when the system lookup fails.
+        let started = Instant::now();
+        let special_system = ips.is_empty()
+            && mapped_resolvers.is_none()
+            && legacy_servers.is_none()
+            && uses_system_hostname_resolver(host);
+        if special_system {
+            match query_system_addresses(host, self.cfg.ipv6).await {
+                Ok(found) => {
+                    ips = found.ips;
+                    ttl = found.ttl;
+                    if !ips.is_empty() {
+                        source = "system-special";
+                    }
+                    record_dns_step(
+                        &mut steps,
+                        true,
+                        "system-special",
+                        if ips.is_empty() { "miss" } else { "success" },
+                        started,
+                    );
+                }
+                Err(_) => record_dns_step(&mut steps, true, "system-special", "failed", started),
+            }
+            return Arc::new(UpstreamOutcome {
+                ips,
+                ttl,
+                source,
+                steps,
+            });
+        }
+        record_dns_step(&mut steps, true, "system-special", "skipped", started);
 
         // Dedicated TCP/encrypted DNS first when configured.
         let started = Instant::now();
@@ -4854,6 +4929,23 @@ fn normalize_name(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_absolute_simple_name(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let normalized = normalize_name(trimmed);
+    trimmed.ends_with('.')
+        && !normalized.is_empty()
+        && !normalized.contains('.')
+        && normalized.parse::<IpAddr>().is_err()
+}
+
+fn uses_system_hostname_resolver(host: &str) -> bool {
+    let normalized = normalize_name(host);
+    if normalized.is_empty() || normalized.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    normalized.ends_with(".local") || (!normalized.contains('.') && !is_absolute_simple_name(host))
+}
+
 fn unix_time_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6339,7 +6431,7 @@ mod tests {
             read_etc_hosts: false,
             ..Default::default()
         });
-        assert!(resolver.resolve("localhost").await.is_empty());
+        assert!(resolver.resolve("unresolved.example.test").await.is_empty());
 
         let resolver = DnsResolver::new(DnsConfig {
             use_system_resolvers: true,
@@ -8549,6 +8641,83 @@ mod tests {
         }
         assert!(validate_query_name(&format!("{}.test", "a".repeat(64))).is_err());
         assert!(validate_query_name(&format!("{}.test", "a".repeat(250))).is_err());
+    }
+
+    #[test]
+    fn special_system_hostnames_preserve_absolute_name_boundaries() {
+        for host in ["printer", "service.local", "service.local."] {
+            assert!(
+                uses_system_hostname_resolver(host),
+                "expected system resolution for {host:?}"
+            );
+        }
+        for host in [
+            "printer.",
+            "service.example.test",
+            "192.0.2.1",
+            "2001:db8::1",
+        ] {
+            assert!(
+                !uses_system_hostname_resolver(host),
+                "unexpected system-only resolution for {host:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn simple_hostname_uses_system_resolver_before_explicit_upstream() {
+        let trap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![trap.local_addr().unwrap()],
+            use_system_resolvers: false,
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        });
+
+        let addresses = tokio::time::timeout(
+            Duration::from_secs(2),
+            resolver.resolve_for_client("localhost", 1),
+        )
+        .await
+        .unwrap();
+        assert!(addresses.iter().any(IpAddr::is_loopback));
+
+        let mut query = [0_u8; 512];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), trap.recv_from(&mut query))
+                .await
+                .is_err(),
+            "simple hostname leaked to the explicit upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn trailing_dot_suppresses_simple_hostname_system_resolution() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+            assert_eq!(
+                parse_dns_question(&query[..length]).unwrap().name,
+                "single-label"
+            );
+            let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 61));
+            upstream.send_to(&response, peer).await.unwrap();
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![address],
+            use_system_resolvers: false,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            resolver.resolve("single-label.").await,
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 61))]
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

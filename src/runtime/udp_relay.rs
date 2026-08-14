@@ -6814,7 +6814,11 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
         ));
 
         sender
-            .send(("localhost".into(), trap_port, b"must not leak".to_vec()))
+            .send((
+                "unresolved.example.test".into(),
+                trap_port,
+                b"must not leak".to_vec(),
+            ))
             .await
             .unwrap();
         let mut buffer = [0u8; 64];
@@ -6822,7 +6826,7 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
             tokio::time::timeout(Duration::from_millis(100), trap.recv_from(&mut buffer))
                 .await
                 .is_err(),
-            "configured DNS failure fell back to the system localhost mapping"
+            "configured DNS failure fell back to the system resolver"
         );
 
         sender

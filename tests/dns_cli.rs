@@ -147,7 +147,7 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     assert_eq!(cached["source"], "cache");
     assert_eq!(cached["cached"], true);
 
-    let fake = query_json(&runtime, "localhost", true);
+    let fake = query_json(&runtime, "fake.example.test", true);
     assert_eq!(fake["source"], "fake-ip");
     assert_eq!(fake["mode"], "client");
     let fake_address: IpAddr = fake["addresses"][0].as_str().unwrap().parse().unwrap();
@@ -159,7 +159,14 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
 
     let no_aaaa = dns_command(
         &runtime.base_url,
-        &["query", "localhost", "--type", "AAAA", "--client", "--json"],
+        &[
+            "query",
+            "fake.example.test",
+            "--type",
+            "AAAA",
+            "--client",
+            "--json",
+        ],
         true,
     );
     assert_eq!(no_aaaa.status.code(), Some(1), "{}", stderr(&no_aaaa));

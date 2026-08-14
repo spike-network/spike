@@ -25,7 +25,7 @@ impl TempRoot {
              mixed-port = 0\n\
              hijack-dns = 127.0.0.1:0\n\
              [Rule]\n\
-             DOMAIN,localhost,DIRECT\n\
+             DOMAIN,fake.example.test,DIRECT\n\
              FINAL,REJECT\n",
         )
         .unwrap();
@@ -332,7 +332,7 @@ fn privileged_tun_udp_datagram_dns_and_idle_recovery() {
     let echo_server = UdpServer::echo();
     let dns_server = UdpServer::dns();
     let runtime = RuntimeChild::spawn(&root, &tun_name, api_port);
-    let fake_ip = runtime.dns_fake_ip("localhost");
+    let fake_ip = runtime.dns_fake_ip("fake.example.test");
 
     let echo_client = connected_client(SocketAddr::from((fake_ip, echo_server.address.port())));
     assert_eq!(
@@ -357,7 +357,7 @@ fn privileged_tun_udp_datagram_dns_and_idle_recovery() {
         .unwrap();
     let first = wait_for_recent(&runtime, first_id);
     assert_eq!(first["kind"], "tun-udp-session");
-    assert_eq!(first["host"], "localhost");
+    assert_eq!(first["host"], "fake.example.test");
     assert_eq!(first["policy"], "DIRECT");
     assert_eq!(first["ok"], true);
 

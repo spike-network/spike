@@ -2474,7 +2474,7 @@ mod parse_tests {
         });
 
         let error = tcp_connect_with_addresses(
-            "localhost",
+            "unresolved.example.test",
             port,
             DialOptions::default(),
             ResolvedAddresses::deferred(resolver),

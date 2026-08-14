@@ -26,7 +26,7 @@ impl TempRoot {
              mixed-port = 0\n\
              hijack-dns = 127.0.0.1:0\n\
              [Rule]\n\
-             DOMAIN,localhost,DIRECT\n\
+             DOMAIN,fake.example.test,DIRECT\n\
              FINAL,REJECT\n",
         )
         .unwrap();
@@ -298,7 +298,7 @@ fn privileged_tun_tcp_roundtrip_half_close_backpressure_and_cancellation() {
     assert!(tun_name.len() <= 15);
     let server = TestServer::start();
     let runtime = RuntimeChild::spawn(&root, &tun_name, api_port);
-    let fake_ip = runtime.dns_fake_ip("localhost");
+    let fake_ip = runtime.dns_fake_ip("fake.example.test");
     assert_eq!(
         u32::from(fake_ip) & 0xfffe_0000,
         u32::from(Ipv4Addr::new(198, 18, 0, 0))
@@ -325,7 +325,7 @@ fn privileged_tun_tcp_roundtrip_half_close_backpressure_and_cancellation() {
 
     let first = wait_for_recent(&runtime, first_connection_id);
     assert_eq!(first["kind"], "tun-tcp");
-    assert_eq!(first["host"], "localhost");
+    assert_eq!(first["host"], "fake.example.test");
     assert_eq!(first["policy"], "DIRECT");
     assert_eq!(first["ok"], true);
 

@@ -276,7 +276,7 @@ fn privileged_tun_dns_udp_tcp_real_fake_and_truncation() {
     assert!(tun_name.len() <= 15);
     let runtime = RuntimeChild::spawn(&root, &tun_name, api_port);
 
-    let fake_query = query("localhost");
+    let fake_query = query("fake.example.test");
     let fake_udp = udp_exchange(&fake_query);
     let fake_tcp = tcp_exchange(&fake_query);
     let fake_ip = first_ipv4_answer(&fake_udp);

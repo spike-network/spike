@@ -9000,7 +9000,7 @@ G = url-test, Leaf, timeout=1
         let engine = engine_from_profile(&format!(
             r#"
 [General]
-proxy-test-url = http://localhost:{trap_port}/probe
+proxy-test-url = http://unresolved.example.test:{trap_port}/probe
 test-timeout = 0.2
 [Proxy Group]
 G = url-test, DIRECT
@@ -9023,7 +9023,7 @@ G = url-test, DIRECT
             tokio::time::timeout(Duration::from_millis(100), trap.accept())
                 .await
                 .is_err(),
-            "DIRECT probe fell back to the system localhost mapping"
+            "DIRECT probe fell back to the system resolver"
         );
     }
 
