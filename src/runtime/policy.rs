@@ -2948,9 +2948,10 @@ FINAL,G
 [Proxy]
 Wifi = http, wifi.example.test, 8080
 Office = http, office.example.test, 8080
+Mobile = http, mobile.example.test, 8080
 Fallback = http, fallback.example.test, 8080
 [Proxy Group]
-Network = subnet, default=Fallback, TYPE:WIFI=Wifi, SSID:Office-*=Office
+Network = subnet, default=Fallback, cellular=Mobile, TYPE:WIFI=Wifi, SSID:Office-*=Office
 [Rule]
 FINAL,Network
 "#,
@@ -2963,14 +2964,18 @@ FINAL,Network
         let table = PolicyTable::from_profile(&profile).unwrap();
         let group = table.find_group("Network").unwrap();
         assert_eq!(group.kind, GroupKind::Subnet);
-        assert_eq!(group.members, ["Wifi", "Office", "Fallback"]);
+        assert_eq!(group.members, ["Mobile", "Wifi", "Office", "Fallback"]);
         assert_eq!(group.default_member.as_deref(), Some("Fallback"));
         assert!(matches!(
             group.subnet_conditions[0].0,
+            NetworkExpression::Type(crate::runtime::network::NetworkType::Cellular)
+        ));
+        assert!(matches!(
+            group.subnet_conditions[1].0,
             NetworkExpression::Type(crate::runtime::network::NetworkType::Wifi)
         ));
         assert!(matches!(
-            &group.subnet_conditions[1].0,
+            &group.subnet_conditions[2].0,
             NetworkExpression::Ssid(pattern) if pattern == "Office-*"
         ));
     }

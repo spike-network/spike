@@ -8069,9 +8069,10 @@ Adaptive = smart, A, B, policy-priority="^B$:0.5"
 [Proxy]
 Wifi = http, wifi.example.test, 8080
 Office = http, office.example.test, 8080
+Mobile = http, mobile.example.test, 8080
 Fallback = http, fallback.example.test, 8080
 [Proxy Group]
-Network = subnet, default=Fallback, TYPE:WIFI=Wifi, SSID:Office-*=Office
+Network = subnet, default=Fallback, cellular=Mobile, TYPE:WIFI=Wifi, SSID:Office-*=Office
 "#,
         );
         let group = engine.table().find_group("Network").unwrap();
@@ -8083,6 +8084,14 @@ Network = subnet, default=Fallback, TYPE:WIFI=Wifi, SSID:Office-*=Office
         assert_eq!(
             subnet_group_member_for(group, &wifi).as_deref(),
             Some("Wifi")
+        );
+        let cellular = crate::runtime::network::NetworkSnapshot {
+            network_type: Some(crate::runtime::network::NetworkType::Cellular),
+            ..Default::default()
+        };
+        assert_eq!(
+            subnet_group_member_for(group, &cellular).as_deref(),
+            Some("Mobile")
         );
         assert_eq!(
             subnet_group_member_for(group, &Default::default()).as_deref(),

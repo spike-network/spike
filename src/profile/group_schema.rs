@@ -66,7 +66,7 @@ pub static GROUP_TYPES: &[GroupTypeSchema] = &[
     GroupTypeSchema {
         name: "subnet",
         // default= required conceptually; SSID/TYPE expressions as bare or kv
-        params: &["default"],
+        params: &["default", "cellular"],
         requires_member: false, // uses default= and condition mappings
     },
     GroupTypeSchema {
@@ -387,12 +387,12 @@ fn validate_one_group(
                     });
                 }
             }
-            "default" => {
+            "default" | "cellular" => {
                 if check_members && !policy_exists(policies, val) {
                     diags.push(Diagnostic {
                         severity: Severity::Error,
                         message: format!(
-                            "proxy group `{name}` default references undefined policy `{val}`"
+                            "proxy group `{name}` {key} references undefined policy `{val}`"
                         ),
                         line: Some(line),
                         file: file.clone(),
@@ -703,6 +703,29 @@ mod tests {
                 ("SSID:Office-*".into(), "Office".into()),
             ]
         );
+    }
+
+    #[test]
+    fn subnet_cellular_fallback_is_validated_as_a_policy() {
+        let profile = parse_str(
+            "[Proxy]\nFallback = direct\nMobile = direct\nWifi = direct\n[Proxy Group]\nNetwork = subnet, default=Fallback, cellular=Mobile, TYPE:WIFI=Wifi\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let diagnostics = validate_groups(&profile, &policies_from(&profile), false, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let missing = parse_str(
+            "[Proxy]\nFallback = direct\n[Proxy Group]\nNetwork = subnet, default=Fallback, cellular=Missing\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let diagnostics = validate_groups(&missing, &policies_from(&missing), false, true, true);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .contains("cellular references undefined policy `Missing`")
+        }));
     }
 
     #[test]

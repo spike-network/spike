@@ -369,7 +369,7 @@ const GROUP_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("tolerance", CapabilityStatus::Active),
     registered("persistent", CapabilityStatus::Active),
     registered("default", CapabilityStatus::Active),
-    registered("cellular", CapabilityStatus::ParseOnly),
+    registered("cellular", CapabilityStatus::Active),
     registered("policy-priority", CapabilityStatus::Active),
 ];
 
@@ -1840,6 +1840,18 @@ fn group_parameter_classification(
 ) -> Classification {
     let group_type = group.type_name.to_ascii_lowercase();
     let group_type = group_type.as_str();
+    let parameter = name.to_ascii_lowercase();
+    if matches!(group_type, "subnet" | "ssid")
+        && !matches!(
+            parameter.as_str(),
+            "default" | "cellular" | "hidden" | "icon-url"
+        )
+    {
+        return classified(
+            CapabilityStatus::Active,
+            "network condition is evaluated in declaration order against the current network snapshot",
+        );
+    }
     if name.contains(':') {
         return classified(
             CapabilityStatus::ParseOnly,
@@ -2781,6 +2793,26 @@ enabled = true
             "Shadowed",
             CapabilityStatus::ParseOnly,
         );
+    }
+
+    #[test]
+    fn subnet_conditions_and_cellular_fallback_are_reported_active() {
+        let profile = parse_str(
+            "[Proxy]\nFallback = direct\nMobile = direct\nWifi = direct\n[Proxy Group]\nNetwork = subnet, default=Fallback, cellular=Mobile, TYPE:WIFI=Wifi, Office-*=Wifi\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        for parameter in ["cellular", "type:wifi", "office-*"] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::GroupParameter,
+                parameter,
+                "Network",
+                CapabilityStatus::Active,
+            );
+        }
     }
 
     #[test]
