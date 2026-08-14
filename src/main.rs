@@ -15,7 +15,7 @@ use spike_core::runtime::{
     DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
     DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides,
     DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
-    LinuxRouteConfig, LogFormat, OutboundMode, ProxyAuth, RunOptions, RuntimeDirectories,
+    LinuxRouteConfig, LogFormat, LogLevel, OutboundMode, ProxyAuth, RunOptions, RuntimeDirectories,
     RuntimeLimits, TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig, TunIpv4Address,
     TunIpv6Address, current_effective_uid, doctor, effective_config, load_profile_with_cache,
     run as runtime_run,
@@ -363,6 +363,14 @@ struct RunArgs {
         env = "SPIKE_LOG_FORMAT"
     )]
     log_format: LogFormatArg,
+    /// Runtime log-level override
+    #[arg(
+        long = "log-level",
+        visible_alias = "loglevel",
+        value_enum,
+        value_name = "LEVEL"
+    )]
+    log_level: Option<LogLevelArg>,
     /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
     #[arg(
         long,
@@ -708,6 +716,25 @@ impl From<LogFormatArg> for LogFormat {
         match value {
             LogFormatArg::Text => Self::Text,
             LogFormatArg::Json => Self::Json,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum LogLevelArg {
+    Verbose,
+    Info,
+    Notify,
+    Warning,
+}
+
+impl From<LogLevelArg> for LogLevel {
+    fn from(value: LogLevelArg) -> Self {
+        match value {
+            LogLevelArg::Verbose => Self::Verbose,
+            LogLevelArg::Info => Self::Info,
+            LogLevelArg::Notify => Self::Notify,
+            LogLevelArg::Warning => Self::Warning,
         }
     }
 }
@@ -1293,6 +1320,7 @@ fn run() -> Result<ExitCode> {
             api_socket_mode,
             no_profile_watch,
             log_format,
+            log_level,
             proxy_auth,
             tun,
             tun_name,
@@ -1378,6 +1406,7 @@ fn run() -> Result<ExitCode> {
                 mtproto_port,
                 api_socket,
                 profile_watch: !no_profile_watch,
+                log_level: log_level.map(Into::into),
                 log_format: log_format.into(),
                 directories,
                 proxy_auth,

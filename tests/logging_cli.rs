@@ -78,10 +78,20 @@ struct LoggedRuntime {
 
 impl LoggedRuntime {
     fn start(format: Option<&str>, loglevel: &str) -> Self {
-        Self::start_with_group(format, loglevel, "ROUTE")
+        Self::start_with_options(format, loglevel, "ROUTE", None, None)
     }
 
     fn start_with_group(format: Option<&str>, loglevel: &str, group: &str) -> Self {
+        Self::start_with_options(format, loglevel, group, None, None)
+    }
+
+    fn start_with_options(
+        format: Option<&str>,
+        loglevel: &str,
+        group: &str,
+        cli_log_level: Option<(&str, &str)>,
+        rust_log: Option<&str>,
+    ) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mixed_address = listener.local_addr().unwrap();
         drop(listener);
@@ -117,8 +127,18 @@ impl LoggedRuntime {
         if let Some(format) = format {
             command.args(["--log-format", format]);
         }
+        if let Some((flag, level)) = cli_log_level {
+            command.args([flag, level]);
+        }
+        match rust_log {
+            Some(filter) => {
+                command.env("RUST_LOG", filter);
+            }
+            None => {
+                command.env_remove("RUST_LOG");
+            }
+        }
         let child = command
-            .env_remove("RUST_LOG")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -359,4 +379,46 @@ fn warning_only_json_logs_keep_pre_route_context_fields() {
     for field in ["connection", "host", "chain", "rule"] {
         assert!(!span.contains_key(field), "unexpected {field} in {warning}");
     }
+}
+
+#[test]
+fn log_level_overrides_rust_log_and_profile() {
+    let origin = OriginServer::start();
+    let runtime = LoggedRuntime::start_with_options(
+        None,
+        "warning",
+        "ROUTE",
+        Some(("--log-level", "verbose")),
+        Some("error"),
+    );
+    runtime.connect_request(origin.address);
+    origin.finish();
+    let logs = runtime.finish();
+
+    assert!(
+        logs.contains("relay: spawning two copy tasks"),
+        "CLI verbose must override RUST_LOG=error and Profile warning: {logs}"
+    );
+}
+
+#[test]
+fn loglevel_alias_overrides_rust_log_and_profile() {
+    let origin = OriginServer::start();
+    let runtime = LoggedRuntime::start_with_options(
+        None,
+        "verbose",
+        "ROUTE",
+        Some(("--loglevel", "warning")),
+        Some("spike=debug"),
+    );
+    runtime.invalid_request();
+    runtime.connect_request(origin.address);
+    origin.finish();
+    let logs = runtime.finish();
+
+    assert!(logs.contains("invalid HTTP request line"), "{logs}");
+    assert!(
+        !logs.contains("relay: spawning two copy tasks"),
+        "--loglevel warning must override RUST_LOG and Profile verbose: {logs}"
+    );
 }

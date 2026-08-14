@@ -16,7 +16,7 @@ use crate::runtime::inbound;
 use crate::runtime::listen::{ListenerOverrides, ListenerSecurityConfig};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::{
-    ControlSocketConfig, GatewayConfig, LinuxRouteConfig, ProxyAuth, RuntimeDirectories,
+    ControlSocketConfig, GatewayConfig, LinuxRouteConfig, LogLevel, ProxyAuth, RuntimeDirectories,
     RuntimeLimits, TproxyConfig, TproxyMode, TunDevice, TunDeviceConfig,
 };
 use anyhow::{Context, Result, ensure};
@@ -57,6 +57,9 @@ pub struct RunOptions {
     pub api_socket: Option<ControlSocketConfig>,
     /// Watch the profile file for changes and hot-reload automatically.
     pub profile_watch: bool,
+    /// Explicit CLI log-level override. This takes precedence over `RUST_LOG`
+    /// and the Profile `loglevel` setting.
+    pub log_level: Option<LogLevel>,
     pub log_format: LogFormat,
     pub directories: RuntimeDirectories,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
@@ -259,8 +262,14 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     .await?;
 
     let events = RuntimeEventLog::new(2_000);
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(snap.general.loglevel.env_filter()));
+    let filter = opts.log_level.map_or_else(
+        || {
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(snap.general.loglevel.env_filter())
+            })
+        },
+        |level| tracing_subscriber::EnvFilter::new(level.env_filter()),
+    );
     match opts.log_format {
         LogFormat::Text => {
             let _ = tracing_subscriber::registry()
@@ -290,7 +299,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     }
     crate::runtime::limits::maximize_open_file_limit();
     info!(
-        loglevel = ?snap.general.loglevel,
+        profile_loglevel = ?snap.general.loglevel,
+        cli_loglevel = ?opts.log_level,
         log_format = ?opts.log_format,
         "general settings loaded"
     );
