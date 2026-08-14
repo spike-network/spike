@@ -97,6 +97,7 @@ pub use control::client::{
     ControlRouteExplanation, ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup,
     ControlSmartMember, ControlSmartTcpRetransmissionMetrics, ControlStatus,
     ControlTailscalePeerStatus, ControlTailscaleStatus, ControlTrafficMetrics,
+    ControlWireGuardPeerStatus, ControlWireGuardStatus,
 };
 pub use control::compat::{
     COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,

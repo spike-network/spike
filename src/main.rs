@@ -2167,7 +2167,25 @@ fn print_control_policies(policies: &ControlPolicies) {
     println!("revision: {}", policies.revision);
     println!("policies: {}", policies.policies.len());
     for policy in &policies.policies {
-        if let Some(status) = &policy.tailscale {
+        if let Some(status) = &policy.wireguard {
+            println!(
+                "{}  type={}  udp={}  underlying={}  state={}  transport={}  tcp={}  udp_sessions={}  peers={}{}",
+                policy.name,
+                policy.r#type,
+                policy.udp,
+                policy.underlying_proxy.as_deref().unwrap_or("DIRECT"),
+                status.state,
+                status.transport,
+                status.active_tcp,
+                status.active_udp,
+                status.peers.len(),
+                status
+                    .error
+                    .as_deref()
+                    .map(|error| format!("  error={}", single_line(error)))
+                    .unwrap_or_default()
+            );
+        } else if let Some(status) = &policy.tailscale {
             println!(
                 "{}  type={}  udp={}  underlying={}  state={}  transport={}  active={}  peers={}{}",
                 policy.name,

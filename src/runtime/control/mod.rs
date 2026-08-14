@@ -1123,6 +1123,7 @@ impl ControlPlane {
         let snap = self.state.load_full();
         let engine_scope = format!("{:p}", Arc::as_ptr(&snap.engine));
         let directories = snap.engine.runtime_directories().clone();
+        let dial_options = snap.engine.dial_options();
         let policies = snap
             .engine
             .table()
@@ -1135,50 +1136,67 @@ impl ControlPlane {
                     }
                     _ => None,
                 };
+                let wireguard = match &leaf.outbound {
+                    crate::runtime::outbound::Outbound::WireGuard(config) => {
+                        Some(Arc::clone(config))
+                    }
+                    _ => None,
+                };
                 (
                     name.clone(),
                     leaf.outbound.kind().to_string(),
                     leaf.outbound.udp_capable(),
                     leaf.underlying.clone(),
                     tailscale,
+                    wireguard,
+                    leaf.physical_dial_options(dial_options).ecn,
                 )
             })
             .collect::<Vec<_>>();
         let mut policies = stream::iter(policies)
-            .map(|(name, policy_type, udp, underlying, tailscale)| {
-                let engine_scope = engine_scope.clone();
-                let directories = directories.clone();
-                async move {
-                    let tailscale = match tailscale {
-                        Some(config) => {
-                            let chained = underlying
-                                .as_deref()
-                                .is_some_and(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
-                            let scope = format!(
-                                "{engine_scope}:{name}:{}",
-                                underlying.as_deref().unwrap_or("DIRECT")
+            .map(
+                |(name, policy_type, udp, underlying, tailscale, wireguard, ecn)| {
+                    let engine_scope = engine_scope.clone();
+                    let directories = directories.clone();
+                    async move {
+                        let chained = underlying
+                            .as_deref()
+                            .is_some_and(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
+                        let scope = format!(
+                            "{engine_scope}:{name}:{}",
+                            underlying.as_deref().unwrap_or("DIRECT")
+                        );
+                        let tailscale = match tailscale {
+                            Some(config) => {
+                                let status = crate::runtime::outbound::tailscale::runtime_status(
+                                    &scope,
+                                    &config,
+                                    &directories,
+                                    chained,
+                                    POLICY_STATUS_TIMEOUT,
+                                )
+                                .await;
+                                Some(control_tailscale_status(status))
+                            }
+                            None => None,
+                        };
+                        let wireguard = wireguard.map(|config| {
+                            let status = crate::runtime::outbound::wireguard::runtime_status(
+                                &scope, &config, ecn, chained,
                             );
-                            let status = crate::runtime::outbound::tailscale::runtime_status(
-                                &scope,
-                                &config,
-                                &directories,
-                                chained,
-                                POLICY_STATUS_TIMEOUT,
-                            )
-                            .await;
-                            Some(control_tailscale_status(status))
+                            control_wireguard_status(status)
+                        });
+                        crate::runtime::ControlPolicy {
+                            name,
+                            r#type: policy_type,
+                            udp,
+                            underlying_proxy: underlying,
+                            tailscale,
+                            wireguard,
                         }
-                        None => None,
-                    };
-                    crate::runtime::ControlPolicy {
-                        name,
-                        r#type: policy_type,
-                        udp,
-                        underlying_proxy: underlying,
-                        tailscale,
                     }
-                }
-            })
+                },
+            )
             .buffer_unordered(POLICY_STATUS_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
@@ -1274,6 +1292,33 @@ impl ControlPlane {
         };
         self.events.publish("dns.flushed", &flushed);
         flushed
+    }
+}
+
+fn control_wireguard_status(
+    status: crate::runtime::outbound::wireguard::WireGuardRuntimeStatus,
+) -> crate::runtime::ControlWireGuardStatus {
+    crate::runtime::ControlWireGuardStatus {
+        state: status.state,
+        transport: status.transport,
+        local_addresses: status.local_addresses,
+        dns_servers: status.dns_servers,
+        active_tcp: status.active_tcp,
+        active_udp: status.active_udp,
+        peers: status
+            .peers
+            .into_iter()
+            .map(|peer| crate::runtime::ControlWireGuardPeerStatus {
+                endpoint: peer.endpoint,
+                transport: peer.transport,
+                transport_endpoint: peer.transport_endpoint,
+                allowed_ip_routes: peer.allowed_ip_routes,
+                handshake_state: peer.handshake_state,
+                last_handshake_age_ms: peer.last_handshake_age_ms,
+                error: peer.error,
+            })
+            .collect(),
+        error: status.error,
     }
 }
 

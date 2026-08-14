@@ -185,6 +185,41 @@ pub struct ControlPolicy {
     pub underlying_proxy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<ControlTailscaleStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<ControlWireGuardStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlWireGuardStatus {
+    /// `idle`, `starting`, `ready`, or `failed`.
+    pub state: String,
+    /// `direct` or `underlying_policy`.
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_servers: Vec<String>,
+    pub active_tcp: usize,
+    pub active_udp: usize,
+    pub peers: Vec<ControlWireGuardPeerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlWireGuardPeerStatus {
+    pub endpoint: String,
+    /// `direct` or `underlying_policy`.
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_endpoint: Option<String>,
+    pub allowed_ip_routes: usize,
+    /// `idle`, `waiting`, `initiating`, `ready`, or `failed`.
+    pub handshake_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handshake_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
