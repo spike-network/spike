@@ -88,7 +88,7 @@ impl GroupKind {
 pub struct SmartPriorityRule {
     pub pattern: String,
     pub adjustment: f64,
-    matcher: Arc<regex::Regex>,
+    matcher: Arc<fancy_regex::Regex>,
 }
 
 impl PartialEq for SmartPriorityRule {
@@ -136,7 +136,7 @@ impl GroupDef {
     pub fn smart_priority_adjustment(&self, member: &str) -> f64 {
         self.smart_priorities
             .iter()
-            .find(|rule| rule.matcher.is_match(member))
+            .find(|rule| rule.matcher.is_match(member).unwrap_or(false))
             .map_or(1.0, |rule| rule.adjustment)
     }
 }
@@ -1079,9 +1079,7 @@ fn parse_smart_priorities(value: &str) -> Result<Vec<SmartPriorityRule>> {
             if pattern.is_empty() || !adjustment.is_finite() || adjustment <= 0.0 {
                 bail!("invalid policy-priority rule `{rule}`");
             }
-            let matcher = regex::RegexBuilder::new(pattern)
-                .case_insensitive(true)
-                .build()
+            let matcher = fancy_regex::Regex::new(pattern)
                 .map_err(|_| anyhow::anyhow!("invalid policy-priority rule `{rule}`"))?;
             Ok(SmartPriorityRule {
                 pattern: pattern.to_string(),
@@ -3008,14 +3006,14 @@ FINAL,Auto
     }
 
     #[test]
-    fn smart_group_parses_ordered_case_insensitive_priorities() {
+    fn smart_group_parses_ordered_policy_filter_priorities() {
         let profile = parse_str(
             r#"
 [Proxy]
 HK Premium = http, 127.0.0.1, 8080
 US Standard = http, 127.0.0.1, 8081
 [Proxy Group]
-Adaptive = smart, HK Premium, US Standard, policy-priority="^HK:0.5;Standard$:1.5"
+Adaptive = smart, HK Premium, US Standard, policy-priority="^(?!US)HK:0.5;(?i)Standard$:1.5"
 "#,
             &ParseOptions {
                 expand_includes: false,
@@ -3028,8 +3026,9 @@ Adaptive = smart, HK Premium, US Standard, policy-priority="^HK:0.5;Standard$:1.
         let group = table.find_group("Adaptive").unwrap();
         assert_eq!(group.kind, GroupKind::Smart);
         assert_eq!(group.smart_priorities.len(), 2);
-        assert_eq!(group.smart_priority_adjustment("hk premium"), 0.5);
+        assert_eq!(group.smart_priority_adjustment("HK Premium"), 0.5);
         assert_eq!(group.smart_priority_adjustment("US STANDARD"), 1.5);
+        assert_eq!(group.smart_priority_adjustment("hk premium"), 1.0);
         assert_eq!(group.smart_priority_adjustment("other"), 1.0);
 
         let cloned = group.smart_priorities[0].clone();

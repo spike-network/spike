@@ -462,11 +462,8 @@ fn validate_one_group(
                         continue;
                     };
                     let pattern = pattern.trim();
-                    let valid_pattern = !pattern.is_empty()
-                        && regex::RegexBuilder::new(pattern)
-                            .case_insensitive(true)
-                            .build()
-                            .is_ok();
+                    let valid_pattern =
+                        !pattern.is_empty() && fancy_regex::Regex::new(pattern).is_ok();
                     let valid_adjustment = adjustment
                         .trim()
                         .parse::<f64>()
@@ -794,7 +791,7 @@ FINAL,G
     #[test]
     fn smart_policy_priority_is_validated() {
         let valid = parse_str(
-            "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = smart, A, policy-priority=\"^A:0.5;Premium$:1.2\"\n",
+            "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = smart, A, policy-priority=\"^(?!Backup).*:0.5;\\x{1F1ED}\\x{1F1F0}:1.2\"\n",
             &ParseOptions {
                 expand_includes: false,
                 ..Default::default()
