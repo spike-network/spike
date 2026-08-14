@@ -7003,8 +7003,9 @@ mod tests {
 
     #[tokio::test]
     async fn smart_scheduler_starts_due_group_once_without_business_traffic() {
-        let engine =
-            engine_from_profile("[Proxy]\nLeaf = direct\n[Proxy Group]\nSmart = smart, Leaf\n");
+        let engine = engine_from_profile(
+            "[Proxy]\nLeaf = http, 127.0.0.1, 1\n[Proxy Group]\nSmart = smart, Leaf\n",
+        );
         let hook = install_probe_batch_hook(&engine);
 
         engine.schedule_smart_probes(None).await;
