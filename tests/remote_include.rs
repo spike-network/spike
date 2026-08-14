@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,14 +60,29 @@ impl IncludeServer {
         let thread_stop = Arc::clone(&stop);
         let thread_routes = Arc::clone(&routes);
         let thread = std::thread::spawn(move || {
+            let mut workers = Vec::new();
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => serve(&mut stream, &thread_routes),
+                    Ok((mut stream, _)) => {
+                        let routes = Arc::clone(&thread_routes);
+                        workers.push(std::thread::spawn(move || serve(&mut stream, &routes)));
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(error) => panic!("include server accept failed: {error}"),
                 }
+                let mut index = 0;
+                while index < workers.len() {
+                    if workers[index].is_finished() {
+                        workers.swap_remove(index).join().unwrap();
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            for worker in workers {
+                worker.join().unwrap();
             }
         });
         Self {
@@ -110,6 +125,7 @@ impl Drop for ChildGuard {
 }
 
 fn serve(stream: &mut TcpStream, routes: &Mutex<HashMap<String, String>>) {
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -138,7 +154,9 @@ fn serve(stream: &mut TcpStream, routes: &Mutex<HashMap<String, String>>) {
         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(response.as_bytes());
+    stream.write_all(response.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
 }
 
 fn parse(profile: &Path, root: &Path) -> Output {
