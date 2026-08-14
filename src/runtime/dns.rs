@@ -1174,6 +1174,11 @@ struct RealResolution {
     steps: Vec<ControlDnsStep>,
 }
 
+struct ClientAddressResolution {
+    ips: Vec<IpAddr>,
+    fake: bool,
+}
+
 enum HostLookup<'a> {
     None {
         name: String,
@@ -1752,7 +1757,7 @@ impl DnsResolver {
     /// Resolve for DNS hijack answers: may return fake-IP unless always-real-ip.
     #[cfg(test)]
     pub async fn resolve_for_client(&self, host: &str, qtype: u16) -> Vec<IpAddr> {
-        self.resolve_for_client_family(host, qtype, None).await
+        self.resolve_for_client_family(host, qtype, None).await.ips
     }
 
     async fn resolve_for_client_family(
@@ -1760,7 +1765,7 @@ impl DnsResolver {
         host: &str,
         qtype: u16,
         client_family: Option<FakeIpFamily>,
-    ) -> Vec<IpAddr> {
+    ) -> ClientAddressResolution {
         let host_l = normalize_name(host);
         if self.must_real_ip(host, 0) || !self.cfg.fake_ip_enabled {
             let mut ips = self.resolve_inner(host, false).await;
@@ -1769,24 +1774,41 @@ impl DnsResolver {
             } else if qtype == 28 {
                 ips.retain(|i| i.is_ipv6());
             }
-            return ips;
+            return ClientAddressResolution { ips, fake: false };
         }
         let family = match qtype {
             1 => FakeIpFamily::Ipv4,
             28 if self.cfg.ipv6 => FakeIpFamily::Ipv6,
-            28 => return Vec::new(),
+            28 => {
+                return ClientAddressResolution {
+                    ips: Vec::new(),
+                    fake: false,
+                };
+            }
             _ => {
-                return self.resolve_inner(&host_l, false).await;
+                return ClientAddressResolution {
+                    ips: self.resolve_inner(&host_l, false).await,
+                    fake: false,
+                };
             }
         };
         if client_family.is_some_and(|client_family| client_family != family) {
-            return Vec::new();
+            return ClientAddressResolution {
+                ips: Vec::new(),
+                fake: false,
+            };
         }
         if !matches!(qtype, 1 | 28) {
-            return self.resolve_inner(&host_l, false).await;
+            return ClientAddressResolution {
+                ips: self.resolve_inner(&host_l, false).await,
+                fake: false,
+            };
         }
         match self.allocate_fake_ip(&host_l, family).await {
-            Some(fake) => vec![fake],
+            Some(fake) => ClientAddressResolution {
+                ips: vec![fake],
+                fake: true,
+            },
             None => {
                 debug!(host = %host_l, "fake-IP pool is full; returning real addresses");
                 let mut real = self.resolve_inner(&host_l, false).await;
@@ -1794,7 +1816,10 @@ impl DnsResolver {
                     FakeIpFamily::Ipv4 => address.is_ipv4(),
                     FakeIpFamily::Ipv6 => address.is_ipv6(),
                 });
-                real
+                ClientAddressResolution {
+                    ips: real,
+                    fake: false,
+                }
             }
         }
     }
@@ -4806,7 +4831,7 @@ async fn answer_query_for_family(
             }
         };
     }
-    let ips = resolver
+    let resolution = resolver
         .resolve_for_client_family(&question.name, question.qtype, client_family)
         .await;
 
@@ -4817,28 +4842,29 @@ async fn answer_query_for_family(
     let response_flags = 0x8000u16 | (flags & 0x0100) | 0x0080; // QR + client RD + RA
     out.extend_from_slice(&response_flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
-    let answer_count = u16::try_from(ips.len()).context("too many DNS answers")?;
+    let answer_count = u16::try_from(resolution.ips.len()).context("too many DNS answers")?;
     out.extend_from_slice(&answer_count.to_be_bytes()); // ANCOUNT
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     // question
     out.extend_from_slice(&req[12..question.end]);
     // answers
-    for ip in ips {
+    let answer_ttl = if resolution.fake { 30_u32 } else { 60_u32 };
+    for ip in resolution.ips {
         // name pointer to offset 12
         out.extend_from_slice(&[0xc0, 0x0c]);
         match ip {
             IpAddr::V4(v4) => {
                 out.extend_from_slice(&1u16.to_be_bytes()); // A
                 out.extend_from_slice(&1u16.to_be_bytes()); // IN
-                out.extend_from_slice(&60u32.to_be_bytes()); // TTL
+                out.extend_from_slice(&answer_ttl.to_be_bytes());
                 out.extend_from_slice(&4u16.to_be_bytes());
                 out.extend_from_slice(&v4.octets());
             }
             IpAddr::V6(v6) => {
                 out.extend_from_slice(&28u16.to_be_bytes());
                 out.extend_from_slice(&1u16.to_be_bytes());
-                out.extend_from_slice(&60u32.to_be_bytes());
+                out.extend_from_slice(&answer_ttl.to_be_bytes());
                 out.extend_from_slice(&16u16.to_be_bytes());
                 out.extend_from_slice(&v6.octets());
             }
@@ -8362,6 +8388,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(u16::from_be_bytes([a_over_ipv4[6], a_over_ipv4[7]]), 1);
+        let answer_offset = parse_dns_question(&a_over_ipv4).unwrap().end;
+        assert_eq!(
+            u32::from_be_bytes(
+                a_over_ipv4[answer_offset + 6..answer_offset + 10]
+                    .try_into()
+                    .unwrap()
+            ),
+            30
+        );
 
         let aaaa_query = build_query("family.example.test", 28).unwrap();
         let aaaa_over_ipv4 =
