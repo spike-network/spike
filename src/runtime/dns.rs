@@ -50,10 +50,11 @@ const DNS_FAMILY_RESPONSE_GRACE: Duration = Duration::from_millis(500);
 const MAX_DNS_CACHE_ENTRIES: usize = 4096;
 const MAX_FAKE_IP_ENTRIES: usize = 65_536;
 const FAKE_IP_LEASE: Duration = Duration::from_secs(60 * 60);
-const FAKE_IP_RANGE_START: u32 = 0xC6_12_00_02; // 198.18.0.2
+const LEGACY_FAKE_IP_RANGE_START: u32 = 0xC6_12_00_02; // 198.18.0.2
+const FAKE_IP_RANGE_START: u32 = 0xC6_12_01_01; // 198.18.1.1
 const FAKE_IPV6_RANGE_START: u128 = 0xfd00_6152_0000_0000_0000_0000_0000_0002;
 const FAKE_IPV6_RANGE_END: u128 = 0xfd00_6152_0000_0000_0000_0000_ffff_ffff;
-const FAKE_IP_RANGE_END: u32 = 0xC6_13_FF_FF; // 198.19.255.255
+const FAKE_IP_RANGE_END: u32 = 0xC6_13_FF_FE; // 198.19.255.254
 pub(crate) const MAX_HIJACK_INFLIGHT: usize = 256;
 const MAX_DNS_MESSAGE_SIZE: usize = u16::MAX as usize;
 const MAX_UDP_DNS_PAYLOAD: usize = 4096;
@@ -1041,9 +1042,6 @@ impl FakeIpPool {
                     } else {
                         candidate + 1
                     };
-                    if candidate & 0xff <= 1 {
-                        continue;
-                    }
                     IpAddr::V4(Ipv4Addr::from(candidate))
                 }
                 FakeIpFamily::Ipv6 => {
@@ -1080,7 +1078,9 @@ impl FakeIpPool {
             let valid_range = match address {
                 IpAddr::V4(address) => {
                     let raw = u32::from(address);
-                    (FAKE_IP_RANGE_START..=FAKE_IP_RANGE_END).contains(&raw) && raw & 0xff > 1
+                    (FAKE_IP_RANGE_START..=FAKE_IP_RANGE_END).contains(&raw)
+                        || ((LEGACY_FAKE_IP_RANGE_START..FAKE_IP_RANGE_START).contains(&raw)
+                            && raw & 0xff > 1)
                 }
                 IpAddr::V6(address) => {
                     (FAKE_IPV6_RANGE_START..=FAKE_IPV6_RANGE_END).contains(&u128::from(address))
@@ -8293,11 +8293,36 @@ mod tests {
         {
             FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
         };
-        assert_eq!(ipv4, "198.18.0.2".parse::<IpAddr>().unwrap());
+        assert_eq!(ipv4, "198.18.1.1".parse::<IpAddr>().unwrap());
         assert_eq!(ipv6, "fd00:6152::2".parse::<IpAddr>().unwrap());
         assert_eq!(pool.lookup_domain(ipv4, now), Some("dual.example"));
         assert_eq!(pool.lookup_domain(ipv6, now), Some("dual.example"));
         assert_eq!(pool.by_name.len(), 2);
+    }
+
+    #[test]
+    fn fake_ip_pool_restores_legacy_lease_without_reusing_reserved_range() {
+        let now = Instant::now();
+        let mut pool = FakeIpPool::with_limits(4, Duration::from_secs(60));
+        let legacy = "198.18.0.2".parse::<IpAddr>().unwrap();
+        pool.restore(
+            vec![PersistedFakeIpLease {
+                name: "legacy.example.test".into(),
+                address: legacy,
+                expires_at_unix: 160,
+            }],
+            now,
+            100,
+        );
+        assert_eq!(pool.lookup_domain(legacy, now), Some("legacy.example.test"));
+
+        let allocated = pool
+            .alloc_at("fresh.example.test", FakeIpFamily::Ipv4, now)
+            .unwrap();
+        assert_eq!(
+            allocated,
+            FakeIpAllocation::New("198.18.1.1".parse().unwrap())
+        );
     }
 
     #[tokio::test]
@@ -8310,7 +8335,7 @@ mod tests {
         });
         let ipv4 = resolver.resolve_for_client("dual.example", 1).await;
         let ipv6 = resolver.resolve_for_client("dual.example", 28).await;
-        assert_eq!(ipv4, vec!["198.18.0.2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ipv4, vec!["198.18.1.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(ipv6, vec!["fd00:6152::2".parse::<IpAddr>().unwrap()]);
         assert_eq!(resolver.resolve_for_client("dual.example", 1).await, ipv4);
         assert_eq!(resolver.resolve_for_client("dual.example", 28).await, ipv6);
@@ -8462,7 +8487,7 @@ mod tests {
         assert_eq!(query.source, "fake-ip");
         assert_eq!(
             query.addresses,
-            vec!["198.18.0.2".parse::<IpAddr>().unwrap()]
+            vec!["198.18.1.1".parse::<IpAddr>().unwrap()]
         );
         let fake = query.addresses[0];
         assert_eq!(
@@ -8535,7 +8560,7 @@ mod tests {
         });
 
         let fake = resolver.resolve_for_client("deferred.example", 1).await;
-        assert_eq!(fake, vec!["198.18.0.2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(fake, vec!["198.18.1.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(queries.load(Ordering::Relaxed), 0);
         assert!(resolver.cache.read().await.is_empty());
         assert_eq!(
@@ -8641,7 +8666,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(query.source, "fake-ip");
-        assert_eq!(query.addresses, ["198.18.0.2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(query.addresses, ["198.18.1.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(query.steps.len(), 1);
         assert_eq!(query.steps[0].stage, "fake-ip");
         assert_eq!(query.steps[0].status, "allocated-deferred");
