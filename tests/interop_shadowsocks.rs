@@ -121,6 +121,12 @@ const NONE_CIPHER: CipherCase = CipherCase {
     port: 8406,
 };
 
+const MULTI_USER_CIPHER: CipherCase = CipherCase {
+    method: "2022-blake3-aes-128-gcm",
+    password: "AAAAAAAAAAAAAAAAAAAAAA==:AQEBAQEBAQEBAQEBAQEBAQ==",
+    port: 8407,
+};
+
 struct SpikeProcess {
     child: Child,
     profile: PathBuf,
@@ -463,6 +469,83 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
             "{log}"
         );
     }
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(origin_log.contains("GET / HTTP/1.1"), "{origin_log}");
+    network.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker; run only in the dedicated Shadowsocks interop job"]
+async fn shadowsocks_2022_multi_user_interoperates() {
+    let network = DockerNetwork::start("shadowsocks-multi-user", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "shadowsocks-multi-user-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let udp_echo = DockerService::start(
+        DockerServiceSpec::new(
+            "shadowsocks-multi-user-udp-echo",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .network_alias(HOST_ECHO_NAME)
+        .command([
+            "socat",
+            "UDP4-RECVFROM:7777,fork,reuseaddr",
+            "EXEC:/bin/cat",
+        ]),
+    )
+    .unwrap();
+    let shadowsocks = DockerService::start(
+        DockerServiceSpec::new(
+            "shadowsocks-multi-user-server",
+            interop::reference_image("shadowsocks-rust").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(MULTI_USER_CIPHER.port))
+        .publish(PublishedPort::udp(MULTI_USER_CIPHER.port))
+        .mount_read_only(
+            root.join("testdata/interop/shadowsocks-rust.json"),
+            "/etc/shadowsocks-rust/config.json",
+        ),
+    )
+    .unwrap();
+    shadowsocks
+        .wait_for_tcp(MULTI_USER_CIPHER.port, Duration::from_secs(20))
+        .unwrap();
+
+    let server_port = shadowsocks
+        .host_port(PublishedPort::tcp(MULTI_USER_CIPHER.port))
+        .unwrap();
+    let spike = SpikeProcess::start(MULTI_USER_CIPHER, server_port, None).await;
+    assert_tcp_round_trip(spike.http_port, "Shadowsocks 2022 multi-user").await;
+
+    let udp_server_port = shadowsocks
+        .host_port(PublishedPort::udp(MULTI_USER_CIPHER.port))
+        .unwrap();
+    let udp_spike = SpikeProcess::start(MULTI_USER_CIPHER, udp_server_port, None).await;
+    assert_udp_round_trip(udp_spike.socks_port, 7777, "Shadowsocks 2022 multi-user").await;
+
+    let shadowsocks_log = std::fs::read_to_string(shadowsocks.stop().unwrap()).unwrap();
+    assert!(
+        shadowsocks_log.contains("ssserver-rust:v1.24.0@sha256:"),
+        "{shadowsocks_log}"
+    );
+    let udp_echo_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(
+        udp_echo_log.contains("nicolaka/netshoot:v0.14@sha256:"),
+        "{udp_echo_log}"
+    );
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert!(origin_log.contains("GET / HTTP/1.1"), "{origin_log}");
     network.stop().unwrap();

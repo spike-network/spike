@@ -695,7 +695,12 @@ async fn dial_ss2022_over(
     target_port: u16,
 ) -> Result<AnyStream> {
     let keys = decode_ss2022_keys(password, method.key_len())?;
-    let psk = keys.server;
+    let identity_psk = keys.server;
+    let psk = keys
+        .user
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| identity_psk.clone());
     let salt_len = method.salt_len();
     let mut salt = vec![0u8; salt_len];
     rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
@@ -729,7 +734,7 @@ async fn dial_ss2022_over(
 
     // Multi-user identity header (16B) sits between salt and the AEAD chunks.
     let eih = if let Some(user_key) = &keys.user {
-        Some(ss2022_eih(&psk, &salt, user_key)?)
+        Some(ss2022_eih(&identity_psk, &salt, user_key)?)
     } else {
         None
     };
@@ -1556,8 +1561,11 @@ pub struct Ss2022UdpSession {
     user_key: Option<Vec<u8>>,
     session_id: [u8; 8],
     packet_id: u64,
-    /// Separator block cipher keyed with the PSK, reused for every packet.
-    sep_cipher: AesEcb,
+    /// Request separator and identity cipher keyed with the first identity
+    /// PSK, reused for every packet.
+    request_sep_cipher: AesEcb,
+    /// Response separator cipher keyed with the terminal user/session PSK.
+    response_sep_cipher: AesEcb,
     /// Outbound AEAD keyed with this client's session subkey, reused for
     /// every packet.
     seal_cipher: Ss2022UdpCipher,
@@ -1576,11 +1584,17 @@ impl Ss2022UdpSession {
         if method == SsMethod::Blake3Chacha20Poly1305 && keys.user.is_some() {
             bail!("2022-blake3-chacha20-poly1305 does not support multi-user auth");
         }
-        let psk = keys.server;
+        let identity_psk = keys.server;
+        let psk = keys
+            .user
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| identity_psk.clone());
         let mut session_id = [0u8; 8];
         rand::Rng::fill_bytes(&mut rand::rng(), &mut session_id);
         let seal_subkey = blake3_session_subkey(&psk, &session_id);
-        let sep_cipher = AesEcb::new(&psk)?;
+        let request_sep_cipher = AesEcb::new(&identity_psk)?;
+        let response_sep_cipher = AesEcb::new(&psk)?;
         let seal_key = if method == SsMethod::Blake3Chacha20Poly1305 {
             psk.as_slice()
         } else {
@@ -1593,7 +1607,8 @@ impl Ss2022UdpSession {
             user_key: keys.user,
             session_id,
             packet_id: 0,
-            sep_cipher,
+            request_sep_cipher,
+            response_sep_cipher,
             seal_cipher,
             open_cipher: None,
             open_server_sid: [0u8; 8],
@@ -1626,7 +1641,7 @@ impl Ss2022UdpSession {
         let mut sep = [0u8; 16];
         sep[..8].copy_from_slice(&self.session_id);
         sep[8..].copy_from_slice(&self.packet_id.to_be_bytes());
-        let enc_sep = self.sep_cipher.encrypt_block(&sep);
+        let enc_sep = self.request_sep_cipher.encrypt_block(&sep);
 
         // Multi-user: 16B identity header = AES(serverKey, sep_plain XOR
         // hash(userKey)) right after the encrypted separator block.
@@ -1636,7 +1651,7 @@ impl Ss2022UdpSession {
             for (a, b) in block.iter_mut().zip(identity.iter()) {
                 *a ^= b;
             }
-            Some(self.sep_cipher.encrypt_block(&block))
+            Some(self.request_sep_cipher.encrypt_block(&block))
         } else {
             None
         };
@@ -1668,7 +1683,7 @@ impl Ss2022UdpSession {
         }
         let mut enc_sep = [0u8; 16];
         enc_sep.copy_from_slice(&packet[..16]);
-        let sep = self.sep_cipher.decrypt_block(&enc_sep);
+        let sep = self.response_sep_cipher.decrypt_block(&enc_sep);
         let server_sid: [u8; 8] = sep[..8].try_into().unwrap();
         if self.open_cipher.is_none() || server_sid != self.open_server_sid {
             let subkey = blake3_session_subkey(&self.psk, &server_sid);

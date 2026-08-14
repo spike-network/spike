@@ -101,6 +101,12 @@ jobs:
           shadowsocks_2017_2022_and_simple_obfs_interoperate
           -- --ignored --exact --nocapture
 
+      - name: Run Shadowsocks 2022 multi-user reference suite
+        run: >-
+          cargo test --features interop-shadowsocks --test interop_shadowsocks
+          shadowsocks_2022_multi_user_interoperates
+          -- --ignored --exact --nocapture
+
       - name: Remove leaked interop resources
         if: always()
         shell: bash
