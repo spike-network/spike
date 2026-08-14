@@ -358,6 +358,7 @@ enum MatchRule {
     Script {
         name: String,
         policy: String,
+        requires_resolve: bool,
     },
     And {
         children: Vec<MatchCond>,
@@ -732,6 +733,7 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
         "SCRIPT" => MatchRule::Script {
             name: value.to_string(),
             policy,
+            requires_resolve: has_flag(&rule.flags, "requires-resolve"),
         },
         "AND" => MatchRule::And {
             children: parse_logical_list(value),
@@ -1381,6 +1383,9 @@ fn rule_needs_resolve(rule: &MatchRule) -> bool {
         MatchRule::IpCidr { no_resolve, .. } => !no_resolve,
         MatchRule::GeoIp { no_resolve, .. } => !no_resolve,
         MatchRule::IpAsn { no_resolve, .. } => !no_resolve,
+        MatchRule::Script {
+            requires_resolve, ..
+        } => *requires_resolve,
         MatchRule::And { children, .. } | MatchRule::Or { children, .. } => {
             conds_need_resolve(children)
         }
@@ -3948,6 +3953,36 @@ FINAL,DIRECT
             }),
             "PROXY"
         );
+    }
+
+    #[tokio::test]
+    async fn script_requires_resolve_populates_dns_result() {
+        let mut config = crate::runtime::dns::DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "script-target.example.test".into(),
+            vec!["203.0.113.19".parse().unwrap()],
+        );
+        let dns = DnsResolver::new(config);
+        let detail = router(
+            "[Script]\nroute-check = true\n[Rule]\nSCRIPT,route-check,PROXY,requires-resolve\nFINAL,DIRECT\n",
+        )
+        .match_meta_async(
+            RequestMeta {
+                host: "script-target.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+
+        assert_eq!(detail.policy, "PROXY");
+        assert_eq!(detail.rule_type, "SCRIPT");
+        assert_eq!(detail.resolved_ip.as_deref(), Some("203.0.113.19"));
     }
 
     #[test]

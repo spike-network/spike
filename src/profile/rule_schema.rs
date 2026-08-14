@@ -34,6 +34,7 @@ pub struct RuleTypeSchema {
 pub const FLAG_MODIFIERS: &[&str] = &[
     "no-resolve",
     "extended-matching",
+    "requires-resolve",
     "force-remote-dns", // community / occasional
     "dns-failed",       // FINAL,POLICY,dns-failed — permit FINAL after DNS failure
     "extended-routing", // occasional
@@ -149,7 +150,7 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
     RuleTypeSchema {
         name: "SCRIPT",
         arity: RuleArity::ValuePolicy,
-        modifiers: &[],
+        modifiers: &["requires-resolve"],
     },
     RuleTypeSchema {
         name: "RULE-SET",
@@ -789,6 +790,18 @@ mod tests {
         let r = parse_rule_line("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve").unwrap();
         assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("no-resolve")));
         assert_eq!(r.policy.as_deref(), Some("DIRECT"));
+    }
+
+    #[test]
+    fn parse_script_requires_resolve() {
+        let r = parse_rule_line("SCRIPT,route-check,Proxy,requires-resolve").unwrap();
+        assert_eq!(r.value.as_deref(), Some("route-check"));
+        assert_eq!(r.policy.as_deref(), Some("Proxy"));
+        assert!(
+            r.flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("requires-resolve"))
+        );
     }
 
     #[test]

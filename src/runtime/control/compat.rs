@@ -376,6 +376,7 @@ const GROUP_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
 const RULE_MODIFIER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("no-resolve", CapabilityStatus::Active),
     registered("extended-matching", CapabilityStatus::Active),
+    registered("requires-resolve", CapabilityStatus::Partial),
     registered("force-remote-dns", CapabilityStatus::ParseOnly),
     registered("dns-failed", CapabilityStatus::Active),
     registered("extended-routing", CapabilityStatus::ParseOnly),
