@@ -438,17 +438,74 @@ async fn connect_tcp_candidate(
     candidate: SocketAddr,
     opts: DialOptions,
 ) -> std::io::Result<TcpStream> {
+    let socket = configured_tcp_socket(candidate, opts)?;
+    socket.set_nonblocking(true)?;
+    let socket = TcpSocket::from_std_stream(socket.into());
+    let result = socket.connect(candidate).await;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = &result
+        && should_retry_macos_blocking_connect(candidate, error)
+    {
+        tracing::debug!(
+            address = %candidate,
+            "retrying local TCP connection with blocking connect after macOS rejected nonblocking connect"
+        );
+        return connect_tcp_candidate_blocking(candidate, opts).await;
+    }
+    result
+}
+
+fn configured_tcp_socket(
+    candidate: SocketAddr,
+    opts: DialOptions,
+) -> std::io::Result<socket2::Socket> {
     let domain = if candidate.is_ipv4() {
         socket2::Domain::IPV4
     } else {
         socket2::Domain::IPV6
     };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-    socket.set_nonblocking(true)?;
     bind_socket_interface(&socket, candidate.is_ipv6(), opts.interface)?;
     apply_tcp_socket_settings(&socket, candidate.is_ipv6(), opts)?;
-    let socket = TcpSocket::from_std_stream(socket.into());
-    socket.connect(candidate).await
+    Ok(socket)
+}
+
+#[cfg(target_os = "macos")]
+fn should_retry_macos_blocking_connect(candidate: SocketAddr, error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EHOSTUNREACH) && is_local_network_address(candidate.ip())
+}
+
+#[cfg(target_os = "macos")]
+fn is_local_network_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            address.is_private() || address.is_loopback() || address.is_link_local()
+        }
+        IpAddr::V6(address) => {
+            let first = address.segments()[0];
+            address.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn connect_tcp_candidate_blocking(
+    candidate: SocketAddr,
+    opts: DialOptions,
+) -> std::io::Result<TcpStream> {
+    let stream = tokio::task::spawn_blocking(move || {
+        let socket = configured_tcp_socket(candidate, opts)?;
+        socket.set_write_timeout(Some(opts.timeout.max(Duration::from_millis(1))))?;
+        socket.connect(&socket2::SockAddr::from(candidate))?;
+        socket.set_write_timeout(None)?;
+        socket.set_nonblocking(true)?;
+        Ok::<std::net::TcpStream, std::io::Error>(socket.into())
+    })
+    .await
+    .map_err(|error| {
+        std::io::Error::other(format!("blocking TCP connect task failed: {error}"))
+    })??;
+    TcpStream::from_std(stream)
 }
 
 fn apply_tcp_socket_settings(
@@ -2381,6 +2438,51 @@ mod parse_tests {
             ),
             vec![v6]
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_blocking_connect_retry_is_limited_to_local_routes() {
+        let unreachable = std::io::Error::from_raw_os_error(libc::EHOSTUNREACH);
+        let refused = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+
+        assert!(should_retry_macos_blocking_connect(
+            "10.0.0.1:443".parse().unwrap(),
+            &unreachable
+        ));
+        assert!(should_retry_macos_blocking_connect(
+            "[fd00::1]:443".parse().unwrap(),
+            &unreachable
+        ));
+        assert!(!should_retry_macos_blocking_connect(
+            "203.0.113.1:443".parse().unwrap(),
+            &unreachable
+        ));
+        assert!(!should_retry_macos_blocking_connect(
+            "10.0.0.1:443".parse().unwrap(),
+            &refused
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_blocking_connect_fallback_preserves_tokio_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+        let stream = connect_tcp_candidate_blocking(
+            address,
+            DialOptions {
+                timeout: Duration::from_secs(1),
+                ..DialOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stream.peer_addr().unwrap(), address);
+        accept.await.unwrap();
     }
 
     #[cfg(target_os = "linux")]
