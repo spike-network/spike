@@ -1997,7 +1997,6 @@ async fn load_snapshot_at_revision(
     .await
     .context("load rulesets")?;
     let router = Arc::new(router);
-    engine.attach_runtime_router(&router);
     info!(rulesets_loaded, "remote ruleset load finished");
     let provider_refresh =
         ProviderRefreshPlan::from_profile(&profile, engine.table(), &directories.cache_dir);
@@ -2014,6 +2013,7 @@ async fn load_snapshot_at_revision(
             .await
         }
     };
+    engine.attach_runtime_router(&router, &geoip);
 
     let dns_cfg = DnsConfig::from_general(&profile, &general)
         .with_host_set_mappings(&profile, base_dir, &ruleset_texts)

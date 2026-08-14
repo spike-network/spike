@@ -18,7 +18,7 @@ use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -795,6 +795,7 @@ pub struct PolicyEngine {
     /// Optional live connection table for Surge-style mismatch kills on select.
     connection_log: StdMutex<Option<Arc<ConnectionLog>>>,
     runtime_router: StdMutex<Option<std::sync::Weak<crate::runtime::router::Router>>>,
+    runtime_geoip: StdMutex<Option<std::sync::Weak<crate::runtime::geoip::GeoDb>>>,
 }
 
 impl PolicyEngine {
@@ -849,6 +850,7 @@ impl PolicyEngine {
             metrics,
             connection_log: StdMutex::new(None),
             runtime_router: StdMutex::new(None),
+            runtime_geoip: StdMutex::new(None),
         })
     }
 
@@ -1244,10 +1246,78 @@ impl PolicyEngine {
         }
     }
 
-    pub(crate) fn attach_runtime_router(&self, router: &Arc<crate::runtime::router::Router>) {
+    pub(crate) fn attach_runtime_router(
+        &self,
+        router: &Arc<crate::runtime::router::Router>,
+        geoip: &Arc<crate::runtime::geoip::GeoDb>,
+    ) {
         if let Ok(mut slot) = self.runtime_router.lock() {
             *slot = Some(Arc::downgrade(router));
         }
+        if let Ok(mut slot) = self.runtime_geoip.lock() {
+            *slot = Some(Arc::downgrade(geoip));
+        }
+    }
+
+    pub(crate) fn tailscale_control_dial(
+        self: &Arc<Self>,
+        policy: &str,
+    ) -> Option<crate::runtime::outbound::tailscale::UnderlyingDial> {
+        let router = self
+            .runtime_router
+            .lock()
+            .ok()
+            .and_then(|router| router.clone())?;
+        let geoip = self
+            .runtime_geoip
+            .lock()
+            .ok()
+            .and_then(|geoip| geoip.clone())?;
+        let engine = Arc::downgrade(self);
+        let entry_policy = policy.to_string();
+        Some(Arc::new(move |host: String, port: u16| {
+            let engine = engine.clone();
+            let router = router.clone();
+            let geoip = geoip.clone();
+            let entry_policy = entry_policy.clone();
+            Box::pin(async move {
+                let engine = engine
+                    .upgrade()
+                    .context("Tailscale policy engine stopped")?;
+                let router = router
+                    .upgrade()
+                    .context("Tailscale runtime router stopped")?;
+                let geoip = geoip
+                    .upgrade()
+                    .context("Tailscale GeoIP database stopped")?;
+                let addresses =
+                    crate::runtime::outbound::resolve_addresses(&host, port, engine.dial_options())
+                        .await?;
+                let resolved = ResolvedAddresses::resolved(addresses.iter().map(SocketAddr::ip));
+                let meta = crate::runtime::router::RequestMeta {
+                    host: host.clone(),
+                    port,
+                    ip: addresses.first().map(SocketAddr::ip),
+                    protocol: Some("TCP".into()),
+                    ..Default::default()
+                };
+                let detail =
+                    router.match_meta_with_resolved_addresses(&meta, Some(&geoip), resolved);
+                engine
+                    .dial_inner(
+                        &detail.policy,
+                        &host,
+                        port,
+                        vec![entry_policy],
+                        DialContext {
+                            target_addresses: detail.resolved_addresses,
+                            probe_resolver: None,
+                            proxy_target: None,
+                        },
+                    )
+                    .await
+            })
+        }))
     }
 
     pub(crate) fn tailscale_route_sink(
@@ -1335,6 +1405,7 @@ impl PolicyEngine {
                 leaf.physical_dial_options(self.dial_opts),
                 underlying_dial,
                 Some(route_sink),
+                self.tailscale_control_dial(policy),
             )
             .await
             {
@@ -3474,6 +3545,7 @@ impl PolicyEngine {
                     leaf_dial_opts,
                     underlying_dial,
                     self.tailscale_route_sink(policy, config),
+                    self.tailscale_control_dial(policy),
                 )
                 .await,
                 policy,
@@ -9034,6 +9106,71 @@ B = http, 127.0.0.1, 2, underlying-proxy=A
             format!("{error:#}").contains("policy chain cycle: A -> B -> A"),
             "unexpected error: {error:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn tailscale_control_dial_uses_router_and_rejects_recursion() {
+        let profile = parse_str(
+            r#"
+[Proxy]
+Tailnet = tailscale, section-name=mock-tailnet
+[Tailscale mock-tailnet]
+auth-key = mock-secret
+[Rule]
+FINAL,Tailnet
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+        let router = Arc::new(Router::from_profile(&profile, PathBuf::from(".")));
+        let geoip = crate::runtime::geoip::GeoDb::empty();
+        engine.attach_runtime_router(&router, &geoip);
+
+        let dial = engine.tailscale_control_dial("Tailnet").unwrap();
+        let error = match dial("127.0.0.1".into(), 443).await {
+            Ok(_) => panic!("recursive control route unexpectedly dialed"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("policy chain cycle: Tailnet -> Tailnet"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tailscale_control_dial_applies_resolved_ip_rules() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let profile = parse_str(
+            r#"
+[Proxy]
+Tailnet = tailscale, section-name=mock-tailnet
+[Tailscale mock-tailnet]
+auth-key = mock-secret
+[Rule]
+IP-CIDR,127.0.0.1/32,DIRECT
+FINAL,REJECT
+"#,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+        let router = Arc::new(Router::from_profile(&profile, PathBuf::from(".")));
+        let geoip = crate::runtime::geoip::GeoDb::empty();
+        engine.attach_runtime_router(&router, &geoip);
+
+        let accept = listener.accept();
+        let dial = engine.tailscale_control_dial("Tailnet").unwrap();
+        let (stream, accepted) = tokio::join!(dial("127.0.0.1".into(), port), accept);
+        assert!(stream.is_ok());
+        assert!(accepted.is_ok());
     }
 
     #[tokio::test]

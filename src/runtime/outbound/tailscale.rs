@@ -52,6 +52,11 @@ pub(crate) type UnderlyingDial = Arc<
         + Sync,
 >;
 
+struct PolicyTransportDials {
+    derp: Option<UnderlyingDial>,
+    control: Option<UnderlyingDial>,
+}
+
 #[derive(Debug)]
 pub(crate) struct DynamicRouteSink {
     router: Weak<crate::runtime::router::Router>,
@@ -437,11 +442,23 @@ struct PolicyHttpProxy {
     task: JoinHandle<()>,
 }
 
+fn direct_transport_dial(dial_options: super::DialOptions) -> UnderlyingDial {
+    Arc::new(move |host: String, port: u16| {
+        Box::pin(async move {
+            Ok(AnyStream::new(
+                super::tcp_connect(&host, port, dial_options)
+                    .await
+                    .with_context(|| format!("direct Tailscale transport to {host}:{port}"))?,
+            ))
+        })
+    })
+}
+
 impl PolicyHttpProxy {
     async fn start(
-        dial: UnderlyingDial,
+        derp_dial: UnderlyingDial,
+        control_dial: UnderlyingDial,
         control_host: String,
-        dial_options: super::DialOptions,
     ) -> Result<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -458,12 +475,17 @@ impl PolicyHttpProxy {
                         return;
                     }
                 };
-                let dial = Arc::clone(&dial);
+                let derp_dial = Arc::clone(&derp_dial);
+                let control_dial = Arc::clone(&control_dial);
                 let control_host = control_host.clone();
                 tokio::spawn(async move {
-                    if let Err(error) =
-                        serve_policy_proxy_connection(stream, dial, &control_host, dial_options)
-                            .await
+                    if let Err(error) = serve_policy_proxy_connection(
+                        stream,
+                        derp_dial,
+                        control_dial,
+                        &control_host,
+                    )
+                    .await
                     {
                         debug!(%peer, %error, "Tailscale policy proxy connection failed");
                     }
@@ -482,9 +504,9 @@ impl Drop for PolicyHttpProxy {
 
 async fn serve_policy_proxy_connection(
     mut client: TcpStream,
-    dial: UnderlyingDial,
+    derp_dial: UnderlyingDial,
+    control_dial: UnderlyingDial,
     control_host: &str,
-    dial_options: super::DialOptions,
 ) -> Result<()> {
     let mut request = Vec::with_capacity(1024);
     let header_end = loop {
@@ -548,13 +570,11 @@ async fn serve_policy_proxy_connection(
         .trim_end_matches('.')
         .eq_ignore_ascii_case(control_host)
     {
-        AnyStream::new(
-            super::tcp_connect(&host, port, dial_options)
-                .await
-                .with_context(|| format!("direct Tailscale control connection to {host}:{port}"))?,
-        )
+        control_dial(host.clone(), port)
+            .await
+            .with_context(|| format!("route Tailscale control connection to {host}:{port}"))?
     } else {
-        dial(host.clone(), port)
+        derp_dial(host.clone(), port)
             .await
             .with_context(|| format!("Tailscale DERP via underlying policy to {host}:{port}"))?
     };
@@ -675,7 +695,7 @@ impl TailscaleSession {
         binaries: &Binaries,
         directories: &RuntimeDirectories,
         dial_options: super::DialOptions,
-        underlying_dial: Option<UnderlyingDial>,
+        transport_dials: PolicyTransportDials,
         dynamic_route_sink: Option<DynamicRouteSink>,
     ) -> Result<Arc<Self>> {
         let timeout = dial_options.timeout;
@@ -702,9 +722,18 @@ impl TailscaleSession {
             .context("validated Tailscale control URL has no authority")?
             .host()
             .to_string();
-        let policy_proxy = match underlying_dial {
-            Some(dial) => Some(PolicyHttpProxy::start(dial, control_host, dial_options).await?),
-            None => None,
+        let direct_dial = direct_transport_dial(dial_options);
+        let policy_proxy = match (transport_dials.derp, transport_dials.control) {
+            (Some(derp_dial), Some(control_dial)) => {
+                Some(PolicyHttpProxy::start(derp_dial, control_dial, control_host).await?)
+            }
+            (None, Some(control_dial)) => {
+                Some(PolicyHttpProxy::start(direct_dial, control_dial, control_host).await?)
+            }
+            (Some(dial), None) => {
+                Some(PolicyHttpProxy::start(dial, direct_dial, control_host).await?)
+            }
+            (None, None) => None,
         };
 
         let state_path = state_directory.join("tailscaled.state");
@@ -1190,6 +1219,7 @@ pub(crate) async fn session_reused(
     dial_options: super::DialOptions,
     underlying_dial: Option<UnderlyingDial>,
     dynamic_route_sink: Option<DynamicRouteSink>,
+    control_dial: Option<UnderlyingDial>,
 ) -> Result<Arc<TailscaleSession>> {
     let binaries = Binaries::resolve()?;
     let key = PoolKey {
@@ -1215,7 +1245,10 @@ pub(crate) async fn session_reused(
         &binaries,
         directories,
         dial_options,
-        underlying_dial,
+        PolicyTransportDials {
+            derp: underlying_dial,
+            control: control_dial,
+        },
         dynamic_route_sink,
     )
     .await?;
@@ -1242,6 +1275,7 @@ pub(crate) async fn dial_reused(
     dial_options: super::DialOptions,
     underlying_dial: Option<UnderlyingDial>,
     dynamic_route_sink: Option<DynamicRouteSink>,
+    control_dial: Option<UnderlyingDial>,
 ) -> Result<AnyStream> {
     let binaries = Binaries::resolve()?;
     let key = PoolKey {
@@ -1254,6 +1288,7 @@ pub(crate) async fn dial_reused(
         ecn: dial_options.ecn,
     };
     let retry_route_sink = dynamic_route_sink.clone();
+    let retry_control_dial = control_dial.clone();
     let session = session_reused(
         scope.clone(),
         Arc::clone(&config),
@@ -1261,6 +1296,7 @@ pub(crate) async fn dial_reused(
         dial_options,
         underlying_dial.clone(),
         dynamic_route_sink,
+        control_dial,
     )
     .await?;
     match session
@@ -1283,6 +1319,7 @@ pub(crate) async fn dial_reused(
                 dial_options,
                 underlying_dial,
                 retry_route_sink,
+                retry_control_dial,
             )
             .await?;
             retry
@@ -2171,7 +2208,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn policy_http_proxy_keeps_control_direct_and_routes_derp_underlying() {
+    async fn policy_http_proxy_separates_control_and_derp_dials() {
         let control = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -2182,9 +2219,9 @@ mod tests {
         let derp_address = derp.local_addr().unwrap();
         let control_task = tokio::spawn(echo_once(control));
         let derp_task = tokio::spawn(echo_once(derp));
-        let underlying_calls = Arc::new(AtomicUsize::new(0));
-        let calls = Arc::clone(&underlying_calls);
-        let dial: UnderlyingDial = Arc::new(move |_host, _port| {
+        let derp_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&derp_calls);
+        let derp_dial: UnderlyingDial = Arc::new(move |_host, _port| {
             calls.fetch_add(1, Ordering::AcqRel);
             Box::pin(async move {
                 Ok(AnyStream::new(
@@ -2194,23 +2231,29 @@ mod tests {
                 ))
             })
         });
-        let proxy = PolicyHttpProxy::start(
-            dial,
-            std::net::Ipv4Addr::LOCALHOST.to_string(),
-            super::super::DialOptions::default(),
-        )
-        .await
-        .unwrap();
+        let control_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&control_calls);
+        let control_dial: UnderlyingDial = Arc::new(move |_host, _port| {
+            calls.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async move {
+                Ok(AnyStream::new(
+                    TcpStream::connect(control_address)
+                        .await
+                        .context("connect test control plane")?,
+                ))
+            })
+        });
+        let proxy =
+            PolicyHttpProxy::start(derp_dial, control_dial, "control.example.test".to_string())
+                .await
+                .unwrap();
 
-        assert_proxy_echo(
-            proxy.address,
-            &control_address.to_string(),
-            b"control-direct",
-        )
-        .await;
-        assert_eq!(underlying_calls.load(Ordering::Acquire), 0);
+        assert_proxy_echo(proxy.address, "control.example.test:443", b"control-routed").await;
+        assert_eq!(control_calls.load(Ordering::Acquire), 1);
+        assert_eq!(derp_calls.load(Ordering::Acquire), 0);
         assert_proxy_echo(proxy.address, "derp.example.test:443", b"derp-underlying").await;
-        assert_eq!(underlying_calls.load(Ordering::Acquire), 1);
+        assert_eq!(control_calls.load(Ordering::Acquire), 1);
+        assert_eq!(derp_calls.load(Ordering::Acquire), 1);
         control_task.await.unwrap();
         derp_task.await.unwrap();
     }
