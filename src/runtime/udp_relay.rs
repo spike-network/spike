@@ -2382,6 +2382,7 @@ async fn run_outbound_session(
                 shadow_tls.as_ref(),
                 control,
                 datagram,
+                None,
                 opts,
                 rx,
                 idle_timeout,
@@ -2839,6 +2840,7 @@ async fn run_outbound_session(
                 None,
                 None,
                 None,
+                Some(Arc::clone(&session)),
                 opts,
                 rx,
                 idle_timeout,
@@ -2872,6 +2874,7 @@ async fn run_outbound_session(
                 None,
                 None,
                 Some(control),
+                None,
                 None,
                 opts,
                 rx,
@@ -3676,6 +3679,7 @@ pub(crate) async fn session_socks5(
     shadow_tls: Option<&ShadowTlsConfig>,
     control: Option<AnyStream>,
     datagram: Option<PolicyDatagram>,
+    tailscale_session: Option<Arc<crate::runtime::outbound::tailscale::TailscaleSession>>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
@@ -3774,7 +3778,12 @@ pub(crate) async fn session_socks5(
     loop {
         tokio::select! {
             msg = rx.recv() => {
-                let Some((host, port, payload)) = msg else { break; };
+                let Some((mut host, port, payload)) = msg else { break; };
+                if let Some(session) = tailscale_session.as_ref()
+                    && let Some(address) = session.resolve_target(&host).await?.into_iter().next()
+                {
+                    host = address;
+                }
                 let packet = encode_socks5_udp(&host, port, &payload);
                 if let Err(e) = sock.send_to(&packet, &udp_dst).await {
                     debug!(error = %e, "socks5 udp send");

@@ -21,13 +21,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -42,6 +42,9 @@ const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const EXIT_NODE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POLICY_PROXY_HEADER_LIMIT: usize = 16 * 1024;
 const DYNAMIC_ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_DNS_CACHE_ENTRIES: usize = 1024;
 
 pub(crate) type UnderlyingDial = Arc<
     dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = Result<AnyStream>> + Send + 'static>>
@@ -638,6 +641,21 @@ pub(crate) struct TailscaleSession {
     activity: Arc<SessionActivity>,
     _policy_proxy: Option<PolicyHttpProxy>,
     _dynamic_route_sink: Option<Arc<DynamicRouteSink>>,
+    magic_dns: Arc<RwLock<MagicDnsRecords>>,
+    custom_dns: Vec<SocketAddr>,
+    prefer_ipv6: bool,
+    dns_cache: Mutex<HashMap<String, DnsCacheEntry>>,
+}
+
+#[derive(Debug, Clone)]
+struct DnsCacheEntry {
+    addresses: Vec<IpAddr>,
+    expires: Instant,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MagicDnsRecords {
+    hosts: HashMap<String, Vec<IpAddr>>,
 }
 
 impl fmt::Debug for TailscaleSession {
@@ -778,17 +796,27 @@ impl TailscaleSession {
             activity: Arc::new(SessionActivity::new()),
             _policy_proxy: policy_proxy,
             _dynamic_route_sink: dynamic_route_sink.map(Arc::new),
+            magic_dns: Arc::new(RwLock::new(MagicDnsRecords::default())),
+            custom_dns: config.dns_servers.clone(),
+            prefer_ipv6: config.prefer_ipv6,
+            dns_cache: Mutex::new(HashMap::new()),
         });
-        if let Some(sink) = session._dynamic_route_sink.as_ref() {
-            refresh_dynamic_routes(binaries, &socket_path, sink, timeout).await?;
-            spawn_dynamic_route_monitor(
-                binaries.clone(),
-                socket_path,
-                Arc::clone(sink),
-                timeout,
-                Arc::downgrade(&session),
-            );
-        }
+        refresh_dynamic_routes(
+            binaries,
+            &socket_path,
+            session._dynamic_route_sink.as_deref(),
+            &session.magic_dns,
+            timeout,
+        )
+        .await?;
+        spawn_dynamic_route_monitor(
+            binaries.clone(),
+            socket_path,
+            session._dynamic_route_sink.clone(),
+            Arc::clone(&session.magic_dns),
+            timeout,
+            Arc::downgrade(&session),
+        );
         session.spawn_idle_reaper(config.idle_keepalive);
         Ok(session)
     }
@@ -857,21 +885,196 @@ impl TailscaleSession {
     ) -> Result<AnyStream> {
         let lease = self.lease();
         let connect = async {
-            let mut stream = TcpStream::connect(self.socks_address)
-                .await
-                .with_context(|| format!("connect Tailscale SOCKS5 at {}", self.socks_address))?;
-            super::socks5_handshake(&mut stream, None, None).await?;
-            super::socks5_connect(&mut stream, target_host, target_port).await?;
-            Ok(AnyStream::new(OwnedTailscaleStream {
-                stream,
-                _session: Arc::clone(self),
-                _lease: lease,
-            }))
+            let resolved = self.resolve_target(target_host).await?;
+            let candidates = if resolved.is_empty() {
+                vec![target_host.to_string()]
+            } else {
+                resolved
+            };
+            let mut failures = Vec::new();
+            for candidate in candidates {
+                let result = async {
+                    let mut stream =
+                        TcpStream::connect(self.socks_address)
+                            .await
+                            .with_context(|| {
+                                format!("connect Tailscale SOCKS5 at {}", self.socks_address)
+                            })?;
+                    super::socks5_handshake(&mut stream, None, None).await?;
+                    super::socks5_connect(&mut stream, &candidate, target_port).await?;
+                    Ok::<_, anyhow::Error>(stream)
+                }
+                .await;
+                match result {
+                    Ok(stream) => {
+                        return Ok(AnyStream::new(OwnedTailscaleStream {
+                            stream,
+                            _session: Arc::clone(self),
+                            _lease: lease,
+                        }));
+                    }
+                    Err(error) => failures.push(format!("{candidate}: {error:#}")),
+                }
+            }
+            bail!(
+                "Tailscale could not connect to any resolved address for {target_host}:{target_port}: {}",
+                failures.join("; ")
+            )
         };
         tokio::time::timeout(timeout, connect)
             .await
             .with_context(|| format!("Tailscale dial to {target_host}:{target_port} timed out"))?
     }
+
+    pub(crate) async fn resolve_target(&self, host: &str) -> Result<Vec<String>> {
+        if host.parse::<IpAddr>().is_ok() {
+            return Ok(Vec::new());
+        }
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(addresses) = self
+            .magic_dns
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hosts
+            .get(&normalized)
+            .cloned()
+        {
+            return Ok(order_addresses(addresses, self.prefer_ipv6));
+        }
+        if self.custom_dns.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(cached) = self
+            .dns_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&normalized)
+            .filter(|entry| entry.expires > Instant::now())
+            .cloned()
+        {
+            return Ok(order_addresses(cached.addresses, self.prefer_ipv6));
+        }
+        let addresses = self.resolve_custom_dns(&normalized).await?;
+        ensure!(
+            !addresses.is_empty(),
+            "Tailscale custom DNS returned no address for `{normalized}`"
+        );
+        let mut cache = self
+            .dns_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+            cache.retain(|_, entry| entry.expires > Instant::now());
+        }
+        if cache.len() >= MAX_DNS_CACHE_ENTRIES
+            && let Some(key) = cache.keys().next().cloned()
+        {
+            cache.remove(&key);
+        }
+        cache.insert(
+            normalized,
+            DnsCacheEntry {
+                addresses: addresses.clone(),
+                expires: Instant::now() + DNS_CACHE_TTL,
+            },
+        );
+        Ok(order_addresses(addresses, self.prefer_ipv6))
+    }
+
+    async fn resolve_custom_dns(&self, host: &str) -> Result<Vec<IpAddr>> {
+        let query_types = if self.prefer_ipv6 { [28, 1] } else { [1, 28] };
+        let mut addresses = Vec::new();
+        let mut failures = Vec::new();
+        for server in &self.custom_dns {
+            for query_type in query_types {
+                match self.query_custom_dns(*server, host, query_type).await {
+                    Ok(mut answer) => addresses.append(&mut answer),
+                    Err(error) => failures.push(format!("{server}: {error:#}")),
+                }
+            }
+            if !addresses.is_empty() {
+                break;
+            }
+        }
+        addresses.sort();
+        addresses.dedup();
+        if addresses.is_empty() && !failures.is_empty() {
+            bail!(
+                "Tailscale custom DNS resolution of `{host}` failed: {}",
+                failures.join("; ")
+            );
+        }
+        Ok(addresses)
+    }
+
+    async fn query_custom_dns(
+        &self,
+        server: SocketAddr,
+        host: &str,
+        query_type: u16,
+    ) -> Result<Vec<IpAddr>> {
+        let id = rand::random::<u16>();
+        let query = build_dns_query(id, host, query_type)?;
+        let mut control = TcpStream::connect(self.socks_address)
+            .await
+            .context("connect Tailscale SOCKS5 for DNS")?;
+        super::socks5_handshake(&mut control, None, None).await?;
+        let relay = socks5_udp_associate(&mut control).await?;
+        let relay = if relay.ip().is_unspecified() {
+            SocketAddr::new(self.socks_address.ip(), relay.port())
+        } else {
+            relay
+        };
+        let socket = UdpSocket::bind(if relay.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        })
+        .await
+        .context("bind Tailscale custom DNS client")?;
+        let packet = encode_socks5_udp(server, &query);
+        socket
+            .send_to(&packet, relay)
+            .await
+            .with_context(|| format!("send Tailscale DNS query to {server}"))?;
+        let mut response = vec![0; 65535];
+        let (length, _) = tokio::time::timeout(DNS_QUERY_TIMEOUT, socket.recv_from(&mut response))
+            .await
+            .with_context(|| format!("Tailscale DNS query to {server} timed out"))??;
+        let (source, payload) = parse_socks5_udp(&response[..length])?;
+        ensure!(
+            source == server,
+            "Tailscale DNS reply came from {source}, expected {server}"
+        );
+        let parsed = parse_dns_response(payload, id, query_type)?;
+        if !parsed.truncated {
+            return Ok(parsed.addresses);
+        }
+
+        let mut stream = TcpStream::connect(self.socks_address)
+            .await
+            .context("connect Tailscale SOCKS5 for TCP DNS retry")?;
+        super::socks5_handshake(&mut stream, None, None).await?;
+        super::socks5_connect(&mut stream, &server.ip().to_string(), server.port()).await?;
+        let length = u16::try_from(query.len()).context("Tailscale DNS query is too large")?;
+        stream.write_all(&length.to_be_bytes()).await?;
+        stream.write_all(&query).await?;
+        let response_length = stream.read_u16().await?;
+        let mut response = vec![0; usize::from(response_length)];
+        stream.read_exact(&mut response).await?;
+        Ok(parse_dns_response(&response, id, query_type)?.addresses)
+    }
+}
+
+fn order_addresses(mut addresses: Vec<IpAddr>, prefer_ipv6: bool) -> Vec<String> {
+    addresses.sort_by_key(|address| match (prefer_ipv6, address) {
+        (true, IpAddr::V6(_)) | (false, IpAddr::V4(_)) => 0,
+        _ => 1,
+    });
+    addresses
+        .into_iter()
+        .map(|address| address.to_string())
+        .collect()
 }
 
 impl Drop for TailscaleSession {
@@ -1268,6 +1471,219 @@ async fn configure_automatic_exit_node(
     Ok(())
 }
 
+async fn socks5_udp_associate(stream: &mut TcpStream) -> Result<SocketAddr> {
+    stream
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
+    let mut header = [0_u8; 4];
+    stream.read_exact(&mut header).await?;
+    ensure!(
+        header[0] == 0x05,
+        "invalid Tailscale SOCKS5 UDP response version"
+    );
+    ensure!(
+        header[1] == 0x00,
+        "Tailscale SOCKS5 UDP associate failed with code {}",
+        header[1]
+    );
+    match header[3] {
+        0x01 => {
+            let mut address = [0_u8; 6];
+            stream.read_exact(&mut address).await?;
+            Ok(SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    address[0], address[1], address[2], address[3],
+                )),
+                u16::from_be_bytes([address[4], address[5]]),
+            ))
+        }
+        0x04 => {
+            let mut address = [0_u8; 18];
+            stream.read_exact(&mut address).await?;
+            let ip: [u8; 16] = address[..16].try_into().expect("fixed IPv6 length");
+            Ok(SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::from(ip)),
+                u16::from_be_bytes([address[16], address[17]]),
+            ))
+        }
+        0x03 => bail!("Tailscale SOCKS5 UDP relay returned a domain address"),
+        atyp => bail!("Tailscale SOCKS5 UDP relay returned unknown address type {atyp}"),
+    }
+}
+
+fn encode_socks5_udp(destination: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0, 0, 0];
+    match destination.ip() {
+        IpAddr::V4(address) => {
+            packet.push(0x01);
+            packet.extend_from_slice(&address.octets());
+        }
+        IpAddr::V6(address) => {
+            packet.push(0x04);
+            packet.extend_from_slice(&address.octets());
+        }
+    }
+    packet.extend_from_slice(&destination.port().to_be_bytes());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+fn parse_socks5_udp(packet: &[u8]) -> Result<(SocketAddr, &[u8])> {
+    ensure!(
+        packet.len() >= 4 && packet[0..3] == [0, 0, 0],
+        "invalid Tailscale SOCKS5 UDP packet"
+    );
+    match packet[3] {
+        0x01 => {
+            ensure!(packet.len() >= 10, "short Tailscale SOCKS5 IPv4 UDP packet");
+            Ok((
+                SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::new(
+                        packet[4], packet[5], packet[6], packet[7],
+                    )),
+                    u16::from_be_bytes([packet[8], packet[9]]),
+                ),
+                &packet[10..],
+            ))
+        }
+        0x04 => {
+            ensure!(packet.len() >= 22, "short Tailscale SOCKS5 IPv6 UDP packet");
+            let address: [u8; 16] = packet[4..20].try_into().expect("checked IPv6 length");
+            Ok((
+                SocketAddr::new(
+                    IpAddr::V6(std::net::Ipv6Addr::from(address)),
+                    u16::from_be_bytes([packet[20], packet[21]]),
+                ),
+                &packet[22..],
+            ))
+        }
+        atyp => bail!("unsupported Tailscale SOCKS5 UDP address type {atyp}"),
+    }
+}
+
+fn build_dns_query(id: u16, host: &str, query_type: u16) -> Result<Vec<u8>> {
+    let mut query = Vec::with_capacity(host.len() + 32);
+    query.extend_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&0x0100u16.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    query.extend_from_slice(&[0; 6]);
+    let mut encoded = 1usize;
+    for label in host.split('.') {
+        ensure!(
+            !label.is_empty() && label.len() <= 63,
+            "invalid Tailscale DNS label in `{host}`"
+        );
+        encoded += label.len() + 1;
+        ensure!(encoded <= 255, "Tailscale DNS name `{host}` is too long");
+        query.push(u8::try_from(label.len()).expect("DNS label length checked"));
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&query_type.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    Ok(query)
+}
+
+struct ParsedDnsResponse {
+    addresses: Vec<IpAddr>,
+    truncated: bool,
+}
+
+fn parse_dns_response(message: &[u8], id: u16, query_type: u16) -> Result<ParsedDnsResponse> {
+    ensure!(message.len() >= 12, "short Tailscale DNS response");
+    ensure!(
+        u16::from_be_bytes([message[0], message[1]]) == id,
+        "Tailscale DNS response ID mismatch"
+    );
+    let flags = u16::from_be_bytes([message[2], message[3]]);
+    ensure!(
+        flags & 0x8000 != 0,
+        "Tailscale DNS packet is not a response"
+    );
+    ensure!(
+        flags & 0x000f == 0,
+        "Tailscale DNS response returned rcode {}",
+        flags & 0x000f
+    );
+    let questions = usize::from(u16::from_be_bytes([message[4], message[5]]));
+    let answers = usize::from(u16::from_be_bytes([message[6], message[7]]));
+    let mut offset = 12;
+    for _ in 0..questions {
+        offset = skip_dns_name(message, offset)?;
+        ensure!(
+            offset + 4 <= message.len(),
+            "truncated Tailscale DNS question"
+        );
+        offset += 4;
+    }
+    let mut addresses = Vec::new();
+    for _ in 0..answers {
+        offset = skip_dns_name(message, offset)?;
+        ensure!(
+            offset + 10 <= message.len(),
+            "truncated Tailscale DNS answer header"
+        );
+        let record_type = u16::from_be_bytes([message[offset], message[offset + 1]]);
+        let class = u16::from_be_bytes([message[offset + 2], message[offset + 3]]);
+        let length = usize::from(u16::from_be_bytes([
+            message[offset + 8],
+            message[offset + 9],
+        ]));
+        offset += 10;
+        let end = offset
+            .checked_add(length)
+            .context("Tailscale DNS answer length overflow")?;
+        ensure!(end <= message.len(), "truncated Tailscale DNS answer data");
+        match (class, record_type, length) {
+            (1, 1, 4) if query_type == 1 => addresses.push(IpAddr::V4(std::net::Ipv4Addr::new(
+                message[offset],
+                message[offset + 1],
+                message[offset + 2],
+                message[offset + 3],
+            ))),
+            (1, 28, 16) if query_type == 28 => {
+                let address: [u8; 16] = message[offset..end]
+                    .try_into()
+                    .expect("AAAA length checked");
+                addresses.push(IpAddr::V6(std::net::Ipv6Addr::from(address)));
+            }
+            _ => {}
+        }
+        offset = end;
+    }
+    Ok(ParsedDnsResponse {
+        addresses,
+        truncated: flags & 0x0200 != 0,
+    })
+}
+
+fn skip_dns_name(message: &[u8], mut offset: usize) -> Result<usize> {
+    loop {
+        let length = *message
+            .get(offset)
+            .context("truncated Tailscale DNS name")?;
+        if length & 0xc0 == 0xc0 {
+            ensure!(
+                offset + 2 <= message.len(),
+                "truncated Tailscale DNS name pointer"
+            );
+            return Ok(offset + 2);
+        }
+        ensure!(length & 0xc0 == 0, "invalid Tailscale DNS name label");
+        offset += 1;
+        if length == 0 {
+            return Ok(offset);
+        }
+        offset = offset
+            .checked_add(usize::from(length))
+            .context("Tailscale DNS name overflow")?;
+        ensure!(
+            offset <= message.len(),
+            "truncated Tailscale DNS name label"
+        );
+    }
+}
+
 fn automatic_exit_node(value: &serde_json::Value) -> Result<String> {
     let mut candidates = Vec::new();
     if let Some(peers) = value.get("Peer").and_then(serde_json::Value::as_object) {
@@ -1305,7 +1721,8 @@ fn automatic_exit_node(value: &serde_json::Value) -> Result<String> {
 async fn refresh_dynamic_routes(
     binaries: &Binaries,
     socket_path: &Path,
-    sink: &DynamicRouteSink,
+    sink: Option<&DynamicRouteSink>,
+    magic_dns: &RwLock<MagicDnsRecords>,
     timeout: Duration,
 ) -> Result<()> {
     let output = tokio::time::timeout(
@@ -1328,23 +1745,29 @@ async fn refresh_dynamic_routes(
     );
     let value: serde_json::Value =
         serde_json::from_slice(&output.stdout).context("parse Tailscale dynamic route status")?;
-    let routes = dynamic_routes_from_status(&value);
-    let route_count = routes.addresses.len();
-    let suffix_count = routes.domain_suffixes.len();
-    ensure!(sink.replace(routes), "Tailscale route consumer stopped");
-    debug!(
-        policy = %sink.policy,
-        route_count,
-        suffix_count,
-        "refreshed Tailscale dynamic policy routes"
-    );
+    *magic_dns
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = magic_dns_from_status(&value);
+    if let Some(sink) = sink {
+        let routes = dynamic_routes_from_status(&value);
+        let route_count = routes.addresses.len();
+        let suffix_count = routes.domain_suffixes.len();
+        ensure!(sink.replace(routes), "Tailscale route consumer stopped");
+        debug!(
+            policy = %sink.policy,
+            route_count,
+            suffix_count,
+            "refreshed Tailscale dynamic policy routes"
+        );
+    }
     Ok(())
 }
 
 fn spawn_dynamic_route_monitor(
     binaries: Binaries,
     socket_path: PathBuf,
-    sink: Arc<DynamicRouteSink>,
+    sink: Option<Arc<DynamicRouteSink>>,
+    magic_dns: Arc<RwLock<MagicDnsRecords>>,
     timeout: Duration,
     session: Weak<TailscaleSession>,
 ) {
@@ -1358,15 +1781,23 @@ fn spawn_dynamic_route_monitor(
                 return;
             };
             if session.is_closed() {
-                sink.clear();
+                if let Some(sink) = sink.as_ref() {
+                    sink.clear();
+                }
                 return;
             }
             drop(session);
-            if let Err(error) =
-                refresh_dynamic_routes(&binaries, &socket_path, &sink, timeout).await
+            if let Err(error) = refresh_dynamic_routes(
+                &binaries,
+                &socket_path,
+                sink.as_deref(),
+                &magic_dns,
+                timeout,
+            )
+            .await
             {
                 warn!(
-                    policy = %sink.policy,
+                    policy = sink.as_ref().map_or("", |sink| sink.policy.as_str()),
                     error = %format!("{error:#}"),
                     "refresh Tailscale dynamic policy routes failed; retaining previous routes"
                 );
@@ -1399,6 +1830,40 @@ fn dynamic_routes_from_status(
         }));
     }
     routes
+}
+
+fn magic_dns_from_status(value: &serde_json::Value) -> MagicDnsRecords {
+    let mut records = MagicDnsRecords::default();
+    let mut insert = |node: &serde_json::Value| {
+        let Some(name) = node
+            .get("DNSName")
+            .and_then(serde_json::Value::as_str)
+            .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+        else {
+            return;
+        };
+        let addresses = node
+            .get("TailscaleIPs")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .filter_map(|address| address.parse::<IpAddr>().ok())
+            .collect::<Vec<_>>();
+        if !addresses.is_empty() {
+            records.hosts.insert(name, addresses);
+        }
+    };
+    if let Some(self_node) = value.get("Self") {
+        insert(self_node);
+    }
+    if let Some(peers) = value.get("Peer").and_then(serde_json::Value::as_object) {
+        for peer in peers.values() {
+            insert(peer);
+        }
+    }
+    records
 }
 
 struct AuthKeyFile {
@@ -1658,6 +2123,51 @@ mod tests {
                 .addresses
                 .contains(&"fd7a:115c:a1e0::9".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn extracts_magic_dns_records_and_honors_family_preference() {
+        let status = serde_json::json!({
+            "Self": {
+                "DNSName": "client.tailnet.example.test.",
+                "TailscaleIPs": ["100.64.0.1"]
+            },
+            "Peer": {
+                "nodekey:one": {
+                    "DNSName": "peer.tailnet.example.test.",
+                    "TailscaleIPs": ["100.64.0.9", "fd7a:115c:a1e0::9"]
+                }
+            }
+        });
+        let records = magic_dns_from_status(&status);
+        let addresses = records.hosts.get("peer.tailnet.example.test").unwrap();
+        assert_eq!(order_addresses(addresses.clone(), false)[0], "100.64.0.9");
+        assert_eq!(
+            order_addresses(addresses.clone(), true)[0],
+            "fd7a:115c:a1e0::9"
+        );
+    }
+
+    #[test]
+    fn parses_dns_answers_and_socks5_udp_frames() {
+        let id = 0x1234;
+        let query = build_dns_query(id, "service.example.test", 1).unwrap();
+        let mut response = query.clone();
+        response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+        response.extend_from_slice(&60u32.to_be_bytes());
+        response.extend_from_slice(&4u16.to_be_bytes());
+        response.extend_from_slice(&[100, 64, 0, 9]);
+        let parsed = parse_dns_response(&response, id, 1).unwrap();
+        assert_eq!(parsed.addresses, ["100.64.0.9".parse::<IpAddr>().unwrap()]);
+        assert!(!parsed.truncated);
+
+        let destination: SocketAddr = "100.64.0.53:53".parse().unwrap();
+        let packet = encode_socks5_udp(destination, &query);
+        let (decoded, payload) = parse_socks5_udp(&packet).unwrap();
+        assert_eq!(decoded, destination);
+        assert_eq!(payload, query);
     }
 
     #[tokio::test]
