@@ -4,11 +4,14 @@ use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CONTROL_PASSWORD: &str = "control-secret";
+static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
 
 struct RunningSpike {
+    _runtime_lock: MutexGuard<'static, ()>,
     child: Child,
     root: PathBuf,
     profile: PathBuf,
@@ -20,6 +23,12 @@ struct RunningSpike {
 
 impl RunningSpike {
     fn start() -> Self {
+        // Both tests reserve several ephemeral ports before spawning a child.
+        // Keep one runtime active at a time so parallel test threads cannot
+        // release and then claim the same port during that handoff window.
+        let runtime_lock = RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         spike_core::runtime::ensure_rustls_provider();
         let listeners: Vec<_> = (0..3)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
@@ -85,6 +94,7 @@ impl RunningSpike {
             .unwrap();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
         let mut runtime = Self {
+            _runtime_lock: runtime_lock,
             child,
             root,
             profile,
