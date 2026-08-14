@@ -2,7 +2,7 @@
 
 use crate::profile::{Entry, ParseOptions, Profile, ValidateOptions, parse_str, validate};
 use crate::runtime::ProxyAuth;
-use crate::runtime::capture::CapturePlanReport;
+use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
 use crate::runtime::control::compat::compat_report;
 use crate::runtime::directories::{RuntimeDirectories, probe_writable_directory};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
@@ -146,7 +146,17 @@ pub async fn doctor(options: DoctorOptions) -> DoctorReport {
     check_dns(&general, &dns, &options, &mut checks);
     check_certificates(profile, &general, &mut checks);
     check_api(profile, &plan, &mut checks);
-    check_linux(&privileged_ports, options.gateway, &mut checks);
+    let ipv6_gateway = options.gateway
+        && capture_plan
+            .as_ref()
+            .and_then(|report| report.plan.as_ref())
+            .is_some_and(|plan| plan.ipv6.mode != CaptureIpv6Mode::Off);
+    check_linux(
+        &privileged_ports,
+        options.gateway,
+        ipv6_gateway,
+        &mut checks,
+    );
 
     debug_assert!(checks.iter().all(|check| {
         !matches!(check.status, DoctorStatus::Warning | DoctorStatus::Fail)
@@ -1196,7 +1206,12 @@ fn check_api(profile: &Profile, plan: &ListenPlan, checks: &mut Vec<DoctorCheck>
     }
 }
 
-fn check_linux(privileged_ports: &[u16], gateway: bool, checks: &mut Vec<DoctorCheck>) {
+fn check_linux(
+    privileged_ports: &[u16],
+    gateway: bool,
+    ipv6_gateway: bool,
+    checks: &mut Vec<DoctorCheck>,
+) {
     if !cfg!(target_os = "linux") {
         for (id, summary) in [
             ("linux.tun", "/dev/net/tun is only checked on Linux"),
@@ -1223,6 +1238,10 @@ fn check_linux(privileged_ports: &[u16], gateway: bool, checks: &mut Vec<DoctorC
             (
                 "linux.ip-forward",
                 "IPv4 forwarding is only checked on Linux",
+            ),
+            (
+                "linux.ipv6-forward",
+                "IPv6 forwarding is only checked on Linux",
             ),
         ] {
             checks.push(DoctorCheck::new(
@@ -1259,6 +1278,7 @@ fn check_linux(privileged_ports: &[u16], gateway: bool, checks: &mut Vec<DoctorC
         checks,
     );
     check_ip_forward(gateway, checks);
+    check_ipv6_forward(ipv6_gateway, checks);
 }
 
 fn check_tun(gateway: bool, checks: &mut Vec<DoctorCheck>) {
@@ -1449,6 +1469,51 @@ fn check_ip_forward(gateway: bool, checks: &mut Vec<DoctorCheck>) {
             .details([error.to_string()])
             .remediation([
                 "mount procfs at /proc and run sysctl net.ipv4.ip_forward".into(),
+            ]),
+        ),
+    }
+}
+
+fn check_ipv6_forward(required: bool, checks: &mut Vec<DoctorCheck>) {
+    if !required {
+        checks.push(DoctorCheck::new(
+            "linux.ipv6-forward",
+            "linux",
+            DoctorStatus::Skipped,
+            "IPv6 gateway forwarding is not requested",
+        ));
+        return;
+    }
+
+    match std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/forwarding") {
+        Ok(value) if value.trim() == "1" => checks.push(DoctorCheck::new(
+            "linux.ipv6-forward",
+            "linux",
+            DoctorStatus::Pass,
+            "IPv6 forwarding is enabled",
+        )),
+        Ok(_) => checks.push(
+            DoctorCheck::new(
+                "linux.ipv6-forward",
+                "linux",
+                DoctorStatus::Fail,
+                "IPv6 forwarding is disabled",
+            )
+            .remediation([
+                "sudo sysctl -w net.ipv6.conf.all.forwarding=1".into(),
+                "persist net.ipv6.conf.all.forwarding=1 in /etc/sysctl.d/90-spike.conf for IPv6 gateway deployments".into(),
+            ]),
+        ),
+        Err(error) => checks.push(
+            DoctorCheck::new(
+                "linux.ipv6-forward",
+                "linux",
+                DoctorStatus::Fail,
+                "IPv6 forwarding state could not be read",
+            )
+            .details([error.to_string()])
+            .remediation([
+                "mount procfs at /proc and run sysctl net.ipv6.conf.all.forwarding".into(),
             ]),
         ),
     }
@@ -1711,9 +1776,19 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_forwarding_is_skipped_when_the_capture_plan_is_ipv4_only() {
+        let mut checks = Vec::new();
+        check_ipv6_forward(false, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].id, "linux.ipv6-forward");
+        assert_eq!(checks[0].status, DoctorStatus::Skipped);
+    }
+
+    #[test]
     fn all_concerns_have_remediation() {
         let mut checks = vec![check_platform(false)];
         check_ip_forward(false, &mut checks);
+        check_ipv6_forward(false, &mut checks);
         for check in checks {
             if matches!(check.status, DoctorStatus::Warning | DoctorStatus::Fail) {
                 assert!(!check.remediation.is_empty(), "{}", check.id);
