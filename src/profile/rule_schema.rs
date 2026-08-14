@@ -222,14 +222,36 @@ pub fn supports_pre_matching(rule_type: &str) -> bool {
         .any(|supported| supported.eq_ignore_ascii_case(rule_type))
 }
 
-/// Split on commas not inside parentheses.
-pub fn split_rule_csv(value: &str) -> Vec<&str> {
+/// Split on commas outside parentheses and quoted fields.
+pub fn split_rule_csv(value: &str) -> Result<Vec<&str>, String> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut depth = 0i32;
+    let mut quote = None;
+    let mut escaped = false;
     let bytes = value.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if b == b'\\' && delimiter == b'"' {
+                escaped = true;
+            } else if b == delimiter {
+                quote = None;
+            }
+            continue;
+        }
         match b {
+            b'"' | b'\''
+                if {
+                    let prefix = value[start..i].trim();
+                    prefix.is_empty() || prefix.ends_with('=')
+                } =>
+            {
+                quote = Some(b);
+            }
             b'(' => depth += 1,
             b')' => depth -= 1,
             b',' if depth == 0 => {
@@ -239,22 +261,48 @@ pub fn split_rule_csv(value: &str) -> Vec<&str> {
             _ => {}
         }
     }
+    if let Some(delimiter) = quote {
+        return Err(format!(
+            "unterminated {}-quoted rule value",
+            if delimiter == b'"' {
+                "double"
+            } else {
+                "single"
+            }
+        ));
+    }
     out.push(value[start..].trim());
-    out
+    Ok(out)
 }
 
 fn is_flag_modifier(token: &str) -> bool {
     FLAG_MODIFIERS.iter().any(|m| m.eq_ignore_ascii_case(token))
 }
 
-/// Strip surrounding double quotes from a policy / token name.
+/// Strip surrounding quotes and decode the profile's double-quote escapes.
 pub fn unquote_token(s: &str) -> String {
     let t = s.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        t[1..t.len() - 1].trim().to_string()
-    } else {
-        t.to_string()
+    if t.len() < 2 {
+        return t.to_string();
     }
+    let delimiter = t.as_bytes()[0];
+    if !matches!(delimiter, b'"' | b'\'') || t.as_bytes()[t.len() - 1] != delimiter {
+        return t.to_string();
+    }
+    let inner = &t[1..t.len() - 1];
+    if delimiter == b'\'' {
+        return inner.to_string();
+    }
+    let mut decoded = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
+            decoded.push(chars.next().expect("peeked escaped character"));
+        } else {
+            decoded.push(ch);
+        }
+    }
+    decoded
 }
 
 /// Parse a rule line into structured form.
@@ -263,7 +311,7 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
     if raw_trim.is_empty() {
         return Err("empty rule".into());
     }
-    let parts = split_rule_csv(raw_trim);
+    let parts = split_rule_csv(raw_trim)?;
     if parts.is_empty() || parts[0].is_empty() {
         return Err("missing rule type".into());
     }
@@ -287,7 +335,7 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
             && valid_parameter_key(k)
         {
             // Could be modifier k=v or mistaken — treat as param
-            params.push((k.trim().to_string(), v.trim().to_string()));
+            params.push((k.trim().to_string(), unquote_token(v)));
         } else if is_flag_modifier(part) {
             flags.push((*part).to_string());
         } else {
@@ -325,17 +373,17 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
             }
             if core.len() == 1 {
                 // Could be missing policy — report later
-                (Some(core[0].to_string()), None)
+                (Some(unquote_token(core[0])), None)
             } else {
                 // value may contain commas only inside parens (already handled);
                 // policy is last core token; value is join of rest? Usually value is single token.
                 // For URL-REGEX value might be complex — use first as value, last as policy,
                 // middle joined if any.
                 if core.len() == 2 {
-                    (Some(core[0].to_string()), Some(unquote_token(core[1])))
+                    (Some(unquote_token(core[0])), Some(unquote_token(core[1])))
                 } else {
                     let policy = core.last().map(|s| unquote_token(s));
-                    let value = core[..core.len() - 1].join(",");
+                    let value = unquote_token(&core[..core.len() - 1].join(","));
                     (Some(value), policy)
                 }
             }
@@ -346,10 +394,10 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
                 return Err(format!("{rtype} requires expression and POLICY"));
             }
             if core.len() == 1 {
-                (Some(core[0].to_string()), None)
+                (Some(unquote_token(core[0])), None)
             } else {
                 let policy = core.last().map(|s| unquote_token(s));
-                let value = core[..core.len() - 1].join(",");
+                let value = unquote_token(&core[..core.len() - 1].join(","));
                 (Some(value), policy)
             }
         }
@@ -802,6 +850,45 @@ mod tests {
                 .iter()
                 .any(|flag| flag.eq_ignore_ascii_case("requires-resolve"))
         );
+    }
+
+    #[test]
+    fn parse_quoted_rule_fields_with_commas_and_escapes() {
+        let double =
+            parse_rule_line(r#"URL-REGEX,"^https://example\.test/(a|b),?label=\"one\"",Proxy"#)
+                .unwrap();
+        assert_eq!(
+            double.value.as_deref(),
+            Some(r#"^https://example\.test/(a|b),?label="one""#)
+        );
+        assert_eq!(double.policy.as_deref(), Some("Proxy"));
+
+        let single = parse_rule_line("URL-REGEX,'^https://example\\.test/a,b$',Proxy").unwrap();
+        assert_eq!(
+            single.value.as_deref(),
+            Some(r"^https://example\.test/a,b$")
+        );
+
+        let parameter =
+            parse_rule_line(r#"DOMAIN,example.test,DIRECT,notification-text="one, two""#).unwrap();
+        assert_eq!(
+            parameter.params,
+            vec![("notification-text".into(), "one, two".into())]
+        );
+
+        let apostrophe =
+            parse_rule_line("URL-REGEX,^https://example\\.test/users/alice's-page$,Proxy").unwrap();
+        assert_eq!(
+            apostrophe.value.as_deref(),
+            Some(r"^https://example\.test/users/alice's-page$")
+        );
+    }
+
+    #[test]
+    fn reject_unterminated_quoted_rule_field() {
+        let error = parse_rule_line(r#"URL-REGEX,"^https://example\.test/a,b$,Proxy"#)
+            .expect_err("unterminated quote must fail");
+        assert!(error.contains("unterminated double-quoted rule value"));
     }
 
     #[test]

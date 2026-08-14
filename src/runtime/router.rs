@@ -831,7 +831,9 @@ fn split_paren_groups(s: &str) -> Vec<String> {
 fn compile_cond_from_text(text: &str) -> MatchCond {
     let t = strip_outer_parens(text.trim());
     // Logical nested: AND,((...)) without policy
-    let parts = split_rule_csv(t);
+    let Ok(parts) = split_rule_csv(t) else {
+        return MatchCond::Never;
+    };
     if parts.is_empty() {
         return MatchCond::Never;
     }
@@ -3983,6 +3985,25 @@ FINAL,DIRECT
         assert_eq!(detail.policy, "PROXY");
         assert_eq!(detail.rule_type, "SCRIPT");
         assert_eq!(detail.resolved_ip.as_deref(), Some("203.0.113.19"));
+    }
+
+    #[test]
+    fn quoted_url_regex_with_comma_matches_request_url() {
+        let r = router(
+            r#"[Rule]
+URL-REGEX,"^http://example\.test/(a|b),?c$",PROXY
+FINAL,DIRECT
+"#,
+        );
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 80,
+                url: Some("http://example.test/a,c".into()),
+                ..Default::default()
+            }),
+            "PROXY"
+        );
     }
 
     #[test]
