@@ -32,6 +32,8 @@ const SPIKE_ROUTE_PROTOCOL: &str = "242";
 const TUNNEL_PAYLOAD: &[u8] = b"spike-loop-exclusion-round-trip";
 const GATEWAY_TCP_TARGET: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 80);
 const GATEWAY_DNS_TARGET: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 53);
+const GATEWAY_TCP_TARGET_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x202, 0, 0, 0, 0, 0x80);
+const GATEWAY_DNS_TARGET_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x202, 0, 0, 0, 0, 0x53);
 const REJECT_TARGET_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x201, 0, 0, 0, 0, 0x77);
 
 struct TempRoot(PathBuf);
@@ -70,6 +72,7 @@ impl TempRoot {
                 "[General]\n\
                  loglevel = info\n\
                  icmp-forwarding = {icmp_forwarding}\n\
+                 ipv6 = true\n\
                  ipv6-vif = always\n\
                  read-etc-hosts = false\n\
                  hijack-dns = *:53\n\
@@ -140,6 +143,8 @@ impl RuntimeChild {
                 gateway_interface,
                 "--gateway-client-cidr",
                 "10.201.0.0/30",
+                "--gateway-client-cidr",
+                "2001:db8:201::/64",
                 "--shutdown-deadline",
                 "2",
             ])
@@ -387,7 +392,9 @@ fn proxy_server(
                     let request = String::from_utf8_lossy(&request);
                     assert!(
                         request.starts_with("CONNECT loop-target.invalid:443 ")
-                            || request.starts_with(&format!("CONNECT {GATEWAY_TCP_TARGET}:443 ")),
+                            || request.starts_with(&format!("CONNECT {GATEWAY_TCP_TARGET}:443 "))
+                            || request
+                                .starts_with(&format!("CONNECT [{GATEWAY_TCP_TARGET_V6}]:443 ")),
                         "unexpected proxy request: {}",
                         request
                     );
@@ -425,13 +432,25 @@ fn dns_server(
                     assert!(query.len() > 16, "short DNS query");
                     assert_eq!(&query[4..6], &[0, 1]);
                     let question_end = dns_question_end(query);
-                    let mut response = Vec::with_capacity(question_end + 16);
+                    let qtype = u16::from_be_bytes(
+                        query[question_end - 4..question_end - 2]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let mut response = Vec::with_capacity(question_end + 28);
                     response.extend_from_slice(&query[..2]);
                     response.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
                     response.extend_from_slice(&query[12..question_end]);
-                    response.extend_from_slice(&[
-                        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 203, 0, 113, 9,
-                    ]);
+                    response.extend_from_slice(&[0xc0, 0x0c]);
+                    response.extend_from_slice(&qtype.to_be_bytes());
+                    response.extend_from_slice(&[0, 1, 0, 0, 0, 30]);
+                    match qtype {
+                        1 => response.extend_from_slice(&[0, 4, 203, 0, 113, 9]),
+                        28 => response.extend_from_slice(&[
+                            0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+                        ]),
+                        other => panic!("unexpected DNS query type {other}"),
+                    }
                     socket.send_to(&response, source).unwrap();
                     completed.fetch_add(1, Ordering::Relaxed);
                 }
@@ -445,11 +464,11 @@ fn dns_server(
 }
 
 fn udp_server(
-    peer: Ipv4Addr,
+    bind: SocketAddr,
     stop: Arc<AtomicBool>,
     completed: Arc<AtomicU64>,
 ) -> std::thread::JoinHandle<()> {
-    let socket = UdpSocket::bind((peer, UDP_PORT)).unwrap();
+    let socket = UdpSocket::bind(bind).unwrap();
     socket.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
         let mut buffer = [0_u8; 2048];
@@ -490,6 +509,7 @@ fn dns_question_end(query: &[u8]) -> usize {
 fn privileged_loop_peer_services() {
     assert_privileged_environment();
     let peer = required_peer();
+    let peer_v6 = required_peer_v6();
     let advertised = advertised_peer(peer);
     let ready_file = required_path(READY_FILE_ENV);
     let _ready_cleanup = RemoveFile(ready_file.clone());
@@ -510,13 +530,22 @@ fn privileged_loop_peer_services() {
     );
     let proxy = proxy_server(peer, Arc::clone(&stop), Arc::clone(&proxy_completed));
     let dns = dns_server(peer, Arc::clone(&stop), Arc::clone(&dns_completed));
-    let udp = udp_server(peer, Arc::clone(&stop), Arc::clone(&udp_completed));
+    let udp_v4 = udp_server(
+        SocketAddr::from((peer, UDP_PORT)),
+        Arc::clone(&stop),
+        Arc::clone(&udp_completed),
+    );
+    let udp_v6 = udp_server(
+        SocketAddr::V6(SocketAddrV6::new(peer_v6, UDP_PORT, 0, 0)),
+        Arc::clone(&stop),
+        Arc::clone(&udp_completed),
+    );
     std::fs::write(&ready_file, b"ready\n").unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(45);
-    while proxy_completed.load(Ordering::Relaxed) < 4
-        || dns_completed.load(Ordering::Relaxed) < 2
-        || udp_completed.load(Ordering::Relaxed) < 3
+    while proxy_completed.load(Ordering::Relaxed) < 7
+        || dns_completed.load(Ordering::Relaxed) < 4
+        || udp_completed.load(Ordering::Relaxed) < 6
         || provider_refreshed.load(Ordering::Relaxed) == 0
     {
         assert!(
@@ -533,7 +562,8 @@ fn privileged_loop_peer_services() {
     provider.join().unwrap();
     proxy.join().unwrap();
     dns.join().unwrap();
-    udp.join().unwrap();
+    udp_v4.join().unwrap();
+    udp_v6.join().unwrap();
 }
 
 fn group_members(groups: &Value) -> Vec<String> {
@@ -579,23 +609,33 @@ fn wait_for_provider_refresh(runtime: &mut RuntimeChild) {
     );
 }
 
-fn assert_uid_bypass_rule(priority: u32) {
-    let rules: Vec<Value> =
-        serde_json::from_slice(&ip_ok(&["-json", "-4", "rule", "show"]).stdout).unwrap();
+fn assert_uid_bypass_rules(priority: u32) {
     // SAFETY: geteuid has no preconditions and does not mutate process state.
     let uid = unsafe { libc::geteuid() };
-    assert!(rules.iter().any(|rule| {
-        number(rule.get("priority")) == Some(priority)
-            && number(rule.get("uid_start")) == Some(uid)
-            && number(rule.get("uid_end")) == Some(uid)
-            && table(rule.get("table")) == Some(254)
-            && rule.get("protocol").and_then(Value::as_str) == Some(SPIKE_ROUTE_PROTOCOL)
-    }));
+    for family in ["-4", "-6"] {
+        let rules: Vec<Value> =
+            serde_json::from_slice(&ip_ok(&["-json", family, "rule", "show"]).stdout).unwrap();
+        assert!(rules.iter().any(|rule| {
+            number(rule.get("priority")) == Some(priority)
+                && number(rule.get("uid_start")) == Some(uid)
+                && number(rule.get("uid_end")) == Some(uid)
+                && table(rule.get("table")) == Some(254)
+                && rule.get("protocol").and_then(Value::as_str) == Some(SPIKE_ROUTE_PROTOCOL)
+        }));
+    }
 }
 
 fn assert_peer_uses_main_route(peer: Ipv4Addr, interface: &str) {
     let routes: Vec<Value> =
         serde_json::from_slice(&ip_ok(&["-json", "-4", "route", "get", &peer.to_string()]).stdout)
+            .unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["dev"], interface);
+}
+
+fn assert_peer_v6_uses_main_route(peer: Ipv6Addr, interface: &str) {
+    let routes: Vec<Value> =
+        serde_json::from_slice(&ip_ok(&["-json", "-6", "route", "get", &peer.to_string()]).stdout)
             .unwrap();
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0]["dev"], interface);
@@ -695,10 +735,41 @@ fn ping(address: &str, ipv6: bool) -> Output {
 fn gateway_client_round_trip() {
     assert_eq!(std::env::var(GATEWAY_CLIENT_HELPER_ENV).as_deref(), Ok("1"));
     let peer = required_peer();
+    let peer_v6 = required_peer_v6();
     let phase = std::env::var(GATEWAY_CLIENT_PHASE_ENV)
         .unwrap_or_else(|_| panic!("set {GATEWAY_CLIENT_PHASE_ENV}"));
 
-    let mut stream = TcpStream::connect((GATEWAY_TCP_TARGET, 443)).unwrap();
+    for target in [
+        SocketAddr::from((GATEWAY_TCP_TARGET, 443)),
+        SocketAddr::V6(SocketAddrV6::new(GATEWAY_TCP_TARGET_V6, 443, 0, 0)),
+    ] {
+        gateway_tcp_round_trip(target);
+    }
+
+    let udp_v4 = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    gateway_udp_round_trip(&udp_v4, SocketAddr::from((peer, UDP_PORT)));
+    gateway_dns_round_trip(
+        &udp_v4,
+        SocketAddr::from((GATEWAY_DNS_TARGET, 53)),
+        &phase,
+        "v4",
+    );
+
+    let udp_v6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+    gateway_udp_round_trip(
+        &udp_v6,
+        SocketAddr::V6(SocketAddrV6::new(peer_v6, UDP_PORT, 0, 0)),
+    );
+    gateway_dns_round_trip(
+        &udp_v6,
+        SocketAddr::V6(SocketAddrV6::new(GATEWAY_DNS_TARGET_V6, 53, 0, 0)),
+        &phase,
+        "v6",
+    );
+}
+
+fn gateway_tcp_round_trip(target: SocketAddr) {
+    let mut stream = TcpStream::connect(target).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -709,27 +780,42 @@ fn gateway_client_round_trip() {
     let mut echoed = vec![0_u8; TUNNEL_PAYLOAD.len()];
     stream.read_exact(&mut echoed).unwrap();
     assert_eq!(echoed, TUNNEL_PAYLOAD);
+}
 
-    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+fn gateway_udp_round_trip(udp: &UdpSocket, target: SocketAddr) {
     udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    udp.send_to(TUNNEL_PAYLOAD, (peer, UDP_PORT)).unwrap();
+    udp.send_to(TUNNEL_PAYLOAD, target).unwrap();
     let mut response = [0_u8; 128];
     let (read, source) = udp.recv_from(&mut response).unwrap();
-    assert_eq!(source, SocketAddr::from((peer, UDP_PORT)));
+    assert_eq!(source, target);
     assert_eq!(&response[..read], TUNNEL_PAYLOAD);
+}
 
+fn gateway_dns_round_trip(udp: &UdpSocket, target: SocketAddr, phase: &str, family: &str) {
     let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-    for label in [phase.as_str(), "gateway", "example", "test"] {
+    for label in [phase, family, "gateway", "example", "test"] {
         query.push(label.len() as u8);
         query.extend_from_slice(label.as_bytes());
     }
-    query.extend_from_slice(&[0, 0, 1, 0, 1]);
-    udp.send_to(&query, (GATEWAY_DNS_TARGET, 53)).unwrap();
+    query.push(0);
+    query.extend_from_slice(if family == "v6" {
+        &[0, 28, 0, 1]
+    } else {
+        &[0, 1, 0, 1]
+    });
+    udp.send_to(&query, target).unwrap();
+    let mut response = [0_u8; 128];
     let (read, source) = udp.recv_from(&mut response).unwrap();
-    assert_eq!(source, SocketAddr::from((GATEWAY_DNS_TARGET, 53)));
+    assert_eq!(source, target);
     assert!(read >= 12);
     assert_eq!(&response[..2], &[0x12, 0x34]);
-    assert_eq!(&response[6..8], &[0, 1]);
+    assert_eq!(
+        &response[6..8],
+        &[0, 1],
+        "{family} gateway DNS returned no answer (rcode={}, response={:?})",
+        response[3] & 0x0f,
+        &response[..read]
+    );
 }
 
 #[test]
@@ -748,6 +834,7 @@ fn run_gateway_client(phase: &str) {
         .arg(format!("{GATEWAY_CLIENT_HELPER_ENV}=1"))
         .arg(format!("{GATEWAY_CLIENT_PHASE_ENV}={phase}"))
         .arg(format!("{PEER_ADDRESS_ENV}={}", required_peer()))
+        .arg(format!("{PEER_ADDRESS_V6_ENV}={}", required_peer_v6()))
         .arg(std::env::current_exe().unwrap())
         .args([
             "--ignored",
@@ -846,10 +933,10 @@ fn table(value: Option<&Value>) -> Option<u32> {
 fn wait_for_route_cleanup(table_id: u32, priority: u32, state: &Path) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let table_empty = {
+        let table_empty = ["-4", "-6"].into_iter().all(|family| {
             let output = ip(&[
                 "-json",
-                "-4",
+                family,
                 "route",
                 "show",
                 "table",
@@ -858,12 +945,14 @@ fn wait_for_route_cleanup(table_id: u32, priority: u32, state: &Path) {
             output.status.success() && output.stdout == b"[]\n"
                 || output.status.code() == Some(2)
                     && String::from_utf8_lossy(&output.stderr).contains("FIB table does not exist")
-        };
-        let rules: Vec<Value> =
-            serde_json::from_slice(&ip_ok(&["-json", "-4", "rule", "show"]).stdout).unwrap();
-        let rules_empty = !rules.iter().any(|rule| {
-            number(rule.get("priority")).is_some_and(|value| value >= priority)
-                && rule.get("protocol").and_then(Value::as_str) == Some(SPIKE_ROUTE_PROTOCOL)
+        });
+        let rules_empty = ["-4", "-6"].into_iter().all(|family| {
+            let rules: Vec<Value> =
+                serde_json::from_slice(&ip_ok(&["-json", family, "rule", "show"]).stdout).unwrap();
+            !rules.iter().any(|rule| {
+                number(rule.get("priority")).is_some_and(|value| value >= priority)
+                    && rule.get("protocol").and_then(Value::as_str) == Some(SPIKE_ROUTE_PROTOCOL)
+            })
         });
         let journals_empty = match std::fs::read_dir(state.join("linux-routes")) {
             Ok(entries) => !entries.map(|entry| entry.unwrap().path()).any(|path| {
@@ -917,8 +1006,9 @@ fn privileged_tun_outbound_loop_exclusion() {
     let mut runtime = RuntimeChild::spawn(&root, &tun_name, table_id, priority, &gateway_interface);
 
     wait_for_group_members(&mut runtime, &["Provider-A"], "initial provider load");
-    assert_uid_bypass_rule(priority);
+    assert_uid_bypass_rules(priority);
     assert_peer_uses_main_route(peer, &peer_interface);
+    assert_peer_v6_uses_main_route(peer_v6, &peer_interface);
 
     std::fs::write(&refresh_gate, b"route-active\n").unwrap();
     wait_for_provider_refresh(&mut runtime);

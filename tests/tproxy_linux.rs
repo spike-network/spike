@@ -15,11 +15,15 @@ use std::time::{Duration, Instant};
 const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
 const PEER_ADDRESS_ENV: &str = "SPIKE_TPROXY_PEER_ADDRESS";
 const CLIENT_INTERFACE_ENV: &str = "SPIKE_TPROXY_CLIENT_INTERFACE";
+const GATEWAY_INTERFACE_ENV: &str = "SPIKE_TPROXY_GATEWAY_INTERFACE";
+const GATEWAY_CLIENT_NAMESPACE_ENV: &str = "SPIKE_TPROXY_GATEWAY_CLIENT_NAMESPACE";
 const READY_FILE_ENV: &str = "SPIKE_TPROXY_READY_FILE";
 const CLIENT_HELPER_ENV: &str = "SPIKE_TPROXY_CLIENT_HELPER";
+const GATEWAY_CLIENT_HELPER_ENV: &str = "SPIKE_TPROXY_GATEWAY_CLIENT_HELPER";
 const PHASE_ENV: &str = "SPIKE_TPROXY_PHASE";
 const SOCKS_TCP_PORT: u16 = 18_180;
 const SOCKS_UDP_PORT: u16 = 18_181;
+const TARGET_DNS_PORT: u16 = 53;
 const TARGET_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 77);
 const TARGET_NETWORK: &str = "198.51.100.0/24";
 const TARGET_ADDRESS_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x198, 0, 0, 0, 0, 0x77);
@@ -56,8 +60,12 @@ impl TempRoot {
                 "[General]\n\
                  loglevel = info\n\
                  mixed-port = 0\n\
+                 ipv6 = true\n\
                  ipv6-vif = always\n\
+                 hijack-dns = {TARGET_ADDRESS}:{TARGET_DNS_PORT}, [{TARGET_ADDRESS_V6}]:{TARGET_DNS_PORT}\n\
                  {excluded}\
+                 [Host]\n\
+                 gateway.example.test = 192.0.2.1, 2001:db8::1\n\
                  [Proxy]\n\
                  Peer = socks5, {peer}, {SOCKS_TCP_PORT}, udp-relay=true\n\
                  [Rule]\n\
@@ -138,7 +146,13 @@ struct RuntimeChild {
 }
 
 impl RuntimeChild {
-    fn spawn(root: &TempRoot, api_port: u16, tproxy_port: u16, mode: &str) -> Self {
+    fn spawn(
+        root: &TempRoot,
+        api_port: u16,
+        tproxy_port: u16,
+        mode: &str,
+        gateway_interface: &str,
+    ) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .arg("--cache-dir")
             .arg(root.cache())
@@ -155,6 +169,12 @@ impl RuntimeChild {
                 &tproxy_port.to_string(),
                 "--tproxy-mode",
                 mode,
+                "--gateway-interface",
+                gateway_interface,
+                "--gateway-client-cidr",
+                "10.201.0.0/30",
+                "--gateway-client-cidr",
+                "2001:db8:201::/64",
                 "--shutdown-deadline",
                 "2",
             ])
@@ -266,7 +286,7 @@ struct KernelPlan {
 }
 
 impl KernelPlan {
-    fn compile(root: &TempRoot, port: u16) -> Self {
+    fn compile(root: &TempRoot, port: u16, gateway_interface: &str) -> Self {
         let output = Command::new(env!("CARGO_BIN_EXE_spike"))
             .arg("--cache-dir")
             .arg(root.cache())
@@ -276,7 +296,19 @@ impl KernelPlan {
             .arg(root.runtime())
             .args(["tproxy-plan", "--file"])
             .arg(root.profile())
-            .args(["--port", &port.to_string(), "--uid", "0", "--json"])
+            .args([
+                "--port",
+                &port.to_string(),
+                "--uid",
+                "0",
+                "--gateway-interface",
+                gateway_interface,
+                "--gateway-client-cidr",
+                "10.201.0.0/30",
+                "--gateway-client-cidr",
+                "2001:db8:201::/64",
+                "--json",
+            ])
             .output()
             .unwrap();
         assert_output_ok("tproxy-plan", &output);
@@ -603,6 +635,26 @@ fn run_unprivileged_client(phase: &str) {
     );
 }
 
+fn run_gateway_client(phase: &str) {
+    let namespace = std::env::var(GATEWAY_CLIENT_NAMESPACE_ENV)
+        .unwrap_or_else(|_| panic!("set {GATEWAY_CLIENT_NAMESPACE_ENV}"));
+    let output = Command::new("ip")
+        .args(["netns", "exec", &namespace, "env"])
+        .arg(format!("{PRIVILEGED_TEST_ENV}=1"))
+        .arg(format!("{GATEWAY_CLIENT_HELPER_ENV}=1"))
+        .arg(format!("{PHASE_ENV}={phase}"))
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "privileged_tproxy_gateway_client",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert_output_ok(&format!("gateway TPROXY client phase {phase}"), &output);
+}
+
 fn read_socks_address(stream: &mut TcpStream, address_type: u8) -> (String, u16) {
     let host = match address_type {
         1 => {
@@ -699,7 +751,7 @@ fn handle_socks_connection(mut stream: TcpStream, peer: Ipv4Addr) -> SocksEvent 
 
 fn socks_udp_server(socket: UdpSocket) -> Vec<String> {
     let mut phases = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..10 {
         let mut packet = [0_u8; 2048];
         let (read, source) = socket.recv_from(&mut packet).unwrap();
         let (host, port, payload_offset) = parse_socks_udp_target(&packet[..read]);
@@ -753,7 +805,7 @@ fn privileged_tproxy_peer_service() {
     std::fs::write(&ready, b"ready\n").unwrap();
 
     let mut handlers = Vec::new();
-    for _ in 0..12 {
+    for _ in 0..20 {
         let (stream, _) = listener.accept().unwrap();
         handlers.push(std::thread::spawn(move || {
             handle_socks_connection(stream, peer)
@@ -770,29 +822,21 @@ fn privileged_tproxy_peer_service() {
     let mut udp_phases = udp_thread.join().unwrap();
     tcp_phases.sort();
     udp_phases.sort();
-    assert_eq!(
-        tcp_phases,
-        [
-            "managed-v4",
-            "managed-v6",
-            "manual-v4",
-            "manual-v6",
-            "recovered-v4",
-            "recovered-v6",
-        ]
-    );
-    assert_eq!(
-        udp_phases,
-        [
-            "managed-v4",
-            "managed-v6",
-            "manual-v4",
-            "manual-v6",
-            "recovered-v4",
-            "recovered-v6",
-        ]
-    );
-    assert_eq!(udp_controls, 6);
+    let expected = [
+        "managed-gateway-v4",
+        "managed-gateway-v6",
+        "managed-v4",
+        "managed-v6",
+        "manual-v4",
+        "manual-v6",
+        "recovered-gateway-v4",
+        "recovered-gateway-v6",
+        "recovered-v4",
+        "recovered-v6",
+    ];
+    assert_eq!(tcp_phases, expected);
+    assert_eq!(udp_phases, expected);
+    assert_eq!(udp_controls, 10);
 }
 
 #[test]
@@ -803,7 +847,19 @@ fn privileged_tproxy_unprivileged_client() {
     // SAFETY: geteuid has no preconditions and does not mutate process state.
     assert_eq!(unsafe { libc::geteuid() }, 65_534);
     let phase = std::env::var(PHASE_ENV).unwrap();
+    exercise_tproxy_targets(&phase);
+}
 
+#[test]
+#[ignore = "runs as a forwarded client in the third privileged namespace"]
+fn privileged_tproxy_gateway_client() {
+    assert_privileged_environment();
+    assert_eq!(std::env::var(GATEWAY_CLIENT_HELPER_ENV).as_deref(), Ok("1"));
+    let phase = std::env::var(PHASE_ENV).unwrap();
+    exercise_tproxy_targets(&phase);
+}
+
+fn exercise_tproxy_targets(phase: &str) {
     exercise_tproxy_target(
         &format!("{phase}-v4"),
         SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_TCP_PORT)),
@@ -812,6 +868,14 @@ fn privileged_tproxy_unprivileged_client() {
     exercise_tproxy_target(
         &format!("{phase}-v6"),
         SocketAddr::V6(SocketAddrV6::new(TARGET_ADDRESS_V6, TARGET_TCP_PORT, 0, 0)),
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+    );
+    exercise_tproxy_dns(
+        SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_DNS_PORT)),
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+    );
+    exercise_tproxy_dns(
+        SocketAddr::V6(SocketAddrV6::new(TARGET_ADDRESS_V6, TARGET_DNS_PORT, 0, 0)),
         SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
     );
 }
@@ -848,6 +912,47 @@ fn exercise_tproxy_target(phase: &str, tcp_target: SocketAddr, udp_bind: SocketA
     );
 }
 
+fn exercise_tproxy_dns(target: SocketAddr, bind: SocketAddr) {
+    let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in ["gateway", "example", "test"] {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(if target.is_ipv6() {
+        &[0, 28, 0, 1]
+    } else {
+        &[0, 1, 0, 1]
+    });
+
+    let udp = UdpSocket::bind(bind).unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    udp.send_to(&query, target).unwrap();
+    let mut response = [0_u8; 512];
+    let (read, source) = udp.recv_from(&mut response).unwrap();
+    assert_eq!(source, target, "TPROXY DNS reply lost its original source");
+    assert_dns_answer(&response[..read]);
+
+    let mut tcp = TcpStream::connect_timeout(&target, Duration::from_secs(10)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    tcp.write_all(&(query.len() as u16).to_be_bytes()).unwrap();
+    tcp.write_all(&query).unwrap();
+    let mut response_length = [0_u8; 2];
+    tcp.read_exact(&mut response_length).unwrap();
+    let mut response = vec![0_u8; usize::from(u16::from_be_bytes(response_length))];
+    tcp.read_exact(&mut response).unwrap();
+    assert_dns_answer(&response);
+}
+
+fn assert_dns_answer(response: &[u8]) {
+    assert!(response.len() >= 12, "short DNS response: {response:?}");
+    assert_eq!(&response[..2], &[0x12, 0x34]);
+    assert_eq!(response[3] & 0x0f, 0, "DNS response returned an error");
+    assert_eq!(&response[6..8], &[0, 1], "DNS response omitted the answer");
+}
+
 #[test]
 #[ignore = "requires CAP_NET_ADMIN, CAP_NET_RAW, nftables, and disposable peer namespaces"]
 fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
@@ -859,17 +964,23 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
     let peer = required_peer();
     let interface = std::env::var(CLIENT_INTERFACE_ENV)
         .unwrap_or_else(|_| panic!("set {CLIENT_INTERFACE_ENV}"));
+    let gateway_interface = std::env::var(GATEWAY_INTERFACE_ENV)
+        .unwrap_or_else(|_| panic!("set {GATEWAY_INTERFACE_ENV}"));
     let _synthetic_route = SyntheticRoute::install(interface);
     let root = TempRoot::new();
     root.write_profile(peer, false);
     let api_port = reserve_port();
     let tproxy_port = reserve_port();
-    let plan = KernelPlan::compile(&root, tproxy_port);
+    let plan = KernelPlan::compile(&root, tproxy_port, &gateway_interface);
     plan.assert_absent();
 
-    let managed = RuntimeChild::spawn(&root, api_port, tproxy_port, "managed");
+    let managed = RuntimeChild::spawn(&root, api_port, tproxy_port, "managed", &gateway_interface);
     plan.assert_present();
+    plan.assert_table_contains(&format!("iifname != {{ \"lo\", \"{gateway_interface}\" }}"));
+    plan.assert_table_contains("iifname != \"lo\" ip saddr != 10.201.0.0/30");
+    plan.assert_table_contains("iifname != \"lo\" ip6 saddr != 2001:db8:201::/64");
     run_unprivileged_client("managed");
+    run_gateway_client("managed-gateway");
     root.write_profile(peer, true);
     let reload = managed.reload();
     assert_output_ok("reload managed TPROXY profile", &reload);
@@ -878,9 +989,11 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
     assert!(!crashed.status.success(), "SIGKILL unexpectedly succeeded");
     plan.assert_present();
 
-    let recovered = RuntimeChild::spawn(&root, api_port, tproxy_port, "managed");
+    let recovered =
+        RuntimeChild::spawn(&root, api_port, tproxy_port, "managed", &gateway_interface);
     plan.assert_present();
     run_unprivileged_client("recovered");
+    run_gateway_client("recovered-gateway");
     let recovered_output = recovered.terminate();
     assert_output_ok("recovered managed TPROXY SIGTERM", &recovered_output);
     let recovered_logs = format!(
@@ -892,9 +1005,10 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
     assert!(recovered_logs.contains("Linux TPROXY capture plan rolled back"));
     plan.assert_absent();
 
-    let manual = RuntimeChild::spawn(&root, api_port, tproxy_port, "manual");
+    let manual = RuntimeChild::spawn(&root, api_port, tproxy_port, "manual", &gateway_interface);
     plan.assert_absent();
-    let external = ExternalPlanGuard::apply(KernelPlan::compile(&root, tproxy_port));
+    let external =
+        ExternalPlanGuard::apply(KernelPlan::compile(&root, tproxy_port, &gateway_interface));
     run_unprivileged_client("manual");
     let manual_output = manual.terminate();
     assert_output_ok("manual TPROXY SIGTERM", &manual_output);

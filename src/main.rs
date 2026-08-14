@@ -65,14 +65,14 @@ struct DirectoryArgs {
 
 #[derive(Args, Clone, Debug, Default)]
 struct GatewayArgs {
-    /// Allow forwarded IPv4 clients arriving on this interface (repeatable)
+    /// Allow forwarded IP clients arriving on this interface (repeatable)
     #[arg(
         long = "gateway-interface",
         value_name = "IFACE",
         value_delimiter = ','
     )]
     interfaces: Vec<String>,
-    /// Restrict forwarded clients to this IPv4 CIDR (repeatable; requires an interface)
+    /// Restrict forwarded clients to this IP CIDR (repeatable; requires an interface)
     #[arg(
         long = "gateway-client-cidr",
         value_name = "CIDR",
@@ -458,7 +458,7 @@ struct RunArgs {
 
 #[derive(Args, Clone, Debug, Default)]
 struct RunGatewayArgs {
-    /// Allow forwarded IPv4 clients arriving on this interface (repeatable)
+    /// Allow forwarded IP clients arriving on this interface (repeatable)
     #[arg(
         long = "gateway-interface",
         value_name = "IFACE",
@@ -466,7 +466,7 @@ struct RunGatewayArgs {
         env = "SPIKE_GATEWAY_INTERFACE"
     )]
     interfaces: Vec<String>,
-    /// Restrict forwarded clients to this IPv4 CIDR (repeatable; requires an interface)
+    /// Restrict forwarded clients to this IP CIDR (repeatable; requires an interface)
     #[arg(
         long = "gateway-client-cidr",
         value_name = "CIDR",

@@ -974,7 +974,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "ipv6-vif" => classified(
             CapabilityStatus::Partial,
-            "configures Linux TUN IPv6 addressing and TPROXY IPv6 listeners plus TCP/UDP/DNS, fake IPs, fragments, ICMPv6, family-scoped policy routing, and fail-closed forwarded-client admission in disabled/off, auto, or always mode; forwarded IPv6 still lacks an independent privileged end-to-end test",
+            "configures Linux TUN IPv6 addressing and TPROXY IPv6 listeners plus TCP/UDP/DNS, fake IPs, fragments, ICMPv6, family-scoped policy routing, and fail-closed forwarded-client admission in disabled/off, auto, or always mode; privileged three-namespace tests cover forwarded IPv4 and IPv6 clients",
         ),
         "dns-server" => classified(
             CapabilityStatus::Active,
