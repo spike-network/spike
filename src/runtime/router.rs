@@ -465,6 +465,7 @@ enum MatchCond {
     },
     Script {
         name: String,
+        requires_resolve: bool,
     },
     And {
         children: Vec<MatchCond>,
@@ -483,6 +484,23 @@ enum MatchCond {
 struct IpNet {
     addr: IpAddr,
     prefix: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchState {
+    Matched,
+    NotMatched,
+    NeedsResolve,
+}
+
+impl MatchState {
+    const fn from_bool(matched: bool) -> Self {
+        if matched {
+            Self::Matched
+        } else {
+            Self::NotMatched
+        }
+    }
 }
 
 impl IpNet {
@@ -922,7 +940,14 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
         MatchRule::CellularRadio { radio, .. } => MatchCond::CellularRadio { radio },
         MatchRule::CellularCarrier { carrier, .. } => MatchCond::CellularCarrier { carrier },
         MatchRule::Subnet { expr, .. } => MatchCond::Subnet { expr },
-        MatchRule::Script { name, .. } => MatchCond::Script { name },
+        MatchRule::Script {
+            name,
+            requires_resolve,
+            ..
+        } => MatchCond::Script {
+            name,
+            requires_resolve,
+        },
         MatchRule::And { children, .. } => MatchCond::And { children },
         MatchRule::Or { children, .. } => MatchCond::Or { children },
         MatchRule::Not { child, .. } => MatchCond::Not { child },
@@ -1248,79 +1273,183 @@ impl<'a> MatchCtx<'a> {
         result
     }
 
-    fn cond(&self, c: &MatchCond) -> bool {
+    fn cond_state(&self, c: &MatchCond) -> MatchState {
         let host = self.host;
         match c {
-            MatchCond::Domain { host: h, extended } => {
-                self.domain_candidate_match(*extended, |candidate| domain_match(candidate, h))
-            }
-            MatchCond::DomainSuffix { suffix, extended } => self
-                .domain_candidate_match(*extended, |candidate| {
+            MatchCond::Domain { host: h, extended } => MatchState::from_bool(
+                self.domain_candidate_match(*extended, |candidate| domain_match(candidate, h)),
+            ),
+            MatchCond::DomainSuffix { suffix, extended } => {
+                MatchState::from_bool(self.domain_candidate_match(*extended, |candidate| {
                     domain_suffix_match(candidate, suffix)
-                }),
-            MatchCond::DomainKeyword { keyword, extended } => {
-                self.domain_candidate_match(*extended, |candidate| candidate.contains(keyword))
+                }))
             }
-            MatchCond::DomainWildcard { pattern, extended } => {
-                self.domain_candidate_match(*extended, |candidate| pattern.is_match(candidate))
+            MatchCond::DomainKeyword { keyword, extended } => MatchState::from_bool(
+                self.domain_candidate_match(*extended, |candidate| candidate.contains(keyword)),
+            ),
+            MatchCond::DomainWildcard { pattern, extended } => MatchState::from_bool(
+                self.domain_candidate_match(*extended, |candidate| pattern.is_match(candidate)),
+            ),
+            MatchCond::IpCidr { net, no_resolve } => {
+                self.ip_match_state(*no_resolve, |ip| net.contains(ip))
             }
-            MatchCond::IpCidr { net, .. } => {
-                match self.effective_ip() {
-                    Some(ip) => net.contains(ip),
-                    // no resolved IP: IP-CIDR cannot match (no-resolve does not change this)
-                    None => false,
-                }
+            MatchCond::GeoIp { code, no_resolve } => self.ip_match_state(*no_resolve, |_| {
+                self.country_code()
+                    .is_some_and(|country| country == code.trim().to_ascii_uppercase())
+            }),
+            MatchCond::IpAsn { asn, no_resolve } => {
+                self.ip_match_state(*no_resolve, |_| self.asn() == Some(*asn))
             }
-            MatchCond::GeoIp { code, .. } => self
-                .country_code()
-                .is_some_and(|country| country == code.trim().to_ascii_uppercase()),
-            MatchCond::IpAsn { asn, .. } => self.asn() == Some(*asn),
-            MatchCond::UserAgent { pattern } => self
-                .meta
-                .user_agent
-                .as_ref()
-                .map(|ua| case_sensitive_glob_match(pattern, ua))
-                .unwrap_or(false),
-            MatchCond::UrlRegex { re, extended } => self.url_regex_match(re, *extended),
-            MatchCond::ProcessName { pattern } => process_name_match(pattern, self.meta),
-            MatchCond::ProcessPath { pattern } => self
-                .meta
-                .process_path
-                .as_ref()
-                .map(|n| case_sensitive_glob_match(pattern, n))
-                .unwrap_or(false),
-            MatchCond::ProcessCgroup { pattern } => self
-                .meta
-                .process_cgroup
-                .as_ref()
-                .map(|cgroup| case_sensitive_glob_match(pattern, cgroup))
-                .unwrap_or(false),
+            MatchCond::UserAgent { pattern } => MatchState::from_bool(
+                self.meta
+                    .user_agent
+                    .as_ref()
+                    .map(|ua| case_sensitive_glob_match(pattern, ua))
+                    .unwrap_or(false),
+            ),
+            MatchCond::UrlRegex { re, extended } => {
+                MatchState::from_bool(self.url_regex_match(re, *extended))
+            }
+            MatchCond::ProcessName { pattern } => {
+                MatchState::from_bool(process_name_match(pattern, self.meta))
+            }
+            MatchCond::ProcessPath { pattern } => MatchState::from_bool(
+                self.meta
+                    .process_path
+                    .as_ref()
+                    .map(|n| case_sensitive_glob_match(pattern, n))
+                    .unwrap_or(false),
+            ),
+            MatchCond::ProcessCgroup { pattern } => MatchState::from_bool(
+                self.meta
+                    .process_cgroup
+                    .as_ref()
+                    .map(|cgroup| case_sensitive_glob_match(pattern, cgroup))
+                    .unwrap_or(false),
+            ),
             MatchCond::SrcIp { net } => {
-                self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false)
+                MatchState::from_bool(self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false))
             }
             MatchCond::SrcPort { ports } => {
-                self.meta.src_port.is_some_and(|port| ports.contains(port))
+                MatchState::from_bool(self.meta.src_port.is_some_and(|port| ports.contains(port)))
             }
-            MatchCond::InPort { ports } => self
-                .meta
-                .in_port
-                .map(|p| ports.contains(p))
-                .unwrap_or(false),
-            MatchCond::DestPort { ports } => ports.contains(self.meta.port),
-            MatchCond::Protocol { proto } => protocol_match(self.meta.protocol.as_deref(), proto),
-            MatchCond::HostnameType { kind } => kind.matches(host),
-            MatchCond::CellularRadio { radio } => cellular_radio_match(radio, self.meta),
-            MatchCond::CellularCarrier { carrier } => cellular_carrier_match(carrier, self.meta),
-            MatchCond::Subnet { expr } => subnet_match(expr, self.meta),
-            MatchCond::Script { name } => script_match(self.scripts, name, self.meta),
-            MatchCond::And { children } => children.iter().all(|c| self.cond(c)),
-            MatchCond::Or { children } => children.iter().any(|c| self.cond(c)),
-            MatchCond::Not { child } => !self.cond(child),
-            MatchCond::Never => false,
+            MatchCond::InPort { ports } => {
+                MatchState::from_bool(self.meta.in_port.is_some_and(|port| ports.contains(port)))
+            }
+            MatchCond::DestPort { ports } => MatchState::from_bool(ports.contains(self.meta.port)),
+            MatchCond::Protocol { proto } => {
+                MatchState::from_bool(protocol_match(self.meta.protocol.as_deref(), proto))
+            }
+            MatchCond::HostnameType { kind } => MatchState::from_bool(kind.matches(host)),
+            MatchCond::CellularRadio { radio } => {
+                MatchState::from_bool(cellular_radio_match(radio, self.meta))
+            }
+            MatchCond::CellularCarrier { carrier } => {
+                MatchState::from_bool(cellular_carrier_match(carrier, self.meta))
+            }
+            MatchCond::Subnet { expr } => MatchState::from_bool(subnet_match(expr, self.meta)),
+            MatchCond::Script {
+                name,
+                requires_resolve,
+            } => {
+                if *requires_resolve && self.effective_ip().is_none() && !self.meta.dns_failed {
+                    MatchState::NeedsResolve
+                } else {
+                    MatchState::from_bool(script_match(self.scripts, name, self.meta))
+                }
+            }
+            MatchCond::And { children } => self.and_state(children),
+            MatchCond::Or { children } => self.or_state(children),
+            MatchCond::Not { child } => match self.cond_state(child) {
+                MatchState::Matched => MatchState::NotMatched,
+                MatchState::NotMatched => MatchState::Matched,
+                MatchState::NeedsResolve => MatchState::NeedsResolve,
+            },
+            MatchCond::Never => MatchState::NotMatched,
+        }
+    }
+
+    fn ip_match_state(&self, no_resolve: bool, matches: impl FnOnce(IpAddr) -> bool) -> MatchState {
+        match self.effective_ip() {
+            Some(ip) => MatchState::from_bool(matches(ip)),
+            None if !no_resolve && !self.meta.dns_failed => MatchState::NeedsResolve,
+            None => MatchState::NotMatched,
+        }
+    }
+
+    fn and_state(&self, children: &[MatchCond]) -> MatchState {
+        let mut needs_resolve = false;
+        for child in children {
+            match self.cond_state(child) {
+                MatchState::Matched => {}
+                MatchState::NotMatched => return MatchState::NotMatched,
+                MatchState::NeedsResolve => needs_resolve = true,
+            }
+        }
+        if needs_resolve {
+            MatchState::NeedsResolve
+        } else {
+            MatchState::Matched
+        }
+    }
+
+    fn or_state(&self, children: &[MatchCond]) -> MatchState {
+        let mut needs_resolve = false;
+        for child in children {
+            match self.cond_state(child) {
+                MatchState::Matched => return MatchState::Matched,
+                MatchState::NotMatched => {}
+                MatchState::NeedsResolve => needs_resolve = true,
+            }
+        }
+        if needs_resolve {
+            MatchState::NeedsResolve
+        } else {
+            MatchState::NotMatched
+        }
+    }
+
+    fn rule_state(&self, r: &MatchRule) -> MatchState {
+        match r {
+            MatchRule::IpCidr {
+                net, no_resolve, ..
+            } => self.ip_match_state(*no_resolve, |ip| net.contains(ip)),
+            MatchRule::GeoIp {
+                code, no_resolve, ..
+            } => self.ip_match_state(*no_resolve, |_| {
+                self.country_code()
+                    .is_some_and(|country| country == code.trim().to_ascii_uppercase())
+            }),
+            MatchRule::IpAsn {
+                asn, no_resolve, ..
+            } => self.ip_match_state(*no_resolve, |_| self.asn() == Some(*asn)),
+            MatchRule::Script {
+                name,
+                requires_resolve,
+                ..
+            } => {
+                if *requires_resolve && self.effective_ip().is_none() && !self.meta.dns_failed {
+                    MatchState::NeedsResolve
+                } else {
+                    MatchState::from_bool(script_match(self.scripts, name, self.meta))
+                }
+            }
+            MatchRule::And { children, .. } => self.and_state(children),
+            MatchRule::Or { children, .. } => self.or_state(children),
+            MatchRule::Not { child, .. } => match self.cond_state(child) {
+                MatchState::Matched => MatchState::NotMatched,
+                MatchState::NotMatched => MatchState::Matched,
+                MatchState::NeedsResolve => MatchState::NeedsResolve,
+            },
+            _ => MatchState::from_bool(self.rule_without_deferred_resolution(r)),
         }
     }
 
     fn rule(&self, r: &MatchRule) -> bool {
+        self.rule_state(r) == MatchState::Matched
+    }
+
+    fn rule_without_deferred_resolution(&self, r: &MatchRule) -> bool {
         match r {
             MatchRule::Domain {
                 host: h, extended, ..
@@ -1386,9 +1515,9 @@ impl<'a> MatchCtx<'a> {
             }
             MatchRule::Subnet { expr, .. } => subnet_match(expr, self.meta),
             MatchRule::Script { name, .. } => script_match(self.scripts, name, self.meta),
-            MatchRule::And { children, .. } => children.iter().all(|c| self.cond(c)),
-            MatchRule::Or { children, .. } => children.iter().any(|c| self.cond(c)),
-            MatchRule::Not { child, .. } => !self.cond(child),
+            MatchRule::And { .. } | MatchRule::Or { .. } | MatchRule::Not { .. } => {
+                unreachable!("logical rules are evaluated by rule_state")
+            }
             MatchRule::Final {
                 accepts_dns_failure,
                 ..
@@ -1454,37 +1583,6 @@ fn is_indexed_domain_rule(rule: &MatchRule) -> bool {
 
 fn is_indexed_rule(rule: &MatchRule) -> bool {
     is_indexed_domain_rule(rule) || matches!(rule, MatchRule::IpCidr { .. })
-}
-
-fn rule_needs_resolve(rule: &MatchRule) -> bool {
-    match rule {
-        MatchRule::IpCidr { no_resolve, .. } => !no_resolve,
-        MatchRule::GeoIp { no_resolve, .. } => !no_resolve,
-        MatchRule::IpAsn { no_resolve, .. } => !no_resolve,
-        MatchRule::Script {
-            requires_resolve, ..
-        } => *requires_resolve,
-        MatchRule::And { children, .. } | MatchRule::Or { children, .. } => {
-            conds_need_resolve(children)
-        }
-        MatchRule::Not { child, .. } => cond_need_resolve(child),
-        _ => false,
-    }
-}
-
-fn conds_need_resolve(cs: &[MatchCond]) -> bool {
-    cs.iter().any(cond_need_resolve)
-}
-
-fn cond_need_resolve(c: &MatchCond) -> bool {
-    match c {
-        MatchCond::IpCidr { no_resolve, .. } => !no_resolve,
-        MatchCond::GeoIp { no_resolve, .. } => !no_resolve,
-        MatchCond::IpAsn { no_resolve, .. } => !no_resolve,
-        MatchCond::And { children } | MatchCond::Or { children } => conds_need_resolve(children),
-        MatchCond::Not { child } => cond_need_resolve(child),
-        _ => false,
-    }
 }
 
 fn rule_depends_on_destination_ip(rule: &MatchRule) -> bool {
@@ -2022,9 +2120,6 @@ impl Router {
         let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host);
         for &idx in &self.pre_matching_rules {
             let compiled = &self.rules[idx];
-            if rule_needs_resolve(&compiled.matcher) && ip.is_none() {
-                continue;
-            }
             if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
                 return Some(detail);
             }
@@ -2086,7 +2181,9 @@ impl Router {
             let mut restart = false;
             for &idx in &self.unindexed_rules[unindexed_start..unindexed_end] {
                 let compiled = &self.rules[idx];
-                if !resolve_attempted && rule_needs_resolve(&compiled.matcher) {
+                if !resolve_attempted
+                    && ctx.rule_state(&compiled.matcher) == MatchState::NeedsResolve
+                {
                     resolve_attempted = true;
                     resolution_start_idx = idx;
                     cidr_start_idx = idx;
@@ -2168,7 +2265,9 @@ impl Router {
             // index candidate does not satisfy the matcher, resume the full
             // ordered scan so a later indexed rule can still win.
             for (idx, compiled) in self.rules.iter().enumerate().skip(hit + 1) {
-                if !resolve_attempted && rule_needs_resolve(&compiled.matcher) {
+                if !resolve_attempted
+                    && ctx.rule_state(&compiled.matcher) == MatchState::NeedsResolve
+                {
                     resolve_attempted = true;
                     resolution_start_idx = idx;
                     drop(ctx);
@@ -2649,6 +2748,90 @@ mod tests {
             "REJECT-DROP"
         );
         assert_eq!(router.match_policy(&meta), "REJECT");
+    }
+
+    #[test]
+    fn logical_pre_matching_uses_available_branches_without_dns() {
+        let router = router(
+            "[Rule]\n\
+             OR,((DOMAIN,blocked.example.test),(IP-CIDR,203.0.113.0/24)),REJECT,pre-matching\n\
+             FINAL,DIRECT\n",
+        );
+
+        let matched = router
+            .match_pre_matching(
+                &RequestMeta {
+                    host: "blocked.example.test".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("the domain branch should decide the OR expression");
+        assert_eq!(matched.policy, "REJECT");
+        assert!(matched.resolved_addresses.is_unresolved());
+
+        assert!(
+            router
+                .match_pre_matching(
+                    &RequestMeta {
+                        host: "allowed.example.test".into(),
+                        port: 443,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .is_none(),
+            "an unavailable IP branch must not match by itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn logical_rules_resolve_only_when_short_circuiting_cannot_decide() {
+        let mut config = crate::runtime::dns::DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "target.example.test".into(),
+            vec!["203.0.113.9".parse().unwrap()],
+        );
+        let dns = DnsResolver::new(config);
+        let meta = RequestMeta {
+            host: "target.example.test".into(),
+            port: 443,
+            ..Default::default()
+        };
+
+        let domain_or_ip = router(
+            "[Rule]\n\
+             OR,((DOMAIN,target.example.test),(IP-CIDR,203.0.113.0/24)),MATCH\n\
+             FINAL,DIRECT\n",
+        )
+        .match_meta_async(meta.clone(), Some(dns.as_ref()), None)
+        .await;
+        assert_eq!(domain_or_ip.policy, "MATCH");
+        assert!(domain_or_ip.resolved_addresses.is_unresolved());
+
+        let domain_and_ip = router(
+            "[Rule]\n\
+             AND,((DOMAIN,other.example.test),(IP-CIDR,203.0.113.0/24)),MATCH\n\
+             FINAL,DIRECT\n",
+        )
+        .match_meta_async(meta.clone(), Some(dns.as_ref()), None)
+        .await;
+        assert_eq!(domain_and_ip.policy, "DIRECT");
+        assert!(domain_and_ip.resolved_addresses.is_unresolved());
+
+        let unresolved_or_ip = router(
+            "[Rule]\n\
+             OR,((DOMAIN,other.example.test),(IP-CIDR,203.0.113.0/24)),MATCH\n\
+             FINAL,DIRECT\n",
+        )
+        .match_meta_async(meta, Some(dns.as_ref()), None)
+        .await;
+        assert_eq!(unresolved_or_ip.policy, "MATCH");
+        assert_eq!(unresolved_or_ip.resolved_ip.as_deref(), Some("203.0.113.9"));
     }
 
     #[test]
