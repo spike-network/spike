@@ -4,7 +4,7 @@
 //! intentionally wrapping: the reference is written in Go where uints wrap,
 //! and debug-mode Rust would otherwise panic on overflow.
 
-use crate::runtime::outbound::snellv6::SALT_LEN;
+use super::SALT_LEN;
 use blake2::Blake2b;
 use blake2::digest::{Digest, consts::U32};
 
@@ -439,13 +439,13 @@ impl Profile {
             );
         }
         let payload_tag_len = if payload_len > 0 {
-            crate::runtime::outbound::snellv6::AEAD_TAG_LEN
+            crate::runtime::outbound::snell::v6::AEAD_TAG_LEN
         } else {
             0
         };
         let frame_len = total_len
             + prefix_len
-            + crate::runtime::outbound::snellv6::HEADER_CIPHER_LEN
+            + crate::runtime::outbound::snell::v6::HEADER_CIPHER_LEN
             + padding_len
             + payload_len
             + payload_tag_len;

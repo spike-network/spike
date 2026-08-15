@@ -17,7 +17,6 @@ pub(crate) mod shadow_tls;
 mod simple_obfs;
 mod sip003;
 pub(crate) mod snell;
-pub mod snellv6;
 pub(crate) mod ss;
 pub(crate) mod ssh;
 pub(crate) mod tailscale;
@@ -1182,7 +1181,7 @@ pub enum Outbound {
         udp_port: Option<u16>,
         psk: String,
         user_key: String,
-        mode: snellv6::Mode,
+        mode: snell::v6::Mode,
         reuse: bool,
     },
     AnyTls {
@@ -1736,7 +1735,7 @@ pub async fn dial_with_transport(
             reuse,
             ..
         } => {
-            let client = snellv6::client::SnellV6Client::new(
+            let client = snell::v6::client::SnellV6Client::new(
                 psk.as_bytes().to_vec(),
                 user_key.as_bytes().to_vec(),
                 *mode,
@@ -1749,7 +1748,7 @@ pub async fn dial_with_transport(
                     .with_context(|| format!("snell v6 connect {server}:{port}"))?,
             };
             if *reuse {
-                return snellv6::reuse::V6ReuseConn::dial(
+                return snell::v6::reuse::V6ReuseConn::dial(
                     stream,
                     client,
                     reuse_scope,

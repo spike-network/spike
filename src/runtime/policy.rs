@@ -1649,7 +1649,7 @@ fn outbound_from_parsed(
                 }
                 6 => {
                     let mode_value = mode_value.unwrap_or_else(|| "default".to_string());
-                    let mode = crate::runtime::outbound::snellv6::Mode::parse(&mode_value)
+                    let mode = crate::runtime::outbound::snell::v6::Mode::parse(&mode_value)
                         .ok_or_else(|| {
                             anyhow::anyhow!(
                                 "Snell v6 mode must be `default`, `unshaped` or `unsafe-raw`, got `{mode_value}`"
@@ -2511,7 +2511,7 @@ mod tests {
         assert!(matches!(
             v6,
             Outbound::SnellV6 {
-                mode: crate::runtime::outbound::snellv6::Mode::Unshaped,
+                mode: crate::runtime::outbound::snell::v6::Mode::Unshaped,
                 udp_port: Some(11281),
                 ..
             }

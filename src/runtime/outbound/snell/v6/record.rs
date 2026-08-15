@@ -1,4 +1,4 @@
-//! v6 record layer: raw / unshaped / shaped readers and writers.
+//! Snell v6 record layer: raw / unshaped / shaped readers and writers.
 //!
 //! A record is: optional salt block (first, default/unshaped modes), a
 //! variable-length shaped prefix (default mode only), an authenticated header

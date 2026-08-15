@@ -1,6 +1,6 @@
 //! v6 key derivation (Argon2id) and AES-128-GCM helpers.
 
-use crate::runtime::outbound::snellv6::{AEAD_TAG_LEN, NONCE_LEN};
+use super::{AEAD_TAG_LEN, NONCE_LEN};
 use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes128Gcm, KeyInit};
 use anyhow::{Result, bail};

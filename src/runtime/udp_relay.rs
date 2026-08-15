@@ -2685,7 +2685,7 @@ async fn run_outbound_session(
                 )
                 .await?,
             );
-            let client = crate::runtime::outbound::snellv6::client::SnellV6Client::new(
+            let client = crate::runtime::outbound::snell::v6::client::SnellV6Client::new(
                 psk.as_bytes().to_vec(),
                 user_key.as_bytes().to_vec(),
                 mode,
@@ -4455,7 +4455,7 @@ async fn session_tuic(
 #[allow(clippy::too_many_arguments)] // session parameters include optional chained transport
 async fn session_snell_v6(
     reply_sink: UdpReplySink,
-    client: crate::runtime::outbound::snellv6::client::SnellV6Client,
+    client: crate::runtime::outbound::snell::v6::client::SnellV6Client,
     server: &str,
     port: u16,
     transport: Option<AnyStream>,

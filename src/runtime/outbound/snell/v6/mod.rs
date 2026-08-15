@@ -1,4 +1,4 @@
-//! Snell v6 client (reference: sing-box `sing-snell/snellv6`, protocol
+//! Snell v6 client implementation (reference: sing-box `sing-snell/snellv6`, protocol
 //! reverse-engineered by Surge; not open-sourced, but the sing-box port is
 //! GPL and serves as the wire-format reference).
 //!

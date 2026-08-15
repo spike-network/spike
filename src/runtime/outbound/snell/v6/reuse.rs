@@ -1,4 +1,4 @@
-//! Snell v6 connection reuse (Surge `reuse=true`).
+//! Snell v6 connection reuse (`reuse=true`).
 //!
 //! A reuse session is one established v6 TCP connection whose record stream
 //! carries sequential logical connections: after a logical connection ends

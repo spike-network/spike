@@ -1,4 +1,4 @@
-//! v6 TCP/UDP client: request encoding, handshake, and stream conns.
+//! Snell v6 TCP/UDP client: request encoding, handshake, and stream connections.
 
 use super::crypto::{V6Aead, derive_key};
 use super::profile::{Profile, new_profile};
@@ -835,7 +835,7 @@ mod tests {
                 out.extend_from_slice(&salt);
                 let mut aead = V6Aead::new(&key);
                 let mut plain = [0u8; HEADER_PLAIN_LEN];
-                crate::runtime::outbound::snellv6::put_header(&mut plain, 0, 1);
+                crate::runtime::outbound::snell::v6::put_header(&mut plain, 0, 1);
                 let mut sealed = plain.to_vec();
                 aead.seal_in_place(&mut sealed, &[])?;
                 out.extend_from_slice(&sealed);
@@ -979,7 +979,7 @@ mod tests {
                 collect_backpressured_write(AnyStream::new(b), PSK.as_bytes(), mode).await
             });
             let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-            let mut conn = crate::runtime::outbound::snellv6::reuse::V6ReuseConn::dial(
+            let mut conn = crate::runtime::outbound::snell::v6::reuse::V6ReuseConn::dial(
                 AnyStream::new(a),
                 client,
                 scope,
@@ -1001,7 +1001,7 @@ mod tests {
                 got, payload,
                 "backpressured reuse write mismatch in {mode:?}"
             );
-            crate::runtime::outbound::snellv6::reuse::clear_scope(scope);
+            crate::runtime::outbound::snell::v6::reuse::clear_scope(scope);
         }
     }
 
@@ -1037,7 +1037,7 @@ mod tests {
         let key = derive_key(b"psk", b"0123456789abcdef").unwrap();
         let mut aead = V6Aead::new(&key);
         let mut plain = [0u8; HEADER_PLAIN_LEN];
-        crate::runtime::outbound::snellv6::put_header(&mut plain, 123, 456);
+        crate::runtime::outbound::snell::v6::put_header(&mut plain, 123, 456);
         let mut sealed = plain.to_vec();
         let aad = b"prefix-bytes";
         aead.seal_in_place(&mut sealed, aad).unwrap();
@@ -1167,7 +1167,7 @@ mod tests {
                 .await
                 .unwrap()
         });
-        let conn1 = crate::runtime::outbound::snellv6::reuse::V6ReuseConn::dial(
+        let conn1 = crate::runtime::outbound::snell::v6::reuse::V6ReuseConn::dial(
             AnyStream::new(a),
             client.clone(),
             "test-scope",
@@ -1189,7 +1189,7 @@ mod tests {
         drop(conn1);
 
         let (a2, _b2) = tokio::io::duplex(1 << 20);
-        let mut conn2 = crate::runtime::outbound::snellv6::reuse::V6ReuseConn::dial(
+        let mut conn2 = crate::runtime::outbound::snell::v6::reuse::V6ReuseConn::dial(
             AnyStream::new(a2),
             client,
             "test-scope",
@@ -1213,6 +1213,6 @@ mod tests {
             connections >= 2,
             "expected >= 2 logical connections on one TCP, got {connections}"
         );
-        crate::runtime::outbound::snellv6::reuse::clear_scope("test-scope");
+        crate::runtime::outbound::snell::v6::reuse::clear_scope("test-scope");
     }
 }
