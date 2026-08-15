@@ -67,7 +67,7 @@ fn strict_compat_rejects_inapplicable_parameters_and_parse_only_modifiers() {
     );
     assert!(
         stderr(&output).contains(
-            "compat error: rule modifier `force-remote-dns` (IP-CIDR): modifier is parsed but not consumed"
+            "compat error: rule modifier `force-remote-dns` (IP-CIDR): legacy fake-IP routing modifier is preserved but is not a current compatibility target"
         ),
         "{}",
         stderr(&output)

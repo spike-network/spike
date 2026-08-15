@@ -243,6 +243,7 @@ pub fn normalize_section_name(name: &str) -> String {
         "host" => "Host".into(),
         "ssid setting" => "SSID Setting".into(),
         "port forwarding" => "Port Forwarding".into(),
+        "snell server" => "Snell Server".into(),
         "url rewrite" => "URL Rewrite".into(),
         "header rewrite" => "Header Rewrite".into(),
         "body rewrite" => "Body Rewrite".into(),
@@ -269,6 +270,7 @@ pub fn split_section_header(raw: &str) -> (String, Option<String>) {
         "Map Local",
         "SSID Setting",
         "Port Forwarding",
+        "Snell Server",
     ];
     for m in multi {
         if raw.eq_ignore_ascii_case(m) {

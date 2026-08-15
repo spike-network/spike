@@ -649,7 +649,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; MITM is absent".into(),
+            "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; HTTPS interception and rewriting are absent".into(),
         ],
     }
 }
@@ -872,6 +872,18 @@ fn rule_parameter_classification(rule_type: &str, name: &str, value: &str) -> Cl
             ),
         };
     }
+    if matches!(name, "notification-text" | "notification-interval") {
+        return classified(
+            CapabilityStatus::Unsupported,
+            "client rule-match notifications are outside the CLI/API product shape",
+        );
+    }
+    if name == "always-capture" {
+        return classified(
+            CapabilityStatus::Unsupported,
+            "forced HTTP capture requires an inspection pipeline outside the current runtime scope",
+        );
+    }
     classified(
         CapabilityStatus::Unsupported,
         "key=value rule parameter is preserved but has no registered runtime semantics",
@@ -969,10 +981,41 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             CapabilityStatus::Partial,
             "Tailscale sections configure an isolated official userspace daemon for TCP/UDP policies",
         ),
-        "url rewrite" | "header rewrite" | "body rewrite" | "map local" | "mitm" | "panel"
-        | "ssid setting" | "replica" => classified(
+        "mitm" => classified(
+            CapabilityStatus::Partial,
+            "CA material is consumed by control API TLS, but HTTPS interception and rewriting are not implemented",
+        ),
+        "url rewrite" | "header rewrite" | "body rewrite" | "map local" => classified(
             CapabilityStatus::ParseOnly,
-            "section is preserved but has no runtime executor",
+            "HTTP inspection and rewriting are outside the current headless runtime scope",
+        ),
+        "panel" => classified(
+            CapabilityStatus::ParseOnly,
+            "client information panels are not part of the CLI/API product shape",
+        ),
+        "ssid setting" => classified(
+            CapabilityStatus::ParseOnly,
+            "per-network setting overrides are preserved, but no runtime executor is scheduled in the current scope",
+        ),
+        "replica" => classified(
+            CapabilityStatus::ParseOnly,
+            "legacy HTTP capture configuration is preserved but is not a current compatibility target",
+        ),
+        "ponte" => classified(
+            CapabilityStatus::ParseOnly,
+            "the app- and iCloud-managed device mesh is outside the CLI/API product shape",
+        ),
+        "testing" => classified(
+            CapabilityStatus::ParseOnly,
+            "throughput-test tuning is preserved, but the corresponding test runner is not implemented",
+        ),
+        "dhcp" => classified(
+            CapabilityStatus::ParseOnly,
+            "the desktop gateway DHCP service is delegated to Linux service infrastructure",
+        ),
+        "snell server" => classified(
+            CapabilityStatus::ParseOnly,
+            "the built-in inbound Snell server is not implemented in the current runtime scope",
         ),
         _ if kind == SectionKind::Unknown => classified(
             CapabilityStatus::ParseOnly,
@@ -1121,14 +1164,20 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "forwards IPv4 and IPv6 echo requests captured by Linux TUN through family-specific direct ping sockets; ICMP does not traverse proxy policies",
         ),
-        "replica"
-        | "bypass-system"
+        "replica" => classified(
+            CapabilityStatus::ParseOnly,
+            "legacy HTTP capture configuration is preserved but is not a current compatibility target",
+        ),
+        "bypass-system"
+        | "all-networks"
         | "proxy-settings-interface"
         | "show-primary-interface-changed-notification"
         | "network-framework"
-        | "use-default-policy-if-wifi-not-primary"
-        | "wifi-assist"
-        | "all-networks"
+        | "use-default-policy-if-wifi-not-primary" => classified(
+            CapabilityStatus::ParseOnly,
+            "legacy Apple-platform setting is accepted for older shared profiles but has no Linux runtime effect",
+        ),
+        "wifi-assist"
         | "all-hybrid"
         | "allow-hotspot-access"
         | "compatibility-mode"
@@ -1137,13 +1186,17 @@ fn general_key_classification(name: &str) -> Classification {
         | "include-local-networks"
         | "include-apns"
         | "include-cellular-services"
-        | "hide-vpn-icon"
-        | "set-system-socks-proxy"
-        | "subnet-exp-wifi-always-match"
-        | "debug-cpu-usage"
-        | "debug-memory-usage" => classified(
+        | "hide-vpn-icon" => classified(
             CapabilityStatus::ParseOnly,
-            "known schema key is accepted but not consumed by the runtime",
+            "iOS Network Extension or cellular behavior has no Linux runtime equivalent",
+        ),
+        "set-system-socks-proxy" | "subnet-exp-wifi-always-match" => classified(
+            CapabilityStatus::ParseOnly,
+            "macOS system-proxy or primary-Wi-Fi integration is not part of the Linux headless runtime",
+        ),
+        "debug-cpu-usage" | "debug-memory-usage" => classified(
+            CapabilityStatus::ParseOnly,
+            "client support diagnostics are replaced by standard headless metrics and profiling tools",
         ),
         _ if lookup_general_key(name).is_some() => {
             classified(CapabilityStatus::Unsupported, MISSING_REGISTRY_ENTRY)
@@ -1399,9 +1452,13 @@ fn proxy_parameter_classification(
                 "UDP probe target must use hostname@IPv4 syntax",
             ),
         },
-        "no-error-alert" | "hybrid" => classified(
+        "no-error-alert" => classified(
             CapabilityStatus::ParseOnly,
-            "parameter is accepted by the proxy schema but not consumed by the runtime",
+            "client alert presentation is not part of the CLI/API product shape",
+        ),
+        "hybrid" => classified(
+            CapabilityStatus::ParseOnly,
+            "iOS simultaneous Wi-Fi and cellular dialing has no Linux runtime equivalent",
         ),
         "test-url" | "test-timeout" => classified(
             CapabilityStatus::Active,
@@ -1919,6 +1976,14 @@ fn group_parameter_classification(
     }
 
     match name {
+        "no-alert" | "icon-url" => classified(
+            CapabilityStatus::ParseOnly,
+            "client notification and icon presentation are not part of the CLI/API product shape",
+        ),
+        "url" => classified(
+            CapabilityStatus::ParseOnly,
+            "legacy group-level test URL is preserved; current probes use per-policy or General test URLs",
+        ),
         "underlying-proxy" if value.trim().is_empty() => classified(
             CapabilityStatus::Unsupported,
             "empty underlying-proxy cannot identify an underlying policy",
@@ -1933,7 +1998,7 @@ fn group_parameter_classification(
         ),
         "evaluate-before-use" => classified(
             CapabilityStatus::ParseOnly,
-            "parameter has no supported first-use probing semantics for this group type",
+            "parameter is conditionally inapplicable because this group type has no first-use probe semantics",
         ),
         "interval"
             if matches!(group_type, "fallback" | "load-balance")
@@ -1941,12 +2006,12 @@ fn group_parameter_classification(
         {
             classified(
                 CapabilityStatus::ParseOnly,
-                "evaluate-before-use suppresses background probes, but this group has no synchronous first-use probe path",
+                "parameter combination is conditionally inactive because this group has no synchronous first-use probe path",
             )
         }
         "interval" if group_type == "smart" => classified(
             CapabilityStatus::ParseOnly,
-            "Smart groups always retest on a fixed five-minute schedule",
+            "parameter is not part of Smart scheduling; Smart groups use a fixed five-minute schedule",
         ),
         "interval" if matches!(group_type, "url-test" | "url" | "fallback" | "load-balance") => {
             classified(
@@ -1956,7 +2021,7 @@ fn group_parameter_classification(
         }
         "interval" => classified(
             CapabilityStatus::ParseOnly,
-            "selection and network-context groups do not schedule automatic probes",
+            "parameter is conditionally inapplicable because this group type does not schedule probes",
         ),
         "policy-path" if value.trim().is_empty() => classified(
             CapabilityStatus::Unsupported,
@@ -1979,14 +2044,14 @@ fn group_parameter_classification(
             } else {
                 classified(
                     CapabilityStatus::ParseOnly,
-                    "filter is not consumed without include-all-proxies, include-other-group, or policy-path",
+                    "filter is conditionally inactive without include-all-proxies, include-other-group, or policy-path",
                 )
             }
         }
         "policy-path-regex-filter" if group_param(group, "policy-regex-filter").is_some() => {
             classified(
                 CapabilityStatus::ParseOnly,
-                "policy-path-regex-filter is shadowed by policy-regex-filter",
+                "parameter is conditionally shadowed by policy-regex-filter",
             )
         }
         "policy-path-regex-filter" => provider_parameter_classification(
@@ -2010,13 +2075,13 @@ fn group_parameter_classification(
             } else {
                 classified(
                     CapabilityStatus::ParseOnly,
-                    "update-interval is only consumed by a remote policy-path",
+                    "parameter is conditionally inactive without a remote policy-path",
                 )
             }
         }
         "include-other-group" if value.trim().trim_matches('"').trim().is_empty() => classified(
             CapabilityStatus::ParseOnly,
-            "empty include-other-group does not import any members",
+            "empty include-other-group is accepted but imports no members",
         ),
         _ => registered,
     }
@@ -2082,7 +2147,7 @@ fn provider_parameter_classification(
     } else {
         classified(
             CapabilityStatus::ParseOnly,
-            "provider parameter is not consumed without policy-path",
+            "provider parameter is conditionally inactive without policy-path",
         )
     }
 }
@@ -2149,7 +2214,14 @@ fn rule_modifier_classification(rule_type: &str, name: &str) -> Classification {
         {
             registered
         }
-        "force-remote-dns" | "extended-routing" => registered,
+        "force-remote-dns" => classified(
+            CapabilityStatus::ParseOnly,
+            "legacy fake-IP routing modifier is preserved but is not a current compatibility target",
+        ),
+        "extended-routing" => classified(
+            CapabilityStatus::ParseOnly,
+            "non-current extension is preserved but has no registered routing semantics",
+        ),
         _ => classified(
             CapabilityStatus::ParseOnly,
             "modifier is accepted on this rule line but has no runtime effect in this context",
@@ -2981,11 +3053,51 @@ enabled = true
             "set-system-socks-proxy",
             "subnet-exp-wifi-always-match",
         ] {
-            assert_finding_status(
-                &findings,
-                CapabilityCategory::GeneralKey,
-                key,
-                CapabilityStatus::ParseOnly,
+            let finding = findings
+                .iter()
+                .find(|finding| {
+                    finding.category == CapabilityCategory::GeneralKey && finding.name == key
+                })
+                .unwrap_or_else(|| panic!("missing platform capability `{key}`"));
+            assert_eq!(finding.status, CapabilityStatus::ParseOnly);
+            assert!(
+                finding.reason.contains("iOS") || finding.reason.contains("macOS"),
+                "parse-only platform reason must identify the platform boundary: {finding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn current_non_runtime_sections_report_their_scope() {
+        let profile = parse_str(
+            "[Testing]\ndownload-concurrency = 4\n\
+             [Snell Server]\nport = 6160\n\
+             [Ponte]\nclient-proxy-name = DIRECT\n\
+             [DHCP]\nmax-lease-time = 86400\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+
+        for (name, reason_fragment) in [
+            ("Testing", "test runner is not implemented"),
+            (
+                "Snell Server",
+                "not implemented in the current runtime scope",
+            ),
+            ("Ponte", "outside the CLI/API product shape"),
+            ("DHCP", "delegated to Linux service infrastructure"),
+        ] {
+            let finding = findings
+                .iter()
+                .find(|finding| {
+                    finding.category == CapabilityCategory::Section && finding.name == name
+                })
+                .unwrap_or_else(|| panic!("missing section capability `{name}`"));
+            assert_eq!(finding.status, CapabilityStatus::ParseOnly);
+            assert!(
+                finding.reason.contains(reason_fragment),
+                "section reason must identify its disposition: {finding:?}"
             );
         }
     }

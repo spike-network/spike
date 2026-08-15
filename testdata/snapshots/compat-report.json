@@ -5,8 +5,8 @@
   "summary": {
     "total": 26,
     "active": 10,
-    "partial": 9,
-    "parse_only": 4,
+    "partial": 10,
+    "parse_only": 3,
     "unsupported": 3
   },
   "capabilities": [
@@ -227,8 +227,8 @@
     {
       "category": "section",
       "name": "MITM",
-      "status": "parse-only",
-      "reason": "section is preserved but has no runtime executor",
+      "status": "partial",
+      "reason": "CA material is consumed by control API TLS, but HTTPS interception and rewriting are not implemented",
       "subject": "MITM",
       "source": "<string>",
       "line": 21
@@ -251,6 +251,6 @@
     "Counts describe capability uses in this profile, not unique names",
     "GEOIP and IP-ASN require compatible MaxMind databases",
     "Listener addresses still require a process restart to change",
-    "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; MITM is absent"
+    "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; HTTPS interception and rewriting are absent"
   ]
 }
