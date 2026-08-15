@@ -89,6 +89,21 @@ pub(crate) async fn resolve_policy_meta_with_process(
     meta: RequestMeta,
     process: Option<crate::runtime::ControlProcessMetadata>,
 ) -> ResolvedPolicy {
+    if general.skip_proxy_enabled
+        && general
+            .skip_proxy
+            .iter()
+            .any(|pattern| pattern.matches(&meta.host))
+    {
+        return ResolvedPolicy {
+            policy: "DIRECT".into(),
+            rule: "SKIP-PROXY".into(),
+            pre_matching_reject: false,
+            resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
+            proxy_target: None,
+            process,
+        };
+    }
     let proxy_target = general
         .use_local_host_item_for_proxy
         .then(|| dns.local_proxy_target(&meta.host))

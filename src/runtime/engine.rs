@@ -57,6 +57,8 @@ pub struct RunOptions {
     pub api_socket: Option<ControlSocketConfig>,
     /// Watch the profile file for changes and hot-reload automatically.
     pub profile_watch: bool,
+    /// Ignore `[General] skip-proxy` and retain normal ordered rule matching.
+    pub disable_skip_proxy: bool,
     /// Explicit CLI log-level override. This takes precedence over `RUST_LOG`
     /// and the Profile `loglevel` setting.
     pub log_level: Option<LogLevel>,
@@ -257,6 +259,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         gateway_config.as_ref(),
         &listener_security,
         opts.mtproto_port,
+        opts.disable_skip_proxy,
         &runtime_metrics,
     )
     .await?;
@@ -371,6 +374,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             selects: Vec::new(),
             directories: opts.directories.clone(),
         },
+        opts.disable_skip_proxy,
     )?;
     let addrs = plan.data_addrs();
     let mtproto_listener_count = snap.mtproto.is_some() as usize;

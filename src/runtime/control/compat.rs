@@ -140,7 +140,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("always-real-ip", CapabilityStatus::Active),
     registered("allow-dns-svcb", CapabilityStatus::Active),
     registered("use-local-host-item-for-proxy", CapabilityStatus::Active),
-    registered("skip-proxy", CapabilityStatus::ParseOnly),
+    registered("skip-proxy", CapabilityStatus::Active),
     registered("exclude-simple-hostnames", CapabilityStatus::ParseOnly),
     registered("bypass-system", CapabilityStatus::ParseOnly),
     registered("bypass-tun", CapabilityStatus::Partial),
@@ -1028,9 +1028,13 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "permits SVCB/HTTPS type 65 relay; the default DNS responder returns NOTIMP",
         ),
-        "skip-proxy" | "exclude-simple-hostnames" => classified(
+        "skip-proxy" => classified(
+            CapabilityStatus::Active,
+            "bypasses ordered policy rules with DIRECT; run --disable-skip-proxy disables the bypass",
+        ),
+        "exclude-simple-hostnames" => classified(
             CapabilityStatus::ParseOnly,
-            "belongs to system proxy and virtual-interface integration; it does not override policy routing",
+            "belongs to desktop system-proxy integration and does not override policy routing",
         ),
         "proxy-test-url" | "internet-test-url" | "test-timeout" => classified(
             CapabilityStatus::Active,

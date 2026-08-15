@@ -2798,7 +2798,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_policy_checks_pre_matching_before_pre_rules_without_dns() {
+    async fn skip_proxy_precedes_pre_matching_rules() {
         let profile = parse_str(
             "[Rule]\nDOMAIN,blocked.example.test,REJECT,pre-matching\nFINAL,DIRECT\n",
             &ParseOptions {
@@ -2832,12 +2832,12 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(route.policy, "REJECT");
-        assert_eq!(route.rule, "DOMAIN#0");
+        assert_eq!(route.policy, "DIRECT");
+        assert_eq!(route.rule, "SKIP-PROXY");
     }
 
     #[tokio::test]
-    async fn system_proxy_bypass_options_do_not_override_ordered_rules() {
+    async fn skip_proxy_bypasses_rules_but_simple_hostnames_do_not() {
         let profile = parse_str(
             "[General]\nskip-proxy = *.example.test\nexclude-simple-hostnames = true\n[Rule]\nFINAL,REJECT\n",
             &ParseOptions {
@@ -2854,7 +2854,10 @@ mod tests {
         });
         let general = crate::runtime::general::GeneralSettings::from_profile(&profile);
 
-        for host in ["service.example.test", "router"] {
+        for (host, policy, rule) in [
+            ("service.example.test", "DIRECT", "SKIP-PROXY"),
+            ("router", "REJECT", "FINAL#0"),
+        ] {
             let route = crate::runtime::inbound::resolve_policy_meta(
                 &general,
                 &router,
@@ -2868,9 +2871,45 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(route.policy, "REJECT", "{host}");
-            assert_eq!(route.rule, "FINAL#0", "{host}");
+            assert_eq!(route.policy, policy, "{host}");
+            assert_eq!(route.rule, rule, "{host}");
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_skip_proxy_preserves_ordered_rules() {
+        let profile = parse_str(
+            "[General]\nskip-proxy = *.example.test\n[Rule]\nFINAL,REJECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let router = Router::from_profile(&profile, PathBuf::from("."));
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let mut general = crate::runtime::general::GeneralSettings::from_profile(&profile);
+        general.skip_proxy_enabled = false;
+
+        let route = crate::runtime::inbound::resolve_policy_meta(
+            &general,
+            &router,
+            &resolver,
+            &GeoDb::empty(),
+            RequestMeta {
+                host: "service.example.test".into(),
+                port: 443,
+                protocol: Some("TCP".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(route.policy, "REJECT");
+        assert_eq!(route.rule, "FINAL#0");
     }
 
     #[test]

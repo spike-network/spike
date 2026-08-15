@@ -178,6 +178,7 @@ impl StartupSettings {
 #[derive(Debug, Clone)]
 pub(crate) struct ReloadRuntimeConfig {
     effective: crate::runtime::EffectiveConfigOptions,
+    disable_skip_proxy: bool,
     startup: StartupSettings,
     candidate_listener_security: ListenerSecurityConfig,
     active_listener_security: ListenerSecurityConfig,
@@ -188,6 +189,7 @@ impl ReloadRuntimeConfig {
         plan: &ListenPlan,
         profile: &crate::profile::Profile,
         effective: crate::runtime::EffectiveConfigOptions,
+        disable_skip_proxy: bool,
     ) -> Result<Self> {
         let candidate_listener_security = ListenerSecurityConfig::new(
             ListenerOverrides {
@@ -206,6 +208,7 @@ impl ReloadRuntimeConfig {
         Ok(Self {
             startup: StartupSettings::from_profile(plan, profile, effective.mtproto_port)?,
             effective,
+            disable_skip_proxy,
             candidate_listener_security,
             active_listener_security,
         })
@@ -608,6 +611,7 @@ impl ControlPlane {
                     &self.transparent.reload_config.candidate_listener_security,
                 ),
                 mtproto_port: self.transparent.reload_config.effective.mtproto_port,
+                disable_skip_proxy: self.transparent.reload_config.disable_skip_proxy,
                 allow_stale_on_error: true,
                 force_provider_refresh: false,
                 policy_path_cache_only: true,
@@ -1026,6 +1030,7 @@ impl ControlPlane {
                     &self.transparent.reload_config.candidate_listener_security,
                 ),
                 mtproto_port: self.transparent.reload_config.effective.mtproto_port,
+                disable_skip_proxy: self.transparent.reload_config.disable_skip_proxy,
                 allow_stale_on_error: provider_cache_only || !scheduled_provider_refresh,
                 force_provider_refresh,
                 policy_path_cache_only: provider_cache_only || !scheduled_provider_refresh,
@@ -2160,6 +2165,7 @@ pub(crate) async fn load_snapshot(
     gateway_config: Option<&GatewayRuntimeConfig>,
     listener_security: &ListenerSecurityConfig,
     mtproto_port: Option<u16>,
+    disable_skip_proxy: bool,
     runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<Arc<RuntimeSnapshot>> {
     load_snapshot_at_revision(
@@ -2175,6 +2181,7 @@ pub(crate) async fn load_snapshot(
             listener_security: Some(listener_security),
             candidate_listener_security: None,
             mtproto_port,
+            disable_skip_proxy,
             allow_stale_on_error: true,
             force_provider_refresh: false,
             policy_path_cache_only: true,
@@ -2197,6 +2204,7 @@ struct SnapshotLoadOptions<'a> {
     listener_security: Option<&'a ListenerSecurityConfig>,
     candidate_listener_security: Option<&'a ListenerSecurityConfig>,
     mtproto_port: Option<u16>,
+    disable_skip_proxy: bool,
     allow_stale_on_error: bool,
     force_provider_refresh: bool,
     policy_path_cache_only: bool,
@@ -2245,7 +2253,8 @@ async fn load_snapshot_at_revision(
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;
 
-    let general = GeneralSettings::from_profile(&profile);
+    let mut general = GeneralSettings::from_profile(&profile);
+    general.skip_proxy_enabled = !options.disable_skip_proxy;
     // Keep this gate ahead of gateway activation and the DNS hijack spawn below:
     // an unsafe or invalid public listener must leave network/capture state untouched.
     for listener_security in [

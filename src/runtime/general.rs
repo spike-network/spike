@@ -408,9 +408,12 @@ impl std::fmt::Display for UdpPolicyNotSupportedBehaviour {
 #[derive(Debug, Clone)]
 pub struct GeneralSettings {
     pub loglevel: LogLevel,
-    /// Hosts that bypass rule matching and go DIRECT (Surge system proxy list).
+    /// Whether `skip-proxy` bypasses rule matching and goes DIRECT.
+    /// Disabled only by the explicit runtime CLI override.
+    pub skip_proxy_enabled: bool,
+    /// Hosts that bypass rule matching and go DIRECT.
     pub skip_proxy: Vec<SkipPattern>,
-    /// When true, single-label hostnames (no `.`) go DIRECT.
+    /// Parsed desktop system-proxy setting; it does not affect routing.
     pub exclude_simple_hostnames: bool,
     /// Prefer `http-api` when both are set.
     pub http_api: Option<ControllerAccess>,
@@ -491,6 +494,7 @@ impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
             loglevel: LogLevel::Info,
+            skip_proxy_enabled: true,
             skip_proxy: Vec::new(),
             exclude_simple_hostnames: false,
             http_api: None,
@@ -1291,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn skip_proxy_is_parsed_for_system_integration_only() {
+    fn skip_proxy_patterns_are_parsed_for_direct_bypass() {
         let p = parse_str(
             "[General]\nskip-proxy = 127.0.0.1, 192.168.0.0/16, localhost, *.local, *.cn\n[Rule]\nFINAL,REJECT\n",
             &ParseOptions {
@@ -1301,6 +1305,7 @@ mod tests {
         )
         .unwrap();
         let g = GeneralSettings::from_profile(&p);
+        assert!(g.skip_proxy_enabled);
         assert_eq!(g.skip_proxy.len(), 5);
         assert!(g.skip_proxy[0].matches("127.0.0.1"));
         assert!(g.skip_proxy[1].matches("192.168.1.20"));

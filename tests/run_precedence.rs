@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -140,6 +140,26 @@ fn can_connect(address: (Ipv4Addr, u16)) -> bool {
     TcpStream::connect_timeout(&address.into(), Duration::from_millis(100)).is_ok()
 }
 
+fn connect_status(proxy_port: u16, target_port: u16) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        stream,
+        "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+    )
+    .unwrap();
+    stream.flush().unwrap();
+    let mut response = [0_u8; 128];
+    let read = stream.read(&mut response).unwrap();
+    String::from_utf8_lossy(&response[..read])
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
 #[test]
 fn environment_overrides_profile_listener_values() {
     let root = TestRoot::new();
@@ -184,6 +204,51 @@ fn explicit_cli_overrides_environment_and_profile_values() {
     assert!(
         !can_connect((Ipv4Addr::new(127, 0, 0, 2), environment_port)),
         "environment listener remained active after explicit CLI overrides"
+    );
+}
+
+#[test]
+fn cli_can_disable_skip_proxy_direct_bypass() {
+    let root = TestRoot::new();
+    let ports = reserve_distinct_ports(2);
+    let default_proxy_port = ports[0];
+    let disabled_proxy_port = ports[1];
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let profile = root.0.join("skip-proxy.conf");
+    fs::write(
+        &profile,
+        format!(
+            "[General]\n\
+             loglevel = error\n\
+             http-listen = 127.0.0.1:{default_proxy_port}\n\
+             skip-proxy = 127.0.0.1\n\
+             [Rule]\n\
+             FINAL,REJECT\n"
+        ),
+    )
+    .unwrap();
+
+    let mut default_command = root.command(&profile);
+    let mut default_runtime = RunningSpike::spawn(&mut default_command);
+    default_runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, default_proxy_port));
+    assert_eq!(
+        connect_status(default_proxy_port, target_port),
+        "HTTP/1.1 200 Connection Established"
+    );
+    drop(default_runtime);
+
+    let mut disabled_command = root.command(&profile);
+    disabled_command.args([
+        "--http-port",
+        &disabled_proxy_port.to_string(),
+        "--disable-skip-proxy",
+    ]);
+    let mut disabled_runtime = RunningSpike::spawn(&mut disabled_command);
+    disabled_runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, disabled_proxy_port));
+    assert_eq!(
+        connect_status(disabled_proxy_port, target_port),
+        "HTTP/1.1 403 Forbidden"
     );
 }
 

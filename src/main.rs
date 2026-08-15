@@ -355,6 +355,9 @@ struct RunArgs {
     /// Disable automatic hot-reload of the profile on file changes
     #[arg(long, env = "SPIKE_NO_PROFILE_WATCH")]
     no_profile_watch: bool,
+    /// Ignore `[General] skip-proxy` and evaluate matching traffic through rules
+    #[arg(long)]
+    disable_skip_proxy: bool,
     /// Runtime log encoding
     #[arg(
         long,
@@ -1319,6 +1322,7 @@ fn run() -> Result<ExitCode> {
             api_socket,
             api_socket_mode,
             no_profile_watch,
+            disable_skip_proxy,
             log_format,
             log_level,
             proxy_auth,
@@ -1406,6 +1410,7 @@ fn run() -> Result<ExitCode> {
                 mtproto_port,
                 api_socket,
                 profile_watch: !no_profile_watch,
+                disable_skip_proxy,
                 log_level: log_level.map(Into::into),
                 log_format: log_format.into(),
                 directories,
