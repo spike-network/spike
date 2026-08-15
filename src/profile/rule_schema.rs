@@ -736,13 +736,10 @@ fn validate_parsed_rule(
         .iter()
         .any(|flag| flag.eq_ignore_ascii_case("pre-matching"))
     {
-        if !supports_pre_matching(&rule.rtype) {
+        for unsupported in unsupported_pre_matching_types(rule) {
             diags.push(Diagnostic {
                 severity: sev(schema_as_error),
-                message: format!(
-                    "`pre-matching` is not supported on rule type `{}`",
-                    rule.rtype
-                ),
+                message: format!("`pre-matching` is not supported on rule type `{unsupported}`"),
                 line: Some(line),
                 file: file.clone(),
                 section: Some("Rule".into()),
@@ -840,13 +837,10 @@ pub(crate) fn validate_expanded_pre_matching_rule(
         return Vec::new();
     }
     let mut diagnostics = Vec::new();
-    if !supports_pre_matching(&rule.rtype) {
+    for unsupported in unsupported_pre_matching_types(rule) {
         diagnostics.push(Diagnostic {
             severity: Severity::Error,
-            message: format!(
-                "`pre-matching` set contains unsupported rule type `{}`",
-                rule.rtype
-            ),
+            message: format!("`pre-matching` set contains unsupported rule type `{unsupported}`"),
             line,
             file: file.clone(),
             section: Some("Rule".into()),
@@ -862,6 +856,94 @@ pub(crate) fn validate_expanded_pre_matching_rule(
         });
     }
     diagnostics
+}
+
+fn unsupported_pre_matching_types(rule: &ParsedRule) -> BTreeSet<String> {
+    let mut unsupported = BTreeSet::new();
+    collect_unsupported_pre_matching_types(&rule.rtype, rule.value.as_deref(), 0, &mut unsupported);
+    unsupported
+}
+
+fn collect_unsupported_pre_matching_types(
+    rule_type: &str,
+    value: Option<&str>,
+    depth: usize,
+    unsupported: &mut BTreeSet<String>,
+) {
+    if !supports_pre_matching(rule_type) {
+        unsupported.insert(rule_type.to_ascii_uppercase());
+    }
+    if depth >= 16
+        || !matches!(
+            rule_type.to_ascii_uppercase().as_str(),
+            "AND" | "OR" | "NOT"
+        )
+    {
+        return;
+    }
+    let Some(value) = value else {
+        return;
+    };
+    for child in split_logical_children(value) {
+        let child = strip_logical_outer_parens(child);
+        let Ok(parts) = split_rule_csv(child) else {
+            continue;
+        };
+        let Some(child_type) = parts.first().copied().filter(|part| !part.is_empty()) else {
+            continue;
+        };
+        collect_unsupported_pre_matching_types(
+            child_type,
+            parts.get(1).copied(),
+            depth + 1,
+            unsupported,
+        );
+    }
+}
+
+fn split_logical_children(value: &str) -> Vec<&str> {
+    let value = strip_logical_outer_parens(value);
+    split_rule_csv(value).unwrap_or_default()
+}
+
+fn strip_logical_outer_parens(value: &str) -> &str {
+    let value = value.trim();
+    if !value.starts_with('(') || !value.ends_with(')') {
+        return value;
+    }
+    let mut depth = 0i32;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, byte) in value.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if byte == b'\\' && delimiter == b'"' {
+                escaped = true;
+            } else if byte == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 && index + 1 != value.len() {
+                    return value;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        value[1..value.len() - 1].trim()
+    } else {
+        value
+    }
 }
 
 /// Collect parsed rules from profile (non-include lines only).
@@ -1165,5 +1247,27 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.message.contains("requires a REJECT-family"))
         );
+    }
+
+    #[test]
+    fn pre_matching_rejects_unsupported_nested_logical_types() {
+        let profile = crate::profile::parse_str(
+            "[Rule]\n\
+             AND,((DOMAIN,blocked.example.test),(OR,((DEST-PORT,443),(PROTOCOL,TCP)))),REJECT,pre-matching\n\
+             FINAL,DIRECT\n",
+            &crate::profile::ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let policies = profile.all_policy_names();
+        let (diagnostics, _) = validate_rules(&profile, &policies, true, true, true);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic
+                    .message
+                    .contains("not supported on rule type `PROTOCOL`")
+        }));
     }
 }

@@ -639,10 +639,24 @@ fn has_flag(flags: &[String], name: &str) -> bool {
 }
 
 fn compile_rule(rule: &ParsedRule) -> MatchRule {
+    compile_rule_with_modifiers(rule, InheritedModifiers::default())
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct InheritedModifiers {
+    no_resolve: bool,
+    extended: bool,
+}
+
+fn compile_rule_with_modifiers(rule: &ParsedRule, inherited: InheritedModifiers) -> MatchRule {
     let policy = rule.policy.clone().unwrap_or_else(|| "DIRECT".into());
     let value = rule.value.as_deref().unwrap_or("").trim();
-    let no_resolve = has_flag(&rule.flags, "no-resolve");
-    let extended = has_flag(&rule.flags, "extended-matching");
+    let no_resolve = inherited.no_resolve || has_flag(&rule.flags, "no-resolve");
+    let extended = inherited.extended || has_flag(&rule.flags, "extended-matching");
+    let child_modifiers = InheritedModifiers {
+        no_resolve,
+        extended,
+    };
     let rtype = rule.rtype.to_ascii_uppercase();
 
     match rtype.as_str() {
@@ -778,15 +792,15 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
             requires_resolve: has_flag(&rule.flags, "requires-resolve"),
         },
         "AND" => MatchRule::And {
-            children: parse_logical_list(value),
+            children: parse_logical_list(value, child_modifiers),
             policy,
         },
         "OR" => MatchRule::Or {
-            children: parse_logical_list(value),
+            children: parse_logical_list(value, child_modifiers),
             policy,
         },
         "NOT" => {
-            let children = parse_logical_list(value);
+            let children = parse_logical_list(value, child_modifiers);
             let child = children.into_iter().next().unwrap_or(MatchCond::Never);
             MatchRule::Not {
                 child: Box::new(child),
@@ -802,7 +816,7 @@ fn compile_rule(rule: &ParsedRule) -> MatchRule {
 }
 
 /// Parse `((TYPE,val),(TYPE,val),…)` or `(TYPE,val)` into conditions.
-fn parse_logical_list(value: &str) -> Vec<MatchCond> {
+fn parse_logical_list(value: &str, inherited: InheritedModifiers) -> Vec<MatchCond> {
     let s = value.trim();
     // Strip one layer of surrounding parentheses
     let s = strip_outer_parens(s);
@@ -819,7 +833,7 @@ fn parse_logical_list(value: &str) -> Vec<MatchCond> {
     };
     items
         .into_iter()
-        .map(|item| compile_cond_from_text(&item))
+        .map(|item| compile_cond_from_text(&item, inherited))
         .collect()
 }
 
@@ -879,7 +893,7 @@ fn split_paren_groups(s: &str) -> Vec<String> {
     out
 }
 
-fn compile_cond_from_text(text: &str) -> MatchCond {
+fn compile_cond_from_text(text: &str, inherited: InheritedModifiers) -> MatchCond {
     let t = strip_outer_parens(text.trim());
     // Logical nested: AND,((...)) without policy
     let Ok(parts) = split_rule_csv(t) else {
@@ -903,10 +917,13 @@ fn compile_cond_from_text(text: &str) -> MatchCond {
         Err(_) => return MatchCond::Never,
     };
     // For nested AND/OR/NOT the value still holds the expression
-    match compile_rule(&ParsedRule {
-        policy: None,
-        ..parsed
-    }) {
+    match compile_rule_with_modifiers(
+        &ParsedRule {
+            policy: None,
+            ..parsed
+        },
+        inherited,
+    ) {
         MatchRule::Domain { host, extended, .. } => MatchCond::Domain { host, extended },
         MatchRule::DomainSuffix {
             suffix, extended, ..
@@ -2832,6 +2849,39 @@ mod tests {
         .await;
         assert_eq!(unresolved_or_ip.policy, "MATCH");
         assert_eq!(unresolved_or_ip.resolved_ip.as_deref(), Some("203.0.113.9"));
+    }
+
+    #[tokio::test]
+    async fn ruleset_no_resolve_reaches_nested_logical_ip_conditions() {
+        let mut config = crate::runtime::dns::DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "target.example.test".into(),
+            vec!["203.0.113.9".parse().unwrap()],
+        );
+        let dns = DnsResolver::new(config);
+        let detail = router(
+            "[Ruleset Nested]\n\
+             OR,((DOMAIN,other.example.test),(IP-CIDR,203.0.113.0/24))\n\
+             [Rule]\n\
+             RULE-SET,Nested,MATCH,no-resolve\n\
+             FINAL,DIRECT\n",
+        )
+        .match_meta_async(
+            RequestMeta {
+                host: "target.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+
+        assert_eq!(detail.policy, "DIRECT");
+        assert!(detail.resolved_addresses.is_unresolved());
     }
 
     #[test]

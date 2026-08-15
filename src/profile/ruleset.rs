@@ -1043,7 +1043,12 @@ mod tests {
     fn pre_matching_ruleset_rejects_unsupported_child_types() {
         let dir = tempfile_dir();
         let set_path = dir.join("invalid-pre-match.list");
-        fs::write(&set_path, "DOMAIN,blocked.example.test\nPROTOCOL,TCP\n").unwrap();
+        fs::write(
+            &set_path,
+            "DOMAIN,blocked.example.test\n\
+             AND,((DEST-PORT,443),(PROTOCOL,TCP))\n",
+        )
+        .unwrap();
         let profile = crate::profile::parse_str(
             "[Rule]\nRULE-SET,invalid-pre-match.list,REJECT,pre-matching\nFINAL,DIRECT\n",
             &ParseOptions {
