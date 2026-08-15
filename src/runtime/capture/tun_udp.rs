@@ -246,7 +246,7 @@ async fn run_manager(
                             &resolver,
                             &datagram.payload,
                             sink.max_udp_payload(),
-                            datagram.flow.source.ip(),
+                            datagram.flow.source,
                         ).await {
                             Ok(Some(response)) => {
                                 if let Err(error) = sink.send_udp_reply(datagram.flow, &response).await {

@@ -1600,9 +1600,7 @@ where
     );
     let result = connection
         .run(crate::runtime::dns::serve_hijack_tcp_stream_for_client(
-            client,
-            &dns,
-            source.ip(),
+            client, &dns, source,
         ))
         .await;
     let killed = connection.kill_requested();

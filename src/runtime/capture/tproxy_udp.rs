@@ -298,7 +298,7 @@ async fn run_manager(
                             &resolver,
                             &datagram.payload,
                             u16::MAX as usize,
-                            datagram.source.ip(),
+                            datagram.source,
                         ).await {
                             Ok(Some(response)) => {
                                 if let Err(error) = send_tproxy_udp_reply(

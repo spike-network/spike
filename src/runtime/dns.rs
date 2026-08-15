@@ -1651,12 +1651,14 @@ impl DnsResolver {
         }
     }
 
-    fn pre_matching_policy(&self, host: &str) -> Option<String> {
+    fn pre_matching_policy(&self, host: &str, client: Option<SocketAddr>) -> Option<String> {
         let outbound = self.outbound.as_ref()?;
         let detail = outbound.router.match_pre_matching(
             &RequestMeta {
                 host: host.to_string(),
                 protocol: Some("DNS".into()),
+                src_ip: client.map(|address| address.ip()),
+                src_port: client.map(|address| address.port()),
                 ..Default::default()
             },
             Some(&outbound.geoip),
@@ -4658,7 +4660,7 @@ async fn run_hijack_udp(
                             &resolver,
                             &req,
                             MAX_UDP_DNS_PAYLOAD,
-                            peer.ip(),
+                            peer,
                         )
                         .await
                         {
@@ -4709,7 +4711,7 @@ async fn run_hijack_tcp(
                     async move {
                         let _permit = permit;
                         if let Err(error) =
-                            serve_hijack_tcp_stream_for_client(stream, &resolver, peer.ip()).await
+                            serve_hijack_tcp_stream_for_client(stream, &resolver, peer).await
                         {
                             debug!(%error, "hijack DNS TCP connection failed");
                         }
@@ -4741,22 +4743,22 @@ where
 pub(crate) async fn serve_hijack_tcp_stream_for_client<S>(
     mut stream: S,
     resolver: &DnsResolver,
-    client_ip: IpAddr,
+    client: SocketAddr,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let family = match client_ip {
+    let family = match client.ip() {
         IpAddr::V4(_) => FakeIpFamily::Ipv4,
         IpAddr::V6(_) => FakeIpFamily::Ipv6,
     };
-    serve_hijack_tcp_stream_inner(&mut stream, resolver, Some(family)).await
+    serve_hijack_tcp_stream_inner(&mut stream, resolver, Some((family, client))).await
 }
 
 async fn serve_hijack_tcp_stream_inner<S>(
     stream: &mut S,
     resolver: &DnsResolver,
-    client_family: Option<FakeIpFamily>,
+    client: Option<(FakeIpFamily, SocketAddr)>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -4766,7 +4768,13 @@ where
             stream.shutdown().await?;
             return Ok(());
         };
-        let Some(response) = answer_query_for_family(resolver, &request, client_family).await?
+        let Some(response) = answer_query_for_client(
+            resolver,
+            &request,
+            client.map(|(family, _)| family),
+            client.map(|(_, address)| address),
+        )
+        .await?
         else {
             continue;
         };
@@ -4820,22 +4828,29 @@ pub(crate) async fn answer_udp_query_for_client(
     resolver: &DnsResolver,
     request: &[u8],
     transport_limit: usize,
-    client_ip: IpAddr,
+    client: SocketAddr,
 ) -> Result<Option<Vec<u8>>> {
-    let family = match client_ip {
+    let family = match client.ip() {
         IpAddr::V4(_) => FakeIpFamily::Ipv4,
         IpAddr::V6(_) => FakeIpFamily::Ipv6,
     };
-    answer_udp_query_inner(resolver, request, transport_limit, Some(family)).await
+    answer_udp_query_inner(resolver, request, transport_limit, Some((family, client))).await
 }
 
 async fn answer_udp_query_inner(
     resolver: &DnsResolver,
     request: &[u8],
     transport_limit: usize,
-    client_family: Option<FakeIpFamily>,
+    client: Option<(FakeIpFamily, SocketAddr)>,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(response) = answer_query_for_family(resolver, request, client_family).await? else {
+    let Some(response) = answer_query_for_client(
+        resolver,
+        request,
+        client.map(|(family, _)| family),
+        client.map(|(_, address)| address),
+    )
+    .await?
+    else {
         return Ok(None);
     };
     let limit = dns_udp_payload_limit(request)?.min(transport_limit);
@@ -4850,10 +4865,20 @@ async fn answer_query(resolver: &DnsResolver, req: &[u8]) -> Result<Option<Vec<u
     answer_query_for_family(resolver, req, None).await
 }
 
+#[cfg(test)]
 async fn answer_query_for_family(
     resolver: &DnsResolver,
     req: &[u8],
     client_family: Option<FakeIpFamily>,
+) -> Result<Option<Vec<u8>>> {
+    answer_query_for_client(resolver, req, client_family, None).await
+}
+
+async fn answer_query_for_client(
+    resolver: &DnsResolver,
+    req: &[u8],
+    client_family: Option<FakeIpFamily>,
+    client: Option<SocketAddr>,
 ) -> Result<Option<Vec<u8>>> {
     if req.len() < 12 {
         bail!("short query");
@@ -4871,7 +4896,7 @@ async fn answer_query_for_family(
     if question.qclass != 1 {
         bail!("unsupported DNS question class {}", question.qclass);
     }
-    if let Some(policy_name) = resolver.pre_matching_policy(&question.name) {
+    if let Some(policy_name) = resolver.pre_matching_policy(&question.name, client) {
         let policy = crate::runtime::reject::RejectPolicy::from_name(&policy_name)
             .expect("validated pre-matching policy must belong to the REJECT family");
         match resolver.cfg.reject_tracker.decide(policy, &question.name) {
@@ -9209,6 +9234,59 @@ mod tests {
 
         let sink_txt = build_query("sink.example.test", 16).unwrap();
         let response = answer_query(&resolver, &sink_txt).await.unwrap().unwrap();
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+    }
+
+    #[tokio::test]
+    async fn dns_pre_matching_receives_client_address_metadata() {
+        let rules = "[Rule]\n\
+                     AND,((DOMAIN,source.example.test),(SRC-IP,192.0.2.0/24)),REJECT,pre-matching\n\
+                     AND,((DOMAIN,port.example.test),(SRC-PORT,53000)),REJECT,pre-matching\n\
+                     FINAL,DIRECT\n";
+        let resolver = outbound_resolver(
+            DnsConfig {
+                read_etc_hosts: false,
+                fake_ip_enabled: true,
+                ..Default::default()
+            },
+            rules,
+            None,
+        )
+        .await;
+
+        let source_query = build_query("source.example.test", 1).unwrap();
+        let response = answer_udp_query_for_client(
+            &resolver,
+            &source_query,
+            MAX_UDP_DNS_PAYLOAD,
+            "192.0.2.55:5353".parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+
+        let allowed = answer_udp_query_for_client(
+            &resolver,
+            &source_query,
+            MAX_UDP_DNS_PAYLOAD,
+            "198.51.100.55:5353".parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(u16::from_be_bytes([allowed[6], allowed[7]]), 1);
+
+        let port_query = build_query("port.example.test", 1).unwrap();
+        let response = answer_udp_query_for_client(
+            &resolver,
+            &port_query,
+            MAX_UDP_DNS_PAYLOAD,
+            "198.51.100.55:53000".parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
     }
 
