@@ -21,9 +21,10 @@ use crate::runtime::{
 };
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -1719,6 +1720,84 @@ fn warn_signal(e: std::io::Error) {
     tracing::debug!(error = %e, "SIGHUP not available");
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProfileWatchPaths {
+    entry: PathBuf,
+    target: PathBuf,
+    directories: BTreeSet<PathBuf>,
+}
+
+impl ProfileWatchPaths {
+    fn resolve(path: &Path) -> Result<Self> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .context("read current directory for profile watcher")?
+                .join(path)
+        };
+        let file_name = absolute
+            .file_name()
+            .context("profile watcher path has no file name")?;
+        let entry_parent = absolute
+            .parent()
+            .context("profile watcher path has no parent")?
+            .canonicalize()
+            .with_context(|| format!("resolve profile directory for {}", absolute.display()))?;
+        let entry = entry_parent.join(file_name);
+        let target = entry
+            .canonicalize()
+            .with_context(|| format!("resolve profile watch target for {}", entry.display()))?;
+        let target_parent = target
+            .parent()
+            .context("profile watch target has no parent")?
+            .to_path_buf();
+        let directories = [entry_parent, target_parent].into_iter().collect();
+        Ok(Self {
+            entry,
+            target,
+            directories,
+        })
+    }
+
+    fn is_relevant_path(&self, path: &Path) -> bool {
+        path == self.entry
+            || path == self.target
+            || (path.parent() == self.entry.parent()
+                && path.extension().is_some_and(|extension| {
+                    matches!(extension.to_str(), Some("conf" | "list" | "txt"))
+                }))
+    }
+}
+
+fn update_profile_watch_paths(
+    watcher: &mut notify::RecommendedWatcher,
+    current: &mut ProfileWatchPaths,
+) -> Result<bool> {
+    use notify::{RecursiveMode, Watcher};
+
+    let next = ProfileWatchPaths::resolve(&current.entry)?;
+    if *current == next {
+        return Ok(false);
+    }
+    for directory in next.directories.difference(&current.directories) {
+        watcher
+            .watch(directory, RecursiveMode::NonRecursive)
+            .with_context(|| format!("watch profile target directory {}", directory.display()))?;
+    }
+    for directory in current.directories.difference(&next.directories) {
+        if let Err(error) = watcher.unwatch(directory) {
+            tracing::debug!(
+                path = %directory.display(),
+                %error,
+                "could not remove stale profile target watch"
+            );
+        }
+    }
+    *current = next;
+    Ok(true)
+}
+
 async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
     use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1730,9 +1809,17 @@ async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
         },
         notify::Config::default(),
     )?;
-    let watch_path = path.parent().unwrap_or(path.as_path());
-    watcher.watch(watch_path, RecursiveMode::NonRecursive)?;
-    info!(path = %path.display(), "watching profile for changes");
+    let mut watch_paths = ProfileWatchPaths::resolve(&path)?;
+    for directory in &watch_paths.directories {
+        watcher
+            .watch(directory, RecursiveMode::NonRecursive)
+            .with_context(|| format!("watch profile directory {}", directory.display()))?;
+    }
+    info!(
+        path = %watch_paths.entry.display(),
+        target = %watch_paths.target.display(),
+        "watching profile for changes"
+    );
 
     let mut last = std::time::Instant::now() - Duration::from_secs(10);
     while let Some(ev) = rx.recv().await {
@@ -1742,12 +1829,10 @@ async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
         ) {
             continue;
         }
-        let relevant = ev.paths.iter().any(|p| {
-            p == &path
-                || p.extension()
-                    .map(|e| e == "conf" || e == "list" || e == "txt")
-                    .unwrap_or(false)
-        });
+        let relevant = ev
+            .paths
+            .iter()
+            .any(|path| watch_paths.is_relevant_path(path));
         if !relevant {
             continue;
         }
@@ -1758,6 +1843,22 @@ async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
         last = std::time::Instant::now();
         // small delay so write finishes
         tokio::time::sleep(Duration::from_millis(200)).await;
+        match update_profile_watch_paths(&mut watcher, &mut watch_paths) {
+            Ok(true) => info!(
+                path = %watch_paths.entry.display(),
+                target = %watch_paths.target.display(),
+                "profile symlink target changed"
+            ),
+            Ok(false) => {}
+            Err(error) => {
+                // Atomic link replacement can briefly leave the entry absent.
+                // Let the following create/rename event bypass the debounce so
+                // the new target gets registered instead of retaining a stale
+                // watch indefinitely.
+                last = std::time::Instant::now() - Duration::from_secs(10);
+                tracing::warn!(%error, "could not refresh profile symlink target watch");
+            }
+        }
         info!("profile change detected — reloading");
         if let Err(e) = plane.reload().await {
             error!(error = %e, "auto-reload failed");
@@ -1776,6 +1877,107 @@ mod tests {
     impl Drop for DropFlag {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(unix)]
+    struct WatchTestDirectory(PathBuf);
+
+    #[cfg(unix)]
+    impl WatchTestDirectory {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "spike-profile-watch-{}-{nonce}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for WatchTestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_watcher_follows_symlink_target_and_retargets() {
+        use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+        use std::os::unix::fs::symlink;
+
+        let root = WatchTestDirectory::new();
+        let entry_directory = root.0.join("entry");
+        let first_directory = root.0.join("first");
+        let second_directory = root.0.join("second");
+        for directory in [&entry_directory, &first_directory, &second_directory] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let first_target = first_directory.join("profile.data");
+        let second_target = second_directory.join("profile.data");
+        std::fs::write(&first_target, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        std::fs::write(&second_target, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let entry = entry_directory.join("active.conf");
+        symlink(&first_target, &entry).unwrap();
+
+        let mut paths = ProfileWatchPaths::resolve(&entry).unwrap();
+        assert_eq!(paths.entry, entry);
+        assert_eq!(paths.target, first_target);
+        assert!(paths.directories.contains(&entry_directory));
+        assert!(paths.directories.contains(&first_directory));
+        assert!(paths.is_relevant_path(&first_target));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut watcher = RecommendedWatcher::new(
+            move |event| {
+                let _ = sender.send(event);
+            },
+            notify::Config::default(),
+        )
+        .unwrap();
+        for directory in &paths.directories {
+            watcher
+                .watch(directory, RecursiveMode::NonRecursive)
+                .unwrap();
+        }
+
+        std::fs::write(&first_target, "[Rule]\nFINAL,REJECT\n").unwrap();
+        wait_for_watch_event(&receiver, &first_target);
+
+        std::fs::remove_file(&entry).unwrap();
+        symlink(&second_target, &entry).unwrap();
+        assert!(update_profile_watch_paths(&mut watcher, &mut paths).unwrap());
+        assert_eq!(paths.target, second_target);
+        assert!(paths.directories.contains(&entry_directory));
+        assert!(paths.directories.contains(&second_directory));
+        assert!(!paths.directories.contains(&first_directory));
+        while receiver.try_recv().is_ok() {}
+
+        std::fs::write(&second_target, "[Rule]\nFINAL,REJECT-DROP\n").unwrap();
+        wait_for_watch_event(&receiver, &second_target);
+    }
+
+    #[cfg(unix)]
+    fn wait_for_watch_event(
+        receiver: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+        expected_path: &Path,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = receiver
+                .recv_timeout(remaining)
+                .expect("profile watcher did not report the target change")
+                .expect("profile watcher reported an error");
+            if event.paths.iter().any(|path| path == expected_path) {
+                return;
+            }
         }
     }
 
