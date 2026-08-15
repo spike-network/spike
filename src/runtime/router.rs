@@ -2159,16 +2159,23 @@ impl Router {
         if meta.ip.is_none() {
             meta.ip = host_cmp.parse().ok();
         }
-        let mut resolved_addresses = meta.ip.map_or_else(
-            || ResolvedAddresses::Unresolved,
-            |ip| ResolvedAddresses::resolved([ip]),
-        );
+        let mut resolved_addresses = if meta.dns_failed {
+            ResolvedAddresses::resolved([])
+        } else {
+            meta.ip.map_or_else(
+                || ResolvedAddresses::Unresolved,
+                |ip| ResolvedAddresses::resolved([ip]),
+            )
+        };
         if let Some(detail) = self.outbound_override(meta.ip, resolved_addresses.clone()) {
             return detail;
         }
         if let Some(detail) = self.dynamic_override(&host_cmp, meta.ip, resolved_addresses.clone())
         {
             return detail;
+        }
+        if meta.dns_failed {
+            return self.dns_failure_detail(meta, geoip, &host_cmp, resolved_addresses);
         }
 
         // Exact domain and CIDR misses are ruled out by indexes. Merge their
@@ -2207,11 +2214,15 @@ impl Router {
                     drop(ctx);
                     if let Some(dns) = dns {
                         let addresses = dns.resolve(&host_cmp).await;
-                        meta.ip = addresses.first().copied();
-                        if addresses.is_empty() {
-                            meta.dns_failed = true;
+                        if let Some(detail) = self.apply_dns_result(
+                            meta,
+                            geoip,
+                            &host_cmp,
+                            addresses,
+                            &mut resolved_addresses,
+                        ) {
+                            return detail;
                         }
-                        resolved_addresses = ResolvedAddresses::resolved(addresses);
                     }
                     ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
                     if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses)
@@ -2253,11 +2264,15 @@ impl Router {
                 drop(ctx);
                 if let Some(dns) = dns {
                     let addresses = dns.resolve(&host_cmp).await;
-                    meta.ip = addresses.first().copied();
-                    if addresses.is_empty() {
-                        meta.dns_failed = true;
+                    if let Some(detail) = self.apply_dns_result(
+                        meta,
+                        geoip,
+                        &host_cmp,
+                        addresses,
+                        &mut resolved_addresses,
+                    ) {
+                        return detail;
                     }
-                    resolved_addresses = ResolvedAddresses::resolved(addresses);
                 }
                 ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
                 continue;
@@ -2290,11 +2305,15 @@ impl Router {
                     drop(ctx);
                     if let Some(dns) = dns {
                         let addresses = dns.resolve(&host_cmp).await;
-                        meta.ip = addresses.first().copied();
-                        if addresses.is_empty() {
-                            meta.dns_failed = true;
+                        if let Some(detail) = self.apply_dns_result(
+                            meta,
+                            geoip,
+                            &host_cmp,
+                            addresses,
+                            &mut resolved_addresses,
+                        ) {
+                            return detail;
                         }
-                        resolved_addresses = ResolvedAddresses::resolved(addresses);
                     }
                     ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
                 }
@@ -2320,6 +2339,46 @@ impl Router {
             detail,
             resolved_addresses,
         )
+    }
+
+    fn apply_dns_result(
+        &self,
+        meta: &mut RequestMeta,
+        geoip: Option<&GeoDb>,
+        host: &str,
+        addresses: Vec<IpAddr>,
+        resolved_addresses: &mut ResolvedAddresses,
+    ) -> Option<MatchDetail> {
+        meta.ip = addresses.first().copied();
+        meta.dns_failed = addresses.is_empty();
+        *resolved_addresses = ResolvedAddresses::resolved(addresses);
+        meta.dns_failed
+            .then(|| self.dns_failure_detail(meta, geoip, host, resolved_addresses.clone()))
+    }
+
+    fn dns_failure_detail(
+        &self,
+        meta: &RequestMeta,
+        geoip: Option<&GeoDb>,
+        host: &str,
+        resolved_addresses: ResolvedAddresses,
+    ) -> MatchDetail {
+        let ctx = MatchCtx::new(meta, geoip, &self.scripts, None, host);
+        self.rules
+            .iter()
+            .enumerate()
+            .find_map(|(idx, compiled)| {
+                matches!(
+                    compiled.matcher,
+                    MatchRule::Final {
+                        accepts_dns_failure: true,
+                        ..
+                    }
+                )
+                .then(|| Self::eval_rule(&ctx, idx, compiled, &resolved_addresses))
+                .flatten()
+            })
+            .unwrap_or_else(|| Self::default_detail(None, resolved_addresses))
     }
 
     /// Full match with pre-built meta (preferred by inbound).
@@ -2363,6 +2422,9 @@ impl Router {
         if let Some(detail) = self.dynamic_override(&host_cmp, ip, resolved_addresses.clone()) {
             return detail;
         }
+        if meta.dns_failed {
+            return self.dns_failure_detail(meta, geoip, &host_cmp, resolved_addresses);
+        }
         let indexed_hit = self.indexed_hit(&host_cmp, ip, 0);
         let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host_cmp);
         let detail = self
@@ -2374,15 +2436,22 @@ impl Router {
     fn match_detail(&self, meta: &RequestMeta, geoip: Option<&GeoDb>) -> MatchDetail {
         let host_cmp = normalize_host(&meta.host);
         let ip = meta.ip.or_else(|| host_cmp.parse().ok());
-        let resolved_addresses = ip.map_or_else(
-            || ResolvedAddresses::Unresolved,
-            |ip| ResolvedAddresses::resolved([ip]),
-        );
+        let resolved_addresses = if meta.dns_failed {
+            ResolvedAddresses::resolved([])
+        } else {
+            ip.map_or_else(
+                || ResolvedAddresses::Unresolved,
+                |ip| ResolvedAddresses::resolved([ip]),
+            )
+        };
         if let Some(detail) = self.outbound_override(ip, resolved_addresses.clone()) {
             return detail;
         }
         if let Some(detail) = self.dynamic_override(&host_cmp, ip, resolved_addresses.clone()) {
             return detail;
+        }
+        if meta.dns_failed {
+            return self.dns_failure_detail(meta, geoip, &host_cmp, resolved_addresses);
         }
         let indexed_hit = self.indexed_hit(&host_cmp, ip, 0);
         let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host_cmp);
@@ -3670,6 +3739,36 @@ FINAL,DIRECT
             .await;
 
         assert_eq!(detail.policy, "PROXY");
+        assert_eq!(detail.resolved_addresses.addresses(), Some([].as_slice()));
+    }
+
+    #[tokio::test]
+    async fn failed_resolution_stops_before_later_non_final_rules() {
+        let dns = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            encrypted_configured: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let detail = router(
+            "[Rule]\n\
+             IP-CIDR,203.0.113.0/24,IP\n\
+             DOMAIN,must-not-leak.invalid,LATE-DOMAIN\n\
+             DEST-PORT,443,LATE-PORT\n\
+             FINAL,LATE-FINAL\n",
+        )
+        .match_meta_async(
+            RequestMeta {
+                host: "must-not-leak.invalid".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+
+        assert_eq!(detail.policy, "DIRECT");
+        assert_eq!(detail.rule_type, "DEFAULT");
         assert_eq!(detail.resolved_addresses.addresses(), Some([].as_slice()));
     }
 
