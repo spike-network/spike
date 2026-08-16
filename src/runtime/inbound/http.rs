@@ -289,16 +289,16 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             return Ok(());
         }
 
-        if headers.upgrade_requested {
-            write_empty_response(&mut client, 501, "Not Implemented").await?;
-            return Ok(());
-        }
         if version == "HTTP/1.0" && headers.body == RequestBodyKind::Chunked {
             write_empty_response(&mut client, 400, "Bad Request").await?;
             return Ok(());
         }
+        if headers.upgrade_requested && version != "HTTP/1.1" {
+            write_empty_response(&mut client, 400, "Bad Request").await?;
+            return Ok(());
+        }
 
-        let (host, port, path) = match parse_absolute_url(&target) {
+        let (host, port, path) = match parse_absolute_url(&target, headers.upgrade_requested) {
             Ok(parts) => parts,
             Err(e) => {
                 warn!(%peer, error = %e, "invalid absolute HTTP target");
@@ -358,7 +358,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 let resolved = outbound_route_snapshot(&dial.stream);
                 log_outbound_connected(&conn_log, cid, resolved).await;
                 info!(%peer, %method, %host, port, id = cid, "HTTP request");
-                let mut remote = ActivityStream::remote(dial.stream, ctx.activity.clone());
+                let mut remote = BufferedStream::new(
+                    ActivityStream::remote(dial.stream, ctx.activity.clone()),
+                    &[],
+                );
                 let out = match dial.forward {
                     Some(forward) => {
                         let proxy_target = forward
@@ -380,7 +383,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                         build_origin_request_head(&method, &path, &version, &host, port, &headers)
                     }
                 };
-                let result: Result<bool> = connection
+                let response: Result<HttpResponseOutcome> = connection
                     .run(async {
                         remote.write_all(out.as_bytes()).await?;
                         if headers.expect_continue && headers.body.has_body() {
@@ -397,30 +400,42 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                                 ctx.activity.add_upload_bytes(client.take_buffered_reads());
                             }
                         }
-                        let keep_alive = forward_http_response(
-                            &mut remote,
-                            &mut client,
-                            &method,
-                            &version,
-                            &headers,
-                        )
-                        .await;
-                        let _ = remote.shutdown().await;
-                        keep_alive
+                        forward_http_response(&mut remote, &mut client, &method, &version, &headers)
+                            .await
                     })
                     .await;
-                let killed = connection.kill_requested();
-                conn_log
-                    .finish(
-                        cid,
-                        result.is_ok(),
-                        result.as_ref().err().map(|error| error.to_string()),
-                    )
-                    .await;
-                if killed {
-                    return Ok(());
+                match response {
+                    Ok(HttpResponseOutcome::Upgrade) => {
+                        ctx.activity.add_upload_bytes(client.buffered.len());
+                        let result = connection.run(relay(client, remote)).await;
+                        let killed = connection.kill_requested();
+                        conn_log
+                            .finish(
+                                cid,
+                                result.is_ok(),
+                                result.as_ref().err().map(|error| error.to_string()),
+                            )
+                            .await;
+                        if !killed {
+                            result?;
+                        }
+                        return Ok(());
+                    }
+                    Ok(HttpResponseOutcome::Complete { keep_alive }) => {
+                        let _ = remote.shutdown().await;
+                        conn_log.finish(cid, true, None).await;
+                        keep_alive
+                    }
+                    Err(error) => {
+                        let _ = remote.shutdown().await;
+                        let killed = connection.kill_requested();
+                        conn_log.finish(cid, false, Some(error.to_string())).await;
+                        if killed {
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
                 }
-                result?
             }
             Err(error) if connection.kill_requested() => {
                 record_data_plane_fallback_chain(&policy_name);
@@ -481,6 +496,7 @@ struct ParsedRequestHeaders {
     body: RequestBodyKind,
     expect_continue: bool,
     upgrade_requested: bool,
+    upgrade_protocols: Vec<String>,
     connection_tokens: HashSet<String>,
 }
 
@@ -498,7 +514,14 @@ struct ParsedResponseHead {
     status: u16,
     fields: Vec<HeaderField>,
     body: ResponseBodyKind,
+    upgrade_protocols: Vec<String>,
     connection_tokens: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpResponseOutcome {
+    Complete { keep_alive: bool },
+    Upgrade,
 }
 
 impl ParsedRequestHeaders {
@@ -611,13 +634,65 @@ fn parse_response_head(bytes: &[u8], request_method: &str) -> Result<ParsedRespo
     } else {
         ResponseBodyKind::UntilEof
     };
+    let upgrade_protocols = if status == 101 {
+        parse_upgrade_protocols(&fields)?
+    } else {
+        Vec::new()
+    };
     Ok(ParsedResponseHead {
         status_line: status_line.to_string(),
         status,
         fields,
         body,
+        upgrade_protocols,
         connection_tokens,
     })
+}
+
+fn parse_upgrade_protocols(fields: &[HeaderField]) -> Result<Vec<String>> {
+    let mut protocols = Vec::new();
+    for field in fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("upgrade"))
+    {
+        for value in field.value.split(',') {
+            let value = value.trim();
+            let valid = value.split_once('/').map_or_else(
+                || is_http_token(value),
+                |(name, version)| {
+                    is_http_token(name) && is_http_token(version) && !version.contains('/')
+                },
+            );
+            if !valid {
+                bail!("invalid Upgrade protocol");
+            }
+            protocols.push(value.to_string());
+        }
+    }
+    Ok(protocols)
+}
+
+fn validate_upgrade_response(
+    response: &ParsedResponseHead,
+    request: &ParsedRequestHeaders,
+) -> Result<()> {
+    if !request.upgrade_requested {
+        bail!("unexpected HTTP 101 response");
+    }
+    if !response.connection_tokens.contains("upgrade") {
+        bail!("HTTP 101 response is missing `Connection: Upgrade`");
+    }
+    let [selected] = response.upgrade_protocols.as_slice() else {
+        bail!("HTTP 101 response must select exactly one Upgrade protocol");
+    };
+    if !request
+        .upgrade_protocols
+        .iter()
+        .any(|offered| offered.eq_ignore_ascii_case(selected))
+    {
+        bail!("HTTP 101 response selected an unoffered Upgrade protocol");
+    }
+    Ok(())
 }
 
 fn build_downstream_response_head(
@@ -648,18 +723,48 @@ fn build_downstream_response_head(
     head
 }
 
+fn build_downstream_upgrade_head(response: &ParsedResponseHead) -> String {
+    let mut head = format!("{}\r\n", response.status_line);
+    for field in &response.fields {
+        let name = field.name.to_ascii_lowercase();
+        if name == "upgrade" {
+            head.push_str(&field.name);
+            head.push_str(": ");
+            head.push_str(&field.value);
+            head.push_str("\r\n");
+            continue;
+        }
+        if matches!(
+            name.as_str(),
+            "connection"
+                | "proxy-connection"
+                | "keep-alive"
+                | "content-length"
+                | "transfer-encoding"
+        ) || response.connection_tokens.contains(&name)
+        {
+            continue;
+        }
+        head.push_str(&field.name);
+        head.push_str(": ");
+        head.push_str(&field.value);
+        head.push_str("\r\n");
+    }
+    head.push_str("Connection: Upgrade\r\n\r\n");
+    head
+}
+
 async fn forward_http_response<R, S>(
-    remote: &mut R,
+    remote: &mut BufferedStream<R>,
     client: &mut BufferedStream<S>,
     request_method: &str,
     request_version: &str,
     request_headers: &ParsedRequestHeaders,
-) -> Result<bool>
+) -> Result<HttpResponseOutcome>
 where
     R: AsyncRead + Unpin,
     S: AsyncWrite + Unpin,
 {
-    let mut remote = BufferedStream::new(remote, &[]);
     let mut informational = 0usize;
     loop {
         let response_bytes = remote
@@ -678,27 +783,34 @@ where
             continue;
         }
 
+        if response.status == 101 {
+            validate_upgrade_response(&response, request_headers)?;
+            client
+                .write_all(build_downstream_upgrade_head(&response).as_bytes())
+                .await?;
+            return Ok(HttpResponseOutcome::Upgrade);
+        }
+
         let self_delimited = response.body != ResponseBodyKind::UntilEof;
-        let keep_alive = request_allows_persistence(request_version, request_headers)
-            && self_delimited
-            && response.status != 101;
+        let keep_alive =
+            request_allows_persistence(request_version, request_headers) && self_delimited;
         client
             .write_all(build_downstream_response_head(&response, Some(keep_alive)).as_bytes())
             .await?;
         match response.body {
             ResponseBodyKind::None => {}
             ResponseBodyKind::ContentLength(length) => {
-                let copied = tokio::io::copy(&mut (&mut remote).take(length), client).await?;
+                let copied = tokio::io::copy(&mut (&mut *remote).take(length), client).await?;
                 if copied != length {
                     bail!("remote closed before response Content-Length body completed");
                 }
             }
-            ResponseBodyKind::Chunked => forward_chunked_body(&mut remote, client).await?,
+            ResponseBodyKind::Chunked => forward_chunked_body(remote, client).await?,
             ResponseBodyKind::UntilEof => {
-                tokio::io::copy(&mut remote, client).await?;
+                tokio::io::copy(remote, client).await?;
             }
         }
-        return Ok(keep_alive);
+        return Ok(HttpResponseOutcome::Complete { keep_alive });
     }
 }
 
@@ -807,16 +919,19 @@ fn parse_request_headers(lines: &[&str]) -> Result<ParsedRequestHeaders> {
         bail!("unsupported Expect header");
     }
     let expect_continue = !expect_values.is_empty();
-    let upgrade_requested = connection_tokens.contains("upgrade")
-        || fields
-            .iter()
-            .any(|field| field.name.eq_ignore_ascii_case("upgrade"));
+    let upgrade_protocols = parse_upgrade_protocols(&fields)?;
+    let connection_upgrade = connection_tokens.contains("upgrade");
+    if connection_upgrade != !upgrade_protocols.is_empty() {
+        bail!("Upgrade requires both the Upgrade header and `Connection: Upgrade`");
+    }
+    let upgrade_requested = connection_upgrade;
 
     Ok(ParsedRequestHeaders {
         fields,
         body,
         expect_continue,
         upgrade_requested,
+        upgrade_protocols,
         connection_tokens,
     })
 }
@@ -908,8 +1023,27 @@ fn build_origin_request_head(
         }
         RequestBodyKind::Chunked => out.push_str("Transfer-Encoding: chunked\r\n"),
     }
-    out.push_str("Connection: close\r\n\r\n");
+    if headers.upgrade_requested {
+        append_upgrade_request_headers(&mut out, headers);
+    } else {
+        out.push_str("Connection: close\r\n");
+    }
+    out.push_str("\r\n");
     out
+}
+
+fn append_upgrade_request_headers(out: &mut String, headers: &ParsedRequestHeaders) {
+    for field in headers
+        .fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("upgrade"))
+    {
+        out.push_str(&field.name);
+        out.push_str(": ");
+        out.push_str(&field.value);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: Upgrade\r\n");
 }
 
 fn build_proxy_request_head(
@@ -974,12 +1108,22 @@ fn build_proxy_request_head(
         out.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
     }
     for header in &forward.headers {
+        if headers.upgrade_requested
+            && matches!(
+                header.name.to_ascii_lowercase().as_str(),
+                "connection" | "proxy-connection" | "keep-alive" | "te" | "upgrade"
+            )
+        {
+            continue;
+        }
         out.push_str(&header.name);
         out.push_str(": ");
         out.push_str(&header.value);
         out.push_str("\r\n");
     }
-    if !replacements.contains("connection") {
+    if headers.upgrade_requested {
+        append_upgrade_request_headers(&mut out, headers);
+    } else if !replacements.contains("connection") {
         out.push_str("Connection: close\r\n");
     }
     out.push_str("\r\n");
@@ -1548,10 +1692,10 @@ fn split_host_port(target: &str, default_port: u16) -> Result<(String, u16)> {
     Ok((host.to_string(), port))
 }
 
-fn parse_absolute_url(url: &str) -> Result<(String, u16, String)> {
+fn parse_absolute_url(url: &str, allow_websocket: bool) -> Result<(String, u16, String)> {
     let parsed = reqwest::Url::parse(url.trim()).context("invalid absolute HTTP URL")?;
-    if parsed.scheme() != "http" {
-        bail!("non-CONNECT proxy requests only support the `http` scheme");
+    if parsed.scheme() != "http" && !(allow_websocket && parsed.scheme() == "ws") {
+        bail!("non-CONNECT proxy requests only support `http`, or `ws` with Upgrade");
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("userinfo is not allowed in an HTTP request target");
@@ -1560,9 +1704,7 @@ fn parse_absolute_url(url: &str) -> Result<(String, u16, String)> {
         bail!("fragments are not allowed in an HTTP request target");
     }
     let host = unbracket_uri_host(parsed.host_str().context("HTTP URL has no host")?).to_string();
-    let port = parsed
-        .port_or_known_default()
-        .context("HTTP URL has no port")?;
+    let port = parsed.port().unwrap_or(80);
     let mut path = parsed.path().to_string();
     if path.is_empty() {
         path.push('/');
@@ -2107,11 +2249,14 @@ mod tests {
         request_headers: &[&str],
     ) -> Result<(bool, Vec<u8>)> {
         let headers = parse_request_headers(request_headers)?;
-        let mut remote = Cursor::new(response.to_vec());
+        let mut remote = BufferedStream::new(Cursor::new(response.to_vec()), &[]);
         let (client_stream, mut client_reader) = tokio::io::duplex(4096);
         let mut client = BufferedStream::new(client_stream, &[]);
-        let keep_alive =
+        let outcome =
             forward_http_response(&mut remote, &mut client, method, version, &headers).await?;
+        let HttpResponseOutcome::Complete { keep_alive } = outcome else {
+            bail!("test expected an ordinary HTTP response");
+        };
         drop(client);
         let mut output = Vec::new();
         client_reader.read_to_end(&mut output).await?;
@@ -2209,13 +2354,120 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_requests_require_both_control_headers() {
+        assert!(
+            parse_request_headers(&["Host: origin.example.test", "Connection: Upgrade",]).is_err()
+        );
+        assert!(
+            parse_request_headers(&["Host: origin.example.test", "Upgrade: websocket",]).is_err()
+        );
+        let headers = parse_request_headers(&[
+            "Host: origin.example.test",
+            "Connection: keep-alive, Upgrade",
+            "Upgrade: websocket",
+        ])
+        .unwrap();
+        assert!(headers.upgrade_requested);
+        assert_eq!(headers.upgrade_protocols, ["websocket"]);
+    }
+
+    #[test]
+    fn upgrade_request_head_keeps_only_required_hop_headers() {
+        let headers = parse_request_headers(&[
+            "Host: origin.example.test",
+            "Connection: Upgrade, X-Remove",
+            "Upgrade: websocket",
+            "X-Remove: private",
+            "Sec-WebSocket-Key: synthetic-key",
+            "Proxy-Authorization: Basic ignored",
+        ])
+        .unwrap();
+        let head = build_origin_request_head(
+            "GET",
+            "/socket",
+            "HTTP/1.1",
+            "origin.example.test",
+            80,
+            &headers,
+        );
+
+        assert!(head.contains("Upgrade: websocket\r\n"));
+        assert!(head.contains("Connection: Upgrade\r\n"));
+        assert!(head.contains("Sec-WebSocket-Key: synthetic-key\r\n"));
+        assert!(!head.contains("X-Remove"));
+        assert!(!head.contains("Proxy-Authorization"));
+    }
+
+    #[tokio::test]
+    async fn valid_switching_protocols_preserves_early_remote_bytes() {
+        let headers = parse_request_headers(&[
+            "Host: origin.example.test",
+            "Connection: Upgrade",
+            "Upgrade: websocket",
+        ])
+        .unwrap();
+        let response = b"HTTP/1.1 101 Switching Protocols\r\n\
+                         Connection: Upgrade, X-Remove\r\n\
+                         Upgrade: WebSocket\r\n\
+                         X-Remove: private\r\n\
+                         Sec-WebSocket-Accept: synthetic-accept\r\n\r\n\
+                         early-payload";
+        let mut remote = BufferedStream::new(Cursor::new(response.to_vec()), &[]);
+        let (client_stream, mut client_reader) = tokio::io::duplex(4096);
+        let mut client = BufferedStream::new(client_stream, &[]);
+
+        let outcome = forward_http_response(&mut remote, &mut client, "GET", "HTTP/1.1", &headers)
+            .await
+            .unwrap();
+        assert_eq!(outcome, HttpResponseOutcome::Upgrade);
+        assert_eq!(remote.buffered, b"early-payload");
+        drop(client);
+        let mut downstream = Vec::new();
+        client_reader.read_to_end(&mut downstream).await.unwrap();
+        let downstream = String::from_utf8(downstream).unwrap();
+        assert!(downstream.contains("Upgrade: WebSocket\r\n"));
+        assert!(downstream.contains("Connection: Upgrade\r\n"));
+        assert!(downstream.contains("Sec-WebSocket-Accept: synthetic-accept\r\n"));
+        assert!(!downstream.contains("X-Remove"));
+    }
+
+    #[tokio::test]
+    async fn invalid_switching_protocols_response_is_rejected() {
+        let headers = parse_request_headers(&[
+            "Host: origin.example.test",
+            "Connection: Upgrade",
+            "Upgrade: websocket",
+        ])
+        .unwrap();
+        for response in [
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".as_slice(),
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n"
+                .as_slice(),
+        ] {
+            let mut remote = BufferedStream::new(Cursor::new(response.to_vec()), &[]);
+            let (client_stream, _client_reader) = tokio::io::duplex(4096);
+            let mut client = BufferedStream::new(client_stream, &[]);
+            assert!(
+                forward_http_response(&mut remote, &mut client, "GET", "HTTP/1.1", &headers,)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn absolute_target_is_hardened_and_keeps_query() {
-        let (host, port, path) = parse_absolute_url("http://example.com?x=1").unwrap();
+        let (host, port, path) = parse_absolute_url("http://example.com?x=1", false).unwrap();
         assert_eq!(host, "example.com");
         assert_eq!(port, 80);
         assert_eq!(path, "/?x=1");
-        assert!(parse_absolute_url("https://example.com/").is_err());
-        assert!(parse_absolute_url("http://user@example.com/").is_err());
+        assert!(parse_absolute_url("https://example.com/", false).is_err());
+        assert!(parse_absolute_url("ws://example.com/socket", false).is_err());
+        assert_eq!(
+            parse_absolute_url("ws://example.com/socket", true).unwrap(),
+            ("example.com".to_string(), 80, "/socket".to_string())
+        );
+        assert!(parse_absolute_url("http://user@example.com/", false).is_err());
         assert!(split_host_port("example.com:99999", 443).is_err());
     }
 
@@ -2226,7 +2478,7 @@ mod tests {
             ("2001:db8::1".to_string(), 8443)
         );
         assert_eq!(
-            parse_absolute_url("http://[2001:db8::1]:8080/").unwrap(),
+            parse_absolute_url("http://[2001:db8::1]:8080/", false).unwrap(),
             ("2001:db8::1".to_string(), 8080, "/".to_string())
         );
     }
