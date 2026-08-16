@@ -29,6 +29,7 @@ use crate::runtime::provider::refresh::{
 use crate::runtime::router::Router;
 use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, SelectionStore};
 use crate::runtime::stats::ConnectionLog;
+use crate::runtime::throughput_tasks::ThroughputTaskManager;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use axum::body::{Body, Bytes};
@@ -91,6 +92,7 @@ pub struct RuntimeSnapshot {
     pub(crate) control_tls: Option<Arc<rustls::ServerConfig>>,
     pub(crate) selection_warnings: Vec<SelectionWarning>,
     pub(crate) provider_refresh: ProviderRefreshPlan,
+    pub(crate) testing: crate::profile::TestingConfig,
 }
 
 #[derive(Debug)]
@@ -253,6 +255,7 @@ pub struct ControlPlane {
     device_store: Arc<DeviceStore>,
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
+    throughput_tests: Arc<ThroughputTaskManager>,
     started_at: Instant,
     started_at_unix: u64,
     provider_refresh_state: ProviderRefreshState,
@@ -314,6 +317,7 @@ impl ControlPlane {
             100,
             crate::runtime::group::GROUP_TEST_MAX_ACTIVE_TASKS,
         );
+        let throughput_tests = ThroughputTaskManager::new(Arc::clone(&events));
         let started_at = Instant::now();
         let started_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -330,6 +334,7 @@ impl ControlPlane {
             device_store: stores.device,
             events,
             group_tests,
+            throughput_tests,
             started_at,
             started_at_unix,
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
@@ -531,6 +536,35 @@ impl ControlPlane {
 
     pub fn cancel_group_test(&self, id: u64) -> Option<crate::runtime::ControlGroupTestTask> {
         self.group_tests.cancel(id)
+    }
+
+    pub fn start_throughput_test(
+        &self,
+        request: crate::runtime::ControlThroughputTestRequest,
+    ) -> Result<crate::runtime::ControlThroughputTestTask> {
+        let snapshot = self.state.load_full();
+        self.throughput_tests.start(
+            Arc::clone(&snapshot.engine),
+            Arc::clone(&snapshot.dns),
+            snapshot.revision,
+            &snapshot.testing,
+            request,
+        )
+    }
+
+    pub fn throughput_test(&self, id: u64) -> Option<crate::runtime::ControlThroughputTestTask> {
+        self.throughput_tests.get(id)
+    }
+
+    pub fn throughput_tests(&self, limit: usize) -> crate::runtime::ControlThroughputTestTasks {
+        self.throughput_tests.list(limit)
+    }
+
+    pub fn cancel_throughput_test(
+        &self,
+        id: u64,
+    ) -> Option<crate::runtime::ControlThroughputTestTask> {
+        self.throughput_tests.cancel(id)
     }
 
     pub async fn metrics(&self) -> crate::runtime::ControlMetrics {
@@ -2467,6 +2501,8 @@ async fn load_snapshot_at_revision(
     info!(rulesets_loaded, "remote ruleset load finished");
     let provider_refresh =
         ProviderRefreshPlan::from_profile(&profile, engine.table(), &directories.cache_dir);
+    let testing = crate::profile::TestingConfig::from_profile(&profile)
+        .context("load [Testing] throughput settings")?;
 
     let geoip = match options.reuse_geoip {
         Some(geoip) => Arc::clone(geoip),
@@ -2587,6 +2623,7 @@ async fn load_snapshot_at_revision(
         control_tls,
         selection_warnings,
         provider_refresh,
+        testing,
     }))
 }
 
@@ -2851,6 +2888,14 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route(
             "/group-tests/{id}",
             get(control_group_test_task).delete(control_group_test_cancel),
+        )
+        .route(
+            "/throughput-tests",
+            get(control_throughput_test_tasks).post(control_throughput_test_start),
+        )
+        .route(
+            "/throughput-tests/{id}",
+            get(control_throughput_test_task).delete(control_throughput_test_cancel),
         )
         .route("/dns/query", post(control_dns_query))
         .route("/dns/flush", post(control_dns_flush))
@@ -3794,6 +3839,67 @@ async fn control_group_test_cancel(
         None => control_error(
             StatusCode::NOT_FOUND,
             format!("group test task {id} was not found"),
+        ),
+    }
+}
+
+async fn control_throughput_test_start(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let request =
+        match serde_json::from_slice::<crate::runtime::ControlThroughputTestRequest>(&body) {
+            Ok(request) => request,
+            Err(_) => {
+                return control_error(StatusCode::BAD_REQUEST, "invalid throughput test JSON");
+            }
+        };
+    match state.plane.start_throughput_test(request) {
+        Ok(task) => control_json(StatusCode::ACCEPTED, task),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_throughput_test_tasks(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let limit = query
+        .as_deref()
+        .and_then(|query| query_param(query, "limit"))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(20);
+    control_json(StatusCode::OK, state.plane.throughput_tests(limit))
+}
+
+async fn control_throughput_test_task(
+    State(state): State<ControlApiState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Ok(id) = id.parse::<u64>() else {
+        return control_error(StatusCode::BAD_REQUEST, "invalid throughput test id");
+    };
+    match state.plane.throughput_test(id) {
+        Some(task) => control_json(StatusCode::OK, task),
+        None => control_error(
+            StatusCode::NOT_FOUND,
+            format!("throughput test {id} was not found"),
+        ),
+    }
+}
+
+async fn control_throughput_test_cancel(
+    State(state): State<ControlApiState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Ok(id) = id.parse::<u64>() else {
+        return control_error(StatusCode::BAD_REQUEST, "invalid throughput test id");
+    };
+    match state.plane.cancel_throughput_test(id) {
+        Some(task) => control_json(StatusCode::OK, task),
+        None => control_error(
+            StatusCode::NOT_FOUND,
+            format!("throughput test {id} was not found"),
         ),
     }
 }

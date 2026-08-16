@@ -1012,8 +1012,8 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             "the app- and iCloud-managed device mesh is outside the CLI/API product shape",
         ),
         "testing" => classified(
-            CapabilityStatus::ParseOnly,
-            "throughput-test tuning is preserved, but the corresponding test runner is not implemented",
+            CapabilityStatus::Active,
+            "bounded download/upload throughput tasks are available through the CLI and Control API",
         ),
         "dhcp" => classified(
             CapabilityStatus::ParseOnly,
@@ -3082,7 +3082,7 @@ enabled = true
     }
 
     #[test]
-    fn current_non_runtime_sections_report_their_scope() {
+    fn section_capabilities_report_their_runtime_scope() {
         let profile = parse_str(
             "[Testing]\ndownload-concurrency = 4\n\
              [Snell Server]\nport = 6160\n\
@@ -3093,8 +3093,15 @@ enabled = true
         .unwrap();
         let findings = capability_registry(&profile);
 
+        let testing = findings
+            .iter()
+            .find(|finding| {
+                finding.category == CapabilityCategory::Section && finding.name == "Testing"
+            })
+            .expect("missing Testing section capability");
+        assert_eq!(testing.status, CapabilityStatus::Active);
+
         for (name, reason_fragment) in [
-            ("Testing", "test runner is not implemented"),
             (
                 "Snell Server",
                 "not implemented in the current runtime scope",

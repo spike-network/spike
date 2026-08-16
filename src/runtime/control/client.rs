@@ -20,6 +20,7 @@ pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
@@ -768,6 +769,74 @@ pub struct ControlGroupTestTasks {
     pub tasks: Vec<ControlGroupTestTask>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlThroughputDirection {
+    Download,
+    Upload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlThroughputTestRequest {
+    pub direction: ControlThroughputDirection,
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlThroughputTestStatus {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl ControlThroughputTestStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlThroughputTestTask {
+    pub schema_version: u32,
+    pub id: u64,
+    pub revision: u64,
+    pub direction: ControlThroughputDirection,
+    pub policy: String,
+    pub url: String,
+    pub concurrency: usize,
+    pub duration_ms: u64,
+    pub byte_limit: u64,
+    pub status: ControlThroughputTestStatus,
+    pub cancel_requested: bool,
+    pub created_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_unix_ms: Option<u64>,
+    pub bytes: u64,
+    pub bytes_per_second: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlThroughputTestTasks {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub tasks: Vec<ControlThroughputTestTask>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlConnection {
     pub id: u64,
@@ -1073,6 +1142,8 @@ pub enum ControlClientError {
     InvalidDns(String),
     #[error("control API returned an incompatible route explanation: {0}")]
     InvalidRoute(String),
+    #[error("control API returned an incompatible throughput test payload: {0}")]
+    InvalidThroughput(String),
 }
 
 impl ControlClientError {
@@ -1090,7 +1161,8 @@ impl ControlClientError {
             | Self::InvalidConnection(_)
             | Self::InvalidDevice(_)
             | Self::InvalidDns(_)
-            | Self::InvalidRoute(_) => ControlFailureKind::Error,
+            | Self::InvalidRoute(_)
+            | Self::InvalidThroughput(_) => ControlFailureKind::Error,
         }
     }
 }
@@ -1532,6 +1604,52 @@ impl ControlApiClient {
         Ok(task)
     }
 
+    pub fn start_throughput_test(
+        &self,
+        request: &ControlThroughputTestRequest,
+    ) -> Result<ControlThroughputTestTask, ControlClientError> {
+        let task: ControlThroughputTestTask = self.post_json_body("throughput-tests", request)?;
+        validate_throughput_test_task(&task)?;
+        Ok(task)
+    }
+
+    pub fn throughput_tests(
+        &self,
+        limit: usize,
+    ) -> Result<ControlThroughputTestTasks, ControlClientError> {
+        let tasks: ControlThroughputTestTasks =
+            self.get_json(&format!("throughput-tests?limit={limit}"))?;
+        if tasks.schema_version != CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION || !tasks.ok {
+            return Err(ControlClientError::InvalidThroughput(format!(
+                "throughput task list schema/ok is invalid (schema_version={}, ok={})",
+                tasks.schema_version, tasks.ok
+            )));
+        }
+        for task in &tasks.tasks {
+            validate_throughput_test_task(task)?;
+        }
+        Ok(tasks)
+    }
+
+    pub fn throughput_test(
+        &self,
+        id: u64,
+    ) -> Result<ControlThroughputTestTask, ControlClientError> {
+        let task: ControlThroughputTestTask = self.get_json(&format!("throughput-tests/{id}"))?;
+        validate_requested_throughput_test_task(&task, id)?;
+        Ok(task)
+    }
+
+    pub fn cancel_throughput_test(
+        &self,
+        id: u64,
+    ) -> Result<ControlThroughputTestTask, ControlClientError> {
+        let task: ControlThroughputTestTask =
+            self.delete_json(&format!("throughput-tests/{id}"))?;
+        validate_requested_throughput_test_task(&task, id)?;
+        Ok(task)
+    }
+
     pub fn connections(&self) -> Result<ControlConnections, ControlClientError> {
         let connections: ControlConnections = self.get_json("connections")?;
         if connections.schema_version != CONTROL_CONNECTION_SCHEMA_VERSION || !connections.ok {
@@ -1965,6 +2083,67 @@ fn validate_group_test_task(task: &ControlGroupTestTask) -> Result<(), ControlCl
     {
         return Err(ControlClientError::InvalidGroup(
             "group test task invariants are invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_requested_throughput_test_task(
+    task: &ControlThroughputTestTask,
+    expected_id: u64,
+) -> Result<(), ControlClientError> {
+    validate_throughput_test_task(task)?;
+    if task.id != expected_id {
+        return Err(ControlClientError::InvalidThroughput(
+            "throughput test response does not match the request".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_throughput_test_task(
+    task: &ControlThroughputTestTask,
+) -> Result<(), ControlClientError> {
+    let terminal = task.status.is_terminal();
+    let valid_status = match task.status {
+        ControlThroughputTestStatus::Queued => {
+            task.started_at_unix_ms.is_none()
+                && task.completed_at_unix_ms.is_none()
+                && task.bytes == 0
+                && task.bytes_per_second == 0
+                && task.error.is_none()
+        }
+        ControlThroughputTestStatus::Running => {
+            task.started_at_unix_ms.is_some()
+                && task.completed_at_unix_ms.is_none()
+                && task.error.is_none()
+        }
+        ControlThroughputTestStatus::Completed => {
+            task.started_at_unix_ms.is_some()
+                && task.completed_at_unix_ms.is_some()
+                && task.error.is_none()
+        }
+        ControlThroughputTestStatus::Cancelled => {
+            task.cancel_requested && task.completed_at_unix_ms.is_some() && task.error.is_none()
+        }
+        ControlThroughputTestStatus::Failed => {
+            task.completed_at_unix_ms.is_some()
+                && task.error.as_ref().is_some_and(|error| !error.is_empty())
+        }
+    };
+    if task.schema_version != CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION
+        || task.id == 0
+        || task.policy.is_empty()
+        || task.url.is_empty()
+        || task.concurrency == 0
+        || task.duration_ms == 0
+        || task.byte_limit == 0
+        || task.bytes > task.byte_limit
+        || terminal != task.completed_at_unix_ms.is_some()
+        || !valid_status
+    {
+        return Err(ControlClientError::InvalidThroughput(
+            "throughput task invariants are invalid".into(),
         ));
     }
     Ok(())

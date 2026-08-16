@@ -11,6 +11,7 @@ mod port_forwarding;
 mod proxy_schema;
 mod rule_schema;
 mod ruleset;
+mod testing;
 mod validate;
 
 pub use ast::{
@@ -49,5 +50,10 @@ pub use ruleset::{
     BUILTIN_RULESETS, DEFAULT_RULESET_UPDATE_INTERVAL, ExpandOptions, ExpandReport, ExpandedRule,
     RemoteRuleset, collect_remote_ruleset_urls, collect_remote_rulesets, expand_profile_rules,
     expand_set_reference, host_set_reference, validate_rulesets,
+};
+pub use testing::{
+    DEFAULT_THROUGHPUT_CONCURRENCY, DEFAULT_THROUGHPUT_DURATION, DEFAULT_THROUGHPUT_UPLOAD_BYTES,
+    MAX_THROUGHPUT_CONCURRENCY, MAX_THROUGHPUT_DURATION, MAX_THROUGHPUT_TRANSFER_BYTES,
+    TestingConfig,
 };
 pub use validate::{ValidateOptions, validate};

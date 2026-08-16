@@ -28,6 +28,7 @@ mod router;
 mod state;
 mod stats;
 mod stream;
+mod throughput_tasks;
 pub(crate) mod udp_relay;
 
 /// Install the process-level rustls crypto provider (ring) once.
@@ -83,26 +84,28 @@ pub use control::client::{
     CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION, CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION,
     CONTROL_PROVIDERS_SCHEMA_VERSION, CONTROL_READINESS_SCHEMA_VERSION,
     CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION, CONTROL_RELOAD_SCHEMA_VERSION,
-    CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient,
-    ControlAuth, ControlClientError, ControlClientMetadata, ControlConnection,
-    ControlConnectionKill, ControlConnectionMetrics, ControlConnections, ControlDevice,
-    ControlDevices, ControlDnsFlush, ControlDnsMetrics, ControlDnsQuery, ControlDnsStep,
-    ControlEvent, ControlEventMetrics, ControlEvents, ControlFailureKind, ControlGroup,
-    ControlGroupMemberInfo, ControlGroupSelection, ControlGroupTest, ControlGroupTestResult,
-    ControlGroupTestTask, ControlGroupTestTaskMetrics, ControlGroupTestTaskStatus,
-    ControlGroupTestTasks, ControlGroups, ControlLatencyBucket, ControlLatencyHistogram,
-    ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs, ControlMatchedRule,
-    ControlMetrics, ControlNetworkChange, ControlOutbound, ControlOutboundRequest, ControlPolicies,
-    ControlPolicy, ControlProcessMetadata, ControlProvider, ControlProviderRefresh,
-    ControlProviderRefreshItem, ControlProviderRefreshItemStatus, ControlProviderRefreshRequest,
-    ControlProviderRefreshResult, ControlProviderRefreshTask, ControlProviderRefreshTaskStatus,
-    ControlProviders, ControlReadiness, ControlReadinessCheck, ControlReadinessStatus,
-    ControlReload, ControlReloadChange, ControlReloadClassification, ControlReloadIssue,
-    ControlReloadPreview, ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
+    CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION,
+    CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION, ControlApiClient, ControlAuth, ControlClientError,
+    ControlClientMetadata, ControlConnection, ControlConnectionKill, ControlConnectionMetrics,
+    ControlConnections, ControlDevice, ControlDevices, ControlDnsFlush, ControlDnsMetrics,
+    ControlDnsQuery, ControlDnsStep, ControlEvent, ControlEventMetrics, ControlEvents,
+    ControlFailureKind, ControlGroup, ControlGroupMemberInfo, ControlGroupSelection,
+    ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask, ControlGroupTestTaskMetrics,
+    ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlLatencyBucket,
+    ControlLatencyHistogram, ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs,
+    ControlMatchedRule, ControlMetrics, ControlNetworkChange, ControlOutbound,
+    ControlOutboundRequest, ControlPolicies, ControlPolicy, ControlProcessMetadata,
+    ControlProvider, ControlProviderRefresh, ControlProviderRefreshItem,
+    ControlProviderRefreshItemStatus, ControlProviderRefreshRequest, ControlProviderRefreshResult,
+    ControlProviderRefreshTask, ControlProviderRefreshTaskStatus, ControlProviders,
+    ControlReadiness, ControlReadinessCheck, ControlReadinessStatus, ControlReload,
+    ControlReloadChange, ControlReloadClassification, ControlReloadIssue, ControlReloadPreview,
+    ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
     ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup, ControlSmartMember,
     ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTailscalePeerStatus,
-    ControlTailscaleStatus, ControlTrafficMetrics, ControlWireGuardPeerStatus,
-    ControlWireGuardStatus,
+    ControlTailscaleStatus, ControlThroughputDirection, ControlThroughputTestRequest,
+    ControlThroughputTestStatus, ControlThroughputTestTask, ControlThroughputTestTasks,
+    ControlTrafficMetrics, ControlWireGuardPeerStatus, ControlWireGuardStatus,
 };
 pub use control::compat::{
     COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,

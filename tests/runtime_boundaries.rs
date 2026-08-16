@@ -111,6 +111,41 @@ async fn raw_control_request(port: u16, request: &[u8]) -> Vec<u8> {
     read_to_end_with_timeout(&mut stream).await
 }
 
+async fn start_throughput_task(api_port: u16, body: &str) -> serde_json::Value {
+    let request = format!(
+        "POST /throughput-tests HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let response = raw_control_request(api_port, request.as_bytes()).await;
+    assert!(
+        response.starts_with(b"HTTP/1.1 202 Accepted\r\n"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    serde_json::from_slice(response_body(&response)).unwrap()
+}
+
+async fn wait_for_throughput_task(api_port: u16, id: u64) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let request = format!("GET /throughput-tests/{id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let response = raw_control_request(api_port, request.as_bytes()).await;
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let task: serde_json::Value = serde_json::from_slice(response_body(&response)).unwrap();
+        if matches!(
+            task["status"].as_str(),
+            Some("completed" | "cancelled" | "failed")
+        ) {
+            return task;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "throughput task did not finish: {task}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn response_body(response: &[u8]) -> &[u8] {
     let header_end = response
         .windows(4)
@@ -340,6 +375,179 @@ async fn in_port_matches_every_explicit_listener_kind() {
     assert_socks_in_port_rejected(wifi_socks_port, upstream_port).await;
 
     upstream_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() {
+    let _test_guard = RUNTIME_BOUNDARIES_TEST_LOCK.lock().await;
+    let download = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let download_port = download.local_addr().unwrap().port();
+    let download_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = download.accept().await.unwrap();
+            let request = read_until_marker(&mut socket, Vec::new(), b"\r\n\r\n").await;
+            assert!(request.starts_with(b"GET /download HTTP/1.1\r\n"));
+            let body = vec![0x5a; 128 * 1024];
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(&body).await.unwrap();
+        }
+    });
+
+    let upload = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upload_port = upload.local_addr().unwrap().port();
+    let upload_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = upload.accept().await.unwrap();
+            let request = read_until_marker(&mut socket, Vec::new(), b"\r\n\r\n").await;
+            assert!(request.starts_with(b"POST /upload HTTP/1.1\r\n"));
+            let head_end = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            let headers = String::from_utf8_lossy(&request[..head_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.split_once(':').and_then(|(name, value)| {
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                })
+                .unwrap();
+            let mut received = request.len() - head_end;
+            let mut buffer = [0_u8; 8192];
+            while received < content_length {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert!(read > 0);
+                received += read;
+            }
+            assert_eq!(received, content_length);
+            socket
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        }
+    });
+
+    let stalled = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let stalled_port = stalled.local_addr().unwrap().port();
+    let stalled_task = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let (socket, _) = stalled.accept().await.unwrap();
+            sockets.push(socket);
+        }
+        std::future::pending::<()>().await;
+        drop(sockets);
+    });
+
+    let ports = reserve_ports(3);
+    let [http_port, socks_port, api_port] = ports.as_slice() else {
+        unreachable!();
+    };
+    let (http_port, socks_port, api_port) = (*http_port, *socks_port, *api_port);
+    let profile = temp_profile();
+    std::fs::write(
+        &profile,
+        format!(
+            "[General]\nloglevel = error\n\
+             [Testing]\n\
+             download-url = http://127.0.0.1:{download_port}/download\n\
+             upload-url = http://127.0.0.1:{upload_port}/upload\n\
+             download-concurrency = 2\n\
+             upload-concurrency = 2\n\
+             download-duration-limit = 3s\n\
+             upload-size-limit = 64KiB\n\
+             upload-duration-limit = 3s\n\
+             [Rule]\nFINAL,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "run",
+            "--file",
+            profile.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1",
+            "--http-port",
+            &http_port.to_string(),
+            "--socks-port",
+            &socks_port.to_string(),
+            "--api-port",
+            &api_port.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _child = ChildGuard { child, profile };
+    wait_for_listener(api_port).await;
+
+    let download =
+        start_throughput_task(api_port, r#"{"direction":"download","policy":"DIRECT"}"#).await;
+    let download = wait_for_throughput_task(api_port, download["id"].as_u64().unwrap()).await;
+    assert_eq!(download["status"], "completed");
+    assert_eq!(download["bytes"], 2 * 128 * 1024);
+    assert!(download["bytes_per_second"].as_u64().unwrap() > 0);
+    assert_eq!(download["concurrency"], 2);
+
+    let upload =
+        start_throughput_task(api_port, r#"{"direction":"upload","policy":"DIRECT"}"#).await;
+    let upload = wait_for_throughput_task(api_port, upload["id"].as_u64().unwrap()).await;
+    assert_eq!(upload["status"], "completed");
+    assert_eq!(upload["bytes"], 64 * 1024);
+
+    let cancel_body = format!(
+        r#"{{"direction":"download","policy":"DIRECT","url":"http://127.0.0.1:{stalled_port}/stall","concurrency":2,"duration_ms":60000,"byte_limit":1048576}}"#
+    );
+    let cancelled = start_throughput_task(api_port, &cancel_body).await;
+    let cancel_id = cancelled["id"].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancel_request =
+        format!("DELETE /throughput-tests/{cancel_id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let cancel = raw_control_request(api_port, cancel_request.as_bytes()).await;
+    assert!(cancel.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let cancelled = wait_for_throughput_task(api_port, cancel_id).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["cancel_requested"], true);
+
+    let tasks = raw_control_request(
+        api_port,
+        b"GET /throughput-tests?limit=3 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    let tasks: serde_json::Value = serde_json::from_slice(response_body(&tasks)).unwrap();
+    assert_eq!(tasks["schema_version"], 1);
+    assert_eq!(tasks["tasks"].as_array().unwrap().len(), 3);
+
+    let events = raw_control_request(
+        api_port,
+        b"GET /events?limit=100 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    let events: serde_json::Value = serde_json::from_slice(response_body(&events)).unwrap();
+    assert!(events["events"].as_array().unwrap().iter().any(|event| {
+        event["kind"] == "throughput-test.completed"
+            && event["data"]["bytes"].as_u64() == Some(64 * 1024)
+    }));
+
+    download_task.await.unwrap();
+    upload_task.await.unwrap();
+    stalled_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

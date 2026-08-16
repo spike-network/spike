@@ -108,6 +108,18 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
         }
     }
 
+    if let Err(error) = crate::profile::TestingConfig::from_profile(profile) {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            message: error.to_string(),
+            line: profile.first_section("Testing").map(|section| section.line),
+            file: profile
+                .first_section("Testing")
+                .and_then(|section| section.file.clone()),
+            section: Some("Testing".into()),
+        });
+    }
+
     // Duplicate proxy / group names
     if options.unique_policy_names {
         check_unique_named(&mut diags, profile, "Proxy");

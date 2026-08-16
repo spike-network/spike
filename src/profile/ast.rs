@@ -222,7 +222,7 @@ impl Profile {
 /// Classify a section name (case-insensitive).
 pub fn classify_section(name: &str) -> SectionKind {
     match name.to_ascii_lowercase().as_str() {
-        "general" | "replica" | "mitm" | "mtproto" => SectionKind::KeyValue,
+        "general" | "replica" | "mitm" | "mtproto" | "testing" => SectionKind::KeyValue,
         "proxy" | "proxy group" | "host" | "script" | "panel" | "keystore" | "device" => {
             SectionKind::Named
         }
@@ -256,6 +256,7 @@ pub fn normalize_section_name(name: &str) -> String {
         "keystore" => "Keystore".into(),
         "wireguard" => "WireGuard".into(),
         "tailscale" => "Tailscale".into(),
+        "testing" => "Testing".into(),
         "ruleset" => "Ruleset".into(),
         _ => name.trim().to_string(),
     }

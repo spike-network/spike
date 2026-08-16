@@ -9,10 +9,11 @@ use spike_core::runtime::{
     ControlDnsFlush, ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
     ControlGroups, ControlOutbound, ControlOutboundRequest, ControlPolicies, ControlReload,
     ControlReloadPreview, ControlRouteExplainRequest, ControlRouteExplanation, ControlSocketConfig,
-    ControlStatus, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
-    DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
-    DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
+    ControlStatus, ControlThroughputDirection, ControlThroughputTestRequest,
+    ControlThroughputTestStatus, ControlThroughputTestTask, DEFAULT_CONTROL_SOCKET_MODE,
+    DEFAULT_CONTROL_SOCKET_NAME, DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
+    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
     DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides,
     DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
     LinuxRouteConfig, LogFormat, LogLevel, OutboundMode, ProxyAuth, RunOptions, RuntimeDirectories,
@@ -291,6 +292,11 @@ enum Commands {
     Rule {
         #[command(subcommand)]
         command: RuleCmd,
+    },
+    /// Run and inspect explicit bounded throughput tests
+    Throughput {
+        #[command(subcommand)]
+        command: ThroughputCmd,
     },
 }
 
@@ -857,6 +863,69 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+struct ThroughputStartArgs {
+    /// Policy or group used for every transfer connection
+    #[arg(long, value_name = "POLICY")]
+    policy: String,
+    /// Override the configured [Testing] URL
+    #[arg(long, value_name = "URL")]
+    target: Option<String>,
+    /// Transfer connection count (1-8)
+    #[arg(long)]
+    concurrency: Option<usize>,
+    /// Wall-clock limit in seconds (1-60)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
+    duration: Option<u64>,
+    /// Total transfer cap in bytes (maximum 4 GiB)
+    #[arg(long, value_name = "BYTES")]
+    byte_limit: Option<u64>,
+    /// Return after queueing instead of following progress
+    #[arg(long)]
+    no_follow: bool,
+    /// Progress polling interval in milliseconds
+    #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(100..))]
+    interval: u64,
+    #[command(flatten)]
+    client: ControlClientArgs,
+    /// Print JSON; followed tests emit one object per line
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum ThroughputCmd {
+    /// Start a bounded download test
+    Download(ThroughputStartArgs),
+    /// Start a bounded upload test
+    Upload(ThroughputStartArgs),
+    /// Show one throughput task
+    Get {
+        id: u64,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent throughput tasks
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a queued or running throughput task
+    Cancel {
+        id: u64,
+        #[command(flatten)]
+        client: ControlClientArgs,
         #[arg(long)]
         json: bool,
     },
@@ -1500,6 +1569,7 @@ fn run() -> Result<ExitCode> {
         Commands::Outbound { command } => run_outbound_command(command, &directories),
         Commands::Dns { command } => run_dns_command(command, &directories),
         Commands::Rule { command } => run_rule_command(command, &directories),
+        Commands::Throughput { command } => run_throughput_command(command, &directories),
     }
 }
 
@@ -1649,6 +1719,131 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
             Err(error) => Ok(report_control_error(error)),
         },
     }
+}
+
+fn run_throughput_command(
+    command: ThroughputCmd,
+    directories: &RuntimeDirectories,
+) -> Result<ExitCode> {
+    match command {
+        ThroughputCmd::Download(args) => {
+            start_throughput(ControlThroughputDirection::Download, args, directories)
+        }
+        ThroughputCmd::Upload(args) => {
+            start_throughput(ControlThroughputDirection::Upload, args, directories)
+        }
+        ThroughputCmd::Get { id, client, json } => match client
+            .into_client(&directories.runtime_dir)
+            .and_then(|client| client.throughput_test(id))
+        {
+            Ok(task) => {
+                print_throughput_task(&task, json)?;
+                Ok(throughput_exit_code(&task))
+            }
+            Err(error) => Ok(report_control_error(error)),
+        },
+        ThroughputCmd::List {
+            limit,
+            client,
+            json,
+        } => match client
+            .into_client(&directories.runtime_dir)
+            .and_then(|client| client.throughput_tests(limit))
+        {
+            Ok(tasks) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&tasks)?);
+                } else {
+                    for task in &tasks.tasks {
+                        print_control_throughput_task(task);
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(error) => Ok(report_control_error(error)),
+        },
+        ThroughputCmd::Cancel { id, client, json } => match client
+            .into_client(&directories.runtime_dir)
+            .and_then(|client| client.cancel_throughput_test(id))
+        {
+            Ok(task) => {
+                print_throughput_task(&task, json)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(error) => Ok(report_control_error(error)),
+        },
+    }
+}
+
+fn start_throughput(
+    direction: ControlThroughputDirection,
+    args: ThroughputStartArgs,
+    directories: &RuntimeDirectories,
+) -> Result<ExitCode> {
+    let ThroughputStartArgs {
+        policy,
+        target,
+        concurrency,
+        duration,
+        byte_limit,
+        no_follow,
+        interval,
+        client,
+        json,
+    } = args;
+    let client = match client.into_client(&directories.runtime_dir) {
+        Ok(client) => client,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    let request = ControlThroughputTestRequest {
+        direction,
+        policy,
+        url: target,
+        concurrency,
+        duration_ms: duration.map(|seconds| seconds.saturating_mul(1_000)),
+        byte_limit,
+    };
+    let mut task = match client.start_throughput_test(&request) {
+        Ok(task) => task,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    print_throughput_task(&task, json)?;
+    if no_follow {
+        return Ok(ExitCode::SUCCESS);
+    }
+    while !task.status.is_terminal() {
+        std::thread::sleep(Duration::from_millis(interval));
+        task = match client.throughput_test(task.id) {
+            Ok(task) => task,
+            Err(error) => return Ok(report_control_error(error)),
+        };
+        print_throughput_task(&task, json)?;
+        std::io::stdout()
+            .flush()
+            .context("flush throughput progress")?;
+    }
+    Ok(throughput_exit_code(&task))
+}
+
+fn throughput_exit_code(task: &ControlThroughputTestTask) -> ExitCode {
+    match task.status {
+        ControlThroughputTestStatus::Completed => ExitCode::SUCCESS,
+        ControlThroughputTestStatus::Queued | ControlThroughputTestStatus::Running => {
+            ExitCode::SUCCESS
+        }
+        ControlThroughputTestStatus::Cancelled | ControlThroughputTestStatus::Failed => {
+            ExitCode::from(CONTROL_EXIT_ERROR)
+        }
+    }
+}
+
+fn print_throughput_task(task: &ControlThroughputTestTask, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(task)?);
+    } else {
+        print_control_throughput_task(task);
+    }
+    Ok(())
 }
 
 fn run_connection_command(
@@ -2288,6 +2483,24 @@ fn print_control_group_test(test: &ControlGroupTest) {
                 .unwrap_or_default()
         );
     }
+}
+
+fn print_control_throughput_task(task: &ControlThroughputTestTask) {
+    println!(
+        "id={} status={:?} direction={:?} policy={} bytes={} rate_Bps={} concurrency={} url={}{}",
+        task.id,
+        task.status,
+        task.direction,
+        task.policy,
+        task.bytes,
+        task.bytes_per_second,
+        task.concurrency,
+        task.url,
+        task.error
+            .as_deref()
+            .map(|error| format!(" error={}", single_line(error)))
+            .unwrap_or_default(),
+    );
 }
 
 fn single_line(value: &str) -> String {
