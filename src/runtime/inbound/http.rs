@@ -10,16 +10,133 @@ use crate::runtime::reject::{RejectDecision, RejectPolicy};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
+#[cfg(test)]
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing::{info, warn};
 
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
+struct BufferedStream<S> {
+    inner: S,
+    buffered: Vec<u8>,
+    buffered_reads: usize,
+}
+
+impl<S> BufferedStream<S> {
+    fn new(inner: S, buffered: &[u8]) -> Self {
+        Self {
+            inner,
+            buffered: buffered.to_vec(),
+            buffered_reads: 0,
+        }
+    }
+
+    fn take_buffered_reads(&mut self) -> usize {
+        std::mem::take(&mut self.buffered_reads)
+    }
+
+    async fn read_header_block(&mut self) -> Result<Option<Vec<u8>>>
+    where
+        S: AsyncRead + Unpin,
+    {
+        loop {
+            if let Some(header_end) = find_header_end(&self.buffered) {
+                return Ok(Some(self.buffered.drain(..header_end).collect()));
+            }
+            if self.buffered.len() >= MAX_HTTP_HEADER_BYTES {
+                bail!("HTTP headers too large");
+            }
+            let mut bytes = [0u8; 4096];
+            let read = self.inner.read(&mut bytes).await?;
+            if read == 0 {
+                if self.buffered.is_empty() {
+                    return Ok(None);
+                }
+                bail!("peer closed before HTTP headers complete");
+            }
+            self.buffered.extend_from_slice(&bytes[..read]);
+            if self.buffered.len() > MAX_HTTP_HEADER_BYTES {
+                bail!("HTTP headers too large");
+            }
+        }
+    }
+
+    async fn read_crlf_line(&mut self, max_len: usize) -> Result<Vec<u8>>
+    where
+        S: AsyncRead + Unpin,
+    {
+        loop {
+            if let Some(line_end) = self
+                .buffered
+                .windows(2)
+                .position(|window| window == b"\r\n")
+            {
+                if line_end > max_len {
+                    bail!("HTTP body line too large");
+                }
+                let line = self.buffered.drain(..line_end).collect();
+                self.buffered.drain(..2);
+                return Ok(line);
+            }
+            if self.buffered.len() >= max_len.saturating_add(2) {
+                bail!("HTTP body line too large");
+            }
+            let mut bytes = [0u8; 4096];
+            let read = self.inner.read(&mut bytes).await?;
+            if read == 0 {
+                bail!("peer closed before HTTP body completed");
+            }
+            self.buffered.extend_from_slice(&bytes[..read]);
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for BufferedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.buffered.is_empty() {
+            let read = self.buffered.len().min(buffer.remaining());
+            buffer.put_slice(&self.buffered[..read]);
+            self.buffered.drain(..read);
+            self.buffered_reads = self.buffered_reads.saturating_add(read);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(context, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for BufferedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(context, buffer)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
 pub async fn handle_http<S>(
-    mut client: S,
+    client: S,
     peer: SocketAddr,
     first: &[u8],
     ctx: InboundCtx,
@@ -29,65 +146,174 @@ pub async fn handle_http<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut buf = first.to_vec();
-    while find_header_end(&buf).is_none() {
-        let mut tmp = [0u8; 4096];
-        let n = client.read(&mut tmp).await?;
-        if n == 0 {
-            bail!("client closed before HTTP headers complete");
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > 64 * 1024 {
-            bail!("HTTP headers too large");
-        }
-    }
-    let header_end = find_header_end(&buf).unwrap();
-    let header_bytes = &buf[..header_end];
-    let rest = buf[header_end..].to_vec();
-
-    let header_text = std::str::from_utf8(header_bytes).context("HTTP headers not utf-8")?;
-    let mut lines = header_text.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let (method, target, version) = match parse_request_line(request_line) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            warn!(%peer, error = %e, "invalid HTTP request line");
-            write_empty_response(&mut client, 400, "Bad Request").await?;
+    let mut client = BufferedStream::new(client, first);
+    loop {
+        let Some(header_bytes) = client.read_header_block().await? else {
             return Ok(());
-        }
-    };
+        };
 
-    let header_lines: Vec<&str> = lines.collect();
-    let headers = match parse_request_headers(&header_lines) {
-        Ok(headers) => headers,
-        Err(e) => {
-            warn!(%peer, error = %e, "invalid HTTP request headers");
-            write_empty_response(&mut client, 400, "Bad Request").await?;
-            return Ok(());
-        }
-    };
-    if let Some(auth) = &ctx.proxy_auth
-        && !proxy_basic_ok(&headers.fields, auth)
-    {
-        client
-            .write_all(
-                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+        let header_text = std::str::from_utf8(&header_bytes).context("HTTP headers not utf-8")?;
+        let mut lines = header_text.split("\r\n");
+        let request_line = lines.next().unwrap_or("");
+        let (method, target, version) = match parse_request_line(request_line) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                warn!(%peer, error = %e, "invalid HTTP request line");
+                write_empty_response(&mut client, 400, "Bad Request").await?;
+                return Ok(());
+            }
+        };
+
+        let header_lines: Vec<&str> = lines.collect();
+        let headers = match parse_request_headers(&header_lines) {
+            Ok(headers) => headers,
+            Err(e) => {
+                warn!(%peer, error = %e, "invalid HTTP request headers");
+                write_empty_response(&mut client, 400, "Bad Request").await?;
+                return Ok(());
+            }
+        };
+        if let Some(auth) = &ctx.proxy_auth
+            && !proxy_basic_ok(&headers.fields, auth)
+        {
+            client
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
 Proxy-Authenticate: Basic realm=\"spike\"\r\n\
 Content-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
-        return Ok(());
-    }
-    if method.eq_ignore_ascii_case("CONNECT") {
-        if !matches!(
-            headers.body,
-            RequestBodyKind::None | RequestBodyKind::ContentLength(0)
-        ) {
+                )
+                .await?;
+            return Ok(());
+        }
+        if method.eq_ignore_ascii_case("CONNECT") {
+            if !matches!(
+                headers.body,
+                RequestBodyKind::None | RequestBodyKind::ContentLength(0)
+            ) {
+                write_empty_response(&mut client, 400, "Bad Request").await?;
+                return Ok(());
+            }
+            let (host, port) = split_host_port(&target, 443)?;
+            let mut meta = base_meta(peer, ctx.in_port, &host, port, "HTTPS");
+            meta.user_agent = headers.first_value("user-agent").map(str::to_string);
+            meta.http_host = headers
+                .first_value("host")
+                .and_then(|value| split_host_port(value, port).ok())
+                .map(|(host, _)| host);
+            let route =
+                resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
+            let policy_name = route.policy.clone();
+            let mut connection = conn_log
+                .start(
+                    peer.to_string(),
+                    host.clone(),
+                    port,
+                    policy_name.clone(),
+                    "connect",
+                )
+                .await;
+            let cid = connection.id();
+            ctx.activity.bind(cid, connection.activity_marker());
+            record_data_plane_request(cid, &route, &host);
+            if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
+                record_data_plane_fallback_chain(&policy_name);
+                info!(%peer, %host, port, id = cid, "HTTP CONNECT");
+                finish_connect_reject(&mut client, &ctx, &host, policy).await;
+                conn_log
+                    .finish(cid, false, Some(format!("rejected by {policy}")))
+                    .await;
+                return Ok(());
+            }
+            match connection
+                .run(engine.dial_with_resolution(
+                    &policy_name,
+                    &host,
+                    port,
+                    route.resolved_addresses,
+                    Some(Arc::clone(&ctx.dns)),
+                    route.proxy_target,
+                ))
+                .await
+            {
+                Ok(remote) => {
+                    let resolved = outbound_route_snapshot(&remote);
+                    log_outbound_connected(&conn_log, cid, resolved).await;
+                    info!(%peer, %host, port, id = cid, "HTTP CONNECT");
+                    let remote = ActivityStream::remote(remote, ctx.activity.clone());
+                    let result = connection
+                        .run(async {
+                            client
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await?;
+                            ctx.activity.add_upload_bytes(client.buffered.len());
+                            relay(client, remote).await
+                        })
+                        .await;
+                    let killed = connection.kill_requested();
+                    conn_log
+                        .finish(
+                            cid,
+                            result.is_ok(),
+                            result.as_ref().err().map(|error| error.to_string()),
+                        )
+                        .await;
+                    if !killed {
+                        result?;
+                    }
+                }
+                Err(error) if connection.kill_requested() => {
+                    record_data_plane_fallback_chain(&policy_name);
+                    conn_log.finish(cid, false, Some(error.to_string())).await;
+                }
+                Err(error) => {
+                    record_data_plane_fallback_chain(&policy_name);
+                    if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
+                        finish_connect_reject(&mut client, &ctx, &host, policy).await;
+                        conn_log.finish(cid, false, Some(error.to_string())).await;
+                        return Ok(());
+                    }
+                    warn!(error = %error, %policy_name, id = cid, "CONNECT dial failed");
+                    write_error_response(
+                        &mut client,
+                        502,
+                        "Bad Gateway",
+                        ctx.general.show_error_page,
+                        &host,
+                        &policy_name,
+                        &error.to_string(),
+                    )
+                    .await?;
+                    conn_log.finish(cid, false, Some(error.to_string())).await;
+                }
+            }
+            return Ok(());
+        }
+
+        if headers.upgrade_requested {
+            write_empty_response(&mut client, 501, "Not Implemented").await?;
+            return Ok(());
+        }
+        if version == "HTTP/1.0" && headers.body == RequestBodyKind::Chunked {
             write_empty_response(&mut client, 400, "Bad Request").await?;
             return Ok(());
         }
-        let (host, port) = split_host_port(&target, 443)?;
-        let mut meta = base_meta(peer, ctx.in_port, &host, port, "HTTPS");
+
+        let (host, port, path) = match parse_absolute_url(&target) {
+            Ok(parts) => parts,
+            Err(e) => {
+                warn!(%peer, error = %e, "invalid absolute HTTP target");
+                write_empty_response(&mut client, 400, "Bad Request").await?;
+                return Ok(());
+            }
+        };
+        let mut meta = base_meta(
+            peer,
+            ctx.in_port,
+            &host,
+            port,
+            if port == 443 { "HTTPS" } else { "HTTP" },
+        );
+        meta.url = Some(target.clone());
         meta.user_agent = headers.first_value("user-agent").map(str::to_string);
         meta.http_host = headers
             .first_value("host")
@@ -102,7 +328,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 host.clone(),
                 port,
                 policy_name.clone(),
-                "connect",
+                "http",
             )
             .await;
         let cid = connection.id();
@@ -110,15 +336,15 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         record_data_plane_request(cid, &route, &host);
         if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
             record_data_plane_fallback_chain(&policy_name);
-            info!(%peer, %host, port, id = cid, "HTTP CONNECT");
-            finish_connect_reject(&mut client, &ctx, &host, policy).await;
+            info!(%peer, %method, %host, port, id = cid, "HTTP request");
+            finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?;
             conn_log
                 .finish(cid, false, Some(format!("rejected by {policy}")))
                 .await;
             return Ok(());
         }
-        match connection
-            .run(engine.dial_with_resolution(
+        let keep_alive = match connection
+            .run(engine.dial_http_with_resolution(
                 &policy_name,
                 &host,
                 port,
@@ -128,21 +354,59 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             ))
             .await
         {
-            Ok(remote) => {
-                let resolved = outbound_route_snapshot(&remote);
+            Ok(dial) => {
+                let resolved = outbound_route_snapshot(&dial.stream);
                 log_outbound_connected(&conn_log, cid, resolved).await;
-                info!(%peer, %host, port, id = cid, "HTTP CONNECT");
-                let mut remote = ActivityStream::remote(remote, ctx.activity.clone());
-                let result = connection
+                info!(%peer, %method, %host, port, id = cid, "HTTP request");
+                let mut remote = ActivityStream::remote(dial.stream, ctx.activity.clone());
+                let out = match dial.forward {
+                    Some(forward) => {
+                        let proxy_target = forward
+                            .proxy_target
+                            .map(|address| absolute_target_with_host(&target, address))
+                            .transpose()?
+                            .unwrap_or_else(|| target.clone());
+                        build_proxy_request_head(
+                            &method,
+                            &proxy_target,
+                            &version,
+                            &host,
+                            port,
+                            &headers,
+                            &forward,
+                        )
+                    }
+                    None => {
+                        build_origin_request_head(&method, &path, &version, &host, port, &headers)
+                    }
+                };
+                let result: Result<bool> = connection
                     .run(async {
-                        client
-                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                            .await?;
-                        if !rest.is_empty() {
-                            ctx.activity.add_upload_bytes(rest.len());
-                            remote.write_all(&rest).await?;
+                        remote.write_all(out.as_bytes()).await?;
+                        if headers.expect_continue && headers.body.has_body() {
+                            client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                         }
-                        relay(client, remote).await
+                        match headers.body {
+                            RequestBodyKind::None => {}
+                            RequestBodyKind::ContentLength(length) => {
+                                forward_content_length(&mut client, &mut remote, length).await?;
+                                ctx.activity.add_upload_bytes(client.take_buffered_reads());
+                            }
+                            RequestBodyKind::Chunked => {
+                                forward_chunked_body(&mut client, &mut remote).await?;
+                                ctx.activity.add_upload_bytes(client.take_buffered_reads());
+                            }
+                        }
+                        let keep_alive = forward_http_response(
+                            &mut remote,
+                            &mut client,
+                            &method,
+                            &version,
+                            &headers,
+                        )
+                        .await;
+                        let _ = remote.shutdown().await;
+                        keep_alive
                     })
                     .await;
                 let killed = connection.kill_requested();
@@ -153,22 +417,24 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                         result.as_ref().err().map(|error| error.to_string()),
                     )
                     .await;
-                if !killed {
-                    result?;
+                if killed {
+                    return Ok(());
                 }
+                result?
             }
             Err(error) if connection.kill_requested() => {
                 record_data_plane_fallback_chain(&policy_name);
                 conn_log.finish(cid, false, Some(error.to_string())).await;
+                return Ok(());
             }
             Err(error) => {
                 record_data_plane_fallback_chain(&policy_name);
                 if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
-                    finish_connect_reject(&mut client, &ctx, &host, policy).await;
+                    finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?;
                     conn_log.finish(cid, false, Some(error.to_string())).await;
                     return Ok(());
                 }
-                warn!(error = %error, %policy_name, id = cid, "CONNECT dial failed");
+                warn!(error = %error, %policy_name, id = cid, "HTTP dial failed");
                 write_error_response(
                     &mut client,
                     502,
@@ -180,166 +446,14 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await?;
                 conn_log.finish(cid, false, Some(error.to_string())).await;
-            }
-        }
-        return Ok(());
-    }
-
-    if headers.upgrade_requested {
-        write_empty_response(&mut client, 501, "Not Implemented").await?;
-        return Ok(());
-    }
-    if version == "HTTP/1.0" && headers.body == RequestBodyKind::Chunked {
-        write_empty_response(&mut client, 400, "Bad Request").await?;
-        return Ok(());
-    }
-
-    let (host, port, path) = match parse_absolute_url(&target) {
-        Ok(parts) => parts,
-        Err(e) => {
-            warn!(%peer, error = %e, "invalid absolute HTTP target");
-            write_empty_response(&mut client, 400, "Bad Request").await?;
-            return Ok(());
-        }
-    };
-    let mut meta = base_meta(
-        peer,
-        ctx.in_port,
-        &host,
-        port,
-        if port == 443 { "HTTPS" } else { "HTTP" },
-    );
-    meta.url = Some(target.clone());
-    meta.user_agent = headers.first_value("user-agent").map(str::to_string);
-    meta.http_host = headers
-        .first_value("host")
-        .and_then(|value| split_host_port(value, port).ok())
-        .map(|(host, _)| host);
-    let route = resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
-    let policy_name = route.policy.clone();
-    let mut connection = conn_log
-        .start(
-            peer.to_string(),
-            host.clone(),
-            port,
-            policy_name.clone(),
-            "http",
-        )
-        .await;
-    let cid = connection.id();
-    ctx.activity.bind(cid, connection.activity_marker());
-    record_data_plane_request(cid, &route, &host);
-    if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
-        record_data_plane_fallback_chain(&policy_name);
-        info!(%peer, %method, %host, port, id = cid, "HTTP request");
-        finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?;
-        conn_log
-            .finish(cid, false, Some(format!("rejected by {policy}")))
-            .await;
-        return Ok(());
-    }
-    match connection
-        .run(engine.dial_http_with_resolution(
-            &policy_name,
-            &host,
-            port,
-            route.resolved_addresses,
-            Some(Arc::clone(&ctx.dns)),
-            route.proxy_target,
-        ))
-        .await
-    {
-        Ok(dial) => {
-            let resolved = outbound_route_snapshot(&dial.stream);
-            log_outbound_connected(&conn_log, cid, resolved).await;
-            info!(%peer, %method, %host, port, id = cid, "HTTP request");
-            let mut remote = ActivityStream::remote(dial.stream, ctx.activity.clone());
-            let out = match dial.forward {
-                Some(forward) => {
-                    let proxy_target = forward
-                        .proxy_target
-                        .map(|address| absolute_target_with_host(&target, address))
-                        .transpose()?
-                        .unwrap_or_else(|| target.clone());
-                    build_proxy_request_head(
-                        &method,
-                        &proxy_target,
-                        &version,
-                        &host,
-                        port,
-                        &headers,
-                        &forward,
-                    )
-                }
-                None => build_origin_request_head(&method, &path, &version, &host, port, &headers),
-            };
-            let result: Result<()> = connection
-                .run(async {
-                    remote.write_all(out.as_bytes()).await?;
-                    if headers.expect_continue && headers.body.has_body() {
-                        client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-                    }
-                    match headers.body {
-                        RequestBodyKind::None => {}
-                        RequestBodyKind::ContentLength(length) => {
-                            ctx.activity.add_upload_bytes(
-                                rest.len()
-                                    .min(usize::try_from(length).unwrap_or(usize::MAX)),
-                            );
-                            forward_content_length(&mut client, &mut remote, &rest, length).await?;
-                        }
-                        RequestBodyKind::Chunked => {
-                            ctx.activity.add_upload_bytes(rest.len());
-                            forward_chunked_body(&mut client, &mut remote, rest).await?;
-                        }
-                    }
-                    // Do NOT shutdown here: stream-based servers (e.g. Hysteria2)
-                    // end the bidirectional copy as soon as the client half-closes,
-                    // which would drop the response before it is relayed back.
-                    let copy_result = tokio::io::copy(&mut remote, &mut client).await;
-                    let _ = remote.shutdown().await;
-                    copy_result?;
-                    Ok(())
-                })
-                .await;
-            let killed = connection.kill_requested();
-            conn_log
-                .finish(
-                    cid,
-                    result.is_ok(),
-                    result.as_ref().err().map(|error| error.to_string()),
-                )
-                .await;
-            if !killed {
-                result?;
-            }
-        }
-        Err(error) if connection.kill_requested() => {
-            record_data_plane_fallback_chain(&policy_name);
-            conn_log.finish(cid, false, Some(error.to_string())).await;
-        }
-        Err(error) => {
-            record_data_plane_fallback_chain(&policy_name);
-            if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
-                finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?;
-                conn_log.finish(cid, false, Some(error.to_string())).await;
                 return Ok(());
             }
-            warn!(error = %error, %policy_name, id = cid, "HTTP dial failed");
-            write_error_response(
-                &mut client,
-                502,
-                "Bad Gateway",
-                ctx.general.show_error_page,
-                &host,
-                &policy_name,
-                &error.to_string(),
-            )
-            .await?;
-            conn_log.finish(cid, false, Some(error.to_string())).await;
+        };
+        ctx.activity.clear_binding();
+        if !keep_alive {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -370,12 +484,221 @@ struct ParsedRequestHeaders {
     connection_tokens: HashSet<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseBodyKind {
+    None,
+    ContentLength(u64),
+    Chunked,
+    UntilEof,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedResponseHead {
+    status_line: String,
+    status: u16,
+    fields: Vec<HeaderField>,
+    body: ResponseBodyKind,
+    connection_tokens: HashSet<String>,
+}
+
 impl ParsedRequestHeaders {
     fn first_value(&self, name: &str) -> Option<&str> {
         self.fields
             .iter()
             .find(|field| field.name.eq_ignore_ascii_case(name))
             .map(|field| field.value.as_str())
+    }
+}
+
+fn request_allows_persistence(version: &str, headers: &ParsedRequestHeaders) -> bool {
+    if headers.connection_tokens.contains("close") {
+        return false;
+    }
+    version == "HTTP/1.1" || headers.connection_tokens.contains("keep-alive")
+}
+
+fn parse_response_head(bytes: &[u8], request_method: &str) -> Result<ParsedResponseHead> {
+    let text = std::str::from_utf8(bytes).context("HTTP response headers not utf-8")?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().context("missing HTTP response status line")?;
+    let mut status_parts = status_line.splitn(3, ' ');
+    let version = status_parts.next().unwrap_or("");
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        bail!("unsupported HTTP response version `{version}`");
+    }
+    let status_text = status_parts
+        .next()
+        .context("missing HTTP response status")?;
+    if status_text.len() != 3 || !status_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid HTTP response status");
+    }
+    let status = status_text
+        .parse::<u16>()
+        .context("invalid HTTP response status")?;
+    if !(100..=999).contains(&status) {
+        bail!("invalid HTTP response status");
+    }
+
+    let header_lines: Vec<&str> = lines.collect();
+    if header_lines.len() > 256 {
+        bail!("too many HTTP response headers");
+    }
+    let mut fields = Vec::new();
+    for line in header_lines {
+        if !line.is_empty() {
+            fields.push(parse_header_field(line)?);
+        }
+    }
+
+    let content_lengths: Vec<&str> = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("content-length"))
+        .map(|field| field.value.as_str())
+        .collect();
+    if content_lengths.len() > 1 {
+        bail!("multiple response Content-Length headers are not accepted");
+    }
+    let content_length = content_lengths
+        .first()
+        .map(|raw| {
+            if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                bail!("invalid response Content-Length");
+            }
+            raw.parse::<u64>()
+                .context("response Content-Length out of range")
+        })
+        .transpose()?;
+    let transfer_encodings: Vec<&str> = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|field| field.value.as_str())
+        .collect();
+    if transfer_encodings.len() > 1 {
+        bail!("multiple response Transfer-Encoding headers are not accepted");
+    }
+    let chunked = match transfer_encodings.first() {
+        Some(value) if value.eq_ignore_ascii_case("chunked") => true,
+        Some(_) => bail!("unsupported response Transfer-Encoding"),
+        None => false,
+    };
+    if content_length.is_some() && chunked {
+        bail!("response Content-Length and Transfer-Encoding cannot be combined");
+    }
+
+    let mut connection_tokens = HashSet::new();
+    for field in fields.iter().filter(|field| {
+        field.name.eq_ignore_ascii_case("connection")
+            || field.name.eq_ignore_ascii_case("proxy-connection")
+    }) {
+        for token in field.value.split(',') {
+            let token = token.trim();
+            if !is_http_token(token) {
+                bail!("invalid response Connection header token");
+            }
+            connection_tokens.insert(token.to_ascii_lowercase());
+        }
+    }
+
+    let body = if request_method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&status)
+        || matches!(status, 204 | 304)
+    {
+        ResponseBodyKind::None
+    } else if chunked {
+        ResponseBodyKind::Chunked
+    } else if let Some(length) = content_length {
+        ResponseBodyKind::ContentLength(length)
+    } else {
+        ResponseBodyKind::UntilEof
+    };
+    Ok(ParsedResponseHead {
+        status_line: status_line.to_string(),
+        status,
+        fields,
+        body,
+        connection_tokens,
+    })
+}
+
+fn build_downstream_response_head(
+    response: &ParsedResponseHead,
+    keep_alive: Option<bool>,
+) -> String {
+    let mut head = format!("{}\r\n", response.status_line);
+    for field in &response.fields {
+        let name = field.name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "connection" | "proxy-connection" | "keep-alive" | "upgrade"
+        ) || response.connection_tokens.contains(&name)
+        {
+            continue;
+        }
+        head.push_str(&field.name);
+        head.push_str(": ");
+        head.push_str(&field.value);
+        head.push_str("\r\n");
+    }
+    match keep_alive {
+        Some(true) => head.push_str("Connection: keep-alive\r\n"),
+        Some(false) => head.push_str("Connection: close\r\n"),
+        None => {}
+    }
+    head.push_str("\r\n");
+    head
+}
+
+async fn forward_http_response<R, S>(
+    remote: &mut R,
+    client: &mut BufferedStream<S>,
+    request_method: &str,
+    request_version: &str,
+    request_headers: &ParsedRequestHeaders,
+) -> Result<bool>
+where
+    R: AsyncRead + Unpin,
+    S: AsyncWrite + Unpin,
+{
+    let mut remote = BufferedStream::new(remote, &[]);
+    let mut informational = 0usize;
+    loop {
+        let response_bytes = remote
+            .read_header_block()
+            .await?
+            .context("remote closed before HTTP response headers")?;
+        let response = parse_response_head(&response_bytes, request_method)?;
+        if (100..200).contains(&response.status) && response.status != 101 {
+            informational += 1;
+            if informational > 16 {
+                bail!("too many informational HTTP responses");
+            }
+            client
+                .write_all(build_downstream_response_head(&response, None).as_bytes())
+                .await?;
+            continue;
+        }
+
+        let self_delimited = response.body != ResponseBodyKind::UntilEof;
+        let keep_alive = request_allows_persistence(request_version, request_headers)
+            && self_delimited
+            && response.status != 101;
+        client
+            .write_all(build_downstream_response_head(&response, Some(keep_alive)).as_bytes())
+            .await?;
+        match response.body {
+            ResponseBodyKind::None => {}
+            ResponseBodyKind::ContentLength(length) => {
+                let copied = tokio::io::copy(&mut (&mut remote).take(length), client).await?;
+                if copied != length {
+                    bail!("remote closed before response Content-Length body completed");
+                }
+            }
+            ResponseBodyKind::Chunked => forward_chunked_body(&mut remote, client).await?,
+            ResponseBodyKind::UntilEof => {
+                tokio::io::copy(&mut remote, client).await?;
+            }
+        }
+        return Ok(keep_alive);
     }
 }
 
@@ -683,40 +1006,29 @@ fn host_header_value(host: &str, port: u16) -> String {
     }
 }
 
-async fn forward_content_length<R, W>(
-    client: &mut R,
-    remote: &mut W,
-    initial: &[u8],
-    length: u64,
-) -> Result<()>
+async fn forward_content_length<R, W>(client: &mut R, remote: &mut W, length: u64) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let initial_len = initial
-        .len()
-        .min(usize::try_from(length).unwrap_or(usize::MAX));
-    remote.write_all(&initial[..initial_len]).await?;
-    let remaining = length - initial_len as u64;
-    let copied = tokio::io::copy(&mut (&mut *client).take(remaining), remote).await?;
-    if copied != remaining {
+    let copied = tokio::io::copy(&mut (&mut *client).take(length), remote).await?;
+    if copied != length {
         bail!("client closed before Content-Length body completed");
     }
     Ok(())
 }
 
-async fn forward_chunked_body<R, W>(client: &mut R, remote: &mut W, initial: Vec<u8>) -> Result<()>
+async fn forward_chunked_body<S, W>(client: &mut BufferedStream<S>, remote: &mut W) -> Result<()>
 where
-    R: AsyncRead + Unpin,
+    S: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     const MAX_CHUNK_LINE: usize = 8 * 1024;
     const MAX_TRAILER_BYTES: usize = 64 * 1024;
     const MAX_TRAILER_FIELDS: usize = 256;
 
-    let mut reader = BufReader::new(Cursor::new(initial).chain(client));
     loop {
-        let line = read_crlf_line(&mut reader, MAX_CHUNK_LINE).await?;
+        let line = client.read_crlf_line(MAX_CHUNK_LINE).await?;
         let line_text = std::str::from_utf8(&line).context("chunk line is not UTF-8")?;
         let size_text = line_text
             .split_once(';')
@@ -732,7 +1044,7 @@ where
             let mut trailer_bytes = 0usize;
             let mut trailer_fields = 0usize;
             loop {
-                let trailer = read_crlf_line(&mut reader, MAX_CHUNK_LINE).await?;
+                let trailer = client.read_crlf_line(MAX_CHUNK_LINE).await?;
                 trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
                 if trailer_bytes > MAX_TRAILER_BYTES {
                     bail!("HTTP chunk trailers too large");
@@ -763,50 +1075,17 @@ where
             }
         }
 
-        let copied = tokio::io::copy(&mut (&mut reader).take(size), remote).await?;
+        let copied = tokio::io::copy(&mut (&mut *client).take(size), remote).await?;
         if copied != size {
             bail!("client closed before chunk completed");
         }
         let mut terminator = [0u8; 2];
-        reader.read_exact(&mut terminator).await?;
+        client.read_exact(&mut terminator).await?;
         if terminator != *b"\r\n" {
             bail!("invalid chunk terminator");
         }
         remote.write_all(b"\r\n").await?;
     }
-}
-
-async fn read_crlf_line<R>(reader: &mut R, max_len: usize) -> Result<Vec<u8>>
-where
-    R: AsyncBufRead + Unpin,
-{
-    let mut line = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            bail!("client closed before HTTP body completed");
-        }
-        if let Some(end) = available.iter().position(|byte| *byte == b'\n') {
-            let consumed = end + 1;
-            if line.len().saturating_add(consumed) > max_len {
-                bail!("HTTP chunk line too large");
-            }
-            line.extend_from_slice(&available[..consumed]);
-            reader.consume(consumed);
-            break;
-        }
-        if line.len().saturating_add(available.len()) > max_len {
-            bail!("HTTP chunk line too large");
-        }
-        let consumed = available.len();
-        line.extend_from_slice(available);
-        reader.consume(consumed);
-    }
-    if !line.ends_with(b"\r\n") {
-        bail!("HTTP body line must end with CRLF");
-    }
-    line.truncate(line.len() - 2);
-    Ok(line)
 }
 
 async fn write_empty_response<S>(client: &mut S, status: u16, reason: &str) -> Result<()>
@@ -1785,10 +2064,13 @@ mod tests {
 
     #[tokio::test]
     async fn content_length_does_not_forward_a_following_request() {
-        let mut client = Cursor::new(b"cGET /second HTTP/1.1\r\n\r\n".to_vec());
+        let mut client = BufferedStream::new(
+            Cursor::new(Vec::<u8>::new()),
+            b"abcGET /second HTTP/1.1\r\n\r\n",
+        );
         let (mut remote_writer, mut remote_reader) = tokio::io::duplex(64);
 
-        forward_content_length(&mut client, &mut remote_writer, b"ab", 3)
+        forward_content_length(&mut client, &mut remote_writer, 3)
             .await
             .unwrap();
         drop(remote_writer);
@@ -1796,7 +2078,7 @@ mod tests {
         remote_reader.read_to_end(&mut forwarded).await.unwrap();
 
         assert_eq!(forwarded, b"abc");
-        assert_eq!(client.position(), 1);
+        assert_eq!(client.buffered, b"GET /second HTTP/1.1\r\n\r\n");
     }
 
     #[tokio::test]
@@ -1804,10 +2086,10 @@ mod tests {
         let initial =
             b"4;ignored=yes\r\nWiki\r\n0\r\nX-Test: yes\r\n\r\nGET /second HTTP/1.1\r\n\r\n"
                 .to_vec();
-        let mut client = Cursor::new(Vec::<u8>::new());
+        let mut client = BufferedStream::new(Cursor::new(Vec::<u8>::new()), &initial);
         let (mut remote_writer, mut remote_reader) = tokio::io::duplex(128);
 
-        forward_chunked_body(&mut client, &mut remote_writer, initial)
+        forward_chunked_body(&mut client, &mut remote_writer)
             .await
             .unwrap();
         drop(remote_writer);
@@ -1815,6 +2097,115 @@ mod tests {
         remote_reader.read_to_end(&mut forwarded).await.unwrap();
 
         assert_eq!(forwarded, b"4\r\nWiki\r\n0\r\nX-Test: yes\r\n\r\n");
+        assert_eq!(client.buffered, b"GET /second HTTP/1.1\r\n\r\n");
+    }
+
+    async fn forwarded_response(
+        response: &[u8],
+        method: &str,
+        version: &str,
+        request_headers: &[&str],
+    ) -> Result<(bool, Vec<u8>)> {
+        let headers = parse_request_headers(request_headers)?;
+        let mut remote = Cursor::new(response.to_vec());
+        let (client_stream, mut client_reader) = tokio::io::duplex(4096);
+        let mut client = BufferedStream::new(client_stream, &[]);
+        let keep_alive =
+            forward_http_response(&mut remote, &mut client, method, version, &headers).await?;
+        drop(client);
+        let mut output = Vec::new();
+        client_reader.read_to_end(&mut output).await?;
+        Ok((keep_alive, output))
+    }
+
+    #[tokio::test]
+    async fn self_delimited_responses_keep_the_client_connection_alive() {
+        let (content_length_keep_alive, content_length) = forwarded_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\none",
+            "GET",
+            "HTTP/1.1",
+            &["Host: origin.example.test"],
+        )
+        .await
+        .unwrap();
+        assert!(content_length_keep_alive);
+        assert!(content_length.starts_with(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\none"
+        ));
+
+        let (chunked_keep_alive, chunked) = forwarded_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n",
+            "GET",
+            "HTTP/1.1",
+            &["Host: origin.example.test"],
+        )
+        .await
+        .unwrap();
+        assert!(chunked_keep_alive);
+        assert!(chunked.ends_with(b"\r\n\r\n3\r\ntwo\r\n0\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn persistence_respects_request_version_and_connection_close() {
+        for (version, headers) in [
+            ("HTTP/1.0", vec!["Host: origin.example.test"]),
+            (
+                "HTTP/1.1",
+                vec!["Host: origin.example.test", "Connection: close"],
+            ),
+        ] {
+            let (keep_alive, output) =
+                forwarded_response(b"HTTP/1.1 204 No Content\r\n\r\n", "GET", version, &headers)
+                    .await
+                    .unwrap();
+            assert!(!keep_alive);
+            assert!(output.ends_with(b"Connection: close\r\n\r\n"));
+        }
+
+        let (keep_alive, _) = forwarded_response(
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            "GET",
+            "HTTP/1.0",
+            &["Host: origin.example.test", "Connection: keep-alive"],
+        )
+        .await
+        .unwrap();
+        assert!(keep_alive);
+    }
+
+    #[tokio::test]
+    async fn close_delimited_response_closes_the_client_connection() {
+        let (keep_alive, output) = forwarded_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody-to-eof",
+            "GET",
+            "HTTP/1.1",
+            &["Host: origin.example.test"],
+        )
+        .await
+        .unwrap();
+
+        assert!(!keep_alive);
+        assert!(
+            output
+                .windows(19)
+                .any(|part| part == b"Connection: close\r\n")
+        );
+        assert!(output.ends_with(b"body-to-eof"));
+    }
+
+    #[tokio::test]
+    async fn head_response_never_consumes_a_body() {
+        let (keep_alive, output) = forwarded_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n",
+            "HEAD",
+            "HTTP/1.1",
+            &["Host: origin.example.test"],
+        )
+        .await
+        .unwrap();
+
+        assert!(keep_alive);
+        assert!(output.ends_with(b"Connection: keep-alive\r\n\r\n"));
     }
 
     #[test]

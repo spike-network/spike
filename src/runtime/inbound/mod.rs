@@ -19,6 +19,7 @@ use crate::runtime::stats::ConnectionActivityMarker;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::stream::{AnyStream, format_route_chain};
 use anyhow::Result;
+use arc_swap::ArcSwapOption;
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
@@ -215,8 +216,8 @@ pub(crate) struct InboundCtx {
 #[derive(Clone)]
 pub(crate) struct ConnectionActivity {
     sender: watch::Sender<Instant>,
-    connection_marker: Arc<std::sync::OnceLock<ConnectionActivityMarker>>,
-    connection_id: Arc<std::sync::OnceLock<u64>>,
+    connection_marker: Arc<ArcSwapOption<ConnectionActivityMarker>>,
+    connection_id: Arc<std::sync::atomic::AtomicU64>,
     epoch: Instant,
     last_activity_us: Arc<std::sync::atomic::AtomicU64>,
     last_sent_us: Arc<std::sync::atomic::AtomicU64>,
@@ -251,8 +252,8 @@ impl ConnectionActivity {
         (
             Self {
                 sender,
-                connection_marker: Arc::new(std::sync::OnceLock::new()),
-                connection_id: Arc::new(std::sync::OnceLock::new()),
+                connection_marker: Arc::new(ArcSwapOption::empty()),
+                connection_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 epoch,
                 last_activity_us: Arc::clone(&last_activity_us),
                 last_sent_us: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -267,12 +268,25 @@ impl ConnectionActivity {
 
     pub(crate) fn bind(&self, connection_id: u64, marker: ConnectionActivityMarker) {
         marker.mark();
-        let _ = self.connection_marker.set(marker);
-        let _ = self.connection_id.set(connection_id);
+        self.connection_marker.store(Some(Arc::new(marker)));
+        self.connection_id
+            .store(connection_id, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn clear_binding(&self) {
+        self.connection_marker.store(None);
+        self.connection_id
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn connection_id(&self) -> Option<u64> {
-        self.connection_id.get().copied()
+        match self
+            .connection_id
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            0 => None,
+            connection_id => Some(connection_id),
+        }
     }
 
     pub(crate) fn mark(&self) {
@@ -280,7 +294,8 @@ impl ConnectionActivity {
         let now = Instant::now();
         let elapsed_us = now.duration_since(self.epoch).as_micros() as u64;
         self.record_elapsed_us(elapsed_us);
-        if let Some(marker) = self.connection_marker.get() {
+        let marker = self.connection_marker.load();
+        if let Some(marker) = marker.as_ref() {
             marker.mark();
         }
         let last_sent = self.last_sent_us.load(Ordering::Relaxed);
@@ -302,7 +317,8 @@ impl ConnectionActivity {
     }
 
     pub(crate) fn add_upload_bytes(&self, bytes: usize) {
-        if let Some(marker) = self.connection_marker.get() {
+        let marker = self.connection_marker.load();
+        if let Some(marker) = marker.as_ref() {
             marker.add_upload_bytes(bytes);
         }
     }
@@ -352,12 +368,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<S> {
             this.activity.mark();
             match this.role {
                 ActivityStreamRole::Client => {
-                    if let Some(marker) = this.activity.connection_marker.get() {
+                    let marker = this.activity.connection_marker.load();
+                    if let Some(marker) = marker.as_ref() {
                         marker.add_upload_bytes(read);
                     }
                 }
                 ActivityStreamRole::Remote => {
-                    if let Some(marker) = this.activity.connection_marker.get() {
+                    let marker = this.activity.connection_marker.load();
+                    if let Some(marker) = marker.as_ref() {
                         marker.record_first_remote_byte();
                     }
                 }
@@ -379,9 +397,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
             this.activity.mark();
             if this.role == ActivityStreamRole::Client
                 && let Poll::Ready(Ok(written)) = &result
-                && let Some(marker) = this.activity.connection_marker.get()
             {
-                marker.add_download_bytes(*written);
+                let marker = this.activity.connection_marker.load();
+                if let Some(marker) = marker.as_ref() {
+                    marker.add_download_bytes(*written);
+                }
             }
         }
         result
@@ -747,5 +767,43 @@ mod tests {
         let latency = log.runtime_metrics().latency_snapshot();
         assert_eq!(latency.first_remote_byte.count, 1);
         assert_eq!(latency.first_remote_byte.buckets.last().copied(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn connection_activity_can_be_rebound_between_http_requests() {
+        let log = ConnectionLog::new(16);
+        let first = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "first.example.test".into(),
+                80,
+                "DIRECT".into(),
+                "http",
+            )
+            .await;
+        let second = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "second.example.test".into(),
+                80,
+                "DIRECT".into(),
+                "http",
+            )
+            .await;
+        let (activity, _receiver) = ConnectionActivity::channel();
+
+        activity.bind(first.id(), first.activity_marker());
+        activity.add_upload_bytes(11);
+        activity.bind(second.id(), second.activity_marker());
+        activity.add_upload_bytes(22);
+        activity.clear_binding();
+        activity.add_upload_bytes(44);
+
+        let (_, live, _) = log.snapshot().await;
+        let first_record = live.iter().find(|record| record.id == first.id()).unwrap();
+        let second_record = live.iter().find(|record| record.id == second.id()).unwrap();
+        assert_eq!(first_record.upload_bytes, 11);
+        assert_eq!(second_record.upload_bytes, 22);
+        assert_eq!(activity.connection_id(), None);
     }
 }
