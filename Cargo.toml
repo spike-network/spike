@@ -178,6 +178,9 @@ name = "hotpath"
 harness = false
 required-features = ["bench-internals"]
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 lto = true
 codegen-units = 1
