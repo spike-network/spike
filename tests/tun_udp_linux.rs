@@ -6,6 +6,8 @@ use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -14,22 +16,89 @@ const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
 struct TempRoot(PathBuf);
 
 impl TempRoot {
-    fn new(api_port: u16) -> Self {
+    fn new(api_port: u16, resolver: SocketAddr) -> Self {
         let path =
             std::env::temp_dir().join(format!("spike-tun-udp-{}-{api_port}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         std::fs::write(
             path.join("Profile.conf"),
-            "[General]\n\
+            format!(
+                "[General]\n\
              loglevel = info\n\
              mixed-port = 0\n\
              hijack-dns = 127.0.0.1:0\n\
+             dns-server = {resolver}\n\
              [Rule]\n\
              DOMAIN,fake.example.test,DIRECT\n\
-             FINAL,REJECT\n",
+             FINAL,REJECT\n"
+            ),
         )
         .unwrap();
         Self(path)
+    }
+}
+
+struct ResolverServer {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ResolverServer {
+    fn start() -> Self {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut query = [0_u8; 2048];
+            while !thread_stop.load(Ordering::Relaxed) {
+                let (read, peer) = match socket.recv_from(&mut query) {
+                    Ok(received) => received,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("resolver receive failed: {error}"),
+                };
+                assert!(read >= 16, "short resolver query");
+                let qtype = u16::from_be_bytes([query[read - 4], query[read - 3]]);
+                let answers = u16::from(qtype == 1);
+                let mut response = Vec::with_capacity(read + 16);
+                response.extend_from_slice(&query[..2]);
+                response.extend_from_slice(&[0x81, 0x80, 0, 1]);
+                response.extend_from_slice(&answers.to_be_bytes());
+                response.extend_from_slice(&[0, 0, 0, 0]);
+                response.extend_from_slice(&query[12..read]);
+                if qtype == 1 {
+                    response.extend_from_slice(&[
+                        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1,
+                    ]);
+                }
+                socket.send_to(&response, peer).unwrap();
+            }
+        });
+        Self {
+            address,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for ResolverServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
     }
 }
 
@@ -269,10 +338,12 @@ fn connected_client(target: SocketAddr) -> UdpSocket {
     socket
 }
 
-fn exchange(socket: &UdpSocket, request: &[u8]) -> Vec<u8> {
+fn exchange(socket: &UdpSocket, request: &[u8], phase: &str) -> Vec<u8> {
     socket.send(request).unwrap();
     let mut response = vec![0u8; 8_192];
-    let read = socket.recv(&mut response).unwrap();
+    let read = socket
+        .recv(&mut response)
+        .unwrap_or_else(|error| panic!("{phase} response failed: {error}"));
     response.truncate(read);
     response
 }
@@ -326,7 +397,8 @@ fn privileged_tun_udp_datagram_dns_and_idle_recovery() {
     assert!(std::path::Path::new("/dev/net/tun").exists());
 
     let api_port = reserve_port();
-    let root = TempRoot::new(api_port);
+    let resolver = ResolverServer::start();
+    let root = TempRoot::new(api_port, resolver.address);
     let tun_name = format!("spu{:x}", std::process::id());
     assert!(tun_name.len() <= 15);
     let echo_server = UdpServer::echo();
@@ -336,7 +408,7 @@ fn privileged_tun_udp_datagram_dns_and_idle_recovery() {
 
     let echo_client = connected_client(SocketAddr::from((fake_ip, echo_server.address.port())));
     assert_eq!(
-        exchange(&echo_client, b"ordinary-one"),
+        exchange(&echo_client, b"ordinary-one", "initial echo"),
         b"echo:ordinary-one"
     );
     let first_id = wait_for_live_udp(&runtime, echo_server.address.port(), None);
@@ -362,7 +434,7 @@ fn privileged_tun_udp_datagram_dns_and_idle_recovery() {
     assert_eq!(first["ok"], true);
 
     assert_eq!(
-        exchange(&echo_client, b"ordinary-two"),
+        exchange(&echo_client, b"ordinary-two", "post-idle echo"),
         b"echo:ordinary-two"
     );
     let second_id = wait_for_live_udp(&runtime, echo_server.address.port(), Some(first_id));
@@ -374,11 +446,14 @@ fn privileged_tun_udp_datagram_dns_and_idle_recovery() {
     let mut expected_large_response = b"echo:".to_vec();
     expected_large_response.extend_from_slice(&large_payload);
     assert_eq!(
-        exchange(&echo_client, &large_payload),
+        exchange(&echo_client, &large_payload, "fragmented echo"),
         expected_large_response
     );
+    let fragmented_id = wait_for_live_udp(&runtime, echo_server.address.port(), Some(second_id));
+    let fragmented = wait_for_recent(&runtime, fragmented_id);
+    assert_eq!(fragmented["ok"], true);
 
-    let response = exchange(&dns_client, &query);
+    let response = exchange(&dns_client, &query, "non-hijacked DNS");
     assert!(response.len() > 12);
     assert_eq!(&response[..4], &[0x4a, 0x71, 0x81, 0x80]);
     assert_eq!(&response[6..8], &[0, 1]);

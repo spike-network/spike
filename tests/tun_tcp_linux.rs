@@ -7,6 +7,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15,22 +17,86 @@ const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
 struct TempRoot(PathBuf);
 
 impl TempRoot {
-    fn new(api_port: u16) -> Self {
+    fn new(api_port: u16, resolver: SocketAddr) -> Self {
         let path =
             std::env::temp_dir().join(format!("spike-tun-tcp-{}-{api_port}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         std::fs::write(
             path.join("Profile.conf"),
-            "[General]\n\
+            format!(
+                "[General]\n\
              loglevel = info\n\
              mixed-port = 0\n\
              hijack-dns = 127.0.0.1:0\n\
+             dns-server = {resolver}\n\
              [Rule]\n\
              DOMAIN,fake.example.test,DIRECT\n\
-             FINAL,REJECT\n",
+             FINAL,REJECT\n"
+            ),
         )
         .unwrap();
         Self(path)
+    }
+}
+
+struct ResolverServer {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ResolverServer {
+    fn start() -> Self {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut query = [0_u8; 2048];
+            while !thread_stop.load(Ordering::Relaxed) {
+                let (read, peer) = match socket.recv_from(&mut query) {
+                    Ok(received) => received,
+                    Err(error)
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("resolver receive failed: {error}"),
+                };
+                assert!(read >= 16, "short resolver query");
+                let qtype = u16::from_be_bytes([query[read - 4], query[read - 3]]);
+                let answers = u16::from(qtype == 1);
+                let mut response = Vec::with_capacity(read + 16);
+                response.extend_from_slice(&query[..2]);
+                response.extend_from_slice(&[0x81, 0x80, 0, 1]);
+                response.extend_from_slice(&answers.to_be_bytes());
+                response.extend_from_slice(&[0, 0, 0, 0]);
+                response.extend_from_slice(&query[12..read]);
+                if qtype == 1 {
+                    response.extend_from_slice(&[
+                        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1,
+                    ]);
+                }
+                socket.send_to(&response, peer).unwrap();
+            }
+        });
+        Self {
+            address,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for ResolverServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
     }
 }
 
@@ -277,7 +343,10 @@ fn wait_for_live_tun(runtime: &RuntimeChild, excluded_id: Option<u64>) -> u64 {
         {
             return connection["id"].as_u64().unwrap();
         }
-        assert!(Instant::now() < deadline, "TUN flow was not tracked");
+        assert!(
+            Instant::now() < deadline,
+            "TUN flow was not tracked: {snapshot}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -293,7 +362,8 @@ fn privileged_tun_tcp_roundtrip_half_close_backpressure_and_cancellation() {
     assert!(std::path::Path::new("/dev/net/tun").exists());
 
     let api_port = reserve_port();
-    let root = TempRoot::new(api_port);
+    let resolver = ResolverServer::start();
+    let root = TempRoot::new(api_port, resolver.address);
     let tun_name = format!("spt{:x}", std::process::id());
     assert!(tun_name.len() <= 15);
     let server = TestServer::start();

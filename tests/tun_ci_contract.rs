@@ -59,6 +59,10 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "net.ipv4.ping_group_range",
         "trap cleanup EXIT",
         "sudo ip netns delete",
+        "endurance_rounds=3",
+        "for endurance_round in $(seq 1 \"${endurance_rounds}\")",
+        "capture interface leaked after endurance round",
+        "Spike process leaked after endurance round",
     ] {
         assert!(WORKFLOW.contains(required), "missing `{required}`");
     }
