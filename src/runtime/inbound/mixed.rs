@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tracing::{debug, info};
+use tracing::debug;
 
 use super::http;
 use super::socks5;
@@ -63,7 +63,7 @@ pub async fn handle_connection(
         if let Some(connection_id) = activity.connection_id() {
             conn_log.finish_idle_timeout(connection_id).await;
         }
-        info!(
+        debug!(
             %peer,
             timeout_ms = timeout.as_millis(),
             "connection closed after idle timeout"

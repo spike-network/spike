@@ -1523,7 +1523,7 @@ where
         && let Some(timeout) = inbound::idle_timeout_duration(error)
     {
         conn_log.finish_idle_timeout(connection_id).await;
-        info!(
+        tracing::debug!(
             peer = %source,
             target = %destination,
             timeout_ms = timeout.as_millis(),
