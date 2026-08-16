@@ -824,7 +824,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
         );
     }
 
-    // The second absolute-form request must not cross the first request's authority boundary.
+    // A persistent proxy connection must route each absolute-form request to its own authority.
     let first_upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let first_port = first_upstream.local_addr().unwrap().port();
     let second_upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -851,6 +851,28 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
             .unwrap();
         request
     });
+    let second_server = tokio::spawn(async move {
+        let (mut socket, _) = second_upstream.accept().await.unwrap();
+        let mut request = Vec::new();
+        loop {
+            let mut chunk = [0_u8; 1024];
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "proxy closed before completing request headers");
+            request.extend_from_slice(&chunk[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+            assert!(
+                request.len() <= 16 * 1024,
+                "forwarded headers are too large"
+            );
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nTWO")
+            .await
+            .unwrap();
+        request
+    });
 
     let mut proxy = TcpStream::connect(loopback(http_port)).await.unwrap();
     let pipelined = format!(
@@ -861,6 +883,13 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     proxy.shutdown().await.unwrap();
     let response = read_to_end_with_timeout(&mut proxy).await;
     assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert_eq!(
+        response
+            .windows(b"HTTP/1.1 200 OK\r\n".len())
+            .filter(|window| *window == b"HTTP/1.1 200 OK\r\n")
+            .count(),
+        2
+    );
 
     let first_request = tokio::time::timeout(Duration::from_secs(3), first_server)
         .await
@@ -871,9 +900,13 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     assert!(first_request.contains(&format!("Host: 127.0.0.1:{first_port}\r\n")));
     assert!(!first_request.contains("/second"));
     assert!(!first_request.contains("second.invalid"));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), second_upstream.accept())
-            .await
-            .is_err()
-    );
+    let second_request = tokio::time::timeout(Duration::from_secs(3), second_server)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_request = String::from_utf8(second_request).unwrap();
+    assert!(second_request.starts_with("GET /second HTTP/1.1\r\n"));
+    assert!(second_request.contains(&format!("Host: 127.0.0.1:{second_port}\r\n")));
+    assert!(!second_request.contains("/first"));
+    assert!(!second_request.contains("first.invalid"));
 }
