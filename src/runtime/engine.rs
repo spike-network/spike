@@ -1279,6 +1279,7 @@ fn track_tun_connection(
                 Arc::clone(&snap.geoip),
                 Arc::clone(&snap.process_metadata),
                 Arc::clone(&snap.client_metadata),
+                Arc::clone(&snap.devices),
                 gateway,
                 tcp_idle_timeout,
                 "tun-tcp",
@@ -1336,6 +1337,7 @@ fn track_tproxy_connection(
                 Arc::clone(&snap.geoip),
                 Arc::clone(&snap.process_metadata),
                 Arc::clone(&snap.client_metadata),
+                Arc::clone(&snap.devices),
                 gateway,
                 tcp_idle_timeout,
                 "tproxy-tcp",
@@ -1364,6 +1366,7 @@ async fn handle_transparent_tcp<S>(
     geoip: Arc<crate::runtime::geoip::GeoDb>,
     process_resolver: Arc<crate::runtime::process::ProcessMetadataResolver>,
     client_resolver: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
+    devices: Arc<crate::runtime::device::DeviceRegistry>,
     gateway: Arc<crate::runtime::capture::gateway::GatewayRuntimePolicy>,
     tcp_idle_timeout: Duration,
     kind: &'static str,
@@ -1390,6 +1393,7 @@ where
             dns,
             process_resolver,
             client_resolver,
+            devices,
             gateway.plan().interfaces.clone(),
             client_scope,
             dns_kind,
@@ -1401,7 +1405,7 @@ where
     let host = fake_domain
         .clone()
         .unwrap_or_else(|| destination.ip().to_string());
-    let (process, client_metadata) = tokio::join!(
+    let (process, mut client_metadata) = tokio::join!(
         process_resolver.resolve(
             crate::runtime::process::TransportProtocol::Tcp,
             source,
@@ -1410,6 +1414,7 @@ where
         ),
         client_resolver.resolve(source.ip(), client_scope, &gateway.plan().interfaces),
     );
+    devices.enrich(&mut client_metadata);
     let mut meta = crate::runtime::router::RequestMeta {
         host: host.clone(),
         port: destination.port(),
@@ -1572,6 +1577,7 @@ async fn handle_transparent_dns_tcp<S>(
     dns: Arc<crate::runtime::dns::DnsResolver>,
     process_resolver: Arc<crate::runtime::process::ProcessMetadataResolver>,
     client_resolver: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
+    devices: Arc<crate::runtime::device::DeviceRegistry>,
     gateway_interfaces: Vec<String>,
     client_scope: crate::runtime::capture::gateway::GatewayClientScope,
     kind: &'static str,
@@ -1590,7 +1596,7 @@ where
         )
         .await;
     let connection_id = connection.id();
-    let (process, client_metadata) = tokio::join!(
+    let (process, mut client_metadata) = tokio::join!(
         process_resolver.resolve(
             crate::runtime::process::TransportProtocol::Tcp,
             source,
@@ -1599,6 +1605,7 @@ where
         ),
         client_resolver.resolve(source.ip(), client_scope, &gateway_interfaces),
     );
+    devices.enrich(&mut client_metadata);
     conn_log
         .set_process_metadata(connection_id, Some(process.control()))
         .await;

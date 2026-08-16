@@ -223,7 +223,9 @@ impl Profile {
 pub fn classify_section(name: &str) -> SectionKind {
     match name.to_ascii_lowercase().as_str() {
         "general" | "replica" | "mitm" | "mtproto" => SectionKind::KeyValue,
-        "proxy" | "proxy group" | "host" | "script" | "panel" | "keystore" => SectionKind::Named,
+        "proxy" | "proxy group" | "host" | "script" | "panel" | "keystore" | "device" => {
+            SectionKind::Named
+        }
         "rule" | "url rewrite" | "header rewrite" | "body rewrite" | "map local"
         | "ssid setting" | "ruleset" | "port forwarding" => SectionKind::Ordered,
         "wireguard" | "tailscale" => SectionKind::KeyValue,
@@ -241,6 +243,7 @@ pub fn normalize_section_name(name: &str) -> String {
         "proxy group" => "Proxy Group".into(),
         "rule" => "Rule".into(),
         "host" => "Host".into(),
+        "device" => "Device".into(),
         "ssid setting" => "SSID Setting".into(),
         "port forwarding" => "Port Forwarding".into(),
         "snell server" => "Snell Server".into(),

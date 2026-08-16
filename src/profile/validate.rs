@@ -181,6 +181,19 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
         });
     }
 
+    if let Err(error) = crate::profile::parse_devices(profile) {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            message: error.to_string(),
+            line: profile.first_section("Device").map(|section| section.line),
+            file: profile
+                .first_section("Device")
+                .and_then(|section| section.file.clone())
+                .or_else(|| profile.path.clone()),
+            section: Some("Device".into()),
+        });
+    }
+
     // Local RULE-SET / DOMAIN-SET expansion
     if options.check_rulesets {
         let base = options

@@ -30,6 +30,7 @@ pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_OUTBOUND_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_POLICIES_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_DEVICE_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Authentication attached to every control API request.
@@ -818,8 +819,27 @@ pub struct ControlProcessMetadata {
 pub struct ControlClientMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     /// `matched`, `not_found`, `local`, `timeout`, or another bounded failure mode.
     pub lookup: String,
+}
+
+/// Effective gateway device name keyed by a canonical MAC address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDevice {
+    pub mac_address: String,
+    pub name: String,
+    /// `profile` or `override`.
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDevices {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub devices: Vec<ControlDevice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1047,6 +1067,8 @@ pub enum ControlClientError {
     InvalidGroup(String),
     #[error("control API returned an incompatible connection payload: {0}")]
     InvalidConnection(String),
+    #[error("control API returned an incompatible device payload: {0}")]
+    InvalidDevice(String),
     #[error("control API returned an incompatible DNS payload: {0}")]
     InvalidDns(String),
     #[error("control API returned an incompatible route explanation: {0}")]
@@ -1066,6 +1088,7 @@ impl ControlClientError {
             | Self::InvalidReload(_)
             | Self::InvalidGroup(_)
             | Self::InvalidConnection(_)
+            | Self::InvalidDevice(_)
             | Self::InvalidDns(_)
             | Self::InvalidRoute(_) => ControlFailureKind::Error,
         }
@@ -1520,6 +1543,39 @@ impl ControlApiClient {
         Ok(connections)
     }
 
+    pub fn devices(&self) -> Result<ControlDevices, ControlClientError> {
+        let devices: ControlDevices = self.get_json("devices")?;
+        validate_devices(&devices)?;
+        Ok(devices)
+    }
+
+    pub fn set_device(
+        &self,
+        mac_address: &str,
+        name: &str,
+    ) -> Result<ControlDevices, ControlClientError> {
+        let mac_address = crate::profile::normalize_mac_address(mac_address).ok_or_else(|| {
+            ControlClientError::Configuration("device MAC address is invalid".into())
+        })?;
+        crate::profile::validate_device_name(name)
+            .map_err(|error| ControlClientError::Configuration(error.to_string()))?;
+        let devices: ControlDevices = self.put_json_body(
+            &format!("devices/{mac_address}"),
+            &serde_json::json!({ "name": name }),
+        )?;
+        validate_devices(&devices)?;
+        Ok(devices)
+    }
+
+    pub fn clear_device(&self, mac_address: &str) -> Result<ControlDevices, ControlClientError> {
+        let mac_address = crate::profile::normalize_mac_address(mac_address).ok_or_else(|| {
+            ControlClientError::Configuration("device MAC address is invalid".into())
+        })?;
+        let devices: ControlDevices = self.delete_json(&format!("devices/{mac_address}"))?;
+        validate_devices(&devices)?;
+        Ok(devices)
+    }
+
     pub fn kill_connection(&self, id: u64) -> Result<ControlConnectionKill, ControlClientError> {
         let killed: ControlConnectionKill = self.delete_json(&format!("connections/{id}"))?;
         if killed.schema_version != CONTROL_CONNECTION_SCHEMA_VERSION
@@ -1759,6 +1815,27 @@ fn validate_provider_refresh_task(
     {
         return Err(ControlClientError::InvalidReload(
             "provider refresh task response invariants are invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_devices(devices: &ControlDevices) -> Result<(), ControlClientError> {
+    let mut addresses = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeSet::new();
+    let valid = devices.schema_version == CONTROL_DEVICE_SCHEMA_VERSION
+        && devices.ok
+        && devices.devices.iter().all(|device| {
+            crate::profile::normalize_mac_address(&device.mac_address).as_deref()
+                == Some(device.mac_address.as_str())
+                && crate::profile::validate_device_name(&device.name).is_ok()
+                && matches!(device.source.as_str(), "profile" | "override")
+                && addresses.insert(device.mac_address.clone())
+                && names.insert(device.name.clone())
+        });
+    if !valid {
+        return Err(ControlClientError::InvalidDevice(
+            "device inventory response invariants are invalid".into(),
         ));
     }
     Ok(())

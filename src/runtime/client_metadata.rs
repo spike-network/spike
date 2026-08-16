@@ -23,6 +23,7 @@ const MAX_CONCURRENT_LOOKUPS: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClientMetadata {
     pub(crate) mac_address: Option<String>,
+    pub(crate) device_name: Option<String>,
     pub(crate) lookup: String,
 }
 
@@ -30,17 +31,20 @@ impl ClientMetadata {
     fn unknown(lookup: impl Into<String>) -> Self {
         Self {
             mac_address: None,
+            device_name: None,
             lookup: lookup.into(),
         }
     }
 
     pub(crate) fn apply_to_request(&self, request: &mut RequestMeta) {
         request.source_mac = self.mac_address.clone();
+        request.source_device = self.device_name.clone();
     }
 
     pub(crate) fn control(&self) -> ControlClientMetadata {
         ControlClientMetadata {
             mac_address: self.mac_address.clone(),
+            device_name: self.device_name.clone(),
             lookup: self.lookup.clone(),
         }
     }
@@ -120,6 +124,7 @@ impl ClientMetadataResolver {
             {
                 Ok(Ok(Some(mac_address))) => ClientMetadata {
                     mac_address: Some(mac_address),
+                    device_name: None,
                     lookup: "matched".into(),
                 },
                 Ok(Ok(None)) => ClientMetadata::unknown("not_found"),
@@ -186,22 +191,7 @@ impl ClientMetadataResolver {
     }
 }
 
-pub(crate) fn normalize_mac_address(value: &str) -> Option<String> {
-    let mut bytes = [0_u8; 6];
-    let mut parts = value.split(':');
-    for byte in &mut bytes {
-        let part = parts.next()?;
-        if part.len() != 2 {
-            return None;
-        }
-        *byte = u8::from_str_radix(part, 16).ok()?;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(format_mac_address(bytes))
-}
-
+#[cfg(target_os = "linux")]
 fn format_mac_address(bytes: [u8; 6]) -> String {
     format!(
         "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
@@ -527,12 +517,12 @@ mod tests {
     #[test]
     fn normalizes_mac_addresses() {
         assert_eq!(
-            normalize_mac_address("02:00:00:00:00:10").as_deref(),
+            crate::profile::normalize_mac_address("02:00:00:00:00:10").as_deref(),
             Some("02:00:00:00:00:10")
         );
-        assert!(normalize_mac_address("02:00:00:00:00").is_none());
-        assert!(normalize_mac_address("02:00:00:00:00:GG").is_none());
-        assert!(normalize_mac_address("02-00-00-00-00-10").is_none());
+        assert!(crate::profile::normalize_mac_address("02:00:00:00:00").is_none());
+        assert!(crate::profile::normalize_mac_address("02:00:00:00:00:GG").is_none());
+        assert!(crate::profile::normalize_mac_address("02-00-00-00-00-10").is_none());
     }
 
     #[tokio::test]

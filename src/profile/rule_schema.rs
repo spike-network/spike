@@ -118,6 +118,11 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
         modifiers: &[],
     },
     RuleTypeSchema {
+        name: "DEVICE-NAME",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
         name: "SRC-IP",
         arity: RuleArity::ValuePolicy,
         modifiers: &[],
@@ -679,9 +684,7 @@ fn validate_parsed_rule(
                     section: Some("Rule".into()),
                 });
             }
-            "MAC-ADDRESS"
-                if crate::runtime::client_metadata::normalize_mac_address(val).is_none() =>
-            {
+            "MAC-ADDRESS" if crate::profile::normalize_mac_address(val).is_none() => {
                 diags.push(Diagnostic {
                     severity: sev(schema_as_error),
                     message: format!(

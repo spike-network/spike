@@ -348,7 +348,7 @@ async fn handle_datagram(
         .as_ref()
         .map(|gateway| gateway.plan().interfaces.as_slice())
         .unwrap_or_default();
-    let (process, client_metadata) = tokio::join!(
+    let (process, mut client_metadata) = tokio::join!(
         snapshot.process_metadata.resolve(
             crate::runtime::process::TransportProtocol::Udp,
             datagram.flow.source,
@@ -361,6 +361,7 @@ async fn handle_datagram(
             gateway_interfaces,
         ),
     );
+    snapshot.devices.enrich(&mut client_metadata);
     let mut meta = RequestMeta {
         host: host.clone(),
         port: destination.port(),

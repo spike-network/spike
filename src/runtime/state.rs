@@ -22,6 +22,8 @@ const FAKE_IP_STATE_SCHEMA_VERSION: u32 = 2;
 const LEGACY_FAKE_IP_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_FAKE_IP_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FAKE_IP_STATE_ENTRIES: usize = 65_536;
+const DEVICE_STATE_SCHEMA_VERSION: u32 = 1;
+const MAX_DEVICE_STATE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SelectionStateFile {
@@ -103,6 +105,61 @@ struct FakeIpStateFile {
     schema_version: u32,
     #[serde(default)]
     leases: Vec<PersistedFakeIpLease>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DeviceStateFile {
+    schema_version: u32,
+    #[serde(default)]
+    overrides: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct DeviceStore {
+    path: PathBuf,
+    overrides: Mutex<BTreeMap<String, String>>,
+    load_warning: StdMutex<Option<String>>,
+}
+
+impl DeviceStore {
+    pub(crate) async fn open(profile: &Path, state_root: &Path) -> Arc<Self> {
+        Self::open_at(profile, state_root.to_path_buf()).await
+    }
+
+    async fn open_at(profile: &Path, state_root: PathBuf) -> Arc<Self> {
+        let path = device_state_path(profile, &state_root);
+        let (overrides, load_warning) = match read_device_state(&path).await {
+            Ok(overrides) => (overrides, None),
+            Err(error) => (BTreeMap::new(), Some(format!("{error:#}"))),
+        };
+        Arc::new(Self {
+            path,
+            overrides: Mutex::new(overrides),
+            load_warning: StdMutex::new(load_warning),
+        })
+    }
+
+    pub(crate) fn take_load_warning(&self) -> Option<String> {
+        self.load_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    pub(crate) async fn snapshot(&self) -> BTreeMap<String, String> {
+        self.overrides.lock().await.clone()
+    }
+
+    pub(crate) async fn replace(&self, next: BTreeMap<String, String>) -> Result<()> {
+        validate_device_overrides(&next)?;
+        let mut state = self.overrides.lock().await;
+        if *state == next {
+            return Ok(());
+        }
+        write_device_state(&self.path, &next).await?;
+        *state = next;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -309,6 +366,11 @@ fn fake_ip_state_path(profile: &Path, state_root: &Path) -> PathBuf {
     state_root.join("fake-ip").join(format!("{identity}.json"))
 }
 
+fn device_state_path(profile: &Path, state_root: &Path) -> PathBuf {
+    let identity = profile_state_identity(profile, b"spike-device-state-v1\0");
+    state_root.join("devices").join(format!("{identity}.json"))
+}
+
 fn profile_state_identity(profile: &Path, namespace: &[u8]) -> String {
     let identity = std::fs::canonicalize(profile).unwrap_or_else(|_| profile.to_path_buf());
     let mut hasher = blake3::Hasher::new();
@@ -340,6 +402,68 @@ async fn read_selection_state(path: &Path) -> Result<BTreeMap<String, String>> {
         );
     }
     Ok(state.selections)
+}
+
+async fn read_device_state(path: &Path) -> Result<BTreeMap<String, String>> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    if bytes.len() > MAX_DEVICE_STATE_BYTES {
+        bail!(
+            "device state {} is too large ({} bytes, max {MAX_DEVICE_STATE_BYTES})",
+            path.display(),
+            bytes.len()
+        );
+    }
+    let state: DeviceStateFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse device state {}", path.display()))?;
+    if state.schema_version != DEVICE_STATE_SCHEMA_VERSION {
+        bail!(
+            "device state {} has unsupported schema version {}",
+            path.display(),
+            state.schema_version
+        );
+    }
+    validate_device_overrides(&state.overrides)?;
+    Ok(state.overrides)
+}
+
+async fn write_device_state(path: &Path, overrides: &BTreeMap<String, String>) -> Result<()> {
+    validate_device_overrides(overrides)?;
+    let mut bytes = serde_json::to_vec_pretty(&DeviceStateFile {
+        schema_version: DEVICE_STATE_SCHEMA_VERSION,
+        overrides: overrides.clone(),
+    })?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_DEVICE_STATE_BYTES {
+        bail!("device state exceeds {MAX_DEVICE_STATE_BYTES} bytes");
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || write_state_file_sync(&path, &bytes, "device"))
+        .await
+        .context("device state writer task failed")?
+}
+
+fn validate_device_overrides(overrides: &BTreeMap<String, String>) -> Result<()> {
+    if overrides.len() > crate::profile::MAX_DEVICES {
+        bail!(
+            "device state exceeds {} entries",
+            crate::profile::MAX_DEVICES
+        );
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for (address, name) in overrides {
+        if crate::profile::normalize_mac_address(address).as_deref() != Some(address.as_str()) {
+            bail!("device state contains invalid canonical MAC address `{address}`");
+        }
+        crate::profile::validate_device_name(name)?;
+        if !names.insert(name) {
+            bail!("device state contains duplicate name `{name}`");
+        }
+    }
+    Ok(())
 }
 
 async fn read_group_runtime_state(path: &Path) -> Result<PersistedGroupRuntimeState> {
@@ -748,6 +872,45 @@ mod tests {
         let reopened = GroupRuntimeStore::open_at(&profile, root.join("state")).await;
         assert!(reopened.take_load_warning().is_none());
         assert!(reopened.snapshot().await.groups.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn device_overrides_are_atomic_private_and_reloadable() {
+        let root = temp_root("device-roundtrip");
+        let profile = root.join("profile.conf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let store = DeviceStore::open_at(&profile, root.join("state")).await;
+        let overrides = BTreeMap::from([
+            ("02:00:00:00:00:10".into(), "Living Room".into()),
+            ("02:00:00:00:00:11".into(), "Office".into()),
+        ]);
+        store.replace(overrides.clone()).await.unwrap();
+        assert_eq!(store.snapshot().await, overrides);
+
+        let reopened = DeviceStore::open_at(&profile, root.join("state")).await;
+        assert_eq!(reopened.snapshot().await, overrides);
+        let decoded: DeviceStateFile =
+            serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
+        assert_eq!(decoded.schema_version, DEVICE_STATE_SCHEMA_VERSION);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&store.path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(
+            store
+                .replace(BTreeMap::from([
+                    ("02:00:00:00:00:10".into(), "Duplicate".into()),
+                    ("02:00:00:00:00:11".into(), "Duplicate".into()),
+                ]))
+                .await
+                .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

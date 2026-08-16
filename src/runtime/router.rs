@@ -242,6 +242,8 @@ pub struct RequestMeta {
     pub process_cgroup: Option<String>,
     /// Canonical uppercase colon-separated MAC for a same-L2 gateway client.
     pub source_mac: Option<String>,
+    /// Stable gateway device name resolved from the effective MAC registry.
+    pub source_device: Option<String>,
     /// True when DNS lookup was attempted and failed.
     pub dns_failed: bool,
     /// Optional Wi-Fi SSID (SUBNET,SSID:…); may come from env SPIKE_SSID.
@@ -333,6 +335,10 @@ enum MatchRule {
     },
     MacAddress {
         address: String,
+        policy: String,
+    },
+    DeviceName {
+        pattern: String,
         policy: String,
     },
     SrcIp {
@@ -444,6 +450,9 @@ enum MatchCond {
     },
     MacAddress {
         address: String,
+    },
+    DeviceName {
+        pattern: String,
     },
     SrcIp {
         net: IpNet,
@@ -748,10 +757,15 @@ fn compile_rule_with_modifiers(rule: &ParsedRule, inherited: InheritedModifiers)
             pattern: value.to_string(),
             policy,
         },
-        "MAC-ADDRESS" => crate::runtime::client_metadata::normalize_mac_address(value).map_or(
-            MatchRule::Skip,
-            |address| MatchRule::MacAddress { address, policy },
-        ),
+        "MAC-ADDRESS" => {
+            crate::profile::normalize_mac_address(value).map_or(MatchRule::Skip, |address| {
+                MatchRule::MacAddress { address, policy }
+            })
+        }
+        "DEVICE-NAME" => MatchRule::DeviceName {
+            pattern: value.to_string(),
+            policy,
+        },
         "SRC-IP" => {
             if let Some(net) = IpNet::parse(value) {
                 MatchRule::SrcIp { net, policy }
@@ -962,6 +976,7 @@ fn compile_cond_from_text(text: &str, inherited: InheritedModifiers) -> MatchCon
         MatchRule::ProcessPath { pattern, .. } => MatchCond::ProcessPath { pattern },
         MatchRule::ProcessCgroup { pattern, .. } => MatchCond::ProcessCgroup { pattern },
         MatchRule::MacAddress { address, .. } => MatchCond::MacAddress { address },
+        MatchRule::DeviceName { pattern, .. } => MatchCond::DeviceName { pattern },
         MatchRule::SrcIp { net, .. } => MatchCond::SrcIp { net },
         MatchRule::SrcPort { ports, .. } => MatchCond::SrcPort { ports },
         MatchRule::InPort { ports, .. } => MatchCond::InPort { ports },
@@ -1361,6 +1376,12 @@ impl<'a> MatchCtx<'a> {
             MatchCond::MacAddress { address } => {
                 MatchState::from_bool(self.meta.source_mac.as_deref() == Some(address.as_str()))
             }
+            MatchCond::DeviceName { pattern } => MatchState::from_bool(
+                self.meta
+                    .source_device
+                    .as_ref()
+                    .is_some_and(|name| case_sensitive_glob_match(pattern, name)),
+            ),
             MatchCond::SrcIp { net } => {
                 MatchState::from_bool(self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false))
             }
@@ -1530,6 +1551,11 @@ impl<'a> MatchCtx<'a> {
             MatchRule::MacAddress { address, .. } => {
                 self.meta.source_mac.as_deref() == Some(address.as_str())
             }
+            MatchRule::DeviceName { pattern, .. } => self
+                .meta
+                .source_device
+                .as_ref()
+                .is_some_and(|name| case_sensitive_glob_match(pattern, name)),
             MatchRule::SrcIp { net, .. } => {
                 self.meta.src_ip.map(|ip| net.contains(ip)).unwrap_or(false)
             }
@@ -1659,6 +1685,7 @@ fn rule_policy(rule: &MatchRule) -> Option<&str> {
         | MatchRule::ProcessPath { policy, .. }
         | MatchRule::ProcessCgroup { policy, .. }
         | MatchRule::MacAddress { policy, .. }
+        | MatchRule::DeviceName { policy, .. }
         | MatchRule::SrcIp { policy, .. }
         | MatchRule::SrcPort { policy, .. }
         | MatchRule::InPort { policy, .. }
@@ -1692,6 +1719,7 @@ fn rule_type_name(r: &MatchRule) -> &'static str {
         MatchRule::ProcessPath { .. } => "PROCESS-PATH",
         MatchRule::ProcessCgroup { .. } => "PROCESS-CGROUP",
         MatchRule::MacAddress { .. } => "MAC-ADDRESS",
+        MatchRule::DeviceName { .. } => "DEVICE-NAME",
         MatchRule::SrcIp { .. } => "SRC-IP",
         MatchRule::SrcPort { .. } => "SRC-PORT",
         MatchRule::InPort { .. } => "IN-PORT",
@@ -4248,6 +4276,46 @@ FINAL,DIRECT
                 host: "example.test".into(),
                 port: 443,
                 source_mac: Some("02:00:00:00:00:10".into()),
+                ..Default::default()
+            }),
+            "MATCH"
+        );
+    }
+
+    #[test]
+    fn device_name_matches_case_sensitive_globs() {
+        let r = router("[Rule]\nDEVICE-NAME,Living *,DEVICE\nFINAL,DIRECT\n");
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                source_device: Some("Living Room".into()),
+                ..Default::default()
+            }),
+            "DEVICE"
+        );
+        for source_device in [None, Some("living room".into())] {
+            assert_eq!(
+                r.match_policy(&RequestMeta {
+                    host: "example.test".into(),
+                    port: 443,
+                    source_device,
+                    ..Default::default()
+                }),
+                "DIRECT"
+            );
+        }
+    }
+
+    #[test]
+    fn logical_device_name_condition_uses_gateway_metadata() {
+        let r =
+            router("[Rule]\nAND,((DEVICE-NAME,Living *),(DEST-PORT,443)),MATCH\nFINAL,DIRECT\n");
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                source_device: Some("Living Room".into()),
                 ..Default::default()
             }),
             "MATCH"

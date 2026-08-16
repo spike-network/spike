@@ -72,8 +72,10 @@ impl TempRoot {
                  [Proxy]\n\
                  Peer = socks5, {peer}, {SOCKS_TCP_PORT}, udp-relay=true\n\
                  GatewayPeer = socks5, {peer}, {SOCKS_TCP_PORT}, udp-relay=true\n\
+                 [Device]\n\
+                 Gateway client = {gateway_client_mac}\n\
                  [Rule]\n\
-                 MAC-ADDRESS,{gateway_client_mac},GatewayPeer\n\
+                 AND,((MAC-ADDRESS,{gateway_client_mac}),(DEVICE-NAME,Gateway client)),GatewayPeer\n\
                  FINAL,Peer\n"
             ),
         )
@@ -241,6 +243,7 @@ impl RuntimeChild {
                 connections.iter().any(|connection| {
                     connection["policy"] == "GatewayPeer"
                         && connection["client"]["mac_address"] == expected_mac
+                        && connection["client"]["device_name"] == "Gateway client"
                         && connection["client"]["lookup"] == "matched"
                 })
             })

@@ -495,7 +495,7 @@ async fn establish_session(
         .as_ref()
         .map(|gateway| gateway.plan().interfaces.as_slice())
         .unwrap_or_default();
-    let (process, client_metadata) = tokio::join!(
+    let (process, mut client_metadata) = tokio::join!(
         snapshot.process_metadata.resolve(
             crate::runtime::process::TransportProtocol::Udp,
             source,
@@ -506,6 +506,7 @@ async fn establish_session(
             .client_metadata
             .resolve(source.ip(), client_scope, gateway_interfaces),
     );
+    snapshot.devices.enrich(&mut client_metadata);
     let mut meta = RequestMeta {
         host: host.clone(),
         port: destination.port(),

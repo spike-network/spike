@@ -233,6 +233,7 @@ const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("PROCESS-PATH", CapabilityStatus::Partial),
     registered("PROCESS-CGROUP", CapabilityStatus::Partial),
     registered("MAC-ADDRESS", CapabilityStatus::Partial),
+    registered("DEVICE-NAME", CapabilityStatus::Partial),
     registered("SRC-IP", CapabilityStatus::Active),
     registered("SRC-PORT", CapabilityStatus::Active),
     registered("IN-PORT", CapabilityStatus::Active),
@@ -954,6 +955,10 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             CapabilityStatus::Partial,
             "ordered static/server mappings and domain-only RULE-SET or DOMAIN-SET bindings are implemented",
         ),
+        "device" => classified(
+            CapabilityStatus::Partial,
+            "static MAC-keyed gateway device names are active on Linux transparent traffic; persistent overrides are available through the Control API",
+        ),
         "ruleset" => classified(
             CapabilityStatus::Active,
             "inline rulesets are expanded when referenced by a rule",
@@ -1248,6 +1253,10 @@ fn rule_classification(name: &str) -> Classification {
         "MAC-ADDRESS" => classified(
             CapabilityStatus::Partial,
             "Linux transparent gateway traffic receives bounded same-L2 neighbor metadata; local, routed, and unavailable neighbors do not match",
+        ),
+        "DEVICE-NAME" => classified(
+            CapabilityStatus::Partial,
+            "Linux transparent gateway traffic can match case-sensitive device-name globs after same-L2 MAC resolution and profile/API mapping",
         ),
         "IN-PORT" => classified(
             CapabilityStatus::Active,

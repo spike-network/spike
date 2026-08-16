@@ -27,7 +27,7 @@ use crate::runtime::provider::refresh::{
     find_external_provider, list_external_providers, retry_backoff, scheduled_delay,
 };
 use crate::runtime::router::Router;
-use crate::runtime::state::{FakeIpStore, GroupRuntimeStore, SelectionStore};
+use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, SelectionStore};
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
@@ -79,6 +79,7 @@ pub struct RuntimeSnapshot {
     pub geoip: Arc<GeoDb>,
     pub(crate) process_metadata: Arc<crate::runtime::process::ProcessMetadataResolver>,
     pub(crate) client_metadata: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
+    pub(crate) devices: Arc<crate::runtime::device::DeviceRegistry>,
     pub(crate) gateway: Option<Arc<GatewayRuntimePolicy>>,
     pub profile_path: PathBuf,
     pub loaded_at_unix: u64,
@@ -249,6 +250,7 @@ pub struct ControlPlane {
     selection_store: Arc<SelectionStore>,
     group_runtime_store: Arc<GroupRuntimeStore>,
     fake_ip_store: Arc<FakeIpStore>,
+    device_store: Arc<DeviceStore>,
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
     started_at: Instant,
@@ -261,6 +263,7 @@ pub struct ControlPlane {
     reload_lock: tokio::sync::Mutex<()>,
     outbound_lock: tokio::sync::Mutex<()>,
     selection_lock: tokio::sync::Mutex<()>,
+    device_lock: tokio::sync::Mutex<()>,
     transparent: TransparentControl,
     readiness: Arc<RuntimeReadiness>,
     network_change_events: AtomicU64,
@@ -272,19 +275,22 @@ pub(crate) struct RuntimeStores {
     selection: Arc<SelectionStore>,
     group_runtime: Arc<GroupRuntimeStore>,
     fake_ip: Arc<FakeIpStore>,
+    device: Arc<DeviceStore>,
 }
 
 impl RuntimeStores {
     pub(crate) async fn open(profile: &Path, state_root: &Path) -> Self {
-        let (selection, group_runtime, fake_ip) = tokio::join!(
+        let (selection, group_runtime, fake_ip, device) = tokio::join!(
             SelectionStore::open(profile, state_root),
             GroupRuntimeStore::open(profile, state_root),
-            FakeIpStore::open(profile, state_root)
+            FakeIpStore::open(profile, state_root),
+            DeviceStore::open(profile, state_root)
         );
         Self {
             selection,
             group_runtime,
             fake_ip,
+            device,
         }
     }
 }
@@ -321,6 +327,7 @@ impl ControlPlane {
             selection_store: stores.selection,
             group_runtime_store: stores.group_runtime,
             fake_ip_store: stores.fake_ip,
+            device_store: stores.device,
             events,
             group_tests,
             started_at,
@@ -333,6 +340,7 @@ impl ControlPlane {
             reload_lock: tokio::sync::Mutex::new(()),
             outbound_lock: tokio::sync::Mutex::new(()),
             selection_lock: tokio::sync::Mutex::new(()),
+            device_lock: tokio::sync::Mutex::new(()),
             transparent,
             readiness,
             network_change_events: AtomicU64::new(0),
@@ -425,6 +433,75 @@ impl ControlPlane {
                 }),
         );
         listeners
+    }
+
+    pub fn devices(&self) -> crate::runtime::ControlDevices {
+        let snapshot = self.state.load_full();
+        crate::runtime::ControlDevices {
+            schema_version: crate::runtime::CONTROL_DEVICE_SCHEMA_VERSION,
+            ok: true,
+            revision: snapshot.revision,
+            devices: snapshot
+                .devices
+                .records()
+                .into_iter()
+                .map(|device| crate::runtime::ControlDevice {
+                    mac_address: device.mac_address,
+                    name: device.name,
+                    source: device.source.into(),
+                })
+                .collect(),
+        }
+    }
+
+    pub async fn set_device(
+        &self,
+        mac_address: &str,
+        name: &str,
+    ) -> Result<crate::runtime::ControlDevices> {
+        let _device_guard = self.device_lock.lock().await;
+        let mac_address = crate::profile::normalize_mac_address(mac_address)
+            .context("invalid device MAC address")?;
+        crate::profile::validate_device_name(name)?;
+        let snapshot = self.state.load_full();
+        let mut overrides = self.device_store.snapshot().await;
+        overrides.insert(mac_address.clone(), name.to_string());
+        snapshot.devices.validate_overrides(&overrides)?;
+        self.device_store.replace(overrides.clone()).await?;
+        snapshot.devices.replace_overrides(&overrides)?;
+        self.events.publish(
+            "device.override-changed",
+            serde_json::json!({
+                "revision": snapshot.revision,
+                "mac_address": mac_address,
+                "name": name,
+                "action": "set",
+            }),
+        );
+        drop(snapshot);
+        Ok(self.devices())
+    }
+
+    pub async fn clear_device(&self, mac_address: &str) -> Result<crate::runtime::ControlDevices> {
+        let _device_guard = self.device_lock.lock().await;
+        let mac_address = crate::profile::normalize_mac_address(mac_address)
+            .context("invalid device MAC address")?;
+        let snapshot = self.state.load_full();
+        let mut overrides = self.device_store.snapshot().await;
+        overrides.remove(&mac_address);
+        snapshot.devices.validate_overrides(&overrides)?;
+        self.device_store.replace(overrides.clone()).await?;
+        snapshot.devices.replace_overrides(&overrides)?;
+        self.events.publish(
+            "device.override-changed",
+            serde_json::json!({
+                "revision": snapshot.revision,
+                "mac_address": mac_address,
+                "action": "clear",
+            }),
+        );
+        drop(snapshot);
+        Ok(self.devices())
     }
 
     pub async fn start_group_test(
@@ -593,6 +670,7 @@ impl ControlPlane {
 
     pub async fn preview_reload(&self) -> crate::runtime::ControlReloadPreview {
         let _reload_guard = self.reload_lock.lock().await;
+        let _device_guard = self.device_lock.lock().await;
         let current = self.state.load_full();
         let Some(revision) = current.revision.checked_add(1) else {
             return invalid_reload_preview(current.revision, "revision_exhausted");
@@ -605,6 +683,7 @@ impl ControlPlane {
             &self.selection_store,
             &self.group_runtime_store,
             &self.fake_ip_store,
+            &self.device_store,
             &self.directories,
             SnapshotLoadOptions {
                 gateway_config: self.transparent.gateway_config.as_ref(),
@@ -1011,6 +1090,7 @@ impl ControlPlane {
         provider_cache_only: bool,
     ) -> Result<crate::runtime::ControlReload> {
         let _reload_guard = self.reload_lock.lock().await;
+        let _device_guard = self.device_lock.lock().await;
         let current = self.state.load_full();
         let revision = current
             .revision
@@ -1024,6 +1104,7 @@ impl ControlPlane {
             &self.selection_store,
             &self.group_runtime_store,
             &self.fake_ip_store,
+            &self.device_store,
             &self.directories,
             SnapshotLoadOptions {
                 gateway_config: self.transparent.gateway_config.as_ref(),
@@ -2177,6 +2258,7 @@ pub(crate) async fn load_snapshot(
         &stores.selection,
         &stores.group_runtime,
         &stores.fake_ip,
+        &stores.device,
         directories,
         SnapshotLoadOptions {
             gateway_config,
@@ -2228,6 +2310,7 @@ async fn load_snapshot_at_revision(
     selection_store: &SelectionStore,
     group_runtime_store: &GroupRuntimeStore,
     fake_ip_store: &Arc<FakeIpStore>,
+    device_store: &DeviceStore,
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
@@ -2254,6 +2337,18 @@ async fn load_snapshot_at_revision(
     )
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;
+
+    if options.activate_runtime_state
+        && let Some(error) = device_store.take_load_warning()
+    {
+        warn!(%error, "device override state is invalid; using profile mappings only");
+    }
+    let device_overrides = device_store.snapshot().await;
+    let devices = crate::runtime::device::DeviceRegistry::new(
+        crate::profile::parse_devices(&profile).context("parse [Device]")?,
+        &device_overrides,
+    )
+    .context("build effective device mappings")?;
 
     let mut general = GeneralSettings::from_profile(&profile);
     general.skip_proxy_enabled = !options.disable_skip_proxy;
@@ -2482,6 +2577,7 @@ async fn load_snapshot_at_revision(
             || Arc::new(crate::runtime::client_metadata::ClientMetadataResolver::default()),
             |snapshot| Arc::clone(&snapshot.client_metadata),
         ),
+        devices,
         gateway,
         profile_path: profile_path.to_path_buf(),
         loaded_at_unix,
@@ -2735,6 +2831,11 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/connections", get(control_connections))
         .route("/connections/{id}", delete(control_connection_kill))
+        .route("/devices", get(control_devices))
+        .route(
+            "/devices/{mac}",
+            put(control_device_set).delete(control_device_clear),
+        )
         .route("/events", get(control_events))
         .route("/events/stream", get(control_event_stream))
         .route("/groups", get(control_groups))
@@ -2952,6 +3053,40 @@ async fn control_status(State(state): State<ControlApiState>) -> Response {
         outbound: Some(state.plane.outbound()),
     };
     control_json(StatusCode::OK, status)
+}
+
+async fn control_devices(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.devices())
+}
+
+async fn control_device_set(
+    AxumPath(mac): AxumPath<String>,
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let name = match parse_json_value(&body).ok().and_then(|value| {
+        value
+            .get("name")
+            .and_then(|name| name.as_str())
+            .map(str::to_owned)
+    }) {
+        Some(name) => name,
+        None => return control_error(StatusCode::BAD_REQUEST, "device name is required"),
+    };
+    match state.plane.set_device(&mac, &name).await {
+        Ok(devices) => control_json(StatusCode::OK, devices),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_device_clear(
+    AxumPath(mac): AxumPath<String>,
+    State(state): State<ControlApiState>,
+) -> Response {
+    match state.plane.clear_device(&mac).await {
+        Ok(devices) => control_json(StatusCode::OK, devices),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
 }
 
 async fn control_outbound(State(state): State<ControlApiState>) -> Response {

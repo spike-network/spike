@@ -4,6 +4,7 @@ mod auth;
 mod capture;
 pub(crate) mod client_metadata;
 mod control;
+mod device;
 mod directories;
 mod dns;
 mod domain_pattern;
@@ -75,16 +76,17 @@ pub use capture::{
     CaptureIpv6Plan, CaptureNetworkScope, CapturePlan, CapturePlanIssue, CapturePlanReport,
 };
 pub use control::client::{
-    CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION, CONTROL_EVENT_SCHEMA_VERSION,
-    CONTROL_GROUP_SCHEMA_VERSION, CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
-    CONTROL_METRICS_SCHEMA_VERSION, CONTROL_OUTBOUND_SCHEMA_VERSION,
-    CONTROL_POLICIES_SCHEMA_VERSION, CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
-    CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION, CONTROL_PROVIDERS_SCHEMA_VERSION,
-    CONTROL_READINESS_SCHEMA_VERSION, CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,
-    CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION,
-    CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth, ControlClientError,
-    ControlClientMetadata, ControlConnection, ControlConnectionKill, ControlConnectionMetrics,
-    ControlConnections, ControlDnsFlush, ControlDnsMetrics, ControlDnsQuery, ControlDnsStep,
+    CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DEVICE_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION,
+    CONTROL_EVENT_SCHEMA_VERSION, CONTROL_GROUP_SCHEMA_VERSION,
+    CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION, CONTROL_METRICS_SCHEMA_VERSION,
+    CONTROL_OUTBOUND_SCHEMA_VERSION, CONTROL_POLICIES_SCHEMA_VERSION,
+    CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION, CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION,
+    CONTROL_PROVIDERS_SCHEMA_VERSION, CONTROL_READINESS_SCHEMA_VERSION,
+    CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION, CONTROL_RELOAD_SCHEMA_VERSION,
+    CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION, CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient,
+    ControlAuth, ControlClientError, ControlClientMetadata, ControlConnection,
+    ControlConnectionKill, ControlConnectionMetrics, ControlConnections, ControlDevice,
+    ControlDevices, ControlDnsFlush, ControlDnsMetrics, ControlDnsQuery, ControlDnsStep,
     ControlEvent, ControlEventMetrics, ControlEvents, ControlFailureKind, ControlGroup,
     ControlGroupMemberInfo, ControlGroupSelection, ControlGroupTest, ControlGroupTestResult,
     ControlGroupTestTask, ControlGroupTestTaskMetrics, ControlGroupTestTaskStatus,
