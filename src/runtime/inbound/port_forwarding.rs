@@ -44,6 +44,7 @@ pub(crate) async fn handle_connection(
                 .then(|| dns.local_proxy_target(&config.target_host))
                 .flatten(),
             process: None,
+            client: None,
         },
         None => {
             let meta = base_meta(

@@ -113,6 +113,11 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
         modifiers: &[],
     },
     RuleTypeSchema {
+        name: "MAC-ADDRESS",
+        arity: RuleArity::ValuePolicy,
+        modifiers: &[],
+    },
+    RuleTypeSchema {
         name: "SRC-IP",
         arity: RuleArity::ValuePolicy,
         modifiers: &[],
@@ -674,6 +679,19 @@ fn validate_parsed_rule(
                     section: Some("Rule".into()),
                 });
             }
+            "MAC-ADDRESS"
+                if crate::runtime::client_metadata::normalize_mac_address(val).is_none() =>
+            {
+                diags.push(Diagnostic {
+                    severity: sev(schema_as_error),
+                    message: format!(
+                        "MAC-ADDRESS value `{val}` must contain six colon-separated hexadecimal octets"
+                    ),
+                    line: Some(line),
+                    file: file.clone(),
+                    section: Some("Rule".into()),
+                });
+            }
             _ => {}
         }
     }
@@ -1061,6 +1079,30 @@ mod tests {
                 "accepted invalid expression {value}"
             );
         }
+    }
+
+    #[test]
+    fn validates_mac_address_values() {
+        let valid = crate::profile::parse_str(
+            "[Rule]\nMAC-ADDRESS,02:00:00:00:00:10,DIRECT\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let (diagnostics, _) = validate_rules(&valid, &valid.all_policy_names(), true, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let invalid = crate::profile::parse_str(
+            "[Rule]\nMAC-ADDRESS,02:00:00:00:00,DIRECT\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let (diagnostics, _) =
+            validate_rules(&invalid, &invalid.all_policy_names(), true, true, true);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .contains("six colon-separated hexadecimal octets")
+        }));
     }
 
     #[test]

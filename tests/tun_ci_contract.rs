@@ -40,6 +40,7 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "SPIKE_TPROXY_CLIENT_INTERFACE",
         "SPIKE_TPROXY_GATEWAY_INTERFACE",
         "SPIKE_TPROXY_GATEWAY_CLIENT_NAMESPACE",
+        "SPIKE_TPROXY_GATEWAY_CLIENT_MAC",
         "SPIKE_TPROXY_READY_FILE",
         "type veth peer",
         "client_address_v6=\"2001:db8:200::1/64\"",

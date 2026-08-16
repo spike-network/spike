@@ -490,15 +490,22 @@ async fn establish_session(
     let host = fake_domain
         .clone()
         .unwrap_or_else(|| destination.ip().to_string());
-    let process = snapshot
-        .process_metadata
-        .resolve(
+    let gateway_interfaces = snapshot
+        .gateway
+        .as_ref()
+        .map(|gateway| gateway.plan().interfaces.as_slice())
+        .unwrap_or_default();
+    let (process, client_metadata) = tokio::join!(
+        snapshot.process_metadata.resolve(
             crate::runtime::process::TransportProtocol::Udp,
             source,
             destination,
             client_scope,
-        )
-        .await;
+        ),
+        snapshot
+            .client_metadata
+            .resolve(source.ip(), client_scope, gateway_interfaces),
+    );
     let mut meta = RequestMeta {
         host: host.clone(),
         port: destination.port(),
@@ -512,13 +519,15 @@ async fn establish_session(
         ..Default::default()
     };
     process.apply_to_request(&mut meta);
-    let route = crate::runtime::inbound::resolve_policy_meta_with_process(
+    client_metadata.apply_to_request(&mut meta);
+    let route = crate::runtime::inbound::resolve_policy_meta_with_metadata(
         &snapshot.general,
         &snapshot.router,
         &snapshot.dns,
         &snapshot.geoip,
         meta,
         Some(process.control()),
+        Some(client_metadata.control()),
     )
     .await;
     let proxy_target = route.proxy_target;
@@ -620,6 +629,7 @@ async fn establish_session(
             port: destination.port(),
             kind: "tproxy-udp-session",
             process: route.process.clone(),
+            client: route.client.clone(),
         },
         UdpSessionRoute {
             engine: Arc::clone(&snapshot.engine),

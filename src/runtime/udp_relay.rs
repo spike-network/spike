@@ -920,6 +920,7 @@ pub(crate) struct UdpSessionLog {
     pub port: u16,
     pub kind: &'static str,
     pub process: Option<crate::runtime::ControlProcessMetadata>,
+    pub client: Option<crate::runtime::ControlClientMetadata>,
 }
 
 #[derive(Clone)]
@@ -1278,6 +1279,7 @@ async fn handle_client_udp(
             port: 0,
             kind: "socks5-udp-session",
             process: None,
+            client: None,
         },
         UdpSessionRoute {
             engine: Arc::clone(engine),
@@ -1585,6 +1587,7 @@ pub(crate) async fn open_udp_session(
         .await;
     let cid = connection.id();
     conn_log.set_process_metadata(cid, log.process).await;
+    conn_log.set_client_metadata(cid, log.client).await;
     let task_conn_log = Arc::clone(&conn_log);
     let activity = connection.activity_marker();
     let span = tracing::error_span!(

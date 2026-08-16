@@ -2,6 +2,7 @@
 
 mod auth;
 mod capture;
+pub(crate) mod client_metadata;
 mod control;
 mod directories;
 mod dns;
@@ -82,20 +83,20 @@ pub use control::client::{
     CONTROL_READINESS_SCHEMA_VERSION, CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,
     CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION,
     CONTROL_STATUS_SCHEMA_VERSION, ControlApiClient, ControlAuth, ControlClientError,
-    ControlConnection, ControlConnectionKill, ControlConnectionMetrics, ControlConnections,
-    ControlDnsFlush, ControlDnsMetrics, ControlDnsQuery, ControlDnsStep, ControlEvent,
-    ControlEventMetrics, ControlEvents, ControlFailureKind, ControlGroup, ControlGroupMemberInfo,
-    ControlGroupSelection, ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask,
-    ControlGroupTestTaskMetrics, ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups,
-    ControlLatencyBucket, ControlLatencyHistogram, ControlLatencyMetrics, ControlListener,
-    ControlLogEntry, ControlLogs, ControlMatchedRule, ControlMetrics, ControlNetworkChange,
-    ControlOutbound, ControlOutboundRequest, ControlPolicies, ControlPolicy,
-    ControlProcessMetadata, ControlProvider, ControlProviderRefresh, ControlProviderRefreshItem,
-    ControlProviderRefreshItemStatus, ControlProviderRefreshRequest, ControlProviderRefreshResult,
-    ControlProviderRefreshTask, ControlProviderRefreshTaskStatus, ControlProviders,
-    ControlReadiness, ControlReadinessCheck, ControlReadinessStatus, ControlReload,
-    ControlReloadChange, ControlReloadClassification, ControlReloadIssue, ControlReloadPreview,
-    ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
+    ControlClientMetadata, ControlConnection, ControlConnectionKill, ControlConnectionMetrics,
+    ControlConnections, ControlDnsFlush, ControlDnsMetrics, ControlDnsQuery, ControlDnsStep,
+    ControlEvent, ControlEventMetrics, ControlEvents, ControlFailureKind, ControlGroup,
+    ControlGroupMemberInfo, ControlGroupSelection, ControlGroupTest, ControlGroupTestResult,
+    ControlGroupTestTask, ControlGroupTestTaskMetrics, ControlGroupTestTaskStatus,
+    ControlGroupTestTasks, ControlGroups, ControlLatencyBucket, ControlLatencyHistogram,
+    ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs, ControlMatchedRule,
+    ControlMetrics, ControlNetworkChange, ControlOutbound, ControlOutboundRequest, ControlPolicies,
+    ControlPolicy, ControlProcessMetadata, ControlProvider, ControlProviderRefresh,
+    ControlProviderRefreshItem, ControlProviderRefreshItemStatus, ControlProviderRefreshRequest,
+    ControlProviderRefreshResult, ControlProviderRefreshTask, ControlProviderRefreshTaskStatus,
+    ControlProviders, ControlReadiness, ControlReadinessCheck, ControlReadinessStatus,
+    ControlReload, ControlReloadChange, ControlReloadClassification, ControlReloadIssue,
+    ControlReloadPreview, ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
     ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup, ControlSmartMember,
     ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTailscalePeerStatus,
     ControlTailscaleStatus, ControlTrafficMetrics, ControlWireGuardPeerStatus,

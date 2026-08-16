@@ -78,6 +78,7 @@ pub struct RuntimeSnapshot {
     pub dns: Arc<DnsResolver>,
     pub geoip: Arc<GeoDb>,
     pub(crate) process_metadata: Arc<crate::runtime::process::ProcessMetadataResolver>,
+    pub(crate) client_metadata: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
     pub(crate) gateway: Option<Arc<GatewayRuntimePolicy>>,
     pub profile_path: PathBuf,
     pub loaded_at_unix: u64,
@@ -345,6 +346,7 @@ impl ControlPlane {
         let snap = self.state.load_full();
         let dns_cache_entries_removed = snap.dns.invalidate_network_state().await;
         snap.engine.invalidate_network_state().await;
+        snap.client_metadata.invalidate();
         let changed_at = unix_time_millis();
         let events_total = self.network_change_events.fetch_add(1, Ordering::Relaxed) + 1;
         *self
@@ -2475,6 +2477,10 @@ async fn load_snapshot_at_revision(
         process_metadata: options.remote_policy.map_or_else(
             || Arc::new(crate::runtime::process::ProcessMetadataResolver::default()),
             |snapshot| Arc::clone(&snapshot.process_metadata),
+        ),
+        client_metadata: options.remote_policy.map_or_else(
+            || Arc::new(crate::runtime::client_metadata::ClientMetadataResolver::default()),
+            |snapshot| Arc::clone(&snapshot.client_metadata),
         ),
         gateway,
         profile_path: profile_path.to_path_buf(),

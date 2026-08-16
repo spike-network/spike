@@ -375,6 +375,7 @@ struct LiveConn {
     cancellation_reason: ConnectionCancellation,
     activity: ConnectionActivityMarker,
     process: Option<crate::runtime::ControlProcessMetadata>,
+    client: Option<crate::runtime::ControlClientMetadata>,
 }
 
 /// Snapshot of a live connection for policy retest (Surge-style mismatch kill).
@@ -513,6 +514,7 @@ impl ConnectionLog {
                 cancellation_reason: ConnectionCancellation::None,
                 activity: activity.clone(),
                 process: None,
+                client: None,
             },
         );
         state.started_total = state.started_total.saturating_add(1);
@@ -554,6 +556,26 @@ impl ConnectionLog {
                 events.publish(
                     "connection.process-resolved",
                     serde_json::json!({ "id": id, "process": event_process }),
+                );
+            }
+        }
+    }
+
+    pub(crate) async fn set_client_metadata(
+        &self,
+        id: u64,
+        client: Option<crate::runtime::ControlClientMetadata>,
+    ) {
+        let event_client = client.clone();
+        let mut state = self.state.write().await;
+        if let Some(connection) = state.live.get_mut(&id) {
+            connection.client = client;
+            state.sequence = state.sequence.saturating_add(1);
+            drop(state);
+            if let Some(events) = &self.events {
+                events.publish(
+                    "connection.client-resolved",
+                    serde_json::json!({ "id": id, "client": event_client }),
                 );
             }
         }
@@ -618,6 +640,7 @@ impl ConnectionLog {
                 upload_bytes: connection.activity.bytes().0,
                 download_bytes: connection.activity.bytes().1,
                 process: connection.process,
+                client: connection.client,
             };
             state.recent.push_front(record.clone());
             while state.recent.len() > self.max_recent {
@@ -766,6 +789,7 @@ impl ConnectionLog {
                 upload_bytes: connection.activity.bytes().0,
                 download_bytes: connection.activity.bytes().1,
                 process: connection.process.clone(),
+                client: connection.client.clone(),
             })
             .collect();
         let recent = state.recent.iter().cloned().collect();

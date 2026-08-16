@@ -1278,6 +1278,7 @@ fn track_tun_connection(
                 Arc::clone(&snap.dns),
                 Arc::clone(&snap.geoip),
                 Arc::clone(&snap.process_metadata),
+                Arc::clone(&snap.client_metadata),
                 gateway,
                 tcp_idle_timeout,
                 "tun-tcp",
@@ -1334,6 +1335,7 @@ fn track_tproxy_connection(
                 Arc::clone(&snap.dns),
                 Arc::clone(&snap.geoip),
                 Arc::clone(&snap.process_metadata),
+                Arc::clone(&snap.client_metadata),
                 gateway,
                 tcp_idle_timeout,
                 "tproxy-tcp",
@@ -1361,6 +1363,7 @@ async fn handle_transparent_tcp<S>(
     dns: Arc<crate::runtime::dns::DnsResolver>,
     geoip: Arc<crate::runtime::geoip::GeoDb>,
     process_resolver: Arc<crate::runtime::process::ProcessMetadataResolver>,
+    client_resolver: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
     gateway: Arc<crate::runtime::capture::gateway::GatewayRuntimePolicy>,
     tcp_idle_timeout: Duration,
     kind: &'static str,
@@ -1386,6 +1389,8 @@ where
             conn_log,
             dns,
             process_resolver,
+            client_resolver,
+            gateway.plan().interfaces.clone(),
             client_scope,
             dns_kind,
             capture,
@@ -1396,14 +1401,15 @@ where
     let host = fake_domain
         .clone()
         .unwrap_or_else(|| destination.ip().to_string());
-    let process = process_resolver
-        .resolve(
+    let (process, client_metadata) = tokio::join!(
+        process_resolver.resolve(
             crate::runtime::process::TransportProtocol::Tcp,
             source,
             destination,
             client_scope,
-        )
-        .await;
+        ),
+        client_resolver.resolve(source.ip(), client_scope, &gateway.plan().interfaces),
+    );
     let mut meta = crate::runtime::router::RequestMeta {
         host: host.clone(),
         port: destination.port(),
@@ -1417,13 +1423,15 @@ where
         ..Default::default()
     };
     process.apply_to_request(&mut meta);
-    let route = inbound::resolve_policy_meta_with_process(
+    client_metadata.apply_to_request(&mut meta);
+    let route = inbound::resolve_policy_meta_with_metadata(
         &general,
         &router,
         &dns,
         &geoip,
         meta,
         Some(process.control()),
+        Some(client_metadata.control()),
     )
     .await;
     let policy_name = route.policy.clone();
@@ -1440,6 +1448,9 @@ where
     let connection_id = connection.id();
     conn_log
         .set_process_metadata(connection_id, route.process.clone())
+        .await;
+    conn_log
+        .set_client_metadata(connection_id, route.client.clone())
         .await;
     activity.bind(connection_id, connection.activity_marker());
     inbound::record_data_plane_request(connection_id, &route, &host);
@@ -1560,6 +1571,8 @@ async fn handle_transparent_dns_tcp<S>(
     conn_log: Arc<ConnectionLog>,
     dns: Arc<crate::runtime::dns::DnsResolver>,
     process_resolver: Arc<crate::runtime::process::ProcessMetadataResolver>,
+    client_resolver: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
+    gateway_interfaces: Vec<String>,
     client_scope: crate::runtime::capture::gateway::GatewayClientScope,
     kind: &'static str,
     capture: &'static str,
@@ -1577,16 +1590,20 @@ where
         )
         .await;
     let connection_id = connection.id();
-    let process = process_resolver
-        .resolve(
+    let (process, client_metadata) = tokio::join!(
+        process_resolver.resolve(
             crate::runtime::process::TransportProtocol::Tcp,
             source,
             destination,
             client_scope,
-        )
-        .await;
+        ),
+        client_resolver.resolve(source.ip(), client_scope, &gateway_interfaces),
+    );
     conn_log
         .set_process_metadata(connection_id, Some(process.control()))
+        .await;
+    conn_log
+        .set_client_metadata(connection_id, Some(client_metadata.control()))
         .await;
     let span = tracing::Span::current();
     span.record("connection", connection_id);

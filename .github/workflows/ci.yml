@@ -301,6 +301,7 @@ jobs:
           gateway_peer_address="10.201.0.2/30"
           gateway_address_v6="2001:db8:201::1/64"
           gateway_peer_address_v6="2001:db8:201::2/64"
+          gateway_peer_mac="02:00:00:00:02:01"
           ready_file="${RUNNER_TEMP:?}/spike-loop-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.ready"
           refresh_file="${RUNNER_TEMP:?}/spike-loop-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.refresh"
           tproxy_ready_file="${RUNNER_TEMP:?}/spike-tproxy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.ready"
@@ -379,6 +380,7 @@ jobs:
           sudo ip link add "${gateway_link}" type veth peer name "${gateway_peer_link}"
           sudo ip link set "${gateway_link}" netns "${namespace}"
           sudo ip link set "${gateway_peer_link}" netns "${gateway_namespace}"
+          sudo ip -n "${gateway_namespace}" link set "${gateway_peer_link}" address "${gateway_peer_mac}"
           sudo ip -n "${namespace}" address add "${client_address}" dev "${client_link}"
           sudo ip -n "${peer_namespace}" address add "${peer_address}/30" dev "${peer_link}"
           sudo ip -n "${namespace}" -6 address add "${client_address_v6}" \
@@ -491,6 +493,7 @@ jobs:
             SPIKE_TPROXY_CLIENT_INTERFACE="${client_link}" \
             SPIKE_TPROXY_GATEWAY_INTERFACE="${gateway_link}" \
             SPIKE_TPROXY_GATEWAY_CLIENT_NAMESPACE="${gateway_namespace}" \
+            SPIKE_TPROXY_GATEWAY_CLIENT_MAC="${gateway_peer_mac}" \
             "${TPROXY_TEST_BINARY}" \
             --ignored --exact \
             privileged_tproxy_tcp_udp_managed_manual_and_recovery \

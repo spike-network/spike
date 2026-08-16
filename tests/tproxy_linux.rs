@@ -17,6 +17,7 @@ const PEER_ADDRESS_ENV: &str = "SPIKE_TPROXY_PEER_ADDRESS";
 const CLIENT_INTERFACE_ENV: &str = "SPIKE_TPROXY_CLIENT_INTERFACE";
 const GATEWAY_INTERFACE_ENV: &str = "SPIKE_TPROXY_GATEWAY_INTERFACE";
 const GATEWAY_CLIENT_NAMESPACE_ENV: &str = "SPIKE_TPROXY_GATEWAY_CLIENT_NAMESPACE";
+const GATEWAY_CLIENT_MAC_ENV: &str = "SPIKE_TPROXY_GATEWAY_CLIENT_MAC";
 const READY_FILE_ENV: &str = "SPIKE_TPROXY_READY_FILE";
 const CLIENT_HELPER_ENV: &str = "SPIKE_TPROXY_CLIENT_HELPER";
 const GATEWAY_CLIENT_HELPER_ENV: &str = "SPIKE_TPROXY_GATEWAY_CLIENT_HELPER";
@@ -49,6 +50,8 @@ impl TempRoot {
     }
 
     fn write_profile(&self, peer: Ipv4Addr, reloaded: bool) {
+        let gateway_client_mac = std::env::var(GATEWAY_CLIENT_MAC_ENV)
+            .unwrap_or_else(|_| panic!("set {GATEWAY_CLIENT_MAC_ENV}"));
         let excluded = if reloaded {
             "tun-excluded-routes = 203.0.113.0/24\n"
         } else {
@@ -68,7 +71,9 @@ impl TempRoot {
                  gateway.example.test = 192.0.2.1, 2001:db8::1\n\
                  [Proxy]\n\
                  Peer = socks5, {peer}, {SOCKS_TCP_PORT}, udp-relay=true\n\
+                 GatewayPeer = socks5, {peer}, {SOCKS_TCP_PORT}, udp-relay=true\n\
                  [Rule]\n\
+                 MAC-ADDRESS,{gateway_client_mac},GatewayPeer\n\
                  FINAL,Peer\n"
             ),
         )
@@ -222,6 +227,25 @@ impl RuntimeChild {
             .args(["reload", "--url", &self.base_url])
             .output()
             .unwrap()
+    }
+
+    fn assert_gateway_mac_metadata(&self, expected_mac: &str) {
+        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(["connections", "--url", &self.base_url])
+            .output()
+            .unwrap();
+        assert_output_ok("fetch gateway connection metadata", &output);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let matched = ["live", "recent"].into_iter().any(|collection| {
+            report[collection].as_array().is_some_and(|connections| {
+                connections.iter().any(|connection| {
+                    connection["policy"] == "GatewayPeer"
+                        && connection["client"]["mac_address"] == expected_mac
+                        && connection["client"]["lookup"] == "matched"
+                })
+            })
+        });
+        assert!(matched, "missing gateway MAC metadata: {report}");
     }
 
     fn signal(&self, signal: libc::c_int) {
@@ -981,6 +1005,9 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
     plan.assert_table_contains("iifname != \"lo\" ip6 saddr != 2001:db8:201::/64");
     run_unprivileged_client("managed");
     run_gateway_client("managed-gateway");
+    managed.assert_gateway_mac_metadata(
+        &std::env::var(GATEWAY_CLIENT_MAC_ENV).expect("gateway client MAC"),
+    );
     root.write_profile(peer, true);
     let reload = managed.reload();
     assert_output_ok("reload managed TPROXY profile", &reload);
@@ -994,6 +1021,9 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
     plan.assert_present();
     run_unprivileged_client("recovered");
     run_gateway_client("recovered-gateway");
+    recovered.assert_gateway_mac_metadata(
+        &std::env::var(GATEWAY_CLIENT_MAC_ENV).expect("gateway client MAC"),
+    );
     let recovered_output = recovered.terminate();
     assert_output_ok("recovered managed TPROXY SIGTERM", &recovered_output);
     let recovered_logs = format!(

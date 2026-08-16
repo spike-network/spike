@@ -791,6 +791,8 @@ pub struct ControlConnection {
     pub download_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ControlProcessMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ControlClientMetadata>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -808,6 +810,15 @@ pub struct ControlProcessMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
     /// `matched`, `not_found`, `permission_denied`, `forwarded`, or a bounded failure mode.
+    pub lookup: String,
+}
+
+/// Best-effort source metadata available to transparent gateway traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlClientMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    /// `matched`, `not_found`, `local`, `timeout`, or another bounded failure mode.
     pub lookup: String,
 }
 

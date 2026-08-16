@@ -232,6 +232,7 @@ const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("PROCESS-NAME", CapabilityStatus::Partial),
     registered("PROCESS-PATH", CapabilityStatus::Partial),
     registered("PROCESS-CGROUP", CapabilityStatus::Partial),
+    registered("MAC-ADDRESS", CapabilityStatus::Partial),
     registered("SRC-IP", CapabilityStatus::Active),
     registered("SRC-PORT", CapabilityStatus::Active),
     registered("IN-PORT", CapabilityStatus::Active),
@@ -1243,6 +1244,10 @@ fn rule_classification(name: &str) -> Classification {
         "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-CGROUP" => classified(
             CapabilityStatus::Partial,
             "Linux local TUN and TPROXY traffic receives bounded best-effort process metadata; explicit and forwarded traffic has no originating process",
+        ),
+        "MAC-ADDRESS" => classified(
+            CapabilityStatus::Partial,
+            "Linux transparent gateway traffic receives bounded same-L2 neighbor metadata; local, routed, and unavailable neighbors do not match",
         ),
         "IN-PORT" => classified(
             CapabilityStatus::Active,

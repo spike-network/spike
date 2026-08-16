@@ -205,6 +205,7 @@ fn index_config_start(s: &str) -> Option<usize> {
         "PROCESS-NAME,",
         "PROCESS-PATH,",
         "PROCESS-CGROUP,",
+        "MAC-ADDRESS,",
         "SRC-IP,",
         "SRC-PORT,",
         "IN-PORT,",
