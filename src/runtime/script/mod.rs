@@ -672,4 +672,53 @@ mod tests {
         assert_eq!(output.value.get("capture"), Some(&Value::Bool(true)));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_api_requires_control_plane() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-httpapi-unready-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("api.js"),
+            "$httpAPI('GET', '/spike/outbound', {}, function(result) { $done(result); });\n",
+        )
+        .unwrap();
+        let profile = parse_str(
+            &format!(
+                "[Script]\napi = type=generic,script-path={}/api.js\n",
+                dir.display()
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let runtime = ScriptRuntime::load(
+            &profile,
+            &dir,
+            store,
+            &RemoteCacheOptions {
+                cache_writes: false,
+                allow_stale_on_error: false,
+                ..RemoteCacheOptions::default()
+            },
+            &RemoteFetchPolicy::default(),
+            1,
+        )
+        .await
+        .unwrap();
+        let error = runtime
+            .run_named("api", Some("test"), ScriptInput::default())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("$httpAPI is unavailable before the control plane is ready")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

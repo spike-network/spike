@@ -11,7 +11,7 @@ const CONTROL_PASSWORD: &str = "control-secret";
 
 struct RunningSpike {
     child: Child,
-    profile: PathBuf,
+    dir: PathBuf,
     base_url: String,
 }
 
@@ -28,21 +28,54 @@ impl RunningSpike {
         drop(listeners);
         let mixed_port = ports[0];
         let api_port = ports[1];
-        let profile = std::env::temp_dir().join(format!(
-            "spike-api-{}-{}.conf",
+        let dir = std::env::temp_dir().join(format!(
+            "spike-api-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("httpapi.js");
+        std::fs::write(
+            &script,
+            "var result = {};\n\
+             $httpAPI('GET', '/spike/outbound', {}, function(outbound) {\n\
+               result.initial = outbound.mode;\n\
+               $httpAPI('POST', '/spike/outbound/global', {policy:'A'}, function(global) {\n\
+                 result.global = global.policy;\n\
+                 $httpAPI('GET', '/spike/policy_groups/select', {group_name:'Select'}, function(selected) {\n\
+                   result.selected = selected.policy;\n\
+                   $httpAPI('POST', '/spike/policy_groups/select', {group_name:'Select', policy:'B'}, function(next) {\n\
+                     result.next = next.policy;\n\
+                     $httpAPI('POST', '/spike/features/system_proxy', {enabled:true}, function(rejected) {\n\
+                       result.rejected = rejected.error;\n\
+                       $done(result);\n\
+                     });\n\
+                   });\n\
+                 });\n\
+               });\n\
+             });\n",
+        )
+        .unwrap();
+        let bad_script = dir.join("bad-httpapi.js");
+        std::fs::write(
+            &bad_script,
+            "$httpAPI('GET', '/spike/not-mapped', {}, function(result) { $done(result); });\n",
+        )
+        .unwrap();
+        let profile = dir.join("profile.conf");
         std::fs::write(
             &profile,
             format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
                  [Proxy]\nA = http, 127.0.0.1, 8001\nB = http, 127.0.0.1, 8002\n\
                  [Proxy Group]\nSelect = select, A, B, DIRECT\n\
-                 [Rule]\nFINAL,Select\n"
+                 [Script]\napi = type=generic,script-path={}\nbad = type=generic,script-path={}\n\
+                 [Rule]\nFINAL,Select\n",
+                script.display(),
+                bad_script.display()
             ),
         )
         .unwrap();
@@ -66,7 +99,7 @@ impl RunningSpike {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
         let mut runtime = Self {
             child,
-            profile,
+            dir,
             base_url: format!("http://{address}"),
         };
         for _ in 0..200 {
@@ -86,7 +119,7 @@ impl Drop for RunningSpike {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -189,7 +222,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
             .send()
             .unwrap(),
     );
-    assert_eq!(feature, serde_json::json!({ "enabled": false }));
+    assert_eq!(feature, serde_json::json!({ "enabled": true }));
 
     let rejected = post_json(
         &client,
@@ -217,4 +250,43 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
     );
     assert_eq!(native["schema_version"], 1);
     assert_eq!(native["mode"], "rule");
+
+    let script = response_json(
+        post_json(
+            &client,
+            format!("{}/spike/scripting/evaluate", runtime.base_url),
+            serde_json::json!({ "name": "api" }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    let result = &script["result"];
+    assert_eq!(result["initial"], "rule");
+    assert_eq!(result["global"], "A");
+    assert_eq!(result["selected"], "B");
+    assert_eq!(result["next"], "B");
+    assert!(
+        result["rejected"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be toggled")
+    );
+
+    let bad = post_json(
+        &client,
+        format!("{}/spike/scripting/evaluate", runtime.base_url),
+        serde_json::json!({ "name": "bad" }),
+    )
+    .header("X-Key", CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad = response_json(bad);
+    assert!(
+        bad["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported $httpAPI route")
+    );
 }

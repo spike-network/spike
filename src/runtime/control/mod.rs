@@ -44,11 +44,12 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router as AxumRouter};
 use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
@@ -293,6 +294,7 @@ pub struct ControlPlane {
     profile_log_reload: bool,
     network_change_events: AtomicU64,
     last_network_change: StdMutex<Option<(u64, String)>>,
+    script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
 }
 
 #[derive(Clone)]
@@ -382,6 +384,7 @@ impl ControlPlane {
             profile_log_reload,
             network_change_events: AtomicU64::new(0),
             last_network_change: StdMutex::new(None),
+            script_control_plane: StdMutex::new(None),
         }
     }
 
@@ -676,6 +679,23 @@ impl ControlPlane {
         self.state.load()
     }
 
+    pub(crate) fn attach_current_scripts(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        *self
+            .script_control_plane
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(weak.clone());
+        let snap = self.current();
+        bind_script_runtime(&snap, &self.events, Some(weak));
+    }
+
+    fn script_control_plane(&self) -> Option<Weak<ControlPlane>> {
+        self.script_control_plane
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     pub fn outbound(&self) -> crate::runtime::ControlOutbound {
         let snapshot = self.state.load();
         let (mode, global_policy) = snapshot.router.outbound_mode();
@@ -685,6 +705,230 @@ impl ControlPlane {
             mode,
             global_policy,
         }
+    }
+
+    pub(crate) async fn call_spike_http_api(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Result<Value> {
+        let encoded_body = serde_json::to_vec(&body).context("encode $httpAPI body")?;
+        if encoded_body.len() > MAX_CONTROL_BODY_BYTES {
+            bail!("$httpAPI body exceeds {MAX_CONTROL_BODY_BYTES} bytes");
+        }
+        let method = method.trim().to_ascii_uppercase();
+        let (route, query) = split_http_api_path(path);
+        let query = parse_http_api_query(query);
+        match (method.as_str(), route) {
+            ("GET", "/spike/features/mitm") => self.spike_feature_value("mitm"),
+            ("GET", "/spike/features/capture") => self.spike_feature_value("capture"),
+            ("GET", "/spike/features/rewrite") => self.spike_feature_value("rewrite"),
+            ("GET", "/spike/features/scripting") => self.spike_feature_value("scripting"),
+            ("GET", "/spike/features/system_proxy") => self.spike_feature_value("system_proxy"),
+            ("GET", "/spike/features/enhanced_mode") => self.spike_feature_value("enhanced_mode"),
+            ("POST", route) if route.starts_with("/spike/features/") => {
+                let name = route.trim_start_matches("/spike/features/");
+                let Some(requested) = body.get("enabled").and_then(Value::as_bool) else {
+                    return Ok(control_error_value("enabled must be a boolean"));
+                };
+                let Some(enabled) = self.spike_feature_enabled(name) else {
+                    bail!("unsupported $httpAPI route POST {route}");
+                };
+                if requested != enabled {
+                    return Ok(control_error_value(format!(
+                        "feature `{name}` cannot be toggled through the /spike API"
+                    )));
+                }
+                Ok(serde_json::json!({ "enabled": enabled }))
+            }
+            ("GET", "/spike/outbound") => Ok(serde_json::json!({
+                "mode": spike_outbound_mode(self.outbound().mode)
+            })),
+            ("POST", "/spike/outbound") => {
+                let Some(mode) = body
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .and_then(parse_spike_outbound_mode)
+                else {
+                    return Ok(control_error_value("mode must be direct, proxy, or rule"));
+                };
+                let policy = body
+                    .get("policy")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                match self
+                    .set_outbound(crate::runtime::ControlOutboundRequest { mode, policy })
+                    .await
+                {
+                    Ok(outbound) => Ok(serde_json::json!({
+                        "mode": spike_outbound_mode(outbound.mode)
+                    })),
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
+            ("GET", "/spike/outbound/global") => Ok(serde_json::json!({
+                "policy": self.outbound().global_policy
+            })),
+            ("POST", "/spike/outbound/global") => {
+                let Some(policy) = body
+                    .get("policy")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    return Ok(control_error_value("policy is required"));
+                };
+                match self
+                    .set_outbound(crate::runtime::ControlOutboundRequest {
+                        mode: crate::runtime::router::OutboundMode::Global,
+                        policy: Some(policy),
+                    })
+                    .await
+                {
+                    Ok(outbound) => Ok(serde_json::json!({ "policy": outbound.global_policy })),
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
+            ("GET", "/spike/policies") => {
+                let policies = self.list_policies().await;
+                let names = policies
+                    .policies
+                    .iter()
+                    .map(|policy| policy.name.clone())
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({ "policies": names, "details": policies.policies }))
+            }
+            ("GET", "/spike/policy_groups") => {
+                let groups = self.list_groups().await;
+                let policy_groups = groups
+                    .groups
+                    .into_iter()
+                    .map(|group| {
+                        serde_json::json!({
+                            "name": group.name,
+                            "type": group.kind,
+                            "policies": group.members,
+                            "policy": group.selected,
+                            "hidden": group.hidden,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({ "policy_groups": policy_groups }))
+            }
+            ("GET", "/spike/policy_groups/select") => {
+                let Some(group_name) = http_api_param(&body, &query, "group_name") else {
+                    return Ok(control_error_value("group_name is required"));
+                };
+                let groups = self.list_groups().await;
+                let Some(group) = groups
+                    .groups
+                    .into_iter()
+                    .find(|group| group.name == group_name)
+                else {
+                    return Ok(control_error_value(format!(
+                        "group `{group_name}` was not found"
+                    )));
+                };
+                Ok(serde_json::json!({ "policy": group.selected }))
+            }
+            ("POST", "/spike/policy_groups/select") => {
+                let group = body.get("group_name").and_then(Value::as_str).unwrap_or("");
+                let policy = body.get("policy").and_then(Value::as_str).unwrap_or("");
+                if group.is_empty() || policy.is_empty() {
+                    return Ok(control_error_value("group_name and policy are required"));
+                }
+                match self.select_group(group, policy).await {
+                    Ok(selection) => Ok(serde_json::json!({ "policy": selection.member })),
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
+            ("POST", "/spike/profiles/reload") => match self.reload().await {
+                Ok(reload) => Ok(serde_json::to_value(reload)
+                    .unwrap_or_else(|_| control_error_value("failed to encode reload response"))),
+                Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            },
+            ("POST", "/spike/dns/flush") => Ok(serde_json::to_value(self.flush_dns().await)
+                .unwrap_or_else(|_| control_error_value("failed to encode DNS flush response"))),
+            ("GET", "/spike/scripting") => {
+                let snap = self.current();
+                let scripts: Vec<_> = snap
+                    .scripts
+                    .definitions()
+                    .iter()
+                    .map(|script| {
+                        serde_json::json!({
+                            "name": script.name,
+                            "type": script.kind.as_str(),
+                            "timeout_ms": script.timeout.as_millis(),
+                            "cronexp": script.cronexp,
+                            "event_name": script.event_name,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "revision": snap.revision,
+                    "scripts": scripts,
+                }))
+            }
+            ("POST", "/spike/scripting/evaluate") => {
+                let Some(name) = body.get("name").and_then(Value::as_str) else {
+                    return Ok(control_error_value("script name is required"));
+                };
+                let trigger = body
+                    .get("trigger")
+                    .and_then(Value::as_str)
+                    .unwrap_or("http-api");
+                match self
+                    .current()
+                    .scripts
+                    .run_named(
+                        name,
+                        Some(trigger),
+                        crate::runtime::script::ScriptInput::default(),
+                    )
+                    .await
+                {
+                    Ok(output) => Ok(serde_json::json!({
+                        "ok": true,
+                        "name": name,
+                        "result": output.value,
+                    })),
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
+            _ => bail!("unsupported $httpAPI route {method} {route}"),
+        }
+    }
+
+    fn spike_feature_enabled(&self, name: &str) -> Option<bool> {
+        let snap = self.current();
+        match name {
+            "mitm" => Some(snap.http_inspect.mitm.is_some()),
+            "rewrite" => Some(
+                !snap.http_inspect.rewrite.url.is_empty()
+                    || !snap.http_inspect.rewrite.headers.is_empty()
+                    || !snap.http_inspect.body.is_empty()
+                    || !snap.http_inspect.map_local.is_empty(),
+            ),
+            "scripting" => Some(!snap.scripts.definitions().is_empty()),
+            "capture" => self
+                .readiness()
+                .checks
+                .iter()
+                .find(|check| check.name == "capture")
+                .and_then(|check| check.expected)
+                .map(|expected| expected > 0),
+            "system_proxy" | "enhanced_mode" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn spike_feature_value(&self, name: &str) -> Result<Value> {
+        let Some(enabled) = self.spike_feature_enabled(name) else {
+            bail!("unsupported $httpAPI feature `{name}`");
+        };
+        Ok(serde_json::json!({ "enabled": enabled }))
     }
 
     pub async fn set_outbound(
@@ -1305,7 +1549,7 @@ impl ControlPlane {
                 apply_group_selections(&snap.engine, &self.selection_store, Vec::new()).await;
             snap.engine
                 .attach_connection_log(Arc::clone(&self.conn_log));
-            bind_script_runtime(&snap, &self.events);
+            bind_script_runtime(&snap, &self.events, self.script_control_plane());
             (self.state.swap(snap), selection_warnings)
         };
         // Abort previous hijack listeners so :53 can re-bind.
@@ -2354,6 +2598,7 @@ pub(crate) async fn run_group_runtime_scheduler(plane: Arc<ControlPlane>) {
 fn bind_script_runtime(
     snap: &RuntimeSnapshot,
     events: &Arc<crate::runtime::control::events::RuntimeEventLog>,
+    control_plane: Option<Weak<ControlPlane>>,
 ) {
     snap.scripts.attach(
         Arc::clone(&snap.router),
@@ -2361,6 +2606,7 @@ fn bind_script_runtime(
         Arc::clone(&snap.dns),
         Arc::clone(&snap.geoip),
         Arc::clone(events),
+        control_plane,
     );
 }
 
@@ -2698,6 +2944,7 @@ async fn load_snapshot_at_revision(
         Arc::clone(&dns),
         Arc::clone(&geoip),
         crate::runtime::control::events::RuntimeEventLog::new(256),
+        None,
     );
 
     let loaded_at_unix = std::time::SystemTime::now()
@@ -3169,14 +3416,70 @@ fn control_json<T: Serialize>(status: StatusCode, value: T) -> Response {
 }
 
 fn control_error(status: StatusCode, error: impl Into<String>) -> Response {
-    control_json(
-        status,
-        serde_json::json!({ "ok": false, "error": error.into() }),
-    )
+    control_json(status, control_error_value(error))
+}
+
+fn control_error_value(error: impl Into<String>) -> Value {
+    serde_json::json!({ "ok": false, "error": error.into() })
 }
 
 fn parse_json_value(body: &[u8]) -> std::result::Result<serde_json::Value, &'static str> {
     serde_json::from_slice(body).map_err(|_| "invalid JSON body")
+}
+
+fn split_http_api_path(path: &str) -> (&str, Option<&str>) {
+    match path.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path, None),
+    }
+}
+
+fn parse_http_api_query(query: Option<&str>) -> BTreeMap<String, String> {
+    query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|part| {
+            let (key, value) = part.split_once('=')?;
+            Some((decode_query_component(key), decode_query_component(value)))
+        })
+        .collect()
+}
+
+fn decode_query_component(value: &str) -> String {
+    let mut out = Vec::with_capacity(value.len());
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let high = (bytes[index + 1] as char).to_digit(16);
+                let low = (bytes[index + 2] as char).to_digit(16);
+                if let (Some(high), Some(low)) = (high, low) {
+                    out.push(((high << 4) | low) as u8);
+                    index += 3;
+                } else {
+                    out.push(bytes[index]);
+                    index += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn http_api_param(body: &Value, query: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    query
+        .get(key)
+        .cloned()
+        .or_else(|| body.get(key)?.as_str().map(str::to_owned))
 }
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {

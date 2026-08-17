@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use rquickjs::{CatchResultExt, Context as JsContext, Ctx, Function, Runtime as JsRuntime};
 use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
@@ -22,6 +22,7 @@ const MAX_HEAP: usize = 16 * 1024 * 1024;
 const MAX_STACK: usize = 256 * 1024;
 const MAX_CONCURRENT: usize = 4;
 const MAX_HTTP_IN_FLIGHT: usize = 20;
+const MAX_HTTP_API_BODY: usize = 1024 * 1024;
 const MAX_TIMERS: usize = 64;
 const MAX_LOG_LINE: usize = 512 * 1024;
 const PRELUDE: &str = r#"
@@ -73,8 +74,13 @@ var $httpClient = {
   options: function(opts, cb) { return __spike_push({kind:'http', method:'OPTIONS', opts: opts}, cb); },
   patch: function(opts, cb) { return __spike_push({kind:'http', method:'PATCH', opts: opts}, cb); }
 };
-function $httpAPI() {
-  throw new Error('Surge HTTP API compatibility is not implemented');
+function $httpAPI(method, path, body, callback) {
+  if (typeof body === 'function' && callback === undefined) {
+    callback = body;
+    body = {};
+  }
+  if (body === undefined || body === null) body = {};
+  return __spike_push({kind:'http_api', method: String(method || ''), path: String(path || ''), body: body}, callback);
 }
 function setTimeout(fn, delay) {
   if (__spike.timerCount >= 64) throw new Error('too many timers');
@@ -144,6 +150,7 @@ struct ScriptDeps {
     engine: Option<Arc<PolicyEngine>>,
     dns: Option<Arc<DnsResolver>>,
     geoip: Option<Arc<GeoDb>>,
+    control_plane: Option<Weak<crate::runtime::control::ControlPlane>>,
 }
 
 #[derive(Clone)]
@@ -193,6 +200,7 @@ impl ScriptRuntime {
         dns: Arc<DnsResolver>,
         geoip: Arc<GeoDb>,
         events: Arc<RuntimeEventLog>,
+        control_plane: Option<Weak<crate::runtime::control::ControlPlane>>,
     ) {
         *self.deps.lock().unwrap_or_else(|error| error.into_inner()) = ScriptDeps {
             events: Some(events),
@@ -200,6 +208,7 @@ impl ScriptRuntime {
             engine: Some(engine),
             dns: Some(dns),
             geoip: Some(geoip),
+            control_plane,
         };
     }
 
@@ -393,6 +402,25 @@ fn run_session(
                         response.data
                     ]);
                     invoke(&ctx, id, &args)?;
+                }
+                "http_api" => {
+                    let request = parse_http_api_job(&job)?;
+                    let _permit = runtime
+                        .http_permits
+                        .try_acquire()
+                        .map_err(|_| anyhow::anyhow!("$httpAPI concurrency limit"))?;
+                    let Some(handle) = &handle else {
+                        bail!("$httpAPI requires the async runtime");
+                    };
+                    let Some(plane) = deps.control_plane.as_ref().and_then(Weak::upgrade) else {
+                        bail!("$httpAPI is unavailable before the control plane is ready");
+                    };
+                    let response = handle.block_on(plane.call_spike_http_api(
+                        &request.method,
+                        &request.path,
+                        request.body,
+                    ))?;
+                    invoke(&ctx, id, &serde_json::json!([response]))?;
                 }
                 "timer" => {
                     let delay = job.get("delay").and_then(Value::as_u64).unwrap_or(0);
@@ -1023,6 +1051,39 @@ fn bind_surge(
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     let _ = router_select;
     Ok(())
+}
+
+struct ScriptHttpApiRequest {
+    method: String,
+    path: String,
+    body: Value,
+}
+
+fn parse_http_api_job(job: &Value) -> Result<ScriptHttpApiRequest> {
+    let method = job
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    if method.is_empty() {
+        bail!("$httpAPI method is required");
+    }
+    let path = job
+        .get("path")
+        .and_then(Value::as_str)
+        .context("$httpAPI path is required")?
+        .trim()
+        .to_string();
+    if !path.starts_with('/') {
+        bail!("$httpAPI path must start with /");
+    }
+    let body = job.get("body").cloned().unwrap_or(Value::Null);
+    let encoded = serde_json::to_vec(&body).context("encode $httpAPI body")?;
+    if encoded.len() > MAX_HTTP_API_BODY {
+        bail!("$httpAPI body exceeds {MAX_HTTP_API_BODY} bytes");
+    }
+    Ok(ScriptHttpApiRequest { method, path, body })
 }
 
 fn parse_http_job(job: &Value, default_timeout: Duration) -> Result<ScriptHttpRequest> {

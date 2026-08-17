@@ -497,16 +497,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         log_filter,
         cli_log_override,
     ));
-    {
-        let snap = plane.current();
-        snap.scripts.attach(
-            Arc::clone(&snap.router),
-            Arc::clone(&snap.engine),
-            Arc::clone(&snap.dns),
-            Arc::clone(&snap.geoip),
-            Arc::clone(&events),
-        );
-    }
+    plane.attach_current_scripts();
     events.publish(
         "runtime.started",
         serde_json::json!({

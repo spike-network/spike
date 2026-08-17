@@ -965,7 +965,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "script" => classified(
             CapabilityStatus::Partial,
-            "JavaScript runs in a bounded QuickJS-NG sandbox with the documented host globals; the /spike/* HTTP API compatibility surface is available, while in-process $httpAPI remains deferred",
+            "JavaScript runs in a bounded QuickJS-NG sandbox with the documented host globals; $httpAPI invokes the in-process /spike/* control surface without network credentials",
         ),
         "mtproto" => classified(
             CapabilityStatus::Active,
