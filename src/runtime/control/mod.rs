@@ -36,7 +36,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, RawQuery, Request, State};
 use axum::http::Method;
 use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -3036,6 +3036,28 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/rules/explain", post(control_route_explain))
         .route("/scripts", get(control_scripts))
         .route("/scripts/evaluate", post(control_script_evaluate))
+        .route(
+            "/spike/features/{name}",
+            get(spike_feature).post(spike_feature_set),
+        )
+        .route(
+            "/spike/outbound",
+            get(spike_outbound).post(spike_outbound_set),
+        )
+        .route(
+            "/spike/outbound/global",
+            get(spike_outbound_global).post(spike_outbound_global_set),
+        )
+        .route("/spike/policies", get(spike_policies))
+        .route("/spike/policy_groups", get(spike_policy_groups))
+        .route(
+            "/spike/policy_groups/select",
+            get(spike_policy_group_select).post(spike_policy_group_select_set),
+        )
+        .route("/spike/profiles/reload", post(control_reload))
+        .route("/spike/dns/flush", post(control_dns_flush))
+        .route("/spike/scripting", get(control_scripts))
+        .route("/spike/scripting/evaluate", post(control_script_evaluate))
         // Embedded spike-web SPA assets (`http-api-web-dashboard` only).
         .route("/assets/{path}", get(control_ui_asset))
         .fallback(control_not_found)
@@ -3060,7 +3082,11 @@ fn control_cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
-        .allow_headers([AUTHORIZATION, CONTENT_TYPE])
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            HeaderName::from_static("x-key"),
+        ])
         .max_age(Duration::from_secs(3600))
 }
 
@@ -3087,13 +3113,7 @@ async fn control_guard(
             && request.method() == Method::GET
             && (request.uri().path() == "/" || request.uri().path().starts_with("/assets/"));
         if !is_ui_request {
-            let authorized = request
-                .headers()
-                .get(axum::http::header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| {
-                    crate::runtime::stats::api_authorized_value_pub(value, password)
-                });
+            let authorized = control_request_authorized(&request, password);
             if !authorized {
                 let mut response = StatusCode::UNAUTHORIZED.into_response();
                 response.headers_mut().insert(
@@ -3106,6 +3126,28 @@ async fn control_guard(
     }
 
     control_response(next.run(request).await)
+}
+
+fn control_request_authorized(request: &Request, password: &str) -> bool {
+    request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| crate::runtime::stats::api_authorized_value_pub(value, password))
+        || request
+            .headers()
+            .get(HeaderName::from_static("x-key"))
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                crate::runtime::stats::api_key_authorized_value_pub(value, password)
+            })
+        || request
+            .uri()
+            .query()
+            .and_then(|query| query_param(query, "x-key").or_else(|| query_param(query, "X-Key")))
+            .is_some_and(|value| {
+                crate::runtime::stats::api_key_authorized_value_pub(value, password)
+            })
 }
 
 fn control_response(mut response: Response) -> Response {
@@ -4091,6 +4133,253 @@ async fn control_throughput_test_cancel(
             StatusCode::NOT_FOUND,
             format!("throughput test {id} was not found"),
         ),
+    }
+}
+
+fn spike_outbound_mode(mode: crate::runtime::router::OutboundMode) -> &'static str {
+    match mode {
+        crate::runtime::router::OutboundMode::Direct => "direct",
+        crate::runtime::router::OutboundMode::Global => "proxy",
+        crate::runtime::router::OutboundMode::Rule => "rule",
+    }
+}
+
+fn parse_spike_outbound_mode(value: &str) -> Option<crate::runtime::router::OutboundMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "direct" => Some(crate::runtime::router::OutboundMode::Direct),
+        "proxy" | "global" => Some(crate::runtime::router::OutboundMode::Global),
+        "rule" => Some(crate::runtime::router::OutboundMode::Rule),
+        _ => None,
+    }
+}
+
+fn spike_feature_enabled(state: &ControlApiState, name: &str) -> Option<bool> {
+    let snap = state.plane.current();
+    match name {
+        "mitm" => Some(snap.http_inspect.mitm.is_some()),
+        "rewrite" => Some(
+            !snap.http_inspect.rewrite.url.is_empty()
+                || !snap.http_inspect.rewrite.headers.is_empty()
+                || !snap.http_inspect.body.is_empty()
+                || !snap.http_inspect.map_local.is_empty(),
+        ),
+        "scripting" => Some(!snap.scripts.definitions().is_empty()),
+        "capture" => state
+            .plane
+            .readiness()
+            .checks
+            .iter()
+            .find(|check| check.name == "capture")
+            .and_then(|check| check.expected)
+            .map(|expected| expected > 0),
+        "system_proxy" | "enhanced_mode" => Some(false),
+        _ => None,
+    }
+}
+
+async fn spike_feature(
+    State(state): State<ControlApiState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    match spike_feature_enabled(&state, &name) {
+        Some(enabled) => control_json(StatusCode::OK, serde_json::json!({ "enabled": enabled })),
+        None => control_error(
+            StatusCode::NOT_FOUND,
+            format!("feature `{name}` is not mapped"),
+        ),
+    }
+}
+
+async fn spike_feature_set(
+    State(state): State<ControlApiState>,
+    AxumPath(name): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let request = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let Some(requested) = request.get("enabled").and_then(|value| value.as_bool()) else {
+        return control_error(StatusCode::BAD_REQUEST, "enabled must be a boolean");
+    };
+    let Some(enabled) = spike_feature_enabled(&state, &name) else {
+        return control_error(
+            StatusCode::NOT_FOUND,
+            format!("feature `{name}` is not mapped"),
+        );
+    };
+    if requested != enabled {
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            format!("feature `{name}` cannot be toggled through the /spike API"),
+        );
+    }
+    control_json(StatusCode::OK, serde_json::json!({ "enabled": enabled }))
+}
+
+async fn spike_outbound(State(state): State<ControlApiState>) -> Response {
+    let outbound = state.plane.outbound();
+    control_json(
+        StatusCode::OK,
+        serde_json::json!({ "mode": spike_outbound_mode(outbound.mode) }),
+    )
+}
+
+async fn spike_outbound_set(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let Some(mode) = request
+        .get("mode")
+        .and_then(|value| value.as_str())
+        .and_then(parse_spike_outbound_mode)
+    else {
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            "mode must be direct, proxy, or rule",
+        );
+    };
+    let policy = request
+        .get("policy")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    match state
+        .plane
+        .set_outbound(crate::runtime::ControlOutboundRequest { mode, policy })
+        .await
+    {
+        Ok(outbound) => control_json(
+            StatusCode::OK,
+            serde_json::json!({ "mode": spike_outbound_mode(outbound.mode) }),
+        ),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn spike_outbound_global(State(state): State<ControlApiState>) -> Response {
+    let outbound = state.plane.outbound();
+    control_json(
+        StatusCode::OK,
+        serde_json::json!({ "policy": outbound.global_policy }),
+    )
+}
+
+async fn spike_outbound_global_set(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let Some(policy) = request
+        .get("policy")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+    else {
+        return control_error(StatusCode::BAD_REQUEST, "policy is required");
+    };
+    match state
+        .plane
+        .set_outbound(crate::runtime::ControlOutboundRequest {
+            mode: crate::runtime::router::OutboundMode::Global,
+            policy: Some(policy),
+        })
+        .await
+    {
+        Ok(outbound) => control_json(
+            StatusCode::OK,
+            serde_json::json!({ "policy": outbound.global_policy }),
+        ),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn spike_policies(State(state): State<ControlApiState>) -> Response {
+    let policies = state.plane.list_policies().await;
+    let names = policies
+        .policies
+        .iter()
+        .map(|policy| policy.name.clone())
+        .collect::<Vec<_>>();
+    control_json(
+        StatusCode::OK,
+        serde_json::json!({ "policies": names, "details": policies.policies }),
+    )
+}
+
+async fn spike_policy_groups(State(state): State<ControlApiState>) -> Response {
+    let groups = state.plane.list_groups().await;
+    let policy_groups = groups
+        .groups
+        .into_iter()
+        .map(|group| {
+            serde_json::json!({
+                "name": group.name,
+                "type": group.kind,
+                "policies": group.members,
+                "policy": group.selected,
+                "hidden": group.hidden,
+            })
+        })
+        .collect::<Vec<_>>();
+    control_json(
+        StatusCode::OK,
+        serde_json::json!({ "policy_groups": policy_groups }),
+    )
+}
+
+async fn spike_policy_group_select(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let Some(group_name) = query_param(&query, "group_name") else {
+        return control_error(StatusCode::BAD_REQUEST, "group_name is required");
+    };
+    let groups = state.plane.list_groups().await;
+    let Some(group) = groups
+        .groups
+        .into_iter()
+        .find(|group| group.name == group_name)
+    else {
+        return control_error(
+            StatusCode::NOT_FOUND,
+            format!("group `{group_name}` was not found"),
+        );
+    };
+    control_json(
+        StatusCode::OK,
+        serde_json::json!({ "policy": group.selected }),
+    )
+}
+
+async fn spike_policy_group_select_set(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let request = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let group = request
+        .get("group_name")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let policy = request
+        .get("policy")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    if group.is_empty() || policy.is_empty() {
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            "group_name and policy are required",
+        );
+    }
+    match state.plane.select_group(group, policy).await {
+        Ok(selection) => control_json(
+            StatusCode::OK,
+            serde_json::json!({ "policy": selection.member }),
+        ),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
 }
 

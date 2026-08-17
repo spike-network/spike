@@ -914,6 +914,11 @@ pub fn api_authorized_value_pub(value: &str, password: &str) -> bool {
     api_authorized_value(value, password)
 }
 
+/// Validate one HTTP API key value for `X-Key` compatibility.
+pub fn api_key_authorized_value_pub(value: &str, password: &str) -> bool {
+    ct_eq(value.trim().as_bytes(), password.as_bytes())
+}
+
 fn api_authorized_value(value: &str, password: &str) -> bool {
     let Some((scheme, credentials)) = value.trim().split_once(' ') else {
         return false;
