@@ -1,7 +1,8 @@
 //! SOCKS5 inbound (no-auth CONNECT).
 
 use crate::runtime::group::PolicyEngine;
-use crate::runtime::inbound::http::relay;
+use crate::runtime::http_inspect::{InspectAction, PrefixedStream, peek_inspect_hint};
+use crate::runtime::inbound::http::{relay, run_inspect_session};
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
@@ -89,6 +90,90 @@ where
                 conn_log
                     .finish(cid, false, Some(format!("rejected by {policy}")))
                     .await;
+                return Ok(());
+            }
+
+            let named = ctx
+                .http_inspect
+                .named_action(&ctx.general, peer.ip(), &host, port);
+            if !matches!(named, InspectAction::None) {
+                info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT MITM");
+                let result = connection
+                    .run(async {
+                        socks_reply(&mut client, 0x00).await?;
+                        run_inspect_session(&ctx, &engine, client, &[], peer, named, port).await
+                    })
+                    .await;
+                let killed = connection.kill_requested();
+                conn_log
+                    .finish(
+                        cid,
+                        result.is_ok(),
+                        result.as_ref().err().map(|error| error.to_string()),
+                    )
+                    .await;
+                if !killed {
+                    result?;
+                }
+                return Ok(());
+            }
+
+            if ctx.http_inspect.may_need_peek(&ctx.general, &host, port) {
+                let result = connection
+                    .run(async {
+                        socks_reply(&mut client, 0x00).await?;
+                        let hint = peek_inspect_hint(&mut client).await;
+                        let action = ctx.http_inspect.peeked_action(
+                            &ctx.general,
+                            peer.ip(),
+                            &host,
+                            port,
+                            &hint,
+                        );
+                        if !matches!(action, InspectAction::None) {
+                            info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT MITM");
+                            return run_inspect_session(
+                                &ctx,
+                                &engine,
+                                client,
+                                hint.prefix(),
+                                peer,
+                                action,
+                                port,
+                            )
+                            .await;
+                        }
+                        let remote = engine
+                            .dial_with_resolution(
+                                &policy_name,
+                                &host,
+                                port,
+                                route.resolved_addresses,
+                                Some(Arc::clone(&ctx.dns)),
+                                route.proxy_target,
+                            )
+                            .await?;
+                        let resolved = outbound_route_snapshot(&remote);
+                        log_outbound_connected(&conn_log, cid, resolved).await;
+                        info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT");
+                        let remote = ActivityStream::remote(remote, ctx.activity.clone());
+                        relay(PrefixedStream::new(client, hint.into_prefix()), remote).await
+                    })
+                    .await;
+                let killed = connection.kill_requested();
+                if result.is_err() && !killed {
+                    record_data_plane_fallback_chain(&policy_name);
+                }
+                conn_log
+                    .finish(
+                        cid,
+                        result.is_ok(),
+                        result.as_ref().err().map(|error| error.to_string()),
+                    )
+                    .await;
+                if !killed {
+                    result?;
+                }
                 return Ok(());
             }
 

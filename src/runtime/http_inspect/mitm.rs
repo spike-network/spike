@@ -61,7 +61,6 @@ pub(crate) struct MitmRuntime {
     pub skip_server_cert_verify: bool,
     #[allow(dead_code)]
     h2: bool,
-    #[allow(dead_code)]
     auto_quic_block: bool,
     issuer: Issuer<'static, KeyPair>,
     ca_certificate: CertificateDer<'static>,
@@ -299,6 +298,10 @@ impl MitmRuntime {
         self.hostname.matches(host, port)
     }
 
+    pub(crate) fn should_block_quic(&self, client: IpAddr, host: &str, port: u16) -> bool {
+        self.auto_quic_block && self.should_intercept(client, host, port)
+    }
+
     pub(crate) fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
         let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
         if let Some(existing) = self
@@ -490,5 +493,50 @@ mod tests {
         assert!(!list.matches("example.com", 8443));
         let any_port = MitmHostList::parse("example.com:0");
         assert!(any_port.matches("example.com", 8443));
+    }
+
+    fn test_p12() -> String {
+        let mut params = CertificateParams::new(vec!["Spike Inspect CA".into()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let key = KeyPair::generate().unwrap();
+        let ca = rcgen::CertifiedIssuer::self_signed(params, key).unwrap();
+        let chain = p12_keystore::PrivateKeyChain::new(
+            "inspect-ca",
+            p12_keystore::PrivateKey::from_der(&ca.key().serialize_der()).unwrap(),
+            [p12_keystore::Certificate::from_der(ca.der()).unwrap()],
+        );
+        let mut store = KeyStore::new();
+        store.add_entry("inspect-ca", KeyStoreEntry::PrivateKeyChain(chain));
+        base64::engine::general_purpose::STANDARD
+            .encode(store.writer("mock-secret").write().unwrap())
+    }
+
+    fn sample_runtime(hostname: &str, auto_quic_block: bool) -> Arc<MitmRuntime> {
+        let encoded = test_p12();
+        let toggle = if auto_quic_block { "true" } else { "false" };
+        let profile = crate::profile::parse_str(
+            &format!(
+                "[MITM]\nhostname = {hostname}\nauto-quic-block = {toggle}\nca-p12 = {encoded}\nca-passphrase = mock-secret\n"
+            ),
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        MitmRuntime::from_profile(&profile).unwrap().unwrap()
+    }
+
+    #[test]
+    fn auto_quic_block_follows_hostname_and_toggle() {
+        let loopback = "127.0.0.1".parse().unwrap();
+        let enabled = sample_runtime("blocked.example.test", true);
+        assert!(enabled.should_block_quic(loopback, "blocked.example.test", 443));
+        assert!(!enabled.should_block_quic(loopback, "other.example.test", 443));
+        assert!(!enabled.should_block_quic(loopback, "blocked.example.test", 8443));
+        let disabled = sample_runtime("blocked.example.test", false);
+        assert!(!disabled.should_block_quic(loopback, "blocked.example.test", 443));
     }
 }

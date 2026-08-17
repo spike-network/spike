@@ -3,12 +3,15 @@
 use base64::Engine as _;
 use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyUsagePurpose};
+use rustls::pki_types::{CertificateDer, ServerName};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
 
 const PASSWORD: &str = "mock-secret";
 
@@ -16,6 +19,7 @@ struct RunningSpike {
     child: Child,
     profile: PathBuf,
     address: SocketAddr,
+    socks: Option<SocketAddr>,
 }
 
 impl Drop for RunningSpike {
@@ -34,7 +38,7 @@ fn reserve_port() -> u16 {
         .port()
 }
 
-fn test_ca() -> String {
+fn test_ca() -> (String, Vec<u8>) {
     let mut params = CertificateParams::new(vec!["Spike Inspect CA".into()]).unwrap();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![
@@ -44,6 +48,7 @@ fn test_ca() -> String {
     ];
     let key = rcgen::KeyPair::generate().unwrap();
     let ca = CertifiedIssuer::self_signed(params, key).unwrap();
+    let certificate = ca.der().to_vec();
     let chain = PrivateKeyChain::new(
         "inspect-ca",
         PrivateKey::from_der(&ca.key().serialize_der()).unwrap(),
@@ -51,12 +56,35 @@ fn test_ca() -> String {
     );
     let mut store = KeyStore::new();
     store.add_entry("inspect-ca", KeyStoreEntry::PrivateKeyChain(chain));
-    base64::engine::general_purpose::STANDARD.encode(store.writer(PASSWORD).write().unwrap())
+    (
+        base64::engine::general_purpose::STANDARD.encode(store.writer(PASSWORD).write().unwrap()),
+        certificate,
+    )
+}
+
+fn mitm_connector(ca_der: &[u8]) -> TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+    let mut config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    TlsConnector::from(Arc::new(config))
 }
 
 async fn start_spike(profile_body: String) -> RunningSpike {
+    start_spike_inner(profile_body, false).await
+}
+
+async fn start_spike_with_socks(profile_body: String) -> RunningSpike {
+    start_spike_inner(profile_body, true).await
+}
+
+async fn start_spike_inner(profile_body: String, socks: bool) -> RunningSpike {
     let port = reserve_port();
+    let socks_port = socks.then(reserve_port);
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let socks_address = socks_port.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
     let profile = std::env::temp_dir().join(format!(
         "spike-http-inspect-{}-{}.conf",
         std::process::id(),
@@ -66,17 +94,22 @@ async fn start_spike(profile_body: String) -> RunningSpike {
             .as_nanos()
     ));
     std::fs::write(&profile, profile_body).unwrap();
+    let mut args = vec![
+        "run".into(),
+        "--file".into(),
+        profile.to_str().unwrap().to_string(),
+        "--listen".into(),
+        "127.0.0.1".into(),
+        "--http-port".into(),
+        port.to_string(),
+        "--no-profile-watch".into(),
+    ];
+    if let Some(socks_port) = socks_port {
+        args.push("--socks-port".into());
+        args.push(socks_port.to_string());
+    }
     let child = Command::new(env!("CARGO_BIN_EXE_spike"))
-        .args([
-            "run",
-            "--file",
-            profile.to_str().unwrap(),
-            "--listen",
-            "127.0.0.1",
-            "--http-port",
-            &port.to_string(),
-            "--no-profile-watch",
-        ])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -86,17 +119,55 @@ async fn start_spike(profile_body: String) -> RunningSpike {
         child,
         profile,
         address,
+        socks: socks_address,
     };
+    let ready = socks_address.unwrap_or(address);
     for _ in 0..200 {
-        if TcpStream::connect(address).await.is_ok() {
+        if TcpStream::connect(ready).await.is_ok() {
             return runtime;
         }
         if let Some(status) = runtime.child.try_wait().unwrap() {
-            panic!("Spike exited before HTTP listener startup: {status}");
+            panic!("Spike exited before listener startup: {status}");
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("Spike HTTP listener on {address} did not become ready");
+    panic!("Spike listener on {ready} did not become ready");
+}
+
+async fn socks_connect(address: SocketAddr, host: &str, port: u16) -> TcpStream {
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut auth = [0u8; 2];
+    client.read_exact(&mut auth).await.unwrap();
+    assert_eq!(auth, [0x05, 0x00], "SOCKS5 no-auth");
+    let mut request = vec![0x05, 0x01, 0x00];
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        request.push(0x01);
+        request.extend_from_slice(&ip.octets());
+    } else {
+        request.push(0x03);
+        request.push(u8::try_from(host.len()).unwrap());
+        request.extend_from_slice(host.as_bytes());
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    client.write_all(&request).await.unwrap();
+    let mut reply = [0u8; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[0], 0x05, "SOCKS5 reply version");
+    assert_eq!(reply[1], 0x00, "SOCKS5 CONNECT succeeded");
+    client
+}
+
+async fn mitm_get(stream: TcpStream, ca_der: &[u8], server_name: &str, path: &str) -> String {
+    let connector = mitm_connector(ca_der);
+    let name = ServerName::try_from(server_name.to_string()).unwrap();
+    let mut tls = connector.connect(name, stream).await.unwrap();
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n\r\n");
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).await.unwrap();
+    String::from_utf8_lossy(&response).into_owned()
 }
 
 async fn origin_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -171,7 +242,7 @@ async fn header_rewrite_adds_request_header_on_plaintext_http() {
 #[tokio::test]
 async fn mitm_connect_applies_url_reject() {
     spike_core::runtime::ensure_rustls_provider();
-    let encoded = test_ca();
+    let (encoded, _) = test_ca();
     let spike = start_spike(format!(
         "[General]\nloglevel = error\n\
          [MITM]\nhostname = blocked.example.test\nca-p12 = {encoded}\nca-passphrase = {PASSWORD}\n\
@@ -190,4 +261,38 @@ async fn mitm_connect_applies_url_reject() {
     let read = client.read(&mut preface).await.unwrap();
     let preface = String::from_utf8_lossy(&preface[..read]);
     assert!(preface.contains("200 Connection Established"), "{preface}");
+}
+
+#[tokio::test]
+async fn socks_domain_connect_reuses_mitm_session() {
+    spike_core::runtime::ensure_rustls_provider();
+    let (encoded, ca_der) = test_ca();
+    let spike = start_spike_with_socks(format!(
+        "[General]\nloglevel = error\n\
+         [MITM]\nhostname = blocked.example.test\nca-p12 = {encoded}\nca-passphrase = {PASSWORD}\n\
+         [URL Rewrite]\n^https://blocked.example.test/ad _ reject\n\
+         [Rule]\nFINAL,DIRECT\n"
+    ))
+    .await;
+    let socks = spike.socks.expect("socks listener");
+    let stream = socks_connect(socks, "blocked.example.test", 443).await;
+    let response = mitm_get(stream, &ca_der, "blocked.example.test", "/ad").await;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+}
+
+#[tokio::test]
+async fn socks_ip_connect_peeks_sni_before_mitm() {
+    spike_core::runtime::ensure_rustls_provider();
+    let (encoded, ca_der) = test_ca();
+    let spike = start_spike_with_socks(format!(
+        "[General]\nloglevel = error\n\
+         [MITM]\nhostname = blocked.example.test:0\nca-p12 = {encoded}\nca-passphrase = {PASSWORD}\n\
+         [URL Rewrite]\n^https://blocked.example.test/ad _ reject\n\
+         [Rule]\nFINAL,DIRECT\n"
+    ))
+    .await;
+    let socks = spike.socks.expect("socks listener");
+    let stream = socks_connect(socks, "127.0.0.1", 1).await;
+    let response = mitm_get(stream, &ca_der, "blocked.example.test", "/ad").await;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
 }

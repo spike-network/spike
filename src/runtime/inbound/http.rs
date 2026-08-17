@@ -2,7 +2,7 @@
 
 use crate::runtime::ProxyAuth;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
-use crate::runtime::http_inspect::UrlRewriteOutcome;
+use crate::runtime::http_inspect::{InspectAction, UrlRewriteOutcome};
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
@@ -1928,20 +1928,106 @@ async fn mitm_connect_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+    mitm_tls_session(ctx, engine, client, &[], peer, host, port).await
+}
+
+pub(crate) async fn run_inspect_session<S>(
+    ctx: &InboundCtx,
+    engine: &Arc<PolicyEngine>,
+    client: S,
+    prefix: &[u8],
+    peer: SocketAddr,
+    action: InspectAction,
+    port: u16,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match action {
+        InspectAction::MitmTls { host } => {
+            mitm_tls_session(ctx, engine, client, prefix, peer, &host, port).await
+        }
+        InspectAction::InspectHttp { host } => {
+            inspect_plaintext_http_session(ctx, engine, client, prefix, peer, &host, port).await
+        }
+        InspectAction::None => {
+            bail!("inspect session started without an intercept action")
+        }
+    }
+}
+
+pub(crate) async fn mitm_tls_session<S>(
+    ctx: &InboundCtx,
+    engine: &Arc<PolicyEngine>,
+    client: S,
+    prefix: &[u8],
+    peer: SocketAddr,
+    host: &str,
+    port: u16,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mitm = ctx
         .http_inspect
         .mitm
         .as_ref()
         .context("MITM session started without a CA")?;
     let acceptor = tokio_rustls::TlsAcceptor::from(mitm.server_config(host)?);
-    client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await?;
     let tls = acceptor
-        .accept(client)
+        .accept(BufferedStream::new(client, prefix))
         .await
         .context("MITM TLS handshake")?;
-    let mut client = BufferedStream::new(tls, &[]);
+    inspect_origin_http(ctx, engine, tls, peer, host, port, true).await
+}
+
+pub(crate) async fn inspect_plaintext_http_session<S>(
+    ctx: &InboundCtx,
+    engine: &Arc<PolicyEngine>,
+    client: S,
+    prefix: &[u8],
+    peer: SocketAddr,
+    host: &str,
+    port: u16,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    inspect_origin_http(
+        ctx,
+        engine,
+        BufferedStream::new(client, prefix),
+        peer,
+        host,
+        port,
+        false,
+    )
+    .await
+}
+
+async fn inspect_origin_http<S>(
+    ctx: &InboundCtx,
+    engine: &Arc<PolicyEngine>,
+    client: S,
+    peer: SocketAddr,
+    host: &str,
+    port: u16,
+    origin_tls: bool,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let skip = ctx
+        .http_inspect
+        .mitm
+        .as_ref()
+        .is_some_and(|mitm| mitm.skip_server_cert_verify);
+    let scheme = if origin_tls { "https" } else { "http" };
+    let protocol = if origin_tls { "HTTPS" } else { "HTTP" };
+    let mut client = BufferedStream::new(client, &[]);
     loop {
         let Some(header_bytes) = client.read_header_block().await? else {
             return Ok(());
@@ -1956,14 +2042,15 @@ where
         }
         let mut headers = parse_request_headers(&lines.collect::<Vec<_>>())?;
         let mut request_url = if target.starts_with('/') {
-            let authority = if port == 443 {
+            let implicit_port = if origin_tls { 443 } else { 80 };
+            let authority = if port == implicit_port {
                 host.to_string()
             } else if host.contains(':') {
                 format!("[{host}]:{port}")
             } else {
                 format!("{host}:{port}")
             };
-            format!("https://{authority}{target}")
+            format!("{scheme}://{authority}{target}")
         } else {
             target.clone()
         };
@@ -1976,7 +2063,7 @@ where
         }
         let (dest_host, dest_port, path) =
             parse_absolute_url(&request_url, headers.upgrade_requested)?;
-        let mut meta = base_meta(peer, ctx.in_port, &dest_host, dest_port, "HTTPS");
+        let mut meta = base_meta(peer, ctx.in_port, &dest_host, dest_port, protocol);
         meta.url = Some(request_url.clone());
         meta.user_agent = headers.first_value("user-agent").map(str::to_string);
         meta.http_host = headers
@@ -1995,17 +2082,20 @@ where
                 route.proxy_target,
             )
             .await?;
-        let skip = mitm.skip_server_cert_verify;
-        let stream = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
-            stream,
-            &dest_host,
-            Some(&dest_host),
-            skip,
-            None,
-            &["http/1.1".into()],
-            None,
-        )
-        .await?;
+        let stream = if origin_tls {
+            crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+                stream,
+                &dest_host,
+                Some(&dest_host),
+                skip,
+                None,
+                &["http/1.1".into()],
+                None,
+            )
+            .await?
+        } else {
+            stream
+        };
         let mut remote =
             BufferedStream::new(ActivityStream::remote(stream, ctx.activity.clone()), &[]);
         let out =

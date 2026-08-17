@@ -1111,6 +1111,12 @@ async fn handle_client_udp(
     pending_policy_sweeps: &mut HashSet<String>,
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
+    if classify_udp_protocol(payload, port).eq_ignore_ascii_case("QUIC")
+        && ctx.http_inspect.should_block_quic(from.ip(), &host, port)
+    {
+        debug!(%host, port, "blocked SOCKS QUIC datagram (MITM auto-quic-block)");
+        return Ok(());
+    }
     let cache_key = (host.clone(), port);
     let mut sweep_sessions = false;
     let mut sweep_association_sessions = false;

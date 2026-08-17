@@ -481,6 +481,20 @@ async fn handle_datagram(
         );
         return Ok(());
     }
+    if protocol.eq_ignore_ascii_case("QUIC")
+        && snapshot.http_inspect.should_block_quic(
+            datagram.flow.source.ip(),
+            &host,
+            destination.port(),
+        )
+    {
+        tracing::debug!(
+            %host,
+            port = destination.port(),
+            "blocked transparent QUIC datagram (MITM auto-quic-block)"
+        );
+        return Ok(());
+    }
     let wire_host = proxy_target_host(&host, proxy_target, &resolved.leaf.outbound);
     let leaf_generation = snapshot
         .engine

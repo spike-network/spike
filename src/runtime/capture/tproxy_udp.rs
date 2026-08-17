@@ -588,6 +588,18 @@ async fn establish_session(
         );
         return Ok(EstablishOutcome::Blocked);
     }
+    if protocol.eq_ignore_ascii_case("QUIC")
+        && snapshot
+            .http_inspect
+            .should_block_quic(source.ip(), &host, destination.port())
+    {
+        tracing::debug!(
+            %host,
+            port = destination.port(),
+            "blocked transparent QUIC datagram (MITM auto-quic-block)"
+        );
+        return Ok(EstablishOutcome::Blocked);
+    }
     let leaf_generation = snapshot
         .engine
         .policy_generation(&resolved.leaf_name)

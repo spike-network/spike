@@ -1287,6 +1287,7 @@ fn track_tun_connection(
                 Arc::clone(&snap.client_metadata),
                 Arc::clone(&snap.devices),
                 gateway,
+                Arc::clone(&snap.http_inspect),
                 tcp_idle_timeout,
                 "tun-tcp",
                 "tun-dns-tcp",
@@ -1345,6 +1346,7 @@ fn track_tproxy_connection(
                 Arc::clone(&snap.client_metadata),
                 Arc::clone(&snap.devices),
                 gateway,
+                Arc::clone(&snap.http_inspect),
                 tcp_idle_timeout,
                 "tproxy-tcp",
                 "tproxy-dns-tcp",
@@ -1374,6 +1376,7 @@ async fn handle_transparent_tcp<S>(
     client_resolver: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
     devices: Arc<crate::runtime::device::DeviceRegistry>,
     gateway: Arc<crate::runtime::capture::gateway::GatewayRuntimePolicy>,
+    http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
     tcp_idle_timeout: Duration,
     kind: &'static str,
     dns_kind: &'static str,
@@ -1495,8 +1498,90 @@ where
         return Ok(());
     }
 
+    let ctx = inbound::InboundCtx {
+        router: Arc::clone(&router),
+        general: Arc::clone(&general),
+        dns: Arc::clone(&dns),
+        geoip: Arc::clone(&geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity: activity.clone(),
+        udp_session_idle_timeout: Duration::ZERO,
+        http_inspect,
+    };
     let result = connection
         .run(async {
+            let named =
+                ctx.http_inspect
+                    .named_action(&ctx.general, source.ip(), &host, destination.port());
+            if !matches!(named, crate::runtime::http_inspect::InspectAction::None) {
+                info!(
+                    peer = %source,
+                    %host,
+                    port = destination.port(),
+                    id = connection_id,
+                    %capture,
+                    "transparent TCP MITM"
+                );
+                return inbound::enforce_idle_timeout(
+                    inbound::run_inspect_session(
+                        &ctx,
+                        &engine,
+                        inbound::ActivityStream::new(client, activity.clone()),
+                        &[],
+                        source,
+                        named,
+                        destination.port(),
+                    ),
+                    activity_receiver,
+                    tcp_idle_timeout,
+                )
+                .await;
+            }
+
+            let (client, prefix) =
+                if ctx
+                    .http_inspect
+                    .may_need_peek(&ctx.general, &host, destination.port())
+                {
+                    let mut client = client;
+                    let hint = crate::runtime::http_inspect::peek_inspect_hint(&mut client).await;
+                    let action = ctx.http_inspect.peeked_action(
+                        &ctx.general,
+                        source.ip(),
+                        &host,
+                        destination.port(),
+                        &hint,
+                    );
+                    if !matches!(action, crate::runtime::http_inspect::InspectAction::None) {
+                        info!(
+                            peer = %source,
+                            %host,
+                            port = destination.port(),
+                            id = connection_id,
+                            %capture,
+                            "transparent TCP MITM"
+                        );
+                        return inbound::enforce_idle_timeout(
+                            inbound::run_inspect_session(
+                                &ctx,
+                                &engine,
+                                inbound::ActivityStream::new(client, activity.clone()),
+                                hint.prefix(),
+                                source,
+                                action,
+                                destination.port(),
+                            ),
+                            activity_receiver,
+                            tcp_idle_timeout,
+                        )
+                        .await;
+                    }
+                    (client, hint.into_prefix())
+                } else {
+                    (client, Vec::new())
+                };
+
             let remote = match engine
                 .dial_with_resolution(
                     &policy_name,
@@ -1530,7 +1615,10 @@ where
                 %capture,
                 "transparent TCP flow"
             );
-            let client = inbound::ActivityStream::new(client, activity.clone());
+            let client = inbound::ActivityStream::new(
+                crate::runtime::http_inspect::PrefixedStream::new(client, prefix),
+                activity.clone(),
+            );
             let remote = inbound::ActivityStream::remote(remote, activity);
             inbound::enforce_idle_timeout(
                 inbound::relay(client, remote),
