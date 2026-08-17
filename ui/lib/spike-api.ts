@@ -352,6 +352,10 @@ function timeoutSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
 	return AbortSignal.any(signals);
 }
 
+function nativeApiPath(path: string): string {
+	return path.startsWith("/spike") ? path : `/spike${path}`;
+}
+
 export async function apiFetch<T>(
 	config: ConnectionConfig,
 	path: string,
@@ -365,7 +369,7 @@ export async function apiFetch<T>(
 
 	let response: Response;
 	try {
-		response = await fetch(config.baseUrl + path, {
+		response = await fetch(config.baseUrl + nativeApiPath(path), {
 			method: options.method ?? "GET",
 			headers,
 			body:
@@ -469,7 +473,7 @@ export async function consumeSse(
 
 	let response: Response;
 	try {
-		response = await fetch(config.baseUrl + path, {
+		response = await fetch(config.baseUrl + nativeApiPath(path), {
 			headers,
 			credentials: "omit",
 			cache: "no-store",

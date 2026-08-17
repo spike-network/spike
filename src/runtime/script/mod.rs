@@ -685,7 +685,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("api.js"),
-            "$httpAPI('GET', '/spike/outbound', {}, function(result) { $done(result); });\n",
+            "$httpAPI('GET', '/v1/outbound', {}, function(result) { $done(result); });\n",
         )
         .unwrap();
         let profile = parse_str(

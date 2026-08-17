@@ -815,9 +815,9 @@ export function Dashboard() {
 	const selectMember = async (group: string, member: string) => {
 		if (!connection) return;
 		const result = await mutate(`select:${group}:${member}`, () =>
-			apiFetch(connection, "/spike/policy_groups/select", {
+			apiFetch(connection, "/select", {
 				method: "POST",
-				body: { group_name: group, policy: member },
+				body: { group, member },
 			}),
 		);
 		if (result) await loadOverview(true);
@@ -907,7 +907,7 @@ export function Dashboard() {
 	const reloadRuntime = async () => {
 		if (!connection) return;
 		const result = await mutate("reload", () =>
-			apiFetch(connection, "/spike/profiles/reload", { method: "POST" }),
+			apiFetch(connection, "/reload", { method: "POST" }),
 		);
 		if (result) await loadOverview();
 	};
@@ -2767,7 +2767,7 @@ function DiagnosticsView({
 		setDnsError("");
 		setDnsNotice("");
 		try {
-			const result = await apiFetch<DnsFlushResult>(connection, "/spike/dns/flush", {
+			const result = await apiFetch<DnsFlushResult>(connection, "/dns/flush", {
 				method: "POST",
 			});
 			setDnsNotice(

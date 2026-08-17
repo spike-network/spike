@@ -1874,7 +1874,11 @@ impl ControlApiClient {
                 "control API path must not be empty".into(),
             ));
         }
-        self.base_url.join(path).map_err(|error| {
+        let native_path = path
+            .strip_prefix("spike/")
+            .map(|_| path.to_string())
+            .unwrap_or_else(|| format!("spike/{path}"));
+        self.base_url.join(&native_path).map_err(|error| {
             ControlClientError::Configuration(format!("invalid control API path: {error}"))
         })
     }
@@ -2294,13 +2298,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_socket_client_preserves_http_paths_and_reports_the_socket() {
+    fn unix_socket_client_uses_spike_native_paths_and_reports_the_socket() {
         let path = PathBuf::from("/run/spike/control.sock");
         let client =
             ControlApiClient::new_unix_socket(&path, None, Duration::from_secs(1)).unwrap();
         assert_eq!(client.unix_socket(), Some(path.as_path()));
         let endpoint = client.endpoint("status").unwrap();
-        assert_eq!(endpoint.as_str(), "http://localhost/status");
+        assert_eq!(endpoint.as_str(), "http://localhost/spike/status");
         assert_eq!(
             client.endpoint_label(&endpoint),
             "unix:///run/spike/control.sock/status"

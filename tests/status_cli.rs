@@ -234,7 +234,10 @@ fn status_supports_bearer_auth_and_json_output() {
     assert_eq!(json["rules"], 6);
 
     let request = server.finish();
-    assert!(request.starts_with("GET /status HTTP/1.1\r\n"), "{request}");
+    assert!(
+        request.starts_with("GET /spike/status HTTP/1.1\r\n"),
+        "{request}"
+    );
     assert!(
         request
             .to_ascii_lowercase()
@@ -285,7 +288,7 @@ fn readiness_is_authenticated_and_keeps_health_as_liveness() {
         .unwrap();
 
     let unauthenticated = client
-        .get(format!("{}/ready", runtime.base_url))
+        .get(format!("{}/spike/ready", runtime.base_url))
         .send()
         .unwrap();
     assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
@@ -301,7 +304,7 @@ fn readiness_is_authenticated_and_keeps_health_as_liveness() {
     let readiness = (0..100)
         .find_map(|_| {
             let response = client
-                .get(format!("{}/ready", runtime.base_url))
+                .get(format!("{}/spike/ready", runtime.base_url))
                 .bearer_auth("control-secret")
                 .send()
                 .unwrap();
@@ -453,7 +456,7 @@ fn connections_reuses_auth_timeout_and_legacy_endpoint_url() {
 
     let request = server.finish();
     assert!(
-        request.starts_with("GET /connections HTTP/1.1\r\n"),
+        request.starts_with("GET /spike/connections HTTP/1.1\r\n"),
         "{request}"
     );
     assert!(

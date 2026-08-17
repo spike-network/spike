@@ -415,7 +415,7 @@ fn run_session(
                     let Some(plane) = deps.control_plane.as_ref().and_then(Weak::upgrade) else {
                         bail!("$httpAPI is unavailable before the control plane is ready");
                     };
-                    let response = handle.block_on(plane.call_spike_http_api(
+                    let response = handle.block_on(plane.call_surge_http_api(
                         &request.method,
                         &request.path,
                         request.body,

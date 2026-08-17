@@ -707,7 +707,7 @@ impl ControlPlane {
         }
     }
 
-    pub(crate) async fn call_spike_http_api(
+    pub(crate) async fn call_surge_http_api(
         &self,
         method: &str,
         path: &str,
@@ -719,16 +719,17 @@ impl ControlPlane {
         }
         let method = method.trim().to_ascii_uppercase();
         let (route, query) = split_http_api_path(path);
+        let route = normalize_surge_http_api_route(route);
         let query = parse_http_api_query(query);
         match (method.as_str(), route) {
-            ("GET", "/spike/features/mitm") => self.spike_feature_value("mitm"),
-            ("GET", "/spike/features/capture") => self.spike_feature_value("capture"),
-            ("GET", "/spike/features/rewrite") => self.spike_feature_value("rewrite"),
-            ("GET", "/spike/features/scripting") => self.spike_feature_value("scripting"),
-            ("GET", "/spike/features/system_proxy") => self.spike_feature_value("system_proxy"),
-            ("GET", "/spike/features/enhanced_mode") => self.spike_feature_value("enhanced_mode"),
-            ("POST", route) if route.starts_with("/spike/features/") => {
-                let name = route.trim_start_matches("/spike/features/");
+            ("GET", "/features/mitm") => self.spike_feature_value("mitm"),
+            ("GET", "/features/capture") => self.spike_feature_value("capture"),
+            ("GET", "/features/rewrite") => self.spike_feature_value("rewrite"),
+            ("GET", "/features/scripting") => self.spike_feature_value("scripting"),
+            ("GET", "/features/system_proxy") => self.spike_feature_value("system_proxy"),
+            ("GET", "/features/enhanced_mode") => self.spike_feature_value("enhanced_mode"),
+            ("POST", route) if route.starts_with("/features/") => {
+                let name = route.trim_start_matches("/features/");
                 let Some(requested) = body.get("enabled").and_then(Value::as_bool) else {
                     return Ok(control_error_value("enabled must be a boolean"));
                 };
@@ -742,10 +743,10 @@ impl ControlPlane {
                 }
                 Ok(serde_json::json!({ "enabled": enabled }))
             }
-            ("GET", "/spike/outbound") => Ok(serde_json::json!({
+            ("GET", "/outbound") => Ok(serde_json::json!({
                 "mode": spike_outbound_mode(self.outbound().mode)
             })),
-            ("POST", "/spike/outbound") => {
+            ("POST", "/outbound") => {
                 let Some(mode) = body
                     .get("mode")
                     .and_then(Value::as_str)
@@ -767,10 +768,10 @@ impl ControlPlane {
                     Err(error) => Ok(control_error_value(format!("{error:#}"))),
                 }
             }
-            ("GET", "/spike/outbound/global") => Ok(serde_json::json!({
+            ("GET", "/outbound/global") => Ok(serde_json::json!({
                 "policy": self.outbound().global_policy
             })),
-            ("POST", "/spike/outbound/global") => {
+            ("POST", "/outbound/global") => {
                 let Some(policy) = body
                     .get("policy")
                     .and_then(Value::as_str)
@@ -789,7 +790,7 @@ impl ControlPlane {
                     Err(error) => Ok(control_error_value(format!("{error:#}"))),
                 }
             }
-            ("GET", "/spike/policies") => {
+            ("GET", "/policies") => {
                 let policies = self.list_policies().await;
                 let names = policies
                     .policies
@@ -798,7 +799,7 @@ impl ControlPlane {
                     .collect::<Vec<_>>();
                 Ok(serde_json::json!({ "policies": names, "details": policies.policies }))
             }
-            ("GET", "/spike/policy_groups") => {
+            ("GET", "/policy_groups") => {
                 let groups = self.list_groups().await;
                 let policy_groups = groups
                     .groups
@@ -815,7 +816,7 @@ impl ControlPlane {
                     .collect::<Vec<_>>();
                 Ok(serde_json::json!({ "policy_groups": policy_groups }))
             }
-            ("GET", "/spike/policy_groups/select") => {
+            ("GET", "/policy_groups/select") => {
                 let Some(group_name) = http_api_param(&body, &query, "group_name") else {
                     return Ok(control_error_value("group_name is required"));
                 };
@@ -831,7 +832,7 @@ impl ControlPlane {
                 };
                 Ok(serde_json::json!({ "policy": group.selected }))
             }
-            ("POST", "/spike/policy_groups/select") => {
+            ("POST", "/policy_groups/select") => {
                 let group = body.get("group_name").and_then(Value::as_str).unwrap_or("");
                 let policy = body.get("policy").and_then(Value::as_str).unwrap_or("");
                 if group.is_empty() || policy.is_empty() {
@@ -842,14 +843,14 @@ impl ControlPlane {
                     Err(error) => Ok(control_error_value(format!("{error:#}"))),
                 }
             }
-            ("POST", "/spike/profiles/reload") => match self.reload().await {
+            ("POST", "/profiles/reload") => match self.reload().await {
                 Ok(reload) => Ok(serde_json::to_value(reload)
                     .unwrap_or_else(|_| control_error_value("failed to encode reload response"))),
                 Err(error) => Ok(control_error_value(format!("{error:#}"))),
             },
-            ("POST", "/spike/dns/flush") => Ok(serde_json::to_value(self.flush_dns().await)
+            ("POST", "/dns/flush") => Ok(serde_json::to_value(self.flush_dns().await)
                 .unwrap_or_else(|_| control_error_value("failed to encode DNS flush response"))),
-            ("GET", "/spike/scripting") => {
+            ("GET", "/scripting") => {
                 let snap = self.current();
                 let scripts: Vec<_> = snap
                     .scripts
@@ -871,7 +872,7 @@ impl ControlPlane {
                     "scripts": scripts,
                 }))
             }
-            ("POST", "/spike/scripting/evaluate") => {
+            ("POST", "/scripting/evaluate") => {
                 let Some(name) = body.get("name").and_then(Value::as_str) else {
                     return Ok(control_error_value("script name is required"));
                 };
@@ -3224,9 +3225,8 @@ async fn serve_control_connection_with_permit<Socket>(
     });
 }
 
-fn control_router(state: ControlApiState) -> AxumRouter {
+fn native_control_routes() -> AxumRouter<ControlApiState> {
     AxumRouter::new()
-        .route("/", get(control_root))
         .route("/health", get(control_health))
         .route("/ready", get(control_readiness))
         .route("/status", get(control_status))
@@ -3283,28 +3283,47 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         .route("/rules/explain", post(control_route_explain))
         .route("/scripts", get(control_scripts))
         .route("/scripts/evaluate", post(control_script_evaluate))
-        .route(
-            "/spike/features/{name}",
-            get(spike_feature).post(spike_feature_set),
-        )
-        .route(
-            "/spike/outbound",
-            get(spike_outbound).post(spike_outbound_set),
-        )
-        .route(
-            "/spike/outbound/global",
-            get(spike_outbound_global).post(spike_outbound_global_set),
-        )
-        .route("/spike/policies", get(spike_policies))
-        .route("/spike/policy_groups", get(spike_policy_groups))
-        .route(
-            "/spike/policy_groups/select",
-            get(spike_policy_group_select).post(spike_policy_group_select_set),
-        )
-        .route("/spike/profiles/reload", post(control_reload))
-        .route("/spike/dns/flush", post(control_dns_flush))
-        .route("/spike/scripting", get(control_scripts))
-        .route("/spike/scripting/evaluate", post(control_script_evaluate))
+}
+
+fn surge_compat_routes() -> AxumRouter<ControlApiState> {
+    fn routes_at(prefix: &'static str) -> AxumRouter<ControlApiState> {
+        AxumRouter::new()
+            .route(
+                &format!("{prefix}/features/{{name}}"),
+                get(spike_feature).post(spike_feature_set),
+            )
+            .route(
+                &format!("{prefix}/outbound"),
+                get(spike_outbound).post(spike_outbound_set),
+            )
+            .route(
+                &format!("{prefix}/outbound/global"),
+                get(spike_outbound_global).post(spike_outbound_global_set),
+            )
+            .route(&format!("{prefix}/policies"), get(spike_policies))
+            .route(&format!("{prefix}/policy_groups"), get(spike_policy_groups))
+            .route(
+                &format!("{prefix}/policy_groups/select"),
+                get(spike_policy_group_select).post(spike_policy_group_select_set),
+            )
+            .route(&format!("{prefix}/profiles/reload"), post(control_reload))
+            .route(&format!("{prefix}/dns/flush"), post(control_dns_flush))
+            .route(&format!("{prefix}/scripting"), get(control_scripts))
+            .route(
+                &format!("{prefix}/scripting/evaluate"),
+                post(control_script_evaluate),
+            )
+    }
+
+    routes_at("").merge(routes_at("/v1"))
+}
+
+fn control_router(state: ControlApiState) -> AxumRouter {
+    AxumRouter::new()
+        .route("/", get(control_root))
+        .route("/health", get(control_health))
+        .merge(surge_compat_routes())
+        .nest("/spike", native_control_routes())
         // Embedded spike-web SPA assets (`http-api-web-dashboard` only).
         .route("/assets/{path}", get(control_ui_asset))
         .fallback(control_not_found)
@@ -3432,6 +3451,13 @@ fn split_http_api_path(path: &str) -> (&str, Option<&str>) {
         Some((path, query)) => (path, Some(query)),
         None => (path, None),
     }
+}
+
+fn normalize_surge_http_api_route(route: &str) -> &str {
+    route
+        .strip_prefix("/v1")
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        .unwrap_or(route)
 }
 
 fn parse_http_api_query(query: Option<&str>) -> BTreeMap<String, String> {

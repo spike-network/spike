@@ -41,15 +41,15 @@ impl RunningSpike {
         std::fs::write(
             &script,
             "var result = {};\n\
-             $httpAPI('GET', '/spike/outbound', {}, function(outbound) {\n\
+             $httpAPI('GET', '/v1/outbound', {}, function(outbound) {\n\
                result.initial = outbound.mode;\n\
-               $httpAPI('POST', '/spike/outbound/global', {policy:'A'}, function(global) {\n\
+               $httpAPI('POST', '/v1/outbound/global', {policy:'A'}, function(global) {\n\
                  result.global = global.policy;\n\
-                 $httpAPI('GET', '/spike/policy_groups/select', {group_name:'Select'}, function(selected) {\n\
+                 $httpAPI('GET', '/v1/policy_groups/select', {group_name:'Select'}, function(selected) {\n\
                    result.selected = selected.policy;\n\
-                   $httpAPI('POST', '/spike/policy_groups/select', {group_name:'Select', policy:'B'}, function(next) {\n\
+                   $httpAPI('POST', '/v1/policy_groups/select', {group_name:'Select', policy:'B'}, function(next) {\n\
                      result.next = next.policy;\n\
-                     $httpAPI('POST', '/spike/features/system_proxy', {enabled:true}, function(rejected) {\n\
+                     $httpAPI('POST', '/v1/features/system_proxy', {enabled:true}, function(rejected) {\n\
                        result.rejected = rejected.error;\n\
                        $done(result);\n\
                      });\n\
@@ -62,7 +62,7 @@ impl RunningSpike {
         let bad_script = dir.join("bad-httpapi.js");
         std::fs::write(
             &bad_script,
-            "$httpAPI('GET', '/spike/not-mapped', {}, function(result) { $done(result); });\n",
+            "$httpAPI('GET', '/v1/not-mapped', {}, function(result) { $done(result); });\n",
         )
         .unwrap();
         let profile = dir.join("profile.conf");
@@ -135,7 +135,7 @@ fn post_json(client: &Client, url: String, body: Value) -> reqwest::blocking::Re
 }
 
 #[test]
-fn spike_api_maps_control_state_without_renaming_native_routes() {
+fn http_api_separates_spike_native_and_surge_compat_routes() {
     let runtime = RunningSpike::start();
     let client = Client::builder()
         .timeout(Duration::from_secs(2))
@@ -143,14 +143,14 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
         .unwrap();
 
     let unauthenticated = client
-        .get(format!("{}/spike/outbound", runtime.base_url))
+        .get(format!("{}/outbound", runtime.base_url))
         .send()
         .unwrap();
     assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let outbound = response_json(
         client
-            .get(format!("{}/spike/outbound", runtime.base_url))
+            .get(format!("{}/outbound", runtime.base_url))
             .header("X-Key", CONTROL_PASSWORD)
             .send()
             .unwrap(),
@@ -160,7 +160,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
     let global = response_json(
         post_json(
             &client,
-            format!("{}/spike/outbound/global", runtime.base_url),
+            format!("{}/v1/outbound/global", runtime.base_url),
             serde_json::json!({ "policy": "A" }),
         )
         .header("X-Key", CONTROL_PASSWORD)
@@ -171,7 +171,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
 
     let outbound = response_json(
         client
-            .get(format!("{}/spike/outbound", runtime.base_url))
+            .get(format!("{}/v1/outbound", runtime.base_url))
             .header("X-Key", CONTROL_PASSWORD)
             .send()
             .unwrap(),
@@ -181,7 +181,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
     let outbound = response_json(
         post_json(
             &client,
-            format!("{}/spike/outbound", runtime.base_url),
+            format!("{}/outbound", runtime.base_url),
             serde_json::json!({ "mode": "rule" }),
         )
         .header("X-Key", CONTROL_PASSWORD)
@@ -193,7 +193,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
     let selected = response_json(
         client
             .get(format!(
-                "{}/spike/policy_groups/select?group_name=Select&x-key={CONTROL_PASSWORD}",
+                "{}/v1/policy_groups/select?group_name=Select&x-key={CONTROL_PASSWORD}",
                 runtime.base_url
             ))
             .send()
@@ -204,7 +204,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
     let selected = response_json(
         post_json(
             &client,
-            format!("{}/spike/policy_groups/select", runtime.base_url),
+            format!("{}/policy_groups/select", runtime.base_url),
             serde_json::json!({ "group_name": "Select", "policy": "B" }),
         )
         .header("X-Key", CONTROL_PASSWORD)
@@ -216,7 +216,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
     let feature = response_json(
         client
             .get(format!(
-                "{}/spike/features/scripting?x-key={CONTROL_PASSWORD}",
+                "{}/v1/features/scripting?x-key={CONTROL_PASSWORD}",
                 runtime.base_url
             ))
             .send()
@@ -226,7 +226,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
 
     let rejected = post_json(
         &client,
-        format!("{}/spike/features/system_proxy", runtime.base_url),
+        format!("{}/features/system_proxy", runtime.base_url),
         serde_json::json!({ "enabled": true }),
     )
     .header("X-Key", CONTROL_PASSWORD)
@@ -235,7 +235,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
     assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
 
     let not_found = client
-        .get(format!("{}/spike/not-mapped", runtime.base_url))
+        .get(format!("{}/v1/not-mapped", runtime.base_url))
         .header("X-Key", CONTROL_PASSWORD)
         .send()
         .unwrap();
@@ -243,7 +243,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
 
     let native = response_json(
         client
-            .get(format!("{}/outbound", runtime.base_url))
+            .get(format!("{}/spike/outbound", runtime.base_url))
             .bearer_auth(CONTROL_PASSWORD)
             .send()
             .unwrap(),
@@ -254,7 +254,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
     let script = response_json(
         post_json(
             &client,
-            format!("{}/spike/scripting/evaluate", runtime.base_url),
+            format!("{}/spike/scripts/evaluate", runtime.base_url),
             serde_json::json!({ "name": "api" }),
         )
         .header("X-Key", CONTROL_PASSWORD)
@@ -275,7 +275,7 @@ fn spike_api_maps_control_state_without_renaming_native_routes() {
 
     let bad = post_json(
         &client,
-        format!("{}/spike/scripting/evaluate", runtime.base_url),
+        format!("{}/spike/scripts/evaluate", runtime.base_url),
         serde_json::json!({ "name": "bad" }),
     )
     .header("X-Key", CONTROL_PASSWORD)
