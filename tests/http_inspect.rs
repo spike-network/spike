@@ -327,3 +327,27 @@ async fn socks_ip_connect_peeks_sni_before_mitm() {
     let response = mitm_get(stream, &ca_der, "blocked.example.test", "/ad").await;
     assert!(response.starts_with("HTTP/1.1 404"), "{response}");
 }
+
+#[tokio::test]
+async fn socks_force_http_engine_rewrites_plaintext() {
+    let (origin, origin_task) = origin_server().await;
+    let spike = start_spike_with_socks(format!(
+        "[General]\nloglevel = error\nforce-http-engine-hosts = 127.0.0.1:0\n\
+         [Header Rewrite]\nhttp-request ^http://127.0.0.1:{}/ header-add DNT 1\n\
+         [Rule]\nFINAL,DIRECT\n",
+        origin.port()
+    ))
+    .await;
+    let socks = spike.socks.expect("socks listener");
+    let mut client = socks_connect(socks, "127.0.0.1", origin.port()).await;
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        origin.port()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    origin_task.await.unwrap();
+    assert!(response.contains("x-rewrite: seen"), "{response}");
+}

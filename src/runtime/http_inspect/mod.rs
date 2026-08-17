@@ -49,20 +49,25 @@ impl HttpInspectConfig {
         if general.is_always_raw_tcp(host, port) {
             return InspectAction::None;
         }
-        let Some(mitm) = &self.mitm else {
-            return InspectAction::None;
-        };
-        if !mitm.should_intercept(client, host, port) {
-            return InspectAction::None;
+        if let Some(mitm) = &self.mitm
+            && mitm.should_intercept(client, host, port)
+        {
+            return if port == 80 {
+                InspectAction::InspectHttp {
+                    host: host.to_string(),
+                }
+            } else {
+                InspectAction::MitmTls {
+                    host: host.to_string(),
+                }
+            };
         }
-        if port == 80 {
+        if general.is_force_http_engine(host, port) {
             InspectAction::InspectHttp {
                 host: host.to_string(),
             }
         } else {
-            InspectAction::MitmTls {
-                host: host.to_string(),
-            }
+            InspectAction::None
         }
     }
 
@@ -89,9 +94,9 @@ impl HttpInspectConfig {
     }
 
     pub(crate) fn may_need_peek(&self, general: &GeneralSettings, host: &str, port: u16) -> bool {
-        self.mitm.is_some()
-            && host.parse::<IpAddr>().is_ok()
+        host.parse::<IpAddr>().is_ok()
             && !general.is_always_raw_tcp(host, port)
+            && (self.mitm.is_some() || !general.force_http_engine_hosts.is_empty())
     }
 
     pub(crate) fn peeked_action(
@@ -145,6 +150,32 @@ impl HttpInspectConfig {
 mod tests {
     use super::*;
     use crate::runtime::http_inspect::peek::InspectHint;
+
+    #[test]
+    fn force_http_engine_inspects_cleartext_without_mitm() {
+        let profile = crate::profile::parse_str(
+            "[General]\nforce-http-engine-hosts = app.example.test:0\nalways-raw-tcp-hosts = skip.example.test:0\n[Rule]\nFINAL,DIRECT\n",
+            &crate::profile::ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let general = crate::runtime::general::GeneralSettings::from_profile(&profile);
+        let config = HttpInspectConfig::default();
+        let client = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            config.named_action(&general, client, "app.example.test", 8080),
+            InspectAction::InspectHttp {
+                host: "app.example.test".into(),
+            }
+        );
+        assert_eq!(
+            config.named_action(&general, client, "skip.example.test", 8080),
+            InspectAction::None
+        );
+        assert!(config.may_need_peek(&general, "203.0.113.10", 8080));
+    }
 
     #[test]
     fn peeked_http_forces_plaintext_inspect() {

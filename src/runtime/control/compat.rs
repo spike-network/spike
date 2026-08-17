@@ -1152,12 +1152,14 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Partial,
             "affects plain absolute-form HTTP only",
         ),
-        "always-raw-tcp-hosts" | "always-raw-tcp-keywords" | "force-http-engine-hosts" => {
-            classified(
-                CapabilityStatus::Partial,
-                "only affects the existing explicit HTTP path without TUN or MITM semantics",
-            )
-        }
+        "always-raw-tcp-hosts" | "always-raw-tcp-keywords" => classified(
+            CapabilityStatus::Partial,
+            "skips MITM and the HTTP engine on matching hosts, including SOCKS and transparent peek",
+        ),
+        "force-http-engine-hosts" => classified(
+            CapabilityStatus::Partial,
+            "forces matching cleartext TCP through the HTTP engine on explicit HTTP, SOCKS, and transparent peek; never decrypts TLS",
+        ),
         "bypass-tun" | "tun-excluded-routes" | "tun-included-routes" => classified(
             CapabilityStatus::Partial,
             "applies to opt-in IPv4/IPv6 policy routes under --tun-auto-route and to manual/managed TPROXY nftables plans, both with effective-UID loop exclusion",
