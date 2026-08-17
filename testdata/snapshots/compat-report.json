@@ -228,7 +228,7 @@
       "category": "section",
       "name": "MITM",
       "status": "partial",
-      "reason": "CA material is consumed by control API TLS, but HTTPS interception and rewriting are not implemented",
+      "reason": "decrypts matching HTTP CONNECT hostnames over HTTP/1.1 and applies URL/Header Rewrite; HTTP/2 MITM, body rewrite, and request capture are not implemented",
       "subject": "MITM",
       "source": "<string>",
       "line": 21
@@ -251,6 +251,6 @@
     "Counts describe capability uses in this profile, not unique names",
     "GEOIP and IP-ASN require compatible MaxMind databases",
     "Listener addresses still require a process restart to change",
-    "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; HTTPS interception and rewriting are absent"
+    "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; MITM decrypts matching HTTP CONNECT hostnames over HTTP/1.1 only"
   ]
 }

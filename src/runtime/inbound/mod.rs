@@ -217,6 +217,7 @@ pub(crate) struct InboundCtx {
     pub in_port: u16,
     pub activity: ConnectionActivity,
     pub udp_session_idle_timeout: Duration,
+    pub http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
 }
 
 #[derive(Clone)]

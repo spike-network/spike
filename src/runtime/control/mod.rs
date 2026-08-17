@@ -93,6 +93,7 @@ pub struct RuntimeSnapshot {
     pub(crate) selection_warnings: Vec<SelectionWarning>,
     pub(crate) provider_refresh: ProviderRefreshPlan,
     pub(crate) testing: crate::profile::TestingConfig,
+    pub(crate) http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
 }
 
 #[derive(Debug)]
@@ -2586,6 +2587,7 @@ async fn load_snapshot_at_revision(
         }
     };
     let port_forwarding: Arc<[_]> = crate::profile::parse_port_forwarding(&profile)?.into();
+    let http_inspect = crate::runtime::http_inspect::HttpInspectConfig::from_profile(&profile)?;
 
     let loaded_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2628,6 +2630,7 @@ async fn load_snapshot_at_revision(
         selection_warnings,
         provider_refresh,
         testing,
+        http_inspect,
     }))
 }
 

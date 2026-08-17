@@ -33,6 +33,7 @@ pub async fn handle_connection(
     proxy_auth: Option<ProxyAuth>,
     tcp_idle_timeout: Duration,
     udp_session_idle_timeout: Duration,
+    http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
 ) -> Result<()> {
     let in_port = client.local_addr()?.port();
     let (activity, activity_receiver) = ConnectionActivity::channel();
@@ -52,6 +53,7 @@ pub async fn handle_connection(
             in_port,
             activity.clone(),
             udp_session_idle_timeout,
+            http_inspect,
         ),
         activity_receiver,
         tcp_idle_timeout,
@@ -88,6 +90,7 @@ async fn handle_connection_inner(
     in_port: u16,
     activity: ConnectionActivity,
     udp_session_idle_timeout: Duration,
+    http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
 ) -> Result<()> {
     let mut first = [0u8; 1];
     let n = client.read(&mut first).await?;
@@ -110,6 +113,7 @@ async fn handle_connection_inner(
         in_port,
         activity,
         udp_session_idle_timeout,
+        http_inspect,
     };
 
     match protocol_for_listener(listener_kind, first[0])? {

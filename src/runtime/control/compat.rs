@@ -651,7 +651,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; HTTPS interception and rewriting are absent".into(),
+            "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; MITM decrypts matching HTTP CONNECT hostnames over HTTP/1.1 only".into(),
         ],
     }
 }
@@ -989,11 +989,19 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "mitm" => classified(
             CapabilityStatus::Partial,
-            "CA material is consumed by control API TLS, but HTTPS interception and rewriting are not implemented",
+            "decrypts matching HTTP CONNECT hostnames over HTTP/1.1 and applies URL/Header Rewrite; HTTP/2 MITM, body rewrite, and request capture are not implemented",
         ),
-        "url rewrite" | "header rewrite" | "body rewrite" | "map local" => classified(
+        "url rewrite" => classified(
+            CapabilityStatus::Active,
+            "rewrites, redirects, or rejects HTTP-engine URLs, including MITM-decrypted HTTPS",
+        ),
+        "header rewrite" => classified(
+            CapabilityStatus::Active,
+            "adds, deletes, or replaces HTTP request and response headers on the HTTP engine path",
+        ),
+        "body rewrite" | "map local" => classified(
             CapabilityStatus::ParseOnly,
-            "HTTP inspection and rewriting are outside the current headless runtime scope",
+            "body rewrite and Map Local are not implemented",
         ),
         "panel" => classified(
             CapabilityStatus::ParseOnly,

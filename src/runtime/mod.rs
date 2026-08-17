@@ -14,6 +14,7 @@ mod general;
 mod geoip;
 mod group;
 mod group_test_tasks;
+mod http_inspect;
 mod inbound;
 mod limits;
 mod listen;

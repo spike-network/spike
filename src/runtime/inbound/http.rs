@@ -2,6 +2,7 @@
 
 use crate::runtime::ProxyAuth;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
+use crate::runtime::http_inspect::UrlRewriteOutcome;
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
@@ -155,7 +156,7 @@ where
         let header_text = std::str::from_utf8(&header_bytes).context("HTTP headers not utf-8")?;
         let mut lines = header_text.split("\r\n");
         let request_line = lines.next().unwrap_or("");
-        let (method, target, version) = match parse_request_line(request_line) {
+        let (method, mut target, version) = match parse_request_line(request_line) {
             Ok(parsed) => parsed,
             Err(e) => {
                 warn!(%peer, error = %e, "invalid HTTP request line");
@@ -165,7 +166,7 @@ where
         };
 
         let header_lines: Vec<&str> = lines.collect();
-        let headers = match parse_request_headers(&header_lines) {
+        let mut headers = match parse_request_headers(&header_lines) {
             Ok(headers) => headers,
             Err(e) => {
                 warn!(%peer, error = %e, "invalid HTTP request headers");
@@ -183,6 +184,17 @@ Proxy-Authenticate: Basic realm=\"spike\"\r\n\
 Content-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await?;
+            return Ok(());
+        }
+        if !method.eq_ignore_ascii_case("CONNECT")
+            && let Err(error) = apply_plaintext_rewrites(&ctx, &mut target, &mut headers)
+        {
+            if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+                client.write_all(&response.bytes()).await?;
+                return Ok(());
+            }
+            warn!(%peer, error = %error, "HTTP rewrite failed");
+            write_empty_response(&mut client, 400, "Bad Request").await?;
             return Ok(());
         }
         if method.eq_ignore_ascii_case("CONNECT") {
@@ -222,6 +234,36 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 conn_log
                     .finish(cid, false, Some(format!("rejected by {policy}")))
                     .await;
+                return Ok(());
+            }
+            let intercept = ctx
+                .http_inspect
+                .mitm
+                .as_ref()
+                .is_some_and(|mitm| mitm.should_intercept(peer.ip(), &host, port));
+            if intercept {
+                info!(%peer, %host, port, id = cid, "HTTP CONNECT MITM");
+                let result = connection
+                    .run(mitm_connect_session(
+                        &ctx,
+                        &engine,
+                        &mut client,
+                        peer,
+                        &host,
+                        port,
+                    ))
+                    .await;
+                let killed = connection.kill_requested();
+                conn_log
+                    .finish(
+                        cid,
+                        result.is_ok(),
+                        result.as_ref().err().map(|error| error.to_string()),
+                    )
+                    .await;
+                if !killed {
+                    result?;
+                }
                 return Ok(());
             }
             match connection
@@ -400,8 +442,16 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                                 ctx.activity.add_upload_bytes(client.take_buffered_reads());
                             }
                         }
-                        forward_http_response(&mut remote, &mut client, &method, &version, &headers)
-                            .await
+                        forward_http_response(
+                            &mut remote,
+                            &mut client,
+                            &method,
+                            &version,
+                            &headers,
+                            Some(target.as_str()),
+                            Some(&ctx),
+                        )
+                        .await
                     })
                     .await;
                 match response {
@@ -530,6 +580,42 @@ impl ParsedRequestHeaders {
             .iter()
             .find(|field| field.name.eq_ignore_ascii_case(name))
             .map(|field| field.value.as_str())
+    }
+
+    fn pairs(&self) -> Vec<(String, String)> {
+        self.fields
+            .iter()
+            .map(|field| (field.name.clone(), field.value.clone()))
+            .collect()
+    }
+
+    fn set_pairs(&mut self, pairs: Vec<(String, String)>) {
+        self.fields = pairs
+            .into_iter()
+            .map(|(name, value)| HeaderField { name, value })
+            .collect();
+    }
+
+    fn set_or_replace_host(&mut self, host: &str, port: u16, implicit_port: u16) {
+        let value = if port == implicit_port {
+            host.to_string()
+        } else if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        if let Some(field) = self
+            .fields
+            .iter_mut()
+            .find(|field| field.name.eq_ignore_ascii_case("host"))
+        {
+            field.value = value;
+        } else {
+            self.fields.push(HeaderField {
+                name: "Host".into(),
+                value,
+            });
+        }
     }
 }
 
@@ -760,6 +846,8 @@ async fn forward_http_response<R, S>(
     request_method: &str,
     request_version: &str,
     request_headers: &ParsedRequestHeaders,
+    request_url: Option<&str>,
+    ctx: Option<&InboundCtx>,
 ) -> Result<HttpResponseOutcome>
 where
     R: AsyncRead + Unpin,
@@ -771,7 +859,8 @@ where
             .read_header_block()
             .await?
             .context("remote closed before HTTP response headers")?;
-        let response = parse_response_head(&response_bytes, request_method)?;
+        let mut response = parse_response_head(&response_bytes, request_method)?;
+        apply_response_rewrites(ctx, request_url.unwrap_or(""), &mut response)?;
         if (100..200).contains(&response.status) && response.status != 101 {
             informational += 1;
             if informational > 16 {
@@ -1694,8 +1783,11 @@ fn split_host_port(target: &str, default_port: u16) -> Result<(String, u16)> {
 
 fn parse_absolute_url(url: &str, allow_websocket: bool) -> Result<(String, u16, String)> {
     let parsed = reqwest::Url::parse(url.trim()).context("invalid absolute HTTP URL")?;
-    if parsed.scheme() != "http" && !(allow_websocket && parsed.scheme() == "ws") {
-        bail!("non-CONNECT proxy requests only support `http`, or `ws` with Upgrade");
+    if parsed.scheme() != "http"
+        && parsed.scheme() != "https"
+        && !(allow_websocket && parsed.scheme() == "ws")
+    {
+        bail!("non-CONNECT proxy requests only support `http`, `https`, or `ws` with Upgrade");
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("userinfo is not allowed in an HTTP request target");
@@ -1704,7 +1796,9 @@ fn parse_absolute_url(url: &str, allow_websocket: bool) -> Result<(String, u16, 
         bail!("fragments are not allowed in an HTTP request target");
     }
     let host = unbracket_uri_host(parsed.host_str().context("HTTP URL has no host")?).to_string();
-    let port = parsed.port().unwrap_or(80);
+    let port = parsed
+        .port()
+        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
     let mut path = parsed.path().to_string();
     if path.is_empty() {
         path.push('/');
@@ -1714,6 +1808,241 @@ fn parse_absolute_url(url: &str, allow_websocket: bool) -> Result<(String, u16, 
         path.push_str(query);
     }
     Ok((host, port, path))
+}
+
+#[derive(Debug)]
+struct EarlyHttpResponse {
+    status: u16,
+    reason: &'static str,
+    location: Option<String>,
+}
+
+impl EarlyHttpResponse {
+    fn reject() -> Self {
+        Self {
+            status: 404,
+            reason: "Not Found",
+            location: None,
+        }
+    }
+
+    fn redirect(status: u16, location: String) -> Self {
+        Self {
+            status,
+            reason: if status == 307 {
+                "Temporary Redirect"
+            } else {
+                "Found"
+            },
+            location: Some(location),
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut response = format!("HTTP/1.1 {} {}\r\n", self.status, self.reason);
+        if let Some(location) = &self.location {
+            response.push_str("Location: ");
+            response.push_str(location);
+            response.push_str("\r\n");
+        }
+        response.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+        response.into_bytes()
+    }
+}
+
+impl std::fmt::Display for EarlyHttpResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "early HTTP {} {}", self.status, self.reason)
+    }
+}
+
+impl std::error::Error for EarlyHttpResponse {}
+
+fn apply_plaintext_rewrites(
+    ctx: &InboundCtx,
+    target: &mut String,
+    headers: &mut ParsedRequestHeaders,
+) -> Result<()> {
+    if !ctx.http_inspect.enabled() {
+        return Ok(());
+    }
+    let mut fields = headers.pairs();
+    ctx.http_inspect
+        .rewrite
+        .apply_request_headers(target, &mut fields)?;
+    headers.set_pairs(fields);
+    match ctx
+        .http_inspect
+        .rewrite
+        .apply_url_rewrite(target, headers.first_value("host"), None)
+    {
+        UrlRewriteOutcome::Unchanged => Ok(()),
+        UrlRewriteOutcome::Reject => Err(EarlyHttpResponse::reject().into()),
+        UrlRewriteOutcome::Redirect { status, location } => {
+            Err(EarlyHttpResponse::redirect(status, location).into())
+        }
+        UrlRewriteOutcome::Header { url } => {
+            let (host, port, _) = parse_absolute_url(&url, headers.upgrade_requested)?;
+            let implicit = if url.starts_with("https://") { 443 } else { 80 };
+            headers.set_or_replace_host(&host, port, implicit);
+            *target = url;
+            Ok(())
+        }
+    }
+}
+
+fn apply_response_rewrites(
+    ctx: Option<&InboundCtx>,
+    url: &str,
+    response: &mut ParsedResponseHead,
+) -> Result<()> {
+    let Some(ctx) = ctx else {
+        return Ok(());
+    };
+    if ctx.http_inspect.rewrite.headers.is_empty() {
+        return Ok(());
+    }
+    let mut fields = response
+        .fields
+        .iter()
+        .map(|field| (field.name.clone(), field.value.clone()))
+        .collect();
+    ctx.http_inspect
+        .rewrite
+        .apply_response_headers(url, &mut fields)?;
+    response.fields = fields
+        .into_iter()
+        .map(|(name, value)| HeaderField { name, value })
+        .collect();
+    Ok(())
+}
+
+async fn mitm_connect_session<S>(
+    ctx: &InboundCtx,
+    engine: &Arc<PolicyEngine>,
+    client: &mut BufferedStream<S>,
+    peer: SocketAddr,
+    host: &str,
+    port: u16,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mitm = ctx
+        .http_inspect
+        .mitm
+        .as_ref()
+        .context("MITM session started without a CA")?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(mitm.server_config(host)?);
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+    let tls = acceptor
+        .accept(client)
+        .await
+        .context("MITM TLS handshake")?;
+    let mut client = BufferedStream::new(tls, &[]);
+    loop {
+        let Some(header_bytes) = client.read_header_block().await? else {
+            return Ok(());
+        };
+        let header_text = std::str::from_utf8(&header_bytes).context("HTTP headers not utf-8")?;
+        let mut lines = header_text.split("\r\n");
+        let request_line = lines.next().unwrap_or("");
+        let (method, target, version) = parse_request_line(request_line)?;
+        if method.eq_ignore_ascii_case("CONNECT") {
+            write_empty_response(&mut client, 400, "Bad Request").await?;
+            return Ok(());
+        }
+        let mut headers = parse_request_headers(&lines.collect::<Vec<_>>())?;
+        let mut request_url = if target.starts_with('/') {
+            let authority = if port == 443 {
+                host.to_string()
+            } else if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            format!("https://{authority}{target}")
+        } else {
+            target.clone()
+        };
+        if let Err(error) = apply_plaintext_rewrites(ctx, &mut request_url, &mut headers) {
+            if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+                client.write_all(&response.bytes()).await?;
+                return Ok(());
+            }
+            return Err(error);
+        }
+        let (dest_host, dest_port, path) =
+            parse_absolute_url(&request_url, headers.upgrade_requested)?;
+        let mut meta = base_meta(peer, ctx.in_port, &dest_host, dest_port, "HTTPS");
+        meta.url = Some(request_url.clone());
+        meta.user_agent = headers.first_value("user-agent").map(str::to_string);
+        meta.http_host = headers
+            .first_value("host")
+            .and_then(|value| split_host_port(value, dest_port).ok())
+            .map(|(host, _)| host);
+        let route =
+            resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
+        let stream = engine
+            .dial_with_resolution(
+                &route.policy,
+                &dest_host,
+                dest_port,
+                route.resolved_addresses,
+                Some(Arc::clone(&ctx.dns)),
+                route.proxy_target,
+            )
+            .await?;
+        let skip = mitm.skip_server_cert_verify;
+        let stream = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+            stream,
+            &dest_host,
+            Some(&dest_host),
+            skip,
+            None,
+            &["http/1.1".into()],
+            None,
+        )
+        .await?;
+        let mut remote =
+            BufferedStream::new(ActivityStream::remote(stream, ctx.activity.clone()), &[]);
+        let out =
+            build_origin_request_head(&method, &path, &version, &dest_host, dest_port, &headers);
+        remote.write_all(out.as_bytes()).await?;
+        match headers.body {
+            RequestBodyKind::None => {}
+            RequestBodyKind::ContentLength(length) => {
+                forward_content_length(&mut client, &mut remote, length).await?;
+            }
+            RequestBodyKind::Chunked => {
+                forward_chunked_body(&mut client, &mut remote).await?;
+            }
+        }
+        match forward_http_response(
+            &mut remote,
+            &mut client,
+            &method,
+            &version,
+            &headers,
+            Some(request_url.as_str()),
+            Some(ctx),
+        )
+        .await?
+        {
+            HttpResponseOutcome::Upgrade => {
+                tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
+                return Ok(());
+            }
+            HttpResponseOutcome::Complete { keep_alive } => {
+                let _ = remote.shutdown().await;
+                if !keep_alive {
+                    return Ok(());
+                }
+            }
+        }
+    }
 }
 
 fn unbracket_uri_host(host: &str) -> &str {
@@ -2252,8 +2581,16 @@ mod tests {
         let mut remote = BufferedStream::new(Cursor::new(response.to_vec()), &[]);
         let (client_stream, mut client_reader) = tokio::io::duplex(4096);
         let mut client = BufferedStream::new(client_stream, &[]);
-        let outcome =
-            forward_http_response(&mut remote, &mut client, method, version, &headers).await?;
+        let outcome = forward_http_response(
+            &mut remote,
+            &mut client,
+            method,
+            version,
+            &headers,
+            None,
+            None,
+        )
+        .await?;
         let HttpResponseOutcome::Complete { keep_alive } = outcome else {
             bail!("test expected an ordinary HTTP response");
         };
@@ -2416,9 +2753,17 @@ mod tests {
         let (client_stream, mut client_reader) = tokio::io::duplex(4096);
         let mut client = BufferedStream::new(client_stream, &[]);
 
-        let outcome = forward_http_response(&mut remote, &mut client, "GET", "HTTP/1.1", &headers)
-            .await
-            .unwrap();
+        let outcome = forward_http_response(
+            &mut remote,
+            &mut client,
+            "GET",
+            "HTTP/1.1",
+            &headers,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, HttpResponseOutcome::Upgrade);
         assert_eq!(remote.buffered, b"early-payload");
         drop(client);
@@ -2448,9 +2793,17 @@ mod tests {
             let (client_stream, _client_reader) = tokio::io::duplex(4096);
             let mut client = BufferedStream::new(client_stream, &[]);
             assert!(
-                forward_http_response(&mut remote, &mut client, "GET", "HTTP/1.1", &headers,)
-                    .await
-                    .is_err()
+                forward_http_response(
+                    &mut remote,
+                    &mut client,
+                    "GET",
+                    "HTTP/1.1",
+                    &headers,
+                    None,
+                    None,
+                )
+                .await
+                .is_err()
             );
         }
     }
@@ -2461,7 +2814,10 @@ mod tests {
         assert_eq!(host, "example.com");
         assert_eq!(port, 80);
         assert_eq!(path, "/?x=1");
-        assert!(parse_absolute_url("https://example.com/", false).is_err());
+        assert_eq!(
+            parse_absolute_url("https://example.com/", false).unwrap(),
+            ("example.com".to_string(), 443, "/".to_string())
+        );
         assert!(parse_absolute_url("ws://example.com/socket", false).is_err());
         assert_eq!(
             parse_absolute_url("ws://example.com/socket", true).unwrap(),

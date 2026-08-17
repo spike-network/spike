@@ -1185,6 +1185,7 @@ fn track_connection(
                 proxy_auth,
                 tcp_idle_timeout,
                 udp_session_idle_timeout,
+                Arc::clone(&snap.http_inspect),
             )
             .await
             {
