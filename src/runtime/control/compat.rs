@@ -802,7 +802,7 @@ fn scan_rule_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
                     } else if name.eq_ignore_ascii_case("SYSTEM") {
                         Some(classified(
                             CapabilityStatus::Partial,
-                            "built-in SYSTEM rules expand to the published domain and process rules; explicit inbounds lack process metadata",
+                            "built-in SYSTEM rules expand to the published domain and process rules; process rules require same-host metadata",
                         ))
                     } else {
                         None
@@ -1262,7 +1262,7 @@ fn rule_classification(name: &str) -> Classification {
         ),
         "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-CGROUP" => classified(
             CapabilityStatus::Partial,
-            "Linux local TUN and TPROXY traffic receives bounded best-effort process metadata; explicit and forwarded traffic has no originating process",
+            "same-host Linux and macOS TCP/UDP flows receive bounded best-effort process metadata; forwarded clients and PROCESS-CGROUP outside Linux stay unknown",
         ),
         "MAC-ADDRESS" => classified(
             CapabilityStatus::Partial,
@@ -3181,7 +3181,7 @@ enabled = true
         assert!(rulesets[0].reason.contains("IPv4/IPv6 local ranges"));
         assert_eq!(rulesets[1].subject.as_deref(), Some("SYSTEM"));
         assert_eq!(rulesets[1].status, CapabilityStatus::Partial);
-        assert!(rulesets[1].reason.contains("lack process metadata"));
+        assert!(rulesets[1].reason.contains("same-host metadata"));
     }
 
     fn assert_finding_status(

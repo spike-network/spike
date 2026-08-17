@@ -5,7 +5,7 @@ use crate::runtime::http_inspect::{InspectAction, PrefixedStream, peek_inspect_h
 use crate::runtime::inbound::http::{relay, run_inspect_session};
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
-    record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
+    record_data_plane_fallback_chain, record_data_plane_request,
 };
 use crate::runtime::reject::{RejectDecision, RejectPolicy};
 use crate::runtime::stats::ConnectionLog;
@@ -62,17 +62,13 @@ where
         0x01 => {
             // CONNECT
             let (host, port) = read_socks_addr(&mut client, req[3]).await?;
-            let route = resolve_policy_meta(
-                &ctx.general,
-                &ctx.router,
-                &ctx.dns,
-                &ctx.geoip,
-                base_meta(peer, ctx.in_port, &host, port, "TCP"),
-            )
-            .await;
+            let route = ctx
+                .resolve_policy(base_meta(peer, ctx.in_port, &host, port, "TCP"))
+                .await;
             let policy_name = route.policy.clone();
-            let mut connection = conn_log
-                .start(
+            let mut connection = ctx
+                .start_connection(
+                    &conn_log,
                     peer.to_string(),
                     host.clone(),
                     port,

@@ -1,20 +1,28 @@
-//! Best-effort Linux process metadata for locally captured transparent flows.
-#![cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+//! Best-effort process metadata for locally originated flows.
+//!
+//! Linux reads `/proc/net/tcp{,6}` and `/proc/<pid>/fd`. macOS walks
+//! `proc_listallpids` / `PROC_PIDLISTFDS` / `PROC_PIDFDSOCKETINFO`. Same-host
+//! explicit inbounds reuse the accepted peer and listener address. Forwarded
+//! and remote clients stay unknown.
+#![cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
 
 use crate::runtime::capture::gateway::GatewayClientScope;
 use crate::runtime::router::RequestMeta;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tokio::sync::Semaphore;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROCESS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(100);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROCESS_LOOKUP_CONCURRENCY: usize = 4;
 const MAX_METADATA_TEXT_BYTES: usize = 4_096;
 
@@ -25,6 +33,7 @@ pub(crate) enum TransportProtocol {
 }
 
 impl TransportProtocol {
+    #[cfg(any(target_os = "linux", test))]
     fn proc_files(self) -> [&'static str; 2] {
         match self {
             Self::Tcp => ["net/tcp", "net/tcp6"],
@@ -73,21 +82,52 @@ impl ProcessMetadata {
 
 #[derive(Debug)]
 pub(crate) struct ProcessMetadataResolver {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     permits: Arc<Semaphore>,
 }
 
-#[allow(clippy::derivable_impls)] // Non-Linux sees a zero-field struct; Linux needs four permits.
+#[allow(clippy::derivable_impls)] // Other platforms see a zero-field struct; Linux/macOS need permits.
 impl Default for ProcessMetadataResolver {
     fn default() -> Self {
         Self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             permits: Arc::new(Semaphore::new(PROCESS_LOOKUP_CONCURRENCY)),
         }
     }
 }
 
+/// Classify an accepted peer as same-host (look up) or remote (skip).
+pub(crate) fn lookup_scope(source: SocketAddr) -> GatewayClientScope {
+    if is_same_host(source.ip()) {
+        GatewayClientScope::Local
+    } else {
+        GatewayClientScope::Forwarded
+    }
+}
+
+fn is_same_host(ip: IpAddr) -> bool {
+    if ip.is_loopback()
+        || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|mapped| mapped.is_loopback()))
+    {
+        return true;
+    }
+    match if_addrs::get_if_addrs() {
+        Ok(interfaces) => interfaces.iter().any(|iface| ip_equivalent(iface.ip(), ip)),
+        Err(_) => false,
+    }
+}
+
 impl ProcessMetadataResolver {
+    pub(crate) async fn resolve_peer(
+        &self,
+        protocol: TransportProtocol,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> ProcessMetadata {
+        self.resolve(protocol, source, destination, lookup_scope(source))
+            .await
+    }
+
     pub(crate) async fn resolve(
         &self,
         protocol: TransportProtocol,
@@ -98,12 +138,12 @@ impl ProcessMetadataResolver {
         if scope == GatewayClientScope::Forwarded {
             return ProcessMetadata::unknown("forwarded");
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (protocol, source, destination);
             ProcessMetadata::unknown("unsupported_platform")
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let permit = match tokio::time::timeout(
                 PROCESS_LOOKUP_TIMEOUT,
@@ -117,7 +157,7 @@ impl ProcessMetadataResolver {
             };
             let worker = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                scan_proc(Path::new("/proc"), protocol, source, destination)
+                scan_local_sockets(protocol, source, destination)
             });
             match tokio::time::timeout(PROCESS_LOOKUP_TIMEOUT, worker).await {
                 Ok(Ok(metadata)) => metadata,
@@ -128,6 +168,23 @@ impl ProcessMetadataResolver {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn scan_local_sockets(
+    protocol: TransportProtocol,
+    source: SocketAddr,
+    destination: SocketAddr,
+) -> ProcessMetadata {
+    #[cfg(target_os = "linux")]
+    {
+        scan_proc(Path::new("/proc"), protocol, source, destination)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        scan_libproc(protocol, source, destination)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SocketOwner {
     uid: u32,
@@ -135,6 +192,7 @@ struct SocketOwner {
     score: u8,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn scan_proc(
     proc_root: &Path,
     protocol: TransportProtocol,
@@ -168,6 +226,7 @@ fn scan_proc(
     process_for_socket(proc_root, sockets[0])
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn socket_owners(
     table: &str,
     protocol: TransportProtocol,
@@ -231,6 +290,7 @@ fn ip_equivalent(left: std::net::IpAddr, right: std::net::IpAddr) -> bool {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_endpoint(value: &str) -> Option<SocketAddr> {
     let (address, port) = value.rsplit_once(':')?;
     let port = u16::from_str_radix(port, 16).ok()?;
@@ -253,6 +313,7 @@ fn parse_proc_endpoint(value: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn process_for_socket(proc_root: &Path, socket: SocketOwner) -> ProcessMetadata {
     let mut owners = Vec::new();
     let mut permission_denied = false;
@@ -333,6 +394,7 @@ fn process_for_socket(proc_root: &Path, socket: SocketOwner) -> ProcessMetadata 
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn process_uid(pid_dir: &Path) -> Option<u32> {
     std::fs::read_to_string(pid_dir.join("status"))
         .ok()?
@@ -343,6 +405,7 @@ fn process_uid(pid_dir: &Path) -> Option<u32> {
         })
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn read_cgroup(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut fallback = None;
@@ -366,6 +429,7 @@ fn read_cgroup(path: &Path) -> Option<String> {
     fallback
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn container_from_cgroup(cgroup: &str) -> Option<String> {
     cgroup.split('/').rev().find_map(|component| {
         let candidate = component
@@ -390,6 +454,283 @@ fn bounded_text(value: &str) -> String {
         value.to_string()
     } else {
         value[..end].to_string()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const SOCKET_FDINFO_SIZE: usize = 792;
+#[cfg(target_os = "macos")]
+const PROC_PIDFDSOCKETINFO: i32 = 3;
+#[cfg(any(target_os = "macos", test))]
+const SOCKINFO_IN: i32 = 1;
+#[cfg(any(target_os = "macos", test))]
+const SOCKINFO_TCP: i32 = 2;
+#[cfg(any(target_os = "macos", test))]
+const INI_IPV4: u8 = 1;
+#[cfg(any(target_os = "macos", test))]
+const INI_IPV6: u8 = 2;
+#[cfg(any(target_os = "macos", test))]
+const SOI_TYPE: usize = 176;
+#[cfg(any(target_os = "macos", test))]
+const SOI_PROTOCOL: usize = 180;
+#[cfg(any(target_os = "macos", test))]
+const SOI_FAMILY: usize = 184;
+#[cfg(any(target_os = "macos", test))]
+const SOI_KIND: usize = 256;
+#[cfg(any(target_os = "macos", test))]
+const SOI_PROTO: usize = 264;
+#[cfg(any(target_os = "macos", test))]
+const INSI_FPORT: usize = 0;
+#[cfg(any(target_os = "macos", test))]
+const INSI_LPORT: usize = 4;
+#[cfg(any(target_os = "macos", test))]
+const INSI_VFLAG: usize = 24;
+#[cfg(any(target_os = "macos", test))]
+const INSI_FADDR: usize = 32;
+#[cfg(any(target_os = "macos", test))]
+const INSI_LADDR: usize = 48;
+
+#[cfg(any(target_os = "macos", test))]
+fn read_i32(buf: &[u8], offset: usize) -> Option<i32> {
+    Some(i32::from_ne_bytes(
+        buf.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn read_net_port(buf: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_be(read_i32(buf, offset)? as u16))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_in4in6(vflag: u8, family: i32, raw: &[u8]) -> Option<IpAddr> {
+    if raw.len() < 16 {
+        return None;
+    }
+    let ipv4 = vflag & INI_IPV4 != 0 || (vflag == 0 && family == libc::AF_INET);
+    let ipv6 = vflag & INI_IPV6 != 0 || (vflag == 0 && family == libc::AF_INET6);
+    if ipv4 && !ipv6 {
+        let octets: [u8; 4] = raw[12..16].try_into().ok()?;
+        Some(std::net::Ipv4Addr::from(octets).into())
+    } else if ipv6 {
+        let octets: [u8; 16] = raw[..16].try_into().ok()?;
+        Some(std::net::Ipv6Addr::from(octets).into())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_socket_fdinfo(
+    buf: &[u8],
+    protocol: TransportProtocol,
+) -> Option<(SocketAddr, SocketAddr)> {
+    if buf.len() < SOCKET_FDINFO_SIZE {
+        return None;
+    }
+    let soi_type = read_i32(buf, SOI_TYPE)?;
+    let soi_protocol = read_i32(buf, SOI_PROTOCOL)?;
+    let soi_family = read_i32(buf, SOI_FAMILY)?;
+    let soi_kind = read_i32(buf, SOI_KIND)?;
+    if soi_kind != SOCKINFO_IN && soi_kind != SOCKINFO_TCP {
+        return None;
+    }
+    let expected_type = match protocol {
+        TransportProtocol::Tcp => libc::SOCK_STREAM,
+        TransportProtocol::Udp => libc::SOCK_DGRAM,
+    };
+    if soi_type != expected_type {
+        return None;
+    }
+    let expected_proto = match protocol {
+        TransportProtocol::Tcp => libc::IPPROTO_TCP,
+        TransportProtocol::Udp => libc::IPPROTO_UDP,
+    };
+    if soi_protocol != 0 && soi_protocol != expected_proto {
+        return None;
+    }
+    if soi_family != libc::AF_INET && soi_family != libc::AF_INET6 {
+        return None;
+    }
+    let ini = buf.get(SOI_PROTO..)?;
+    let fport = read_net_port(ini, INSI_FPORT)?;
+    let lport = read_net_port(ini, INSI_LPORT)?;
+    let vflag = *ini.get(INSI_VFLAG)?;
+    let remote = parse_in4in6(vflag, soi_family, ini.get(INSI_FADDR..INSI_FADDR + 16)?)?;
+    let local = parse_in4in6(vflag, soi_family, ini.get(INSI_LADDR..INSI_LADDR + 16)?)?;
+    Some((
+        SocketAddr::new(local, lport),
+        SocketAddr::new(remote, fport),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn scan_libproc(
+    protocol: TransportProtocol,
+    source: SocketAddr,
+    destination: SocketAddr,
+) -> ProcessMetadata {
+    let pids = match list_pids() {
+        Ok(pids) => pids,
+        Err(()) => return ProcessMetadata::unknown("proc_unavailable"),
+    };
+    let mut matches = Vec::new();
+    let mut permission_denied = false;
+    for pid in pids {
+        match process_socket_score(pid, protocol, source, destination) {
+            Ok(Some(score)) => matches.push((pid as u32, score)),
+            Ok(None) => {}
+            Err(error) if error == libc::EPERM || error == libc::EACCES => {
+                permission_denied = true;
+            }
+            Err(_) => {}
+        }
+    }
+    let Some(best) = matches.iter().map(|(_, score)| *score).max() else {
+        return ProcessMetadata::unknown(if permission_denied {
+            "permission_denied"
+        } else {
+            "not_found"
+        });
+    };
+    matches.retain(|(_, score)| *score == best);
+    matches.sort_unstable();
+    matches.dedup_by_key(|(pid, _)| *pid);
+    if matches.len() != 1 {
+        return ProcessMetadata::unknown("ambiguous_process");
+    }
+    macos_process_metadata(matches[0].0)
+}
+
+#[cfg(target_os = "macos")]
+fn list_pids() -> Result<Vec<i32>, ()> {
+    let hinted = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if hinted <= 0 {
+        return Err(());
+    }
+    let mut pids = vec![0_i32; (hinted as usize).saturating_add(64)];
+    let count = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            i32::try_from(pids.len().saturating_mul(std::mem::size_of::<i32>()))
+                .unwrap_or(i32::MAX),
+        )
+    };
+    if count <= 0 {
+        return Err(());
+    }
+    pids.truncate(count as usize);
+    pids.retain(|&pid| pid > 0);
+    Ok(pids)
+}
+
+#[cfg(target_os = "macos")]
+fn process_socket_score(
+    pid: i32,
+    protocol: TransportProtocol,
+    source: SocketAddr,
+    destination: SocketAddr,
+) -> Result<Option<u8>, i32> {
+    let needed =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if needed < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+    }
+    if needed == 0 {
+        return Ok(None);
+    }
+    let mut fds = vec![0_u8; needed as usize];
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return Ok(None);
+    }
+    let mut best = None;
+    for chunk in fds[..written as usize].chunks_exact(std::mem::size_of::<libc::proc_fdinfo>()) {
+        let fd = i32::from_ne_bytes(chunk[0..4].try_into().unwrap_or([0; 4]));
+        let fdtype = u32::from_ne_bytes(chunk[4..8].try_into().unwrap_or([0; 4]));
+        if fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+            continue;
+        }
+        let mut info = [0_u8; SOCKET_FDINFO_SIZE];
+        let n = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDSOCKETINFO,
+                info.as_mut_ptr().cast(),
+                SOCKET_FDINFO_SIZE as i32,
+            )
+        };
+        if n < SOCKET_FDINFO_SIZE as i32 {
+            continue;
+        }
+        let Some((local, remote)) = parse_socket_fdinfo(&info, protocol) else {
+            continue;
+        };
+        if let Some(score) = flow_match_score(protocol, local, remote, source, destination) {
+            best = Some(best.map_or(score, |current: u8| current.max(score)));
+        }
+    }
+    Ok(best)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_metadata(pid: u32) -> ProcessMetadata {
+    let mut path_buf = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let path_len = unsafe {
+        libc::proc_pidpath(
+            pid as i32,
+            path_buf.as_mut_ptr().cast(),
+            path_buf.len() as u32,
+        )
+    };
+    let path = (path_len > 0)
+        .then(|| {
+            let bytes = &path_buf[..path_len as usize];
+            let text = std::str::from_utf8(bytes)
+                .unwrap_or("")
+                .trim_end_matches('\0');
+            bounded_text(text)
+        })
+        .filter(|value| !value.is_empty());
+    let mut name_buf = [0_u8; 64];
+    let name_len = unsafe {
+        libc::proc_name(
+            pid as i32,
+            name_buf.as_mut_ptr().cast(),
+            name_buf.len() as u32,
+        )
+    };
+    let name = (name_len > 0)
+        .then(|| {
+            let bytes = &name_buf[..name_len as usize];
+            let text = std::str::from_utf8(bytes)
+                .unwrap_or("")
+                .trim_end_matches('\0');
+            bounded_text(text)
+        })
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            path.as_deref()
+                .and_then(|path| Path::new(path).file_name())
+                .map(|name| bounded_text(&name.to_string_lossy()))
+        });
+    ProcessMetadata {
+        pid: Some(pid),
+        uid: None,
+        name,
+        path,
+        cgroup: None,
+        container: None,
+        lookup: "matched".into(),
     }
 }
 
@@ -552,5 +893,95 @@ mod tests {
         ));
         assert_eq!(metadata.lookup, "forwarded");
         assert!(metadata.pid.is_none());
+    }
+
+    #[test]
+    fn remote_peers_use_forwarded_scope() {
+        assert_eq!(
+            lookup_scope("192.0.2.10:1234".parse().unwrap()),
+            GatewayClientScope::Forwarded
+        );
+        assert_eq!(
+            lookup_scope("127.0.0.1:1234".parse().unwrap()),
+            GatewayClientScope::Local
+        );
+        assert_eq!(
+            lookup_scope("[::1]:1234".parse().unwrap()),
+            GatewayClientScope::Local
+        );
+    }
+
+    #[test]
+    fn same_host_resolver_skips_remote_clients() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let metadata = runtime.block_on(ProcessMetadataResolver::default().resolve_peer(
+            TransportProtocol::Tcp,
+            "192.0.2.10:1234".parse().unwrap(),
+            "127.0.0.1:1080".parse().unwrap(),
+        ));
+        assert_eq!(metadata.lookup, "forwarded");
+        assert!(metadata.pid.is_none());
+    }
+
+    #[test]
+    fn parses_darwin_socket_fdinfo_ipv4_tcp() {
+        let mut buf = vec![0_u8; SOCKET_FDINFO_SIZE];
+        buf[SOI_TYPE..SOI_TYPE + 4].copy_from_slice(&libc::SOCK_STREAM.to_ne_bytes());
+        buf[SOI_PROTOCOL..SOI_PROTOCOL + 4].copy_from_slice(&libc::IPPROTO_TCP.to_ne_bytes());
+        buf[SOI_FAMILY..SOI_FAMILY + 4].copy_from_slice(&libc::AF_INET.to_ne_bytes());
+        buf[SOI_KIND..SOI_KIND + 4].copy_from_slice(&SOCKINFO_TCP.to_ne_bytes());
+        store_net_port(&mut buf, SOI_PROTO + INSI_LPORT, 49153);
+        store_net_port(&mut buf, SOI_PROTO + INSI_FPORT, 443);
+        buf[SOI_PROTO + INSI_VFLAG] = INI_IPV4;
+        buf[SOI_PROTO + INSI_LADDR + 12..SOI_PROTO + INSI_LADDR + 16]
+            .copy_from_slice(&[127, 0, 0, 1]);
+        buf[SOI_PROTO + INSI_FADDR + 12..SOI_PROTO + INSI_FADDR + 16]
+            .copy_from_slice(&[203, 0, 113, 113]);
+
+        let (local, remote) = parse_socket_fdinfo(&buf, TransportProtocol::Tcp).unwrap();
+        assert_eq!(local, "127.0.0.1:49153".parse().unwrap());
+        assert_eq!(remote, "203.0.113.113:443".parse().unwrap());
+    }
+
+    fn store_net_port(buf: &mut [u8], offset: usize, port: u16) {
+        let raw = i32::from(u16::to_be(port));
+        buf[offset..offset + 4].copy_from_slice(&raw.to_ne_bytes());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolves_a_live_socket_from_libproc() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = listener.local_addr().unwrap();
+        let stream = std::net::TcpStream::connect(destination).unwrap();
+        let source = stream.local_addr().unwrap();
+        let _accepted = listener.accept().unwrap();
+
+        let metadata = scan_libproc(TransportProtocol::Tcp, source, destination);
+        assert_eq!(metadata.lookup, "matched");
+        assert_eq!(metadata.pid, Some(std::process::id()));
+        assert!(metadata.name.is_some());
+        assert!(metadata.path.is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn resolves_a_live_same_host_explicit_flow() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = listener.local_addr().unwrap();
+        let stream = std::net::TcpStream::connect(destination).unwrap();
+        let source = stream.local_addr().unwrap();
+        let _accepted = listener.accept().unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let metadata = runtime.block_on(ProcessMetadataResolver::default().resolve_peer(
+            TransportProtocol::Tcp,
+            source,
+            destination,
+        ));
+        assert_eq!(metadata.lookup, "matched");
+        assert_eq!(metadata.pid, Some(std::process::id()));
+        assert!(metadata.name.is_some());
+        assert!(metadata.path.is_some());
     }
 }

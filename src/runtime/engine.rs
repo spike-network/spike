@@ -1030,6 +1030,11 @@ fn track_connection(
                     tracing::warn!(%peer, "MTProto connection but no [MTProto] config in snapshot");
                     return;
                 };
+                let local = socket.local_addr().unwrap_or(peer);
+                let process = snap
+                    .process_metadata
+                    .resolve_peer(crate::runtime::process::TransportProtocol::Tcp, peer, local)
+                    .await;
                 if let Err(e) = crate::runtime::inbound::mtproto::handle_connection(
                     socket,
                     peer,
@@ -1041,6 +1046,7 @@ fn track_connection(
                     Arc::clone(&snap.dns),
                     Arc::clone(&snap.geoip),
                     tcp_idle_timeout,
+                    process,
                 )
                 .await
                 {
@@ -1048,6 +1054,11 @@ fn track_connection(
                 }
                 return;
             }
+            let local = socket.local_addr().unwrap_or(peer);
+            let process = snap
+                .process_metadata
+                .resolve_peer(crate::runtime::process::TransportProtocol::Tcp, peer, local)
+                .await;
             if let Err(e) = inbound::handle_connection(
                 socket,
                 peer,
@@ -1062,6 +1073,7 @@ fn track_connection(
                 tcp_idle_timeout,
                 udp_session_idle_timeout,
                 Arc::clone(&snap.http_inspect),
+                process,
             )
             .await
             {
@@ -1098,6 +1110,11 @@ fn track_port_forward_connection(
             } = accepted;
             let _permit = permit;
             let snap = state.load_full();
+            let local = socket.local_addr().unwrap_or(peer);
+            let process = snap
+                .process_metadata
+                .resolve_peer(crate::runtime::process::TransportProtocol::Tcp, peer, local)
+                .await;
             if let Err(error) = inbound::port_forwarding::handle_connection(
                 socket,
                 peer,
@@ -1109,6 +1126,7 @@ fn track_port_forward_connection(
                 Arc::clone(&snap.dns),
                 Arc::clone(&snap.geoip),
                 tcp_idle_timeout,
+                process,
             )
             .await
             {
@@ -1384,6 +1402,7 @@ where
         activity: activity.clone(),
         udp_session_idle_timeout: Duration::ZERO,
         http_inspect,
+        process,
     };
     let result = connection
         .run(async {

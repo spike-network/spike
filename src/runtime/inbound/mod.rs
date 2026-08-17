@@ -14,9 +14,11 @@ use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::ResolvedAddresses;
+use crate::runtime::process::ProcessMetadata;
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::ConnectionActivityMarker;
 use crate::runtime::stats::ConnectionLog;
+use crate::runtime::stats::TrackedConnection;
 use crate::runtime::stream::{AnyStream, format_route_chain};
 use anyhow::Result;
 use arc_swap::ArcSwapOption;
@@ -218,6 +220,39 @@ pub(crate) struct InboundCtx {
     pub activity: ConnectionActivity,
     pub udp_session_idle_timeout: Duration,
     pub http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
+    pub process: ProcessMetadata,
+}
+
+impl InboundCtx {
+    pub(crate) async fn resolve_policy(&self, mut meta: RequestMeta) -> ResolvedPolicy {
+        self.process.apply_to_request(&mut meta);
+        resolve_policy_meta_with_metadata(
+            &self.general,
+            &self.router,
+            &self.dns,
+            &self.geoip,
+            meta,
+            Some(self.process.control()),
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_connection(
+        &self,
+        conn_log: &ConnectionLog,
+        peer: String,
+        host: String,
+        port: u16,
+        policy: String,
+        kind: &str,
+    ) -> TrackedConnection {
+        let connection = conn_log.start(peer, host, port, policy, kind).await;
+        conn_log
+            .set_process_metadata(connection.id(), Some(self.process.control()))
+            .await;
+        connection
+    }
 }
 
 #[derive(Clone)]

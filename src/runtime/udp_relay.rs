@@ -11,9 +11,7 @@
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
-use crate::runtime::inbound::{
-    InboundCtx, base_meta, group_for_policy, proxy_target_host, resolve_policy_meta,
-};
+use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, proxy_target_host};
 use crate::runtime::outbound::hysteria2::{Hy2Config, Hy2UdpConn};
 use crate::runtime::outbound::shadow_tls::ShadowTlsConfig;
 use crate::runtime::outbound::ss::{
@@ -1132,8 +1130,7 @@ async fn handle_client_udp(
             |route| route.protocol,
         );
         let meta = base_meta(from, ctx.in_port, &host, port, protocol);
-        let matched =
-            resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
+        let matched = ctx.resolve_policy(meta).await;
         let policy = matched.policy;
         let group = group_for_policy(engine, &policy);
         let root_generation = engine
@@ -1286,7 +1283,7 @@ async fn handle_client_udp(
             host: route.leaf_name.clone(),
             port: 0,
             kind: "socks5-udp-session",
-            process: None,
+            process: Some(ctx.process.control()),
             client: None,
         },
         UdpSessionRoute {

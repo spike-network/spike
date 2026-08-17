@@ -5,6 +5,7 @@ use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::process::ProcessMetadata;
 use crate::runtime::router::Router;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Result, bail};
@@ -34,6 +35,7 @@ pub async fn handle_connection(
     tcp_idle_timeout: Duration,
     udp_session_idle_timeout: Duration,
     http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
+    process: ProcessMetadata,
 ) -> Result<()> {
     let in_port = client.local_addr()?.port();
     let (activity, activity_receiver) = ConnectionActivity::channel();
@@ -54,6 +56,7 @@ pub async fn handle_connection(
             activity.clone(),
             udp_session_idle_timeout,
             http_inspect,
+            process,
         ),
         activity_receiver,
         tcp_idle_timeout,
@@ -91,6 +94,7 @@ async fn handle_connection_inner(
     activity: ConnectionActivity,
     udp_session_idle_timeout: Duration,
     http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
+    process: ProcessMetadata,
 ) -> Result<()> {
     let mut first = [0u8; 1];
     let n = client.read(&mut first).await?;
@@ -114,6 +118,7 @@ async fn handle_connection_inner(
         activity,
         udp_session_idle_timeout,
         http_inspect,
+        process,
     };
 
     match protocol_for_listener(listener_kind, first[0])? {

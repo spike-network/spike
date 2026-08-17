@@ -1186,6 +1186,7 @@ pub async fn handle_connection(
     dns: Arc<DnsResolver>,
     geoip: Arc<GeoDb>,
     tcp_idle_timeout: Duration,
+    process: crate::runtime::process::ProcessMetadata,
 ) -> Result<()> {
     let _ = client.set_nodelay(true);
 
@@ -1213,7 +1214,7 @@ pub async fn handle_connection(
     let note = selected.connection_note(signed_dc);
 
     // Surge §4: standard TCP request to mapped IP; PROTOCOL,MTProto for rules.
-    let meta = RequestMeta {
+    let mut meta = RequestMeta {
         host: host.clone(),
         port,
         ip: Some(target.ip()),
@@ -1222,7 +1223,17 @@ pub async fn handle_connection(
         protocol: Some("MTPROTO".into()),
         ..Default::default()
     };
-    let route = inbound::resolve_policy_meta(&general, &router, &dns, &geoip, meta).await;
+    process.apply_to_request(&mut meta);
+    let route = inbound::resolve_policy_meta_with_metadata(
+        &general,
+        &router,
+        &dns,
+        &geoip,
+        meta,
+        Some(process.control()),
+        None,
+    )
+    .await;
     let policy_name = route.policy.clone();
 
     let (activity, activity_receiver) = ConnectionActivity::channel();
@@ -1236,6 +1247,9 @@ pub async fn handle_connection(
         )
         .await;
     let cid = connection.id();
+    conn_log
+        .set_process_metadata(cid, route.process.clone())
+        .await;
     activity.bind(cid, connection.activity_marker());
     // The display `host` carries an annotated label (`… (Telegram DC n …)`);
     // retests must re-resolve with the bare dial host instead.

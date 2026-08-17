@@ -8,9 +8,11 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::{
     ActivityStream, ConnectionActivity, ResolvedPolicy, base_meta, enforce_idle_timeout,
     idle_timeout_duration, log_outbound_connected, outbound_route_snapshot,
-    record_data_plane_fallback_chain, record_data_plane_request, relay, resolve_policy_meta,
+    record_data_plane_fallback_chain, record_data_plane_request, relay,
+    resolve_policy_meta_with_metadata,
 };
 use crate::runtime::outbound::ResolvedAddresses;
+use crate::runtime::process::ProcessMetadata;
 use crate::runtime::router::Router;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::Result;
@@ -32,6 +34,7 @@ pub(crate) async fn handle_connection(
     dns: Arc<DnsResolver>,
     geoip: Arc<GeoDb>,
     tcp_idle_timeout: Duration,
+    process: ProcessMetadata,
 ) -> Result<()> {
     let route = match config.policy.as_deref() {
         Some(policy) => ResolvedPolicy {
@@ -43,18 +46,28 @@ pub(crate) async fn handle_connection(
                 .use_local_host_item_for_proxy
                 .then(|| dns.local_proxy_target(&config.target_host))
                 .flatten(),
-            process: None,
+            process: Some(process.control()),
             client: None,
         },
         None => {
-            let meta = base_meta(
+            let mut meta = base_meta(
                 peer,
                 config.listen.port(),
                 &config.target_host,
                 config.target_port,
                 "TCP",
             );
-            resolve_policy_meta(&general, &router, &dns, &geoip, meta).await
+            process.apply_to_request(&mut meta);
+            resolve_policy_meta_with_metadata(
+                &general,
+                &router,
+                &dns,
+                &geoip,
+                meta,
+                Some(process.control()),
+                None,
+            )
+            .await
         }
     };
     let policy = route.policy.clone();
@@ -69,6 +82,9 @@ pub(crate) async fn handle_connection(
         )
         .await;
     let id = connection.id();
+    conn_log
+        .set_process_metadata(id, route.process.clone())
+        .await;
     activity.bind(id, connection.activity_marker());
     record_data_plane_request(id, &route, &config.target_host);
 

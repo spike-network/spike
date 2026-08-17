@@ -7,7 +7,7 @@ use crate::runtime::http_inspect::{
 };
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
-    record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
+    record_data_plane_fallback_chain, record_data_plane_request,
 };
 use crate::runtime::reject::{RejectDecision, RejectPolicy};
 use crate::runtime::script::ScriptKind;
@@ -238,11 +238,11 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 .first_value("host")
                 .and_then(|value| split_host_port(value, port).ok())
                 .map(|(host, _)| host);
-            let route =
-                resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
+            let route = ctx.resolve_policy(meta).await;
             let policy_name = route.policy.clone();
-            let mut connection = conn_log
-                .start(
+            let mut connection = ctx
+                .start_connection(
+                    &conn_log,
                     peer.to_string(),
                     host.clone(),
                     port,
@@ -390,11 +390,11 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             .first_value("host")
             .and_then(|value| split_host_port(value, port).ok())
             .map(|(host, _)| host);
-        let route =
-            resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
+        let route = ctx.resolve_policy(meta).await;
         let policy_name = route.policy.clone();
-        let mut connection = conn_log
-            .start(
+        let mut connection = ctx
+            .start_connection(
+                &conn_log,
                 peer.to_string(),
                 host.clone(),
                 port,
@@ -2527,7 +2527,7 @@ async fn handle_h2_stream(
         .first_value("host")
         .and_then(|value| split_host_port(value, dest_port).ok())
         .map(|(host, _)| host);
-    let route = resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
+    let route = ctx.resolve_policy(meta).await;
     let stream = engine
         .dial_with_resolution(
             &route.policy,
@@ -2953,8 +2953,7 @@ where
             .first_value("host")
             .and_then(|value| split_host_port(value, dest_port).ok())
             .map(|(host, _)| host);
-        let route =
-            resolve_policy_meta(&ctx.general, &ctx.router, &ctx.dns, &ctx.geoip, meta).await;
+        let route = ctx.resolve_policy(meta).await;
         let stream = engine
             .dial_with_resolution(
                 &route.policy,
