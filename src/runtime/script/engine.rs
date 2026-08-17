@@ -1,0 +1,1143 @@
+//! QuickJS-NG session: host shims, timeout, heap limit, and `$done`.
+
+use super::http_client::{self, ScriptHttpRequest};
+use super::parse::{ScriptBody, ScriptDefinition, ScriptKind};
+use super::store::ScriptStore;
+use crate::runtime::control::events::RuntimeEventLog;
+use crate::runtime::dns::DnsResolver;
+use crate::runtime::geoip::GeoDb;
+use crate::runtime::group::PolicyEngine;
+use crate::runtime::network;
+use crate::runtime::router::{OutboundMode, RequestMeta, Router};
+use anyhow::{Context, Result, bail};
+use rquickjs::{CatchResultExt, Context as JsContext, Ctx, Function, Runtime as JsRuntime};
+use serde_json::{Map, Value};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use tracing::{info, warn};
+
+const MAX_HEAP: usize = 16 * 1024 * 1024;
+const MAX_STACK: usize = 256 * 1024;
+const MAX_CONCURRENT: usize = 4;
+const MAX_HTTP_IN_FLIGHT: usize = 20;
+const MAX_TIMERS: usize = 64;
+const MAX_LOG_LINE: usize = 512 * 1024;
+const PRELUDE: &str = r#"
+var __spike = { done: null, jobs: [], callbacks: Object.create(null), nextId: 1, timerCount: 0 };
+function $done(value) {
+  if (__spike.done !== null) return;
+  __spike.done = (value === undefined) ? {} : value;
+}
+function __spike_push(job, callback) {
+  var id = __spike.nextId++;
+  if (typeof callback === 'function') __spike.callbacks[id] = callback;
+  job.id = id;
+  __spike.jobs.push(job);
+  return id;
+}
+function __spike_drain() {
+  var jobs = __spike.jobs;
+  __spike.jobs = [];
+  return JSON.stringify(jobs);
+}
+function __spike_invoke(id, argsJson) {
+  var callback = __spike.callbacks[id];
+  delete __spike.callbacks[id];
+  if (typeof callback === 'function') callback.apply(null, JSON.parse(argsJson));
+}
+function __spike_result() {
+  return __spike.done === null ? null : JSON.stringify(__spike.done);
+}
+var $httpClient = {
+  get: function(opts, cb) { return __spike_push({kind:'http', method:'GET', opts: opts}, cb); },
+  post: function(opts, cb) { return __spike_push({kind:'http', method:'POST', opts: opts}, cb); },
+  put: function(opts, cb) { return __spike_push({kind:'http', method:'PUT', opts: opts}, cb); },
+  delete: function(opts, cb) { return __spike_push({kind:'http', method:'DELETE', opts: opts}, cb); },
+  head: function(opts, cb) { return __spike_push({kind:'http', method:'HEAD', opts: opts}, cb); },
+  options: function(opts, cb) { return __spike_push({kind:'http', method:'OPTIONS', opts: opts}, cb); },
+  patch: function(opts, cb) { return __spike_push({kind:'http', method:'PATCH', opts: opts}, cb); }
+};
+function $httpAPI() {
+  throw new Error('Surge HTTP API compatibility is not implemented');
+}
+function setTimeout(fn, delay) {
+  if (__spike.timerCount >= 64) throw new Error('too many timers');
+  __spike.timerCount++;
+  var ms = Number(delay) || 0;
+  if (ms < 0) ms = 0;
+  if (ms > 86400000) ms = 86400000;
+  return __spike_push({kind:'timer', delay: ms}, fn);
+}
+function clearTimeout(id) {
+  delete __spike.callbacks[id];
+}
+if (typeof TextDecoder === 'undefined') {
+  function TextDecoder() {}
+  TextDecoder.prototype.decode = function(bytes) {
+    var arr = bytes;
+    if (bytes && bytes.buffer) arr = Array.from(bytes);
+    return String.fromCharCode.apply(null, arr);
+  };
+}
+"#;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScriptInput {
+    pub trigger: Option<String>,
+    pub request: Option<Value>,
+    pub response: Option<Value>,
+    pub domain: Option<String>,
+    pub event: Option<Value>,
+    pub cronexp: Option<String>,
+    pub allow_notification: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScriptOutput {
+    pub value: Value,
+}
+
+#[derive(Clone, Default)]
+struct ScriptDeps {
+    events: Option<Arc<RuntimeEventLog>>,
+    router: Option<Arc<Router>>,
+    engine: Option<Arc<PolicyEngine>>,
+    dns: Option<Arc<DnsResolver>>,
+    geoip: Option<Arc<GeoDb>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ScriptRuntime {
+    scripts: Arc<Vec<super::parse::ScriptDefinition>>,
+    store: Arc<ScriptStore>,
+    deps: Arc<Mutex<ScriptDeps>>,
+    permits: Arc<Semaphore>,
+    http_permits: Arc<Semaphore>,
+    rewrite_enabled: Arc<AtomicBool>,
+    generation: u64,
+}
+
+impl std::fmt::Debug for ScriptRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScriptRuntime")
+            .field("scripts", &self.scripts.len())
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl ScriptRuntime {
+    pub(crate) fn new(
+        scripts: Vec<super::parse::ScriptDefinition>,
+        store: Arc<ScriptStore>,
+        generation: u64,
+    ) -> Self {
+        Self {
+            scripts: Arc::new(scripts),
+            store,
+            deps: Arc::new(Mutex::new(ScriptDeps::default())),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            http_permits: Arc::new(Semaphore::new(MAX_HTTP_IN_FLIGHT)),
+            rewrite_enabled: Arc::new(AtomicBool::new(true)),
+            generation,
+        }
+    }
+
+    pub(crate) fn attach(
+        &self,
+        router: Arc<Router>,
+        engine: Arc<PolicyEngine>,
+        dns: Arc<DnsResolver>,
+        geoip: Arc<GeoDb>,
+        events: Arc<RuntimeEventLog>,
+    ) {
+        *self.deps.lock().unwrap_or_else(|error| error.into_inner()) = ScriptDeps {
+            events: Some(events),
+            router: Some(router),
+            engine: Some(engine),
+            dns: Some(dns),
+            geoip: Some(geoip),
+        };
+    }
+
+    fn deps(&self) -> ScriptDeps {
+        self.deps
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn definitions(&self) -> &[ScriptDefinition] {
+        &self.scripts
+    }
+
+    pub(crate) fn rewrite_enabled(&self) -> bool {
+        self.rewrite_enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn find(&self, name: &str) -> Option<&ScriptDefinition> {
+        self.scripts
+            .iter()
+            .find(|script| script.name.eq_ignore_ascii_case(name))
+    }
+
+    pub(crate) fn first_matching(&self, kind: ScriptKind, url: &str) -> Option<&ScriptDefinition> {
+        self.scripts
+            .iter()
+            .find(|script| script.kind == kind && script.matches_url(url))
+    }
+
+    pub(crate) fn evaluate_rule_blocking(&self, name: &str, meta: &RequestMeta) -> Option<bool> {
+        let script = self.find(name)?;
+        match &script.body {
+            ScriptBody::Constant(value) => Some(*value),
+            ScriptBody::SpikeEval(spec) => Some(spike_eval(spec, meta)),
+            ScriptBody::JavaScript { .. } => {
+                let input = ScriptInput {
+                    request: Some(rule_request(meta)),
+                    ..ScriptInput::default()
+                };
+                match block_on_script(self.clone(), script.clone(), input) {
+                    Ok(output) => Some(
+                        output
+                            .value
+                            .get("matched")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    ),
+                    Err(error) => {
+                        warn!(script = %script.name, error = %error, "SCRIPT rule failed");
+                        Some(false)
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn evaluate(
+        &self,
+        script: &ScriptDefinition,
+        input: ScriptInput,
+    ) -> Result<ScriptOutput> {
+        let timeout = script.timeout;
+        let permit = match tokio::time::timeout(timeout, self.permits.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => bail!("script runtime closed"),
+            Err(_) => bail!("script `{}` timed out waiting for a session", script.name),
+        };
+        let runtime = self.clone();
+        let script = script.clone();
+        let result = tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || run_session(runtime, script, input)),
+        )
+        .await;
+        drop(permit);
+        match result {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(error).context("script worker"),
+            Err(_) => bail!("script timed out"),
+        }
+    }
+}
+
+fn block_on_script(
+    runtime: ScriptRuntime,
+    script: ScriptDefinition,
+    input: ScriptInput,
+) -> Result<ScriptOutput> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(runtime.evaluate(&script, input)))
+        }
+        _ => run_session(runtime, script, input),
+    }
+}
+
+fn run_session(
+    runtime: ScriptRuntime,
+    script: ScriptDefinition,
+    input: ScriptInput,
+) -> Result<ScriptOutput> {
+    let handle = tokio::runtime::Handle::try_current().ok();
+    let deps = runtime.deps();
+    let deadline = Instant::now() + script.timeout;
+    let rt = JsRuntime::new().context("create JavaScript runtime")?;
+    rt.set_memory_limit(MAX_HEAP);
+    rt.set_max_stack_size(MAX_STACK);
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&interrupt);
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        flag.load(Ordering::Relaxed) || Instant::now() >= deadline
+    })));
+    let ctx = JsContext::full(&rt).context("create JavaScript context")?;
+    let store = Arc::clone(&runtime.store);
+    let default_key = script.name.clone();
+    let script_name = script.name.clone();
+    let events = deps.events.clone();
+    let router = deps.router.clone();
+    let engine = deps.engine.clone();
+    let geoip = deps.geoip.clone();
+    let rewrite_enabled = Arc::clone(&runtime.rewrite_enabled);
+
+    ctx.with(|ctx| -> Result<()> {
+        inject_globals(&ctx, &script, &input)?;
+        ctx.eval::<(), _>(PRELUDE)
+            .catch(&ctx)
+            .map_err(|error| anyhow::anyhow!("script prelude: {error}"))?;
+        if let Err(error) = bind_host(
+            &ctx,
+            store,
+            default_key,
+            script_name,
+            events,
+            router,
+            engine,
+            geoip,
+            rewrite_enabled,
+        ) {
+            return Err(error.context("bind script host"));
+        }
+        if let ScriptBody::JavaScript { source, .. } = &script.body
+            && let Err(error) = ctx.eval::<(), _>(source.as_str()).catch(&ctx)
+        {
+            interrupt.store(true, Ordering::Relaxed);
+            return Err(anyhow::anyhow!("script body: {error}"));
+        }
+        Ok(())
+    })?;
+
+    loop {
+        if Instant::now() >= deadline {
+            interrupt.store(true, Ordering::Relaxed);
+            bail!("script `{}` timed out", script.name);
+        }
+        let jobs = ctx
+            .with(|ctx| ctx.eval::<String, _>("__spike_drain()"))
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let jobs: Vec<Value> = serde_json::from_str(&jobs).unwrap_or_default();
+        if jobs.is_empty() {
+            break;
+        }
+        if jobs.len() > MAX_HTTP_IN_FLIGHT + MAX_TIMERS {
+            bail!("script `{}` queued too many host jobs", script.name);
+        }
+        for job in jobs {
+            let kind = job.get("kind").and_then(Value::as_str).unwrap_or("");
+            let id = job.get("id").and_then(Value::as_u64).unwrap_or(0);
+            match kind {
+                "http" => {
+                    let request = parse_http_job(&job, script.timeout)?;
+                    let _permit = runtime
+                        .http_permits
+                        .try_acquire()
+                        .map_err(|_| anyhow::anyhow!("$httpClient concurrency limit"))?;
+                    let Some(handle) = &handle else {
+                        bail!("$httpClient requires the async runtime");
+                    };
+                    let response = handle.block_on(http_client::execute(
+                        request,
+                        deps.router.as_ref(),
+                        deps.engine.as_ref(),
+                        deps.dns.as_ref(),
+                        deps.geoip.as_ref(),
+                    ));
+                    let args = serde_json::json!([
+                        response.error,
+                        { "status": response.status, "headers": response.headers },
+                        response.data
+                    ]);
+                    invoke(&ctx, id, &args)?;
+                }
+                "timer" => {
+                    let delay = job.get("delay").and_then(Value::as_u64).unwrap_or(0);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let wait = Duration::from_millis(delay).min(remaining);
+                    if let Some(handle) = &handle {
+                        handle.block_on(tokio::time::sleep(wait));
+                    } else {
+                        std::thread::sleep(wait);
+                    }
+                    invoke(&ctx, id, &Value::Array(Vec::new()))?;
+                }
+                "retest" => {
+                    let group = job
+                        .get("group")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let result = if let (Some(handle), Some(engine)) = (&handle, &deps.engine) {
+                        match handle.block_on(engine.test_group(&group, None, deps.dns.clone())) {
+                            Ok(results) => serde_json::json!([{
+                                "availablePolicyNames": results
+                                    .into_iter()
+                                    .filter(|item| item.ok)
+                                    .map(|item| item.member)
+                                    .collect::<Vec<_>>()
+                            }]),
+                            Err(error) => serde_json::json!([{ "error": format!("{error:#}") }]),
+                        }
+                    } else {
+                        serde_json::json!([{ "error": "retest is unavailable" }])
+                    };
+                    invoke(&ctx, id, &result)?;
+                }
+                other => bail!("unknown host job `{other}`"),
+            }
+        }
+    }
+
+    let raw = ctx
+        .with(|ctx| ctx.eval::<String, _>("var __r = __spike_result(); __r === null ? \"\" : __r"))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if raw.is_empty() {
+        bail!("script `{}` did not call $done()", script.name);
+    }
+    let value = serde_json::from_str(&raw).unwrap_or(Value::Object(Map::new()));
+    Ok(ScriptOutput { value })
+}
+
+fn invoke(ctx: &JsContext, id: u64, args: &Value) -> Result<()> {
+    let payload = serde_json::to_string(args)?;
+    ctx.with(|ctx| {
+        let invoke = ctx
+            .globals()
+            .get::<_, Function>("__spike_invoke")
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        invoke
+            .call::<_, ()>((id, payload))
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    })
+}
+
+fn inject_globals(ctx: &Ctx<'_>, script: &ScriptDefinition, input: &ScriptInput) -> Result<()> {
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs_f64())
+        .unwrap_or(0.0);
+    let session = format!("{:08x}", rand::random::<u32>());
+    let environment = serde_json::json!({
+        "system": std::env::consts::OS,
+        "surge-build": env!("CARGO_PKG_VERSION"),
+        "surge-version": env!("CARGO_PKG_VERSION"),
+        "language": std::env::var("LANG").unwrap_or_else(|_| "C".into()),
+        "device-model": std::env::consts::ARCH,
+        "spike-version": env!("CARGO_PKG_VERSION"),
+    });
+    let network = network_object();
+    let script_info = serde_json::json!({
+        "name": script.name,
+        "type": script.kind.as_str(),
+        "startTime": start,
+        "sessionID": session,
+        "binaryBodyMode": script.binary_body_mode,
+    });
+    eval_json(ctx, "$environment", &environment)?;
+    eval_json(ctx, "$network", &network)?;
+    eval_json(ctx, "$script", &script_info)?;
+    if let Some(argument) = &script.argument {
+        eval_json(ctx, "$argument", &Value::String(argument.clone()))?;
+    }
+    if let Some(trigger) = &input.trigger {
+        eval_json(ctx, "$trigger", &Value::String(trigger.clone()))?;
+    }
+    if let Some(request) = &input.request {
+        eval_json(ctx, "$request", request)?;
+    }
+    if let Some(response) = &input.response {
+        eval_json(ctx, "$response", response)?;
+    }
+    if let Some(domain) = &input.domain {
+        eval_json(ctx, "$domain", &Value::String(domain.clone()))?;
+    }
+    if let Some(event) = &input.event {
+        eval_json(ctx, "$event", event)?;
+    }
+    if let Some(cronexp) = &input.cronexp {
+        eval_json(ctx, "$cronexp", &Value::String(cronexp.clone()))?;
+    }
+    Ok(())
+}
+
+fn eval_json(ctx: &Ctx<'_>, name: &str, value: &Value) -> Result<()> {
+    let json = serde_json::to_string(value)?;
+    ctx.eval::<(), _>(format!("globalThis[{:?}] = {json};", name).as_str())
+        .catch(ctx)
+        .map_err(|error| anyhow::anyhow!("inject {name}: {error}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_host(
+    ctx: &Ctx<'_>,
+    store: Arc<ScriptStore>,
+    default_key: String,
+    script_name: String,
+    events: Option<Arc<RuntimeEventLog>>,
+    router: Option<Arc<Router>>,
+    engine: Option<Arc<PolicyEngine>>,
+    geoip: Option<Arc<GeoDb>>,
+    rewrite_enabled: Arc<AtomicBool>,
+) -> Result<()> {
+    let globals = ctx.globals();
+    globals
+        .set(
+            "__spike_cmd",
+            Function::new(ctx.clone(), {
+                let store = Arc::clone(&store);
+                let default_key = default_key.clone();
+                let rewrite_enabled = Arc::clone(&rewrite_enabled);
+                let router = router.clone();
+                let engine = engine.clone();
+                let events = events.clone();
+                let script_name = script_name.clone();
+                let geoip = geoip.clone();
+                move |payload: String| -> String {
+                    dispatch_host_cmd(
+                        &payload,
+                        &store,
+                        &default_key,
+                        &rewrite_enabled,
+                        router.as_ref(),
+                        engine.as_ref(),
+                        events.as_ref(),
+                        geoip.as_ref(),
+                        &script_name,
+                    )
+                }
+            })
+            .map_err(|error| anyhow::anyhow!("create host cmd: {error}"))?,
+        )
+        .map_err(|error| anyhow::anyhow!("bind host cmd: {error}"))?;
+    ctx.eval::<(), _>(
+        r#"
+        function __spike_call(op, payload) {
+          var body = payload || {};
+          body.op = op;
+          var raw = __spike_cmd(JSON.stringify(body));
+          if (!raw) return null;
+          try { return JSON.parse(raw); } catch (e) { return raw; }
+        }
+        var $persistentStore = {
+          read: function(key) { return __spike_call('store_read', {key: key}); },
+          write: function(data, key) { return !!__spike_call('store_write', {key: key, data: data}); }
+        };
+        var $notification = {
+          post: function(title, subtitle, body) { __spike_call('notify', {title: title, subtitle: subtitle, body: body}); }
+        };
+        var console = { log: function() {
+          __spike_call('log', {message: Array.prototype.map.call(arguments, function(item){
+            return typeof item === 'object' ? JSON.stringify(item) : String(item);
+          }).join(' ')});
+        }};
+        var $utils = {
+          geoip: function(ip) { return __spike_call('geoip', {ip: String(ip)}); },
+          ipasn: function(ip) { return __spike_call('ipasn', {ip: String(ip)}); },
+          ipaso: function(ip) { return __spike_call('ipaso', {ip: String(ip)}); },
+          ungzip: function() { return null; }
+        };
+        var $surge = {
+          setSelectGroupPolicy: function(group, policy) { return !!__spike_call('set_group', {group: String(group), policy: String(policy)}); },
+          selectGroupDetails: function() { return __spike_call('group_details', {}) || {groups:{}, decisions:{}}; },
+          retestGroup: function(group, cb) { return __spike_push({kind:'retest', group: String(group)}, cb); },
+          setOutboundMode: function(mode) { return !!__spike_call('set_mode', {mode: String(mode)}); },
+          setHTTPCaptureEnabled: function() { return false; },
+          setRewriteEnabled: function(enabled) { return !!__spike_call('set_rewrite', {enabled: !!enabled}); },
+          setEnhancedModeEnabled: function() { return false; },
+          setCellularModeEnabled: function() { return false; },
+          logbook: function(content) { __spike_call('logbook', {content: String(content)}); }
+        };
+        "#,
+    )
+    .catch(ctx)
+    .map_err(|error| anyhow::anyhow!("host prelude: {error}"))?;
+    let _ = geoip;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_host_cmd(
+    payload: &str,
+    store: &ScriptStore,
+    default_key: &str,
+    rewrite_enabled: &AtomicBool,
+    router: Option<&Arc<Router>>,
+    engine: Option<&Arc<PolicyEngine>>,
+    events: Option<&Arc<RuntimeEventLog>>,
+    geoip: Option<&Arc<GeoDb>>,
+    script_name: &str,
+) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(payload) else {
+        return "null".into();
+    };
+    match value.get("op").and_then(Value::as_str).unwrap_or("") {
+        "store_read" => {
+            let key = value
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or(default_key);
+            serde_json::to_string(&store.read(key)).unwrap_or_else(|_| "null".into())
+        }
+        "store_write" => {
+            let key = value
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or(default_key);
+            let data = value.get("data");
+            let ok = match data {
+                None | Some(Value::Null) => store.write(key, None).is_ok(),
+                Some(Value::String(text)) => store.write(key, Some(text)).unwrap_or(false),
+                Some(other) => store.write(key, Some(&other.to_string())).unwrap_or(false),
+            };
+            if ok { "true".into() } else { "false".into() }
+        }
+        "log" | "notify" | "logbook" => {
+            let message = value
+                .get("message")
+                .or_else(|| value.get("content"))
+                .or_else(|| value.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut text = message.to_string();
+            if text.len() > MAX_LOG_LINE {
+                text.truncate(MAX_LOG_LINE);
+            }
+            info!(script = %script_name, "{text}");
+            if let Some(events) = events {
+                events.publish(
+                    "script.log",
+                    serde_json::json!({ "script": script_name, "content": text }),
+                );
+            }
+            "null".into()
+        }
+        "geoip" => value
+            .get("ip")
+            .and_then(Value::as_str)
+            .and_then(|ip| ip.parse().ok())
+            .and_then(|ip| geoip.and_then(|db| db.country_code(ip)))
+            .map(|code| format!("\"{code}\""))
+            .unwrap_or_else(|| "null".into()),
+        "ipasn" => value
+            .get("ip")
+            .and_then(Value::as_str)
+            .and_then(|ip| ip.parse().ok())
+            .and_then(|ip| geoip.and_then(|db| db.asn(ip)))
+            .map(|asn| asn.to_string())
+            .unwrap_or_else(|| "null".into()),
+        "ipaso" => value
+            .get("ip")
+            .and_then(Value::as_str)
+            .and_then(|ip| ip.parse().ok())
+            .and_then(|ip| geoip.and_then(|db| db.aso(ip)))
+            .map(|name| serde_json::to_string(&name).unwrap_or_else(|_| "null".into()))
+            .unwrap_or_else(|| "null".into()),
+        "set_rewrite" => {
+            let enabled = value
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            rewrite_enabled.store(enabled, Ordering::Relaxed);
+            "true".into()
+        }
+        "set_mode" => {
+            let Some(router) = router else {
+                return "false".into();
+            };
+            match value.get("mode").and_then(Value::as_str).unwrap_or("") {
+                "direct" => {
+                    router.set_outbound_mode(OutboundMode::Direct, None);
+                    "true".into()
+                }
+                "rule" => {
+                    router.set_outbound_mode(OutboundMode::Rule, None);
+                    "true".into()
+                }
+                "global-proxy" => {
+                    let (_, current) = router.outbound_mode();
+                    if current.is_none() {
+                        return "false".into();
+                    }
+                    router.set_outbound_mode(OutboundMode::Global, current);
+                    "true".into()
+                }
+                _ => "false".into(),
+            }
+        }
+        "set_group" => {
+            let Some(engine) = engine else {
+                return "false".into();
+            };
+            let group = value.get("group").and_then(Value::as_str).unwrap_or("");
+            let policy = value.get("policy").and_then(Value::as_str).unwrap_or("");
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    if handle.block_on(engine.select_member(group, policy)).is_ok() {
+                        "true".into()
+                    } else {
+                        "false".into()
+                    }
+                }
+                Err(_) => "false".into(),
+            }
+        }
+        "group_details" => {
+            let Some(engine) = engine else {
+                return "{\"groups\":{},\"decisions\":{}}".into();
+            };
+            let handle = tokio::runtime::Handle::try_current().ok();
+            let mut groups = Map::new();
+            let mut decisions = Map::new();
+            for group in engine.table().groups.values() {
+                if !matches!(group.kind, crate::runtime::policy::GroupKind::Select) {
+                    continue;
+                }
+                groups.insert(
+                    group.name.clone(),
+                    Value::Array(
+                        group
+                            .members
+                            .iter()
+                            .map(|member| Value::String(member.clone()))
+                            .collect(),
+                    ),
+                );
+                let selected = handle.as_ref().and_then(|handle| {
+                    handle.block_on(async {
+                        engine
+                            .current_override(&group.name)
+                            .await
+                            .or_else(|| group.members.first().cloned())
+                    })
+                });
+                if let Some(selected) = selected {
+                    decisions.insert(group.name.clone(), Value::String(selected));
+                }
+            }
+            serde_json::to_string(&serde_json::json!({
+                "groups": groups,
+                "decisions": decisions
+            }))
+            .unwrap_or_else(|_| "{}".into())
+        }
+        _ => "null".into(),
+    }
+}
+
+#[allow(dead_code)]
+fn bind_utils(ctx: &Ctx<'_>, geoip: Option<Arc<GeoDb>>) -> Result<()> {
+    let geo_country = geoip.clone();
+    ctx.globals()
+        .set(
+            "__spike_geoip",
+            rquickjs::function::Func::from(move |ip: String| {
+                ip.parse()
+                    .ok()
+                    .and_then(|ip| geo_country.as_ref()?.country_code(ip))
+            }),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let geo_asn = geoip.clone();
+    ctx.globals()
+        .set(
+            "__spike_ipasn",
+            rquickjs::function::Func::from(move |ip: String| {
+                ip.parse()
+                    .ok()
+                    .and_then(|ip| geo_asn.as_ref()?.asn(ip))
+                    .map(|asn| asn.to_string())
+            }),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let geo_aso = geoip;
+    ctx.globals()
+        .set(
+            "__spike_ipaso",
+            rquickjs::function::Func::from(move |ip: String| {
+                ip.parse().ok().and_then(|ip| geo_aso.as_ref()?.aso(ip))
+            }),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    ctx.eval::<(), _>(
+        r#"
+        var $utils = {
+          geoip: function(ip) { return __spike_geoip(String(ip)); },
+          ipasn: function(ip) { return __spike_ipasn(String(ip)); },
+          ipaso: function(ip) { return __spike_ipaso(String(ip)); },
+          ungzip: function(bytes) { return null; }
+        };
+        "#,
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+#[allow(dead_code)]
+fn bind_surge(
+    ctx: &Ctx<'_>,
+    router: Option<Arc<Router>>,
+    engine: Option<Arc<PolicyEngine>>,
+    rewrite_enabled: Arc<AtomicBool>,
+    events: Option<Arc<RuntimeEventLog>>,
+    script_name: String,
+) -> Result<()> {
+    let router_select = router.clone();
+    let engine_select = engine.clone();
+    ctx.globals()
+        .set(
+            "__spike_set_group",
+            rquickjs::function::Func::from(move |group: String, policy: String| {
+                let Some(engine) = engine_select.clone() else {
+                    return false;
+                };
+                match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => handle
+                        .block_on(engine.select_member(&group, &policy))
+                        .is_ok(),
+                    Err(_) => false,
+                }
+            }),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let engine_details = engine.clone();
+    ctx.globals()
+        .set(
+            "__spike_group_details",
+            rquickjs::function::Func::from(move || {
+                let Some(engine) = engine_details.clone() else {
+                    return "{}".to_string();
+                };
+                let handle = tokio::runtime::Handle::try_current().ok();
+                let mut groups = Map::new();
+                let mut decisions = Map::new();
+                for group in engine.table().groups.values() {
+                    if !matches!(group.kind, crate::runtime::policy::GroupKind::Select) {
+                        continue;
+                    }
+                    groups.insert(
+                        group.name.clone(),
+                        Value::Array(
+                            group
+                                .members
+                                .iter()
+                                .map(|member| Value::String(member.clone()))
+                                .collect(),
+                        ),
+                    );
+                    let selected = handle.as_ref().and_then(|handle| {
+                        handle.block_on(async {
+                            engine
+                                .current_override(&group.name)
+                                .await
+                                .or_else(|| group.members.first().cloned())
+                        })
+                    });
+                    if let Some(selected) = selected {
+                        decisions.insert(group.name.clone(), Value::String(selected));
+                    }
+                }
+                serde_json::to_string(&serde_json::json!({
+                    "groups": groups,
+                    "decisions": decisions
+                }))
+                .unwrap_or_else(|_| "{}".into())
+            }),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let router_mode = router.clone();
+    ctx.globals()
+        .set(
+            "__spike_set_mode",
+            rquickjs::function::Func::from(move |mode: String| {
+                let Some(router) = router_mode.clone() else {
+                    return false;
+                };
+                match mode.as_str() {
+                    "direct" => {
+                        router.set_outbound_mode(OutboundMode::Direct, None);
+                        true
+                    }
+                    "rule" => {
+                        router.set_outbound_mode(OutboundMode::Rule, None);
+                        true
+                    }
+                    "global-proxy" => {
+                        let (_, current) = router.outbound_mode();
+                        if current.is_none() {
+                            return false;
+                        }
+                        router.set_outbound_mode(OutboundMode::Global, current);
+                        true
+                    }
+                    _ => false,
+                }
+            }),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    ctx.globals()
+        .set(
+            "__spike_set_rewrite",
+            rquickjs::function::Func::from(move |enabled: bool| {
+                rewrite_enabled.store(enabled, Ordering::Relaxed);
+                true
+            }),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let logbook_events = events;
+    let logbook_name = script_name;
+    ctx.globals()
+        .set(
+            "__spike_logbook",
+            rquickjs::function::Func::from(move |content: String| {
+                if let Some(events) = &logbook_events {
+                    events.publish(
+                        "script.logbook",
+                        serde_json::json!({ "script": logbook_name, "content": content }),
+                    );
+                }
+            }),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    ctx.eval::<(), _>(
+        r#"
+        var $surge = {
+          setSelectGroupPolicy: function(group, policy) { return __spike_set_group(String(group), String(policy)); },
+          selectGroupDetails: function() { return JSON.parse(__spike_group_details()); },
+          retestGroup: function(group, cb) { return __spike_push({kind:'retest', group: String(group)}, cb); },
+          setOutboundMode: function(mode) { return __spike_set_mode(String(mode)); },
+          setHTTPCaptureEnabled: function() { return false; },
+          setRewriteEnabled: function(enabled) { return __spike_set_rewrite(!!enabled); },
+          setEnhancedModeEnabled: function() { return false; },
+          setCellularModeEnabled: function() { return false; },
+          logbook: function(content) { __spike_logbook(String(content)); }
+        };
+        "#,
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let _ = router_select;
+    Ok(())
+}
+
+fn parse_http_job(job: &Value, default_timeout: Duration) -> Result<ScriptHttpRequest> {
+    let method = job
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .to_string();
+    let opts = job.get("opts").cloned().unwrap_or(Value::Null);
+    let (
+        url,
+        mut headers,
+        body,
+        timeout,
+        policy,
+        insecure,
+        auto_redirect,
+        binary_mode,
+        full_header_mode,
+    ) = match opts {
+        Value::String(url) => (
+            url,
+            Vec::new(),
+            None,
+            default_timeout,
+            None,
+            false,
+            true,
+            false,
+            false,
+        ),
+        Value::Object(map) => {
+            let url = map
+                .get("url")
+                .and_then(Value::as_str)
+                .context("$httpClient options require url")?
+                .to_string();
+            let headers = match map.get("headers") {
+                Some(Value::Object(headers)) => headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.clone(),
+                            value.as_str().unwrap_or(&value.to_string()).to_string(),
+                        )
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let body = map.get("body").map(|value| match value {
+                Value::String(text) => text.as_bytes().to_vec(),
+                Value::Object(_) | Value::Array(_) => serde_json::to_vec(value).unwrap_or_default(),
+                other => other.to_string().into_bytes(),
+            });
+            let timeout = map
+                .get("timeout")
+                .and_then(Value::as_f64)
+                .map(|seconds| Duration::from_secs_f64(seconds.max(0.1)))
+                .unwrap_or(default_timeout);
+            let policy = map
+                .get("policy")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            if map.get("policy-descriptor").is_some() {
+                bail!("$httpClient policy-descriptor is not implemented; use a named policy");
+            }
+            let insecure = map
+                .get("insecure")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let auto_redirect = map
+                .get("auto-redirect")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let binary_mode = map
+                .get("binary-mode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let full_header_mode = map
+                .get("full-header-mode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (
+                url,
+                headers,
+                body,
+                timeout,
+                policy,
+                insecure,
+                auto_redirect,
+                binary_mode,
+                full_header_mode,
+            )
+        }
+        _ => bail!("invalid $httpClient options"),
+    };
+    if let Some(Value::Object(map)) = job.get("opts")
+        && map.get("body").is_some_and(Value::is_object)
+        && !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(("Content-Type".into(), "application/json".into()));
+    }
+    Ok(ScriptHttpRequest {
+        method,
+        url,
+        headers,
+        body,
+        timeout,
+        policy,
+        insecure,
+        auto_redirect,
+        binary_mode,
+        full_header_mode,
+    })
+}
+
+fn network_object() -> Value {
+    let snapshot = network::current();
+    let router = snapshot
+        .routers
+        .first()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    serde_json::json!({
+        "wifi": {
+            "ssid": snapshot.ssid,
+            "bssid": snapshot.bssid,
+        },
+        "v4": {
+            "primaryAddress": null,
+            "primaryInterface": null,
+            "primaryRouter": router,
+        },
+        "v6": {
+            "primaryAddress": null,
+            "primaryInterface": null,
+        },
+        "dns": [],
+    })
+}
+
+fn rule_request(meta: &RequestMeta) -> Value {
+    serde_json::json!({
+        "hostname": meta.host,
+        "destPort": meta.port,
+        "sourcePort": meta.src_port,
+        "protocol": meta.protocol,
+        "processPath": meta.process_path,
+        "userAgent": meta.user_agent,
+        "url": meta.url,
+        "sourceIP": meta.src_ip.map(|ip| ip.to_string()),
+        "listenPort": meta.in_port,
+        "dnsResult": {
+            "v4Addresses": meta.ip.filter(std::net::IpAddr::is_ipv4).map(|ip| vec![ip.to_string()]).unwrap_or_default(),
+            "v6Addresses": meta.ip.filter(std::net::IpAddr::is_ipv6).map(|ip| vec![ip.to_string()]).unwrap_or_default(),
+        }
+    })
+}
+
+fn spike_eval(spec: &str, meta: &RequestMeta) -> bool {
+    for part in spec.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "host" if host_glob(value.trim(), &meta.host) => {
+                return true;
+            }
+            "port" if value.trim().parse::<u16>().ok() == Some(meta.port) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn host_glob(pattern: &str, text: &str) -> bool {
+    let pattern = pattern.to_ascii_lowercase();
+    let text = text.to_ascii_lowercase();
+    let mut chars = pattern.chars().peekable();
+    let mut rest = text.as_str();
+    while let Some(item) = chars.next() {
+        match item {
+            '*' => {
+                if chars.peek().is_none() {
+                    return true;
+                }
+                let next: String = chars.by_ref().take_while(|ch| *ch != '*').collect();
+                if next.is_empty() {
+                    continue;
+                }
+                if let Some(index) = rest.find(&next) {
+                    rest = &rest[index + next.len()..];
+                } else {
+                    return false;
+                }
+            }
+            '?' => {
+                let mut chars = rest.chars();
+                if chars.next().is_none() {
+                    return false;
+                }
+                rest = chars.as_str();
+            }
+            other => {
+                if let Some(stripped) = rest.strip_prefix(other) {
+                    rest = stripped;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    rest.is_empty()
+}
+
+static SESSION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_request_id() -> String {
+    format!("s{:x}", SESSION.fetch_add(1, Ordering::Relaxed))
+}

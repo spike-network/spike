@@ -94,6 +94,7 @@ pub struct RuntimeSnapshot {
     pub(crate) provider_refresh: ProviderRefreshPlan,
     pub(crate) testing: crate::profile::TestingConfig,
     pub(crate) http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
+    pub(crate) scripts: Arc<crate::runtime::script::ScriptRuntime>,
 }
 
 #[derive(Debug)]
@@ -377,6 +378,12 @@ impl ControlPlane {
                 "dns_cache_entries_removed": dns_cache_entries_removed,
             }),
         );
+        let scripts = Arc::clone(&snap.scripts);
+        tokio::spawn(async move {
+            scripts
+                .fire_event("network-changed", serde_json::json!({}))
+                .await;
+        });
         info!(
             source,
             events_total, dns_cache_entries_removed, "network change invalidated runtime state"
@@ -1237,6 +1244,7 @@ impl ControlPlane {
                 apply_group_selections(&snap.engine, &self.selection_store, Vec::new()).await;
             snap.engine
                 .attach_connection_log(Arc::clone(&self.conn_log));
+            bind_script_runtime(&snap, &self.events);
             (self.state.swap(snap), selection_warnings)
         };
         // Abort previous hijack listeners so :53 can re-bind.
@@ -2278,6 +2286,19 @@ pub(crate) async fn run_group_runtime_scheduler(plane: Arc<ControlPlane>) {
     }
 }
 
+fn bind_script_runtime(
+    snap: &RuntimeSnapshot,
+    events: &Arc<crate::runtime::control::events::RuntimeEventLog>,
+) {
+    snap.scripts.attach(
+        Arc::clone(&snap.router),
+        Arc::clone(&snap.engine),
+        Arc::clone(&snap.dns),
+        Arc::clone(&snap.geoip),
+        Arc::clone(events),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_snapshot(
     profile_path: &Path,
@@ -2496,7 +2517,7 @@ async fn load_snapshot_at_revision(
     let (router, ruleset_texts, rulesets_loaded) = Router::from_profile_async_with_resources(
         &profile,
         base_dir.clone(),
-        remote_opts,
+        remote_opts.clone(),
         RULESET_REFRESH_INTERVAL,
         &fetch_policy,
     )
@@ -2591,6 +2612,24 @@ async fn load_snapshot_at_revision(
         &profile,
         profile_path.parent().unwrap_or_else(|| Path::new(".")),
     )?;
+    let scripts = crate::runtime::script::ScriptRuntime::load(
+        &profile,
+        profile_path.parent().unwrap_or_else(|| Path::new(".")),
+        crate::runtime::script::ScriptStore::open(&directories.state_dir)?,
+        &remote_opts,
+        &fetch_policy,
+        revision,
+    )
+    .await
+    .context("load [Script]")?;
+    router.attach_scripts(Arc::clone(&scripts));
+    scripts.attach(
+        Arc::clone(&router),
+        Arc::clone(&engine),
+        Arc::clone(&dns),
+        Arc::clone(&geoip),
+        crate::runtime::control::events::RuntimeEventLog::new(256),
+    );
 
     let loaded_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2634,6 +2673,7 @@ async fn load_snapshot_at_revision(
         provider_refresh,
         testing,
         http_inspect,
+        scripts,
     }))
 }
 
@@ -2925,6 +2965,8 @@ fn control_router(state: ControlApiState) -> AxumRouter {
         )
         .route("/rules/match", get(control_rule_match))
         .route("/rules/explain", post(control_route_explain))
+        .route("/scripts", get(control_scripts))
+        .route("/scripts/evaluate", post(control_script_evaluate))
         // Embedded spike-web SPA assets (`http-api-web-dashboard` only).
         .route("/assets/{path}", get(control_ui_asset))
         .fallback(control_not_found)
@@ -3140,6 +3182,67 @@ async fn control_device_clear(
 ) -> Response {
     match state.plane.clear_device(&mac).await {
         Ok(devices) => control_json(StatusCode::OK, devices),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_scripts(State(state): State<ControlApiState>) -> Response {
+    let snap = state.plane.current();
+    let scripts: Vec<_> = snap
+        .scripts
+        .definitions()
+        .iter()
+        .map(|script| {
+            serde_json::json!({
+                "name": script.name,
+                "type": script.kind.as_str(),
+                "timeout_ms": script.timeout.as_millis(),
+                "cronexp": script.cronexp,
+                "event_name": script.event_name,
+            })
+        })
+        .collect();
+    control_json(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "revision": snap.revision,
+            "scripts": scripts,
+        }),
+    )
+}
+
+async fn control_script_evaluate(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid script evaluate JSON"),
+    };
+    let Some(name) = request.get("name").and_then(|value| value.as_str()) else {
+        return control_error(StatusCode::BAD_REQUEST, "script name is required");
+    };
+    let trigger = request
+        .get("trigger")
+        .and_then(|value| value.as_str())
+        .unwrap_or("http-api");
+    match state
+        .plane
+        .current()
+        .scripts
+        .run_named(
+            name,
+            Some(trigger),
+            crate::runtime::script::ScriptInput::default(),
+        )
+        .await
+    {
+        Ok(output) => control_json(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "name": name,
+                "result": output.value,
+            }),
+        ),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
 }

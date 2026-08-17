@@ -26,6 +26,7 @@ mod process;
 mod provider;
 mod reject;
 mod router;
+mod script;
 mod state;
 mod stats;
 mod stream;

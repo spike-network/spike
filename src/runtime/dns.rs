@@ -568,6 +568,7 @@ enum HostMappingAction {
     Addresses(Vec<IpAddr>),
     Alias(String),
     Resolvers(Vec<HostResolverEndpoint>),
+    Script(String),
     Invalid,
 }
 
@@ -618,6 +619,24 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
             }
             let body = body.trim();
             let bl = body.to_ascii_lowercase();
+            if let Some(rest) = bl.strip_prefix("script:") {
+                let name = body
+                    .split_once(':')
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or(rest);
+                if name.is_empty() {
+                    parsed
+                        .mappings
+                        .push(HostMapping::new(host, HostMappingAction::Invalid, false));
+                } else {
+                    parsed.mappings.push(HostMapping::new(
+                        host,
+                        HostMappingAction::Script(name.to_string()),
+                        false,
+                    ));
+                }
+                continue;
+            }
             if let Some(rest) = bl.strip_prefix("server:") {
                 let rest_orig = body.split_once(':').map(|(_, r)| r.trim()).unwrap_or(rest);
                 if let Some(resolvers) = parse_host_resolvers(rest_orig) {
@@ -679,6 +698,18 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
 fn parse_host_action(body: &str) -> HostMappingAction {
     let body = body.trim();
     let lower = body.to_ascii_lowercase();
+    if let Some(name) = lower.strip_prefix("script:") {
+        let name = body
+            .split_once(':')
+            .map(|(_, rest)| rest.trim())
+            .unwrap_or(name)
+            .to_string();
+        return if name.is_empty() {
+            HostMappingAction::Invalid
+        } else {
+            HostMappingAction::Script(name)
+        };
+    }
     if lower.starts_with("server:") {
         let endpoints = body
             .split_once(':')
@@ -1192,6 +1223,10 @@ enum HostLookup<'a> {
         name: String,
         resolvers: &'a [HostResolverEndpoint],
     },
+    Script {
+        name: String,
+        script: String,
+    },
     Invalid,
 }
 
@@ -1445,6 +1480,7 @@ impl DnsResolver {
                 HostMappingAction::Addresses(addresses) => addresses,
                 HostMappingAction::Alias(_)
                 | HostMappingAction::Resolvers(_)
+                | HostMappingAction::Script(_)
                 | HostMappingAction::Invalid => return None,
             }
         };
@@ -1488,6 +1524,12 @@ impl DnsResolver {
                     };
                 }
                 HostMappingAction::Alias(alias) => current.clone_from(alias),
+                HostMappingAction::Script(script) => {
+                    return HostLookup::Script {
+                        name: current,
+                        script: script.clone(),
+                    };
+                }
                 HostMappingAction::Invalid => return HostLookup::Invalid,
             }
         }
@@ -1528,7 +1570,7 @@ impl DnsResolver {
                     }
                 }
             }
-            HostLookup::None { .. } | HostLookup::Addresses { .. } => {}
+            HostLookup::None { .. } | HostLookup::Addresses { .. } | HostLookup::Script { .. } => {}
         }
 
         if !explicit_resolver && uses_system_hostname_resolver(host) {
@@ -2037,7 +2079,8 @@ impl DnsResolver {
         let host = match &host_lookup {
             HostLookup::None { name }
             | HostLookup::Addresses { name, .. }
-            | HostLookup::Resolvers { name, .. } => name.clone(),
+            | HostLookup::Resolvers { name, .. }
+            | HostLookup::Script { name, .. } => name.clone(),
             HostLookup::Invalid => {
                 let mut steps = Vec::new();
                 record_dns_step(
@@ -2236,6 +2279,49 @@ impl DnsResolver {
         let normalized_host = normalize_name(host);
         let absolute_simple = is_absolute_simple_name(host);
         let lookup = self.host_lookup(host);
+        if let HostLookup::Script { name, script } = &lookup
+            && let Some(runtime) = self
+                .outbound
+                .as_ref()
+                .and_then(|outbound| outbound.router.current_script_runtime())
+        {
+            match runtime.run_dns(script, name).await {
+                Ok(Some(result)) => {
+                    if let Some(addresses) = result.addresses {
+                        return Arc::new(UpstreamOutcome {
+                            ips: addresses,
+                            ttl: result.ttl,
+                            source: "script",
+                            steps: Vec::new(),
+                        });
+                    }
+                    if let Some(servers) = result.servers {
+                        let endpoints = servers
+                            .into_iter()
+                            .filter_map(|server| {
+                                parse_host_resolvers(&server)
+                                    .and_then(|items| items.into_iter().next())
+                            })
+                            .collect::<Vec<_>>();
+                        if !endpoints.is_empty() {
+                            let (found, _) = self.query_host_resolvers(&endpoints, name).await;
+                            if let Some(found) = found {
+                                return Arc::new(UpstreamOutcome {
+                                    ips: found.ips,
+                                    ttl: found.ttl.or(result.ttl),
+                                    source: "script-server",
+                                    steps: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(script = %script, error = %error, "DNS script failed");
+                }
+            }
+        }
         let mut ips = match lookup {
             HostLookup::Addresses { addresses, .. } => addresses.to_vec(),
             _ => Vec::new(),
@@ -2243,7 +2329,8 @@ impl DnsResolver {
         let lookup_name = match &lookup {
             HostLookup::None { name }
             | HostLookup::Addresses { name, .. }
-            | HostLookup::Resolvers { name, .. } => name.as_str(),
+            | HostLookup::Resolvers { name, .. }
+            | HostLookup::Script { name, .. } => name.as_str(),
             HostLookup::Invalid => {
                 return Arc::new(UpstreamOutcome {
                     ips: Vec::new(),
@@ -2379,9 +2466,10 @@ impl DnsResolver {
         let mapped_resolvers = if apply_host_mapping {
             match self.host_lookup(host) {
                 HostLookup::Resolvers { resolvers, .. } => Some(resolvers),
-                HostLookup::None { .. } | HostLookup::Addresses { .. } | HostLookup::Invalid => {
-                    None
-                }
+                HostLookup::None { .. }
+                | HostLookup::Addresses { .. }
+                | HostLookup::Script { .. }
+                | HostLookup::Invalid => None,
             }
         } else {
             None

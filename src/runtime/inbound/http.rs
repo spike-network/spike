@@ -199,6 +199,24 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             write_empty_response(&mut client, 400, "Bad Request").await?;
             return Ok(());
         }
+        if !method.eq_ignore_ascii_case("CONNECT") {
+            match apply_request_script(&ctx, &method, &mut target, &mut headers, None).await {
+                Ok(Some(mapped)) => {
+                    client.write_all(&mock_http_bytes(&mapped)).await?;
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+                        client.write_all(&response.bytes()).await?;
+                        return Ok(());
+                    }
+                    warn!(%peer, error = %error, "HTTP script failed");
+                    write_empty_response(&mut client, 400, "Bad Request").await?;
+                    return Ok(());
+                }
+            }
+        }
         if method.eq_ignore_ascii_case("CONNECT") {
             if !matches!(
                 headers.body,
@@ -881,6 +899,9 @@ where
             take_rewritten_response_body(ctx, request_url.unwrap_or(""), remote, &mut response)
                 .await?
         {
+            let rewritten =
+                apply_response_script(ctx, request_url.unwrap_or(""), &mut response, rewritten)
+                    .await?;
             let self_delimited = true;
             let keep_alive =
                 request_allows_persistence(request_version, request_headers) && self_delimited;
@@ -1887,6 +1908,27 @@ impl std::fmt::Display for EarlyHttpResponse {
 
 impl std::error::Error for EarlyHttpResponse {}
 
+fn mock_http_bytes(mapped: &crate::runtime::script::MockHttpResponse) -> Vec<u8> {
+    let mut response = format!("HTTP/1.1 {} \r\n", mapped.status);
+    let mut has_length = false;
+    for (name, value) in &mapped.headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            has_length = true;
+        }
+        response.push_str(name);
+        response.push_str(": ");
+        response.push_str(value);
+        response.push_str("\r\n");
+    }
+    if !has_length {
+        response.push_str(&format!("Content-Length: {}\r\n", mapped.body.len()));
+    }
+    response.push_str("Connection: close\r\n\r\n");
+    let mut bytes = response.into_bytes();
+    bytes.extend_from_slice(&mapped.body);
+    bytes
+}
+
 fn has_non_identity_content_encoding(fields: &[HeaderField]) -> bool {
     fields.iter().any(|field| {
         field.name.eq_ignore_ascii_case("content-encoding")
@@ -2036,6 +2078,13 @@ where
 }
 
 impl ParsedResponseHead {
+    fn pairs(&self) -> Vec<(String, String)> {
+        self.fields
+            .iter()
+            .map(|field| (field.name.clone(), field.value.clone()))
+            .collect()
+    }
+
     fn set_content_length(&mut self, length: u64) {
         self.body = ResponseBodyKind::ContentLength(length);
         self.fields.retain(|field| {
@@ -2049,11 +2098,99 @@ impl ParsedResponseHead {
     }
 }
 
+async fn apply_request_script(
+    ctx: &InboundCtx,
+    method: &str,
+    target: &mut String,
+    headers: &mut ParsedRequestHeaders,
+    body: Option<&[u8]>,
+) -> Result<Option<crate::runtime::script::MockHttpResponse>> {
+    let Some(runtime) = ctx.router.current_script_runtime() else {
+        return Ok(None);
+    };
+    let pairs = headers.pairs();
+    let Some(result) = runtime
+        .run_http_request(target, method, &pairs, body)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if result.abort {
+        return Err(EarlyHttpResponse::reject().into());
+    }
+    if let Some(response) = result.response {
+        return Ok(Some(response));
+    }
+    if result.url != *target {
+        let (host, port, _) = parse_absolute_url(&result.url, headers.upgrade_requested)?;
+        let implicit = if result.url.starts_with("https://") {
+            443
+        } else {
+            80
+        };
+        headers.set_or_replace_host(&host, port, implicit);
+        *target = result.url;
+    }
+    if !result.headers.is_empty() {
+        headers.set_pairs(result.headers);
+    }
+    if let Some(body) = result.body {
+        headers.set_content_length(body.len() as u64);
+        let _ = body;
+    }
+    Ok(None)
+}
+
+async fn apply_response_script(
+    ctx: Option<&InboundCtx>,
+    url: &str,
+    response: &mut ParsedResponseHead,
+    body: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let Some(ctx) = ctx else {
+        return Ok(body);
+    };
+    let Some(runtime) = ctx.router.current_script_runtime() else {
+        return Ok(body);
+    };
+    let Some(result) = runtime
+        .run_http_response(url, response.status, &response.pairs(), Some(&body))
+        .await?
+    else {
+        return Ok(body);
+    };
+    if result.abort {
+        bail!("http-response script aborted the connection");
+    }
+    if let Some(status) = result.status {
+        response.status = status;
+        response.status_line = format!("HTTP/1.1 {status}");
+    }
+    if let Some(headers) = result.headers {
+        response.fields = headers
+            .into_iter()
+            .map(|(name, value)| HeaderField { name, value })
+            .collect();
+    }
+    if let Some(body) = result.body {
+        response.set_content_length(body.len() as u64);
+        return Ok(body);
+    }
+    Ok(body)
+}
+
 fn apply_plaintext_rewrites(
     ctx: &InboundCtx,
     target: &mut String,
     headers: &mut ParsedRequestHeaders,
 ) -> Result<()> {
+    if ctx
+        .router
+        .current_script_runtime()
+        .is_some_and(|runtime| !runtime.rewrite_enabled())
+    {
+        return Ok(());
+    }
     if !ctx.http_inspect.enabled() {
         return Ok(());
     }
@@ -2240,6 +2377,32 @@ async fn handle_h2_stream(
         }
         return Err(error);
     }
+    match apply_request_script(ctx, &method, &mut request_url, &mut headers, None).await {
+        Ok(Some(mapped)) => {
+            send_h2_response(
+                &mut respond,
+                mapped.status,
+                &mapped
+                    .headers
+                    .iter()
+                    .map(|(name, value)| HeaderField {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                    .collect::<Vec<_>>(),
+                mapped.body,
+            )?;
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(error) => {
+            if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+                send_h2_early(&mut respond, response)?;
+                return Ok(());
+            }
+            return Err(error);
+        }
+    }
     if let Some(mapped) = ctx.http_inspect.map_local.resolve(&request_url)? {
         let _ = drain_h2_body(&mut recv_body).await;
         send_h2_mapped(&mut respond, &mapped)?;
@@ -2313,6 +2476,8 @@ async fn handle_h2_stream(
     ctx.http_inspect
         .body
         .apply(BodyDirection::Response, &request_url, &mut response_body);
+    response_body =
+        apply_response_script(Some(ctx), &request_url, &mut response, response_body).await?;
     send_h2_response(
         &mut respond,
         response.status,
@@ -2652,6 +2817,20 @@ where
                 return Ok(());
             }
             return Err(error);
+        }
+        match apply_request_script(ctx, &method, &mut request_url, &mut headers, None).await {
+            Ok(Some(mapped)) => {
+                client.write_all(&mock_http_bytes(&mapped)).await?;
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+                    client.write_all(&response.bytes()).await?;
+                    return Ok(());
+                }
+                return Err(error);
+            }
         }
         if write_map_local_response(ctx, &mut client, &headers, &request_url).await? {
             return Ok(());

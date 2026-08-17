@@ -1,0 +1,323 @@
+//! `$httpClient` requests routed through the active policy engine.
+
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request};
+use hyper_util::rt::TokioIo;
+use serde_json::{Map, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::runtime::dns::DnsResolver;
+use crate::runtime::geoip::GeoDb;
+use crate::runtime::group::PolicyEngine;
+use crate::runtime::inbound::resolve_policy_meta;
+use crate::runtime::router::{RequestMeta, Router};
+
+const MAX_BODY: usize = 32 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptHttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub timeout: Duration,
+    pub policy: Option<String>,
+    pub insecure: bool,
+    pub auto_redirect: bool,
+    pub binary_mode: bool,
+    pub full_header_mode: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptHttpResponse {
+    pub error: Option<String>,
+    pub status: u16,
+    pub headers: Value,
+    pub data: Value,
+}
+
+pub(crate) async fn execute(
+    request: ScriptHttpRequest,
+    router: Option<&Arc<Router>>,
+    engine: Option<&Arc<PolicyEngine>>,
+    dns: Option<&Arc<DnsResolver>>,
+    geoip: Option<&Arc<GeoDb>>,
+) -> ScriptHttpResponse {
+    match execute_inner(request, router, engine, dns, geoip).await {
+        Ok(response) => response,
+        Err(error) => ScriptHttpResponse {
+            error: Some(format!("{error:#}")),
+            status: 0,
+            headers: Value::Null,
+            data: Value::Null,
+        },
+    }
+}
+
+async fn execute_inner(
+    request: ScriptHttpRequest,
+    router: Option<&Arc<Router>>,
+    engine: Option<&Arc<PolicyEngine>>,
+    dns: Option<&Arc<DnsResolver>>,
+    geoip: Option<&Arc<GeoDb>>,
+) -> Result<ScriptHttpResponse> {
+    let mut url = reqwest::Url::parse(&request.url).context("invalid $httpClient URL")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("$httpClient URL must be http or https");
+    }
+    let mut hops = 0;
+    loop {
+        let response = exchange(&request, &url, router, engine, dns, geoip).await?;
+        if request.auto_redirect
+            && hops < MAX_REDIRECTS
+            && matches!(response.status, 301 | 302 | 303 | 307 | 308)
+        {
+            let Some(location) = header_value(&response.headers, "location") else {
+                return Ok(response);
+            };
+            let next = url
+                .join(&location)
+                .context("invalid $httpClient redirect Location")?;
+            if url.scheme() == "https" && next.scheme() == "http" {
+                bail!("$httpClient redirect cannot downgrade from HTTPS");
+            }
+            url = next;
+            hops += 1;
+            continue;
+        }
+        return Ok(response);
+    }
+}
+
+async fn exchange(
+    request: &ScriptHttpRequest,
+    url: &reqwest::Url,
+    router: Option<&Arc<Router>>,
+    engine: Option<&Arc<PolicyEngine>>,
+    dns: Option<&Arc<DnsResolver>>,
+    geoip: Option<&Arc<GeoDb>>,
+) -> Result<ScriptHttpResponse> {
+    let host = url
+        .host_str()
+        .context("$httpClient URL has no host")?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .context("$httpClient URL has no port")?;
+    let https = url.scheme() == "https";
+    let policy = resolve_policy(
+        request.policy.as_deref(),
+        &host,
+        port,
+        https,
+        url.as_str(),
+        router,
+        dns,
+        geoip,
+    )
+    .await?;
+    let Some(engine) = engine else {
+        bail!("$httpClient is unavailable before the policy engine is ready");
+    };
+    if crate::runtime::general::GeneralSettings::is_reject_policy(&policy) {
+        bail!("$httpClient blocked by policy `{policy}`");
+    }
+    let stream = engine
+        .dial_with_resolution(
+            &policy,
+            &host,
+            port,
+            crate::runtime::outbound::ResolvedAddresses::Unresolved,
+            dns.cloned(),
+            None,
+        )
+        .await
+        .with_context(|| format!("dial $httpClient via `{policy}`"))?;
+    let stream = if https {
+        crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+            stream,
+            &host,
+            Some(&host),
+            request.insecure,
+            None,
+            &["http/1.1".into()],
+            None,
+        )
+        .await?
+    } else {
+        stream
+    };
+    let path = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+    let host_header = if (https && port == 443) || (!https && port == 80) {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let method = request
+        .method
+        .parse::<Method>()
+        .with_context(|| format!("invalid HTTP method `{}`", request.method))?;
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(if path.is_empty() { "/" } else { path.as_str() })
+        .header(hyper::header::HOST, host_header)
+        .header(hyper::header::CONNECTION, "close");
+    if !request
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+    {
+        builder = builder.header(
+            hyper::header::USER_AGENT,
+            format!("spike/{}", env!("CARGO_PKG_VERSION")),
+        );
+    }
+    for (name, value) in &request.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    let body = request.body.clone().unwrap_or_default();
+    if body.len() > MAX_BODY {
+        bail!("$httpClient request body exceeds {MAX_BODY} bytes");
+    }
+    if !body.is_empty()
+        && !request
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+    {
+        builder = builder.header(hyper::header::CONTENT_LENGTH, body.len() as u64);
+    }
+    let request_msg = builder
+        .body(Full::new(Bytes::from(body)))
+        .context("build $httpClient request")?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .context("$httpClient HTTP handshake")?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let response = tokio::time::timeout(request.timeout, sender.send_request(request_msg))
+        .await
+        .context("$httpClient timed out")?
+        .context("$httpClient response")?;
+    let status = response.status().as_u16();
+    let header_map = response.headers().clone();
+    let mut body = Vec::new();
+    let mut incoming = response.into_body();
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.context("$httpClient body")?;
+        if let Some(data) = frame.data_ref() {
+            if body.len().saturating_add(data.len()) > MAX_BODY {
+                bail!("$httpClient response exceeds {MAX_BODY} bytes");
+            }
+            body.extend_from_slice(data);
+        }
+    }
+    Ok(ScriptHttpResponse {
+        error: None,
+        status,
+        headers: encode_headers(&header_map, request.full_header_mode),
+        data: encode_body(&body, request.binary_mode),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_policy(
+    explicit: Option<&str>,
+    host: &str,
+    port: u16,
+    https: bool,
+    url: &str,
+    router: Option<&Arc<Router>>,
+    dns: Option<&Arc<DnsResolver>>,
+    geoip: Option<&Arc<GeoDb>>,
+) -> Result<String> {
+    if let Some(policy) = explicit {
+        if policy.trim().is_empty() {
+            bail!("$httpClient policy is empty");
+        }
+        return Ok(policy.to_string());
+    }
+    let Some(router) = router else {
+        return Ok("DIRECT".into());
+    };
+    let Some(dns) = dns else {
+        return Ok("DIRECT".into());
+    };
+    let Some(geoip) = geoip else {
+        return Ok("DIRECT".into());
+    };
+    let meta = RequestMeta {
+        host: host.to_string(),
+        port,
+        protocol: Some(if https { "HTTPS".into() } else { "HTTP".into() }),
+        url: Some(url.to_string()),
+        ..Default::default()
+    };
+    Ok(
+        resolve_policy_meta(&Default::default(), router, dns, geoip, meta)
+            .await
+            .policy,
+    )
+}
+
+fn encode_headers(headers: &hyper::HeaderMap, full: bool) -> Value {
+    if full {
+        Value::Array(
+            headers
+                .iter()
+                .map(|(name, value)| {
+                    Value::Object(Map::from_iter([
+                        ("field".into(), Value::String(name.as_str().to_string())),
+                        (
+                            "value".into(),
+                            Value::String(String::from_utf8_lossy(value.as_bytes()).into_owned()),
+                        ),
+                    ]))
+                })
+                .collect(),
+        )
+    } else {
+        let mut object = Map::new();
+        for (name, value) in headers {
+            object.insert(
+                name.as_str().to_string(),
+                Value::String(String::from_utf8_lossy(value.as_bytes()).into_owned()),
+            );
+        }
+        Value::Object(object)
+    }
+}
+
+fn encode_body(body: &[u8], binary: bool) -> Value {
+    if binary {
+        Value::Array(body.iter().copied().map(Value::from).collect())
+    } else {
+        Value::String(String::from_utf8_lossy(body).into_owned())
+    }
+}
+
+fn header_value(headers: &Value, name: &str) -> Option<String> {
+    match headers {
+        Value::Object(map) => map.iter().find_map(|(key, value)| {
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.as_str().map(ToOwned::to_owned))
+                .flatten()
+        }),
+        Value::Array(items) => items.iter().find_map(|item| {
+            let field = item.get("field")?.as_str()?;
+            field
+                .eq_ignore_ascii_case(name)
+                .then(|| item.get("value")?.as_str().map(ToOwned::to_owned))
+                .flatten()
+        }),
+        _ => None,
+    }
+}

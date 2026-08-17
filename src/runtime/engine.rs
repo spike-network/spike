@@ -500,6 +500,16 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         TransparentControl::new(linux_routes, linux_tproxy, gateway_config, reload_config),
         Arc::clone(&readiness),
     ));
+    {
+        let snap = plane.current();
+        snap.scripts.attach(
+            Arc::clone(&snap.router),
+            Arc::clone(&snap.engine),
+            Arc::clone(&snap.dns),
+            Arc::clone(&snap.geoip),
+            Arc::clone(&events),
+        );
+    }
     events.publish(
         "runtime.started",
         serde_json::json!({
@@ -515,6 +525,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let group_runtime_task = {
         let plane_groups = Arc::clone(&plane);
         tokio::spawn(control::run_group_runtime_scheduler(plane_groups))
+    };
+    let script_task = {
+        let plane_scripts = Arc::clone(&plane);
+        tokio::spawn(crate::runtime::script::run_script_scheduler(plane_scripts))
     };
     let network_change_task = {
         let plane_network = Arc::clone(&plane);
@@ -946,6 +960,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     while control_tasks.join_next().await.is_some() {}
     provider_refresh_task.abort();
     group_runtime_task.abort();
+    script_task.abort();
     network_change_task.abort();
     traffic_rate_task.abort();
     signal_reload_task.abort();

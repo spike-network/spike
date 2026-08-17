@@ -36,6 +36,8 @@ pub struct Router {
     address_dependent_rules: Vec<usize>,
     /// Named scripts from `[Script]` (name → body) for SCRIPT rules.
     scripts: HashMap<String, String>,
+    /// Optional JavaScript runtime used by SCRIPT rules.
+    script_runtime: Arc<std::sync::RwLock<Option<Arc<crate::runtime::script::ScriptRuntime>>>>,
     /// Plain (non-extended) DOMAIN rules by host → lowest rule index.
     domain_exact: HashMap<String, usize>,
     /// Plain (non-extended) DOMAIN-SUFFIX rules in a reversed-label trie.
@@ -1203,7 +1205,17 @@ fn cellular_carrier_match(expected: &str, meta: &RequestMeta) -> bool {
         && network.mccmnc.as_deref() == Some(expected)
 }
 
-fn script_match(scripts: &HashMap<String, String>, name: &str, meta: &RequestMeta) -> bool {
+fn script_match(
+    runtime: Option<&crate::runtime::script::ScriptRuntime>,
+    scripts: &HashMap<String, String>,
+    name: &str,
+    meta: &RequestMeta,
+) -> bool {
+    if let Some(runtime) = runtime
+        && let Some(matched) = runtime.evaluate_rule_blocking(name, meta)
+    {
+        return matched;
+    }
     let Some(body) = scripts.get(name).or_else(|| {
         scripts
             .iter()
@@ -1248,6 +1260,7 @@ struct MatchCtx<'a> {
     meta: &'a RequestMeta,
     geoip: Option<&'a GeoDb>,
     scripts: &'a HashMap<String, String>,
+    script_runtime: Option<Arc<crate::runtime::script::ScriptRuntime>>,
     ip: Option<IpAddr>,
     /// Normalized (lowercased, bracket-stripped) `meta.host`, computed once.
     host: &'a str,
@@ -1262,6 +1275,7 @@ impl<'a> MatchCtx<'a> {
         meta: &'a RequestMeta,
         geoip: Option<&'a GeoDb>,
         scripts: &'a HashMap<String, String>,
+        script_runtime: Option<Arc<crate::runtime::script::ScriptRuntime>>,
         ip: Option<IpAddr>,
         host: &'a str,
     ) -> Self {
@@ -1269,6 +1283,7 @@ impl<'a> MatchCtx<'a> {
             meta,
             geoip,
             scripts,
+            script_runtime,
             ip,
             host,
             geo_country: std::cell::RefCell::new(None),
@@ -1281,6 +1296,7 @@ impl<'a> MatchCtx<'a> {
             meta: self.meta,
             geoip: self.geoip,
             scripts: self.scripts,
+            script_runtime: self.script_runtime.clone(),
             ip: Some(ip),
             host: self.host,
             // Different address: cached lookups no longer apply.
@@ -1410,7 +1426,12 @@ impl<'a> MatchCtx<'a> {
                 if *requires_resolve && self.effective_ip().is_none() && !self.meta.dns_failed {
                     MatchState::NeedsResolve
                 } else {
-                    MatchState::from_bool(script_match(self.scripts, name, self.meta))
+                    MatchState::from_bool(script_match(
+                        self.script_runtime.as_deref(),
+                        self.scripts,
+                        name,
+                        self.meta,
+                    ))
                 }
             }
             MatchCond::And { children } => self.and_state(children),
@@ -1486,7 +1507,12 @@ impl<'a> MatchCtx<'a> {
                 if *requires_resolve && self.effective_ip().is_none() && !self.meta.dns_failed {
                     MatchState::NeedsResolve
                 } else {
-                    MatchState::from_bool(script_match(self.scripts, name, self.meta))
+                    MatchState::from_bool(script_match(
+                        self.script_runtime.as_deref(),
+                        self.scripts,
+                        name,
+                        self.meta,
+                    ))
                 }
             }
             MatchRule::And { children, .. } => self.and_state(children),
@@ -1577,7 +1603,12 @@ impl<'a> MatchCtx<'a> {
                 cellular_carrier_match(carrier, self.meta)
             }
             MatchRule::Subnet { expr, .. } => subnet_match(expr, self.meta),
-            MatchRule::Script { name, .. } => script_match(self.scripts, name, self.meta),
+            MatchRule::Script { name, .. } => script_match(
+                self.script_runtime.as_deref(),
+                self.scripts,
+                name,
+                self.meta,
+            ),
             MatchRule::And { .. } | MatchRule::Or { .. } | MatchRule::Not { .. } => {
                 unreachable!("logical rules are evaluated by rule_state")
             }
@@ -1988,6 +2019,7 @@ impl Router {
             pre_matching_rules,
             address_dependent_rules,
             scripts,
+            script_runtime: Arc::new(std::sync::RwLock::new(None)),
             domain_exact,
             domain_suffix,
             cidr,
@@ -2076,6 +2108,22 @@ impl Router {
     /// Return the active process-wide outbound mode and remembered global
     /// policy. A poisoned lock is recovered because routing must remain
     /// available after an unrelated controller panic.
+    pub(crate) fn attach_scripts(&self, runtime: Arc<crate::runtime::script::ScriptRuntime>) {
+        *self
+            .script_runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime);
+    }
+
+    pub(crate) fn current_script_runtime(
+        &self,
+    ) -> Option<Arc<crate::runtime::script::ScriptRuntime>> {
+        self.script_runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     pub fn outbound_mode(&self) -> (OutboundMode, Option<String>) {
         let state = self
             .outbound
@@ -2184,7 +2232,14 @@ impl Router {
             || ResolvedAddresses::Unresolved,
             |address| ResolvedAddresses::resolved([address]),
         );
-        let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host);
+        let ctx = MatchCtx::new(
+            meta,
+            geoip,
+            &self.scripts,
+            self.current_script_runtime(),
+            ip,
+            &host,
+        );
         for &idx in &self.pre_matching_rules {
             let compiled = &self.rules[idx];
             if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
@@ -2235,7 +2290,14 @@ impl Router {
         let mut resolution_start_idx = 0;
         let mut cidr_start_idx = 0;
         let mut scan_start_idx = 0;
-        let mut ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
+        let mut ctx = MatchCtx::new(
+            meta,
+            geoip,
+            &self.scripts,
+            self.current_script_runtime(),
+            meta.ip,
+            &host_cmp,
+        );
         loop {
             let indexed_hit = self.indexed_hit(&host_cmp, meta.ip, cidr_start_idx);
             let resolve_cidr = (!resolve_attempted)
@@ -2274,7 +2336,14 @@ impl Router {
                             return detail;
                         }
                     }
-                    ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
+                    ctx = MatchCtx::new(
+                        meta,
+                        geoip,
+                        &self.scripts,
+                        self.current_script_runtime(),
+                        meta.ip,
+                        &host_cmp,
+                    );
                     if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses)
                     {
                         return self.retain_compatible_addresses(
@@ -2324,7 +2393,14 @@ impl Router {
                         return detail;
                     }
                 }
-                ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
+                ctx = MatchCtx::new(
+                    meta,
+                    geoip,
+                    &self.scripts,
+                    self.current_script_runtime(),
+                    meta.ip,
+                    &host_cmp,
+                );
                 continue;
             }
 
@@ -2365,7 +2441,14 @@ impl Router {
                             return detail;
                         }
                     }
-                    ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, &host_cmp);
+                    ctx = MatchCtx::new(
+                        meta,
+                        geoip,
+                        &self.scripts,
+                        self.current_script_runtime(),
+                        meta.ip,
+                        &host_cmp,
+                    );
                 }
                 if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
                     return self.retain_compatible_addresses(
@@ -2413,7 +2496,14 @@ impl Router {
         host: &str,
         resolved_addresses: ResolvedAddresses,
     ) -> MatchDetail {
-        let ctx = MatchCtx::new(meta, geoip, &self.scripts, None, host);
+        let ctx = MatchCtx::new(
+            meta,
+            geoip,
+            &self.scripts,
+            self.current_script_runtime(),
+            None,
+            host,
+        );
         self.rules
             .iter()
             .enumerate()
@@ -2476,7 +2566,14 @@ impl Router {
             return self.dns_failure_detail(meta, geoip, &host_cmp, resolved_addresses);
         }
         let indexed_hit = self.indexed_hit(&host_cmp, ip, 0);
-        let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host_cmp);
+        let ctx = MatchCtx::new(
+            meta,
+            geoip,
+            &self.scripts,
+            self.current_script_runtime(),
+            ip,
+            &host_cmp,
+        );
         let detail = self
             .match_indexed_candidates(&ctx, indexed_hit, &resolved_addresses)
             .unwrap_or_else(|| Self::default_detail(ip, resolved_addresses.clone()));
@@ -2504,7 +2601,14 @@ impl Router {
             return self.dns_failure_detail(meta, geoip, &host_cmp, resolved_addresses);
         }
         let indexed_hit = self.indexed_hit(&host_cmp, ip, 0);
-        let ctx = MatchCtx::new(meta, geoip, &self.scripts, ip, &host_cmp);
+        let ctx = MatchCtx::new(
+            meta,
+            geoip,
+            &self.scripts,
+            self.current_script_runtime(),
+            ip,
+            &host_cmp,
+        );
         self.match_indexed_candidates(&ctx, indexed_hit, &resolved_addresses)
             .unwrap_or_else(|| Self::default_detail(ip, resolved_addresses))
     }
@@ -2584,7 +2688,14 @@ impl Router {
             return detail;
         }
 
-        let ctx = MatchCtx::new(meta, geoip, &self.scripts, meta.ip, host);
+        let ctx = MatchCtx::new(
+            meta,
+            geoip,
+            &self.scripts,
+            self.current_script_runtime(),
+            meta.ip,
+            host,
+        );
         let plan = self.address_compatibility_plan(&ctx, resolution_start_idx);
 
         // The first address produced the selected detail and is therefore
@@ -3944,7 +4055,14 @@ FINAL,DIRECT
             ..Default::default()
         };
         let host = normalize_host(&meta.host);
-        let ctx = MatchCtx::new(&meta, None, &r.scripts, meta.ip, &host);
+        let ctx = MatchCtx::new(
+            &meta,
+            None,
+            &r.scripts,
+            r.current_script_runtime(),
+            meta.ip,
+            &host,
+        );
         let plan = r.address_compatibility_plan(&ctx, 2);
 
         // Index 1 is before resolution, index 8 is after the invariant cutoff,

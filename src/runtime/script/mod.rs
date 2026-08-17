@@ -1,0 +1,540 @@
+//! Bounded JavaScript scripting compatible with the public Surge script surface.
+
+mod engine;
+mod http_client;
+mod parse;
+mod store;
+
+use crate::profile::Profile;
+use crate::runtime::provider::remote_cache::{RemoteCacheOptions, RemoteFetchPolicy};
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tracing::{debug, warn};
+
+pub(crate) use engine::{ScriptInput, ScriptOutput, ScriptRuntime, next_request_id};
+pub(crate) use parse::{ScriptDefinition, ScriptKind, load_scripts};
+pub(crate) use store::ScriptStore;
+
+#[derive(Debug, Clone)]
+pub(crate) struct HttpScriptRequestResult {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub abort: bool,
+    pub response: Option<MockHttpResponse>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HttpScriptResponseResult {
+    pub status: Option<u16>,
+    pub headers: Option<Vec<(String, String)>>,
+    pub body: Option<Vec<u8>>,
+    pub abort: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MockHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DnsScriptResult {
+    pub addresses: Option<Vec<std::net::IpAddr>>,
+    pub servers: Option<Vec<String>>,
+    pub ttl: Option<Duration>,
+}
+
+impl ScriptRuntime {
+    pub(crate) async fn load(
+        profile: &Profile,
+        base_dir: &Path,
+        store: Arc<ScriptStore>,
+        cache_opts: &RemoteCacheOptions,
+        fetch_policy: &RemoteFetchPolicy,
+        generation: u64,
+    ) -> Result<Arc<Self>> {
+        let scripts = load_scripts(profile, base_dir, cache_opts, fetch_policy).await?;
+        Ok(Arc::new(Self::new(scripts, store, generation)))
+    }
+
+    pub(crate) async fn run_http_request(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<Option<HttpScriptRequestResult>> {
+        let Some(script) = self.first_matching(ScriptKind::HttpRequest, url) else {
+            return Ok(None);
+        };
+        let input = ScriptInput {
+            request: Some(http_request_object(
+                url,
+                method,
+                headers,
+                body,
+                script.full_header_mode,
+                script.binary_body_mode,
+            )),
+            ..ScriptInput::default()
+        };
+        let output = self.evaluate(script, input).await?;
+        Ok(Some(parse_http_request_result(
+            url,
+            headers,
+            body,
+            script,
+            &output.value,
+        )?))
+    }
+
+    pub(crate) async fn run_http_response(
+        &self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<Option<HttpScriptResponseResult>> {
+        let Some(script) = self.first_matching(ScriptKind::HttpResponse, url) else {
+            return Ok(None);
+        };
+        let input = ScriptInput {
+            request: Some(serde_json::json!({ "url": url, "id": next_request_id() })),
+            response: Some(http_response_object(
+                status,
+                headers,
+                body,
+                script.full_header_mode,
+                script.binary_body_mode,
+            )),
+            ..ScriptInput::default()
+        };
+        let output = self.evaluate(script, input).await?;
+        Ok(Some(parse_http_response_result(script, &output.value)?))
+    }
+
+    pub(crate) async fn run_dns(
+        &self,
+        name: &str,
+        domain: &str,
+    ) -> Result<Option<DnsScriptResult>> {
+        let Some(script) = self.find(name) else {
+            bail!("DNS script `{name}` is not defined");
+        };
+        if script.kind != ScriptKind::Dns {
+            bail!("script `{name}` is not a dns script");
+        }
+        let output = self
+            .evaluate(
+                script,
+                ScriptInput {
+                    domain: Some(domain.to_string()),
+                    ..ScriptInput::default()
+                },
+            )
+            .await?;
+        parse_dns_result(&output.value)
+    }
+
+    pub(crate) async fn run_named(
+        &self,
+        name: &str,
+        trigger: Option<&str>,
+        extra: ScriptInput,
+    ) -> Result<ScriptOutput> {
+        let script = self
+            .find(name)
+            .with_context(|| format!("script `{name}` is not defined"))?;
+        let mut input = extra;
+        input.trigger = trigger.map(ToOwned::to_owned);
+        if script.kind == ScriptKind::Cron {
+            input.cronexp = script.cronexp.clone();
+        }
+        input.allow_notification = script
+            .event_name
+            .as_deref()
+            .is_none_or(|name| name != "notification");
+        self.evaluate(script, input).await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn fire_event(&self, event_name: &str, data: Value) {
+        let targets: Vec<ScriptDefinition> = self
+            .definitions()
+            .iter()
+            .filter(|script| {
+                script.kind == ScriptKind::Event
+                    && script
+                        .event_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(event_name))
+            })
+            .cloned()
+            .collect();
+        for script in targets {
+            let input = ScriptInput {
+                event: Some(serde_json::json!({ "name": event_name, "data": data })),
+                allow_notification: event_name != "notification",
+                ..ScriptInput::default()
+            };
+            if let Err(error) = self.evaluate(&script, input).await {
+                warn!(script = %script.name, error = %error, "event script failed");
+            }
+        }
+    }
+
+    pub(crate) async fn fire_due_crons(&self, now: SystemTime) {
+        for script in self.definitions() {
+            if script.kind != ScriptKind::Cron {
+                continue;
+            }
+            let Some(expr) = script.cronexp.as_deref() else {
+                continue;
+            };
+            if !cron_is_due(expr, now) {
+                continue;
+            }
+            let input = ScriptInput {
+                cronexp: Some(expr.to_string()),
+                allow_notification: true,
+                ..ScriptInput::default()
+            };
+            if let Err(error) = self.evaluate(script, input).await {
+                warn!(script = %script.name, error = %error, "cron script failed");
+            }
+        }
+    }
+}
+
+pub(crate) async fn run_script_scheduler(plane: Arc<crate::runtime::control::ControlPlane>) {
+    let mut last_slot = current_cron_slot(SystemTime::now());
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = SystemTime::now();
+        let slot = current_cron_slot(now);
+        if slot == last_slot {
+            continue;
+        }
+        last_slot = slot;
+        let scripts = plane.current().scripts.clone();
+        scripts.fire_due_crons(now).await;
+    }
+}
+
+fn current_cron_slot(now: SystemTime) -> u64 {
+    now.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0)
+}
+
+fn cron_is_due(expr: &str, now: SystemTime) -> bool {
+    let Ok(schedule) = croner::Cron::new(expr).parse() else {
+        debug!(expr, "invalid cron expression");
+        return false;
+    };
+    let datetime = chrono::DateTime::<chrono::Utc>::from(now);
+    schedule
+        .find_next_occurrence(&(datetime - chrono::TimeDelta::seconds(1)), false)
+        .ok()
+        .is_some_and(|next| next.timestamp() == datetime.timestamp())
+}
+
+fn http_request_object(
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    full_header: bool,
+    binary_body: bool,
+) -> Value {
+    let mut object = Map::new();
+    object.insert("url".into(), Value::String(url.to_string()));
+    object.insert("method".into(), Value::String(method.to_string()));
+    object.insert("id".into(), Value::String(next_request_id()));
+    object.insert("headers".into(), encode_headers(headers, full_header));
+    if let Some(body) = body.filter(|body| !body.is_empty()) {
+        object.insert("body".into(), encode_body(body, binary_body));
+    }
+    Value::Object(object)
+}
+
+fn http_response_object(
+    status: u16,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    full_header: bool,
+    binary_body: bool,
+) -> Value {
+    let mut object = Map::new();
+    object.insert("status".into(), Value::from(status));
+    object.insert("headers".into(), encode_headers(headers, full_header));
+    if let Some(body) = body {
+        object.insert("body".into(), encode_body(body, binary_body));
+    }
+    Value::Object(object)
+}
+
+fn encode_headers(headers: &[(String, String)], full: bool) -> Value {
+    if full {
+        Value::Array(
+            headers
+                .iter()
+                .map(|(name, value)| serde_json::json!({ "field": name, "value": value }))
+                .collect(),
+        )
+    } else {
+        let mut object = Map::new();
+        for (name, value) in headers {
+            object.insert(name.clone(), Value::String(value.clone()));
+        }
+        Value::Object(object)
+    }
+}
+
+fn encode_body(body: &[u8], binary: bool) -> Value {
+    if binary {
+        Value::Array(body.iter().copied().map(Value::from).collect())
+    } else {
+        Value::String(String::from_utf8_lossy(body).into_owned())
+    }
+}
+
+fn parse_http_request_result(
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    script: &ScriptDefinition,
+    value: &Value,
+) -> Result<HttpScriptRequestResult> {
+    if value.get("abort").and_then(Value::as_bool) == Some(true) {
+        return Ok(HttpScriptRequestResult {
+            url: url.to_string(),
+            headers: headers.to_vec(),
+            body: body.map(ToOwned::to_owned),
+            abort: true,
+            response: None,
+        });
+    }
+    let next_url = value
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or(url)
+        .to_string();
+    let next_headers = value
+        .get("headers")
+        .map(decode_headers)
+        .transpose()?
+        .unwrap_or_else(|| headers.to_vec());
+    let next_body = if script.requires_body {
+        value
+            .get("body")
+            .map(decode_body)
+            .or_else(|| body.map(ToOwned::to_owned))
+    } else {
+        body.map(ToOwned::to_owned)
+    };
+    let response = value.get("response").map(parse_mock_response).transpose()?;
+    Ok(HttpScriptRequestResult {
+        url: next_url,
+        headers: next_headers,
+        body: next_body,
+        abort: false,
+        response,
+    })
+}
+
+fn parse_http_response_result(
+    script: &ScriptDefinition,
+    value: &Value,
+) -> Result<HttpScriptResponseResult> {
+    Ok(HttpScriptResponseResult {
+        status: value
+            .get("status")
+            .and_then(Value::as_u64)
+            .map(|status| status as u16),
+        headers: value.get("headers").map(decode_headers).transpose()?,
+        body: if script.requires_body {
+            value.get("body").map(decode_body)
+        } else {
+            None
+        },
+        abort: value.get("abort").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+fn parse_mock_response(value: &Value) -> Result<MockHttpResponse> {
+    Ok(MockHttpResponse {
+        status: value.get("status").and_then(Value::as_u64).unwrap_or(200) as u16,
+        headers: value
+            .get("headers")
+            .map(decode_headers)
+            .transpose()?
+            .unwrap_or_default(),
+        body: value.get("body").map(decode_body).unwrap_or_default(),
+    })
+}
+
+fn parse_dns_result(value: &Value) -> Result<Option<DnsScriptResult>> {
+    if value.as_object().is_some_and(Map::is_empty) {
+        return Ok(None);
+    }
+    let ttl = value
+        .get("ttl")
+        .and_then(Value::as_u64)
+        .map(Duration::from_secs);
+    if let Some(address) = value.get("address").and_then(Value::as_str) {
+        return Ok(Some(DnsScriptResult {
+            addresses: Some(vec![address.parse()?]),
+            servers: None,
+            ttl,
+        }));
+    }
+    if let Some(addresses) = value.get("addresses").and_then(Value::as_array) {
+        let parsed = addresses
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|item| item.parse())
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        return Ok(Some(DnsScriptResult {
+            addresses: Some(parsed),
+            servers: None,
+            ttl,
+        }));
+    }
+    if let Some(server) = value.get("server").and_then(Value::as_str) {
+        return Ok(Some(DnsScriptResult {
+            addresses: None,
+            servers: Some(vec![server.to_string()]),
+            ttl,
+        }));
+    }
+    if let Some(servers) = value.get("servers").and_then(Value::as_array) {
+        return Ok(Some(DnsScriptResult {
+            addresses: None,
+            servers: Some(
+                servers
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect(),
+            ),
+            ttl,
+        }));
+    }
+    Ok(None)
+}
+
+fn decode_headers(value: &Value) -> Result<Vec<(String, String)>> {
+    match value {
+        Value::Object(map) => Ok(map
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.clone(),
+                    value.as_str().unwrap_or(&value.to_string()).to_string(),
+                )
+            })
+            .collect()),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                let field = item
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .context("header field is missing")?;
+                let value = item
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .context("header value is missing")?;
+                Ok((field.to_string(), value.to_string()))
+            })
+            .collect(),
+        _ => bail!("headers must be an object or an array of field/value pairs"),
+    }
+}
+
+fn decode_body(value: &Value) -> Vec<u8> {
+    match value {
+        Value::String(text) => text.as_bytes().to_vec(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|byte| byte as u8)
+            .collect(),
+        other => other.to_string().into_bytes(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::provider::remote_cache::RemoteCacheOptions;
+    use crate::runtime::router::RequestMeta;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn javascript_rule_script_returns_matched() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-js-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("rule.js"),
+            "$done({matched: $request.hostname === 'hit.example.test'});\n",
+        )
+        .unwrap();
+        let profile = parse_str(
+            &format!(
+                "[Script]\ncheck = type=rule,script-path={}/rule.js\n",
+                dir.display()
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let runtime = ScriptRuntime::load(
+            &profile,
+            &dir,
+            store,
+            &RemoteCacheOptions {
+                cache_writes: false,
+                allow_stale_on_error: false,
+                ..RemoteCacheOptions::default()
+            },
+            &RemoteFetchPolicy::default(),
+            1,
+        )
+        .await
+        .unwrap();
+        let meta = RequestMeta {
+            host: "hit.example.test".into(),
+            port: 443,
+            ..Default::default()
+        };
+        let script = runtime.find("check").unwrap();
+        let output = runtime
+            .evaluate(
+                script,
+                ScriptInput {
+                    request: Some(serde_json::json!({
+                        "hostname": meta.host,
+                    })),
+                    ..ScriptInput::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(output.value.get("matched"), Some(&serde_json::json!(true)));
+        assert_eq!(runtime.evaluate_rule_blocking("check", &meta), Some(true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

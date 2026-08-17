@@ -53,6 +53,17 @@ impl GeoDb {
         None
     }
 
+    /// Autonomous System organization for `$utils.ipaso`.
+    pub fn aso(&self, ip: IpAddr) -> Option<String> {
+        let reader = self.reader.as_ref()?;
+        if let Ok(result) = reader.lookup(ip)
+            && let Ok(Some(asn)) = result.decode::<geoip2::Asn>()
+        {
+            return asn.autonomous_system_organization.map(ToOwned::to_owned);
+        }
+        None
+    }
+
     /// Autonomous System Number for `IP-ASN` rules (needs ASN-capable MMDB).
     pub fn asn(&self, ip: IpAddr) -> Option<u32> {
         let reader = self.reader.as_ref()?;

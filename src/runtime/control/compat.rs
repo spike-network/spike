@@ -965,7 +965,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "script" => classified(
             CapabilityStatus::Partial,
-            "only the minimal SCRIPT rule evaluator runs; JavaScript does not",
+            "JavaScript runs in a bounded QuickJS-NG sandbox; Surge HTTP API compatibility is not implemented",
         ),
         "mtproto" => classified(
             CapabilityStatus::Active,
@@ -1254,7 +1254,7 @@ fn rule_classification(name: &str) -> Classification {
         ),
         "SCRIPT" => classified(
             CapabilityStatus::Partial,
-            "uses the minimal built-in evaluator rather than JavaScript",
+            "evaluates the named JavaScript rule script; failure is treated as a non-match",
         ),
         "RULE-SET" | "DOMAIN-SET" => classified(
             CapabilityStatus::Partial,
