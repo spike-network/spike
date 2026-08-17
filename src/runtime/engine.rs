@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
 use tracing::{Instrument, error, info, warn};
@@ -80,13 +80,6 @@ pub struct RunOptions {
     pub selects: Vec<(String, String)>,
 }
 
-struct AcceptedConnection {
-    socket: TcpStream,
-    peer: SocketAddr,
-    kind: String,
-    permit: OwnedSemaphorePermit,
-}
-
 struct TproxyAcceptedConnection {
     socket: TcpStream,
     peer: SocketAddr,
@@ -94,12 +87,9 @@ struct TproxyAcceptedConnection {
     permit: OwnedSemaphorePermit,
 }
 
-struct PortForwardAcceptedConnection {
-    socket: TcpStream,
-    peer: SocketAddr,
-    config: crate::profile::PortForwardingConfig,
-    permit: OwnedSemaphorePermit,
-}
+use crate::runtime::live_listeners::{
+    AcceptedConnection, LiveListenerSet, PortForwardAcceptedConnection,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 struct DrainStats {
@@ -266,6 +256,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     .await?;
 
     let events = RuntimeEventLog::new(2_000);
+    let cli_log_override = opts.log_level.is_some();
     let filter = opts.log_level.map_or_else(
         || {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -274,6 +265,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         },
         |level| tracing_subscriber::EnvFilter::new(level.env_filter()),
     );
+    let (filter, log_filter) = tracing_subscriber::reload::Layer::new(filter);
     match opts.log_format {
         LogFormat::Text => {
             let _ = tracing_subscriber::registry()
@@ -491,6 +483,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         None => None,
     };
     let mut linux_tproxy_cleanup = LinuxTproxyCleanup::new(linux_tproxy.clone());
+    let (live_listeners, accepted_rx, port_forward_accepted_rx) =
+        LiveListenerSet::new(Arc::clone(&conn_sem), Arc::clone(&readiness));
     let plane = Arc::new(ControlPlane::new(
         Arc::clone(&state),
         Arc::clone(&conn_log),
@@ -499,6 +493,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         Arc::clone(&events),
         TransparentControl::new(linux_routes, linux_tproxy, gateway_config, reload_config),
         Arc::clone(&readiness),
+        live_listeners,
+        log_filter,
+        cli_log_override,
     ));
     {
         let snap = plane.current();
@@ -662,159 +659,23 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         anyhow::bail!("no listen ports configured");
     }
 
-    let mut listeners = Vec::new();
-    for (addr, kind) in addrs {
-        let listener = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("bind {addr} ({kind})"))?;
-        info!(
-            %addr,
-            kind,
-            profile = %opts.profile.display(),
-            "spike proxy listening"
-        );
-        listeners.push((listener, kind));
-    }
-    if let Some(addr) = mtproto_listen {
-        let listener = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("bind MTProto {addr}"))?;
-        info!(
-            %addr,
-            kind = "mtproto",
-            profile = %opts.profile.display(),
-            "spike MTProto (MTProxy) listening"
-        );
-        listeners.push((listener, "mtproto"));
-    }
-
-    let mut port_forwarding_listeners = Vec::new();
-    for config in state.load().port_forwarding.iter().cloned() {
-        let listener = TcpListener::bind(config.listen)
-            .await
-            .with_context(|| format!("bind port forward {}", config.listen))?;
-        if !config.listen.ip().is_loopback() {
-            warn!(
-                listen = %config.listen,
-                host = %config.target_host,
-                port = config.target_port,
-                "unauthenticated TCP port forward is reachable beyond loopback"
-            );
-        }
-        info!(
-            listen = %config.listen,
-            host = %config.target_host,
-            port = config.target_port,
-            policy = config.policy.as_deref().unwrap_or("rules"),
-            "TCP port forward listening"
-        );
-        port_forwarding_listeners.push((listener, config));
-    }
-
-    let explicit_listeners_enabled = !listeners.is_empty();
     let tproxy_tcp_enabled = !tproxy_tcp_listeners.is_empty();
-    let port_forwarding_enabled = !port_forwarding_listeners.is_empty();
     let mut listener_tasks = JoinSet::new();
-    let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
     let (tproxy_accepted_tx, mut tproxy_accepted_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (port_forward_accepted_tx, mut port_forward_accepted_rx) =
-        tokio::sync::mpsc::unbounded_channel();
     let proxy_auth = opts.proxy_auth.clone();
     let tcp_idle_timeout = opts.limits.tcp_idle_timeout;
     let udp_session_idle_timeout = opts.limits.udp_session_idle_timeout;
-    for (listener, kind) in listeners {
-        let sem = Arc::clone(&conn_sem);
-        let accepted_tx = accepted_tx.clone();
-        let readiness_guard = readiness.listener_guard();
-        listener_tasks.spawn(async move {
-            let _readiness_guard = readiness_guard;
-            let mut err_count = 0u32;
-            loop {
-                let (socket, peer) = match listener.accept().await {
-                    Ok(v) => {
-                        err_count = 0;
-                        v
-                    }
-                    Err(e) => {
-                        err_count += 1;
-                        error!(error = %e, "accept failed");
-                        if err_count >= 10 {
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                        }
-                        continue;
-                    }
-                };
-                let _ = socket.set_nodelay(true);
-                let Ok(permit) = sem.clone().try_acquire_owned() else {
-                    tracing::error_span!(
-                        "data_plane",
-                        connection = 0_u64,
-                        host = "",
-                        chain = "",
-                        rule = "unmatched"
-                    )
-                    .in_scope(|| {
-                        tracing::warn!(%peer, "connection limit reached, dropping");
-                    });
-                    continue;
-                };
-                if accepted_tx
-                    .send(AcceptedConnection {
-                        socket,
-                        peer,
-                        kind: kind.to_string(),
-                        permit,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
+    {
+        let mut live = plane.listeners.lock().await;
+        live.reconcile(
+            addrs,
+            mtproto_listen,
+            state.load().port_forwarding.iter().cloned().collect(),
+        )
+        .await?;
     }
-    drop(accepted_tx);
-    for (listener, config) in port_forwarding_listeners {
-        let sem = Arc::clone(&conn_sem);
-        let accepted_tx = port_forward_accepted_tx.clone();
-        let readiness_guard = readiness.listener_guard();
-        listener_tasks.spawn(async move {
-            let _readiness_guard = readiness_guard;
-            let mut err_count = 0_u32;
-            loop {
-                let (socket, peer) = match listener.accept().await {
-                    Ok(value) => {
-                        err_count = 0;
-                        value
-                    }
-                    Err(error) => {
-                        err_count += 1;
-                        error!(listen = %config.listen, %error, "port forward accept failed");
-                        if err_count >= 10 {
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                        }
-                        continue;
-                    }
-                };
-                let _ = socket.set_nodelay(true);
-                let Ok(permit) = sem.clone().try_acquire_owned() else {
-                    warn!(%peer, listen = %config.listen, "connection limit reached, dropping port forward");
-                    continue;
-                };
-                if accepted_tx
-                    .send(PortForwardAcceptedConnection {
-                        socket,
-                        peer,
-                        config: config.clone(),
-                        permit,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
-    }
-    drop(port_forward_accepted_tx);
+    let mut accepted_rx = accepted_rx;
+    let mut port_forward_accepted_rx = port_forward_accepted_rx;
     for listener in tproxy_tcp_listeners {
         let sem = Arc::clone(&conn_sem);
         let tproxy_accepted_tx = tproxy_accepted_tx.clone();
@@ -875,7 +736,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let signal = loop {
         tokio::select! {
             result = shutdown_signals.recv() => break result?,
-            accepted = receive_explicit_connection(&mut accepted_rx, explicit_listeners_enabled) => {
+            accepted = receive_explicit_connection(&mut accepted_rx, true) => {
                 let Some(accepted) = accepted else {
                     anyhow::bail!("all data listeners stopped unexpectedly");
                 };
@@ -913,7 +774,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                     tcp_idle_timeout,
                 );
             }
-            accepted = receive_port_forward_connection(&mut port_forward_accepted_rx, port_forwarding_enabled) => {
+            accepted = receive_port_forward_connection(&mut port_forward_accepted_rx, true) => {
                 let Some(accepted) = accepted else {
                     anyhow::bail!("all TCP port forwarding listeners stopped unexpectedly");
                 };

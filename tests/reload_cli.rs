@@ -259,14 +259,27 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
         stderr(&listener_preview)
     );
     let listener_preview: Value = serde_json::from_slice(&listener_preview.stdout).unwrap();
-    assert_eq!(listener_preview["classification"], "restart_required");
-    assert!(listener_preview["hot_applied"].is_null());
+    assert_eq!(listener_preview["classification"], "mixed");
+    assert!(
+        listener_preview["hot_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "listeners.port_forwarding")
+    );
+    assert!(
+        listener_preview["hot_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "listeners.data")
+    );
     assert!(
         listener_preview["restart_required"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|change| change["field"] == "listeners.port_forwarding")
+            .any(|change| change["field"] == "control.authentication")
     );
     assert_eq!(runtime.status()["revision"], 1);
 
@@ -313,7 +326,7 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
             .any(|change| change["field"] == "snapshot.dns")
     );
     assert!(
-        mixed_preview["restart_required"]
+        mixed_preview["hot_applied"]
             .as_array()
             .unwrap()
             .iter()
@@ -325,6 +338,13 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
             .unwrap()
             .iter()
             .any(|change| change["field"] == "control.authentication")
+    );
+    assert!(
+        !mixed_preview["restart_required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "listeners.data")
     );
     assert_eq!(runtime.status()["revision"], 1);
     assert_eq!(runtime.matched_policy("new.test"), "DIRECT");
@@ -341,7 +361,10 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
     assert_eq!(runtime.matched_policy("new.test"), "REJECT");
     assert!(runtime.authorized_with(CONTROL_PASSWORD));
     assert!(!runtime.authorized_with("next-secret"));
-    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, runtime.candidate_wifi_port)).is_err());
+    assert!(
+        TcpStream::connect((Ipv4Addr::LOCALHOST, runtime.candidate_wifi_port)).is_ok(),
+        "wifi data listener should be hot-applied"
+    );
 
     let text_reload = runtime.cli("reload", &[]);
     assert!(text_reload.status.success(), "{}", stderr(&text_reload));

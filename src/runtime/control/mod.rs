@@ -181,11 +181,11 @@ impl StartupSettings {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct ReloadRuntimeConfig {
     effective: crate::runtime::EffectiveConfigOptions,
     disable_skip_proxy: bool,
-    startup: StartupSettings,
+    startup: StdMutex<StartupSettings>,
     candidate_listener_security: ListenerSecurityConfig,
     active_listener_security: ListenerSecurityConfig,
 }
@@ -212,7 +212,11 @@ impl ReloadRuntimeConfig {
         let active_listener_security =
             ListenerSecurityConfig::for_active_plan(plan.clone(), effective.proxy_auth.is_some());
         Ok(Self {
-            startup: StartupSettings::from_profile(plan, profile, effective.mtproto_port)?,
+            startup: StdMutex::new(StartupSettings::from_profile(
+                plan,
+                profile,
+                effective.mtproto_port,
+            )?),
             effective,
             disable_skip_proxy,
             candidate_listener_security,
@@ -226,6 +230,16 @@ impl ReloadRuntimeConfig {
             profile,
             self.effective.mtproto_port,
         )
+    }
+
+    fn apply_hot_listeners(&self, next: &StartupSettings) {
+        let mut startup = self
+            .startup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        startup.data_listeners = next.data_listeners.clone();
+        startup.mtproto_listener = next.mtproto_listener.clone();
+        startup.port_forwarding = next.port_forwarding.clone();
     }
 }
 
@@ -271,6 +285,12 @@ pub struct ControlPlane {
     device_lock: tokio::sync::Mutex<()>,
     transparent: TransparentControl,
     readiness: Arc<RuntimeReadiness>,
+    pub(crate) listeners: tokio::sync::Mutex<crate::runtime::live_listeners::LiveListenerSet>,
+    log_filter: tracing_subscriber::reload::Handle<
+        tracing_subscriber::EnvFilter,
+        tracing_subscriber::Registry,
+    >,
+    profile_log_reload: bool,
     network_change_events: AtomicU64,
     last_network_change: StdMutex<Option<(u64, String)>>,
 }
@@ -301,6 +321,7 @@ impl RuntimeStores {
 }
 
 impl ControlPlane {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         conn_log: Arc<ConnectionLog>,
@@ -309,6 +330,12 @@ impl ControlPlane {
         events: Arc<RuntimeEventLog>,
         transparent: TransparentControl,
         readiness: Arc<RuntimeReadiness>,
+        listeners: crate::runtime::live_listeners::LiveListenerSet,
+        log_filter: tracing_subscriber::reload::Handle<
+            tracing_subscriber::EnvFilter,
+            tracing_subscriber::Registry,
+        >,
+        profile_log_reload: bool,
     ) -> Self {
         let current = state.load();
         let provider_refresh = current.provider_refresh;
@@ -350,6 +377,9 @@ impl ControlPlane {
             device_lock: tokio::sync::Mutex::new(()),
             transparent,
             readiness,
+            listeners: tokio::sync::Mutex::new(listeners),
+            log_filter,
+            profile_log_reload,
             network_change_events: AtomicU64::new(0),
             last_network_change: StdMutex::new(None),
         }
@@ -424,7 +454,7 @@ impl ControlPlane {
         let plan = self
             .transparent
             .reload_config
-            .active_listener_security
+            .candidate_listener_security
             .plan(&snap.profile);
         let mut listeners: Vec<_> = plan
             .data_addrs()
@@ -434,17 +464,12 @@ impl ControlPlane {
                 address: address.to_string(),
             })
             .collect();
-        listeners.extend(
-            self.transparent
-                .reload_config
-                .startup
-                .port_forwarding
-                .iter()
-                .map(|config| crate::runtime::ControlListener {
-                    kind: "port-forward".into(),
-                    address: config.listen.to_string(),
-                }),
-        );
+        listeners.extend(snap.port_forwarding.iter().map(|config| {
+            crate::runtime::ControlListener {
+                kind: "port-forward".into(),
+                address: config.listen.to_string(),
+            }
+        }));
         listeners
     }
 
@@ -1217,6 +1242,42 @@ impl ControlPlane {
                 .reconcile(&snap.profile, gateway.plan())
                 .context("apply reloaded Linux TPROXY plan")?;
         }
+        let candidate_plan = self
+            .transparent
+            .reload_config
+            .candidate_listener_security
+            .plan(&snap.profile);
+        let mtproto_listen = snap
+            .mtproto
+            .as_ref()
+            .map(|runtime| runtime.config.listen_addr())
+            .transpose()
+            .context("candidate MTProto listen address")?;
+        {
+            let mut listeners = self.listeners.lock().await;
+            listeners
+                .reconcile(
+                    candidate_plan.data_addrs(),
+                    mtproto_listen,
+                    snap.port_forwarding.iter().cloned().collect(),
+                )
+                .await
+                .context("migrate reusable listeners")?;
+        }
+        if self.profile_log_reload
+            && let Err(error) = self.log_filter.reload(tracing_subscriber::EnvFilter::new(
+                snap.general.loglevel.env_filter(),
+            ))
+        {
+            warn!(%error, "log filter reload failed; keeping the previous filter");
+        }
+        let candidate_startup = self
+            .transparent
+            .reload_config
+            .candidate_startup(&snap.profile)?;
+        self.transparent
+            .reload_config
+            .apply_hot_listeners(&candidate_startup);
         snap.engine
             .inherit_compatible_group_state(&current.engine)
             .await;
@@ -1767,11 +1828,14 @@ fn reload_changes(
     }
 
     let candidate_startup = config.candidate_startup(&candidate.profile)?;
-    let mut restart_required = Vec::new();
+    let startup = config
+        .startup
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     push_startup_change(
-        &mut restart_required,
+        &mut hot_applied,
         "listeners.data",
-        &config.startup.data_listeners,
+        &startup.data_listeners,
         &candidate_startup.data_listeners,
         |value| {
             if value.is_empty() {
@@ -1782,16 +1846,16 @@ fn reload_changes(
         },
     );
     push_startup_change(
-        &mut restart_required,
+        &mut hot_applied,
         "listeners.mtproto",
-        &config.startup.mtproto_listener,
+        &startup.mtproto_listener,
         &candidate_startup.mtproto_listener,
         |value| value.clone().unwrap_or_else(|| "disabled".into()),
     );
     push_startup_change(
-        &mut restart_required,
+        &mut hot_applied,
         "listeners.port_forwarding",
-        &config.startup.port_forwarding,
+        &startup.port_forwarding,
         &candidate_startup.port_forwarding,
         |value| {
             if value.is_empty() {
@@ -1801,17 +1865,18 @@ fn reload_changes(
             }
         },
     );
+    let mut restart_required = Vec::new();
     push_startup_change(
         &mut restart_required,
         "listeners.control_tcp",
-        &config.startup.control_tcp,
+        &startup.control_tcp,
         &candidate_startup.control_tcp,
         |value| value.clone().unwrap_or_else(|| "disabled".into()),
     );
     push_startup_change(
         &mut restart_required,
         "control.authentication",
-        &config.startup.control_auth,
+        &startup.control_auth,
         &candidate_startup.control_auth,
         |value| {
             if value.is_some() {
@@ -1824,7 +1889,7 @@ fn reload_changes(
     push_startup_change(
         &mut restart_required,
         "control.tls",
-        &config.startup.control_tls,
+        &startup.control_tls,
         &candidate_startup.control_tls,
         |value| {
             if value.is_some() {
@@ -1837,14 +1902,14 @@ fn reload_changes(
     push_startup_change(
         &mut restart_required,
         "control.dashboard",
-        &config.startup.control_dashboard,
+        &startup.control_dashboard,
         &candidate_startup.control_dashboard,
         |value| value.to_string(),
     );
     push_startup_change(
         &mut restart_required,
         "listeners.wifi_http_authentication",
-        &config.startup.wifi_http_auth,
+        &startup.wifi_http_auth,
         &candidate_startup.wifi_http_auth,
         |value| {
             if value.is_some() {

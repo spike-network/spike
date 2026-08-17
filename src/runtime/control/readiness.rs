@@ -29,21 +29,25 @@ pub(crate) struct RuntimeReadinessSnapshot {
 
 #[derive(Debug)]
 struct ComponentCounter {
-    expected: usize,
+    expected: AtomicUsize,
     active: AtomicUsize,
 }
 
 impl ComponentCounter {
     fn new(expected: usize) -> Self {
         Self {
-            expected,
+            expected: AtomicUsize::new(expected),
             active: AtomicUsize::new(0),
         }
     }
 
+    fn set_expected(&self, expected: usize) {
+        self.expected.store(expected, Ordering::Release);
+    }
+
     fn snapshot(&self) -> ComponentCounts {
         ComponentCounts {
-            expected: self.expected,
+            expected: self.expected.load(Ordering::Acquire),
             active: self.active.load(Ordering::Acquire),
         }
     }
@@ -68,6 +72,10 @@ impl RuntimeReadiness {
 
     pub(crate) fn listener_guard(&self) -> RuntimeComponentGuard {
         RuntimeComponentGuard::activate(Arc::clone(&self.listeners))
+    }
+
+    pub(crate) fn set_expected_listeners(&self, expected: usize) {
+        self.listeners.set_expected(expected);
     }
 
     pub(crate) fn capture_guard(&self) -> RuntimeComponentGuard {
