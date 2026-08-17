@@ -49,9 +49,21 @@ impl RunningSpike {
                    result.selected = selected.policy;\n\
                    $httpAPI('POST', '/v1/policy_groups/select', {group_name:'Select', policy:'B'}, function(next) {\n\
                      result.next = next.policy;\n\
-                     $httpAPI('POST', '/v1/features/system_proxy', {enabled:true}, function(rejected) {\n\
-                       result.rejected = rejected.error;\n\
-                       $done(result);\n\
+                     $httpAPI('GET', '/v1/policies/detail', {policy_name:'A'}, function(detail) {\n\
+                       result.detail = detail.policy.name;\n\
+                       $httpAPI('GET', '/v1/requests/active', {}, function(active) {\n\
+                         result.activeRequests = active.requests.length;\n\
+                         $httpAPI('GET', '/v1/rules', {}, function(rules) {\n\
+                           result.ruleCount = rules.rule_count;\n\
+                           $httpAPI('GET', '/v1/modules', {}, function(modules) {\n\
+                             result.modulesUnsupported = modules.unsupported;\n\
+                             $httpAPI('POST', '/v1/features/system_proxy', {enabled:true}, function(rejected) {\n\
+                               result.rejected = rejected.error;\n\
+                               $done(result);\n\
+                             });\n\
+                           });\n\
+                         });\n\
+                       });\n\
                      });\n\
                    });\n\
                  });\n\
@@ -234,6 +246,91 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     .unwrap();
     assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
 
+    let detail = response_json(
+        client
+            .get(format!(
+                "{}/v1/policies/detail?policy_name=A&x-key={CONTROL_PASSWORD}",
+                runtime.base_url
+            ))
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(detail["policy"]["name"], "A");
+    assert_eq!(detail["policy"]["type"], "http");
+
+    let requests = response_json(
+        client
+            .get(format!("{}/v1/requests/active", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(requests["requests"].as_array().unwrap().len(), 0);
+
+    let kill_missing = post_json(
+        &client,
+        format!("{}/requests/kill", runtime.base_url),
+        serde_json::json!({ "id": 999999 }),
+    )
+    .header("X-Key", CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert_eq!(kill_missing.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(response_json(kill_missing)["ok"], false);
+
+    let rules = response_json(
+        client
+            .get(format!("{}/v1/rules", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(rules["rule_count"], 1);
+    assert_eq!(rules["rules"][0]["rule"], "FINAL,Select");
+
+    let traffic = response_json(
+        client
+            .get(format!("{}/traffic", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert!(traffic["upload"].is_number());
+    assert!(traffic["download"].is_number());
+
+    let test_results = response_json(
+        client
+            .get(format!(
+                "{}/v1/policy_groups/test_results",
+                runtime.base_url
+            ))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert!(test_results["results"]["Select"].is_object());
+
+    let modules = client
+        .get(format!("{}/v1/modules", runtime.base_url))
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap();
+    assert_eq!(modules.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+    let modules = response_json(modules);
+    assert_eq!(modules["unsupported"], true);
+
+    let log_level = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/log/level", runtime.base_url),
+            serde_json::json!({ "level": "warning" }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert_eq!(log_level["ok"], true);
+
     let not_found = client
         .get(format!("{}/v1/not-mapped", runtime.base_url))
         .header("X-Key", CONTROL_PASSWORD)
@@ -266,6 +363,10 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     assert_eq!(result["global"], "A");
     assert_eq!(result["selected"], "B");
     assert_eq!(result["next"], "B");
+    assert_eq!(result["detail"], "A");
+    assert_eq!(result["activeRequests"], 0);
+    assert_eq!(result["ruleCount"], 1);
+    assert_eq!(result["modulesUnsupported"], true);
     assert!(
         result["rejected"]
             .as_str()

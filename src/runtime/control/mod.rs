@@ -799,6 +799,15 @@ impl ControlPlane {
                     .collect::<Vec<_>>();
                 Ok(serde_json::json!({ "policies": names, "details": policies.policies }))
             }
+            ("GET", "/policies/detail") => {
+                let Some(policy_name) = http_api_param(&body, &query, "policy_name") else {
+                    return Ok(control_error_value("policy_name is required"));
+                };
+                Ok(self.surge_policy_detail(&policy_name).await)
+            }
+            ("POST", "/policies/test") => Ok(surge_unsupported_value(
+                "policy URL testing is not mapped yet; use Spike native /spike/group-tests for group probes",
+            )),
             ("GET", "/policy_groups") => {
                 let groups = self.list_groups().await;
                 let policy_groups = groups
@@ -815,6 +824,9 @@ impl ControlPlane {
                     })
                     .collect::<Vec<_>>();
                 Ok(serde_json::json!({ "policy_groups": policy_groups }))
+            }
+            ("GET", "/policy_groups/test_results") => {
+                Ok(self.surge_policy_group_test_results().await)
             }
             ("GET", "/policy_groups/select") => {
                 let Some(group_name) = http_api_param(&body, &query, "group_name") else {
@@ -843,6 +855,29 @@ impl ControlPlane {
                     Err(error) => Ok(control_error_value(format!("{error:#}"))),
                 }
             }
+            ("POST", "/policy_groups/test") => {
+                let group = body.get("group_name").and_then(Value::as_str).unwrap_or("");
+                if group.is_empty() {
+                    return Ok(control_error_value("group_name is required"));
+                }
+                Ok(self.surge_policy_group_test(group).await)
+            }
+            ("GET", "/requests/recent") => Ok(self.surge_requests(false).await),
+            ("GET", "/requests/active") => Ok(self.surge_requests(true).await),
+            ("POST", "/requests/kill") => {
+                let Some(id) = body.get("id").and_then(Value::as_u64) else {
+                    return Ok(control_error_value("id is required"));
+                };
+                Ok(self.surge_request_kill(id).await)
+            }
+            ("GET", "/profiles/current") => Ok(surge_unsupported_value(
+                "profile text export is not exposed because it can contain secrets; use Spike native effective/diagnostic commands for redacted views",
+            )),
+            ("GET", "/profiles") | ("POST", "/profiles/switch") | ("POST", "/profiles/check") => {
+                Ok(surge_unsupported_value(
+                    "profile inventory and switching are not available in the headless runtime",
+                ))
+            }
             ("POST", "/profiles/reload") => match self.reload().await {
                 Ok(reload) => Ok(serde_json::to_value(reload)
                     .unwrap_or_else(|_| control_error_value("failed to encode reload response"))),
@@ -850,6 +885,15 @@ impl ControlPlane {
             },
             ("POST", "/dns/flush") => Ok(serde_json::to_value(self.flush_dns().await)
                 .unwrap_or_else(|_| control_error_value("failed to encode DNS flush response"))),
+            ("GET", "/dns") => Ok(surge_unsupported_value(
+                "DNS cache contents are not exposed by the compatibility API; use Spike native metrics for aggregate DNS counters",
+            )),
+            ("POST", "/test/dns_delay") => Ok(surge_unsupported_value(
+                "DNS delay tests are not mapped yet; use Spike native /spike/dns/query for diagnostic resolution",
+            )),
+            ("GET", "/modules") | ("POST", "/modules") => Ok(surge_unsupported_value(
+                "module installation and toggles are handled by the module runtime backlog and are not mapped in this API lane",
+            )),
             ("GET", "/scripting") => {
                 let snap = self.current();
                 let scripts: Vec<_> = snap
@@ -874,7 +918,9 @@ impl ControlPlane {
             }
             ("POST", "/scripting/evaluate") => {
                 let Some(name) = body.get("name").and_then(Value::as_str) else {
-                    return Ok(control_error_value("script name is required"));
+                    return Ok(control_error_value(
+                        "script_text evaluation is not mapped yet; Spike currently accepts configured script name evaluation through the native API",
+                    ));
                 };
                 let trigger = body
                     .get("trigger")
@@ -898,6 +944,29 @@ impl ControlPlane {
                     Err(error) => Ok(control_error_value(format!("{error:#}"))),
                 }
             }
+            ("POST", "/scripting/cron/evaluate") => Ok(surge_unsupported_value(
+                "cron script evaluation by name is not mapped yet; use Spike native /spike/scripts/evaluate for configured scripts",
+            )),
+            ("GET", "/devices") | ("POST", "/devices") | ("GET", "/resources/devices-icon") => {
+                Ok(surge_unsupported_value(
+                    "device management is macOS product-surface behavior and is not mapped for the Linux headless runtime",
+                ))
+            }
+            ("POST", "/stop") => Ok(surge_unsupported_value(
+                "remote engine shutdown is not exposed by the compatibility API; stop Spike via its supervisor or process signal",
+            )),
+            ("GET", "/events") => Ok(self.surge_events(&query)),
+            ("GET", "/rules") => Ok(self.surge_rules()),
+            ("GET", "/traffic") => Ok(self.surge_traffic().await),
+            ("POST", "/log/level") => {
+                let Some(level) = body.get("level").and_then(Value::as_str) else {
+                    return Ok(control_error_value("level is required"));
+                };
+                Ok(self.surge_log_level(level))
+            }
+            ("GET", "/mitm/ca") => Ok(surge_unsupported_value(
+                "MITM CA download is not exposed by the compatibility API yet",
+            )),
             _ => bail!("unsupported $httpAPI route {method} {route}"),
         }
     }
@@ -930,6 +999,150 @@ impl ControlPlane {
             bail!("unsupported $httpAPI feature `{name}`");
         };
         Ok(serde_json::json!({ "enabled": enabled }))
+    }
+
+    async fn surge_policy_detail(&self, policy_name: &str) -> Value {
+        let policies = self.list_policies().await;
+        match policies
+            .policies
+            .into_iter()
+            .find(|policy| policy.name == policy_name)
+        {
+            Some(policy) => serde_json::json!({ "policy": policy }),
+            None => control_error_value(format!("policy `{policy_name}` was not found")),
+        }
+    }
+
+    async fn surge_policy_group_test_results(&self) -> Value {
+        let groups = self.list_groups().await;
+        let mut results = serde_json::Map::new();
+        for group in groups.groups {
+            let mut members = serde_json::Map::new();
+            for member in group.member_info {
+                if member.last_test_ok.is_some()
+                    || member.last_test_ms.is_some()
+                    || member.last_udp_test_ok.is_some()
+                    || member.last_udp_test_ms.is_some()
+                {
+                    members.insert(
+                        member.name,
+                        serde_json::json!({
+                            "delay": member.last_test_ms,
+                            "ok": member.last_test_ok,
+                            "udp_delay": member.last_udp_test_ms,
+                            "udp_ok": member.last_udp_test_ok,
+                            "updated_at": member.last_test_at_unix_ms,
+                            "udp_updated_at": member.last_udp_test_at_unix_ms,
+                        }),
+                    );
+                }
+            }
+            results.insert(group.name, Value::Object(members));
+        }
+        serde_json::json!({ "results": results })
+    }
+
+    async fn surge_policy_group_test(&self, group: &str) -> Value {
+        match self.test_group(group, None).await {
+            Ok(test) => {
+                let available = test
+                    .results
+                    .iter()
+                    .filter(|result| result.ok)
+                    .map(|result| result.member.clone())
+                    .collect::<Vec<_>>();
+                serde_json::json!({ "available": available, "results": test.results })
+            }
+            Err(error) => control_error_value(format!("{error:#}")),
+        }
+    }
+
+    async fn surge_requests(&self, active: bool) -> Value {
+        let (_sequence, live, recent) = self.conn_log.snapshot().await;
+        if active {
+            serde_json::json!({ "requests": live })
+        } else {
+            serde_json::json!({ "requests": recent })
+        }
+    }
+
+    async fn surge_request_kill(&self, id: u64) -> Value {
+        match self.conn_log.kill(id).await {
+            crate::runtime::stats::KillConnectionStatus::Requested
+            | crate::runtime::stats::KillConnectionStatus::AlreadyRequested => {
+                serde_json::json!({ "ok": true, "id": id })
+            }
+            crate::runtime::stats::KillConnectionStatus::NotFound => {
+                control_error_value(format!("request {id} is not active"))
+            }
+        }
+    }
+
+    fn surge_events(&self, query: &BTreeMap<String, String>) -> Value {
+        let after = query
+            .get("after")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let limit = query
+            .get("limit")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_CONTROL_EVENT_LIMIT)
+            .clamp(1, MAX_CONTROL_EVENT_LIMIT);
+        let snapshot = self.events.snapshot(after, limit, None);
+        serde_json::json!({
+            "sequence": snapshot.sequence,
+            "events": snapshot.events,
+        })
+    }
+
+    fn surge_rules(&self) -> Value {
+        let snap = self.current();
+        let mut rules = Vec::new();
+        for section in snap.profile.sections_named("Rule") {
+            for entry in &section.entries {
+                if let crate::profile::Entry::List {
+                    value, line, file, ..
+                } = entry
+                {
+                    rules.push(serde_json::json!({
+                        "line": line,
+                        "file": file.as_ref().map(|path| path.display().to_string()),
+                        "rule": value,
+                    }));
+                }
+            }
+        }
+        serde_json::json!({
+            "rules": rules,
+            "rule_count": snap.router.rule_count(),
+        })
+    }
+
+    async fn surge_traffic(&self) -> Value {
+        let metrics = self.metrics().await;
+        serde_json::json!({
+            "upload": metrics.traffic.upload_bytes_total,
+            "download": metrics.traffic.download_bytes_total,
+            "uploadTotal": metrics.traffic.upload_bytes_total,
+            "downloadTotal": metrics.traffic.download_bytes_total,
+            "uploadSpeed": metrics.traffic.upload_bytes_per_second,
+            "downloadSpeed": metrics.traffic.download_bytes_per_second,
+            "activeUpload": metrics.traffic.active_upload_bytes,
+            "activeDownload": metrics.traffic.active_download_bytes,
+        })
+    }
+
+    fn surge_log_level(&self, level: &str) -> Value {
+        let Some(level) = crate::runtime::general::LogLevel::parse(level) else {
+            return control_error_value("level must be verbose, info, notify, or warning");
+        };
+        match self
+            .log_filter
+            .reload(tracing_subscriber::EnvFilter::new(level.env_filter()))
+        {
+            Ok(()) => serde_json::json!({ "ok": true, "level": level.env_filter() }),
+            Err(error) => control_error_value(format!("failed to update log level: {error}")),
+        }
     }
 
     pub async fn set_outbound(
@@ -3301,18 +3514,77 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
                 get(spike_outbound_global).post(spike_outbound_global_set),
             )
             .route(&format!("{prefix}/policies"), get(spike_policies))
+            .route(
+                &format!("{prefix}/policies/detail"),
+                get(surge_policy_detail),
+            )
+            .route(&format!("{prefix}/policies/test"), post(surge_unsupported))
             .route(&format!("{prefix}/policy_groups"), get(spike_policy_groups))
+            .route(
+                &format!("{prefix}/policy_groups/test_results"),
+                get(surge_policy_group_test_results),
+            )
             .route(
                 &format!("{prefix}/policy_groups/select"),
                 get(spike_policy_group_select).post(spike_policy_group_select_set),
             )
+            .route(
+                &format!("{prefix}/policy_groups/test"),
+                post(surge_policy_group_test),
+            )
+            .route(
+                &format!("{prefix}/requests/recent"),
+                get(surge_requests_recent),
+            )
+            .route(
+                &format!("{prefix}/requests/active"),
+                get(surge_requests_active),
+            )
+            .route(
+                &format!("{prefix}/requests/kill"),
+                post(surge_requests_kill),
+            )
+            .route(
+                &format!("{prefix}/profiles/current"),
+                get(surge_unsupported),
+            )
+            .route(&format!("{prefix}/profiles"), get(surge_unsupported))
+            .route(
+                &format!("{prefix}/profiles/switch"),
+                post(surge_unsupported),
+            )
+            .route(&format!("{prefix}/profiles/check"), post(surge_unsupported))
             .route(&format!("{prefix}/profiles/reload"), post(control_reload))
             .route(&format!("{prefix}/dns/flush"), post(control_dns_flush))
+            .route(&format!("{prefix}/dns"), get(surge_unsupported))
+            .route(&format!("{prefix}/test/dns_delay"), post(surge_unsupported))
+            .route(
+                &format!("{prefix}/modules"),
+                get(surge_unsupported).post(surge_unsupported),
+            )
             .route(&format!("{prefix}/scripting"), get(control_scripts))
             .route(
                 &format!("{prefix}/scripting/evaluate"),
                 post(control_script_evaluate),
             )
+            .route(
+                &format!("{prefix}/scripting/cron/evaluate"),
+                post(surge_unsupported),
+            )
+            .route(
+                &format!("{prefix}/devices"),
+                get(surge_unsupported).post(surge_unsupported),
+            )
+            .route(
+                &format!("{prefix}/resources/devices-icon"),
+                get(surge_unsupported),
+            )
+            .route(&format!("{prefix}/stop"), post(surge_unsupported))
+            .route(&format!("{prefix}/events"), get(surge_events))
+            .route(&format!("{prefix}/rules"), get(surge_rules))
+            .route(&format!("{prefix}/traffic"), get(surge_traffic))
+            .route(&format!("{prefix}/log/level"), post(surge_log_level))
+            .route(&format!("{prefix}/mitm/ca"), get(surge_unsupported))
     }
 
     routes_at("").merge(routes_at("/v1"))
@@ -3440,6 +3712,14 @@ fn control_error(status: StatusCode, error: impl Into<String>) -> Response {
 
 fn control_error_value(error: impl Into<String>) -> Value {
     serde_json::json!({ "ok": false, "error": error.into() })
+}
+
+fn surge_unsupported_value(error: impl Into<String>) -> Value {
+    serde_json::json!({
+        "ok": false,
+        "unsupported": true,
+        "error": error.into(),
+    })
 }
 
 fn parse_json_value(body: &[u8]) -> std::result::Result<serde_json::Value, &'static str> {
@@ -4710,6 +4990,113 @@ async fn spike_policy_group_select_set(
         ),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
+}
+
+async fn surge_policy_detail(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = parse_http_api_query(query.as_deref());
+    let Some(policy_name) = query.get("policy_name") else {
+        return control_error(StatusCode::BAD_REQUEST, "policy_name is required");
+    };
+    let value = state.plane.surge_policy_detail(policy_name).await;
+    let status = if value.get("ok") == Some(&Value::Bool(false)) {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    };
+    control_json(status, value)
+}
+
+async fn surge_policy_group_test_results(State(state): State<ControlApiState>) -> Response {
+    control_json(
+        StatusCode::OK,
+        state.plane.surge_policy_group_test_results().await,
+    )
+}
+
+async fn surge_policy_group_test(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let group = request
+        .get("group_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if group.is_empty() {
+        return control_error(StatusCode::BAD_REQUEST, "group_name is required");
+    }
+    let value = state.plane.surge_policy_group_test(group).await;
+    let status = if value.get("ok") == Some(&Value::Bool(false)) {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    control_json(status, value)
+}
+
+async fn surge_requests_recent(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.surge_requests(false).await)
+}
+
+async fn surge_requests_active(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.surge_requests(true).await)
+}
+
+async fn surge_requests_kill(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let Some(id) = request.get("id").and_then(Value::as_u64) else {
+        return control_error(StatusCode::BAD_REQUEST, "id is required");
+    };
+    let value = state.plane.surge_request_kill(id).await;
+    let status = if value.get("ok") == Some(&Value::Bool(false)) {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    };
+    control_json(status, value)
+}
+
+async fn surge_events(State(state): State<ControlApiState>, RawQuery(query): RawQuery) -> Response {
+    let query = parse_http_api_query(query.as_deref());
+    control_json(StatusCode::OK, state.plane.surge_events(&query))
+}
+
+async fn surge_rules(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.surge_rules())
+}
+
+async fn surge_traffic(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.surge_traffic().await)
+}
+
+async fn surge_log_level(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let Some(level) = request.get("level").and_then(Value::as_str) else {
+        return control_error(StatusCode::BAD_REQUEST, "level is required");
+    };
+    let value = state.plane.surge_log_level(level);
+    let status = if value.get("ok") == Some(&Value::Bool(false)) {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    control_json(status, value)
+}
+
+async fn surge_unsupported() -> Response {
+    control_json(
+        StatusCode::NOT_IMPLEMENTED,
+        surge_unsupported_value("this official Surge HTTP API endpoint is not mapped by Spike"),
+    )
 }
 
 async fn control_select(State(state): State<ControlApiState>, body: Bytes) -> Response {
