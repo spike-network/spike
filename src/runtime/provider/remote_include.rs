@@ -1,7 +1,7 @@
 //! Async loading for remote `#!include` documents.
 
 use crate::profile::{
-    Entry, ParseOptions, Profile, RemoteIncludeDocument, parse_file,
+    Entry, ParseOptions, Profile, RemoteIncludeDocument, apply_profile_modules, parse_file,
     parse_file_with_remote_includes, parse_str, resolve_remote_include_url,
 };
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
@@ -87,7 +87,8 @@ pub(crate) async fn load_profile_with_cache_mode(
         });
     }
     if pending.is_empty() {
-        return Ok(discovered);
+        return apply_profile_modules(discovered, path, options)
+            .with_context(|| format!("apply modules for {}", path.display()));
     }
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -225,8 +226,10 @@ pub(crate) async fn load_profile_with_cache_mode(
         .into_iter()
         .map(|(url, loaded)| (url, loaded.document))
         .collect();
-    parse_file_with_remote_includes(path, options, documents)
-        .with_context(|| format!("parse expanded profile {}", path.display()))
+    let expanded = parse_file_with_remote_includes(path, options, documents)
+        .with_context(|| format!("parse expanded profile {}", path.display()))?;
+    apply_profile_modules(expanded, path, options)
+        .with_context(|| format!("apply modules for {}", path.display()))
 }
 
 fn include_references(profile: &Profile) -> Vec<IncludeReference> {

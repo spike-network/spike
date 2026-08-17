@@ -1,0 +1,854 @@
+//! `.sgmodule` overlay support for headless profile loading.
+//!
+//! Surge stores the enabled module list outside of the profile.  Spike's
+//! headless runtime uses a small, explicit `[Module]` section in the base
+//! profile as the reproducible enable list.  Each entry is `Name = file.sgmodule`
+//! with optional comma-separated `key=value` argument overrides.  Only local
+//! module files are applied here; installed/remote module management remains a
+//! separate control-plane concern.
+
+use crate::profile::ast::{Entry, Meta, Profile, Section};
+use crate::profile::parse::{ParseError, ParseOptions, parse_str};
+use crate::profile::rule_schema::parse_rule_line;
+use crate::profile::{classify_section, normalize_section_name, split_rule_csv};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const MODULE_SECTION: &str = "Module";
+const MAX_MODULES_PER_PROFILE: usize = 64;
+const MAX_MODULE_BYTES: usize = 1024 * 1024;
+const MAX_MODULE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Apply local `.sgmodule` files declared in the profile's `[Module]` section.
+///
+/// This function intentionally does not evaluate `#!requirement`, `#!system`, or
+/// platform-only directives.  Metadata is preserved on the parsed module and
+/// argument defaults are used only for text substitution before the module is
+/// merged.
+pub(crate) fn apply_profile_modules(
+    mut profile: Profile,
+    profile_path: &Path,
+    options: &ParseOptions,
+) -> Result<Profile, ParseError> {
+    let references = module_references(&profile)?;
+    if references.is_empty() {
+        return Ok(profile);
+    }
+    if references.len() > MAX_MODULES_PER_PROFILE {
+        return Err(ParseError::Message(format!(
+            "module limit exceeded ({MAX_MODULES_PER_PROFILE})"
+        )));
+    }
+
+    let base_dir = options
+        .base_dir
+        .clone()
+        .or_else(|| profile_path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let base_canonical = base_dir.canonicalize().unwrap_or_else(|_| base_dir.clone());
+    let mut total_bytes = 0usize;
+
+    // The enable list is an input-control surface, not part of the effective
+    // Surge profile consumed by runtime validators/builders.
+    profile
+        .sections
+        .retain(|section| !section.name.eq_ignore_ascii_case(MODULE_SECTION));
+
+    for reference in references {
+        let module_path = resolve_module_path(&base_dir, &base_canonical, &reference)?;
+        let text = fs::read_to_string(&module_path).map_err(|error| ParseError::At {
+            file: reference.file_display(),
+            line: reference.line,
+            message: format!("failed to read module {}: {error}", module_path.display()),
+        })?;
+        total_bytes = total_bytes
+            .checked_add(text.len())
+            .ok_or_else(|| ParseError::Message("module total size overflow".to_string()))?;
+        if text.len() > MAX_MODULE_BYTES {
+            return Err(ParseError::At {
+                file: module_path.display().to_string(),
+                line: 1,
+                message: format!("module exceeds {MAX_MODULE_BYTES} bytes"),
+            });
+        }
+        if total_bytes > MAX_MODULE_TOTAL_BYTES {
+            return Err(ParseError::At {
+                file: module_path.display().to_string(),
+                line: 1,
+                message: format!("enabled modules exceed {MAX_MODULE_TOTAL_BYTES} bytes in total"),
+            });
+        }
+
+        let discovery = parse_str(
+            &text,
+            &ParseOptions {
+                expand_includes: false,
+                keep_comments: options.keep_comments,
+                max_include_depth: options.max_include_depth,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| module_parse_error(&module_path, error))?;
+        let mut arguments = module_default_arguments(&discovery.meta)?;
+        arguments.extend(reference.arguments.clone());
+        let expanded = substitute_module_arguments(&text, &arguments)?;
+        let module = parse_str(
+            &expanded,
+            &ParseOptions {
+                expand_includes: options.expand_includes,
+                base_dir: module_path.parent().map(Path::to_path_buf),
+                keep_comments: options.keep_comments,
+                max_include_depth: options.max_include_depth,
+            },
+        )
+        .map_err(|error| module_parse_error(&module_path, error))?;
+        validate_module_sections(&module)?;
+        merge_module(&mut profile, module)?;
+    }
+
+    Ok(profile)
+}
+
+#[derive(Debug, Clone)]
+struct ModuleReference {
+    name: String,
+    path: String,
+    arguments: BTreeMap<String, String>,
+    line: usize,
+    file: Option<PathBuf>,
+}
+
+impl ModuleReference {
+    fn file_display(&self) -> String {
+        self.file
+            .as_ref()
+            .map(|file| file.display().to_string())
+            .unwrap_or_else(|| "<module-list>".to_string())
+    }
+}
+
+fn module_references(profile: &Profile) -> Result<Vec<ModuleReference>, ParseError> {
+    let mut references = Vec::new();
+    for section in profile.sections_named(MODULE_SECTION) {
+        for entry in &section.entries {
+            match entry {
+                Entry::Named {
+                    name,
+                    body,
+                    line,
+                    file,
+                    ..
+                } => {
+                    let fields = split_rule_csv(body).map_err(|error| ParseError::At {
+                        file: file
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "<module-list>".to_string()),
+                        line: *line,
+                        message: format!("invalid module entry `{name}`: {error}"),
+                    })?;
+                    let Some(path) = fields
+                        .first()
+                        .map(|value| value.trim())
+                        .filter(|value| !value.is_empty())
+                    else {
+                        return Err(ParseError::At {
+                            file: file
+                                .as_ref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "<module-list>".to_string()),
+                            line: *line,
+                            message: format!("module `{name}` is missing a .sgmodule path"),
+                        });
+                    };
+                    let mut arguments = BTreeMap::new();
+                    for field in fields.iter().skip(1) {
+                        let (key, value) = parse_argument_assignment(field, file.as_ref(), *line)?;
+                        arguments.insert(key, value);
+                    }
+                    references.push(ModuleReference {
+                        name: name.clone(),
+                        path: path.to_string(),
+                        arguments,
+                        line: *line,
+                        file: file.clone(),
+                    });
+                }
+                Entry::List { line, file, .. }
+                | Entry::KeyValue { line, file, .. }
+                | Entry::Include { line, file, .. }
+                | Entry::Comment { line, file, .. } => {
+                    return Err(ParseError::At {
+                        file: file
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "<module-list>".to_string()),
+                        line: *line,
+                        message: "[Module] entries must use `Name = file.sgmodule[, key=value]`"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(references)
+}
+
+fn resolve_module_path(
+    base_dir: &Path,
+    base_canonical: &Path,
+    reference: &ModuleReference,
+) -> Result<PathBuf, ParseError> {
+    if looks_like_url(&reference.path) {
+        return Err(ParseError::At {
+            file: reference.file_display(),
+            line: reference.line,
+            message: format!(
+                "module `{}` uses remote URL {}; installed/remote module management is not supported by this loader",
+                reference.name,
+                redact_url(&reference.path)
+            ),
+        });
+    }
+    let path = Path::new(&reference.path);
+    if path.extension().and_then(|value| value.to_str()) != Some("sgmodule") {
+        return Err(ParseError::At {
+            file: reference.file_display(),
+            line: reference.line,
+            message: format!(
+                "module `{}` must reference a .sgmodule file",
+                reference.name
+            ),
+        });
+    }
+    let resolved = if path.is_absolute() {
+        base_dir.join(path.strip_prefix("/").unwrap_or(path))
+    } else {
+        base_dir.join(path)
+    };
+    let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+    if !canonical.starts_with(base_canonical) {
+        return Err(ParseError::At {
+            file: reference.file_display(),
+            line: reference.line,
+            message: format!("module `{}` escapes profile directory", reference.name),
+        });
+    }
+    Ok(resolved)
+}
+
+fn module_parse_error(path: &Path, error: ParseError) -> ParseError {
+    match error {
+        ParseError::At { line, message, .. } => ParseError::At {
+            file: path.display().to_string(),
+            line,
+            message,
+        },
+        ParseError::Message(message) => ParseError::At {
+            file: path.display().to_string(),
+            line: 1,
+            message,
+        },
+        ParseError::Io(error) => ParseError::At {
+            file: path.display().to_string(),
+            line: 1,
+            message: error.to_string(),
+        },
+    }
+}
+
+fn module_default_arguments(meta: &[Meta]) -> Result<BTreeMap<String, String>, ParseError> {
+    let mut arguments = BTreeMap::new();
+    for item in meta {
+        if item.key.eq_ignore_ascii_case("arguments") {
+            for pair in item.value.split('&').filter(|value| !value.is_empty()) {
+                let (key, value) = parse_query_pair(pair, item.file.as_ref(), item.line)?;
+                arguments.insert(key, value);
+            }
+        }
+    }
+    Ok(arguments)
+}
+
+fn parse_argument_assignment(
+    value: &str,
+    file: Option<&PathBuf>,
+    line: usize,
+) -> Result<(String, String), ParseError> {
+    let (key, value) = value.split_once('=').ok_or_else(|| ParseError::At {
+        file: file
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<module-list>".to_string()),
+        line,
+        message: format!("module argument `{value}` must use key=value"),
+    })?;
+    let key = validate_argument_key(key.trim(), file, line)?;
+    Ok((key, value.trim().to_string()))
+}
+
+fn parse_query_pair(
+    pair: &str,
+    file: Option<&PathBuf>,
+    line: usize,
+) -> Result<(String, String), ParseError> {
+    let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+    let key = percent_decode(key).map_err(|message| ParseError::At {
+        file: file
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<module>".to_string()),
+        line,
+        message,
+    })?;
+    let value = percent_decode(value).map_err(|message| ParseError::At {
+        file: file
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<module>".to_string()),
+        line,
+        message,
+    })?;
+    let key = validate_argument_key(&key, file, line)?;
+    Ok((key, value))
+}
+
+fn validate_argument_key(
+    key: &str,
+    file: Option<&PathBuf>,
+    line: usize,
+) -> Result<String, ParseError> {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        || key.eq_ignore_ascii_case("APPEND")
+        || key.eq_ignore_ascii_case("INSERT")
+    {
+        return Err(ParseError::At {
+            file: file
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<module>".to_string()),
+            line,
+            message: format!("invalid module argument name `{key}`"),
+        });
+    }
+    Ok(key.to_string())
+}
+
+fn substitute_module_arguments(
+    text: &str,
+    arguments: &BTreeMap<String, String>,
+) -> Result<String, ParseError> {
+    let mut out = text.to_string();
+    for (key, value) in arguments {
+        let placeholder = format!("%{key}%");
+        out = out.replace(&placeholder, value);
+    }
+    if let Some(placeholder) = find_unresolved_placeholder(&out) {
+        return Err(ParseError::Message(format!(
+            "unresolved module argument placeholder `{placeholder}`"
+        )));
+    }
+    Ok(out)
+}
+
+fn find_unresolved_placeholder(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i > start + 1 && i < bytes.len() && bytes[i] == b'%' {
+                let name = &input[start + 1..i];
+                if !name.eq_ignore_ascii_case("APPEND") && !name.eq_ignore_ascii_case("INSERT") {
+                    return Some(input[start..=i].to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn validate_module_sections(module: &Profile) -> Result<(), ParseError> {
+    for section in &module.sections {
+        if section.name.eq_ignore_ascii_case("Proxy")
+            || section.name.eq_ignore_ascii_case("Proxy Group")
+        {
+            return Err(section_error(
+                section,
+                "modules cannot adjust [Proxy] or [Proxy Group] sections",
+            ));
+        }
+        if section.name.eq_ignore_ascii_case(MODULE_SECTION) {
+            return Err(section_error(
+                section,
+                "nested [Module] sections are not supported in .sgmodule files",
+            ));
+        }
+        if section.name.eq_ignore_ascii_case("MITM") {
+            for entry in &section.entries {
+                if let Entry::KeyValue {
+                    key, line, file, ..
+                } = entry
+                    && !key.eq_ignore_ascii_case("hostname")
+                    && !key.eq_ignore_ascii_case("skip-server-cert-verify")
+                {
+                    return Err(ParseError::At {
+                        file: file
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "<module>".to_string()),
+                        line: *line,
+                        message: format!(
+                            "modules may only adjust MITM hostname and skip-server-cert-verify, not `{key}`"
+                        ),
+                    });
+                }
+            }
+        }
+        if section.name.eq_ignore_ascii_case("Rule") {
+            for entry in &section.entries {
+                if let Entry::List {
+                    value, line, file, ..
+                } = entry
+                {
+                    let rule = parse_rule_line(value).map_err(|error| ParseError::At {
+                        file: file
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "<module>".to_string()),
+                        line: *line,
+                        message: error,
+                    })?;
+                    let policy = rule.policy.as_deref().unwrap_or("");
+                    if !matches_internal_rule_policy(policy) {
+                        return Err(ParseError::At {
+                            file: file
+                                .as_ref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "<module>".to_string()),
+                            line: *line,
+                            message: format!(
+                                "module rule policy `{policy}` is not allowed; use DIRECT, REJECT, or REJECT-TINYGIF"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        if !is_supported_module_section(section) {
+            return Err(section_error(
+                section,
+                format!("section [{}] is not supported in modules", section.raw_name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_supported_module_section(section: &Section) -> bool {
+    if section.name.eq_ignore_ascii_case("General")
+        || section.name.eq_ignore_ascii_case("MITM")
+        || section.name.eq_ignore_ascii_case("WireGuard")
+        || section.name.eq_ignore_ascii_case("Ruleset")
+        || section.name.eq_ignore_ascii_case("Rule")
+        || section.name.eq_ignore_ascii_case("Script")
+        || section.name.eq_ignore_ascii_case("URL Rewrite")
+        || section.name.eq_ignore_ascii_case("Header Rewrite")
+        || section.name.eq_ignore_ascii_case("Host")
+    {
+        return true;
+    }
+    false
+}
+
+fn matches_internal_rule_policy(policy: &str) -> bool {
+    policy.eq_ignore_ascii_case("DIRECT")
+        || policy.eq_ignore_ascii_case("REJECT")
+        || policy.eq_ignore_ascii_case("REJECT-TINYGIF")
+}
+
+fn section_error(section: &Section, message: impl Into<String>) -> ParseError {
+    ParseError::At {
+        file: section
+            .file
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<module>".to_string()),
+        line: section.line,
+        message: message.into(),
+    }
+}
+
+fn merge_module(profile: &mut Profile, module: Profile) -> Result<(), ParseError> {
+    for section in module.sections {
+        if is_key_value_merge_section(&section) {
+            merge_key_value_section(profile, section)?;
+        } else {
+            prepend_section_entries(profile, section);
+        }
+    }
+    Ok(())
+}
+
+fn is_key_value_merge_section(section: &Section) -> bool {
+    section.name.eq_ignore_ascii_case("General")
+        || section.name.eq_ignore_ascii_case("MITM")
+        || section.name.eq_ignore_ascii_case("WireGuard")
+}
+
+fn merge_key_value_section(
+    profile: &mut Profile,
+    module_section: Section,
+) -> Result<(), ParseError> {
+    let target = ensure_section(profile, &module_section);
+    for entry in module_section.entries {
+        let Entry::KeyValue {
+            key,
+            value,
+            requirement,
+            line,
+            file,
+            raw,
+        } = entry
+        else {
+            continue;
+        };
+        let op = MergeValue::parse(&value);
+        let existing_index = target.entries.iter().rposition(|entry| match entry {
+            Entry::KeyValue { key: existing, .. } => existing.eq_ignore_ascii_case(&key),
+            _ => false,
+        });
+        let merged_value = match (op, existing_index) {
+            (MergeValue::Override(value), _) => value.to_string(),
+            (MergeValue::Append(value), Some(index)) => {
+                let existing = key_value_at(&target.entries[index]);
+                append_value(existing, value)
+            }
+            (MergeValue::Insert(value), Some(index)) => {
+                let existing = key_value_at(&target.entries[index]);
+                insert_value(value, existing)
+            }
+            (MergeValue::Append(value) | MergeValue::Insert(value), None) => value.to_string(),
+        };
+        let new_entry = Entry::KeyValue {
+            key,
+            value: merged_value,
+            requirement,
+            line,
+            file,
+            raw,
+        };
+        if let Some(index) = existing_index {
+            target.entries[index] = new_entry;
+        } else {
+            target.entries.push(new_entry);
+        }
+    }
+    Ok(())
+}
+
+fn prepend_section_entries(profile: &mut Profile, module_section: Section) {
+    let target = ensure_section(profile, &module_section);
+    let mut entries = module_section.entries;
+    entries.extend(target.entries.clone());
+    target.entries = entries;
+}
+
+fn ensure_section<'a>(profile: &'a mut Profile, section: &Section) -> &'a mut Section {
+    if let Some(index) = profile.sections.iter().position(|existing| {
+        existing.name.eq_ignore_ascii_case(&section.name) && existing.arg == section.arg
+    }) {
+        return &mut profile.sections[index];
+    }
+    profile.sections.push(Section {
+        raw_name: section.raw_name.clone(),
+        name: normalize_section_name(&section.name),
+        arg: section.arg.clone(),
+        kind: classify_section(&section.name),
+        entries: Vec::new(),
+        line: section.line,
+        file: section.file.clone(),
+    });
+    profile.sections.last_mut().expect("just pushed section")
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MergeValue<'a> {
+    Override(&'a str),
+    Append(&'a str),
+    Insert(&'a str),
+}
+
+impl<'a> MergeValue<'a> {
+    fn parse(value: &'a str) -> Self {
+        let trimmed = value.trim_start();
+        if let Some(rest) = strip_merge_token(trimmed, "%APPEND%") {
+            Self::Append(rest.trim_start())
+        } else if let Some(rest) = strip_merge_token(trimmed, "%INSERT%") {
+            Self::Insert(rest.trim_start())
+        } else {
+            Self::Override(value)
+        }
+    }
+}
+
+fn strip_merge_token<'a>(value: &'a str, token: &str) -> Option<&'a str> {
+    if value.len() >= token.len() && value[..token.len()].eq_ignore_ascii_case(token) {
+        Some(&value[token.len()..])
+    } else {
+        None
+    }
+}
+
+fn key_value_at(entry: &Entry) -> &str {
+    match entry {
+        Entry::KeyValue { value, .. } => value,
+        _ => "",
+    }
+}
+
+fn append_value(existing: &str, addition: &str) -> String {
+    if existing.trim().is_empty() {
+        addition.to_string()
+    } else if addition.trim().is_empty() {
+        existing.to_string()
+    } else {
+        format!("{}, {}", existing.trim_end(), addition.trim_start())
+    }
+}
+
+fn insert_value(addition: &str, existing: &str) -> String {
+    if existing.trim().is_empty() {
+        addition.to_string()
+    } else if addition.trim().is_empty() {
+        existing.to_string()
+    } else {
+        format!("{}, {}", addition.trim_end(), existing.trim_start())
+    }
+}
+
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return Err("invalid percent escape in module arguments".to_string());
+                }
+                let hi = hex(bytes[index + 1])?;
+                let lo = hex(bytes[index + 2])?;
+                out.push((hi << 4) | lo);
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| "module arguments must be UTF-8".to_string())
+}
+
+fn hex(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("invalid percent escape in module arguments".to_string()),
+    }
+}
+
+fn looks_like_url(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn redact_url(value: &str) -> String {
+    match reqwest::Url::parse(value) {
+        Ok(mut url) => {
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{Entry, ParseOptions, parse_file};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("spike-module-{name}-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn key_value<'a>(profile: &'a Profile, section: &str, key: &str) -> &'a str {
+        profile
+            .first_section(section)
+            .unwrap_or_else(|| panic!("missing section {section}"))
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::KeyValue {
+                    key: existing,
+                    value,
+                    ..
+                } if existing.eq_ignore_ascii_case(key) => Some(value.as_str()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing key {key}"))
+    }
+
+    fn list_values<'a>(profile: &'a Profile, section: &str) -> Vec<&'a str> {
+        profile
+            .first_section(section)
+            .unwrap_or_else(|| panic!("missing section {section}"))
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::List { value, .. } => Some(value.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn local_module_overlays_key_values_and_prepends_rules() {
+        let dir = temp_dir("overlay");
+        let profile_path = dir.join("profile.conf");
+        fs::write(
+            dir.join("feature.sgmodule"),
+            "#!name=Feature\n\
+             #!arguments=host=ads.example.test\n\
+             [General]\n\
+             always-real-ip = %APPEND% %host%\n\
+             [MITM]\n\
+             hostname = %INSERT% %host%\n\
+             [Rule]\n\
+             DOMAIN,%host%,REJECT\n",
+        )
+        .unwrap();
+        fs::write(
+            &profile_path,
+            "[General]\n\
+             always-real-ip = api.example.test\n\
+             [MITM]\n\
+             hostname = base.example.test\n\
+             [Module]\n\
+             Feature = feature.sgmodule, host=blocked.example.test\n\
+             [Rule]\n\
+             FINAL,DIRECT\n",
+        )
+        .unwrap();
+
+        let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
+        let applied =
+            apply_profile_modules(parsed, &profile_path, &ParseOptions::default()).unwrap();
+
+        assert!(applied.first_section("Module").is_none());
+        assert_eq!(
+            key_value(&applied, "General", "always-real-ip"),
+            "api.example.test, blocked.example.test"
+        );
+        assert_eq!(
+            key_value(&applied, "MITM", "hostname"),
+            "blocked.example.test, base.example.test"
+        );
+        assert_eq!(
+            list_values(&applied, "Rule"),
+            vec!["DOMAIN,blocked.example.test,REJECT", "FINAL,DIRECT"]
+        );
+    }
+
+    #[test]
+    fn rejects_proxy_sections_and_non_internal_rule_policies() {
+        let dir = temp_dir("reject");
+        let profile_path = dir.join("profile.conf");
+        fs::write(
+            &profile_path,
+            "[Module]\nBad = bad.sgmodule\nBadRule = bad-rule.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("bad.sgmodule"),
+            "[Proxy]\nA = http, proxy.example.test, 8080\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("bad-rule.sgmodule"),
+            "[Rule]\nDOMAIN,ads.example.test,Proxy\n",
+        )
+        .unwrap();
+        let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
+        let error = apply_profile_modules(parsed, &profile_path, &ParseOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("modules cannot adjust [Proxy]"),
+            "unexpected error: {error}"
+        );
+
+        fs::write(
+            &profile_path,
+            "[Module]\nBadRule = bad-rule.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
+        let error = apply_profile_modules(parsed, &profile_path, &ParseOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("module rule policy `Proxy` is not allowed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn rejects_remote_and_escaping_modules() {
+        let dir = temp_dir("path");
+        let profile_path = dir.join("profile.conf");
+        fs::write(
+            &profile_path,
+            "[Module]\nRemote = https://modules.example.test/a.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
+        let error = apply_profile_modules(parsed, &profile_path, &ParseOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("remote URL"), "unexpected error: {error}");
+
+        fs::write(
+            &profile_path,
+            "[Module]\nEscape = ../outside.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
+        let error = apply_profile_modules(parsed, &profile_path, &ParseOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("escapes profile directory"),
+            "unexpected error: {error}"
+        );
+    }
+}

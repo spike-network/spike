@@ -6,6 +6,7 @@ mod device;
 mod diag;
 mod general;
 mod group_schema;
+mod module;
 mod parse;
 mod port_forwarding;
 mod proxy_schema;
@@ -32,6 +33,7 @@ pub use group_schema::{
     COMMON_GROUP_PARAMS, GROUP_TYPES, GroupTypeSchema, ParsedGroup, lookup_group_type,
     parse_group_body, validate_groups,
 };
+pub(crate) use module::apply_profile_modules;
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str};
 pub(crate) use parse::{
     RemoteIncludeDocument, parse_file_with_remote_includes, resolve_remote_include_url,

@@ -967,6 +967,10 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             CapabilityStatus::Partial,
             "JavaScript runs in a bounded QuickJS-NG sandbox with the documented host globals; $httpAPI invokes the in-process Surge-compatible control surface without network credentials",
         ),
+        "module" => classified(
+            CapabilityStatus::Partial,
+            "local .sgmodule overlays declared by the headless enable list are applied before validation; installed and remote module management is not implemented",
+        ),
         "mtproto" => classified(
             CapabilityStatus::Active,
             "Telegram MTProxy inbound: secret auth, DC map, PROTOCOL,MTProto, AES-CTR relay",
