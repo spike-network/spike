@@ -2587,7 +2587,10 @@ async fn load_snapshot_at_revision(
         }
     };
     let port_forwarding: Arc<[_]> = crate::profile::parse_port_forwarding(&profile)?.into();
-    let http_inspect = crate::runtime::http_inspect::HttpInspectConfig::from_profile(&profile)?;
+    let http_inspect = crate::runtime::http_inspect::HttpInspectConfig::from_profile(
+        &profile,
+        profile_path.parent().unwrap_or_else(|| Path::new(".")),
+    )?;
 
     let loaded_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

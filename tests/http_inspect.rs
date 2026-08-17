@@ -276,6 +276,27 @@ async fn body_rewrite_replaces_plaintext_response() {
 }
 
 #[tokio::test]
+async fn map_local_returns_text_without_origin() {
+    let spike = start_spike(
+        "[General]\nloglevel = error\n\
+         [Map Local]\n^http://mock.example.test/json data-type=text data=\"{}\" status-code=500\n\
+         [Rule]\nFINAL,DIRECT\n"
+            .into(),
+    )
+    .await;
+    let mut client = TcpStream::connect(spike.address).await.unwrap();
+    client
+        .write_all(b"GET http://mock.example.test/json HTTP/1.1\r\nHost: mock.example.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 500 "), "{response}");
+    assert!(response.contains("{}"), "{response}");
+}
+
+#[tokio::test]
 async fn mitm_connect_applies_url_reject() {
     spike_core::runtime::ensure_rustls_provider();
     let (encoded, _) = test_ca();

@@ -1,6 +1,7 @@
 //! Bounded HTTP inspection: MITM, URL Rewrite, and Header Rewrite.
 
 pub(crate) mod body;
+pub(crate) mod map_local;
 pub(crate) mod mitm;
 pub(crate) mod peek;
 pub(crate) mod quic_sni;
@@ -10,9 +11,11 @@ use crate::profile::Profile;
 use crate::runtime::general::GeneralSettings;
 use anyhow::Result;
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) use body::{BodyDirection, BodyRewriteRules};
+pub(crate) use map_local::MapLocalRules;
 pub(crate) use mitm::MitmRuntime;
 pub(crate) use peek::{InspectHint, PrefixedStream, peek_inspect_hint};
 pub(crate) use quic_sni::quic_initial_sni;
@@ -22,6 +25,7 @@ pub(crate) use rewrite::{RewriteRules, UrlRewriteOutcome};
 pub(crate) struct HttpInspectConfig {
     pub rewrite: RewriteRules,
     pub body: BodyRewriteRules,
+    pub map_local: MapLocalRules,
     pub mitm: Option<Arc<MitmRuntime>>,
 }
 
@@ -33,10 +37,11 @@ pub(crate) enum InspectAction {
 }
 
 impl HttpInspectConfig {
-    pub(crate) fn from_profile(profile: &Profile) -> Result<Arc<Self>> {
+    pub(crate) fn from_profile(profile: &Profile, base_dir: &Path) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             rewrite: RewriteRules::from_profile(profile)?,
             body: BodyRewriteRules::from_profile(profile)?,
+            map_local: MapLocalRules::from_profile(profile, base_dir)?,
             mitm: MitmRuntime::from_profile(profile)?,
         }))
     }
@@ -45,6 +50,7 @@ impl HttpInspectConfig {
         !self.rewrite.url.is_empty()
             || !self.rewrite.headers.is_empty()
             || !self.body.is_empty()
+            || !self.map_local.is_empty()
             || self.mitm.is_some()
     }
 

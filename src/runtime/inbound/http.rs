@@ -350,6 +350,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 return Ok(());
             }
         };
+        if write_map_local_response(&ctx, &mut client, &headers, &target).await? {
+            return Ok(());
+        }
         let mut meta = base_meta(
             peer,
             ctx.in_port,
@@ -1892,6 +1895,42 @@ fn has_non_identity_content_encoding(fields: &[HeaderField]) -> bool {
     })
 }
 
+async fn write_map_local_response<S>(
+    ctx: &InboundCtx,
+    client: &mut BufferedStream<S>,
+    headers: &ParsedRequestHeaders,
+    url: &str,
+) -> Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(mapped) = ctx.http_inspect.map_local.resolve(url)? else {
+        return Ok(false);
+    };
+    discard_request_body(client, headers).await?;
+    client.write_all(&mapped.bytes()).await?;
+    Ok(true)
+}
+
+async fn discard_request_body<S>(
+    client: &mut BufferedStream<S>,
+    headers: &ParsedRequestHeaders,
+) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    match headers.body {
+        RequestBodyKind::None | RequestBodyKind::ContentLength(0) => {}
+        RequestBodyKind::ContentLength(length) => {
+            tokio::io::copy(&mut (&mut *client).take(length), &mut tokio::io::sink()).await?;
+        }
+        RequestBodyKind::Chunked => {
+            forward_chunked_body(client, &mut tokio::io::sink()).await?;
+        }
+    }
+    Ok(())
+}
+
 fn can_rewrite_request_body(headers: &ParsedRequestHeaders) -> bool {
     !headers.expect_continue
         && !headers.upgrade_requested
@@ -2221,6 +2260,9 @@ where
                 return Ok(());
             }
             return Err(error);
+        }
+        if write_map_local_response(ctx, &mut client, &headers, &request_url).await? {
+            return Ok(());
         }
         let (dest_host, dest_port, path) =
             parse_absolute_url(&request_url, headers.upgrade_requested)?;
