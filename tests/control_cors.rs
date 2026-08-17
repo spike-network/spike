@@ -125,7 +125,7 @@ fn preflight_bypasses_auth() {
         .client()
         .request(
             reqwest::Method::OPTIONS,
-            format!("{}/select", runtime.base_url),
+            format!("{}/spike/select", runtime.base_url),
         )
         .header("Origin", TEST_ORIGIN)
         .header("Access-Control-Request-Method", "POST")
@@ -179,7 +179,7 @@ fn cross_origin_authorized_read() {
     let runtime = RunningSpike::start();
     let response = runtime
         .client()
-        .get(format!("{}/status", runtime.base_url))
+        .get(format!("{}/spike/status", runtime.base_url))
         .header("Origin", TEST_ORIGIN)
         .bearer_auth(CONTROL_PASSWORD)
         .send()
@@ -202,7 +202,7 @@ fn cross_origin_unauthorized_error_is_readable() {
     let runtime = RunningSpike::start();
     let response = runtime
         .client()
-        .get(format!("{}/status", runtime.base_url))
+        .get(format!("{}/spike/status", runtime.base_url))
         .header("Origin", TEST_ORIGIN)
         .bearer_auth("definitely-wrong-secret")
         .send()
@@ -222,7 +222,7 @@ fn sse_stream_response_carries_cors_headers() {
     let runtime = RunningSpike::start();
     let response = runtime
         .client()
-        .get(format!("{}/logs/stream?after=0", runtime.base_url))
+        .get(format!("{}/spike/logs/stream?after=0", runtime.base_url))
         .header("Origin", TEST_ORIGIN)
         .bearer_auth(CONTROL_PASSWORD)
         .send()
@@ -250,7 +250,7 @@ fn cors_headers_on_not_found() {
     let runtime = RunningSpike::start();
     let response = runtime
         .client()
-        .get(format!("{}/definitely-missing", runtime.base_url))
+        .get(format!("{}/spike/definitely-missing", runtime.base_url))
         .header("Origin", TEST_ORIGIN)
         .bearer_auth(CONTROL_PASSWORD)
         .send()
