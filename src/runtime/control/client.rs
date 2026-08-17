@@ -447,6 +447,12 @@ pub struct ControlTrafficMetrics {
     pub download_bytes_total: u64,
     pub active_upload_bytes: u64,
     pub active_download_bytes: u64,
+    #[serde(default)]
+    pub upload_bytes_per_second: u64,
+    #[serde(default)]
+    pub download_bytes_per_second: u64,
+    #[serde(default)]
+    pub sampled_at_unix_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

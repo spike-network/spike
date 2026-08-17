@@ -18,7 +18,19 @@ pub(crate) const LATENCY_BUCKETS_MS: [u64; 12] = [
 pub(crate) struct TrafficMetricsSnapshot {
     pub upload_bytes_total: u64,
     pub download_bytes_total: u64,
+    pub upload_bytes_per_second: u64,
+    pub download_bytes_per_second: u64,
+    pub sampled_at_unix_ms: u64,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct TrafficRateWindow {
+    upload_total: u64,
+    download_total: u64,
+    sampled_at: Instant,
+}
+
+pub(crate) const TRAFFIC_RATE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LatencyHistogramSnapshot {
@@ -106,6 +118,10 @@ pub(crate) struct RuntimeMetrics {
     smart_tcp_unsupported_platform: AtomicU64,
     smart_tcp_unsupported_transport: AtomicU64,
     smart_tcp_sampling_errors: AtomicU64,
+    upload_bytes_per_second: AtomicU64,
+    download_bytes_per_second: AtomicU64,
+    sampled_at_unix_ms: AtomicU64,
+    rate_window: StdMutex<Option<TrafficRateWindow>>,
 }
 
 impl RuntimeMetrics {
@@ -164,7 +180,50 @@ impl RuntimeMetrics {
         TrafficMetricsSnapshot {
             upload_bytes_total: self.upload_bytes_total.load(Ordering::Relaxed),
             download_bytes_total: self.download_bytes_total.load(Ordering::Relaxed),
+            upload_bytes_per_second: self.upload_bytes_per_second.load(Ordering::Relaxed),
+            download_bytes_per_second: self.download_bytes_per_second.load(Ordering::Relaxed),
+            sampled_at_unix_ms: self.sampled_at_unix_ms.load(Ordering::Relaxed),
         }
+    }
+
+    pub(crate) fn sample_traffic_rate(&self, now: Instant, sampled_at_unix_ms: u64) {
+        let upload_total = self.upload_bytes_total.load(Ordering::Relaxed);
+        let download_total = self.download_bytes_total.load(Ordering::Relaxed);
+        let mut window = self
+            .rate_window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(previous) = *window else {
+            *window = Some(TrafficRateWindow {
+                upload_total,
+                download_total,
+                sampled_at: now,
+            });
+            self.sampled_at_unix_ms
+                .store(sampled_at_unix_ms, Ordering::Relaxed);
+            return;
+        };
+        let elapsed_ms = now
+            .saturating_duration_since(previous.sampled_at)
+            .as_millis();
+        if elapsed_ms == 0 {
+            return;
+        }
+        self.upload_bytes_per_second.store(
+            bytes_per_second(upload_total, previous.upload_total, elapsed_ms),
+            Ordering::Relaxed,
+        );
+        self.download_bytes_per_second.store(
+            bytes_per_second(download_total, previous.download_total, elapsed_ms),
+            Ordering::Relaxed,
+        );
+        self.sampled_at_unix_ms
+            .store(sampled_at_unix_ms, Ordering::Relaxed);
+        *window = Some(TrafficRateWindow {
+            upload_total,
+            download_total,
+            sampled_at: now,
+        });
     }
 
     pub(crate) fn latency_snapshot(&self) -> RuntimeLatencyMetricsSnapshot {
@@ -202,6 +261,27 @@ fn saturating_atomic_add(counter: &AtomicU64, amount: u64) {
     let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(current.saturating_add(amount))
     });
+}
+
+fn bytes_per_second(current: u64, previous: u64, elapsed_ms: u128) -> u64 {
+    let delta = u128::from(current.saturating_sub(previous));
+    u64::try_from(delta.saturating_mul(1_000) / elapsed_ms).unwrap_or(u64::MAX)
+}
+
+fn unix_time_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+pub(crate) async fn run_traffic_rate_sampler(metrics: Arc<RuntimeMetrics>) {
+    let mut ticker = tokio::time::interval(TRAFFIC_RATE_SAMPLE_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        metrics.sample_traffic_rate(Instant::now(), unix_time_millis());
+    }
 }
 
 pub(crate) const CONNECTION_KILLED_ERROR: &str = "connection killed by control API";
@@ -1172,6 +1252,7 @@ mod auth_tests {
             TrafficMetricsSnapshot {
                 upload_bytes_total: u64::MAX,
                 download_bytes_total: u64::MAX,
+                ..TrafficMetricsSnapshot::default()
             }
         );
     }
@@ -1231,6 +1312,7 @@ mod auth_tests {
             TrafficMetricsSnapshot {
                 upload_bytes_total: expected,
                 download_bytes_total: expected * 2,
+                ..TrafficMetricsSnapshot::default()
             }
         );
         let histogram = metrics.latency_snapshot().outbound_connect;
@@ -1238,5 +1320,40 @@ mod auth_tests {
         assert_eq!(histogram.sum_microseconds, expected * 50_000);
         assert_eq!(histogram.buckets.last().copied(), Some(expected));
         assert!(histogram.buckets.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn traffic_rate_uses_windowed_byte_delta() {
+        let metrics = RuntimeMetrics::new();
+        let start = Instant::now();
+        metrics.sample_traffic_rate(start, 1_000);
+        assert_eq!(
+            metrics.traffic_snapshot(),
+            TrafficMetricsSnapshot {
+                sampled_at_unix_ms: 1_000,
+                ..TrafficMetricsSnapshot::default()
+            }
+        );
+
+        metrics.upload_bytes_total.store(2_000, Ordering::Relaxed);
+        metrics.download_bytes_total.store(4_000, Ordering::Relaxed);
+        metrics.sample_traffic_rate(start + Duration::from_millis(0), 1_500);
+        assert_eq!(
+            metrics.traffic_snapshot().upload_bytes_per_second,
+            0,
+            "zero-elapsed samples must not change the published rate"
+        );
+
+        metrics.sample_traffic_rate(start + Duration::from_secs(2), 3_000);
+        assert_eq!(
+            metrics.traffic_snapshot(),
+            TrafficMetricsSnapshot {
+                upload_bytes_total: 2_000,
+                download_bytes_total: 4_000,
+                upload_bytes_per_second: 1_000,
+                download_bytes_per_second: 2_000,
+                sampled_at_unix_ms: 3_000,
+            }
+        );
     }
 }

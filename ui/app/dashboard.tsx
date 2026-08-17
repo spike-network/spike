@@ -23,6 +23,7 @@ import {
 	type ControlGroupTestTasks,
 	type ControlLogEntry,
 	type ControlLogs,
+	type ControlMetrics,
 	type ControlProvider,
 	type ControlProviderRefreshResult,
 	type ControlProviders,
@@ -88,6 +89,20 @@ function duration(value?: number): string {
 	if (value < 1000) return `${value} ms`;
 	if (value < 60_000) return `${(value / 1000).toFixed(1)} s`;
 	return `${Math.floor(value / 60_000)}m ${Math.round((value % 60_000) / 1000)}s`;
+}
+
+function formatByteCount(bytes?: number): string {
+	const value = Number.isFinite(bytes) ? Math.max(0, Number(bytes)) : 0;
+	if (value < 1024) return `${Math.round(value)} B`;
+	if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+	if (value < 1024 * 1024 * 1024) {
+		return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+	}
+	return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function formatRate(bytesPerSecond?: number): string {
+	return `${formatByteCount(bytesPerSecond)}/s`;
 }
 
 function latencyClass(latency?: number | null): string {
@@ -547,6 +562,31 @@ export function Dashboard() {
 		loadOverview,
 		overview?.capabilities.runtime_event_stream,
 	]);
+
+	useEffect(() => {
+		if (phase !== "connected" || !connection) return;
+		let cancelled = false;
+		const tick = async () => {
+			try {
+				const metrics = await apiFetch<ControlMetrics>(
+					connection,
+					"/metrics.json",
+				);
+				if (cancelled) return;
+				setOverview((current) =>
+					current ? { ...current, metrics } : current,
+				);
+			} catch {
+				// Keep the last snapshot; the next tick retries.
+			}
+		};
+		void tick();
+		const timer = window.setInterval(() => void tick(), 1000);
+		return () => {
+			cancelled = true;
+			window.clearInterval(timer);
+		};
+	}, [phase, connection]);
 
 	useEffect(() => {
 		if (phase !== "connected" || !connection || tab !== "logs") return;
@@ -1232,6 +1272,30 @@ function OverviewView({
 				</div>
 			</section>
 
+			{metrics?.traffic && (
+				<section className="throughput-strip" aria-label="Live throughput">
+					<div>
+						<p>DOWNLOAD</p>
+						<strong>
+							{formatRate(metrics.traffic.download_bytes_per_second)}
+						</strong>
+					</div>
+					<div>
+						<p>UPLOAD</p>
+						<strong>
+							{formatRate(metrics.traffic.upload_bytes_per_second)}
+						</strong>
+					</div>
+					<small>
+						{formatByteCount(metrics.traffic.download_bytes_total)} down ·{" "}
+						{formatByteCount(metrics.traffic.upload_bytes_total)} up lifetime
+						{metrics.traffic.sampled_at_unix_ms
+							? ` · sampled ${dateTime(metrics.traffic.sampled_at_unix_ms, true)}`
+							: ""}
+					</small>
+				</section>
+			)}
+
 			<section className="metric-grid" aria-label="Runtime metrics">
 				<Metric
 					label="Live connections"
@@ -1323,6 +1387,13 @@ function OverviewView({
 						<div>
 							<dt>Cancelled probes</dt>
 							<dd>{metrics.group_tests.cancelled}</dd>
+						</div>
+						<div>
+							<dt>Lifetime traffic</dt>
+							<dd>
+								{formatByteCount(metrics.traffic?.download_bytes_total)} down /{" "}
+								{formatByteCount(metrics.traffic?.upload_bytes_total)} up
+							</dd>
 						</div>
 					</dl>
 				</section>

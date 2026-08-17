@@ -366,6 +366,34 @@ button:disabled {
 	letter-spacing: -0.08em;
 }
 
+.throughput-strip {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 12px 24px;
+	padding: 22px;
+	background: var(--panel);
+	border: 1px solid var(--line);
+	border-radius: 7px;
+}
+.throughput-strip p {
+	margin: 0 0 10px;
+	color: var(--muted);
+	font-size: 11px;
+	letter-spacing: 0.08em;
+}
+.throughput-strip strong {
+	display: block;
+	font:
+		32px / 1 var(--font-geist-mono),
+		monospace;
+	letter-spacing: -0.07em;
+}
+.throughput-strip small {
+	grid-column: 1 / -1;
+	color: #909793;
+	font-size: 9px;
+}
+
 .metric-grid {
 	display: grid;
 	grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2330,6 +2358,13 @@ td small {
 	}
 	.hero-revision {
 		display: none;
+	}
+	.throughput-strip {
+		grid-template-columns: 1fr;
+		padding: 18px;
+	}
+	.throughput-strip strong {
+		font-size: 26px;
 	}
 	.metric-grid {
 		grid-template-columns: 1fr 1fr;

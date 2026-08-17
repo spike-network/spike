@@ -198,6 +198,16 @@ export interface ControlProviderRefreshResult {
 	providers?: ControlProvider[];
 }
 
+export interface ControlTrafficMetrics {
+	upload_bytes_total: number;
+	download_bytes_total: number;
+	active_upload_bytes?: number;
+	active_download_bytes?: number;
+	upload_bytes_per_second?: number;
+	download_bytes_per_second?: number;
+	sampled_at_unix_ms?: number;
+}
+
 export interface ControlMetrics {
 	revision: number;
 	started_at_unix: number;
@@ -210,6 +220,7 @@ export interface ControlMetrics {
 		failed_total: number;
 		kill_requests_total: number;
 	};
+	traffic?: ControlTrafficMetrics;
 	dns: { cache_entries: number; fake_ip_entries: number };
 	events: { sequence: number; retained: number };
 	group_tests: {

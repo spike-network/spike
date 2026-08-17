@@ -524,6 +524,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             }
         })
     };
+    let traffic_rate_task = {
+        let metrics = conn_log.runtime_metrics();
+        tokio::spawn(crate::runtime::stats::run_traffic_rate_sampler(metrics))
+    };
 
     // Control API
     let mut control_tasks = JoinSet::new();
@@ -943,6 +947,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     provider_refresh_task.abort();
     group_runtime_task.abort();
     network_change_task.abort();
+    traffic_rate_task.abort();
     signal_reload_task.abort();
     if let Some(task) = profile_watch_task {
         task.abort();
