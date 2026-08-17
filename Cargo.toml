@@ -139,13 +139,7 @@ arc-swap = "1"
 notify = "8"
 regex = "1"
 fancy-regex = "0.19"
-rquickjs = { version = "0.9", default-features = false, features = [
-  "futures",
-  "loader",
-  "macro",
-  "properties",
-  "classes",
-] }
+rquickjs = { version = "0.9", default-features = false }
 croner = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 if-addrs = "0.15"
