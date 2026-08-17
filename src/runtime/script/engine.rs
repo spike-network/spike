@@ -26,8 +26,22 @@ const MAX_TIMERS: usize = 64;
 const MAX_LOG_LINE: usize = 512 * 1024;
 const PRELUDE: &str = r#"
 var __spike = { done: null, jobs: [], callbacks: Object.create(null), nextId: 1, timerCount: 0 };
+function __spike_bytes(value) {
+  if (!value) return value;
+  if (value instanceof Uint8Array) return Array.from(value);
+  if (value.buffer && typeof value.byteLength === 'number') {
+    return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  }
+  return value;
+}
 function $done(value) {
   if (__spike.done !== null) return;
+  if (value && typeof value === 'object') {
+    if (value.body !== undefined) value.body = __spike_bytes(value.body);
+    if (value.response && value.response.body !== undefined) {
+      value.response.body = __spike_bytes(value.response.body);
+    }
+  }
   __spike.done = (value === undefined) ? {} : value;
 }
 function __spike_push(job, callback) {
@@ -74,11 +88,33 @@ function clearTimeout(id) {
   delete __spike.callbacks[id];
 }
 if (typeof TextDecoder === 'undefined') {
-  function TextDecoder() {}
-  TextDecoder.prototype.decode = function(bytes) {
-    var arr = bytes;
-    if (bytes && bytes.buffer) arr = Array.from(bytes);
-    return String.fromCharCode.apply(null, arr);
+  globalThis.TextDecoder = function TextDecoder() {};
+  globalThis.TextDecoder.prototype.decode = function(bytes) {
+    var arr = bytes instanceof Uint8Array ? bytes : (bytes && bytes.buffer)
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : Uint8Array.from(bytes || []);
+    var out = '';
+    for (var i = 0; i < arr.length; ) {
+      var c = arr[i++];
+      if (c < 0x80) out += String.fromCharCode(c);
+      else if (c < 0xe0) out += String.fromCharCode(((c & 0x1f) << 6) | (arr[i++] & 0x3f));
+      else if (c < 0xf0) out += String.fromCharCode(((c & 0x0f) << 12) | ((arr[i++] & 0x3f) << 6) | (arr[i++] & 0x3f));
+      else {
+        var cp = ((c & 0x07) << 18) | ((arr[i++] & 0x3f) << 12) | ((arr[i++] & 0x3f) << 6) | (arr[i++] & 0x3f);
+        cp -= 0x10000;
+        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      }
+    }
+    return out;
+  };
+}
+if (typeof TextEncoder === 'undefined') {
+  globalThis.TextEncoder = function TextEncoder() {};
+  globalThis.TextEncoder.prototype.encode = function(text) {
+    var s = unescape(encodeURIComponent(String(text)));
+    var out = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+    return out;
   };
 }
 "#;
@@ -91,6 +127,8 @@ pub(crate) struct ScriptInput {
     pub domain: Option<String>,
     pub event: Option<Value>,
     pub cronexp: Option<String>,
+    pub intent: Option<Value>,
+    pub input: Option<Value>,
     pub allow_notification: bool,
 }
 
@@ -116,6 +154,7 @@ pub(crate) struct ScriptRuntime {
     permits: Arc<Semaphore>,
     http_permits: Arc<Semaphore>,
     rewrite_enabled: Arc<AtomicBool>,
+    capture_enabled: Arc<AtomicBool>,
     generation: u64,
 }
 
@@ -142,6 +181,7 @@ impl ScriptRuntime {
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT)),
             http_permits: Arc::new(Semaphore::new(MAX_HTTP_IN_FLIGHT)),
             rewrite_enabled: Arc::new(AtomicBool::new(true)),
+            capture_enabled: Arc::new(AtomicBool::new(false)),
             generation,
         }
     }
@@ -282,6 +322,7 @@ fn run_session(
     let engine = deps.engine.clone();
     let geoip = deps.geoip.clone();
     let rewrite_enabled = Arc::clone(&runtime.rewrite_enabled);
+    let capture_enabled = Arc::clone(&runtime.capture_enabled);
 
     ctx.with(|ctx| -> Result<()> {
         inject_globals(&ctx, &script, &input)?;
@@ -298,6 +339,7 @@ fn run_session(
             engine,
             geoip,
             rewrite_enabled,
+            capture_enabled,
         ) {
             return Err(error.context("bind script host"));
         }
@@ -459,6 +501,29 @@ fn inject_globals(ctx: &Ctx<'_>, script: &ScriptDefinition, input: &ScriptInput)
     if let Some(cronexp) = &input.cronexp {
         eval_json(ctx, "$cronexp", &Value::String(cronexp.clone()))?;
     }
+    eval_json(
+        ctx,
+        "$intent",
+        input
+            .intent
+            .as_ref()
+            .unwrap_or(&serde_json::json!({ "parameter": null })),
+    )?;
+    if let Some(panel) = &input.input {
+        eval_json(ctx, "$input", panel)?;
+    }
+    ctx.eval::<(), _>(
+        r#"
+        if (typeof $request === 'object' && $request && Array.isArray($request.body)) {
+          $request.body = Uint8Array.from($request.body);
+        }
+        if (typeof $response === 'object' && $response && Array.isArray($response.body)) {
+          $response.body = Uint8Array.from($response.body);
+        }
+        "#,
+    )
+    .catch(ctx)
+    .map_err(|error| anyhow::anyhow!("promote binary bodies: {error}"))?;
     Ok(())
 }
 
@@ -480,6 +545,7 @@ fn bind_host(
     engine: Option<Arc<PolicyEngine>>,
     geoip: Option<Arc<GeoDb>>,
     rewrite_enabled: Arc<AtomicBool>,
+    capture_enabled: Arc<AtomicBool>,
 ) -> Result<()> {
     let globals = ctx.globals();
     globals
@@ -489,6 +555,7 @@ fn bind_host(
                 let store = Arc::clone(&store);
                 let default_key = default_key.clone();
                 let rewrite_enabled = Arc::clone(&rewrite_enabled);
+                let capture_enabled = Arc::clone(&capture_enabled);
                 let router = router.clone();
                 let engine = engine.clone();
                 let events = events.clone();
@@ -500,6 +567,7 @@ fn bind_host(
                         &store,
                         &default_key,
                         &rewrite_enabled,
+                        &capture_enabled,
                         router.as_ref(),
                         engine.as_ref(),
                         events.as_ref(),
@@ -525,7 +593,9 @@ fn bind_host(
           write: function(data, key) { return !!__spike_call('store_write', {key: key, data: data}); }
         };
         var $notification = {
-          post: function(title, subtitle, body) { __spike_call('notify', {title: title, subtitle: subtitle, body: body}); }
+          post: function(title, subtitle, body, options) {
+            __spike_call('notify', {title: title, subtitle: subtitle, body: body, options: options || {}});
+          }
         };
         var console = { log: function() {
           __spike_call('log', {message: Array.prototype.map.call(arguments, function(item){
@@ -536,14 +606,18 @@ fn bind_host(
           geoip: function(ip) { return __spike_call('geoip', {ip: String(ip)}); },
           ipasn: function(ip) { return __spike_call('ipasn', {ip: String(ip)}); },
           ipaso: function(ip) { return __spike_call('ipaso', {ip: String(ip)}); },
-          ungzip: function() { return null; }
+          ungzip: function(bytes) {
+            var arr = __spike_bytes(bytes);
+            var result = __spike_call('ungzip', {bytes: arr});
+            return result ? Uint8Array.from(result) : null;
+          }
         };
         var $surge = {
           setSelectGroupPolicy: function(group, policy) { return !!__spike_call('set_group', {group: String(group), policy: String(policy)}); },
           selectGroupDetails: function() { return __spike_call('group_details', {}) || {groups:{}, decisions:{}}; },
           retestGroup: function(group, cb) { return __spike_push({kind:'retest', group: String(group)}, cb); },
           setOutboundMode: function(mode) { return !!__spike_call('set_mode', {mode: String(mode)}); },
-          setHTTPCaptureEnabled: function() { return false; },
+          setHTTPCaptureEnabled: function(enabled) { return !!__spike_call('set_capture', {enabled: !!enabled}); },
           setRewriteEnabled: function(enabled) { return !!__spike_call('set_rewrite', {enabled: !!enabled}); },
           setEnhancedModeEnabled: function() { return false; },
           setCellularModeEnabled: function() { return false; },
@@ -563,6 +637,7 @@ fn dispatch_host_cmd(
     store: &ScriptStore,
     default_key: &str,
     rewrite_enabled: &AtomicBool,
+    capture_enabled: &AtomicBool,
     router: Option<&Arc<Router>>,
     engine: Option<&Arc<PolicyEngine>>,
     events: Option<&Arc<RuntimeEventLog>>,
@@ -606,12 +681,43 @@ fn dispatch_host_cmd(
             }
             info!(script = %script_name, "{text}");
             if let Some(events) = events {
-                events.publish(
-                    "script.log",
-                    serde_json::json!({ "script": script_name, "content": text }),
-                );
+                let mut payload = serde_json::Map::new();
+                payload.insert("script".into(), Value::String(script_name.to_string()));
+                payload.insert("content".into(), Value::String(text));
+                if let Some(subtitle) = value.get("subtitle") {
+                    payload.insert("subtitle".into(), subtitle.clone());
+                }
+                if let Some(body) = value.get("body") {
+                    payload.insert("body".into(), body.clone());
+                }
+                if let Some(options) = value.get("options") {
+                    payload.insert("options".into(), options.clone());
+                }
+                events.publish("script.log", Value::Object(payload));
             }
             "null".into()
+        }
+        "ungzip" => {
+            let Some(bytes) = value.get("bytes").and_then(Value::as_array) else {
+                return "null".into();
+            };
+            let raw: Vec<u8> = bytes
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|byte| byte as u8)
+                .collect();
+            match ungzip_bytes(&raw) {
+                Some(decoded) => serde_json::to_string(&decoded).unwrap_or_else(|_| "null".into()),
+                None => "null".into(),
+            }
+        }
+        "set_capture" => {
+            let enabled = value
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            capture_enabled.store(enabled, Ordering::Relaxed);
+            "true".into()
         }
         "geoip" => value
             .get("ip")
@@ -980,9 +1086,6 @@ fn parse_http_job(job: &Value, default_timeout: Duration) -> Result<ScriptHttpRe
                 .get("policy")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            if map.get("policy-descriptor").is_some() {
-                bail!("$httpClient policy-descriptor is not implemented; use a named policy");
-            }
             let insecure = map
                 .get("insecure")
                 .and_then(Value::as_bool)
@@ -1013,6 +1116,12 @@ fn parse_http_job(job: &Value, default_timeout: Duration) -> Result<ScriptHttpRe
         }
         _ => bail!("invalid $httpClient options"),
     };
+    let policy_descriptor = job
+        .get("opts")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("policy-descriptor"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     if let Some(Value::Object(map)) = job.get("opts")
         && map.get("body").is_some_and(Value::is_object)
         && !headers
@@ -1028,11 +1137,26 @@ fn parse_http_job(job: &Value, default_timeout: Duration) -> Result<ScriptHttpRe
         body,
         timeout,
         policy,
+        policy_descriptor,
         insecure,
         auto_redirect,
         binary_mode,
         full_header_mode,
     })
+}
+
+const MAX_UNGZIP: usize = 16 * 1024 * 1024;
+
+fn ungzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    let mut decoder = GzDecoder::new(data);
+    let mut decoded = Vec::new();
+    decoder.read_to_end(&mut decoded).ok()?;
+    if decoded.len() > MAX_UNGZIP {
+        return None;
+    }
+    Some(decoded)
 }
 
 fn network_object() -> Value {
@@ -1057,6 +1181,10 @@ fn network_object() -> Value {
             "primaryInterface": null,
         },
         "dns": [],
+        "cellular-data": {
+            "carrier": snapshot.mccmnc,
+            "radio": snapshot.cellular_radio,
+        },
     })
 }
 

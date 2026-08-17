@@ -2481,6 +2481,33 @@ impl PolicyEngine {
         .await
     }
 
+    pub(crate) async fn dial_temporary_leaf(
+        self: &Arc<Self>,
+        leaf: &LeafPolicy,
+        target_host: &str,
+        target_port: u16,
+        resolved_addresses: ResolvedAddresses,
+        probe_resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<AnyStream> {
+        let started = Instant::now();
+        let result = self
+            .dial_leaf_impl(
+                "<script-descriptor>",
+                leaf,
+                target_host,
+                target_port,
+                Vec::new(),
+                DialContext {
+                    target_addresses: resolved_addresses,
+                    probe_resolver,
+                    proxy_target: None,
+                },
+            )
+            .await;
+        self.metrics.observe_outbound_connect(started.elapsed());
+        result
+    }
+
     pub(crate) async fn dial_with_resolution(
         self: &Arc<Self>,
         policy: &str,

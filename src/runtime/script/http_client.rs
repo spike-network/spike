@@ -26,6 +26,7 @@ pub(crate) struct ScriptHttpRequest {
     pub body: Option<Vec<u8>>,
     pub timeout: Duration,
     pub policy: Option<String>,
+    pub policy_descriptor: Option<String>,
     pub insecure: bool,
     pub auto_redirect: bool,
     pub binary_mode: bool,
@@ -126,17 +127,32 @@ async fn exchange(
     if crate::runtime::general::GeneralSettings::is_reject_policy(&policy) {
         bail!("$httpClient blocked by policy `{policy}`");
     }
-    let stream = engine
-        .dial_with_resolution(
-            &policy,
-            &host,
-            port,
-            crate::runtime::outbound::ResolvedAddresses::Unresolved,
-            dns.cloned(),
-            None,
-        )
-        .await
-        .with_context(|| format!("dial $httpClient via `{policy}`"))?;
+    let stream = if let Some(descriptor) = request.policy_descriptor.as_deref() {
+        let leaf = crate::runtime::policy::leaf_from_proxy_body(descriptor)
+            .context("invalid $httpClient policy-descriptor")?;
+        engine
+            .dial_temporary_leaf(
+                &leaf,
+                &host,
+                port,
+                crate::runtime::outbound::ResolvedAddresses::Unresolved,
+                dns.cloned(),
+            )
+            .await
+            .context("dial $httpClient via policy-descriptor")?
+    } else {
+        engine
+            .dial_with_resolution(
+                &policy,
+                &host,
+                port,
+                crate::runtime::outbound::ResolvedAddresses::Unresolved,
+                dns.cloned(),
+                None,
+            )
+            .await
+            .with_context(|| format!("dial $httpClient via `{policy}`"))?
+    };
     let stream = if https {
         crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
             stream,

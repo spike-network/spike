@@ -594,4 +594,82 @@ mod tests {
         assert_eq!(result.body.as_deref(), Some(b"got:hello".as_slice()));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_host_globals_include_intent_and_ungzip() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"hello").unwrap();
+        let gz = encoder.finish().unwrap();
+        let bytes = gz
+            .iter()
+            .map(|byte| byte.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-globals-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("globals.js"),
+            format!(
+                "var inflated = $utils.ungzip(new Uint8Array([{bytes}]));\n\
+                 $notification.post('title', 'sub', 'body', {{action:'open-url', url:'https://example.test'}});\n\
+                 $done({{\n\
+                   intent: $intent.parameter,\n\
+                   system: $environment.system,\n\
+                   unzipped: inflated ? new TextDecoder().decode(inflated) : null,\n\
+                   capture: $surge.setHTTPCaptureEnabled(true)\n\
+                 }});\n"
+            ),
+        )
+        .unwrap();
+        let profile = parse_str(
+            &format!(
+                "[Script]\n\
+                 probe = type=generic,script-path={}/globals.js\n",
+                dir.display()
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let runtime = ScriptRuntime::load(
+            &profile,
+            &dir,
+            store,
+            &RemoteCacheOptions {
+                cache_writes: false,
+                allow_stale_on_error: false,
+                ..RemoteCacheOptions::default()
+            },
+            &RemoteFetchPolicy::default(),
+            1,
+        )
+        .await
+        .unwrap();
+        let output = runtime
+            .run_named("probe", Some("editor"), ScriptInput::default())
+            .await
+            .unwrap();
+        assert_eq!(output.value.get("intent"), Some(&Value::Null));
+        assert_eq!(
+            output.value.get("system"),
+            Some(&Value::String(std::env::consts::OS.to_string()))
+        );
+        assert_eq!(
+            output.value.get("unzipped"),
+            Some(&Value::String("hello".into()))
+        );
+        assert_eq!(output.value.get("capture"), Some(&Value::Bool(true)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
