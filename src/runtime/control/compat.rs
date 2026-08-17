@@ -989,7 +989,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "mitm" => classified(
             CapabilityStatus::Partial,
-            "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames over HTTP/1.1 and applies URL/Header Rewrite; auto-quic-block drops matching dest-host or QUIC Initial SNI; HTTP/2 MITM, body rewrite, and request capture are not implemented",
+            "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames over HTTP/1.1 and applies URL/Header Rewrite plus bounded regex body rewrite; auto-quic-block drops matching dest-host or QUIC Initial SNI; HTTP/2 MITM, jq body rewrite, Map Local, and request capture are not implemented",
         ),
         "url rewrite" => classified(
             CapabilityStatus::Active,
@@ -999,10 +999,11 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             CapabilityStatus::Active,
             "adds, deletes, or replaces HTTP request and response headers on the HTTP engine path",
         ),
-        "body rewrite" | "map local" => classified(
-            CapabilityStatus::ParseOnly,
-            "body rewrite and Map Local are not implemented",
+        "body rewrite" => classified(
+            CapabilityStatus::Partial,
+            "regex request/response rewrites apply on the HTTP engine path with a 1 MiB bound; jq expressions are parse-only",
         ),
+        "map local" => classified(CapabilityStatus::ParseOnly, "Map Local is not implemented"),
         "panel" => classified(
             CapabilityStatus::ParseOnly,
             "client information panels are not part of the CLI/API product shape",

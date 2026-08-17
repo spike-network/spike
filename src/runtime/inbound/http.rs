@@ -2,7 +2,9 @@
 
 use crate::runtime::ProxyAuth;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
-use crate::runtime::http_inspect::{InspectAction, UrlRewriteOutcome};
+use crate::runtime::http_inspect::{
+    BodyDirection, InspectAction, UrlRewriteOutcome, body::MAX_REWRITE_BODY,
+};
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
@@ -404,6 +406,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     ActivityStream::remote(dial.stream, ctx.activity.clone()),
                     &[],
                 );
+                let rewritten_request_body =
+                    take_rewritten_request_body(&ctx, &target, &mut client, &mut headers).await?;
                 let out = match dial.forward {
                     Some(forward) => {
                         let proxy_target = forward
@@ -431,17 +435,14 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                         if headers.expect_continue && headers.body.has_body() {
                             client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                         }
-                        match headers.body {
-                            RequestBodyKind::None => {}
-                            RequestBodyKind::ContentLength(length) => {
-                                forward_content_length(&mut client, &mut remote, length).await?;
-                                ctx.activity.add_upload_bytes(client.take_buffered_reads());
-                            }
-                            RequestBodyKind::Chunked => {
-                                forward_chunked_body(&mut client, &mut remote).await?;
-                                ctx.activity.add_upload_bytes(client.take_buffered_reads());
-                            }
-                        }
+                        write_or_forward_request_body(
+                            &ctx,
+                            &mut client,
+                            &mut remote,
+                            &headers,
+                            rewritten_request_body.as_deref(),
+                        )
+                        .await?;
                         forward_http_response(
                             &mut remote,
                             &mut client,
@@ -594,6 +595,18 @@ impl ParsedRequestHeaders {
             .into_iter()
             .map(|(name, value)| HeaderField { name, value })
             .collect();
+    }
+
+    fn set_content_length(&mut self, length: u64) {
+        self.body = RequestBodyKind::ContentLength(length);
+        self.fields.retain(|field| {
+            !field.name.eq_ignore_ascii_case("content-length")
+                && !field.name.eq_ignore_ascii_case("transfer-encoding")
+        });
+        self.fields.push(HeaderField {
+            name: "Content-Length".into(),
+            value: length.to_string(),
+        });
     }
 
     fn set_or_replace_host(&mut self, host: &str, port: u16, implicit_port: u16) {
@@ -861,6 +874,19 @@ where
             .context("remote closed before HTTP response headers")?;
         let mut response = parse_response_head(&response_bytes, request_method)?;
         apply_response_rewrites(ctx, request_url.unwrap_or(""), &mut response)?;
+        if let Some(rewritten) =
+            take_rewritten_response_body(ctx, request_url.unwrap_or(""), remote, &mut response)
+                .await?
+        {
+            let self_delimited = true;
+            let keep_alive =
+                request_allows_persistence(request_version, request_headers) && self_delimited;
+            client
+                .write_all(build_downstream_response_head(&response, Some(keep_alive)).as_bytes())
+                .await?;
+            client.write_all(&rewritten).await?;
+            return Ok(HttpResponseOutcome::Complete { keep_alive });
+        }
         if (100..200).contains(&response.status) && response.status != 101 {
             informational += 1;
             if informational > 16 {
@@ -1858,6 +1884,132 @@ impl std::fmt::Display for EarlyHttpResponse {
 
 impl std::error::Error for EarlyHttpResponse {}
 
+fn has_non_identity_content_encoding(fields: &[HeaderField]) -> bool {
+    fields.iter().any(|field| {
+        field.name.eq_ignore_ascii_case("content-encoding")
+            && !field.value.trim().is_empty()
+            && !field.value.eq_ignore_ascii_case("identity")
+    })
+}
+
+fn can_rewrite_request_body(headers: &ParsedRequestHeaders) -> bool {
+    !headers.expect_continue
+        && !headers.upgrade_requested
+        && !has_non_identity_content_encoding(&headers.fields)
+        && match headers.body {
+            RequestBodyKind::None | RequestBodyKind::ContentLength(0) => true,
+            RequestBodyKind::ContentLength(length) => length <= MAX_REWRITE_BODY as u64,
+            RequestBodyKind::Chunked => false,
+        }
+}
+
+async fn take_rewritten_request_body<S>(
+    ctx: &InboundCtx,
+    url: &str,
+    client: &mut BufferedStream<S>,
+    headers: &mut ParsedRequestHeaders,
+) -> Result<Option<Vec<u8>>>
+where
+    S: AsyncRead + Unpin,
+{
+    if !ctx.http_inspect.body.wants(BodyDirection::Request, url)
+        || !can_rewrite_request_body(headers)
+    {
+        return Ok(None);
+    }
+    let mut body = match headers.body {
+        RequestBodyKind::None | RequestBodyKind::ContentLength(0) => Vec::new(),
+        RequestBodyKind::ContentLength(length) => {
+            let mut body = vec![0u8; usize::try_from(length).context("request body too large")?];
+            client.read_exact(&mut body).await?;
+            body
+        }
+        RequestBodyKind::Chunked => return Ok(None),
+    };
+    ctx.http_inspect
+        .body
+        .apply(BodyDirection::Request, url, &mut body);
+    headers.set_content_length(body.len() as u64);
+    Ok(Some(body))
+}
+
+async fn write_or_forward_request_body<R, S>(
+    ctx: &InboundCtx,
+    client: &mut BufferedStream<S>,
+    remote: &mut BufferedStream<R>,
+    headers: &ParsedRequestHeaders,
+    rewritten: Option<&[u8]>,
+) -> Result<()>
+where
+    R: AsyncWrite + Unpin,
+    S: AsyncRead + Unpin,
+{
+    if let Some(body) = rewritten {
+        remote.write_all(body).await?;
+        ctx.activity.add_upload_bytes(body.len());
+        return Ok(());
+    }
+    match headers.body {
+        RequestBodyKind::None => {}
+        RequestBodyKind::ContentLength(length) => {
+            forward_content_length(client, remote, length).await?;
+            ctx.activity.add_upload_bytes(client.take_buffered_reads());
+        }
+        RequestBodyKind::Chunked => {
+            forward_chunked_body(client, remote).await?;
+            ctx.activity.add_upload_bytes(client.take_buffered_reads());
+        }
+    }
+    Ok(())
+}
+
+async fn take_rewritten_response_body<R>(
+    ctx: Option<&InboundCtx>,
+    url: &str,
+    remote: &mut BufferedStream<R>,
+    response: &mut ParsedResponseHead,
+) -> Result<Option<Vec<u8>>>
+where
+    R: AsyncRead + Unpin,
+{
+    let Some(ctx) = ctx else {
+        return Ok(None);
+    };
+    if !ctx.http_inspect.body.wants(BodyDirection::Response, url)
+        || has_non_identity_content_encoding(&response.fields)
+    {
+        return Ok(None);
+    }
+    let mut body = match response.body {
+        ResponseBodyKind::None => Vec::new(),
+        ResponseBodyKind::ContentLength(length) if length <= MAX_REWRITE_BODY as u64 => {
+            let mut body = vec![0u8; usize::try_from(length).context("response body too large")?];
+            remote.read_exact(&mut body).await?;
+            body
+        }
+        _ => return Ok(None),
+    };
+    ctx.http_inspect
+        .body
+        .apply(BodyDirection::Response, url, &mut body);
+    response.set_content_length(body.len() as u64);
+    Ok(Some(body))
+}
+
+impl ParsedResponseHead {
+    fn set_content_length(&mut self, length: u64) {
+        self.body = ResponseBodyKind::ContentLength(length);
+        self.fields.retain(|field| {
+            !field.name.eq_ignore_ascii_case("content-length")
+                && !field.name.eq_ignore_ascii_case("transfer-encoding")
+        });
+        self.fields.push(HeaderField {
+            name: "Content-Length".into(),
+            value: length.to_string(),
+        });
+    }
+}
+
 fn apply_plaintext_rewrites(
     ctx: &InboundCtx,
     target: &mut String,
@@ -2107,18 +2259,19 @@ where
         };
         let mut remote =
             BufferedStream::new(ActivityStream::remote(stream, ctx.activity.clone()), &[]);
+        let rewritten_request_body =
+            take_rewritten_request_body(ctx, &request_url, &mut client, &mut headers).await?;
         let out =
             build_origin_request_head(&method, &path, &version, &dest_host, dest_port, &headers);
         remote.write_all(out.as_bytes()).await?;
-        match headers.body {
-            RequestBodyKind::None => {}
-            RequestBodyKind::ContentLength(length) => {
-                forward_content_length(&mut client, &mut remote, length).await?;
-            }
-            RequestBodyKind::Chunked => {
-                forward_chunked_body(&mut client, &mut remote).await?;
-            }
-        }
+        write_or_forward_request_body(
+            ctx,
+            &mut client,
+            &mut remote,
+            &headers,
+            rewritten_request_body.as_deref(),
+        )
+        .await?;
         match forward_http_response(
             &mut remote,
             &mut client,

@@ -1,5 +1,6 @@
 //! Bounded HTTP inspection: MITM, URL Rewrite, and Header Rewrite.
 
+pub(crate) mod body;
 pub(crate) mod mitm;
 pub(crate) mod peek;
 pub(crate) mod quic_sni;
@@ -11,6 +12,7 @@ use anyhow::Result;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+pub(crate) use body::{BodyDirection, BodyRewriteRules};
 pub(crate) use mitm::MitmRuntime;
 pub(crate) use peek::{InspectHint, PrefixedStream, peek_inspect_hint};
 pub(crate) use quic_sni::quic_initial_sni;
@@ -19,6 +21,7 @@ pub(crate) use rewrite::{RewriteRules, UrlRewriteOutcome};
 #[derive(Clone, Default)]
 pub(crate) struct HttpInspectConfig {
     pub rewrite: RewriteRules,
+    pub body: BodyRewriteRules,
     pub mitm: Option<Arc<MitmRuntime>>,
 }
 
@@ -33,12 +36,16 @@ impl HttpInspectConfig {
     pub(crate) fn from_profile(profile: &Profile) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             rewrite: RewriteRules::from_profile(profile)?,
+            body: BodyRewriteRules::from_profile(profile)?,
             mitm: MitmRuntime::from_profile(profile)?,
         }))
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        !self.rewrite.url.is_empty() || !self.rewrite.headers.is_empty() || self.mitm.is_some()
+        !self.rewrite.url.is_empty()
+            || !self.rewrite.headers.is_empty()
+            || !self.body.is_empty()
+            || self.mitm.is_some()
     }
 
     pub(crate) fn named_action(

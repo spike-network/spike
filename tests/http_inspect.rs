@@ -240,6 +240,42 @@ async fn header_rewrite_adds_request_header_on_plaintext_http() {
 }
 
 #[tokio::test]
+async fn body_rewrite_replaces_plaintext_response() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0; 4096];
+        let _ = socket.read(&mut buf).await;
+        let body = "see the documents";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+    });
+    let spike = start_spike(format!(
+        "[General]\nloglevel = error\n\
+         [Body Rewrite]\nhttp-response ^http://127.0.0.1:{}/ documents Surge\n\
+         [Rule]\nFINAL,DIRECT\n",
+        origin.port()
+    ))
+    .await;
+    let mut client = TcpStream::connect(spike.address).await.unwrap();
+    let request = format!(
+        "GET http://127.0.0.1:{}/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        origin.port(),
+        origin.port()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    origin_task.await.unwrap();
+    assert!(response.contains("see the Surge"), "{response}");
+}
+
+#[tokio::test]
 async fn mitm_connect_applies_url_reject() {
     spike_core::runtime::ensure_rustls_provider();
     let (encoded, _) = test_ca();
