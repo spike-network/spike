@@ -197,13 +197,10 @@ impl HostListEntry {
         if exclude {
             t = t[1..].trim();
         }
-        // Special matchers
-        if t.eq_ignore_ascii_case("<ip-address>") || t.eq_ignore_ascii_case("<ip-address>:0") {
-            // Match any IP literal; port any if :0 or omitted after special
-            let port = if t.contains(":0") { Some(0) } else { None };
+        if let Some((token, port)) = split_special_host_token(t) {
             return Some(Self {
                 exclude,
-                pattern: SkipPattern::Exact("<ip-address>".into()),
+                pattern: SkipPattern::Exact(token),
                 port,
             });
         }
@@ -250,7 +247,7 @@ impl HostListEntry {
         }
         match &self.pattern {
             SkipPattern::Exact(e) if e == "*" => true,
-            SkipPattern::Exact(e) if e == "<ip-address>" => host.parse::<IpAddr>().is_ok(),
+            SkipPattern::Exact(e) if special_host_token_matches(e, host) => true,
             other => other.matches(host),
         }
     }
@@ -284,6 +281,39 @@ impl HostList {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+fn split_special_host_token(token: &str) -> Option<(String, Option<u16>)> {
+    let (name, port) = if let Some((name, port)) = token.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) {
+            (name, port.parse().ok())
+        } else {
+            (token, None)
+        }
+    } else {
+        (token, None)
+    };
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "<ip-address>" | "<ipv4-address>" | "<ipv6-address>" | "<simple-hostname>"
+    )
+    .then_some((name, port))
+}
+
+pub(crate) fn special_host_token_matches(token: &str, host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.');
+    match token {
+        "<ip-address>" => host.parse::<IpAddr>().is_ok(),
+        "<ipv4-address>" => host.parse::<Ipv4Addr>().is_ok(),
+        "<ipv6-address>" => host.parse::<std::net::Ipv6Addr>().is_ok(),
+        "<simple-hostname>" => is_simple_hostname(host),
+        _ => false,
+    }
+}
+
+fn is_simple_hostname(host: &str) -> bool {
+    !host.is_empty() && !host.contains('.') && host.parse::<IpAddr>().is_err()
 }
 
 /// Parsed `http-api` / `external-controller-access` bind string.
@@ -1381,6 +1411,19 @@ FINAL,DIRECT
         assert!(!g.is_always_raw_tcp("skip.game.local", 443));
         assert!(g.is_always_raw_tcp("api.netflix.com", 443));
         assert!(g.preserve_http_headers("example.com", 443));
+    }
+
+    #[test]
+    fn host_list_special_tokens_match_address_families() {
+        let list = HostList::parse(
+            "<ipv4-address>, <ipv6-address>:0, <simple-hostname>, -<ip-address>:80",
+        );
+        assert!(list.matches("203.0.113.10", 443));
+        assert!(!list.matches("203.0.113.10", 80));
+        assert!(list.matches("2001:db8::1", 8443));
+        assert!(list.matches("localhost", 80));
+        assert!(!list.matches("app.example.test", 80));
+        assert!(!list.matches("::1", 80));
     }
 
     #[test]

@@ -26,6 +26,9 @@ struct MitmHostEntry {
 enum MitmHostMatcher {
     Any,
     IpAddress,
+    Ipv4Address,
+    Ipv6Address,
+    SimpleHostname,
     Cidr { addr: IpAddr, prefix: u8 },
     Ip(IpAddr),
     Wildcard(DomainWildcardPattern),
@@ -134,6 +137,9 @@ impl MitmHostMatcher {
         match &entry.pattern {
             SkipPattern::Exact(value) if value == "*" => Self::Any,
             SkipPattern::Exact(value) if value == "<ip-address>" => Self::IpAddress,
+            SkipPattern::Exact(value) if value == "<ipv4-address>" => Self::Ipv4Address,
+            SkipPattern::Exact(value) if value == "<ipv6-address>" => Self::Ipv6Address,
+            SkipPattern::Exact(value) if value == "<simple-hostname>" => Self::SimpleHostname,
             SkipPattern::Exact(value) => {
                 if let Ok(ip) = value.parse::<IpAddr>() {
                     Self::Ip(ip)
@@ -156,7 +162,18 @@ impl MitmHostMatcher {
         let host = host.trim().trim_end_matches('.');
         match self {
             Self::Any => true,
-            Self::IpAddress => host.parse::<IpAddr>().is_ok(),
+            Self::IpAddress => {
+                crate::runtime::general::special_host_token_matches("<ip-address>", host)
+            }
+            Self::Ipv4Address => {
+                crate::runtime::general::special_host_token_matches("<ipv4-address>", host)
+            }
+            Self::Ipv6Address => {
+                crate::runtime::general::special_host_token_matches("<ipv6-address>", host)
+            }
+            Self::SimpleHostname => {
+                crate::runtime::general::special_host_token_matches("<simple-hostname>", host)
+            }
             Self::Ip(ip) => host.parse::<IpAddr>().is_ok_and(|parsed| parsed == *ip),
             Self::Cidr { addr, prefix } => host
                 .parse::<IpAddr>()
@@ -537,6 +554,16 @@ mod tests {
         let explicit = MitmHostList::parse("example.com:8443");
         assert!(explicit.matches_sni("example.com", 8443));
         assert!(!explicit.matches_sni("example.com", 443));
+    }
+
+    #[test]
+    fn hostname_list_supports_address_and_simple_host_tokens() {
+        let list = MitmHostList::parse("<ipv4-address>, <simple-hostname>:0");
+        assert!(list.matches("203.0.113.10", 443));
+        assert!(!list.matches("203.0.113.10", 80));
+        assert!(list.matches("intranet", 8080));
+        assert!(!list.matches("app.example.test", 443));
+        assert!(!list.matches("2001:db8::1", 443));
     }
 
     fn test_p12() -> String {
