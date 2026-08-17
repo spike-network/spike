@@ -2281,30 +2281,70 @@ async fn handle_h2_stream(
         .mitm
         .as_ref()
         .is_some_and(|mitm| mitm.skip_server_cert_verify);
-    let stream = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+    let (stream, negotiated) = crate::runtime::outbound::trojan::wrap_tls_stream_negotiated(
         stream,
         &dest_host,
         Some(&dest_host),
         skip,
-        None,
-        &["http/1.1".into()],
-        None,
+        &["h2".into(), "http/1.1".into()],
     )
     .await?;
-    let mut remote = BufferedStream::new(ActivityStream::remote(stream, ctx.activity.clone()), &[]);
-    let out =
-        build_origin_request_head(&method, &path, "HTTP/1.1", &dest_host, dest_port, &headers);
+    let stream = ActivityStream::remote(stream, ctx.activity.clone());
+    let (status, fields, mut response_body) = if negotiated.as_deref() == Some(b"h2") {
+        fetch_origin_http2(
+            stream, &method, &dest_host, dest_port, &path, &headers, body,
+        )
+        .await?
+    } else {
+        fetch_origin_http1(
+            stream, &method, &dest_host, dest_port, &path, &headers, body,
+        )
+        .await?
+    };
+    let mut response = ParsedResponseHead {
+        status_line: format!("HTTP/1.1 {status}"),
+        status,
+        fields,
+        body: ResponseBodyKind::ContentLength(response_body.len() as u64),
+        upgrade_protocols: Vec::new(),
+        connection_tokens: HashSet::new(),
+    };
+    apply_response_rewrites(Some(ctx), &request_url, &mut response)?;
+    ctx.http_inspect
+        .body
+        .apply(BodyDirection::Response, &request_url, &mut response_body);
+    send_h2_response(
+        &mut respond,
+        response.status,
+        &response.fields,
+        response_body,
+    )
+}
+
+async fn fetch_origin_http1<S>(
+    stream: S,
+    method: &str,
+    dest_host: &str,
+    dest_port: u16,
+    path: &str,
+    headers: &ParsedRequestHeaders,
+    body: Vec<u8>,
+) -> Result<(u16, Vec<HeaderField>, Vec<u8>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut remote = BufferedStream::new(stream, &[]);
+    let out = build_origin_request_head(method, path, "HTTP/1.1", dest_host, dest_port, headers);
     remote.write_all(out.as_bytes()).await?;
     if !body.is_empty() {
         remote.write_all(&body).await?;
     }
-    let Some(response_bytes) = remote.read_header_block().await? else {
-        respond.send_reset(h2::Reason::INTERNAL_ERROR);
-        return Ok(());
-    };
-    let mut response = parse_response_head(&response_bytes, &method)?;
-    apply_response_rewrites(Some(ctx), &request_url, &mut response)?;
-    let mut response_body = match response.body {
+    let response_bytes = remote
+        .read_header_block()
+        .await?
+        .context("origin closed before HTTP/1.1 response headers")?;
+    let response = parse_response_head(&response_bytes, method)?;
+    let response_body = match response.body {
         ResponseBodyKind::None => Vec::new(),
         ResponseBodyKind::ContentLength(length) if length <= MAX_REWRITE_BODY as u64 => {
             let mut body = vec![0u8; usize::try_from(length)?];
@@ -2328,15 +2368,79 @@ async fn handle_h2_stream(
             body
         }
     };
-    ctx.http_inspect
-        .body
-        .apply(BodyDirection::Response, &request_url, &mut response_body);
-    send_h2_response(
-        &mut respond,
-        response.status,
-        &response.fields,
-        response_body,
-    )
+    Ok((response.status, response.fields, response_body))
+}
+
+async fn fetch_origin_http2<S>(
+    stream: S,
+    method: &str,
+    dest_host: &str,
+    dest_port: u16,
+    path: &str,
+    headers: &ParsedRequestHeaders,
+    body: Vec<u8>,
+) -> Result<(u16, Vec<HeaderField>, Vec<u8>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (h2, connection) = h2::client::Builder::new()
+        .handshake::<_, bytes::Bytes>(stream)
+        .await
+        .context("MITM origin HTTP/2 handshake")?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let authority = if dest_port == 443 {
+        dest_host.to_string()
+    } else if dest_host.contains(':') {
+        format!("[{dest_host}]:{dest_port}")
+    } else {
+        format!("{dest_host}:{dest_port}")
+    };
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(format!("https://{authority}{path}"));
+    for field in &headers.fields {
+        let name = field.name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+        ) {
+            continue;
+        }
+        builder = builder.header(field.name.as_str(), field.value.as_str());
+    }
+    let request = builder.body(()).context("MITM origin HTTP/2 request")?;
+    let mut h2 = h2.ready().await.context("MITM origin HTTP/2 not ready")?;
+    let (response, mut send_body) = h2
+        .send_request(request, body.is_empty())
+        .context("MITM origin HTTP/2 send request")?;
+    if !body.is_empty() {
+        send_body
+            .send_data(bytes::Bytes::from(body), true)
+            .context("MITM origin HTTP/2 send body")?;
+    }
+    let response = response.await.context("MITM origin HTTP/2 response")?;
+    let status = response.status().as_u16();
+    let fields = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| !name.as_str().starts_with(':'))
+        .map(|(name, value)| HeaderField {
+            name: name.as_str().to_string(),
+            value: String::from_utf8_lossy(value.as_bytes()).into_owned(),
+        })
+        .collect();
+    let mut recv = response.into_body();
+    let response_body = drain_h2_body(&mut recv).await?;
+    driver.abort();
+    Ok((status, fields, response_body))
 }
 
 fn h2_request_url(

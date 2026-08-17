@@ -146,7 +146,7 @@ pub async fn wrap_tls_stream_proxy_configured_with_identity(
 ) -> Result<AnyStream> {
     let (server_name, disable_sni) = resolve_sni(server, sni);
     let alpn: Vec<Vec<u8>> = alpn.iter().map(|value| value.as_bytes().to_vec()).collect();
-    wrap_tls_stream_alpn_inner(
+    Ok(wrap_tls_stream_alpn_inner(
         stream,
         server_name,
         skip_cert_verify,
@@ -155,6 +155,30 @@ pub async fn wrap_tls_stream_proxy_configured_with_identity(
         disable_sni,
         verify_name,
         client_identity,
+    )
+    .await?
+    .0)
+}
+
+/// TLS-wrap a stream and report the negotiated ALPN protocol, if any.
+pub async fn wrap_tls_stream_negotiated(
+    stream: AnyStream,
+    server: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    alpn: &[String],
+) -> Result<(AnyStream, Option<Vec<u8>>)> {
+    let (server_name, disable_sni) = resolve_sni(server, sni);
+    let alpn: Vec<Vec<u8>> = alpn.iter().map(|value| value.as_bytes().to_vec()).collect();
+    wrap_tls_stream_alpn_inner(
+        stream,
+        server_name,
+        skip_cert_verify,
+        None,
+        &alpn,
+        disable_sni,
+        None,
+        None,
     )
     .await
 }
@@ -169,7 +193,7 @@ async fn wrap_tls_stream_alpn_inner(
     disable_sni: bool,
     verify_name: Option<&str>,
     client_identity: Option<&TlsClientIdentity>,
-) -> Result<AnyStream> {
+) -> Result<(AnyStream, Option<Vec<u8>>)> {
     let config = cached_tls_config_alpn_with_identity(
         skip_cert_verify,
         fingerprint,
@@ -185,7 +209,8 @@ async fn wrap_tls_stream_alpn_inner(
         .connect(name, stream)
         .await
         .with_context(|| format!("TLS handshake to {server_name}"))?;
-    Ok(AnyStream::new(tls))
+    let negotiated = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+    Ok((AnyStream::new(tls), negotiated))
 }
 
 /// Resolve the certificate-validation name and whether ClientHello SNI is off.

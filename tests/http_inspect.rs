@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyUsagePurpose};
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -343,6 +343,128 @@ async fn mitm_http2_applies_url_reject() {
     let response = response.await.unwrap();
     driver.abort();
     assert_eq!(response.status(), 404);
+}
+
+fn origin_server_tls(alpn: &[&[u8]]) -> rustls::ServerConfig {
+    let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    config.alpn_protocols = alpn.iter().map(|proto| proto.to_vec()).collect();
+    config
+}
+
+async fn mitm_h2_request(
+    spike: &RunningSpike,
+    ca_der: &[u8],
+    host: &str,
+    port: u16,
+    path: &str,
+) -> http::Response<h2::RecvStream> {
+    let mut client = TcpStream::connect(spike.address).await.unwrap();
+    let connect = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    client.write_all(connect.as_bytes()).await.unwrap();
+    let mut preface = [0u8; 64];
+    let read = client.read(&mut preface).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&preface[..read]).contains("200 Connection Established"),
+        "{}",
+        String::from_utf8_lossy(&preface[..read])
+    );
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = TlsConnector::from(Arc::new(tls));
+    let name = ServerName::try_from(host.to_string()).unwrap();
+    let tls = connector.connect(name, client).await.unwrap();
+    let (mut h2, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = http::Request::builder()
+        .method("GET")
+        .uri(format!("https://{host}:{port}{path}"))
+        .body(())
+        .unwrap();
+    let (response, _) = h2.send_request(request, true).unwrap();
+    response.await.unwrap()
+}
+
+#[tokio::test]
+async fn mitm_http2_origin_uses_h2_when_server_offers_it() {
+    spike_core::runtime::ensure_rustls_provider();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(origin_server_tls(&[b"h2"])));
+        let tls = acceptor.accept(socket).await.unwrap();
+        let mut connection = h2::server::handshake(tls).await.unwrap();
+        if let Some(Ok((request, mut respond))) = connection.accept().await {
+            let _ = seen_tx.send(format!("h2 {} {}", request.method(), request.uri()));
+            let mut send = respond
+                .send_response(
+                    http::Response::builder().status(200).body(()).unwrap(),
+                    false,
+                )
+                .unwrap();
+            send.send_data(bytes::Bytes::from_static(b"ok"), true)
+                .unwrap();
+        }
+        while connection.accept().await.is_some() {}
+    });
+    let (encoded, ca_der) = test_ca();
+    let spike = start_spike(format!(
+        "[General]\nloglevel = error\n\
+         [MITM]\nhostname = 127.0.0.1:0\nh2 = true\nskip-server-cert-verify = true\n\
+         ca-p12 = {encoded}\nca-passphrase = {PASSWORD}\n\
+         [Rule]\nFINAL,DIRECT\n"
+    ))
+    .await;
+    let response = mitm_h2_request(&spike, &ca_der, "127.0.0.1", origin.port(), "/item").await;
+    let seen = seen_rx.await.unwrap();
+    assert_eq!(response.status(), 200, "{seen}");
+    assert!(seen.starts_with("h2 GET "), "{seen}");
+    assert!(seen.contains("/item"), "{seen}");
+}
+
+#[tokio::test]
+async fn mitm_http2_origin_falls_back_to_http1_without_h2() {
+    spike_core::runtime::ensure_rustls_provider();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(origin_server_tls(&[b"http/1.1"])));
+        let mut tls = acceptor.accept(socket).await.unwrap();
+        let mut buf = vec![0; 2048];
+        let read = tls.read(&mut buf).await.unwrap();
+        let _ = seen_tx.send(String::from_utf8_lossy(&buf[..read]).into_owned());
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let (encoded, ca_der) = test_ca();
+    let spike = start_spike(format!(
+        "[General]\nloglevel = error\n\
+         [MITM]\nhostname = 127.0.0.1:0\nh2 = true\nskip-server-cert-verify = true\n\
+         ca-p12 = {encoded}\nca-passphrase = {PASSWORD}\n\
+         [Rule]\nFINAL,DIRECT\n"
+    ))
+    .await;
+    let response = mitm_h2_request(&spike, &ca_der, "127.0.0.1", origin.port(), "/item").await;
+    let seen = seen_rx.await.unwrap();
+    assert_eq!(response.status(), 200, "{seen}");
+    assert!(seen.starts_with("GET /item "), "{seen}");
 }
 
 #[tokio::test]
