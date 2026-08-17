@@ -62,7 +62,6 @@ pub(crate) struct MitmRuntime {
     hostname_disabled: MitmHostList,
     client_source: ClientSourceList,
     pub skip_server_cert_verify: bool,
-    #[allow(dead_code)]
     h2: bool,
     auto_quic_block: bool,
     issuer: Issuer<'static, KeyPair>,
@@ -348,6 +347,10 @@ impl MitmRuntime {
         }
     }
 
+    pub(crate) fn http2_enabled(&self) -> bool {
+        self.h2
+    }
+
     pub(crate) fn should_block_quic(&self, client: IpAddr, host: &str, port: u16) -> bool {
         self.auto_quic_block && self.should_intercept(client, host, port)
     }
@@ -401,9 +404,11 @@ impl MitmRuntime {
                 .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
                 .with_no_client_auth()
                 .with_single_cert(chain, private_key)?;
-        // HTTP/2 MITM is parsed but not implemented; advertise HTTP/1.1 only so
-        // clients fall back instead of hanging on h2.
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols = if self.h2 {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        } else {
+            vec![b"http/1.1".to_vec()]
+        };
         Ok(config)
     }
 }

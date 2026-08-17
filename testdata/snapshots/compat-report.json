@@ -228,7 +228,7 @@
       "category": "section",
       "name": "MITM",
       "status": "partial",
-      "reason": "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames over HTTP/1.1 and applies URL/Header/Body Rewrite plus Map Local; auto-quic-block drops matching dest-host or QUIC Initial SNI; HTTP/2 MITM, jq body rewrite, and request capture are not implemented",
+      "reason": "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames; HTTP/1.1 and optional HTTP/2 MITM apply URL/Header/Body Rewrite and Map Local; auto-quic-block drops matching dest-host or QUIC Initial SNI; jq body rewrite and request capture are not implemented",
       "subject": "MITM",
       "source": "<string>",
       "line": 21

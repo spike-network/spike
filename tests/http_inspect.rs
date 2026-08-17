@@ -297,6 +297,55 @@ async fn map_local_returns_text_without_origin() {
 }
 
 #[tokio::test]
+async fn mitm_http2_applies_url_reject() {
+    spike_core::runtime::ensure_rustls_provider();
+    let (encoded, ca_der) = test_ca();
+    let spike = start_spike(format!(
+        "[General]\nloglevel = error\n\
+         [MITM]\nhostname = blocked.example.test\nh2 = true\nca-p12 = {encoded}\nca-passphrase = {PASSWORD}\n\
+         [URL Rewrite]\n^https://blocked.example.test/ad _ reject\n\
+         [Rule]\nFINAL,DIRECT\n"
+    ))
+    .await;
+    let mut client = TcpStream::connect(spike.address).await.unwrap();
+    client
+        .write_all(
+            b"CONNECT blocked.example.test:443 HTTP/1.1\r\nHost: blocked.example.test:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut preface = [0u8; 64];
+    let read = client.read(&mut preface).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&preface[..read]).contains("200 Connection Established"),
+        "{}",
+        String::from_utf8_lossy(&preface[..read])
+    );
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_der)).unwrap();
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = TlsConnector::from(Arc::new(tls));
+    let name = ServerName::try_from("blocked.example.test").unwrap();
+    let tls = connector.connect(name, client).await.unwrap();
+    let (mut h2, connection) = h2::client::handshake(tls).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = http::Request::builder()
+        .method("GET")
+        .uri("https://blocked.example.test/ad")
+        .body(())
+        .unwrap();
+    let (response, _) = h2.send_request(request, true).unwrap();
+    let response = response.await.unwrap();
+    driver.abort();
+    assert_eq!(response.status(), 404);
+}
+
+#[tokio::test]
 async fn mitm_connect_applies_url_reject() {
     spike_core::runtime::ensure_rustls_provider();
     let (encoded, _) = test_ca();
