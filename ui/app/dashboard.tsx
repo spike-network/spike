@@ -24,6 +24,10 @@ import {
 	type ControlLogEntry,
 	type ControlLogs,
 	type ControlMetrics,
+	type ControlOutbound,
+	type ControlOutboundMode,
+	type ControlOutboundRequest,
+	type ControlPolicies,
 	type ControlProvider,
 	type ControlProviderRefreshResult,
 	type ControlProviders,
@@ -56,6 +60,8 @@ type RouteContext = ControlRouteContext;
 type RouteExplanation = ControlRouteExplanation;
 type DnsQueryResult = ControlDnsQuery;
 type DnsFlushResult = ControlDnsFlush;
+
+type RuntimeModeChoice = "rule" | "direct" | "global";
 
 interface GroupTestActionResponse {
 	mode: "async" | "legacy";
@@ -196,6 +202,35 @@ function memberTypeLabel(info?: GroupMemberInfo): string | null {
 
 function isTerminalGroupTest(status: GroupTestStatus): boolean {
 	return ["completed", "cancelled", "failed"].includes(status);
+}
+
+function outboundModeLabel(mode: RuntimeModeChoice): string {
+	switch (mode) {
+		case "rule":
+			return "Rule";
+		case "direct":
+			return "Direct";
+		case "global":
+			return "Global";
+	}
+}
+
+function outboundPolicyNames(
+	policies: ControlPolicies | null,
+	groups: Group[],
+	rememberedPolicy?: string | null,
+): string[] {
+	const names = new Set<string>();
+	if (rememberedPolicy) names.add(rememberedPolicy);
+	if (policies?.policies.length) {
+		for (const policy of policies.policies) names.add(policy.name);
+		return [...names];
+	}
+	for (const group of groups) {
+		names.add(group.name);
+		for (const member of group.members) names.add(member);
+	}
+	return [...names];
 }
 
 /** Merge probe rows by member name (incoming wins). */
@@ -912,6 +947,22 @@ export function Dashboard() {
 		if (result) await loadOverview();
 	};
 
+	const setOutboundMode = async (
+		mode: ControlOutboundMode,
+		policy?: string,
+	) => {
+		if (!connection) return;
+		const body: ControlOutboundRequest =
+			mode === "global" ? { mode, policy } : { mode };
+		const result = await mutate<ControlOutbound>(`outbound:${mode}`, () =>
+			apiFetch<ControlOutbound>(connection, "/outbound", {
+				method: "PUT",
+				body,
+			}),
+		);
+		if (result) await loadOverview(true);
+	};
+
 	const refreshProviders = async (
 		id?: string,
 	): Promise<{
@@ -1120,6 +1171,7 @@ export function Dashboard() {
 						overview={overview}
 						busy={busy}
 						connection={connection}
+						onSetOutboundMode={setOutboundMode}
 						onRefreshProviders={refreshProviders}
 					/>
 				) : tab === "groups" ? (
@@ -1221,11 +1273,16 @@ function OverviewView({
 	overview,
 	busy,
 	connection,
+	onSetOutboundMode,
 	onRefreshProviders,
 }: {
 	overview: Overview;
 	busy: string;
 	connection: ConnectionConfig;
+	onSetOutboundMode: (
+		mode: ControlOutboundMode,
+		policy?: string,
+	) => Promise<void>;
 	onRefreshProviders: (
 		id?: string,
 	) => Promise<{ ok: boolean; providers?: ExternalProvider[] }>;
@@ -1251,6 +1308,15 @@ function OverviewView({
 		}
 		return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
 	}, [connections]);
+	const outboundPolicies = useMemo(
+		() =>
+			outboundPolicyNames(
+				overview.policies,
+				overview.groups.groups,
+				overview.outbound?.global_policy,
+			),
+		[overview.policies, overview.groups.groups, overview.outbound?.global_policy],
+	);
 	const maxPolicy = Math.max(1, ...policyCounts.map(([, count]) => count));
 
 	return (
@@ -1293,6 +1359,14 @@ function OverviewView({
 						: ""}
 				</small>
 			</section>
+
+			<OutboundModePanel
+				outbound={overview.outbound}
+				policies={outboundPolicies}
+				busy={busy}
+				available={overview.capabilities.runtime_outbound_mode}
+				onSetMode={onSetOutboundMode}
+			/>
 
 			<section className="metric-grid" aria-label="Runtime metrics">
 				<Metric
@@ -1478,6 +1552,98 @@ function OverviewView({
 				compact
 			/>
 		</div>
+	);
+}
+
+function OutboundModePanel({
+	outbound,
+	policies,
+	busy,
+	available,
+	onSetMode,
+}: {
+	outbound: ControlOutbound | null;
+	policies: string[];
+	busy: string;
+	available: boolean;
+	onSetMode: (mode: ControlOutboundMode, policy?: string) => Promise<void>;
+}) {
+	const fallbackPolicy = outbound?.global_policy ?? policies[0] ?? "";
+	const [selectedPolicy, setSelectedPolicy] = useState(fallbackPolicy);
+	useEffect(() => {
+		if (!selectedPolicy || !policies.includes(selectedPolicy)) {
+			setSelectedPolicy(fallbackPolicy);
+		}
+	}, [fallbackPolicy, policies, selectedPolicy]);
+	const currentMode = outbound?.mode ?? null;
+	const policy = selectedPolicy || fallbackPolicy;
+	const settingMode = busy.startsWith("outbound:");
+	const disabled = !available || settingMode;
+	const choices: RuntimeModeChoice[] = ["rule", "direct", "global"];
+	return (
+		<section className="panel outbound-mode-panel" aria-label="Outbound mode">
+			<div className="panel-head">
+				<div>
+					<p className="eyebrow">RUNTIME ROUTING MODE</p>
+					<h3>Outbound mode</h3>
+				</div>
+				<span>
+					{available
+						? `${outboundModeLabel(currentMode ?? "rule")} mode`
+						: "unavailable"}
+				</span>
+			</div>
+			<div className="outbound-mode-controls">
+				<div className="outbound-mode-buttons" role="group" aria-label="Mode">
+					{choices.map((choice) => {
+						const changesGlobalPolicy =
+							choice === "global" &&
+							currentMode === choice &&
+							Boolean(policy) &&
+							policy !== outbound?.global_policy;
+						return (
+							<button
+								key={choice}
+								className={`button secondary small ${currentMode === choice && !changesGlobalPolicy ? "active" : ""}`}
+								disabled={
+									disabled ||
+									(choice === "global" && !policy) ||
+									(currentMode === choice && !changesGlobalPolicy)
+								}
+								onClick={() =>
+									void onSetMode(choice, choice === "global" ? policy : undefined)
+								}
+							>
+								{outboundModeLabel(choice)}
+							</button>
+						);
+					})}
+				</div>
+				<label className="outbound-policy-select">
+					<span>Global policy</span>
+					<select
+						value={policy}
+						disabled={disabled || policies.length === 0}
+						onChange={(event) => setSelectedPolicy(event.target.value)}
+					>
+						{policies.length ? (
+							policies.map((name) => (
+								<option value={name} key={name}>
+									{name}
+								</option>
+							))
+						) : (
+							<option value="">No policies exposed</option>
+						)}
+					</select>
+				</label>
+			</div>
+			<p className="muted-copy">
+				{available
+					? "Rule mode evaluates the profile, Direct bypasses rules with DIRECT, and Global sends new routing decisions to the selected policy. Existing connections keep their current path."
+					: "This core does not expose /spike/outbound yet; upgrade spike-core to switch runtime modes from the dashboard."}
+			</p>
+		</section>
 	);
 }
 

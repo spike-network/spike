@@ -184,6 +184,34 @@ export interface ControlProvider {
 	update_interval_seconds: number;
 }
 
+export type ControlOutboundMode = "rule" | "direct" | "global";
+
+export interface ControlOutbound {
+	schema_version: number;
+	ok: boolean;
+	mode: ControlOutboundMode;
+	global_policy?: string | null;
+}
+
+export interface ControlOutboundRequest {
+	mode: ControlOutboundMode;
+	policy?: string;
+}
+
+export interface ControlPolicy {
+	name: string;
+	type: string;
+	udp: boolean;
+	underlying_proxy?: string;
+}
+
+export interface ControlPolicies {
+	schema_version: number;
+	ok: boolean;
+	revision: number;
+	policies: ControlPolicy[];
+}
+
 export interface ControlProviders {
 	refreshing: boolean;
 	providers: ControlProvider[];
@@ -313,11 +341,14 @@ export interface Overview {
 	groups: GroupsResponse;
 	connections: ConnectionsResponse;
 	metrics: ControlMetrics | null;
+	outbound: ControlOutbound | null;
+	policies: ControlPolicies | null;
 	capabilities: {
 		group_selection: boolean;
 		group_test: boolean;
 		group_test_tasks: boolean;
 		runtime_metrics: boolean;
+		runtime_outbound_mode: boolean;
 		provider_refresh: boolean;
 		connection_kill: boolean;
 		runtime_logs: boolean;
@@ -340,7 +371,7 @@ export const DEFAULT_TIMEOUT_MS = 10_000;
 export const LEGACY_GROUP_TEST_TIMEOUT_MS = 120_000;
 
 interface ApiFetchOptions {
-	method?: "GET" | "POST" | "DELETE";
+	method?: "GET" | "POST" | "PUT" | "DELETE";
 	body?: unknown;
 	timeoutMs?: number;
 	signal?: AbortSignal;
@@ -570,27 +601,41 @@ async function optionalProbe<T>(
 export async function loadOverview(
 	config: ConnectionConfig,
 ): Promise<Overview> {
-	const [status, groups, connections, logs, events, groupTests, metrics] =
-		await Promise.all([
-			apiFetch<StatusResponse>(config, "/status"),
-			apiFetch<GroupsResponse>(config, "/groups"),
-			apiFetch<ConnectionsResponse>(config, "/connections"),
-			optionalProbe<ControlLogs>(config, "/logs?limit=1"),
-			optionalProbe<ControlEvents>(config, "/events?limit=1"),
-			optionalProbe<ControlGroupTestTasks>(config, "/group-tests?limit=1"),
-			optionalProbe<ControlMetrics>(config, "/metrics.json"),
-		]);
+	const [
+		status,
+		groups,
+		connections,
+		logs,
+		events,
+		groupTests,
+		metrics,
+		outbound,
+		policies,
+	] = await Promise.all([
+		apiFetch<StatusResponse>(config, "/status"),
+		apiFetch<GroupsResponse>(config, "/groups"),
+		apiFetch<ConnectionsResponse>(config, "/connections"),
+		optionalProbe<ControlLogs>(config, "/logs?limit=1"),
+		optionalProbe<ControlEvents>(config, "/events?limit=1"),
+		optionalProbe<ControlGroupTestTasks>(config, "/group-tests?limit=1"),
+		optionalProbe<ControlMetrics>(config, "/metrics.json"),
+		optionalProbe<ControlOutbound>(config, "/outbound"),
+		optionalProbe<ControlPolicies>(config, "/policies"),
+	]);
 	return {
 		fetched_at: new Date().toISOString(),
 		status,
 		groups,
 		connections,
 		metrics,
+		outbound,
+		policies,
 		capabilities: {
 			group_selection: true,
 			group_test: true,
 			group_test_tasks: groupTests !== null,
 			runtime_metrics: metrics !== null,
+			runtime_outbound_mode: outbound !== null,
 			provider_refresh: status.provider_refresh?.enabled === true,
 			connection_kill: true,
 			runtime_logs: logs !== null,
