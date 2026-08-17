@@ -2611,7 +2611,11 @@ async fn load_snapshot_at_revision(
     let http_inspect = crate::runtime::http_inspect::HttpInspectConfig::from_profile(
         &profile,
         profile_path.parent().unwrap_or_else(|| Path::new(".")),
-    )?;
+        &remote_opts,
+        &fetch_policy,
+    )
+    .await
+    .context("load [Map Local]")?;
     let scripts = crate::runtime::script::ScriptRuntime::load(
         &profile,
         profile_path.parent().unwrap_or_else(|| Path::new(".")),

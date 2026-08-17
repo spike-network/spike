@@ -184,6 +184,30 @@ pub(crate) async fn load_text_with_policy(
     opts: &RemoteCacheOptions,
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<(String, PathBuf)> {
+    let (bytes, path) = load_bytes_with_policy(
+        path_or_url,
+        base_dir,
+        namespace,
+        resource_kind,
+        update_interval,
+        opts,
+        fetch_policy,
+    )
+    .await?;
+    let text =
+        String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))?;
+    Ok((text, path))
+}
+
+pub(crate) async fn load_bytes_with_policy(
+    path_or_url: &str,
+    base_dir: &Path,
+    namespace: &str,
+    resource_kind: &str,
+    update_interval: Duration,
+    opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
+) -> Result<(Vec<u8>, PathBuf)> {
     if looks_like_url(path_or_url) {
         return fetch_url_cached(
             path_or_url,
@@ -196,9 +220,9 @@ pub(crate) async fn load_text_with_policy(
         .await;
     }
     let path = resolve_local(base_dir, path_or_url);
-    let text = read_bounded_text(&path, opts.max_bytes, false)
+    let bytes = read_bounded_bytes(&path, opts.max_bytes, false)
         .with_context(|| format!("read {}", path.display()))?;
-    Ok((text, path))
+    Ok((bytes, path))
 }
 
 async fn fetch_url_cached(
@@ -208,19 +232,19 @@ async fn fetch_url_cached(
     update_interval: Duration,
     opts: &RemoteCacheOptions,
     fetch_policy: &RemoteFetchPolicy,
-) -> Result<(String, PathBuf)> {
+) -> Result<(Vec<u8>, PathBuf)> {
     let parsed_url = validate_remote_url(url)?;
     let safe_url = redact_remote_url(url);
     let cache_path = cache_file(&opts.cache_dir, namespace, url);
     if opts.cache_only {
-        let text = read_bounded_text(&cache_path, opts.max_bytes, true).with_context(|| {
+        let bytes = read_bounded_bytes(&cache_path, opts.max_bytes, true).with_context(|| {
             format!(
                 "no usable cached remote resource for {safe_url} at {}",
                 cache_path.display()
             )
         })?;
         debug!(url = %safe_url, resource = resource_kind, "remote cache-only hit");
-        return Ok((text, cache_path));
+        return Ok((bytes, cache_path));
     }
     let mut cache_writable = opts.cache_writes;
     if cache_writable
@@ -235,10 +259,10 @@ async fn fetch_url_cached(
         && let Some(age) = regular_file_age(&cache_path)
         && age < update_interval
     {
-        match read_bounded_text(&cache_path, opts.max_bytes, true) {
-            Ok(text) => {
+        match read_bounded_bytes(&cache_path, opts.max_bytes, true) {
+            Ok(bytes) => {
                 debug!(url = %safe_url, age_secs = age.as_secs(), resource = resource_kind, "remote cache hit");
-                return Ok((text, cache_path));
+                return Ok((bytes, cache_path));
             }
             Err(error) => {
                 warn!(url = %safe_url, error = %error, "fresh remote cache is unusable; refetching");
@@ -247,21 +271,21 @@ async fn fetch_url_cached(
     }
 
     info!(url = %safe_url, resource = resource_kind, route_mode = fetch_policy.mode(), "fetching remote resource");
-    match fetch_remote_text(parsed_url, resource_kind, opts, fetch_policy).await {
-        Ok(text) => {
-            if cache_writable && let Err(error) = write_cache_atomic(&cache_path, text.as_bytes()) {
+    match fetch_remote_bytes(parsed_url, resource_kind, opts, fetch_policy).await {
+        Ok(bytes) => {
+            if cache_writable && let Err(error) = write_cache_atomic(&cache_path, &bytes) {
                 warn!(error = %error, path = %cache_path.display(), "failed to replace remote cache");
             }
-            Ok((text, cache_path))
+            Ok((bytes, cache_path))
         }
         Err(fetch_error) => {
             if !opts.allow_stale_on_error {
                 return Err(fetch_error);
             }
-            match read_bounded_text(&cache_path, opts.max_bytes, true) {
-                Ok(text) => {
+            match read_bounded_bytes(&cache_path, opts.max_bytes, true) {
+                Ok(bytes) => {
                     warn!(url = %safe_url, error = %fetch_error, "remote fetch failed; using stale cache");
-                    Ok((text, cache_path))
+                    Ok((bytes, cache_path))
                 }
                 Err(cache_error) => Err(fetch_error).with_context(|| {
                     format!(
@@ -380,19 +404,6 @@ fn is_dangerous_v6(ip: Ipv6Addr) -> bool {
         || ip.is_unspecified()
         || (ip.segments()[0] & 0xfe00 == 0xfc00) // ULA
         || (ip.segments()[0] & 0xffc0 == 0xfe80) // link-local
-}
-
-async fn fetch_remote_text(
-    url: reqwest::Url,
-    resource_kind: &str,
-    opts: &RemoteCacheOptions,
-    fetch_policy: &RemoteFetchPolicy,
-) -> Result<String> {
-    let safe_url = redact_remote_url(url.as_str());
-    let body = fetch_remote_bytes(url, resource_kind, opts, fetch_policy)
-        .await
-        .with_context(|| format!("GET {safe_url}"))?;
-    String::from_utf8(body).with_context(|| format!("{safe_url} response is not UTF-8"))
 }
 
 pub(crate) async fn fetch_bytes_with_policy(
@@ -886,7 +897,7 @@ fn regular_file_age(path: &Path) -> Option<Duration> {
         .ok()
 }
 
-fn read_bounded_text(path: &Path, max_bytes: usize, reject_symlink: bool) -> Result<String> {
+fn read_bounded_bytes(path: &Path, max_bytes: usize, reject_symlink: bool) -> Result<Vec<u8>> {
     if reject_symlink {
         let metadata =
             fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
@@ -902,6 +913,12 @@ fn read_bounded_text(path: &Path, max_bytes: usize, reject_symlink: bool) -> Res
     if bytes.len() > max_bytes {
         bail!("{} exceeds {max_bytes} bytes", path.display());
     }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+fn read_bounded_text(path: &Path, max_bytes: usize, reject_symlink: bool) -> Result<String> {
+    let bytes = read_bounded_bytes(path, max_bytes, reject_symlink)?;
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 

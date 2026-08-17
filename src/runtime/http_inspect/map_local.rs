@@ -17,6 +17,8 @@ enum MapLocalData {
     TinyGif,
     Base64(Vec<u8>),
     File(PathBuf),
+    RemoteUrl(String),
+    Remote { body: Vec<u8>, mime: String },
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +34,7 @@ pub(crate) struct MapLocalRules {
     rules: Vec<MapLocalRule>,
 }
 
+#[derive(Debug)]
 pub(crate) struct MappedResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -75,6 +78,45 @@ impl MapLocalRules {
         Ok(Self { rules })
     }
 
+    pub(crate) async fn fetch_remote_files(
+        &mut self,
+        cache_opts: &crate::runtime::provider::remote_cache::RemoteCacheOptions,
+        fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+    ) -> Result<()> {
+        let mut opts = cache_opts.clone();
+        opts.max_bytes = MAX_MAP_LOCAL_BYTES;
+        for rule in &mut self.rules {
+            let MapLocalData::RemoteUrl(url) = &rule.data else {
+                continue;
+            };
+            let (body, _) = crate::runtime::provider::remote_cache::load_bytes_with_policy(
+                url,
+                Path::new("."),
+                "map-local",
+                "map-local",
+                std::time::Duration::from_secs(86_400),
+                &opts,
+                fetch_policy,
+            )
+            .await
+            .with_context(|| {
+                format!("fetch Map Local {}", crate::runtime::redact_remote_url(url))
+            })?;
+            if body.len() > MAX_MAP_LOCAL_BYTES {
+                bail!(
+                    "Map Local {} exceeds the {MAX_MAP_LOCAL_BYTES} byte limit",
+                    crate::runtime::redact_remote_url(url)
+                );
+            }
+            let mime = url_mime(url).unwrap_or("application/octet-stream");
+            rule.data = MapLocalData::Remote {
+                body,
+                mime: mime.to_string(),
+            };
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
@@ -114,6 +156,13 @@ impl MapLocalRule {
                     .unwrap_or("application/octet-stream");
                 (bytes, mime)
             }
+            MapLocalData::RemoteUrl(url) => {
+                bail!(
+                    "Map Local remote file {} was not fetched",
+                    crate::runtime::redact_remote_url(url)
+                );
+            }
+            MapLocalData::Remote { body, mime } => (body.clone(), mime.as_str()),
         };
         let mut headers = self.headers.clone();
         if !headers
@@ -177,18 +226,18 @@ fn parse_map_local(line: &str, base_dir: &Path) -> Result<MapLocalRule> {
         }
         "file" => {
             if payload.starts_with("http://") || payload.starts_with("https://") {
-                bail!("Map Local file data must be a local path, not a remote URL");
-            }
-            if payload.is_empty() {
+                MapLocalData::RemoteUrl(payload.to_string())
+            } else if payload.is_empty() {
                 bail!("Map Local file data is missing a path");
-            }
-            let path = Path::new(payload);
-            let path = if path.is_absolute() {
-                path.to_path_buf()
             } else {
-                base_dir.join(path)
-            };
-            MapLocalData::File(path)
+                let path = Path::new(payload);
+                let path = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    base_dir.join(path)
+                };
+                MapLocalData::File(path)
+            }
         }
         other => bail!("unknown Map Local data-type `{other}`"),
     };
@@ -272,6 +321,12 @@ fn unquote(value: &str) -> &str {
         .unwrap_or(value)
 }
 
+fn url_mime(url: &str) -> Option<&'static str> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = Path::new(path).extension()?.to_str()?;
+    mime_from_extension(ext)
+}
+
 fn mime_from_extension(ext: &str) -> Option<&'static str> {
     match ext.to_ascii_lowercase().as_str() {
         "json" => Some("application/json"),
@@ -313,12 +368,81 @@ mod tests {
     }
 
     #[test]
-    fn rejects_remote_file_urls() {
-        let error = parse_map_local(
+    fn accepts_remote_file_urls() {
+        let rule = parse_map_local(
             r#"^http://mock.example.test/ data-type=file data="https://example.test/a.json""#,
             Path::new("."),
         )
-        .unwrap_err();
-        assert!(error.to_string().contains("local path"));
+        .unwrap();
+        assert!(
+            matches!(rule.data, MapLocalData::RemoteUrl(ref url) if url == "https://example.test/a.json")
+        );
+        let error = rule.render().unwrap_err().to_string();
+        assert!(error.contains("was not fetched"), "{error}");
+        assert!(!error.contains("example.test/a.json"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn fetches_remote_file_and_renders_body() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let body = br#"{"mapped":true}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, body).await;
+        });
+        let mut rules = MapLocalRules {
+            rules: vec![parse_map_local(
+                &format!(
+                    r#"^http://mock.example.test/json data-type=file data="http://127.0.0.1:{}/a.json""#,
+                    address.port()
+                ),
+                Path::new("."),
+            )
+            .unwrap()],
+        };
+        let cache_dir = std::env::temp_dir().join(format!(
+            "spike-map-local-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        rules
+            .fetch_remote_files(
+                &crate::runtime::provider::remote_cache::RemoteCacheOptions {
+                    cache_dir: cache_dir.clone(),
+                    allow_stale_on_error: false,
+                    ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
+                },
+                &crate::runtime::provider::remote_cache::RemoteFetchPolicy::default(),
+            )
+            .await
+            .unwrap();
+        origin.await.unwrap();
+        let mapped = rules
+            .resolve("http://mock.example.test/json")
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapped.status, 200);
+        assert_eq!(mapped.body, br#"{"mapped":true}"#);
+        assert!(
+            mapped
+                .headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("content-type")
+                    && value == "application/json")
+        );
+        let _ = std::fs::remove_dir_all(cache_dir);
     }
 }

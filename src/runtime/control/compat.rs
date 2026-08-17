@@ -1005,7 +1005,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "map local" => classified(
             CapabilityStatus::Partial,
-            "returns local text, tiny-gif, base64, or file responses on the HTTP engine path; remote file URLs are rejected",
+            "returns text, tiny-gif, base64, local file, or cached remote file responses on the HTTP engine path",
         ),
         "panel" => classified(
             CapabilityStatus::ParseOnly,

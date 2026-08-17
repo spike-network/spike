@@ -333,6 +333,48 @@ async fn map_local_returns_text_without_origin() {
 }
 
 #[tokio::test]
+async fn map_local_fetches_remote_file_without_origin() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let file_addr = listener.local_addr().unwrap();
+    let file_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0; 1024];
+        let _ = socket.read(&mut buf).await;
+        let body = br#"{"remote":true}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.write_all(body).await;
+    });
+    let spike = start_spike(format!(
+        "[General]\nloglevel = error\n\
+         [Map Local]\n^http://mock.example.test/remote data-type=file data=\"http://127.0.0.1:{}/payload.json\"\n\
+         [Rule]\nFINAL,DIRECT\n",
+        file_addr.port()
+    ))
+    .await;
+    file_task.await.unwrap();
+    let mut client = TcpStream::connect(spike.address).await.unwrap();
+    client
+        .write_all(
+            b"GET http://mock.example.test/remote HTTP/1.1\r\nHost: mock.example.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains(r#"{"remote":true}"#), "{response}");
+    assert!(
+        response.contains("Content-Type: application/json"),
+        "{response}"
+    );
+}
+
+#[tokio::test]
 async fn mitm_http2_applies_url_reject() {
     spike_core::runtime::ensure_rustls_provider();
     let (encoded, ca_der) = test_ca();

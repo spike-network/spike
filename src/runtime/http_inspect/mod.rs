@@ -37,13 +37,23 @@ pub(crate) enum InspectAction {
 }
 
 impl HttpInspectConfig {
-    pub(crate) fn from_profile(profile: &Profile, base_dir: &Path) -> Result<Arc<Self>> {
-        Ok(Arc::new(Self {
+    pub(crate) async fn from_profile(
+        profile: &Profile,
+        base_dir: &Path,
+        cache_opts: &crate::runtime::provider::remote_cache::RemoteCacheOptions,
+        fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+    ) -> Result<Arc<Self>> {
+        let mut config = Self {
             rewrite: RewriteRules::from_profile(profile)?,
             body: BodyRewriteRules::from_profile(profile)?,
             map_local: MapLocalRules::from_profile(profile, base_dir)?,
             mitm: MitmRuntime::from_profile(profile)?,
-        }))
+        };
+        config
+            .map_local
+            .fetch_remote_files(cache_opts, fetch_policy)
+            .await?;
+        Ok(Arc::new(config))
     }
 
     pub(crate) fn enabled(&self) -> bool {
