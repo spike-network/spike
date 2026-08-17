@@ -10,6 +10,7 @@ use crate::runtime::inbound::{
     record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta,
 };
 use crate::runtime::reject::{RejectDecision, RejectPolicy};
+use crate::runtime::script::ScriptKind;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -199,8 +200,13 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             write_empty_response(&mut client, 400, "Bad Request").await?;
             return Ok(());
         }
+        let mut request_body = None;
         if !method.eq_ignore_ascii_case("CONNECT") {
-            match apply_request_script(&ctx, &method, &mut target, &mut headers, None).await {
+            request_body =
+                take_rewritten_request_body(&ctx, &target, &mut client, &mut headers).await?;
+            match apply_request_script(&ctx, &method, &mut target, &mut headers, &mut request_body)
+                .await
+            {
                 Ok(Some(mapped)) => {
                     client.write_all(&mock_http_bytes(&mapped)).await?;
                     return Ok(());
@@ -427,8 +433,6 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     ActivityStream::remote(dial.stream, ctx.activity.clone()),
                     &[],
                 );
-                let rewritten_request_body =
-                    take_rewritten_request_body(&ctx, &target, &mut client, &mut headers).await?;
                 let out = match dial.forward {
                     Some(forward) => {
                         let proxy_target = forward
@@ -461,7 +465,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             &mut client,
                             &mut remote,
                             &headers,
-                            rewritten_request_body.as_deref(),
+                            request_body.as_deref(),
                         )
                         .await?;
                         forward_http_response(
@@ -895,13 +899,27 @@ where
             .context("remote closed before HTTP response headers")?;
         let mut response = parse_response_head(&response_bytes, request_method)?;
         apply_response_rewrites(ctx, request_url.unwrap_or(""), &mut response)?;
+        let response_script = ctx.and_then(|ctx| {
+            matching_http_script(ctx, ScriptKind::HttpResponse, request_url.unwrap_or(""))
+        });
+        let response_script_needs_body = response_script
+            .as_ref()
+            .is_some_and(|script| script.requires_body);
+        if response_script.is_some() && !response_script_needs_body {
+            let _ =
+                apply_response_script(ctx, request_url.unwrap_or(""), &mut response, Vec::new())
+                    .await?;
+        }
         if let Some(rewritten) =
             take_rewritten_response_body(ctx, request_url.unwrap_or(""), remote, &mut response)
                 .await?
         {
-            let rewritten =
+            let rewritten = if response_script_needs_body {
                 apply_response_script(ctx, request_url.unwrap_or(""), &mut response, rewritten)
-                    .await?;
+                    .await?
+            } else {
+                rewritten
+            };
             let self_delimited = true;
             let keep_alive =
                 request_allows_persistence(request_version, request_headers) && self_delimited;
@@ -1973,15 +1991,22 @@ where
     Ok(())
 }
 
-fn can_rewrite_request_body(headers: &ParsedRequestHeaders) -> bool {
+fn can_buffer_request_body(headers: &ParsedRequestHeaders) -> bool {
     !headers.expect_continue
         && !headers.upgrade_requested
         && !has_non_identity_content_encoding(&headers.fields)
-        && match headers.body {
-            RequestBodyKind::None | RequestBodyKind::ContentLength(0) => true,
-            RequestBodyKind::ContentLength(length) => length <= MAX_REWRITE_BODY as u64,
-            RequestBodyKind::Chunked => false,
-        }
+        && !matches!(headers.body, RequestBodyKind::Chunked)
+}
+
+fn matching_http_script(
+    ctx: &InboundCtx,
+    kind: ScriptKind,
+    url: &str,
+) -> Option<crate::runtime::script::ScriptDefinition> {
+    ctx.router
+        .current_script_runtime()?
+        .first_matching(kind, url)
+        .cloned()
 }
 
 async fn take_rewritten_request_body<S>(
@@ -1993,9 +2018,30 @@ async fn take_rewritten_request_body<S>(
 where
     S: AsyncRead + Unpin,
 {
-    if !ctx.http_inspect.body.wants(BodyDirection::Request, url)
-        || !can_rewrite_request_body(headers)
+    let script = matching_http_script(ctx, ScriptKind::HttpRequest, url);
+    let script_wants = script.as_ref().is_some_and(|script| script.requires_body);
+    let rewrite_wants = ctx.http_inspect.body.wants(BodyDirection::Request, url);
+    if !script_wants && !rewrite_wants {
+        return Ok(None);
+    }
+    if !can_buffer_request_body(headers) {
+        return Ok(None);
+    }
+    let length = match headers.body {
+        RequestBodyKind::None | RequestBodyKind::ContentLength(0) => 0,
+        RequestBodyKind::ContentLength(length) => length,
+        RequestBodyKind::Chunked => return Ok(None),
+    };
+    if let Some(script) = script.as_ref().filter(|script| script.requires_body)
+        && length as usize > script.max_size
     {
+        bail!(
+            "http-request script `{}` body exceeds max-size {}",
+            script.name,
+            script.max_size
+        );
+    }
+    if rewrite_wants && !script_wants && length as usize > MAX_REWRITE_BODY {
         return Ok(None);
     }
     let mut body = match headers.body {
@@ -2007,9 +2053,11 @@ where
         }
         RequestBodyKind::Chunked => return Ok(None),
     };
-    ctx.http_inspect
-        .body
-        .apply(BodyDirection::Request, url, &mut body);
+    if rewrite_wants && body.len() <= MAX_REWRITE_BODY {
+        ctx.http_inspect
+            .body
+            .apply(BodyDirection::Request, url, &mut body);
+    }
     headers.set_content_length(body.len() as u64);
     Ok(Some(body))
 }
@@ -2056,23 +2104,42 @@ where
     let Some(ctx) = ctx else {
         return Ok(None);
     };
-    if !ctx.http_inspect.body.wants(BodyDirection::Response, url)
-        || has_non_identity_content_encoding(&response.fields)
+    let script = matching_http_script(ctx, ScriptKind::HttpResponse, url);
+    let script_wants = script.as_ref().is_some_and(|script| script.requires_body);
+    let rewrite_wants = ctx.http_inspect.body.wants(BodyDirection::Response, url);
+    if !script_wants && !rewrite_wants {
+        return Ok(None);
+    }
+    if has_non_identity_content_encoding(&response.fields) {
+        return Ok(None);
+    }
+    let length = match response.body {
+        ResponseBodyKind::None => 0,
+        ResponseBodyKind::ContentLength(length) => length,
+        _ => return Ok(None),
+    };
+    if let Some(script) = script.as_ref().filter(|script| script.requires_body)
+        && length as usize > script.max_size
     {
+        return Ok(None);
+    }
+    if rewrite_wants && !script_wants && length as usize > MAX_REWRITE_BODY {
         return Ok(None);
     }
     let mut body = match response.body {
         ResponseBodyKind::None => Vec::new(),
-        ResponseBodyKind::ContentLength(length) if length <= MAX_REWRITE_BODY as u64 => {
+        ResponseBodyKind::ContentLength(length) => {
             let mut body = vec![0u8; usize::try_from(length).context("response body too large")?];
             remote.read_exact(&mut body).await?;
             body
         }
         _ => return Ok(None),
     };
-    ctx.http_inspect
-        .body
-        .apply(BodyDirection::Response, url, &mut body);
+    if rewrite_wants && body.len() <= MAX_REWRITE_BODY {
+        ctx.http_inspect
+            .body
+            .apply(BodyDirection::Response, url, &mut body);
+    }
     response.set_content_length(body.len() as u64);
     Ok(Some(body))
 }
@@ -2103,14 +2170,14 @@ async fn apply_request_script(
     method: &str,
     target: &mut String,
     headers: &mut ParsedRequestHeaders,
-    body: Option<&[u8]>,
+    body: &mut Option<Vec<u8>>,
 ) -> Result<Option<crate::runtime::script::MockHttpResponse>> {
     let Some(runtime) = ctx.router.current_script_runtime() else {
         return Ok(None);
     };
     let pairs = headers.pairs();
     let Some(result) = runtime
-        .run_http_request(target, method, &pairs, body)
+        .run_http_request(target, method, &pairs, body.as_deref())
         .await?
     else {
         return Ok(None);
@@ -2134,9 +2201,9 @@ async fn apply_request_script(
     if !result.headers.is_empty() {
         headers.set_pairs(result.headers);
     }
-    if let Some(body) = result.body {
-        headers.set_content_length(body.len() as u64);
-        let _ = body;
+    if let Some(next_body) = result.body {
+        headers.set_content_length(next_body.len() as u64);
+        *body = Some(next_body);
     }
     Ok(None)
 }
@@ -2377,7 +2444,44 @@ async fn handle_h2_stream(
         }
         return Err(error);
     }
-    match apply_request_script(ctx, &method, &mut request_url, &mut headers, None).await {
+    let script = matching_http_script(ctx, ScriptKind::HttpRequest, &request_url);
+    let script_wants = script.as_ref().is_some_and(|script| script.requires_body);
+    let rewrite_wants = ctx
+        .http_inspect
+        .body
+        .wants(BodyDirection::Request, &request_url);
+    let mut request_body = if script_wants || rewrite_wants {
+        let body = drain_h2_body(&mut recv_body).await?;
+        if let Some(script) = script.as_ref().filter(|script| script.requires_body)
+            && body.len() > script.max_size
+        {
+            bail!(
+                "http-request script `{}` body exceeds max-size {}",
+                script.name,
+                script.max_size
+            );
+        }
+        Some(body)
+    } else {
+        None
+    };
+    if rewrite_wants
+        && let Some(body) = request_body.as_mut()
+        && body.len() <= MAX_REWRITE_BODY
+    {
+        ctx.http_inspect
+            .body
+            .apply(BodyDirection::Request, &request_url, body);
+    }
+    match apply_request_script(
+        ctx,
+        &method,
+        &mut request_url,
+        &mut headers,
+        &mut request_body,
+    )
+    .await
+    {
         Ok(Some(mapped)) => {
             send_h2_response(
                 &mut respond,
@@ -2404,21 +2508,16 @@ async fn handle_h2_stream(
         }
     }
     if let Some(mapped) = ctx.http_inspect.map_local.resolve(&request_url)? {
-        let _ = drain_h2_body(&mut recv_body).await;
+        if request_body.is_none() {
+            let _ = drain_h2_body(&mut recv_body).await;
+        }
         send_h2_mapped(&mut respond, &mapped)?;
         return Ok(());
     }
-    let mut body = drain_h2_body(&mut recv_body).await?;
-    if ctx
-        .http_inspect
-        .body
-        .wants(BodyDirection::Request, &request_url)
-        && body.len() <= MAX_REWRITE_BODY
-    {
-        ctx.http_inspect
-            .body
-            .apply(BodyDirection::Request, &request_url, &mut body);
-    }
+    let body = match request_body {
+        Some(body) => body,
+        None => drain_h2_body(&mut recv_body).await?,
+    };
     headers.set_content_length(body.len() as u64);
     let (dest_host, dest_port, path) = parse_absolute_url(&request_url, headers.upgrade_requested)?;
     let mut meta = base_meta(peer, ctx.in_port, &dest_host, dest_port, "HTTPS");
@@ -2818,7 +2917,17 @@ where
             }
             return Err(error);
         }
-        match apply_request_script(ctx, &method, &mut request_url, &mut headers, None).await {
+        let mut request_body =
+            take_rewritten_request_body(ctx, &request_url, &mut client, &mut headers).await?;
+        match apply_request_script(
+            ctx,
+            &method,
+            &mut request_url,
+            &mut headers,
+            &mut request_body,
+        )
+        .await
+        {
             Ok(Some(mapped)) => {
                 client.write_all(&mock_http_bytes(&mapped)).await?;
                 return Ok(());
@@ -2872,8 +2981,6 @@ where
         };
         let mut remote =
             BufferedStream::new(ActivityStream::remote(stream, ctx.activity.clone()), &[]);
-        let rewritten_request_body =
-            take_rewritten_request_body(ctx, &request_url, &mut client, &mut headers).await?;
         let out =
             build_origin_request_head(&method, &path, &version, &dest_host, dest_port, &headers);
         remote.write_all(out.as_bytes()).await?;
@@ -2882,7 +2989,7 @@ where
             &mut client,
             &mut remote,
             &headers,
-            rewritten_request_body.as_deref(),
+            request_body.as_deref(),
         )
         .await?;
         match forward_http_response(

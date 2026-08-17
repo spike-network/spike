@@ -93,7 +93,6 @@ pub(crate) struct ScriptDefinition {
     pub debug: bool,
     pub pattern: Option<Regex>,
     pub requires_body: bool,
-    #[allow(dead_code)]
     pub max_size: usize,
     pub binary_body_mode: bool,
     pub full_header_mode: bool,

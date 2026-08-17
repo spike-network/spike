@@ -352,6 +352,9 @@ fn parse_http_response_result(
     script: &ScriptDefinition,
     value: &Value,
 ) -> Result<HttpScriptResponseResult> {
+    if !script.requires_body && value.get("body").is_some() {
+        bail!("http-response script returned a body without requires-body");
+    }
     Ok(HttpScriptResponseResult {
         status: value
             .get("status")
@@ -535,6 +538,60 @@ mod tests {
             .unwrap_or_else(|error| panic!("{error:#}"));
         assert_eq!(output.value.get("matched"), Some(&serde_json::json!(true)));
         assert_eq!(runtime.evaluate_rule_blocking("check", &meta), Some(true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_request_script_reads_and_replaces_body() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-req-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("req.js"),
+            "if ($request.body !== 'hello') { $done({abort:true}); }\n\
+             $done({body: 'got:' + $request.body});\n",
+        )
+        .unwrap();
+        let profile = parse_str(
+            &format!(
+                "[Script]\n\
+                 rewrite = type=http-request,pattern=^http://mock\\.example\\.test/,script-path={}/req.js,requires-body=true\n",
+                dir.display()
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let runtime = ScriptRuntime::load(
+            &profile,
+            &dir,
+            store,
+            &RemoteCacheOptions {
+                cache_writes: false,
+                allow_stale_on_error: false,
+                ..RemoteCacheOptions::default()
+            },
+            &RemoteFetchPolicy::default(),
+            1,
+        )
+        .await
+        .unwrap();
+        let result = runtime
+            .run_http_request(
+                "http://mock.example.test/post",
+                "POST",
+                &[("Content-Type".into(), "text/plain".into())],
+                Some(b"hello"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.body.as_deref(), Some(b"got:hello".as_slice()));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

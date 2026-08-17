@@ -333,6 +333,50 @@ async fn map_local_returns_text_without_origin() {
 }
 
 #[tokio::test]
+async fn http_request_script_receives_body_and_can_mock() {
+    let dir = std::env::temp_dir().join(format!(
+        "spike-http-script-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("req.js");
+    std::fs::write(
+        &script,
+        "$done({response:{status:200,headers:{'Content-Type':'text/plain'},body:'got:'+$request.body}});\n",
+    )
+    .unwrap();
+    let spike = start_spike(format!(
+        "[General]\nloglevel = error\n\
+         [Script]\n\
+         rewrite = type=http-request,pattern=^http://mock\\.example\\.test/,script-path={},requires-body=true\n\
+         [Rule]\nFINAL,DIRECT\n",
+        script.display()
+    ))
+    .await;
+    let mut client = TcpStream::connect(spike.address).await.unwrap();
+    client
+        .write_all(
+            b"POST http://mock.example.test/echo HTTP/1.1\r\n\
+Host: mock.example.test\r\n\
+Content-Length: 5\r\n\
+Connection: close\r\n\r\n\
+hello",
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains("got:hello"), "{response}");
+}
+
+#[tokio::test]
 async fn map_local_fetches_remote_file_without_origin() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let file_addr = listener.local_addr().unwrap();
