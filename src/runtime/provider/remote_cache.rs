@@ -617,8 +617,8 @@ async fn fetch_once(
         resource = resource_kind,
         route_mode = fetch_policy.mode(),
         policy = %selected_policy,
-        final_node,
-        policy_chain,
+        final_node = %final_node,
+        policy_chain = %policy_chain,
         rule = %matched_rule,
         "remote resource request routed"
     );
@@ -978,6 +978,20 @@ mod tests {
         assert!(display.contains("example.com"));
         assert_eq!(display, "https://example.com/REDACTED?REDACTED");
         assert!(!display.contains('%'));
+    }
+
+    #[test]
+    fn policy_name_display_keeps_emoji_variation_selectors() {
+        let name = "🏘️ Home";
+        assert!(
+            format!("{name:?}").contains("\\u{fe0f}"),
+            "Debug escapes U+FE0F and must not be used for policy log fields"
+        );
+        assert_eq!(name.to_string(), name);
+        assert!(
+            !name.contains("\\u{"),
+            "Display must keep emoji presentation selectors intact"
+        );
     }
 
     #[tokio::test]
