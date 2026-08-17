@@ -2235,7 +2235,7 @@ async fn handle_h2_stream(
     );
     if let Err(error) = apply_plaintext_rewrites(ctx, &mut request_url, &mut headers) {
         if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
-            send_h2_empty(&mut respond, response.status)?;
+            send_h2_early(&mut respond, response)?;
             return Ok(());
         }
         return Err(error);
@@ -2507,8 +2507,21 @@ async fn drain_h2_body(recv: &mut h2::RecvStream) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn send_h2_empty(respond: &mut h2::server::SendResponse<bytes::Bytes>, status: u16) -> Result<()> {
-    send_h2_response(respond, status, &[], Vec::new())
+fn send_h2_early(
+    respond: &mut h2::server::SendResponse<bytes::Bytes>,
+    response: &EarlyHttpResponse,
+) -> Result<()> {
+    let fields = response
+        .location
+        .as_ref()
+        .map(|location| {
+            vec![HeaderField {
+                name: "location".into(),
+                value: location.clone(),
+            }]
+        })
+        .unwrap_or_default();
+    send_h2_response(respond, response.status, &fields, Vec::new())
 }
 
 fn send_h2_mapped(

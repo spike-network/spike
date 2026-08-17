@@ -381,6 +381,21 @@ mod tests {
     }
 
     #[test]
+    fn url_rewrite_redirect_expands_query_capture() {
+        let rules = rules(
+            "[URL Rewrite]\n\
+             ^https://.+\\.search\\.example\\.test/search\\?(.*)$ https://www.google.example.test/search?$1 302\n",
+        );
+        assert_eq!(
+            rules.apply_url_rewrite("https://cn.search.example.test/search?q=asf", None, None),
+            UrlRewriteOutcome::Redirect {
+                status: 302,
+                location: "https://www.google.example.test/search?q=asf".into(),
+            }
+        );
+    }
+
+    #[test]
     fn url_rewrite_matches_rebuilt_host_header_url() {
         let rules = rules("[URL Rewrite]\n^http://cdn.example.test/img _ reject\n");
         assert_eq!(
