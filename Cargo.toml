@@ -142,6 +142,9 @@ fancy-regex = "0.19"
 rquickjs = { version = "0.9", default-features = false }
 croner = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jaq-core = "3"
+jaq-json = "2"
+jaq-std = "3"
 if-addrs = "0.15"
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }

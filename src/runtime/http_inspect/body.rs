@@ -22,7 +22,7 @@ pub(crate) struct BodyReplace {
 #[derive(Debug, Clone)]
 pub(crate) enum BodyRewriteKind {
     Regex { replacements: Vec<BodyReplace> },
-    Jq,
+    Jq { expression: String },
 }
 
 #[derive(Debug, Clone)]
@@ -59,11 +59,9 @@ impl BodyRewriteRules {
     }
 
     pub(crate) fn wants(&self, direction: BodyDirection, url: &str) -> bool {
-        self.rules.iter().any(|rule| {
-            rule.direction == direction
-                && matches!(rule.kind, BodyRewriteKind::Regex { .. })
-                && rule.url_pattern.is_match(url)
-        })
+        self.rules
+            .iter()
+            .any(|rule| rule.direction == direction && rule.url_pattern.is_match(url))
     }
 
     pub(crate) fn apply(&self, direction: BodyDirection, url: &str, body: &mut Vec<u8>) -> bool {
@@ -76,17 +74,32 @@ impl BodyRewriteRules {
             if rule.direction != direction || !rule.url_pattern.is_match(url) {
                 continue;
             }
-            let BodyRewriteKind::Regex { replacements } = &rule.kind else {
-                continue;
-            };
-            for pair in replacements {
-                let next = pair
-                    .pattern
-                    .replace_all(&current, pair.replacement.as_str());
-                if next.as_ref() != current {
-                    current = next.into_owned();
-                    changed = true;
+            match &rule.kind {
+                BodyRewriteKind::Regex { replacements } => {
+                    for pair in replacements {
+                        let next = pair
+                            .pattern
+                            .replace_all(&current, pair.replacement.as_str());
+                        if next.as_ref() != current {
+                            current = next.into_owned();
+                            changed = true;
+                        }
+                    }
                 }
+                BodyRewriteKind::Jq { expression } => match apply_jq(expression, &current) {
+                    Ok(Some(next)) if next != current => {
+                        current = next;
+                        changed = true;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            url,
+                            error = %error,
+                            "jq body rewrite skipped"
+                        );
+                    }
+                },
             }
         }
         if changed {
@@ -94,6 +107,51 @@ impl BodyRewriteRules {
         }
         changed
     }
+}
+
+fn apply_jq(expression: &str, body: &str) -> Result<Option<String>> {
+    use jaq_core::load::{Arena, File, Loader};
+    use jaq_core::{Compiler, Ctx, Vars, data, unwrap_valr};
+    use jaq_json::Val;
+    use jaq_json::read;
+
+    let Ok(input) = read::parse_single(body.as_bytes()) else {
+        return Ok(None);
+    };
+    let program = File {
+        code: expression,
+        path: (),
+    };
+    let loader = Loader::new(
+        jaq_core::defs()
+            .chain(jaq_std::defs())
+            .chain(jaq_json::defs()),
+    );
+    let arena = Arena::default();
+    let modules = loader
+        .load(&arena, program)
+        .map_err(|error| anyhow::anyhow!("invalid jq expression: {error:?}"))?;
+    let filter = Compiler::default()
+        .with_funs(
+            jaq_core::funs()
+                .chain(jaq_std::funs())
+                .chain(jaq_json::funs()),
+        )
+        .compile(modules)
+        .map_err(|error| anyhow::anyhow!("invalid jq expression: {error:?}"))?;
+    let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
+    let mut outputs = Vec::new();
+    for result in filter.id.run((ctx, input)).map(unwrap_valr) {
+        let value = result.map_err(|error| anyhow::anyhow!("jq evaluation failed: {error}"))?;
+        outputs.push(value.to_string());
+    }
+    if outputs.is_empty() {
+        return Ok(None);
+    }
+    if outputs.len() == 1 {
+        return Ok(Some(outputs.remove(0)));
+    }
+    Ok(Some(format!("[{}]", outputs.join(","))))
 }
 
 fn compile_body_regex(pattern: &str) -> Result<Regex> {
@@ -125,7 +183,9 @@ fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
         if rest.len() < 2 {
             bail!("jq body rewrite requires an expression: `{line}`");
         }
-        BodyRewriteKind::Jq
+        BodyRewriteKind::Jq {
+            expression: rest[1..].join(" "),
+        }
     } else {
         if rest.len() < 3 || (rest.len() - 1) % 2 != 0 {
             bail!("body rewrite requires regex/replacement pairs: `{line}`");
@@ -169,27 +229,54 @@ mod tests {
     }
 
     #[test]
-    fn skips_non_utf8_and_jq_rules() {
-        let rules = BodyRewriteRules {
+    fn skips_non_utf8_and_applies_jq() {
+        let jq = BodyRewriteRules {
             rules: vec![
                 parse_body_rewrite(r"http-response-jq ^https://app.example.test/ .foo").unwrap(),
+            ],
+        };
+        let regex = BodyRewriteRules {
+            rules: vec![
                 parse_body_rewrite(r"http-response ^https://app.example.test/ a b").unwrap(),
             ],
         };
         let mut body = vec![0xff, 0xfe];
-        assert!(!rules.apply(
+        assert!(!jq.apply(
             BodyDirection::Response,
             "https://app.example.test/",
             &mut body
         ));
         assert_eq!(body, vec![0xff, 0xfe]);
-        assert!(rules.wants(BodyDirection::Response, "https://app.example.test/"));
-        let mut text = b"aa".to_vec();
-        assert!(rules.apply(
+        assert!(jq.wants(BodyDirection::Response, "https://app.example.test/"));
+        let mut text = br#"{"foo":"bar"}"#.to_vec();
+        assert!(jq.apply(
             BodyDirection::Response,
             "https://app.example.test/",
             &mut text
         ));
-        assert_eq!(text, b"bb");
+        assert_eq!(text, br#""bar""#);
+        let mut invalid = b"aa".to_vec();
+        assert!(regex.apply(
+            BodyDirection::Response,
+            "https://app.example.test/",
+            &mut invalid
+        ));
+        assert_eq!(invalid, b"bb");
+    }
+
+    #[test]
+    fn jq_keeps_original_body_when_output_is_empty() {
+        let rules = BodyRewriteRules {
+            rules: vec![
+                parse_body_rewrite(r"http-response-jq ^https://app.example.test/ empty").unwrap(),
+            ],
+        };
+        let mut body = br#"{"foo":1}"#.to_vec();
+        assert!(!rules.apply(
+            BodyDirection::Response,
+            "https://app.example.test/",
+            &mut body
+        ));
+        assert_eq!(body, br#"{"foo":1}"#);
     }
 }

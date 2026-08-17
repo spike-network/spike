@@ -989,7 +989,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "mitm" => classified(
             CapabilityStatus::Partial,
-            "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames; HTTP/1.1 and optional HTTP/2 MITM apply URL/Header/Body Rewrite and Map Local; auto-quic-block drops matching dest-host or QUIC Initial SNI; jq body rewrite and request capture are not implemented",
+            "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames; HTTP/1.1 and optional HTTP/2 MITM apply URL/Header/Body Rewrite and Map Local; auto-quic-block drops matching dest-host or QUIC Initial SNI; request capture is not implemented",
         ),
         "url rewrite" => classified(
             CapabilityStatus::Active,
@@ -1001,7 +1001,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "body rewrite" => classified(
             CapabilityStatus::Partial,
-            "regex request/response rewrites apply on the HTTP engine path with a 1 MiB bound; jq expressions are parse-only",
+            "regex and jq request/response rewrites apply on the HTTP engine path with a 1 MiB bound",
         ),
         "map local" => classified(
             CapabilityStatus::Partial,
