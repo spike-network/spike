@@ -66,6 +66,28 @@ impl HttpInspectConfig {
         }
     }
 
+    pub(crate) fn sniffed_tls_action(
+        &self,
+        general: &GeneralSettings,
+        client: IpAddr,
+        sni: &str,
+        dest_port: u16,
+    ) -> InspectAction {
+        if general.is_always_raw_tcp(sni, dest_port) {
+            return InspectAction::None;
+        }
+        let Some(mitm) = &self.mitm else {
+            return InspectAction::None;
+        };
+        if mitm.should_intercept_sni(client, sni, dest_port) {
+            InspectAction::MitmTls {
+                host: sni.to_string(),
+            }
+        } else {
+            InspectAction::None
+        }
+    }
+
     pub(crate) fn may_need_peek(&self, general: &GeneralSettings, host: &str, port: u16) -> bool {
         self.mitm.is_some()
             && host.parse::<IpAddr>().is_ok()
@@ -82,10 +104,9 @@ impl HttpInspectConfig {
     ) -> InspectAction {
         match hint {
             InspectHint::Tls { sni, .. } => {
-                if let Some(sni) = sni
-                    && let action @ (InspectAction::MitmTls { .. }
-                    | InspectAction::InspectHttp { .. }) =
-                        self.named_action(general, client, sni, dest_port)
+                if let Some(sni) = sni.as_deref()
+                    && let action @ InspectAction::MitmTls { .. } =
+                        self.sniffed_tls_action(general, client, sni, dest_port)
                 {
                     return action;
                 }

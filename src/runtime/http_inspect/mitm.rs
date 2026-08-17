@@ -84,9 +84,17 @@ impl MitmHostList {
     }
 
     fn matches(&self, host: &str, port: u16) -> bool {
+        self.matches_inner(host, port, false)
+    }
+
+    fn matches_sni(&self, host: &str, dest_port: u16) -> bool {
+        self.matches_inner(host, dest_port, true)
+    }
+
+    fn matches_inner(&self, host: &str, port: u16, sniffed_sni: bool) -> bool {
         let mut included = false;
         for entry in &self.entries {
-            if !entry.matches(host, port) {
+            if !entry.matches(host, port, sniffed_sni) {
                 continue;
             }
             if entry.exclude {
@@ -103,9 +111,13 @@ impl MitmHostList {
 }
 
 impl MitmHostEntry {
-    fn matches(&self, host: &str, port: u16) -> bool {
+    fn matches(&self, host: &str, port: u16, sniffed_sni: bool) -> bool {
         let expected = match (&self.matcher, self.port) {
             (MitmHostMatcher::Any, None | Some(0)) => 0,
+            // A sniffed SNI identifies the host independently of the wire port.
+            // Bare hostname entries therefore match any dest port; an explicit
+            // `:port` or `:0` still uses that port constraint.
+            (_, None) if sniffed_sni => 0,
             (_, None) => 443,
             (_, Some(value)) => value,
         };
@@ -289,13 +301,34 @@ impl MitmRuntime {
     }
 
     pub(crate) fn should_intercept(&self, client: IpAddr, host: &str, port: u16) -> bool {
+        self.should_intercept_inner(client, host, port, false)
+    }
+
+    pub(crate) fn should_intercept_sni(&self, client: IpAddr, host: &str, dest_port: u16) -> bool {
+        self.should_intercept_inner(client, host, dest_port, true)
+    }
+
+    fn should_intercept_inner(
+        &self,
+        client: IpAddr,
+        host: &str,
+        port: u16,
+        sniffed_sni: bool,
+    ) -> bool {
         if !self.client_source.allows(client) {
             return false;
         }
-        if self.hostname_disabled.matches(host, port) {
+        if self
+            .hostname_disabled
+            .matches_inner(host, port, sniffed_sni)
+        {
             return false;
         }
-        self.hostname.matches(host, port)
+        if sniffed_sni {
+            self.hostname.matches_sni(host, port)
+        } else {
+            self.hostname.matches(host, port)
+        }
     }
 
     pub(crate) fn should_block_quic(&self, client: IpAddr, host: &str, port: u16) -> bool {
@@ -493,6 +526,17 @@ mod tests {
         assert!(!list.matches("example.com", 8443));
         let any_port = MitmHostList::parse("example.com:0");
         assert!(any_port.matches("example.com", 8443));
+    }
+
+    #[test]
+    fn sniffed_sni_matches_bare_hostname_on_any_dest_port() {
+        let list = MitmHostList::parse("example.com");
+        assert!(list.matches_sni("example.com", 443));
+        assert!(list.matches_sni("example.com", 8443));
+        assert!(!list.matches_sni("other.example.com", 8443));
+        let explicit = MitmHostList::parse("example.com:8443");
+        assert!(explicit.matches_sni("example.com", 8443));
+        assert!(!explicit.matches_sni("example.com", 443));
     }
 
     fn test_p12() -> String {
