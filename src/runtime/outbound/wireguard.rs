@@ -21,7 +21,7 @@ use std::hash::Hash;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -36,6 +36,10 @@ use ts_netstack_smoltcp::{CreateSocket, Netstack, WakingPipe, WakingPipeDev};
 const DEFAULT_MTU: usize = 1280;
 const MIN_MTU: usize = 576;
 const MAX_MTU: usize = 1420;
+/// Userspace netstack MTU. Keep this at the IPv4 maximum so smoltcp emits
+/// complete packets instead of sharing its single egress fragmenter slot.
+/// The WireGuard driver then fragments each packet against the tunnel MTU.
+const NETSTACK_MTU: usize = 65_535;
 const NETWORK_PACKET_QUEUE: usize = 256;
 const MAX_POOLED_SESSIONS: usize = 128;
 const MAX_ENDPOINT_ADDRESSES: usize = 32;
@@ -1102,6 +1106,135 @@ fn normalize_layer3_ecn(mut packet: bytes::Bytes, mode: EcnMode) -> bytes::Bytes
     packet
 }
 
+fn fragment_inner_packet(
+    packet: &[u8],
+    mtu: usize,
+    ipv6_identification: &AtomicU32,
+) -> Result<Vec<Vec<u8>>> {
+    if packet.len() <= mtu {
+        return Ok(vec![packet.to_vec()]);
+    }
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) => fragment_ipv4_packet(packet, mtu),
+        Some(6) => fragment_ipv6_packet(
+            packet,
+            mtu,
+            ipv6_identification.fetch_add(1, Ordering::Relaxed),
+        ),
+        _ => bail!("WireGuard netstack emitted a non-IP packet"),
+    }
+}
+
+fn ipv4_header_checksum(header: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for chunk in header.chunks(2) {
+        let word = match chunk {
+            [high, low] => u16::from_be_bytes([*high, *low]),
+            [high] => u16::from_be_bytes([*high, 0]),
+            _ => 0,
+        };
+        sum += u32::from(word);
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn fragment_ipv4_packet(packet: &[u8], mtu: usize) -> Result<Vec<Vec<u8>>> {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        bail!("cannot fragment a non-IPv4 packet");
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    if header_len < 20 || header_len > packet.len() {
+        bail!("cannot fragment an IPv4 packet with an invalid header");
+    }
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_len != packet.len() {
+        bail!("cannot fragment an IPv4 packet with an invalid total length");
+    }
+    let flags_and_offset = u16::from_be_bytes([packet[6], packet[7]]);
+    if flags_and_offset & 0x3fff != 0 {
+        bail!("cannot re-fragment an already fragmented IPv4 packet");
+    }
+    let fragment_payload_len = (mtu.saturating_sub(header_len) / 8) * 8;
+    if fragment_payload_len == 0 {
+        bail!("WireGuard MTU {mtu} is too small for IPv4 fragmentation");
+    }
+    let payload = &packet[header_len..total_len];
+    let mut fragments = Vec::with_capacity(payload.len().div_ceil(fragment_payload_len));
+    for (index, chunk) in payload.chunks(fragment_payload_len).enumerate() {
+        let offset = index * fragment_payload_len;
+        let more_fragments = offset + chunk.len() < payload.len();
+        let fragment_len = header_len + chunk.len();
+        let mut fragment = Vec::with_capacity(fragment_len);
+        fragment.extend_from_slice(&packet[..header_len]);
+        fragment.extend_from_slice(chunk);
+        fragment[2..4].copy_from_slice(
+            &u16::try_from(fragment_len)
+                .context("IPv4 fragment length overflow")?
+                .to_be_bytes(),
+        );
+        let offset_units = u16::try_from(offset / 8).context("IPv4 fragment offset overflow")?;
+        let flags_and_offset = (if more_fragments { 0x2000 } else { 0 }) | offset_units;
+        fragment[6..8].copy_from_slice(&flags_and_offset.to_be_bytes());
+        fragment[10..12].fill(0);
+        let checksum = ipv4_header_checksum(&fragment[..header_len]);
+        fragment[10..12].copy_from_slice(&checksum.to_be_bytes());
+        fragments.push(fragment);
+    }
+    Ok(fragments)
+}
+
+fn fragment_ipv6_packet(packet: &[u8], mtu: usize, identification: u32) -> Result<Vec<Vec<u8>>> {
+    if packet.len() < 40 || packet[0] >> 4 != 6 {
+        bail!("cannot fragment a non-IPv6 packet");
+    }
+    let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if packet.len() != 40 + payload_len {
+        bail!("cannot fragment an IPv6 packet with an invalid payload length");
+    }
+    let next_header = packet[6];
+    if next_header == 44 {
+        bail!("cannot re-fragment an already fragmented IPv6 packet");
+    }
+    // smoltcp emits a bare IPv6 header plus transport; treat everything after
+    // the fixed header as fragmentable payload.
+    let fragment_payload_len = (mtu.saturating_sub(48) / 8) * 8;
+    if fragment_payload_len == 0 {
+        bail!("WireGuard MTU {mtu} is too small for IPv6 fragmentation");
+    }
+    let fragmentable = &packet[40..];
+    let mut fragments = Vec::with_capacity(fragmentable.len().div_ceil(fragment_payload_len));
+    for (index, chunk) in fragmentable.chunks(fragment_payload_len).enumerate() {
+        let offset = index * fragment_payload_len;
+        let more_fragments = offset + chunk.len() < fragmentable.len();
+        let mut fragment = Vec::with_capacity(48 + chunk.len());
+        fragment.extend_from_slice(&packet[..40]);
+        fragment[6] = 44;
+        fragment.extend_from_slice(&[
+            next_header,
+            0,
+            0,
+            0,
+            identification.to_be_bytes()[0],
+            identification.to_be_bytes()[1],
+            identification.to_be_bytes()[2],
+            identification.to_be_bytes()[3],
+        ]);
+        let flags_and_offset =
+            u16::try_from(offset / 8).context("IPv6 fragment offset overflow")? << 3
+                | u16::from(more_fragments);
+        fragment[42..44].copy_from_slice(&flags_and_offset.to_be_bytes());
+        fragment.extend_from_slice(chunk);
+        let payload_len =
+            u16::try_from(fragment.len() - 40).context("IPv6 fragment length overflow")?;
+        fragment[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        fragments.push(fragment);
+    }
+    Ok(fragments)
+}
+
 async fn send_peer_packet(
     peer: usize,
     mut packet: Vec<u8>,
@@ -1144,6 +1277,7 @@ async fn run_wireguard_driver(
     let mut timer = tokio::time::interval(TIMER_INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_probes: Vec<PendingProbe> = Vec::new();
+    let ipv6_identification = AtomicU32::new(1);
     let result = async {
         loop {
             tokio::select! {
@@ -1211,25 +1345,33 @@ async fn run_wireguard_driver(
                     let peer = config.peer_for(destination).with_context(|| {
                         format!("no WireGuard peer allowed-ips route for {destination}")
                     })?;
-                    let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
-                    let result = peers[peer].tunnel.encapsulate(&packet, &mut output);
-                    match own_tunn_result(result) {
-                        OwnedTunnResult::Network(packet) => {
-                            send_peer_packet(
-                                peer,
-                                packet,
-                                &peers,
-                                &peer_transports,
-                                &runtime,
-                            )
-                            .await?;
-                        }
-                        OwnedTunnResult::Done => {}
-                        OwnedTunnResult::Error(error) => {
-                            bail!("WireGuard encapsulation failed for peer {peer}: {error}");
-                        }
-                        OwnedTunnResult::Tunnel(_, _) => {
-                            bail!("WireGuard encapsulation returned an inbound tunnel packet");
+                    for fragment in
+                        fragment_inner_packet(&packet, config.mtu, &ipv6_identification)?
+                    {
+                        let mut output = vec![0; fragment.len().saturating_add(256).max(2048)];
+                        match own_tunn_result(peers[peer].tunnel.encapsulate(&fragment, &mut output))
+                        {
+                            OwnedTunnResult::Network(packet) => {
+                                send_peer_packet(
+                                    peer,
+                                    packet,
+                                    &peers,
+                                    &peer_transports,
+                                    &runtime,
+                                )
+                                .await?;
+                            }
+                            OwnedTunnResult::Done => {}
+                            OwnedTunnResult::Error(error) => {
+                                bail!(
+                                    "WireGuard encapsulation failed for peer {peer}: {error}"
+                                );
+                            }
+                            OwnedTunnResult::Tunnel(_, _) => {
+                                bail!(
+                                    "WireGuard encapsulation returned an inbound tunnel packet"
+                                );
+                            }
                         }
                     }
                 }
@@ -1424,19 +1566,19 @@ impl WireGuardSession {
         }));
 
         let mut netstack_config = ts_netstack_smoltcp::netcore::Config {
-            mtu: config.mtu,
+            mtu: NETSTACK_MTU,
             udp_buffer_size: 65_535,
             udp_message_count: 64,
             tcp_buffer_size: 64 * 1024,
             command_channel_capacity: Some(256),
             ..Default::default()
         };
-        netstack_config.mtu = config.mtu;
+        netstack_config.mtu = NETSTACK_MTU;
         let (stack_pipe, network_pipe) = WakingPipe::bounded(NETWORK_PACKET_QUEUE);
         let device = WakingPipeDev {
             pipe: stack_pipe,
             medium: Medium::Ip,
-            mtu: config.mtu,
+            mtu: NETSTACK_MTU,
         };
         let stack = Netstack::new(device, netstack_config);
         let command = stack.command_channel();
@@ -2582,6 +2724,121 @@ mod tests {
         let cleared = normalize_layer3_ecn(bytes::Bytes::from(packet), EcnMode::Off);
         assert_eq!(cleared[0], 0x6a);
         assert_eq!(cleared[1], 0xc3);
+    }
+
+    fn ipv4_udp_packet(identification: u16, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + payload.len();
+        let mut packet = vec![0u8; total];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        packet[4..6].copy_from_slice(&identification.to_be_bytes());
+        packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[192, 0, 2, 2]);
+        packet[16..20].copy_from_slice(&[198, 51, 100, 1]);
+        packet[20..].copy_from_slice(payload);
+        let checksum = ipv4_checksum(&packet);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+        packet
+    }
+
+    fn ipv6_udp_packet(payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 40 + payload.len()];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet[6] = 17;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2).octets());
+        packet[24..40].copy_from_slice(&Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1).octets());
+        packet[40..].copy_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn fragments_oversized_ipv4_and_ipv6_packets_independently() {
+        let ids = AtomicU32::new(7);
+        let small = ipv4_udp_packet(1, &[0x11; 40]);
+        assert_eq!(
+            fragment_inner_packet(&small, 1280, &ids).unwrap(),
+            vec![small]
+        );
+
+        let first = ipv4_udp_packet(0x1111, &(0u8..200).collect::<Vec<_>>());
+        let second = ipv4_udp_packet(0x2222, &[0x5a; 200]);
+        let first_frags = fragment_inner_packet(&first, 80, &ids).unwrap();
+        let second_frags = fragment_inner_packet(&second, 80, &ids).unwrap();
+        assert!(first_frags.len() >= 3);
+        assert!(second_frags.len() >= 3);
+        assert_eq!(&first_frags[0][4..6], &0x1111u16.to_be_bytes());
+        assert_eq!(&second_frags[0][4..6], &0x2222u16.to_be_bytes());
+        assert_ne!(first_frags[0][20..], second_frags[0][20..]);
+        let rebuilt: Vec<u8> = first_frags
+            .iter()
+            .flat_map(|fragment| fragment[20..].iter().copied())
+            .collect();
+        assert_eq!(rebuilt, first[20..]);
+        assert_eq!(
+            u16::from_be_bytes([first_frags[0][6], first_frags[0][7]]) & 0x2000,
+            0x2000
+        );
+        assert_eq!(
+            u16::from_be_bytes([
+                first_frags.last().unwrap()[6],
+                first_frags.last().unwrap()[7]
+            ]) & 0x2000,
+            0
+        );
+        assert_eq!(ipv4_checksum(&first_frags[0]), 0);
+        assert_eq!(ipv4_checksum(&second_frags[1]), 0);
+
+        let v6_a = ipv6_udp_packet(&(0u8..180).collect::<Vec<_>>());
+        let v6_b = ipv6_udp_packet(&[0xa5; 180]);
+        let a_frags = fragment_inner_packet(&v6_a, 80, &ids).unwrap();
+        let b_frags = fragment_inner_packet(&v6_b, 80, &ids).unwrap();
+        assert!(a_frags.len() >= 3);
+        assert!(b_frags.len() >= 3);
+        assert_eq!(&a_frags[0][44..48], &7u32.to_be_bytes());
+        assert_eq!(&b_frags[0][44..48], &8u32.to_be_bytes());
+        assert_eq!(a_frags[0][6], 44);
+        assert_eq!(a_frags[0][40], 17);
+        assert_ne!(a_frags[0][48..], b_frags[0][48..]);
+        let mut rebuilt = a_frags[0][48..].to_vec();
+        for fragment in &a_frags[1..] {
+            rebuilt.extend_from_slice(&fragment[48..]);
+        }
+        assert_eq!(rebuilt, v6_a[40..]);
+    }
+
+    #[test]
+    fn concurrent_fragmentation_does_not_mix_packet_identity() {
+        let ids = Arc::new(AtomicU32::new(1));
+        let handles: Vec<_> = (0..16)
+            .map(|index| {
+                let ids = Arc::clone(&ids);
+                std::thread::spawn(move || {
+                    let ipv4 = ipv4_udp_packet(0x1000 + index, &vec![index as u8; 400]);
+                    let ipv6 = ipv6_udp_packet(&vec![0x80 | index as u8; 400]);
+                    let ipv4_frags = fragment_inner_packet(&ipv4, 128, &ids).unwrap();
+                    let ipv6_frags = fragment_inner_packet(&ipv6, 128, &ids).unwrap();
+                    assert!(ipv4_frags.iter().all(|fragment| {
+                        fragment[4..6] == (0x1000u16 + index).to_be_bytes()
+                            && fragment[20..].iter().all(|byte| *byte == index as u8)
+                    }));
+                    assert!(ipv6_frags.iter().all(|fragment| {
+                        fragment[48..]
+                            .iter()
+                            .all(|byte| *byte == (0x80 | index as u8))
+                    }));
+                    (ipv4_frags.len(), ipv6_frags.len())
+                })
+            })
+            .collect();
+        for handle in handles {
+            let (ipv4_len, ipv6_len) = handle.join().unwrap();
+            assert!(ipv4_len > 1);
+            assert!(ipv6_len > 1);
+        }
     }
 
     #[cfg(any(
