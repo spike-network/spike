@@ -2028,10 +2028,19 @@ where
     let scheme = if origin_tls { "https" } else { "http" };
     let protocol = if origin_tls { "HTTPS" } else { "HTTP" };
     let mut client = BufferedStream::new(client, &[]);
+    let mut first_request = true;
     loop {
         let Some(header_bytes) = client.read_header_block().await? else {
+            if first_request && origin_tls {
+                info!(
+                    %host,
+                    port,
+                    "MITM client closed after TLS handshake; host is likely protected by certificate pinning"
+                );
+            }
             return Ok(());
         };
+        first_request = false;
         let header_text = std::str::from_utf8(&header_bytes).context("HTTP headers not utf-8")?;
         let mut lines = header_text.split("\r\n");
         let request_line = lines.next().unwrap_or("");

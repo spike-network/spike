@@ -264,6 +264,37 @@ async fn mitm_connect_applies_url_reject() {
 }
 
 #[tokio::test]
+async fn mitm_empty_session_after_handshake_is_not_a_failure() {
+    spike_core::runtime::ensure_rustls_provider();
+    let (encoded, ca_der) = test_ca();
+    let spike = start_spike(format!(
+        "[General]\nloglevel = error\n\
+         [MITM]\nhostname = pinned.example.test\nca-p12 = {encoded}\nca-passphrase = {PASSWORD}\n\
+         [Rule]\nFINAL,DIRECT\n"
+    ))
+    .await;
+    let mut client = TcpStream::connect(spike.address).await.unwrap();
+    client
+        .write_all(
+            b"CONNECT pinned.example.test:443 HTTP/1.1\r\nHost: pinned.example.test:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut preface = [0u8; 64];
+    let read = client.read(&mut preface).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&preface[..read]).contains("200 Connection Established"),
+        "{}",
+        String::from_utf8_lossy(&preface[..read])
+    );
+    let connector = mitm_connector(&ca_der);
+    let name = ServerName::try_from("pinned.example.test").unwrap();
+    let mut tls = connector.connect(name, client).await.unwrap();
+    tls.shutdown().await.unwrap();
+    assert!(TcpStream::connect(spike.address).await.is_ok());
+}
+
+#[tokio::test]
 async fn socks_domain_connect_reuses_mitm_session() {
     spike_core::runtime::ensure_rustls_provider();
     let (encoded, ca_der) = test_ca();
