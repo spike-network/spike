@@ -1112,7 +1112,9 @@ async fn handle_client_udp(
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
     if classify_udp_protocol(payload, port).eq_ignore_ascii_case("QUIC")
-        && ctx.http_inspect.should_block_quic(from.ip(), &host, port)
+        && ctx
+            .http_inspect
+            .should_drop_quic(from.ip(), &host, port, payload)
     {
         debug!(%host, port, "blocked SOCKS QUIC datagram (MITM auto-quic-block)");
         return Ok(());

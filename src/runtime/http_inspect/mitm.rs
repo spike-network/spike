@@ -352,6 +352,10 @@ impl MitmRuntime {
         self.auto_quic_block && self.should_intercept(client, host, port)
     }
 
+    pub(crate) fn should_block_quic_sni(&self, client: IpAddr, host: &str, dest_port: u16) -> bool {
+        self.auto_quic_block && self.should_intercept_sni(client, host, dest_port)
+    }
+
     pub(crate) fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
         let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
         if let Some(existing) = self

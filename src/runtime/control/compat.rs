@@ -989,7 +989,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "mitm" => classified(
             CapabilityStatus::Partial,
-            "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames over HTTP/1.1 and applies URL/Header Rewrite; auto-quic-block drops matching QUIC; HTTP/2 MITM, body rewrite, and request capture are not implemented",
+            "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames over HTTP/1.1 and applies URL/Header Rewrite; auto-quic-block drops matching dest-host or QUIC Initial SNI; HTTP/2 MITM, body rewrite, and request capture are not implemented",
         ),
         "url rewrite" => classified(
             CapabilityStatus::Active,

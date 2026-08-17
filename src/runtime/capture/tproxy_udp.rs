@@ -398,6 +398,7 @@ fn handle_datagram(
                 idle_timeout,
                 Some(session.route.clone()),
                 client_scope,
+                Vec::new(),
                 pending,
                 establishing,
             );
@@ -422,6 +423,7 @@ fn handle_datagram(
         idle_timeout,
         None,
         client_scope,
+        datagram.payload.clone(),
         pending,
         establishing,
     );
@@ -443,6 +445,7 @@ fn spawn_establish(
     idle_timeout: Duration,
     previous: Option<SessionRouteState>,
     client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+    first_payload: Vec<u8>,
     pending: &mut HashMap<TransparentUdpFlow, PendingFlow>,
     establishing: &mut JoinSet<(TransparentUdpFlow, Result<EstablishOutcome>)>,
 ) {
@@ -466,6 +469,7 @@ fn spawn_establish(
             idle_timeout,
             previous,
             client_scope,
+            first_payload,
         )
         .await;
         (flow, outcome)
@@ -485,6 +489,7 @@ async fn establish_session(
     idle_timeout: Duration,
     previous: Option<SessionRouteState>,
     client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+    first_payload: Vec<u8>,
 ) -> Result<EstablishOutcome> {
     let fake_domain = snapshot.dns.fake_ip_domain(destination.ip()).await;
     let host = fake_domain
@@ -589,9 +594,12 @@ async fn establish_session(
         return Ok(EstablishOutcome::Blocked);
     }
     if protocol.eq_ignore_ascii_case("QUIC")
-        && snapshot
-            .http_inspect
-            .should_block_quic(source.ip(), &host, destination.port())
+        && snapshot.http_inspect.should_drop_quic(
+            source.ip(),
+            &host,
+            destination.port(),
+            &first_payload,
+        )
     {
         tracing::debug!(
             %host,

@@ -2,6 +2,7 @@
 
 pub(crate) mod mitm;
 pub(crate) mod peek;
+pub(crate) mod quic_sni;
 pub(crate) mod rewrite;
 
 use crate::profile::Profile;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 
 pub(crate) use mitm::MitmRuntime;
 pub(crate) use peek::{InspectHint, PrefixedStream, peek_inspect_hint};
+pub(crate) use quic_sni::quic_initial_sni;
 pub(crate) use rewrite::{RewriteRules, UrlRewriteOutcome};
 
 #[derive(Clone, Default)]
@@ -143,6 +145,22 @@ impl HttpInspectConfig {
         self.mitm
             .as_ref()
             .is_some_and(|mitm| mitm.should_block_quic(client, host, port))
+    }
+
+    pub(crate) fn should_drop_quic(
+        &self,
+        client: IpAddr,
+        host: &str,
+        port: u16,
+        payload: &[u8],
+    ) -> bool {
+        if self.should_block_quic(client, host, port) {
+            return true;
+        }
+        let Some(mitm) = &self.mitm else {
+            return false;
+        };
+        quic_initial_sni(payload).is_some_and(|sni| mitm.should_block_quic_sni(client, &sni, port))
     }
 }
 

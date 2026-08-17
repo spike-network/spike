@@ -482,10 +482,11 @@ async fn handle_datagram(
         return Ok(());
     }
     if protocol.eq_ignore_ascii_case("QUIC")
-        && snapshot.http_inspect.should_block_quic(
+        && snapshot.http_inspect.should_drop_quic(
             datagram.flow.source.ip(),
             &host,
             destination.port(),
+            &datagram.payload,
         )
     {
         tracing::debug!(
