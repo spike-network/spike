@@ -179,6 +179,10 @@ fn ui_shell_and_assets_are_public_but_api_stays_authed() {
         js_text.contains("spike-web"),
         "decoded JS references the app"
     );
+    assert!(
+        js_text.contains("Live throughput") && js_text.contains("DOWNLOAD"),
+        "embedded dashboard must include the live throughput strip"
+    );
 
     let css = runtime
         .client()
@@ -187,6 +191,12 @@ fn ui_shell_and_assets_are_public_but_api_stays_authed() {
         .unwrap();
     assert_eq!(css.status(), 200);
     assert_eq!(css.headers().get("content-encoding").unwrap(), "br");
+    let css_bytes = decode_br(&css.bytes().unwrap());
+    let css_text = String::from_utf8_lossy(&css_bytes);
+    assert!(
+        css_text.contains("throughput-strip"),
+        "embedded CSS must include the throughput strip"
+    );
 
     // Unknown asset → 404, not the SPA fallback.
     let missing = runtime

@@ -571,6 +571,7 @@ impl ControlPlane {
         let snap = self.state.load_full();
         let connections = self.conn_log.metrics().await;
         let runtime_metrics = self.conn_log.runtime_metrics();
+        runtime_metrics.sample_traffic_rate(std::time::Instant::now(), unix_time_millis());
         let traffic = runtime_metrics.traffic_snapshot();
         let latency = runtime_metrics.latency_snapshot();
         let smart_tcp_retransmissions = runtime_metrics.smart_tcp_retransmission_snapshot();

@@ -28,7 +28,11 @@ fn response(content_type: &'static str, cache: &'static str, bytes: &'static [u8
 /// auth so the browser can load the shell; every API call inside the page
 /// still carries the control `Authorization` header.
 pub(crate) fn serve_index() -> Response {
-    response("text/html; charset=utf-8", "no-cache", INDEX_HTML_BR)
+    response(
+        "text/html; charset=utf-8",
+        "no-store, max-age=0",
+        INDEX_HTML_BR,
+    )
 }
 
 /// Content assets under `/assets/` (fixed names from the ui build).
@@ -36,10 +40,14 @@ pub(crate) fn serve_asset(name: &str) -> Option<Response> {
     match name {
         "ui.js" => Some(response(
             "text/javascript; charset=utf-8",
-            "no-cache",
+            "no-store, max-age=0",
             UI_JS_BR,
         )),
-        "ui.css" => Some(response("text/css; charset=utf-8", "no-cache", UI_CSS_BR)),
+        "ui.css" => Some(response(
+            "text/css; charset=utf-8",
+            "no-store, max-age=0",
+            UI_CSS_BR,
+        )),
         _ => None,
     }
 }

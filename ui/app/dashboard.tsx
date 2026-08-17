@@ -1272,29 +1272,27 @@ function OverviewView({
 				</div>
 			</section>
 
-			{metrics?.traffic && (
-				<section className="throughput-strip" aria-label="Live throughput">
-					<div>
-						<p>DOWNLOAD</p>
-						<strong>
-							{formatRate(metrics.traffic.download_bytes_per_second)}
-						</strong>
-					</div>
-					<div>
-						<p>UPLOAD</p>
-						<strong>
-							{formatRate(metrics.traffic.upload_bytes_per_second)}
-						</strong>
-					</div>
-					<small>
-						{formatByteCount(metrics.traffic.download_bytes_total)} down ·{" "}
-						{formatByteCount(metrics.traffic.upload_bytes_total)} up lifetime
-						{metrics.traffic.sampled_at_unix_ms
-							? ` · sampled ${dateTime(metrics.traffic.sampled_at_unix_ms, true)}`
-							: ""}
-					</small>
-				</section>
-			)}
+			<section className="throughput-strip" aria-label="Live throughput">
+				<div>
+					<p>DOWNLOAD</p>
+					<strong>
+						{formatRate(metrics?.traffic?.download_bytes_per_second)}
+					</strong>
+				</div>
+				<div>
+					<p>UPLOAD</p>
+					<strong>
+						{formatRate(metrics?.traffic?.upload_bytes_per_second)}
+					</strong>
+				</div>
+				<small>
+					{formatByteCount(metrics?.traffic?.download_bytes_total)} down ·{" "}
+					{formatByteCount(metrics?.traffic?.upload_bytes_total)} up lifetime
+					{metrics?.traffic?.sampled_at_unix_ms
+						? ` · sampled ${dateTime(metrics.traffic.sampled_at_unix_ms, true)}`
+						: ""}
+				</small>
+			</section>
 
 			<section className="metric-grid" aria-label="Runtime metrics">
 				<Metric

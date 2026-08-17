@@ -31,6 +31,7 @@ struct TrafficRateWindow {
 }
 
 pub(crate) const TRAFFIC_RATE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_RATE_WINDOW_MS: u128 = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LatencyHistogramSnapshot {
@@ -206,7 +207,7 @@ impl RuntimeMetrics {
         let elapsed_ms = now
             .saturating_duration_since(previous.sampled_at)
             .as_millis();
-        if elapsed_ms == 0 {
+        if elapsed_ms < MIN_RATE_WINDOW_MS {
             return;
         }
         self.upload_bytes_per_second.store(
@@ -1337,11 +1338,11 @@ mod auth_tests {
 
         metrics.upload_bytes_total.store(2_000, Ordering::Relaxed);
         metrics.download_bytes_total.store(4_000, Ordering::Relaxed);
-        metrics.sample_traffic_rate(start + Duration::from_millis(0), 1_500);
+        metrics.sample_traffic_rate(start + Duration::from_millis(100), 1_500);
         assert_eq!(
             metrics.traffic_snapshot().upload_bytes_per_second,
             0,
-            "zero-elapsed samples must not change the published rate"
+            "sub-window samples must not change the published rate"
         );
 
         metrics.sample_traffic_rate(start + Duration::from_secs(2), 3_000);
