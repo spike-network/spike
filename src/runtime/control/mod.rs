@@ -30,7 +30,7 @@ use crate::runtime::router::Router;
 use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, SelectionStore};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::throughput_tasks::ThroughputTaskManager;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwap;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, RawQuery, Request, State};
@@ -265,6 +265,7 @@ pub struct ControlPlane {
     pub state: Arc<ArcSwap<RuntimeSnapshot>>,
     pub conn_log: Arc<ConnectionLog>,
     pub profile_path: PathBuf,
+    active_profile: StdMutex<PathBuf>,
     directories: crate::runtime::RuntimeDirectories,
     selection_store: Arc<SelectionStore>,
     group_runtime_store: Arc<GroupRuntimeStore>,
@@ -357,7 +358,8 @@ impl ControlPlane {
         Self {
             state,
             conn_log,
-            profile_path,
+            profile_path: profile_path.clone(),
+            active_profile: StdMutex::new(profile_path),
             directories,
             selection_store: stores.selection,
             group_runtime_store: stores.group_runtime,
@@ -689,6 +691,13 @@ impl ControlPlane {
         bind_script_runtime(&snap, &self.events, Some(weak));
     }
 
+    fn active_profile_path(&self) -> PathBuf {
+        self.active_profile
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     fn script_control_plane(&self) -> Option<Weak<ControlPlane>> {
         self.script_control_plane
             .lock()
@@ -955,14 +964,10 @@ impl ControlPlane {
                 };
                 Ok(self.surge_request_kill(id).await)
             }
-            ("GET", "/profiles/current") => Ok(surge_unsupported_value(
-                "profile text export is not exposed because it can contain secrets; use Spike native effective/diagnostic commands for redacted views",
-            )),
-            ("GET", "/profiles") | ("POST", "/profiles/switch") | ("POST", "/profiles/check") => {
-                Ok(surge_unsupported_value(
-                    "profile inventory and switching are not available in the headless runtime",
-                ))
-            }
+            ("GET", "/profiles/current") => self.surge_current_profile(&query),
+            ("GET", "/profiles") => Ok(self.surge_profile_list()),
+            ("POST", "/profiles/switch") => self.surge_profile_switch(&body).await,
+            ("POST", "/profiles/check") => Ok(self.surge_profile_check(&body)),
             ("POST", "/profiles/reload") => match self.reload().await {
                 Ok(reload) => Ok(serde_json::to_value(reload)
                     .unwrap_or_else(|_| control_error_value("failed to encode reload response"))),
@@ -1257,8 +1262,9 @@ impl ControlPlane {
             return invalid_reload_preview(current.revision, "revision_exhausted");
         };
         let runtime_metrics = self.conn_log.runtime_metrics();
+        let profile_path = self.active_profile_path();
         let candidate = load_snapshot_at_revision(
-            &self.profile_path,
+            &profile_path,
             Vec::new(),
             revision,
             &self.selection_store,
@@ -1678,8 +1684,9 @@ impl ControlPlane {
             .checked_add(1)
             .context("runtime revision exhausted")?;
         let runtime_metrics = self.conn_log.runtime_metrics();
+        let profile_path = self.active_profile_path();
         let snap = load_snapshot_at_revision(
-            &self.profile_path,
+            &profile_path,
             Vec::new(),
             revision,
             &self.selection_store,
@@ -2212,6 +2219,149 @@ impl ControlPlane {
         match self.current().dns.measure_delay().await {
             Ok(delay) => serde_json::json!({ "delay": delay }),
             Err(error) => control_error_value(error),
+        }
+    }
+
+    pub(crate) fn list_profile_names(&self) -> Vec<String> {
+        let current = self.active_profile_path();
+        let dir = current.parent().unwrap_or_else(|| Path::new("."));
+        let mut names = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        if path.extension().and_then(|ext| ext.to_str()) == Some("conf") {
+                            path.file_stem()
+                                .and_then(|name| name.to_str())
+                                .map(ToOwned::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn resolve_named_profile(&self, name: &str) -> Result<PathBuf> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "profile name is required");
+        ensure!(
+            !name.contains('/') && !name.contains('\\') && !name.contains(".."),
+            "profile name must be a basename"
+        );
+        let current = self.active_profile_path();
+        let dir = current.parent().unwrap_or_else(|| Path::new("."));
+        let path = dir.join(format!("{name}.conf"));
+        ensure!(path.is_file(), "profile `{name}` was not found");
+        Ok(path)
+    }
+
+    pub(crate) fn check_named_profile(&self, name: &str) -> Result<()> {
+        let path = self.resolve_named_profile(name)?;
+        let profile = crate::profile::parse_file(
+            &path,
+            &crate::profile::ParseOptions {
+                expand_includes: true,
+                base_dir: path.parent().map(Path::to_path_buf),
+                ..Default::default()
+            },
+        )?;
+        let report = crate::profile::validate(
+            &profile,
+            &crate::profile::ValidateOptions {
+                ruleset_base_dir: path.parent().map(Path::to_path_buf),
+                ..Default::default()
+            },
+        );
+        if !report.ok() {
+            let first = report
+                .diagnostics
+                .iter()
+                .find(|diag| diag.severity == crate::profile::Severity::Error)
+                .map(|diag| diag.message.clone())
+                .unwrap_or_else(|| "profile check failed".into());
+            bail!("{first}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn export_current_profile(&self, sensitive: bool) -> Result<String> {
+        let path = self.active_profile_path();
+        let text =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        if sensitive {
+            bail!("exporting unredacted profile text is not allowed");
+        }
+        Ok(crate::runtime::control::effective::redact_profile_text(
+            &text,
+        ))
+    }
+
+    pub(crate) async fn switch_named_profile(&self, name: &str) -> Result<Value> {
+        self.check_named_profile(name)?;
+        let next = self.resolve_named_profile(name)?;
+        let previous = self.active_profile_path();
+        {
+            let mut guard = self
+                .active_profile
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *guard = next;
+        }
+        match self.reload().await {
+            Ok(reload) => Ok(serde_json::json!({
+                "ok": true,
+                "name": name,
+                "revision": reload.revision,
+            })),
+            Err(error) => {
+                let mut guard = self
+                    .active_profile
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *guard = previous;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn surge_profile_list(&self) -> Value {
+        serde_json::json!({ "profiles": self.list_profile_names() })
+    }
+
+    pub(crate) fn surge_profile_check(&self, body: &Value) -> Value {
+        let Some(name) = body.get("name").and_then(Value::as_str) else {
+            return control_error_value("name is required");
+        };
+        match self.check_named_profile(name) {
+            Ok(()) => serde_json::json!({ "error": serde_json::Value::Null }),
+            Err(error) => control_error_value(format!("{error:#}")),
+        }
+    }
+
+    pub(crate) fn surge_current_profile(&self, query: &BTreeMap<String, String>) -> Result<Value> {
+        let sensitive = query
+            .get("sensitive")
+            .map(|value| value != "0" && value != "false")
+            .unwrap_or(false);
+        match self.export_current_profile(sensitive) {
+            Ok(profile) => Ok(serde_json::json!({ "profile": profile })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub(crate) async fn surge_profile_switch(&self, body: &Value) -> Result<Value> {
+        let Some(name) = body.get("name").and_then(Value::as_str) else {
+            return Ok(control_error_value("name is required"));
+        };
+        match self.switch_named_profile(name).await {
+            Ok(value) => Ok(value),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
         }
     }
 }
@@ -3612,6 +3762,10 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/dns/cache", get(control_dns_cache))
         .route("/dns/delay", post(control_dns_delay))
         .route("/reload", post(control_reload).put(control_reload))
+        .route("/profiles", get(control_profiles))
+        .route("/profiles/current", get(control_profiles_current))
+        .route("/profiles/check", post(control_profiles_check))
+        .route("/profiles/switch", post(control_profiles_switch))
         .route("/reload/preview", post(control_reload_preview))
         .route("/select", post(control_select).delete(control_clear_select))
         .route("/logs", get(control_logs))
@@ -3683,14 +3837,17 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             )
             .route(
                 &format!("{prefix}/profiles/current"),
-                get(surge_unsupported),
+                get(control_profiles_current),
             )
-            .route(&format!("{prefix}/profiles"), get(surge_unsupported))
+            .route(&format!("{prefix}/profiles"), get(control_profiles))
             .route(
                 &format!("{prefix}/profiles/switch"),
-                post(surge_unsupported),
+                post(control_profiles_switch),
             )
-            .route(&format!("{prefix}/profiles/check"), post(surge_unsupported))
+            .route(
+                &format!("{prefix}/profiles/check"),
+                post(control_profiles_check),
+            )
             .route(&format!("{prefix}/profiles/reload"), post(control_reload))
             .route(&format!("{prefix}/dns/flush"), post(control_dns_flush))
             .route(&format!("{prefix}/dns"), get(control_dns_cache))
@@ -4635,6 +4792,57 @@ async fn control_dns_query(State(state): State<ControlApiState>, body: Bytes) ->
     };
     match state.plane.query_dns(name, qtype, client_mode).await {
         Ok(query) => control_json(StatusCode::OK, query),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_profiles(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.surge_profile_list())
+}
+
+async fn control_profiles_current(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = parse_http_api_query(query.as_deref());
+    match state.plane.surge_current_profile(&query) {
+        Ok(value) => {
+            if value.get("error").and_then(Value::as_str).is_some() {
+                control_json(StatusCode::BAD_REQUEST, value)
+            } else {
+                control_json(StatusCode::OK, value)
+            }
+        }
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_profiles_check(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid profile check JSON"),
+    };
+    let value = state.plane.surge_profile_check(&request);
+    if value.get("error").and_then(Value::as_str).is_some() {
+        control_json(StatusCode::BAD_REQUEST, value)
+    } else {
+        control_json(StatusCode::OK, value)
+    }
+}
+
+async fn control_profiles_switch(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid profile switch JSON"),
+    };
+    match state.plane.surge_profile_switch(&request).await {
+        Ok(value) => {
+            if value.get("error").and_then(Value::as_str).is_some() {
+                control_json(StatusCode::BAD_REQUEST, value)
+            } else {
+                control_json(StatusCode::OK, value)
+            }
+        }
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
 }

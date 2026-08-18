@@ -508,4 +508,63 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
             || delay_json.get("error").and_then(Value::as_str).is_some(),
         "{delay_json}"
     );
+
+    std::fs::write(
+        runtime.dir.join("alt.conf"),
+        "[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    let profiles = response_json(
+        client
+            .get(format!("{}/v1/profiles", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    let names = profiles["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"profile"));
+    assert!(names.contains(&"alt"));
+
+    let checked = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/profiles/check", runtime.base_url),
+            serde_json::json!({ "name": "alt" }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert!(checked.get("error").unwrap().is_null());
+
+    let current = response_json(
+        client
+            .get(format!(
+                "{}/v1/profiles/current?sensitive=0",
+                runtime.base_url
+            ))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    let text = current["profile"].as_str().unwrap();
+    assert!(text.contains("[Proxy]"));
+    assert!(!text.contains(CONTROL_PASSWORD) || text.contains("<redacted>"));
+
+    let switched = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/profiles/switch", runtime.base_url),
+            serde_json::json!({ "name": "alt" }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert_eq!(switched["ok"], true);
 }

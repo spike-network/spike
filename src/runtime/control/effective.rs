@@ -836,6 +836,52 @@ fn skip_pattern_string(pattern: &SkipPattern) -> String {
     }
 }
 
+pub(crate) fn redact_profile_text(text: &str) -> String {
+    text.lines()
+        .map(redact_profile_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn redact_profile_line(line: &str) -> String {
+    let mut redacted = line.to_string();
+    for marker in [
+        "password=",
+        "passwd=",
+        "psk=",
+        "token=",
+        "uuid=",
+        "private-key=",
+        "secret=",
+        "authorization=",
+    ] {
+        redacted = redact_inline_assignment(&redacted, marker);
+    }
+    if remote_cache::looks_like_url(line) || line.to_ascii_lowercase().contains("managed-config") {
+        return remote_cache::redact_remote_url(&redacted);
+    }
+    if line.to_ascii_lowercase().contains("http-api")
+        && let Some(at) = redacted.find('@')
+        && let Some(eq) = redacted[..at].rfind('=')
+    {
+        return format!("{}<redacted>{}", &redacted[..=eq], &redacted[at..]);
+    }
+    redacted
+}
+
+fn redact_inline_assignment(line: &str, marker: &str) -> String {
+    let Some(start) = line.to_ascii_lowercase().find(marker) else {
+        return line.to_string();
+    };
+    let value_at = start + marker.len();
+    let rest = &line[value_at..];
+    let end = rest
+        .find([',', ' ', '\t'])
+        .map(|index| value_at + index)
+        .unwrap_or(line.len());
+    format!("{}<redacted>{}", &line[..value_at], &line[end..])
+}
+
 fn redact_parameter(key: &str, value: &str) -> String {
     if is_sensitive_value(key, value) {
         REDACTED.into()
