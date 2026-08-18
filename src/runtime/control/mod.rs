@@ -296,6 +296,7 @@ pub struct ControlPlane {
     network_change_events: AtomicU64,
     last_network_change: StdMutex<Option<(u64, String)>>,
     script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
+    managed_notify: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
@@ -387,6 +388,7 @@ impl ControlPlane {
             network_change_events: AtomicU64::new(0),
             last_network_change: StdMutex::new(None),
             script_control_plane: StdMutex::new(None),
+            managed_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -2985,6 +2987,64 @@ fn component_readiness_check(
         reason,
         expected: Some(counts.expected),
         active: Some(counts.active),
+    }
+}
+
+pub(crate) async fn run_managed_profile_scheduler(plane: Arc<ControlPlane>) {
+    loop {
+        let configured = crate::profile::ManagedConfig::from_profile(&plane.current().profile);
+        let Ok(Some(managed)) = configured else {
+            plane.managed_notify.notified().await;
+            continue;
+        };
+        let jitter = Duration::from_millis(rand::random::<u64>() % 5_000);
+        tokio::select! {
+            _ = tokio::time::sleep(managed.interval.saturating_add(jitter)) => {}
+            _ = plane.managed_notify.notified() => continue,
+        }
+        if let Err(error) = plane.refresh_managed_profile().await {
+            tracing::warn!(error = %error, "managed profile refresh failed");
+        }
+    }
+}
+
+impl ControlPlane {
+    pub(crate) async fn refresh_managed_profile(&self) -> Result<()> {
+        let snap = self.current();
+        let Some(managed) = crate::profile::ManagedConfig::from_profile(&snap.profile)? else {
+            return Ok(());
+        };
+        let dest = self.active_profile_path();
+        let base_dir = dest
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            Arc::clone(&snap.router),
+            Arc::clone(&snap.engine),
+            Arc::clone(&snap.geoip),
+        );
+        let (text, _) = crate::runtime::provider::remote_cache::load_text_with_policy(
+            &managed.url,
+            &base_dir,
+            "managed-profile",
+            "managed-profile",
+            managed.interval,
+            &crate::runtime::provider::remote_cache::RemoteCacheOptions {
+                cache_writes: true,
+                allow_stale_on_error: !managed.strict,
+                ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
+            },
+            &fetch_policy,
+        )
+        .await?;
+        let still_managed = crate::profile::ManagedConfig::apply_downloaded_text(&dest, &text)?;
+        if !still_managed {
+            tracing::info!("managed profile lost #!MANAGED-CONFIG; treating as a local profile");
+        }
+        self.reload().await?;
+        self.managed_notify.notify_one();
+        Ok(())
     }
 }
 

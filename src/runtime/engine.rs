@@ -510,6 +510,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         let plane_refresh = Arc::clone(&plane);
         tokio::spawn(control::run_provider_refresh_scheduler(plane_refresh))
     };
+    let managed_profile_task = {
+        let plane_managed = Arc::clone(&plane);
+        tokio::spawn(control::run_managed_profile_scheduler(plane_managed))
+    };
     let group_runtime_task = {
         let plane_groups = Arc::clone(&plane);
         tokio::spawn(control::run_group_runtime_scheduler(plane_groups))
@@ -811,6 +815,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     control_tasks.abort_all();
     while control_tasks.join_next().await.is_some() {}
     provider_refresh_task.abort();
+    managed_profile_task.abort();
     group_runtime_task.abort();
     script_task.abort();
     network_change_task.abort();

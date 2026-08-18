@@ -249,7 +249,7 @@ impl Context {
                 continue;
             }
 
-            // Top-level module metadata: #!name= / #!desc= / …
+            // Top-level module / managed metadata: #!name= / #!MANAGED-CONFIG …
             if current.is_none()
                 && let Some(meta) = parse_meta_directive(code_part, line_no, &file_owned)
             {
@@ -594,6 +594,17 @@ fn parse_include_directive(code: &str) -> Option<Vec<String>> {
 fn parse_meta_directive(trimmed: &str, line: usize, file: &Path) -> Option<Meta> {
     // #!name=...  #!desc=...  #!system=...  #!arguments=...  #!requirement=...
     let body = trimmed.trim_start_matches("#!");
+    if let Some(rest) = body
+        .strip_prefix("MANAGED-CONFIG")
+        .or_else(|| body.strip_prefix("managed-config"))
+    {
+        return Some(Meta {
+            key: "MANAGED-CONFIG".into(),
+            value: rest.trim().to_string(),
+            line,
+            file: Some(file.to_path_buf()),
+        });
+    }
     let (key, value) = body.split_once('=')?;
     let key = key.trim();
     // Don't treat #!include / #!REQUIREMENT as meta

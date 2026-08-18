@@ -485,12 +485,20 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
     let mut findings = Vec::new();
 
     for meta in &profile.meta {
+        let managed = meta.key.eq_ignore_ascii_case("MANAGED-CONFIG");
         findings.push(CapabilityFinding {
             category: CapabilityCategory::Directive,
             name: format!("#!{}", meta.key),
-            status: CapabilityStatus::ParseOnly,
-            reason: "module metadata is preserved but does not drive installation or merging"
-                .into(),
+            status: if managed {
+                CapabilityStatus::Active
+            } else {
+                CapabilityStatus::ParseOnly
+            },
+            reason: if managed {
+                "managed profile URL is parsed and scheduled for bounded background refresh".into()
+            } else {
+                "module metadata is preserved but does not drive installation or merging".into()
+            },
             subject: None,
             source: meta.file.as_ref().map(display_path),
             line: Some(meta.line),
