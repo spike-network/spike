@@ -986,6 +986,7 @@ mod tests {
                 4400,
                 "example.test",
                 443,
+                std::time::Duration::from_secs(5),
                 || async { Ok(AnyStream::new(a)) },
             )
             .await
@@ -1196,6 +1197,7 @@ mod tests {
             4400,
             "example.test",
             443,
+            std::time::Duration::from_secs(5),
             || async { Ok(AnyStream::new(a)) },
         )
         .await
@@ -1211,6 +1213,7 @@ mod tests {
             4400,
             "other.example.test",
             80,
+            std::time::Duration::from_secs(5),
             || async { panic!("pool hit must not rebuild the physical transport") },
         )
         .await
@@ -1251,6 +1254,7 @@ mod tests {
             4400,
             "alpha.example.test",
             443,
+            std::time::Duration::from_secs(5),
             || async move {
                 first_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a))
@@ -1269,6 +1273,7 @@ mod tests {
             4400,
             "beta.example.test",
             80,
+            std::time::Duration::from_secs(5),
             || async move {
                 second_builds.fetch_add(1, Ordering::SeqCst);
                 panic!("pool hit must not rebuild the physical transport");
@@ -1315,6 +1320,7 @@ mod tests {
             4400,
             "alpha.example.test",
             443,
+            std::time::Duration::from_secs(5),
             || async move {
                 first_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a))
@@ -1344,6 +1350,7 @@ mod tests {
             4400,
             "beta.example.test",
             80,
+            std::time::Duration::from_secs(5),
             || async move {
                 second_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a2))
@@ -1386,6 +1393,7 @@ mod tests {
             4400,
             "first.example.test",
             443,
+            std::time::Duration::from_secs(5),
             || async move {
                 first_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a))
@@ -1411,6 +1419,7 @@ mod tests {
             4400,
             "second.example.test",
             80,
+            std::time::Duration::from_secs(5),
             || async move {
                 second_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a2))
@@ -1428,6 +1437,101 @@ mod tests {
         );
         assert_eq!(second_server.await.unwrap(), 1);
         crate::runtime::outbound::snell::v6::reuse::clear_scope("stale-scope");
+    }
+
+    /// Serve one raw-mode logical connection, then keep the stream open and
+    /// swallow every later record without replying.
+    async fn serve_one_raw_then_stall(stream: AnyStream) {
+        let (read, write) = tokio::io::split(stream);
+        let mut reader = Reader::Raw(RawReader::new(read));
+        let mut writer = Writer::Raw(RawWriter::new(write));
+        let request = reader.read_record().await.unwrap().unwrap();
+        assert_eq!(request[0], REQUEST_VERSION);
+        assert_eq!(request[1], CMD_CONNECT_V2);
+        writer.write_bytes(&[REPLY_TUNNEL]).await.unwrap();
+        loop {
+            match reader.read_record().await.unwrap() {
+                Some(record) if record.is_empty() => break,
+                Some(record) => writer.write_bytes(&record).await.unwrap(),
+                None => return,
+            }
+        }
+        writer.write_zero_chunk().await.unwrap();
+        loop {
+            match reader.read_record().await {
+                Ok(Some(_)) => {}
+                _ => return,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reuse_unresponsive_session_times_out_and_rebuilds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mode = Mode::UnsafeRaw;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let stalled_server = tokio::spawn(serve_one_raw_then_stall(AnyStream::new(b)));
+        let builds = std::sync::Arc::new(AtomicUsize::new(0));
+        let payload: Vec<u8> = (0..64).map(|i| (i % 251) as u8).collect();
+
+        let first_builds = std::sync::Arc::clone(&builds);
+        let mut conn1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            "stall-scope",
+            "snell-v6.example.test",
+            4400,
+            "first.example.test",
+            443,
+            std::time::Duration::from_secs(5),
+            || async move {
+                first_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a))
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn1, &payload).await.unwrap();
+        drop(conn1);
+
+        let (a2, b2) = tokio::io::duplex(1 << 20);
+        let second_server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b2), PSK.as_bytes(), mode, 1)
+                .await
+                .unwrap()
+        });
+        let second_builds = std::sync::Arc::clone(&builds);
+        let mut conn2 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::runtime::outbound::snell::v6::reuse::dial_reused(
+                client,
+                "stall-scope",
+                "snell-v6.example.test",
+                4400,
+                "second.example.test",
+                80,
+                std::time::Duration::from_millis(200),
+                || async move {
+                    second_builds.fetch_add(1, Ordering::SeqCst);
+                    Ok(AnyStream::new(a2))
+                },
+            ),
+        )
+        .await
+        .expect("dial must not hang on an unresponsive pooled session")
+        .unwrap();
+        complete_logical(&mut conn2, &payload).await.unwrap();
+        drop(conn2);
+
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "unresponsive pooled session must rebuild the physical transport once"
+        );
+        assert_eq!(second_server.await.unwrap(), 1);
+        stalled_server.abort();
+        crate::runtime::outbound::snell::v6::reuse::clear_scope("stall-scope");
     }
 
     #[tokio::test]
@@ -1456,6 +1560,7 @@ mod tests {
             4400,
             "alpha.example.test",
             443,
+            std::time::Duration::from_secs(5),
             || async move {
                 let mut transport = AnyStream::new(a);
                 transport.set_outbound_route(stored, "Fusion".into());
@@ -1480,6 +1585,7 @@ mod tests {
             4400,
             "beta.example.test",
             80,
+            std::time::Duration::from_secs(5),
             || async { panic!("pool hit must not rebuild the physical transport") },
         )
         .await
@@ -1518,6 +1624,7 @@ mod tests {
             4400,
             "alpha.example.test",
             443,
+            std::time::Duration::from_secs(5),
             || async move {
                 first_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a))
@@ -1543,6 +1650,7 @@ mod tests {
             4400,
             "beta.example.test",
             80,
+            std::time::Duration::from_secs(5),
             || async move {
                 second_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a2))

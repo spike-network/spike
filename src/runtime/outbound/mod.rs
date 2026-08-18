@@ -1748,6 +1748,7 @@ pub async fn dial_with_transport(
                     *port,
                     target_host,
                     target_port,
+                    opts.timeout,
                     || async {
                         match transport {
                             Some(t) => Ok(AnyStream::new(t)),
