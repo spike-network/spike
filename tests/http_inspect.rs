@@ -166,7 +166,11 @@ async fn mitm_get(stream: TcpStream, ca_der: &[u8], server_name: &str, path: &st
         format!("GET {path} HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n\r\n");
     tls.write_all(request.as_bytes()).await.unwrap();
     let mut response = Vec::new();
-    tls.read_to_end(&mut response).await.unwrap();
+    match tls.read_to_end(&mut response).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        Err(error) => panic!("MITM TLS read failed: {error}"),
+    }
     String::from_utf8_lossy(&response).into_owned()
 }
 
@@ -729,7 +733,7 @@ async fn socks_ip_connect_peeks_sni_before_mitm() {
     ))
     .await;
     let socks = spike.socks.expect("socks listener");
-    let stream = socks_connect(socks, "127.0.0.1", 1).await;
+    let stream = socks_connect(socks, "127.0.0.1", 443).await;
     let response = mitm_get(stream, &ca_der, "blocked.example.test", "/ad").await;
     assert!(response.starts_with("HTTP/1.1 404"), "{response}");
 }

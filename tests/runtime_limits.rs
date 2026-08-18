@@ -229,13 +229,13 @@ async fn established_idle_tunnel_finishes_without_a_failed_or_live_record() {
     assert!(response.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
     assert_closed(&mut tunnel).await;
 
-    let connections = control_json(api_port, "/connections").await;
+    let connections = control_json(api_port, "/spike/connections").await;
     assert!(connections["live"].as_array().unwrap().is_empty());
     assert_eq!(connections["recent"][0]["ok"], true);
     assert_eq!(connections["recent"][0]["end_reason"], "idle_timeout");
     assert!(connections["recent"][0].get("error").is_none());
 
-    let metrics = control_json(api_port, "/metrics.json").await;
+    let metrics = control_json(api_port, "/spike/metrics.json").await;
     assert_eq!(metrics["connections"]["live"], 0);
     assert_eq!(metrics["connections"]["succeeded_total"], 1);
     assert_eq!(metrics["connections"]["failed_total"], 0);

@@ -2307,7 +2307,7 @@ mod tests {
         assert_eq!(endpoint.as_str(), "http://localhost/spike/status");
         assert_eq!(
             client.endpoint_label(&endpoint),
-            "unix:///run/spike/control.sock/status"
+            "unix:///run/spike/control.sock/spike/status"
         );
         assert!(
             ControlApiClient::new_unix_socket(

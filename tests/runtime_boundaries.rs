@@ -113,7 +113,7 @@ async fn raw_control_request(port: u16, request: &[u8]) -> Vec<u8> {
 
 async fn start_throughput_task(api_port: u16, body: &str) -> serde_json::Value {
     let request = format!(
-        "POST /throughput-tests HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /spike/throughput-tests HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let response = raw_control_request(api_port, request.as_bytes()).await;
@@ -128,7 +128,8 @@ async fn start_throughput_task(api_port: u16, body: &str) -> serde_json::Value {
 async fn wait_for_throughput_task(api_port: u16, id: u64) -> serde_json::Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let request = format!("GET /throughput-tests/{id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let request =
+            format!("GET /spike/throughput-tests/{id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
         let response = raw_control_request(api_port, request.as_bytes()).await;
         assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
         let task: serde_json::Value = serde_json::from_slice(response_body(&response)).unwrap();
@@ -263,8 +264,11 @@ async fn remote_policy_path_fetch_does_not_block_startup_and_substitutes_direct(
     wait_for_listener(http_port).await;
     wait_for_listener(api_port).await;
 
-    let groups =
-        raw_control_request(api_port, b"GET /groups HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let groups = raw_control_request(
+        api_port,
+        b"GET /spike/groups HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert!(groups.starts_with(b"HTTP/1.1 200 OK\r\n"));
     let groups: serde_json::Value = serde_json::from_slice(response_body(&groups)).unwrap();
     assert_eq!(groups["groups"][0]["name"], "Unavailable");
@@ -518,7 +522,7 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
     let cancel_id = cancelled["id"].as_u64().unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     let cancel_request =
-        format!("DELETE /throughput-tests/{cancel_id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        format!("DELETE /spike/throughput-tests/{cancel_id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
     let cancel = raw_control_request(api_port, cancel_request.as_bytes()).await;
     assert!(cancel.starts_with(b"HTTP/1.1 200 OK\r\n"));
     let cancelled = wait_for_throughput_task(api_port, cancel_id).await;
@@ -527,7 +531,7 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
 
     let tasks = raw_control_request(
         api_port,
-        b"GET /throughput-tests?limit=3 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /spike/throughput-tests?limit=3 HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     let tasks: serde_json::Value = serde_json::from_slice(response_body(&tasks)).unwrap();
@@ -536,7 +540,7 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
 
     let events = raw_control_request(
         api_port,
-        b"GET /events?limit=100 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /spike/events?limit=100 HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     let events: serde_json::Value = serde_json::from_slice(response_body(&events)).unwrap();
@@ -604,7 +608,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     // Fragmented control headers/body and Expect: 100-continue must be handled exactly.
     let body = br#"{"group":"G","member":"REJECT"}"#;
     let head = format!(
-        "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+        "POST /spike/select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
         body.len()
     );
     let mut api = TcpStream::connect(loopback(api_port)).await.unwrap();
@@ -624,7 +628,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
 
     let logs = raw_control_request(
         api_port,
-        b"GET /logs?limit=20 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /spike/logs?limit=20 HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     assert!(logs.starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -634,7 +638,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
 
     let events = raw_control_request(
         api_port,
-        b"GET /events?limit=50 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /spike/events?limit=50 HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     let events: serde_json::Value = serde_json::from_slice(response_body(&events)).unwrap();
@@ -648,8 +652,10 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     let mut event_stream = TcpStream::connect(loopback(api_port)).await.unwrap();
     event_stream
         .write_all(
-            format!("GET /events/stream?after={sequence} HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .as_bytes(),
+            format!(
+                "GET /spike/events/stream?after={sequence} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
@@ -662,7 +668,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     );
     let select_direct = br#"{"group":"G","member":"DIRECT"}"#;
     let select_direct_request = format!(
-        "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /spike/select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
         select_direct.len(),
         String::from_utf8_lossy(select_direct)
     );
@@ -673,7 +679,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
 
     let test_body = br#"{"group":"G","member":"REJECT"}"#;
     let start_test = format!(
-        "POST /group-tests HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /spike/group-tests HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         test_body.len(),
         String::from_utf8_lossy(test_body)
     );
@@ -685,7 +691,8 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let completed = loop {
-        let request = format!("GET /group-tests/{task_id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let request =
+            format!("GET /spike/group-tests/{task_id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
         let response = raw_control_request(api_port, request.as_bytes()).await;
         assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
         let task: serde_json::Value = serde_json::from_slice(response_body(&response)).unwrap();
@@ -706,7 +713,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
 
     let tasks = raw_control_request(
         api_port,
-        b"GET /group-tests?limit=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /spike/group-tests?limit=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     assert!(tasks.starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -716,7 +723,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
 
     let metrics_json = raw_control_request(
         api_port,
-        b"GET /metrics.json HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /spike/metrics.json HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     assert!(metrics_json.starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -748,7 +755,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
 
     let prometheus = raw_control_request(
         api_port,
-        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /spike/metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     assert!(prometheus.starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -773,7 +780,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
 
     let provider_refresh = raw_control_request(
         api_port,
-        b"POST /providers/refresh HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        b"POST /spike/providers/refresh HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
     )
     .await;
     assert!(provider_refresh.starts_with(b"HTTP/1.1 409 Conflict\r\n"));
@@ -788,32 +795,32 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
 
     let provider_refresh_task = raw_control_request(
         api_port,
-        b"POST /provider-refreshes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        b"POST /spike/provider-refreshes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
     )
     .await;
     assert!(provider_refresh_task.starts_with(b"HTTP/1.1 409 Conflict\r\n"));
 
     let missing_provider_refresh_task = raw_control_request(
         api_port,
-        b"GET /provider-refreshes/999 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /spike/provider-refreshes/999 HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     assert!(missing_provider_refresh_task.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
 
     for (request, status, silent_rejection_allowed) in [
         (
-            "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
+            "POST /spike/select HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
             "400",
             true,
         ),
         (
-            "POST /select HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string(),
+            "POST /spike/select HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string(),
             "400",
             false,
         ),
         (
             format!(
-                "POST /select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                "POST /spike/select HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
                 1024 * 1024 + 1
             ),
             "413",
