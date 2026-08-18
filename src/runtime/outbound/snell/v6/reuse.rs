@@ -8,10 +8,12 @@
 //! by the destination host. Callers must consult the pool before dialing
 //! `underlying-proxy`, and the reuse scope must include the resolved
 //! underlying member path so a Relay/Smart switch cannot reuse the old
-//! hop. The physical transport's `outbound_route` is stored on the session
-//! and copied onto later logical streams. A stale READY session is dropped
-//! and the physical transport is rebuilt once. Reference: sing-box
-//! `sing-snell/internal/reuse`.
+//! hop; stored scopes come from the route chain the transport actually
+//! took. Scope clearing matches by engine prefix. The physical transport's
+//! `outbound_route` is stored on the session and copied onto later logical
+//! streams. Opening a pooled session is bounded by the dial deadline; a
+//! stale or unresponsive READY session is dropped and the physical
+//! transport is rebuilt once. Reference: sing-box `sing-snell/internal/reuse`.
 
 use super::client::{SnellV6Client, build_tcp_reader, parse_reply};
 use super::record::{Reader, Writer};
@@ -418,12 +420,9 @@ async fn open_on_transport(
     host: &str,
     port: u16,
     deadline: Duration,
+    route_chain: Vec<String>,
 ) -> Result<AnyStream> {
     let key = pool_key(&client, scope, server, server_port);
-    let route_chain = transport
-        .outbound_route()
-        .map(|route| route.policy_chain.clone())
-        .unwrap_or_default();
     let (read, write) = split(transport);
     let session = Arc::new(V6ReuseSession::new(client, read, write, route_chain));
     let written = tokio::time::timeout(deadline, write_request(&session, host, port))
@@ -439,9 +438,12 @@ async fn open_on_transport(
 
 /// Reuse a pooled session when one is READY; otherwise invoke `connect`
 /// once. A stale or unresponsive pooled session is dropped within
-/// `deadline` and counts as a miss.
+/// `deadline` and counts as a miss. `scope` keys the pool lookup;
+/// `store_scope` maps the fresh transport's actual route chain to the
+/// scope the new session is stored under (`None` keeps the lookup scope),
+/// so a selection race cannot pool a session under the wrong hop path.
 #[allow(clippy::too_many_arguments)] // dial params match the node + target identity
-pub(crate) async fn dial_reused<F, Fut>(
+pub(crate) async fn dial_reused<F, Fut, S>(
     client: SnellV6Client,
     scope: &str,
     server: &str,
@@ -449,11 +451,13 @@ pub(crate) async fn dial_reused<F, Fut>(
     host: &str,
     port: u16,
     deadline: Duration,
+    store_scope: S,
     connect: F,
 ) -> Result<AnyStream>
 where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<AnyStream>> + Send,
+    S: FnOnce(&[String]) -> Option<String> + Send,
 {
     if let Some(conn) =
         try_open_pooled(&client, scope, server, server_port, host, port, deadline).await
@@ -461,15 +465,21 @@ where
         return Ok(conn);
     }
     let transport = connect().await.context("snell v6 reuse transport")?;
+    let route_chain = transport
+        .outbound_route()
+        .map(|route| route.policy_chain.clone())
+        .unwrap_or_default();
+    let scope = store_scope(&route_chain).unwrap_or_else(|| scope.to_string());
     open_on_transport(
         transport,
         client,
-        scope,
+        &scope,
         server,
         server_port,
         host,
         port,
         deadline,
+        route_chain,
     )
     .await
 }

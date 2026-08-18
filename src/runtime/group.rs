@@ -3799,6 +3799,25 @@ impl PolicyEngine {
                 user_key.as_bytes().to_vec(),
                 *mode,
             );
+            // The lookup scope predicts the underlying path; the stored scope
+            // must come from the chain the transport actually took so a
+            // selection switch between explain and dial cannot pool the
+            // session under the wrong hop.
+            let chain_len = chain.len();
+            let store_scope = |actual: &[String]| {
+                underlying.as_deref()?;
+                let via = actual
+                    .get(chain_len..)
+                    .filter(|hops| !hops.is_empty())?
+                    .join("::");
+                Some(format!(
+                    "{:p}:{policy}:{via}:shadow={}",
+                    Arc::as_ptr(self),
+                    shadow_tls
+                        .as_ref()
+                        .map_or(0, |config| config.version().as_u8())
+                ))
+            };
             let result = crate::runtime::outbound::snell::v6::reuse::dial_reused(
                 client,
                 &reuse_scope,
@@ -3807,6 +3826,7 @@ impl PolicyEngine {
                 target_host,
                 target_port,
                 leaf_dial_opts.timeout,
+                store_scope,
                 || async {
                     let transport = if let Some(und) = underlying.as_deref() {
                         self.dial_inner(

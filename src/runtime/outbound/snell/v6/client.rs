@@ -987,6 +987,7 @@ mod tests {
                 "example.test",
                 443,
                 std::time::Duration::from_secs(5),
+                |_| None,
                 || async { Ok(AnyStream::new(a)) },
             )
             .await
@@ -1198,6 +1199,7 @@ mod tests {
             "example.test",
             443,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async { Ok(AnyStream::new(a)) },
         )
         .await
@@ -1214,6 +1216,7 @@ mod tests {
             "other.example.test",
             80,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async { panic!("pool hit must not rebuild the physical transport") },
         )
         .await
@@ -1255,6 +1258,7 @@ mod tests {
             "alpha.example.test",
             443,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async move {
                 first_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a))
@@ -1274,6 +1278,7 @@ mod tests {
             "beta.example.test",
             80,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async move {
                 second_builds.fetch_add(1, Ordering::SeqCst);
                 panic!("pool hit must not rebuild the physical transport");
@@ -1321,6 +1326,7 @@ mod tests {
             "alpha.example.test",
             443,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async move {
                 first_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a))
@@ -1351,6 +1357,7 @@ mod tests {
             "beta.example.test",
             80,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async move {
                 second_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a2))
@@ -1394,6 +1401,7 @@ mod tests {
             "first.example.test",
             443,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async move {
                 first_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a))
@@ -1420,6 +1428,7 @@ mod tests {
             "second.example.test",
             80,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async move {
                 second_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a2))
@@ -1485,6 +1494,7 @@ mod tests {
             "first.example.test",
             443,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async move {
                 first_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a))
@@ -1512,6 +1522,7 @@ mod tests {
                 "second.example.test",
                 80,
                 std::time::Duration::from_millis(200),
+                |_| None,
                 || async move {
                     second_builds.fetch_add(1, Ordering::SeqCst);
                     Ok(AnyStream::new(a2))
@@ -1561,6 +1572,7 @@ mod tests {
             "alpha.example.test",
             443,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async move {
                 let mut transport = AnyStream::new(a);
                 transport.set_outbound_route(stored, "Fusion".into());
@@ -1586,6 +1598,7 @@ mod tests {
             "beta.example.test",
             80,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async { panic!("pool hit must not rebuild the physical transport") },
         )
         .await
@@ -1625,6 +1638,7 @@ mod tests {
             "alpha.example.test",
             443,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async move {
                 first_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a))
@@ -1651,6 +1665,7 @@ mod tests {
             "beta.example.test",
             80,
             std::time::Duration::from_secs(5),
+            |_| None,
             || async move {
                 second_builds.fetch_add(1, Ordering::SeqCst);
                 Ok(AnyStream::new(a2))
@@ -1668,5 +1683,75 @@ mod tests {
         assert_eq!(second_server.await.unwrap(), 1);
         crate::runtime::outbound::snell::v6::reuse::clear_scope("via:Relay::DMT");
         crate::runtime::outbound::snell::v6::reuse::clear_scope("via:Relay::OIXC::Fusion");
+    }
+
+    #[tokio::test]
+    async fn reuse_stores_sessions_under_the_actual_route_scope() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mode = Mode::Default;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode, 2)
+                .await
+                .unwrap()
+        });
+        let builds = std::sync::Arc::new(AtomicUsize::new(0));
+        let payload: Vec<u8> = (0..32).map(|i| (i % 251) as u8).collect();
+
+        // The lookup scope predicts one hop path but the transport actually
+        // took another; the session must be pooled under the actual scope.
+        let first_builds = std::sync::Arc::clone(&builds);
+        let mut conn1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            "toctou:predicted",
+            "snell-v6.example.test",
+            4400,
+            "alpha.example.test",
+            443,
+            std::time::Duration::from_secs(5),
+            |_| Some("toctou:actual".to_string()),
+            || async move {
+                first_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a))
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn1, &payload).await.unwrap();
+        drop(conn1);
+
+        let second_builds = std::sync::Arc::clone(&builds);
+        let mut conn2 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client,
+            "toctou:actual",
+            "snell-v6.example.test",
+            4400,
+            "beta.example.test",
+            80,
+            std::time::Duration::from_secs(5),
+            |_| None,
+            || async move {
+                second_builds.fetch_add(1, Ordering::SeqCst);
+                panic!("actual-scope lookup must hit the pooled session");
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn2, &payload).await.unwrap();
+        drop(conn2);
+
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "the session must be stored under the actual route scope"
+        );
+        let connections = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("server timeout")
+            .unwrap();
+        assert_eq!(connections, 2);
+        crate::runtime::outbound::snell::v6::reuse::clear_scope("toctou:");
     }
 }
