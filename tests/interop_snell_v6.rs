@@ -19,6 +19,7 @@ const PASSWORD: &str = "interop-password";
 const SERVER_VERSION: &str = "v6.0.0rc";
 const SERVER_BIN_SHA256: &str = "02fa15ac1e18cde6a3e072eeb5d15328c7fd759dbefb1e77e33891a71a1202ae";
 const SERVER_PORT: u16 = 8392; // v4/v5 tests use 8388-8391
+const SERVER_UDP_PORT: u16 = 8393;
 const SERVER_HOST: &str = "snell-v6.test";
 const HTTP_RELAY_PORT: u16 = 8080;
 const DOWNLOAD_URL: &str = "https://dl.nssurge.com/snell/snell-server-v6.0.0rc-linux-amd64.zip";
@@ -86,13 +87,18 @@ fn sha256_of(path: &Path) -> String {
 struct SnellServer {
     service: Option<DockerService>,
     conf: PathBuf,
+    listen_port: u16,
 }
 
 impl SnellServer {
     fn start(network: &DockerNetwork, mode: &str) -> Self {
+        Self::start_on(network, mode, SERVER_PORT, SERVER_HOST)
+    }
+
+    fn start_on(network: &DockerNetwork, mode: &str, port: u16, alias: &str) -> Self {
         let bin = snell_server_bin();
         let conf = std::env::temp_dir().join(format!(
-            "spike-snell-v6-{}-{mode}-{}.conf",
+            "spike-snell-v6-{}-{mode}-{port}-{}.conf",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -101,19 +107,17 @@ impl SnellServer {
         ));
         std::fs::write(
             &conf,
-            format!(
-                "[snell-server]\nlisten = 0.0.0.0:{SERVER_PORT}\npsk = {PASSWORD}\nmode = {mode}\n"
-            ),
+            format!("[snell-server]\nlisten = 0.0.0.0:{port}\npsk = {PASSWORD}\nmode = {mode}\n"),
         )
         .unwrap();
         let service = DockerService::start(
             DockerServiceSpec::new(
-                format!("snell-v6-{mode}"),
+                format!("snell-v6-{mode}-{port}"),
                 interop::reference_image("debian-snell-runtime").unwrap(),
             )
             .network(network)
-            .network_alias(SERVER_HOST)
-            .publish(PublishedPort::tcp(SERVER_PORT))
+            .network_alias(alias)
+            .publish(PublishedPort::tcp(port))
             .mount_read_only(&bin, "/snell/snell-server")
             .mount_read_only(&conf, "/conf/snell.conf")
             .command([
@@ -125,12 +129,11 @@ impl SnellServer {
             ]),
         )
         .unwrap();
-        service
-            .wait_for_tcp(SERVER_PORT, Duration::from_secs(30))
-            .unwrap();
+        service.wait_for_tcp(port, Duration::from_secs(30)).unwrap();
         Self {
             service: Some(service),
             conf,
+            listen_port: port,
         }
     }
 
@@ -138,7 +141,7 @@ impl SnellServer {
         self.service
             .as_ref()
             .unwrap()
-            .host_port(PublishedPort::tcp(SERVER_PORT))
+            .host_port(PublishedPort::tcp(self.listen_port))
             .unwrap()
     }
 
@@ -158,7 +161,7 @@ impl SnellServer {
         self.service
             .as_ref()
             .unwrap()
-            .wait_for_tcp(SERVER_PORT, Duration::from_secs(30))
+            .wait_for_tcp(self.listen_port, Duration::from_secs(30))
             .unwrap();
     }
 }
@@ -179,12 +182,23 @@ struct SpikeProcess {
 
 impl SpikeProcess {
     async fn start(server_port: u16, mode: &str, reuse: bool) -> Self {
-        Self::start_with_endpoint("127.0.0.1", server_port, mode, reuse, None).await
+        Self::start_with_endpoint("127.0.0.1", server_port, mode, reuse, None, None).await
+    }
+
+    async fn start_with_udp_port(server_port: u16, udp_port: u16, mode: &str) -> Self {
+        Self::start_with_endpoint("127.0.0.1", server_port, mode, false, None, Some(udp_port)).await
     }
 
     async fn start_chained(http_relay_port: u16, mode: &str, reuse: bool) -> Self {
-        Self::start_with_endpoint(SERVER_HOST, SERVER_PORT, mode, reuse, Some(http_relay_port))
-            .await
+        Self::start_with_endpoint(
+            SERVER_HOST,
+            SERVER_PORT,
+            mode,
+            reuse,
+            Some(http_relay_port),
+            None,
+        )
+        .await
     }
 
     async fn start_with_endpoint(
@@ -193,6 +207,7 @@ impl SpikeProcess {
         mode: &str,
         reuse: bool,
         http_relay_port: Option<u16>,
+        udp_port: Option<u16>,
     ) -> Self {
         let http_port = reserve_tcp_port();
         let mut socks_port = reserve_tcp_port();
@@ -208,6 +223,9 @@ impl SpikeProcess {
             std::process::id()
         ));
         let reuse_param = if reuse { ", reuse=true" } else { "" };
+        let udp_param = udp_port
+            .map(|port| format!(", udp-port={port}"))
+            .unwrap_or_default();
         let (foundation, underlying_param) = match http_relay_port {
             Some(port) => (
                 format!("Foundation = http, 127.0.0.1, {port}\n"),
@@ -219,7 +237,7 @@ impl SpikeProcess {
             &profile,
             format!(
                 "[General]\nloglevel = debug\n\
-                 [Proxy]\n{foundation}V6 = snell, {server_host}, {server_port}, psk={PASSWORD}, version=6, mode={mode}{reuse_param}{underlying_param}\n\
+                 [Proxy]\n{foundation}V6 = snell, {server_host}, {server_port}, psk={PASSWORD}, version=6, mode={mode}{reuse_param}{udp_param}{underlying_param}\n\
                  [Rule]\nFINAL,V6\n"
             ),
         )
@@ -373,6 +391,22 @@ async fn snell_v6_three_modes_interoperate() {
         udp_round_trip(spike_chained.socks_port).await;
     }
 
+    let tcp_server = SnellServer::start_on(&network, "default", SERVER_PORT, "snell-v6-tcp.test");
+    let udp_server =
+        SnellServer::start_on(&network, "default", SERVER_UDP_PORT, "snell-v6-udp.test");
+    let split = SpikeProcess::start_with_udp_port(
+        tcp_server.host_port(),
+        udp_server.host_port(),
+        "default",
+    )
+    .await;
+    echo_round_trip(split.http_port, ECHO_PORT).await;
+    udp_round_trip(split.socks_port).await;
+
+    let closed = SpikeProcess::start_with_udp_port(tcp_server.host_port(), 9, "default").await;
+    echo_round_trip(closed.http_port, ECHO_PORT).await;
+    udp_round_trip_fails(closed.socks_port).await;
+
     let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
     assert!(
         relay_log.contains("gogost/gost:3.2.6@sha256:"),
@@ -496,4 +530,42 @@ async fn udp_round_trip(socks_port: u16) {
     assert!(n >= header, "short udp reply after header: {n}");
     let data = &buf[header..n];
     assert_eq!(data, payload.as_slice(), "udp echo mismatch");
+}
+
+async fn udp_round_trip_fails(socks_port: u16) {
+    use tokio::net::UdpSocket;
+
+    let mut tcp = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port)))
+        .await
+        .unwrap();
+    tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut auth = [0u8; 2];
+    tcp.read_exact(&mut auth).await.unwrap();
+    assert_eq!(&auth, &[0x05, 0x00], "socks5 no-auth");
+    tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[0], 0x05, "socks5 reply version");
+    assert_eq!(reply[1], 0x00, "socks5 associate granted");
+    let udp_port = u16::from_be_bytes([reply[8], reply[9]]);
+    let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let mut packet = vec![0x00, 0x00, 0x00, 0x03, ECHO_HOST.len() as u8];
+    packet.extend_from_slice(ECHO_HOST.as_bytes());
+    packet.extend_from_slice(&ECHO_PORT.to_be_bytes());
+    packet.extend_from_slice(b"closed-udp-port");
+    udp.send_to(&packet, SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 4096];
+    let timed_out = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
+        .await
+        .is_err();
+    assert!(
+        timed_out,
+        "UDP through a closed Snell udp-port should fail closed"
+    );
 }
