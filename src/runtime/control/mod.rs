@@ -970,12 +970,8 @@ impl ControlPlane {
             },
             ("POST", "/dns/flush") => Ok(serde_json::to_value(self.flush_dns().await)
                 .unwrap_or_else(|_| control_error_value("failed to encode DNS flush response"))),
-            ("GET", "/dns") => Ok(surge_unsupported_value(
-                "DNS cache contents are not exposed by the compatibility API; use Spike native metrics for aggregate DNS counters",
-            )),
-            ("POST", "/test/dns_delay") => Ok(surge_unsupported_value(
-                "DNS delay tests are not mapped yet; use Spike native /spike/dns/query for diagnostic resolution",
-            )),
+            ("GET", "/dns") => Ok(self.surge_dns_cache().await),
+            ("POST", "/test/dns_delay") => Ok(self.surge_dns_delay().await),
             ("GET", "/modules") | ("POST", "/modules") => Ok(surge_unsupported_value(
                 "module installation and toggles are handled by the module runtime backlog and are not mapped in this API lane",
             )),
@@ -2193,6 +2189,30 @@ impl ControlPlane {
         };
         self.events.publish("dns.flushed", &flushed);
         flushed
+    }
+
+    pub(crate) async fn surge_dns_cache(&self) -> Value {
+        const MAX_DNS_CACHE_DUMP: usize = 256;
+        let entries = self.current().dns.dump_cache(MAX_DNS_CACHE_DUMP).await;
+        serde_json::json!({
+            "dnsCache": entries
+                .into_iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "domain": entry.domain,
+                        "address": entry.address,
+                        "expires": entry.expires_in,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    pub(crate) async fn surge_dns_delay(&self) -> Value {
+        match self.current().dns.measure_delay().await {
+            Ok(delay) => serde_json::json!({ "delay": delay }),
+            Err(error) => control_error_value(error),
+        }
     }
 }
 
@@ -3589,6 +3609,8 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         )
         .route("/dns/query", post(control_dns_query))
         .route("/dns/flush", post(control_dns_flush))
+        .route("/dns/cache", get(control_dns_cache))
+        .route("/dns/delay", post(control_dns_delay))
         .route("/reload", post(control_reload).put(control_reload))
         .route("/reload/preview", post(control_reload_preview))
         .route("/select", post(control_select).delete(control_clear_select))
@@ -3671,8 +3693,8 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             .route(&format!("{prefix}/profiles/check"), post(surge_unsupported))
             .route(&format!("{prefix}/profiles/reload"), post(control_reload))
             .route(&format!("{prefix}/dns/flush"), post(control_dns_flush))
-            .route(&format!("{prefix}/dns"), get(surge_unsupported))
-            .route(&format!("{prefix}/test/dns_delay"), post(surge_unsupported))
+            .route(&format!("{prefix}/dns"), get(control_dns_cache))
+            .route(&format!("{prefix}/test/dns_delay"), post(control_dns_delay))
             .route(
                 &format!("{prefix}/modules"),
                 get(surge_unsupported).post(surge_unsupported),
@@ -4614,6 +4636,19 @@ async fn control_dns_query(State(state): State<ControlApiState>, body: Bytes) ->
     match state.plane.query_dns(name, qtype, client_mode).await {
         Ok(query) => control_json(StatusCode::OK, query),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_dns_cache(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.surge_dns_cache().await)
+}
+
+async fn control_dns_delay(State(state): State<ControlApiState>) -> Response {
+    let value = state.plane.surge_dns_delay().await;
+    if value.get("error").and_then(Value::as_str).is_some() {
+        control_json(StatusCode::BAD_REQUEST, value)
+    } else {
+        control_json(StatusCode::OK, value)
     }
 }
 

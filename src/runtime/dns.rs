@@ -1185,6 +1185,12 @@ pub(crate) struct DnsQueryDiagnostic {
     pub steps: Vec<ControlDnsStep>,
 }
 
+pub(crate) struct DnsCacheDumpEntry {
+    pub domain: String,
+    pub address: Vec<String>,
+    pub expires_in: u64,
+}
+
 pub(crate) struct DnsFlushResult {
     pub cache_entries_removed: usize,
     pub fake_ip_entries_removed: usize,
@@ -2039,6 +2045,33 @@ impl DnsResolver {
         self.http
             .store(Arc::new(dns_http_client(self.cfg.skip_cert_verify)));
         cache_entries_removed
+    }
+
+    pub(crate) async fn dump_cache(&self, limit: usize) -> Vec<DnsCacheDumpEntry> {
+        let now = Instant::now();
+        let cache = self.cache.read().await;
+        let mut entries = cache
+            .iter()
+            .map(|(name, entry)| DnsCacheDumpEntry {
+                domain: name.clone(),
+                address: entry.ips.iter().map(ToString::to_string).collect(),
+                expires_in: entry.expires.saturating_duration_since(now).as_secs(),
+            })
+            .collect::<Vec<_>>();
+        drop(cache);
+        entries.sort_by(|left, right| left.domain.cmp(&right.domain));
+        if entries.len() > limit {
+            entries.truncate(limit);
+        }
+        entries
+    }
+
+    pub(crate) async fn measure_delay(&self) -> Result<u64, String> {
+        let started = Instant::now();
+        match self.query_diagnostic("dns-delay.invalid", 1, false).await {
+            Ok(_) => Ok(started.elapsed().as_millis().max(1) as u64),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     pub(crate) async fn metrics(&self) -> DnsMetricsSnapshot {

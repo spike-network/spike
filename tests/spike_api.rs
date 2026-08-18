@@ -484,4 +484,28 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     assert_eq!(probed["results"][0]["policy"], "DIRECT");
     assert_eq!(probed["results"][0]["ok"], false);
     assert!(probed["results"][0]["error"].as_str().is_some());
+
+    let dns_cache = response_json(
+        client
+            .get(format!("{}/v1/dns", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert!(dns_cache["dnsCache"].is_array());
+
+    let delay = post_json(
+        &client,
+        format!("{}/v1/test/dns_delay", runtime.base_url),
+        serde_json::json!({}),
+    )
+    .header("X-Key", CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    let delay_json = response_json(delay);
+    assert!(
+        delay_json.get("delay").and_then(Value::as_u64).is_some()
+            || delay_json.get("error").and_then(Value::as_str).is_some(),
+        "{delay_json}"
+    );
 }
