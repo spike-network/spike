@@ -1,10 +1,13 @@
 //! Snell v6 connection reuse (`reuse=true`).
 //!
 //! A reuse session is one established v6 TCP connection whose record stream
-//! carries sequential logical connections: after a logical connection ends
+//! carries sequential logical CONNECTs: after a logical connection ends
 //! (zero chunk / server EOF), the session returns to a pool and the next
-//! CONNECT request is written on the same stream. Reference: sing-box
-//! `sing-snell/internal/reuse`.
+//! CONNECT is written on the same stream. The pool is keyed by transport
+//! scope and node identity (`server`/`port`/`psk`/`user_key`/`mode`), not
+//! by the destination host. Callers must consult the pool before dialing
+//! `underlying-proxy`. A stale READY session is dropped and the physical
+//! transport is rebuilt once. Reference: sing-box `sing-snell/internal/reuse`.
 
 use super::client::{SnellV6Client, build_tcp_reader, parse_reply};
 use super::record::{Reader, Writer};
@@ -19,6 +22,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, split};
+use tracing::debug;
 
 const POOL_SIZE_PER_KEY: usize = 8;
 const ACTIVE: u8 = 0;
@@ -157,27 +161,16 @@ pub(crate) struct V6ReuseConn {
 }
 
 impl V6ReuseConn {
-    /// Dial a logical connection: reuse a pooled session or open the caller's
-    /// fresh TCP transport, then immediately write the CONNECT request.
-    pub(crate) async fn dial(
-        transport: AnyStream,
-        client: SnellV6Client,
-        scope: &str,
-        host: &str,
-        port: u16,
-    ) -> Result<AnyStream> {
-        let key = pool_key(&client, scope, host, port);
-        let session = if let Some(session) = take_session(&key) {
-            session
-        } else {
-            let (read, write) = split(transport);
-            Arc::new(V6ReuseSession::new(client.clone(), read, write))
-        };
-        write_request(&session, host, port).await?;
-        Ok(AnyStream::new(Self {
+    fn wrap(
+        session: Arc<V6ReuseSession>,
+        key: V6PoolKey,
+        pending: Vec<u8>,
+        reply_read: bool,
+    ) -> AnyStream {
+        AnyStream::new(Self {
             session,
             key,
-            reply_read: false,
+            reply_read,
             read_closed: false,
             write_closed: false,
             released: false,
@@ -185,9 +178,9 @@ impl V6ReuseConn {
             read_future: None,
             write_future: None,
             shutdown_future: None,
-            pending: Vec::new(),
+            pending,
             pending_pos: 0,
-        }))
+        })
     }
 
     /// Return the session to the pool (or close it) after the logical
@@ -324,6 +317,113 @@ async fn write_request(session: &Arc<V6ReuseSession>, host: &str, port: u16) -> 
             .with_context(|| "snell v6 reuse request")?;
     }
     Ok(())
+}
+
+/// Read the CONNECT reply, initializing the record reader on first use.
+async fn read_reply(session: &Arc<V6ReuseSession>) -> Result<Vec<u8>> {
+    if session.reader.lock().await.is_none() {
+        let half = session
+            .read
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("snell v6 read half taken"))?;
+        let reader = build_tcp_reader(half, &session.client)
+            .await
+            .context("snell v6 reuse reply handshake")?;
+        *session.reader.lock().await = Some(reader);
+    }
+    let mut reader = session.reader.lock().await;
+    let record = reader
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("snell v6 reader unavailable"))?
+        .read_record()
+        .await
+        .context("snell v6 reuse reply")?;
+    parse_reply(record)
+        .context("snell v6 reuse reply")?
+        .ok_or_else(|| anyhow::anyhow!("snell v6 reply eof"))
+}
+
+/// Open a logical CONNECT on a READY pooled session. Write or reply
+/// failure closes the session and returns `None` so the caller can rebuild
+/// the physical transport once.
+async fn try_open_pooled(
+    client: &SnellV6Client,
+    scope: &str,
+    server: &str,
+    server_port: u16,
+    host: &str,
+    port: u16,
+) -> Option<AnyStream> {
+    let key = pool_key(client, scope, server, server_port);
+    let session = take_session(&key)?;
+    if let Err(error) = write_request(&session, host, port).await {
+        session.close();
+        debug!(
+            error = %format!("{error:#}"),
+            server,
+            server_port,
+            "snell v6 reuse write stale; rebuilding transport"
+        );
+        return None;
+    }
+    match read_reply(&session).await {
+        Ok(pending) => Some(V6ReuseConn::wrap(session, key, pending, true)),
+        Err(error) => {
+            session.close();
+            debug!(
+                error = %format!("{error:#}"),
+                server,
+                server_port,
+                "snell v6 reuse reply stale; rebuilding transport"
+            );
+            None
+        }
+    }
+}
+
+/// Open a logical CONNECT on a freshly built physical transport.
+async fn open_on_transport(
+    transport: AnyStream,
+    client: SnellV6Client,
+    scope: &str,
+    server: &str,
+    server_port: u16,
+    host: &str,
+    port: u16,
+) -> Result<AnyStream> {
+    let key = pool_key(&client, scope, server, server_port);
+    let (read, write) = split(transport);
+    let session = Arc::new(V6ReuseSession::new(client, read, write));
+    if let Err(error) = write_request(&session, host, port).await {
+        session.close();
+        return Err(error);
+    }
+    Ok(V6ReuseConn::wrap(session, key, Vec::new(), false))
+}
+
+/// Reuse a pooled session when one is READY; otherwise invoke `connect`
+/// once. A stale pooled session is dropped and counts as a miss.
+#[allow(clippy::too_many_arguments)] // dial params match the node + target identity
+pub(crate) async fn dial_reused<F, Fut>(
+    client: SnellV6Client,
+    scope: &str,
+    server: &str,
+    server_port: u16,
+    host: &str,
+    port: u16,
+    connect: F,
+) -> Result<AnyStream>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<AnyStream>> + Send,
+{
+    if let Some(conn) = try_open_pooled(&client, scope, server, server_port, host, port).await {
+        return Ok(conn);
+    }
+    let transport = connect().await.context("snell v6 reuse transport")?;
+    open_on_transport(transport, client, scope, server, server_port, host, port).await
 }
 
 impl AsyncRead for V6ReuseConn {

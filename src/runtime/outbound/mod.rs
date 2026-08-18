@@ -1740,6 +1740,27 @@ pub async fn dial_with_transport(
                 user_key.as_bytes().to_vec(),
                 *mode,
             );
+            if *reuse {
+                return snell::v6::reuse::dial_reused(
+                    client,
+                    reuse_scope,
+                    server,
+                    *port,
+                    target_host,
+                    target_port,
+                    || async {
+                        match transport {
+                            Some(t) => Ok(AnyStream::new(t)),
+                            None => crate::runtime::outbound::tcp_connect(server, *port, opts)
+                                .await
+                                .map(AnyStream::new)
+                                .with_context(|| format!("snell v6 connect {server}:{port}")),
+                        }
+                    },
+                )
+                .await
+                .with_context(|| format!("snell v6 reuse dial {server}:{port}"));
+            }
             let stream = match transport {
                 Some(t) => AnyStream::new(t),
                 None => crate::runtime::outbound::tcp_connect(server, *port, opts)
@@ -1747,17 +1768,6 @@ pub async fn dial_with_transport(
                     .map(AnyStream::new)
                     .with_context(|| format!("snell v6 connect {server}:{port}"))?,
             };
-            if *reuse {
-                return snell::v6::reuse::V6ReuseConn::dial(
-                    stream,
-                    client,
-                    reuse_scope,
-                    target_host,
-                    target_port,
-                )
-                .await
-                .with_context(|| format!("snell v6 reuse dial {server}:{port}"));
-            }
             let conn = client
                 .dial_tcp(stream, target_host, target_port)
                 .await

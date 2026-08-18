@@ -979,12 +979,14 @@ mod tests {
                 collect_backpressured_write(AnyStream::new(b), PSK.as_bytes(), mode).await
             });
             let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-            let mut conn = crate::runtime::outbound::snell::v6::reuse::V6ReuseConn::dial(
-                AnyStream::new(a),
+            let mut conn = crate::runtime::outbound::snell::v6::reuse::dial_reused(
                 client,
                 scope,
+                "snell-v6.example.test",
+                4400,
                 "example.test",
                 443,
+                || async { Ok(AnyStream::new(a)) },
             )
             .await
             .unwrap();
@@ -1093,9 +1095,14 @@ mod tests {
         assert!(a.chunk_initial >= 0x60 && a.chunk_initial <= 0x05b4);
     }
 
-    /// Serve a reuse-capable v6 session: multiple sequential logical
-    /// connections on one TCP stream. Returns the logical-connection count.
-    async fn serve_reuse_session(stream: AnyStream, psk: &[u8], mode: Mode) -> Result<u32> {
+    /// Serve a reuse-capable v6 session: sequential logical connections on
+    /// one TCP stream, up to `max_connections`. Returns the accepted count.
+    async fn serve_reuse_session(
+        stream: AnyStream,
+        psk: &[u8],
+        mode: Mode,
+        max_connections: u32,
+    ) -> Result<u32> {
         let profile = (mode == Mode::Default).then(|| new_profile(psk));
         let (read, write) = tokio::io::split(stream);
         let mut reader = match mode {
@@ -1126,7 +1133,7 @@ mod tests {
         };
         let mut connections = 0u32;
         loop {
-            if connections >= 2 {
+            if connections >= max_connections {
                 return Ok(connections);
             }
             let request = match reader.read_record().await? {
@@ -1157,53 +1164,58 @@ mod tests {
         Ok(connections)
     }
 
+    async fn complete_logical(
+        conn: &mut AnyStream,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        conn.write_all(payload).await?;
+        let mut got = vec![0u8; payload.len()];
+        conn.read_exact(&mut got).await?;
+        assert_eq!(got, payload);
+        conn.shutdown().await?;
+        let mut tail = Vec::new();
+        let _ = conn.read_to_end(&mut tail).await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn reuse_reuses_one_tcp_for_two_logical_connections() {
         let mode = Mode::Default;
         let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
         let (a, b) = tokio::io::duplex(1 << 20);
         let server = tokio::spawn(async move {
-            serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode)
+            serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode, 2)
                 .await
                 .unwrap()
         });
-        let conn1 = crate::runtime::outbound::snell::v6::reuse::V6ReuseConn::dial(
-            AnyStream::new(a),
+        let mut conn1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
             client.clone(),
             "test-scope",
+            "snell-v6.example.test",
+            4400,
             "example.test",
             443,
+            || async { Ok(AnyStream::new(a)) },
         )
         .await
         .unwrap();
         let payload: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
-        let mut conn1 = conn1;
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        conn1.write_all(&payload).await.unwrap();
-        let mut got = vec![0u8; 512];
-        conn1.read_exact(&mut got).await.unwrap();
-        assert_eq!(got, payload);
-        conn1.shutdown().await.unwrap();
-        let mut tail = Vec::new();
-        let _ = conn1.read_to_end(&mut tail).await;
+        complete_logical(&mut conn1, &payload).await.unwrap();
         drop(conn1);
 
-        let (a2, _b2) = tokio::io::duplex(1 << 20);
-        let mut conn2 = crate::runtime::outbound::snell::v6::reuse::V6ReuseConn::dial(
-            AnyStream::new(a2),
+        let mut conn2 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
             client,
             "test-scope",
-            "example.test",
-            443,
+            "snell-v6.example.test",
+            4400,
+            "other.example.test",
+            80,
+            || async { panic!("pool hit must not rebuild the physical transport") },
         )
         .await
         .unwrap();
-        conn2.write_all(&payload).await.unwrap();
-        let mut got2 = vec![0u8; 512];
-        conn2.read_exact(&mut got2).await.unwrap();
-        assert_eq!(got2, payload);
-        conn2.shutdown().await.unwrap();
-        let _ = conn2.read_to_end(&mut tail).await;
+        complete_logical(&mut conn2, &payload).await.unwrap();
 
         let connections = tokio::time::timeout(std::time::Duration::from_secs(5), server)
             .await
@@ -1214,5 +1226,136 @@ mod tests {
             "expected >= 2 logical connections on one TCP, got {connections}"
         );
         crate::runtime::outbound::snell::v6::reuse::clear_scope("test-scope");
+    }
+
+    #[tokio::test]
+    async fn reuse_pool_hit_skips_transport_factory() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mode = Mode::Default;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode, 2)
+                .await
+                .unwrap()
+        });
+        let builds = std::sync::Arc::new(AtomicUsize::new(0));
+        let payload: Vec<u8> = (0..128).map(|i| (i % 251) as u8).collect();
+
+        let first_builds = std::sync::Arc::clone(&builds);
+        let mut conn1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            "factory-scope",
+            "snell-v6.example.test",
+            4400,
+            "alpha.example.test",
+            443,
+            || async move {
+                first_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a))
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn1, &payload).await.unwrap();
+        drop(conn1);
+
+        let second_builds = std::sync::Arc::clone(&builds);
+        let mut conn2 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client,
+            "factory-scope",
+            "snell-v6.example.test",
+            4400,
+            "beta.example.test",
+            80,
+            || async move {
+                second_builds.fetch_add(1, Ordering::SeqCst);
+                panic!("pool hit must not rebuild the physical transport");
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn2, &payload).await.unwrap();
+        drop(conn2);
+
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "pool hit must not invoke the transport factory"
+        );
+        let connections = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("server timeout")
+            .unwrap();
+        assert_eq!(connections, 2);
+        crate::runtime::outbound::snell::v6::reuse::clear_scope("factory-scope");
+    }
+
+    #[tokio::test]
+    async fn reuse_stale_session_rebuilds_transport_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mode = Mode::Default;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let first_server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode, 1)
+                .await
+                .unwrap()
+        });
+        let builds = std::sync::Arc::new(AtomicUsize::new(0));
+        let payload: Vec<u8> = (0..64).map(|i| (i % 251) as u8).collect();
+
+        let first_builds = std::sync::Arc::clone(&builds);
+        let mut conn1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            "stale-scope",
+            "snell-v6.example.test",
+            4400,
+            "first.example.test",
+            443,
+            || async move {
+                first_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a))
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn1, &payload).await.unwrap();
+        drop(conn1);
+        assert_eq!(first_server.await.unwrap(), 1);
+
+        let (a2, b2) = tokio::io::duplex(1 << 20);
+        let second_server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b2), PSK.as_bytes(), mode, 1)
+                .await
+                .unwrap()
+        });
+        let second_builds = std::sync::Arc::clone(&builds);
+        let mut conn2 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client,
+            "stale-scope",
+            "snell-v6.example.test",
+            4400,
+            "second.example.test",
+            80,
+            || async move {
+                second_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a2))
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn2, &payload).await.unwrap();
+        drop(conn2);
+
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "stale pooled session must rebuild the physical transport once"
+        );
+        assert_eq!(second_server.await.unwrap(), 1);
+        crate::runtime::outbound::snell::v6::reuse::clear_scope("stale-scope");
     }
 }

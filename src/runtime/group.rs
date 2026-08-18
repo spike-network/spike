@@ -3760,6 +3760,90 @@ impl PolicyEngine {
                 route_chain,
             );
         }
+        // Snell v6 reuse is sequential CONNECTs on one physical TCP. Consult
+        // the node-scoped pool before dialing underlying-proxy so a hit does
+        // not open a fresh hop that is then discarded.
+        if let Outbound::SnellV6 {
+            server,
+            port,
+            psk,
+            user_key,
+            mode,
+            reuse: true,
+            ..
+        } = &leaf.outbound
+        {
+            let underlying = leaf.underlying.clone();
+            let shadow_tls = leaf.shadow_tls.clone();
+            let reuse_scope = format!(
+                "{:p}:{policy}:{}:shadow={}",
+                Arc::as_ptr(self),
+                underlying.as_deref().unwrap_or("DIRECT"),
+                shadow_tls
+                    .as_ref()
+                    .map_or(0, |config| config.version().as_u8())
+            );
+            let client = crate::runtime::outbound::snell::v6::client::SnellV6Client::new(
+                psk.as_bytes().to_vec(),
+                user_key.as_bytes().to_vec(),
+                *mode,
+            );
+            let route_chain = chain.clone();
+            let server = server.clone();
+            let port = *port;
+            return finish_outbound_route(
+                crate::runtime::outbound::snell::v6::reuse::dial_reused(
+                    client,
+                    &reuse_scope,
+                    &server,
+                    port,
+                    target_host,
+                    target_port,
+                    || async {
+                        let transport = if let Some(und) = underlying.as_deref() {
+                            self.dial_inner(
+                                und,
+                                &server,
+                                port,
+                                chain.clone(),
+                                DialContext::unresolved(dial_context.probe_resolver.clone()),
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("underlying-proxy `{und}` to {server}:{port}")
+                            })?
+                        } else {
+                            AnyStream::new(
+                                crate::runtime::outbound::tcp_connect(
+                                    &server,
+                                    port,
+                                    leaf_dial_opts,
+                                )
+                                .await
+                                .with_context(|| format!("snell v6 connect {server}:{port}"))?,
+                            )
+                        };
+                        if let Some(config) = shadow_tls.as_ref() {
+                            crate::runtime::outbound::shadow_tls::wrap(
+                                transport,
+                                &server,
+                                config,
+                                leaf_dial_opts.timeout,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("ShadowTLS v{} for `{policy}`", config.version().as_u8())
+                            })
+                        } else {
+                            Ok(transport)
+                        }
+                    },
+                )
+                .await,
+                policy,
+                route_chain,
+            );
+        }
         // underlying-proxy: first reach the proxy server via another policy.
         let (mut transport, route_chain) = if let Some(und) = &leaf.underlying {
             let (srv, port) = leaf.outbound.proxy_endpoint().with_context(|| {
