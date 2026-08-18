@@ -390,4 +390,21 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
             .unwrap()
             .contains("unsupported $httpAPI route")
     );
+
+    let script_text = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/scripting/evaluate", runtime.base_url),
+            serde_json::json!({
+                "script_text": "$done({trigger: $trigger, cron: $cronexp});",
+                "mock_type": "cron"
+            }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert_eq!(script_text["ok"], true);
+    assert_eq!(script_text["result"]["trigger"], "http-api");
+    assert_eq!(script_text["result"]["cron"], "* * * * *");
 }

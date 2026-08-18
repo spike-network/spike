@@ -696,6 +696,54 @@ impl ControlPlane {
             .clone()
     }
 
+    pub(crate) async fn evaluate_http_api_script(&self, body: &Value) -> Result<Value> {
+        if let Some(source) = body.get("script_text").and_then(Value::as_str) {
+            let mock_type = body.get("mock_type").and_then(Value::as_str).unwrap_or("");
+            let timeout = body.get("timeout").and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_f64().map(|seconds| seconds as u64))
+                    .map(std::time::Duration::from_secs)
+            });
+            return match self
+                .current()
+                .scripts
+                .evaluate_text(source, mock_type, timeout)
+                .await
+            {
+                Ok(output) => Ok(serde_json::json!({
+                    "ok": true,
+                    "result": output.value,
+                })),
+                Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            };
+        }
+        let Some(name) = body.get("name").and_then(Value::as_str) else {
+            return Ok(control_error_value("script_text is required"));
+        };
+        let trigger = body
+            .get("trigger")
+            .and_then(Value::as_str)
+            .unwrap_or("http-api");
+        match self
+            .current()
+            .scripts
+            .run_named(
+                name,
+                Some(trigger),
+                crate::runtime::script::ScriptInput::default(),
+            )
+            .await
+        {
+            Ok(output) => Ok(serde_json::json!({
+                "ok": true,
+                "name": name,
+                "result": output.value,
+            })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
     pub fn outbound(&self) -> crate::runtime::ControlOutbound {
         let snapshot = self.state.load();
         let (mode, global_policy) = snapshot.router.outbound_mode();
@@ -916,34 +964,7 @@ impl ControlPlane {
                     "scripts": scripts,
                 }))
             }
-            ("POST", "/scripting/evaluate") => {
-                let Some(name) = body.get("name").and_then(Value::as_str) else {
-                    return Ok(control_error_value(
-                        "script_text evaluation is not mapped yet; Spike currently accepts configured script name evaluation through the native API",
-                    ));
-                };
-                let trigger = body
-                    .get("trigger")
-                    .and_then(Value::as_str)
-                    .unwrap_or("http-api");
-                match self
-                    .current()
-                    .scripts
-                    .run_named(
-                        name,
-                        Some(trigger),
-                        crate::runtime::script::ScriptInput::default(),
-                    )
-                    .await
-                {
-                    Ok(output) => Ok(serde_json::json!({
-                        "ok": true,
-                        "name": name,
-                        "result": output.value,
-                    })),
-                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
-                }
-            }
+            ("POST", "/scripting/evaluate") => self.evaluate_http_api_script(&body).await,
             ("POST", "/scripting/cron/evaluate") => Ok(surge_unsupported_value(
                 "cron script evaluation by name is not mapped yet; use Spike native /spike/scripts/evaluate for configured scripts",
             )),
@@ -3937,32 +3958,14 @@ async fn control_script_evaluate(State(state): State<ControlApiState>, body: Byt
         Ok(request) => request,
         Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid script evaluate JSON"),
     };
-    let Some(name) = request.get("name").and_then(|value| value.as_str()) else {
-        return control_error(StatusCode::BAD_REQUEST, "script name is required");
-    };
-    let trigger = request
-        .get("trigger")
-        .and_then(|value| value.as_str())
-        .unwrap_or("http-api");
-    match state
-        .plane
-        .current()
-        .scripts
-        .run_named(
-            name,
-            Some(trigger),
-            crate::runtime::script::ScriptInput::default(),
-        )
-        .await
-    {
-        Ok(output) => control_json(
-            StatusCode::OK,
-            serde_json::json!({
-                "ok": true,
-                "name": name,
-                "result": output.value,
-            }),
-        ),
+    match state.plane.evaluate_http_api_script(&request).await {
+        Ok(value) => {
+            if value.get("error").and_then(Value::as_str).is_some() {
+                control_json(StatusCode::BAD_REQUEST, value)
+            } else {
+                control_json(StatusCode::OK, value)
+            }
+        }
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
 }

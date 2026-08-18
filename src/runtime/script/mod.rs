@@ -141,6 +141,27 @@ impl ScriptRuntime {
         parse_dns_result(&output.value)
     }
 
+    pub(crate) async fn evaluate_text(
+        &self,
+        source: &str,
+        mock_type: &str,
+        timeout: Option<Duration>,
+    ) -> Result<ScriptOutput> {
+        const MAX_EVAL_TIMEOUT: Duration = Duration::from_secs(30);
+        let kind = ScriptKind::parse_mock(mock_type)?;
+        let timeout = timeout
+            .unwrap_or(Duration::from_secs(5))
+            .min(MAX_EVAL_TIMEOUT);
+        let script = ScriptDefinition::temporary(source.to_string(), kind, timeout)?;
+        let input = ScriptInput {
+            trigger: Some("http-api".into()),
+            cronexp: script.cronexp.clone(),
+            allow_notification: true,
+            ..ScriptInput::default()
+        };
+        self.evaluate(&script, input).await
+    }
+
     pub(crate) async fn run_named(
         &self,
         name: &str,
@@ -719,6 +740,57 @@ mod tests {
             format!("{error:#}")
                 .contains("$httpAPI is unavailable before the control plane is ready")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evaluates_temporary_script_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-text-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let runtime = ScriptRuntime::load(
+            &profile,
+            &dir,
+            store,
+            &RemoteCacheOptions {
+                cache_writes: false,
+                allow_stale_on_error: false,
+                ..RemoteCacheOptions::default()
+            },
+            &RemoteFetchPolicy::default(),
+            1,
+        )
+        .await
+        .unwrap();
+        let output = runtime
+            .evaluate_text(
+                "$done({trigger: $trigger, type: typeof $cronexp});",
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            output.value.get("trigger"),
+            Some(&Value::String("http-api".into()))
+        );
+        assert_eq!(
+            output.value.get("type"),
+            Some(&Value::String("string".into()))
+        );
+        let error = runtime
+            .evaluate_text("", "cron", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("script_text is required"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

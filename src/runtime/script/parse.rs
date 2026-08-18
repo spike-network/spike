@@ -53,6 +53,14 @@ impl ScriptKind {
             other => bail!("unknown script type `{other}`"),
         }
     }
+
+    /// HTTP API `mock_type`: empty defaults to cron.
+    pub(crate) fn parse_mock(value: &str) -> Result<Self> {
+        if value.trim().is_empty() {
+            return Ok(Self::Cron);
+        }
+        Self::parse(value)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +111,36 @@ pub(crate) struct ScriptDefinition {
 }
 
 impl ScriptDefinition {
+    pub(crate) fn temporary(source: String, kind: ScriptKind, timeout: Duration) -> Result<Self> {
+        const MAX_SCRIPT_TEXT: usize = 256 * 1024;
+        if source.len() > MAX_SCRIPT_TEXT {
+            bail!("script_text exceeds {MAX_SCRIPT_TEXT} bytes");
+        }
+        if source.trim().is_empty() {
+            bail!("script_text is required");
+        }
+        Ok(Self {
+            name: "<script_text>".into(),
+            kind,
+            body: ScriptBody::JavaScript {
+                source,
+                origin: "http-api".into(),
+            },
+            timeout,
+            argument: None,
+            engine: ScriptEnginePref::Auto,
+            debug: false,
+            pattern: None,
+            requires_body: false,
+            max_size: DEFAULT_MAX_BODY,
+            binary_body_mode: false,
+            full_header_mode: false,
+            cronexp: (kind == ScriptKind::Cron).then(|| "* * * * *".into()),
+            event_name: None,
+            local_path: None,
+        })
+    }
+
     pub(crate) fn matches_url(&self, url: &str) -> bool {
         self.pattern
             .as_ref()
