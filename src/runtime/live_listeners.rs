@@ -43,6 +43,7 @@ pub(crate) struct LiveListenerSet {
     port_forward_tx: mpsc::UnboundedSender<PortForwardAcceptedConnection>,
     conn_sem: Arc<Semaphore>,
     readiness: Arc<RuntimeReadiness>,
+    stopped: bool,
 }
 
 impl LiveListenerSet {
@@ -65,6 +66,7 @@ impl LiveListenerSet {
                 port_forward_tx,
                 conn_sem,
                 readiness,
+                stopped: false,
             },
             accepted_rx,
             port_forward_rx,
@@ -77,6 +79,9 @@ impl LiveListenerSet {
         mtproto: Option<SocketAddr>,
         forwards: Vec<PortForwardingConfig>,
     ) -> Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
         let desired_data: BTreeMap<SocketAddr, String> = data
             .into_iter()
             .map(|(address, kind)| (address, kind.to_string()))
@@ -218,6 +223,32 @@ impl LiveListenerSet {
             self.data.len() + usize::from(self.mtproto.is_some()) + self.forwards.len(),
         );
         Ok(())
+    }
+
+    /// Abort accept loops and drop the sockets so the ports stop accepting
+    /// before established connections are drained.
+    pub(crate) async fn stop_accepting(&mut self) {
+        self.stopped = true;
+        let mut tasks = Vec::new();
+        for (address, slot) in std::mem::take(&mut self.data) {
+            info!(%address, "stopping data listener");
+            slot.task.abort();
+            tasks.push(slot.task);
+        }
+        if let Some((address, task)) = self.mtproto.take() {
+            info!(%address, "stopping MTProto listener");
+            task.abort();
+            tasks.push(task);
+        }
+        for (address, slot) in std::mem::take(&mut self.forwards) {
+            info!(%address, "stopping port forward");
+            slot.task.abort();
+            tasks.push(slot.task);
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        self.readiness.set_expected_listeners(0);
     }
 }
 
@@ -456,5 +487,36 @@ mod tests {
             &set.data.get(&first_addr).unwrap().kind
         ));
         assert_eq!(*first_kind.lock().unwrap(), "mixed");
+    }
+
+    #[tokio::test]
+    async fn stop_accepting_closes_the_listen_socket() {
+        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = first.local_addr().unwrap();
+        drop(first);
+
+        let mut set = empty_set();
+        set.reconcile(vec![(address, "http")], None, Vec::new())
+            .await
+            .unwrap();
+        TcpStream::connect(address).await.unwrap();
+
+        set.stop_accepting().await;
+        assert!(set.data.is_empty());
+        assert!(
+            TcpStream::connect(address).await.is_err(),
+            "stopped listener must refuse new connections"
+        );
+        TcpListener::bind(address)
+            .await
+            .expect("stopped listener must release the port");
+
+        set.reconcile(vec![(address, "http")], None, Vec::new())
+            .await
+            .unwrap();
+        assert!(
+            set.data.is_empty(),
+            "reconcile after shutdown must not reopen listeners"
+        );
     }
 }

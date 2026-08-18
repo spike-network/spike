@@ -810,6 +810,10 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     for runtime in &mut tproxy_udp_runtimes {
         runtime.stop_accepting().await?;
     }
+    {
+        let mut live = plane.listeners.lock().await;
+        live.stop_accepting().await;
+    }
     listener_tasks.abort_all();
     while listener_tasks.join_next().await.is_some() {}
     control_tasks.abort_all();
