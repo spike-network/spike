@@ -19,6 +19,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 const TUNNEL_SERVER: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 const TUNNEL_CLIENT: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+const TUNNEL_SERVER_V6: Ipv6Addr = Ipv6Addr::new(0xfd77, 1, 0, 0, 0, 0, 0, 1);
+const TUNNEL_CLIENT_V6: Ipv6Addr = Ipv6Addr::new(0xfd77, 1, 0, 0, 0, 0, 0, 2);
 const WG_PORT: u16 = 51_820;
 const DNS_PORT: u16 = 5_353;
 const ORIGIN_NAME: &str = "origin.example.test";
@@ -75,16 +77,16 @@ impl TestFiles {
             wg_confs.join("wg0.conf"),
             format!(
                 "[Interface]\n\
-                 Address = {TUNNEL_SERVER}/24\n\
+                 Address = {TUNNEL_SERVER}/24,{TUNNEL_SERVER_V6}/64\n\
                  ListenPort = {WG_PORT}\n\
                  PrivateKey = {}\n\
-                 PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth+ -j MASQUERADE\n\
-                 PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o eth+ -j MASQUERADE\n\
+                 PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth+ -j MASQUERADE; ip6tables -A FORWARD -i %i -j ACCEPT || true; ip6tables -A FORWARD -o %i -j ACCEPT || true; ip6tables -t nat -A POSTROUTING -o eth+ -j MASQUERADE || true\n\
+                 PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o eth+ -j MASQUERADE; ip6tables -D FORWARD -i %i -j ACCEPT || true; ip6tables -D FORWARD -o %i -j ACCEPT || true; ip6tables -t nat -D POSTROUTING -o eth+ -j MASQUERADE || true\n\
                  \n\
                  [Peer]\n\
                  PublicKey = {}\n\
                  PresharedKey = {}\n\
-                 AllowedIPs = {TUNNEL_CLIENT}/32\n",
+                 AllowedIPs = {TUNNEL_CLIENT}/32,{TUNNEL_CLIENT_V6}/128\n",
                 encode(&server.private),
                 encode(&client.public),
                 encode(preshared_key),
@@ -137,9 +139,10 @@ impl TestFiles {
                  [WireGuard reference]\n\
                  private-key = {}\n\
                  self-ip = {TUNNEL_CLIENT}\n\
+                 self-ip-v6 = {TUNNEL_CLIENT_V6}\n\
                  dns-server = {dns_server}:{DNS_PORT}\n\
                  mtu = 1280\n\
-                 peer = (public-key = {}, preshared-key = {}, allowed-ips = 0.0.0.0/0, endpoint = {endpoint_host}:{endpoint_port}, keepalive = 5)\n\
+                 peer = (public-key = {}, preshared-key = {}, allowed-ips = \"0.0.0.0/0, ::/0\", endpoint = {endpoint_host}:{endpoint_port}, keepalive = 5)\n\
                  \n\
                  [Rule]\n\
                  FINAL,Reference\n",
@@ -428,7 +431,7 @@ impl Drop for SpikeProcess {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker NET_ADMIN; run only in the dedicated WireGuard interop job"]
 async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
-    let network = DockerNetwork::start("wireguard", false).unwrap();
+    let network = DockerNetwork::start("wireguard", true).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let origin = DockerService::start(
         DockerServiceSpec::new(
@@ -507,7 +510,8 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
         .environment("LOG_CONFS", "false")
         .mount_read_write(&files.wg_confs, "/config/wg_confs")
         .capability("NET_ADMIN")
-        .sysctl("net.ipv4.conf.all.src_valid_mark", "1"),
+        .sysctl("net.ipv4.conf.all.src_valid_mark", "1")
+        .sysctl("net.ipv6.conf.all.forwarding", "1"),
     )
     .unwrap();
     let wireguard_endpoint = wireguard
@@ -545,10 +549,33 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
         false,
         None,
     );
+    let udp_echo = DockerService::start(
+        DockerServiceSpec::new(
+            "wireguard-udp-echo",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .command([
+            "sh",
+            "-c",
+            "socat UDP4-RECVFROM:7777,fork,reuseaddr EXEC:/bin/cat & exec socat UDP6-RECVFROM:7777,fork,reuseaddr EXEC:/bin/cat",
+        ]),
+    )
+    .unwrap();
+    let udp_echo_ip = ipv4_address(&udp_echo, &network);
+    let udp_echo_ip6 = match udp_echo.network_address(&network, IpFamily::Ipv6).unwrap() {
+        IpAddr::V6(address) => address,
+        IpAddr::V4(_) => unreachable!(),
+    };
+
     let direct = SpikeProcess::start(direct_profile, None).await;
     assert_http_round_trip(direct.http_port, ORIGIN_NAME).await;
     assert_http_round_trip(direct.http_port, &origin_ip.to_string()).await;
     assert_socks_udp_dns(direct.socks_port, dns_ip, origin_ip).await;
+    let fragment = workload_payload(0, 0, 1300);
+    assert_socks_udp_round_trip(direct.socks_port, udp_echo_ip, 7777, &fragment).await;
+    assert_socks_udp_round_trip_ip(direct.socks_port, IpAddr::V6(udp_echo_ip6), 7777, &fragment)
+        .await;
     drop(direct);
 
     let endpoint_dns = EndpointDns::start(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST).await;
@@ -658,6 +685,11 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
     assert!(
         origin_log.matches("GET / HTTP/1.1").count() >= 3,
         "{origin_log}"
+    );
+    let udp_echo_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(
+        udp_echo_log.contains("nicolaka/netshoot:v0.14@sha256:"),
+        "{udp_echo_log}"
     );
     upstream_task.abort();
     network.stop().unwrap();
@@ -929,7 +961,8 @@ fn start_wireguard_server(
             .environment("LOG_CONFS", "false")
             .mount_read_write(&files.wg_confs, "/config/wg_confs")
             .capability("NET_ADMIN")
-            .sysctl("net.ipv4.conf.all.src_valid_mark", "1"),
+            .sysctl("net.ipv4.conf.all.src_valid_mark", "1")
+            .sysctl("net.ipv6.conf.all.forwarding", "1"),
     )
     .unwrap()
 }
@@ -1120,6 +1153,15 @@ async fn assert_socks_udp_round_trip(
     target_port: u16,
     payload: &[u8],
 ) {
+    assert_socks_udp_round_trip_ip(socks_port, IpAddr::V4(target), target_port, payload).await;
+}
+
+async fn assert_socks_udp_round_trip_ip(
+    socks_port: u16,
+    target: IpAddr,
+    target_port: u16,
+    payload: &[u8],
+) {
     let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))
         .await
         .unwrap();
@@ -1138,9 +1180,19 @@ async fn assert_socks_udp_round_trip(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         u16::from_be_bytes([response[8], response[9]]),
     );
-    let mut packet = vec![0, 0, 0, 1];
-    packet.extend_from_slice(&target.octets());
+    let mut packet = vec![0, 0, 0];
+    match target {
+        IpAddr::V4(address) => {
+            packet.push(1);
+            packet.extend_from_slice(&address.octets());
+        }
+        IpAddr::V6(address) => {
+            packet.push(4);
+            packet.extend_from_slice(&address.octets());
+        }
+    }
     packet.extend_from_slice(&target_port.to_be_bytes());
+    let header_len = packet.len();
     packet.extend_from_slice(payload);
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     socket.send_to(&packet, relay).await.unwrap();
@@ -1150,10 +1202,20 @@ async fn assert_socks_udp_round_trip(
             .await
             .unwrap()
             .unwrap();
-    assert_eq!(&received[..4], &[0, 0, 0, 1]);
-    assert_eq!(&received[4..8], &target.octets());
-    assert_eq!(&received[8..10], &target_port.to_be_bytes());
-    assert_eq!(&received[10..length], payload);
+    assert_eq!(&received[..3], &[0, 0, 0]);
+    match target {
+        IpAddr::V4(address) => {
+            assert_eq!(received[3], 1);
+            assert_eq!(&received[4..8], &address.octets());
+            assert_eq!(&received[8..10], &target_port.to_be_bytes());
+        }
+        IpAddr::V6(address) => {
+            assert_eq!(received[3], 4);
+            assert_eq!(&received[4..20], &address.octets());
+            assert_eq!(&received[20..22], &target_port.to_be_bytes());
+        }
+    }
+    assert_eq!(&received[header_len..length], payload);
 }
 
 fn dns_query(id: u16, name: &str) -> Vec<u8> {
