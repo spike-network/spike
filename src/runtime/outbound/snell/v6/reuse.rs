@@ -89,12 +89,14 @@ fn store_session(key: V6PoolKey, session: &Arc<V6ReuseSession>) {
     list.push(Arc::clone(session));
 }
 
-/// Drop all pooled sessions under a transport scope (policy reload/select).
-pub(crate) fn clear_scope(scope: &str) {
+/// Drop all pooled sessions whose transport scope starts with `prefix`
+/// (policy reload/select). Callers pass an engine-scoped prefix, so this
+/// must match scope prefixes like the other protocol session caches.
+pub(crate) fn clear_scope(prefix: &str) {
     let mut map = pool().lock().unwrap();
     let keys: Vec<V6PoolKey> = map
         .keys()
-        .filter(|key| key.scope == scope)
+        .filter(|key| key.scope.starts_with(prefix))
         .cloned()
         .collect();
     for key in keys {

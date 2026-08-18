@@ -1293,6 +1293,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reuse_clear_scope_matches_prefix() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mode = Mode::Default;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let first_server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode, 1)
+                .await
+                .unwrap()
+        });
+        let builds = std::sync::Arc::new(AtomicUsize::new(0));
+        let payload: Vec<u8> = (0..64).map(|i| (i % 251) as u8).collect();
+
+        let first_builds = std::sync::Arc::clone(&builds);
+        let mut conn1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            "engine-prefix:Proxy:Relay::HopA",
+            "snell-v6.example.test",
+            4400,
+            "alpha.example.test",
+            443,
+            || async move {
+                first_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a))
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn1, &payload).await.unwrap();
+        drop(conn1);
+
+        // Selection/route changes clear with the engine prefix only; the
+        // pooled session under the full scope must be dropped.
+        crate::runtime::outbound::snell::v6::reuse::clear_scope("engine-prefix:");
+        let _ = first_server.await.unwrap();
+
+        let (a2, b2) = tokio::io::duplex(1 << 20);
+        let second_server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b2), PSK.as_bytes(), mode, 1)
+                .await
+                .unwrap()
+        });
+        let second_builds = std::sync::Arc::clone(&builds);
+        let mut conn2 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client,
+            "engine-prefix:Proxy:Relay::HopA",
+            "snell-v6.example.test",
+            4400,
+            "beta.example.test",
+            80,
+            || async move {
+                second_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a2))
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn2, &payload).await.unwrap();
+        drop(conn2);
+
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "prefix clear must drop the pooled session and force a rebuild"
+        );
+        assert_eq!(second_server.await.unwrap(), 1);
+        crate::runtime::outbound::snell::v6::reuse::clear_scope("engine-prefix:");
+    }
+
+    #[tokio::test]
     async fn reuse_stale_session_rebuilds_transport_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
