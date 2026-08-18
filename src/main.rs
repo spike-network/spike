@@ -18,7 +18,7 @@ use spike_core::runtime::{
     DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
     LinuxRouteConfig, LogFormat, LogLevel, OutboundMode, ProxyAuth, RunOptions, RuntimeDirectories,
     RuntimeLimits, TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig, TunIpv4Address,
-    TunIpv6Address, current_effective_uid, doctor, effective_config, load_profile_with_cache,
+    TunIpv6Address, current_effective_uid, doctor, effective_config, load_profile_with_modules,
     run as runtime_run,
 };
 use std::fmt;
@@ -1130,7 +1130,7 @@ fn run() -> Result<ExitCode> {
                 keep_comments,
                 ..Default::default()
             };
-            let profile = load_profile_sync(&file, &opts, &directories.cache_dir)?;
+            let profile = load_profile_sync(&file, &opts, &directories)?;
             println!("{}", serde_json::to_string_pretty(&profile)?);
             Ok(ExitCode::SUCCESS)
         }
@@ -1155,7 +1155,7 @@ fn run() -> Result<ExitCode> {
                 expand_includes: !no_includes,
                 ..Default::default()
             };
-            let profile = match load_profile_sync(&file, &opts, &directories.cache_dir) {
+            let profile = match load_profile_sync(&file, &opts, &directories) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("{}: parse error: {e}", file.display());
@@ -1233,7 +1233,7 @@ fn run() -> Result<ExitCode> {
                     expand_includes: true,
                     ..Default::default()
                 },
-                &directories.cache_dir,
+                &directories,
             ) {
                 Ok(profile) => profile,
                 Err(error) => {
@@ -1270,7 +1270,7 @@ fn run() -> Result<ExitCode> {
                     expand_includes: true,
                     ..Default::default()
                 },
-                &directories.cache_dir,
+                &directories,
             ) {
                 Ok(profile) => profile,
                 Err(error) => {
@@ -1355,7 +1355,7 @@ fn run() -> Result<ExitCode> {
                     expand_includes: true,
                     ..Default::default()
                 },
-                &directories.cache_dir,
+                &directories,
             )?;
             let config = effective_config(
                 &profile,
@@ -2258,13 +2258,15 @@ fn list_profile_groups(
 ) -> Result<ExitCode> {
     directories.validate_for_profile(&file)?;
     let runtime = tokio::runtime::Runtime::new()?;
-    let profile = runtime.block_on(load_profile_with_cache(
+    let installed_dir = directories.state_dir.join("modules");
+    let profile = runtime.block_on(load_profile_with_modules(
         &file,
         &ParseOptions {
             expand_includes: true,
             ..Default::default()
         },
         &directories.cache_dir,
+        Some(installed_dir.as_path()),
     ))?;
     let base_dir = file
         .parent()
@@ -2346,11 +2348,17 @@ fn list_profile_groups(
 fn load_profile_sync(
     file: &std::path::Path,
     options: &ParseOptions,
-    cache_dir: &std::path::Path,
+    directories: &RuntimeDirectories,
 ) -> Result<Profile> {
     let runtime = tokio::runtime::Runtime::new()?;
+    let installed_dir = directories.state_dir.join("modules");
     runtime
-        .block_on(load_profile_with_cache(file, options, cache_dir))
+        .block_on(load_profile_with_modules(
+            file,
+            options,
+            &directories.cache_dir,
+            Some(installed_dir.as_path()),
+        ))
         .with_context(|| format!("load {}", file.display()))
 }
 

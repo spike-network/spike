@@ -35,7 +35,7 @@ pub use group_schema::{
     parse_group_body, validate_groups,
 };
 pub use managed::ManagedConfig;
-pub(crate) use module::apply_profile_modules;
+pub(crate) use module::{apply_profile_modules_with_installs, profile_module_names};
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str};
 pub(crate) use parse::{
     RemoteIncludeDocument, parse_file_with_remote_includes, resolve_remote_include_url,

@@ -19,6 +19,7 @@ mod inbound;
 mod limits;
 mod listen;
 pub(crate) mod live_listeners;
+pub(crate) mod modules;
 mod network;
 mod network_change;
 mod outbound;
@@ -143,5 +144,7 @@ pub use listen::ListenPlan;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use provider::policy_path::PolicyPathLoadOptions;
 pub use provider::remote_cache::redact_remote_url;
-pub use provider::remote_include::{load_profile, load_profile_with_cache};
+pub use provider::remote_include::{
+    load_profile, load_profile_with_cache, load_profile_with_modules,
+};
 pub use router::OutboundMode;

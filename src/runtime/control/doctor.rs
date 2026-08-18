@@ -8,7 +8,7 @@ use crate::runtime::directories::{RuntimeDirectories, probe_writable_directory};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::listen::ListenPlan;
-use crate::runtime::provider::remote_include::load_profile_with_cache;
+
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
@@ -435,13 +435,15 @@ async fn load_and_check_profile(
         return None;
     }
 
-    let profile = match load_profile_with_cache(
+    let installed_dir = options.directories.state_dir.join("modules");
+    let profile = match crate::runtime::provider::remote_include::load_profile_with_modules(
         path,
         &ParseOptions {
             expand_includes: true,
             ..Default::default()
         },
         &options.directories.cache_dir,
+        Some(installed_dir.as_path()),
     )
     .await
     {

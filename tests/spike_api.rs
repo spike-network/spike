@@ -56,7 +56,8 @@ impl RunningSpike {
                          $httpAPI('GET', '/v1/rules', {}, function(rules) {\n\
                            result.ruleCount = rules.rule_count;\n\
                            $httpAPI('GET', '/v1/modules', {}, function(modules) {\n\
-                             result.modulesUnsupported = modules.unsupported;\n\
+                             result.modulesOk = modules.ok;\n\
+                             result.moduleCount = (modules.available || []).length;\n\
                              $httpAPI('POST', '/v1/features/system_proxy', {enabled:true}, function(rejected) {\n\
                                result.rejected = rejected.error;\n\
                                $done(result);\n\
@@ -88,6 +89,7 @@ impl RunningSpike {
             &profile,
             format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+                 skip-proxy = 127.0.0.1, localhost\n\
                  [Proxy]\nA = http, 127.0.0.1, 8001\nB = http, 127.0.0.1, 8002\n\
                  [Proxy Group]\nSelect = select, A, B, DIRECT\n\
                  [Script]\napi = type=generic,script-path={}\nbad = type=generic,script-path={}\n\
@@ -110,6 +112,12 @@ impl RunningSpike {
                 &mixed_port.to_string(),
                 "--api-port",
                 &api_port.to_string(),
+                "--state-dir",
+                dir.join("state").to_str().unwrap(),
+                "--cache-dir",
+                dir.join("cache").to_str().unwrap(),
+                "--runtime-dir",
+                dir.join("runtime").to_str().unwrap(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -154,11 +162,32 @@ fn post_json(client: &Client, url: String, body: Value) -> reqwest::blocking::Re
         .body(body.to_string())
 }
 
+fn serve_loopback_text(body: &str, name: &str) -> String {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = body.to_string();
+    std::thread::spawn(move || {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        for _ in 0..8 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        }
+    });
+    format!("http://127.0.0.1:{}/{name}", addr.port())
+}
+
 #[test]
 fn http_api_separates_spike_native_and_surge_compat_routes() {
     let runtime = RunningSpike::start();
     let client = Client::builder()
-        .timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
 
@@ -318,14 +347,108 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     );
     assert!(test_results["results"]["Select"].is_object());
 
-    let modules = client
-        .get(format!("{}/v1/modules", runtime.base_url))
+    let modules = response_json(
+        client
+            .get(format!("{}/v1/modules", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(modules["ok"], true);
+    assert!(modules["available"].as_array().unwrap().is_empty());
+    assert!(modules["enabled"].as_array().unwrap().is_empty());
+
+    let module_url = serve_loopback_text(
+        "#!name=Ads\n[Rule]\nDOMAIN,ads.example.test,REJECT\n",
+        "ads.sgmodule",
+    );
+    let installed = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/modules", runtime.base_url),
+            serde_json::json!({
+                "name": "Ads",
+                "url": module_url
+            }),
+        )
         .header("X-Key", CONTROL_PASSWORD)
         .send()
-        .unwrap();
-    assert_eq!(modules.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
-    let modules = response_json(modules);
-    assert_eq!(modules["unsupported"], true);
+        .unwrap(),
+    );
+    assert_eq!(installed["ok"], true, "{installed}");
+    assert_eq!(installed["enabled"][0], "Ads");
+    assert_eq!(installed["modules"][0]["source"], "installed");
+    assert!(
+        !installed["modules"][0]["url"]
+            .as_str()
+            .unwrap()
+            .contains("?")
+    );
+
+    let rules = response_json(
+        client
+            .get(format!("{}/v1/rules", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert!(
+        rules["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| rule["rule"] == "DOMAIN,ads.example.test,REJECT"),
+        "{rules}"
+    );
+
+    let disabled = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/modules", runtime.base_url),
+            serde_json::json!({ "Ads": false }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert!(
+        disabled["enabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|name| name != "Ads"),
+        "{disabled}"
+    );
+    let rules = response_json(
+        client
+            .get(format!("{}/v1/rules", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert!(
+        rules["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["rule"] != "DOMAIN,ads.example.test,REJECT"),
+        "{rules}"
+    );
+
+    let removed = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/modules", runtime.base_url),
+            serde_json::json!({ "uninstall": "Ads" }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert!(
+        removed["available"].as_array().unwrap().is_empty(),
+        "{removed}"
+    );
 
     let log_level = response_json(
         post_json(
@@ -374,7 +497,8 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     assert_eq!(result["detail"], "A");
     assert_eq!(result["activeRequests"], 0);
     assert_eq!(result["ruleCount"], 1);
-    assert_eq!(result["modulesUnsupported"], true);
+    assert_eq!(result["modulesOk"], true);
+    assert_eq!(result["moduleCount"], 0);
     assert!(
         result["rejected"]
             .as_str()

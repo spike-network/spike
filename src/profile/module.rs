@@ -3,9 +3,9 @@
 //! Surge stores the enabled module list outside of the profile.  Spike's
 //! headless runtime uses a small, explicit `[Module]` section in the base
 //! profile as the reproducible enable list.  Each entry is `Name = file.sgmodule`
-//! with optional comma-separated `key=value` argument overrides.  Only local
-//! module files are applied here; installed/remote module management remains a
-//! separate control-plane concern.
+//! with optional comma-separated `key=value` argument overrides.  Remote URLs
+//! and catalog-enabled installs resolve from the XDG module directory, never
+//! from the Profile directory.
 
 use crate::profile::ast::{Entry, Meta, Profile, Section};
 use crate::profile::parse::{ParseError, ParseOptions, parse_str};
@@ -26,10 +26,11 @@ const MAX_MODULE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// platform-only directives.  Metadata is preserved on the parsed module and
 /// argument defaults are used only for text substitution before the module is
 /// merged.
-pub(crate) fn apply_profile_modules(
+pub(crate) fn apply_profile_modules_with_installs(
     mut profile: Profile,
     profile_path: &Path,
     options: &ParseOptions,
+    installed_dir: Option<&Path>,
 ) -> Result<Profile, ParseError> {
     let references = module_references(&profile)?;
     if references.is_empty() {
@@ -56,7 +57,8 @@ pub(crate) fn apply_profile_modules(
         .retain(|section| !section.name.eq_ignore_ascii_case(MODULE_SECTION));
 
     for reference in references {
-        let module_path = resolve_module_path(&base_dir, &base_canonical, &reference)?;
+        let module_path =
+            resolve_module_path(&base_dir, &base_canonical, installed_dir, &reference)?;
         let text = fs::read_to_string(&module_path).map_err(|error| ParseError::At {
             file: reference.file_display(),
             line: reference.line,
@@ -198,14 +200,18 @@ fn module_references(profile: &Profile) -> Result<Vec<ModuleReference>, ParseErr
 fn resolve_module_path(
     base_dir: &Path,
     base_canonical: &Path,
+    installed_dir: Option<&Path>,
     reference: &ModuleReference,
 ) -> Result<PathBuf, ParseError> {
     if looks_like_url(&reference.path) {
+        if let Some(installed) = installed_module_path(installed_dir, &reference.name) {
+            return Ok(installed);
+        }
         return Err(ParseError::At {
             file: reference.file_display(),
             line: reference.line,
             message: format!(
-                "module `{}` uses remote URL {}; installed/remote module management is not supported by this loader",
+                "module `{}` uses remote URL {}; install it through the control API first",
                 reference.name,
                 redact_url(&reference.path)
             ),
@@ -228,6 +234,12 @@ fn resolve_module_path(
         base_dir.join(path)
     };
     let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+    if resolved.is_file() && canonical.starts_with(base_canonical) {
+        return Ok(resolved);
+    }
+    if let Some(installed) = installed_module_path(installed_dir, &reference.name) {
+        return Ok(installed);
+    }
     if !canonical.starts_with(base_canonical) {
         return Err(ParseError::At {
             file: reference.file_display(),
@@ -236,6 +248,19 @@ fn resolve_module_path(
         });
     }
     Ok(resolved)
+}
+
+pub(crate) fn profile_module_names(profile: &Profile) -> Result<Vec<String>, ParseError> {
+    Ok(module_references(profile)?
+        .into_iter()
+        .map(|reference| reference.name)
+        .collect())
+}
+
+fn installed_module_path(installed_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
+    let dir = installed_dir?;
+    let candidate = dir.join(format!("{name}.sgmodule"));
+    candidate.is_file().then_some(candidate)
 }
 
 fn module_parse_error(path: &Path, error: ParseError) -> ParseError {
@@ -761,8 +786,13 @@ mod tests {
         .unwrap();
 
         let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
-        let applied =
-            apply_profile_modules(parsed, &profile_path, &ParseOptions::default()).unwrap();
+        let applied = apply_profile_modules_with_installs(
+            parsed,
+            &profile_path,
+            &ParseOptions::default(),
+            None,
+        )
+        .unwrap();
 
         assert!(applied.first_section("Module").is_none());
         assert_eq!(
@@ -799,9 +829,14 @@ mod tests {
         )
         .unwrap();
         let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
-        let error = apply_profile_modules(parsed, &profile_path, &ParseOptions::default())
-            .unwrap_err()
-            .to_string();
+        let error = apply_profile_modules_with_installs(
+            parsed,
+            &profile_path,
+            &ParseOptions::default(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("modules cannot adjust [Proxy]"),
             "unexpected error: {error}"
@@ -813,9 +848,14 @@ mod tests {
         )
         .unwrap();
         let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
-        let error = apply_profile_modules(parsed, &profile_path, &ParseOptions::default())
-            .unwrap_err()
-            .to_string();
+        let error = apply_profile_modules_with_installs(
+            parsed,
+            &profile_path,
+            &ParseOptions::default(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("module rule policy `Proxy` is not allowed"),
             "unexpected error: {error}"
@@ -832,9 +872,14 @@ mod tests {
         )
         .unwrap();
         let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
-        let error = apply_profile_modules(parsed, &profile_path, &ParseOptions::default())
-            .unwrap_err()
-            .to_string();
+        let error = apply_profile_modules_with_installs(
+            parsed,
+            &profile_path,
+            &ParseOptions::default(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("remote URL"), "unexpected error: {error}");
 
         fs::write(
@@ -843,12 +888,48 @@ mod tests {
         )
         .unwrap();
         let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
-        let error = apply_profile_modules(parsed, &profile_path, &ParseOptions::default())
-            .unwrap_err()
-            .to_string();
+        let error = apply_profile_modules_with_installs(
+            parsed,
+            &profile_path,
+            &ParseOptions::default(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("escapes profile directory"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn installed_remote_module_overlays_from_state_dir() {
+        let dir = temp_dir("installed");
+        let installed = dir.join("state");
+        fs::create_dir_all(&installed).unwrap();
+        let profile_path = dir.join("profile.conf");
+        fs::write(
+            &profile_path,
+            "[Module]\nRemote = https://modules.example.test/a.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        fs::write(
+            installed.join("Remote.sgmodule"),
+            "[Rule]\nDOMAIN,ads.example.test,REJECT\n",
+        )
+        .unwrap();
+
+        let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
+        let applied = apply_profile_modules_with_installs(
+            parsed,
+            &profile_path,
+            &ParseOptions::default(),
+            Some(installed.as_path()),
+        )
+        .unwrap();
+        assert_eq!(
+            list_values(&applied, "Rule"),
+            vec!["DOMAIN,ads.example.test,REJECT", "FINAL,DIRECT"]
         );
     }
 }

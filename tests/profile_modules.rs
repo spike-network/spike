@@ -1,7 +1,7 @@
 //! Profile-local `.sgmodule` overlay tests.
 
 use spike_core::profile::{Entry, ParseOptions};
-use spike_core::runtime::load_profile_with_cache;
+use spike_core::runtime::load_profile_with_modules;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -61,10 +61,11 @@ fn runtime_loader_applies_local_modules_before_validation() {
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let profile = runtime
-        .block_on(load_profile_with_cache(
+        .block_on(load_profile_with_modules(
             &profile_path,
             &ParseOptions::default(),
             &cache,
+            None,
         ))
         .unwrap();
 
@@ -88,4 +89,40 @@ fn runtime_loader_applies_local_modules_before_validation() {
         Entry::List { value, .. } => value.contains("blocked.example.test"),
         _ => false,
     }));
+}
+
+#[test]
+fn runtime_loader_applies_enabled_installed_modules() {
+    let dir = temp_dir("installed-runtime");
+    let cache = dir.join("cache");
+    let state = dir.join("state");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(state.join("modules")).unwrap();
+    fs::write(
+        state.join("modules/Ads.sgmodule"),
+        "[Rule]\nDOMAIN,ads.example.test,REJECT\n",
+    )
+    .unwrap();
+    fs::write(
+        state.join("modules/index.json"),
+        r#"{"modules":[{"name":"Ads","url":"https://modules.example.test/ads.sgmodule","file":"Ads.sgmodule","enabled":true}]}"#,
+    )
+    .unwrap();
+    let profile_path = dir.join("profile.conf");
+    let installed = state.join("modules");
+    fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let profile = runtime
+        .block_on(load_profile_with_modules(
+            &profile_path,
+            &ParseOptions::default(),
+            &cache,
+            Some(installed.as_path()),
+        ))
+        .unwrap();
+    assert_eq!(
+        rule_values(&profile),
+        vec!["DOMAIN,ads.example.test,REJECT", "FINAL,DIRECT"]
+    );
 }

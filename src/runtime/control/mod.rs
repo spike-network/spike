@@ -979,9 +979,8 @@ impl ControlPlane {
                 .unwrap_or_else(|_| control_error_value("failed to encode DNS flush response"))),
             ("GET", "/dns") => Ok(self.surge_dns_cache().await),
             ("POST", "/test/dns_delay") => Ok(self.surge_dns_delay().await),
-            ("GET", "/modules") | ("POST", "/modules") => Ok(surge_unsupported_value(
-                "module installation and toggles are handled by the module runtime backlog and are not mapped in this API lane",
-            )),
+            ("GET", "/modules") => Ok(self.surge_modules()),
+            ("POST", "/modules") => self.surge_modules_update(&body).await,
             ("GET", "/scripting") => {
                 let snap = self.current();
                 let scripts: Vec<_> = snap
@@ -2366,6 +2365,193 @@ impl ControlPlane {
             Err(error) => Ok(control_error_value(format!("{error:#}"))),
         }
     }
+
+    pub(crate) fn surge_modules(&self) -> Value {
+        match self.list_modules() {
+            Ok(value) => value,
+            Err(error) => control_error_value(format!("{error:#}")),
+        }
+    }
+
+    pub(crate) async fn surge_modules_update(&self, body: &Value) -> Result<Value> {
+        match self.update_modules(body).await {
+            Ok(value) => Ok(value),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    fn module_catalog(&self) -> Result<crate::runtime::modules::ModuleCatalog> {
+        crate::runtime::modules::ModuleCatalog::open(&self.directories.state_dir)
+    }
+
+    fn listed_profile_modules(&self) -> Result<Vec<String>> {
+        let path = self.active_profile_path();
+        let profile = crate::profile::parse_file(
+            &path,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .with_context(|| format!("parse {}", path.display()))?;
+        crate::profile::profile_module_names(&profile).map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    fn list_modules(&self) -> Result<Value> {
+        let catalog = self.module_catalog()?;
+        let installed = catalog.list()?;
+        let profile_names = self.listed_profile_modules().unwrap_or_default();
+        let mut available = profile_names.clone();
+        for module in &installed {
+            if !available.iter().any(|name| name == &module.name) {
+                available.push(module.name.clone());
+            }
+        }
+        available.sort();
+        let mut enabled = profile_names;
+        for module in &installed {
+            if module.enabled && !enabled.iter().any(|name| name == &module.name) {
+                enabled.push(module.name.clone());
+            }
+        }
+        enabled.sort();
+        let modules = installed
+            .into_iter()
+            .map(|module| {
+                serde_json::json!({
+                    "name": module.name,
+                    "url": module.url,
+                    "enabled": module.enabled,
+                    "source": "installed",
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::json!({
+            "ok": true,
+            "enabled": enabled,
+            "available": available,
+            "modules": modules,
+        }))
+    }
+
+    async fn update_modules(&self, body: &Value) -> Result<Value> {
+        let catalog = self.module_catalog()?;
+        if let Some(name) = body.get("uninstall").and_then(Value::as_str) {
+            catalog.uninstall(name)?;
+            if let Err(error) = self.reload().await {
+                return Ok(control_error_value(format!("{error:#}")));
+            }
+            return self.list_modules();
+        }
+        if let Some(names) = body.get("uninstall").and_then(Value::as_array) {
+            for name in names {
+                let Some(name) = name.as_str() else {
+                    return Ok(control_error_value("uninstall names must be strings"));
+                };
+                catalog.uninstall(name)?;
+            }
+            if let Err(error) = self.reload().await {
+                return Ok(control_error_value(format!("{error:#}")));
+            }
+            return self.list_modules();
+        }
+        if let Some(url) = body.get("url").and_then(Value::as_str) {
+            let Some(name) = body.get("name").and_then(Value::as_str) else {
+                return Ok(control_error_value("name is required to install a module"));
+            };
+            let text = self.fetch_module_text(url).await?;
+            catalog.install(name, url, text.as_bytes())?;
+            let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            catalog.set_enabled(name, enabled)?;
+            if let Err(error) = self.reload().await {
+                let _ = catalog.set_enabled(name, false);
+                return Ok(control_error_value(format!("{error:#}")));
+            }
+            return self.list_modules();
+        }
+        let mut toggles = Vec::new();
+        if let Some(object) = body.as_object() {
+            for (name, value) in object {
+                if matches!(
+                    name.as_str(),
+                    "url" | "name" | "enabled" | "uninstall" | "ok"
+                ) {
+                    continue;
+                }
+                let Some(enabled) = value.as_bool() else {
+                    return Ok(control_error_value(format!(
+                        "module `{name}` toggle must be a boolean"
+                    )));
+                };
+                toggles.push((name.clone(), enabled));
+            }
+        }
+        if toggles.is_empty() {
+            return Ok(control_error_value(
+                "module update requires url+name, uninstall, or name toggles",
+            ));
+        }
+        let mut previous = Vec::new();
+        for (name, enabled) in &toggles {
+            let before = catalog
+                .list()?
+                .into_iter()
+                .find(|module| module.name == *name)
+                .map(|module| module.enabled);
+            catalog.set_enabled(name, *enabled)?;
+            previous.push((name.clone(), before));
+        }
+        if let Err(error) = self.reload().await {
+            for (name, before) in previous {
+                if let Some(enabled) = before {
+                    let _ = catalog.set_enabled(&name, enabled);
+                }
+            }
+            return Ok(control_error_value(format!("{error:#}")));
+        }
+        self.list_modules()
+    }
+
+    async fn fetch_module_text(&self, url: &str) -> Result<String> {
+        // Loopback installs are a control-plane action and must not depend on
+        // the current group selection. Public HTTPS still follows runtime policy.
+        let fetch_policy = if url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]")
+        {
+            crate::runtime::provider::remote_cache::RemoteFetchPolicy::default()
+        } else {
+            let snap = self.current();
+            crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+                Arc::clone(&snap.router),
+                Arc::clone(&snap.engine),
+                Arc::clone(&snap.geoip),
+            )
+        };
+        let (text, _) = crate::runtime::provider::remote_cache::load_text_with_policy(
+            url,
+            Path::new("."),
+            "modules",
+            "module",
+            Duration::ZERO,
+            &crate::runtime::provider::remote_cache::RemoteCacheOptions {
+                cache_writes: false,
+                force_refresh: true,
+                allow_stale_on_error: false,
+                max_bytes: 1024 * 1024,
+                ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
+            },
+            &fetch_policy,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "fetch module {}",
+                crate::runtime::provider::remote_cache::redact_remote_url(url)
+            )
+        })?;
+        Ok(text)
+    }
 }
 
 fn control_wireguard_status(
@@ -3249,6 +3435,7 @@ async fn load_snapshot_at_revision(
             )
         },
     );
+    let installed_dir = directories.state_dir.join("modules");
     let profile = crate::runtime::provider::remote_include::load_profile_with_cache_mode(
         profile_path,
         &ParseOptions {
@@ -3259,6 +3446,7 @@ async fn load_snapshot_at_revision(
         options.remote_cache_only,
         options.remote_cache_writes,
         &fetch_policy,
+        Some(installed_dir.as_path()),
     )
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;
@@ -3844,6 +4032,10 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/scripts", get(control_scripts))
         .route("/scripts/evaluate", post(control_script_evaluate))
         .route("/scripts/cron/evaluate", post(control_script_cron_evaluate))
+        .route(
+            "/modules",
+            get(control_modules).post(control_modules_update),
+        )
 }
 
 fn surge_compat_routes() -> AxumRouter<ControlApiState> {
@@ -3914,7 +4106,7 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             .route(&format!("{prefix}/test/dns_delay"), post(control_dns_delay))
             .route(
                 &format!("{prefix}/modules"),
-                get(surge_unsupported).post(surge_unsupported),
+                get(control_modules).post(control_modules_update),
             )
             .route(&format!("{prefix}/scripting"), get(control_scripts))
             .route(
@@ -4917,6 +5109,32 @@ async fn control_dns_delay(State(state): State<ControlApiState>) -> Response {
         control_json(StatusCode::BAD_REQUEST, value)
     } else {
         control_json(StatusCode::OK, value)
+    }
+}
+
+async fn control_modules(State(state): State<ControlApiState>) -> Response {
+    let value = state.plane.surge_modules();
+    if value.get("error").and_then(Value::as_str).is_some() {
+        control_json(StatusCode::BAD_REQUEST, value)
+    } else {
+        control_json(StatusCode::OK, value)
+    }
+}
+
+async fn control_modules_update(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid module update JSON"),
+    };
+    match state.plane.surge_modules_update(&request).await {
+        Ok(value) => {
+            if value.get("error").and_then(Value::as_str).is_some() {
+                control_json(StatusCode::BAD_REQUEST, value)
+            } else {
+                control_json(StatusCode::OK, value)
+            }
+        }
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
 }
 

@@ -1,8 +1,8 @@
 //! Async loading for remote `#!include` documents.
 
 use crate::profile::{
-    Entry, ParseOptions, Profile, RemoteIncludeDocument, apply_profile_modules, parse_file,
-    parse_file_with_remote_includes, parse_str, resolve_remote_include_url,
+    Entry, ParseOptions, Profile, RemoteIncludeDocument, apply_profile_modules_with_installs,
+    parse_file, parse_file_with_remote_includes, parse_str, resolve_remote_include_url,
 };
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Context, Result, bail};
@@ -53,8 +53,27 @@ pub async fn load_profile_with_cache(
     options: &ParseOptions,
     cache_root: &Path,
 ) -> Result<Profile> {
+    load_profile_with_modules(path, options, cache_root, None).await
+}
+
+/// Parse a Profile and apply any modules installed under `installed_dir`.
+pub async fn load_profile_with_modules(
+    path: &Path,
+    options: &ParseOptions,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+) -> Result<Profile> {
     let fetch_policy = remote_cache::RemoteFetchPolicy::default();
-    load_profile_with_cache_mode(path, options, cache_root, false, true, &fetch_policy).await
+    load_profile_with_cache_mode(
+        path,
+        options,
+        cache_root,
+        false,
+        true,
+        &fetch_policy,
+        installed_dir,
+    )
+    .await
 }
 
 /// Parse a Profile with explicit remote read and cache-mutation policy.
@@ -65,6 +84,7 @@ pub(crate) async fn load_profile_with_cache_mode(
     cache_only: bool,
     cache_writes: bool,
     fetch_policy: &remote_cache::RemoteFetchPolicy,
+    installed_dir: Option<&Path>,
 ) -> Result<Profile> {
     let discovered =
         parse_file(path, options).with_context(|| format!("parse {}", path.display()))?;
@@ -87,8 +107,7 @@ pub(crate) async fn load_profile_with_cache_mode(
         });
     }
     if pending.is_empty() {
-        return apply_profile_modules(discovered, path, options)
-            .with_context(|| format!("apply modules for {}", path.display()));
+        return apply_loaded_modules(discovered, path, options, installed_dir);
     }
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -228,7 +247,21 @@ pub(crate) async fn load_profile_with_cache_mode(
         .collect();
     let expanded = parse_file_with_remote_includes(path, options, documents)
         .with_context(|| format!("parse expanded profile {}", path.display()))?;
-    apply_profile_modules(expanded, path, options)
+    apply_loaded_modules(expanded, path, options, installed_dir)
+}
+
+fn apply_loaded_modules(
+    mut profile: Profile,
+    path: &Path,
+    options: &ParseOptions,
+    installed_dir: Option<&Path>,
+) -> Result<Profile> {
+    if let Some(dir) = installed_dir {
+        crate::runtime::modules::ModuleCatalog::at(dir)
+            .merge_enabled_into_profile(&mut profile)
+            .with_context(|| format!("apply installed modules for {}", path.display()))?;
+    }
+    apply_profile_modules_with_installs(profile, path, options, installed_dir)
         .with_context(|| format!("apply modules for {}", path.display()))
 }
 
@@ -379,6 +412,7 @@ mod tests {
                 false,
                 false,
                 &remote_cache::RemoteFetchPolicy::default(),
+                None,
             ),
         )
         .await
@@ -429,6 +463,7 @@ mod tests {
             true,
             false,
             &remote_cache::RemoteFetchPolicy::default(),
+            None,
         )
         .await
         .unwrap_err();
