@@ -33,6 +33,11 @@ struct TrafficRateWindow {
 pub(crate) const TRAFFIC_RATE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_RATE_WINDOW_MS: u128 = 200;
 
+/// Alternate anyhow form so logs and connection records keep the cause chain.
+pub(crate) fn format_error_chain(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LatencyHistogramSnapshot {
     pub buckets: [u64; LATENCY_BUCKETS_MS.len()],
@@ -991,6 +996,24 @@ mod auth_tests {
         // :s3cret → base64
         let encoded = "OnMzY3JldA==";
         assert!(api_authorized_value(&format!("Basic {encoded}"), "s3cret"));
+    }
+
+    #[test]
+    fn format_error_chain_keeps_causes() {
+        let error = anyhow::anyhow!("snell v6 server error 101: Remote EOF")
+            .context("snell v6 reuse dial 203.0.113.10:443")
+            .context("selection group `Proxy` selected member `Neo`");
+        assert_eq!(
+            error.to_string(),
+            "selection group `Proxy` selected member `Neo`"
+        );
+        let chain = format_error_chain(&error);
+        assert!(
+            chain.contains("selection group `Proxy` selected member `Neo`"),
+            "{chain}"
+        );
+        assert!(chain.contains("snell v6 reuse dial"), "{chain}");
+        assert!(chain.contains("Remote EOF"), "{chain}");
     }
 
     #[tokio::test]

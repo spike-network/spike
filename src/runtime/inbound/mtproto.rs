@@ -16,7 +16,7 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::{self, ConnectionActivity};
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::router::{RequestMeta, Router};
-use crate::runtime::stats::ConnectionLog;
+use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use aes::Aes256;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -1390,7 +1390,7 @@ pub async fn handle_connection(
         .finish(
             cid,
             result.is_ok(),
-            result.as_ref().err().map(|e| e.to_string()),
+            result.as_ref().err().map(format_error_chain),
         )
         .await;
     if rejected {

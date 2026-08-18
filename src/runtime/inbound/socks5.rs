@@ -8,7 +8,7 @@ use crate::runtime::inbound::{
     record_data_plane_fallback_chain, record_data_plane_request,
 };
 use crate::runtime::reject::{RejectDecision, RejectPolicy};
-use crate::runtime::stats::ConnectionLog;
+use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use anyhow::{Result, bail};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -105,7 +105,7 @@ where
                     .finish(
                         cid,
                         result.is_ok(),
-                        result.as_ref().err().map(|error| error.to_string()),
+                        result.as_ref().err().map(format_error_chain),
                     )
                     .await;
                 if !killed {
@@ -164,7 +164,7 @@ where
                     .finish(
                         cid,
                         result.is_ok(),
-                        result.as_ref().err().map(|error| error.to_string()),
+                        result.as_ref().err().map(format_error_chain),
                     )
                     .await;
                 if !killed {
@@ -200,7 +200,7 @@ where
                         .finish(
                             cid,
                             result.is_ok(),
-                            result.as_ref().err().map(|error| error.to_string()),
+                            result.as_ref().err().map(format_error_chain),
                         )
                         .await;
                     if !killed {
@@ -209,18 +209,23 @@ where
                 }
                 Err(error) if connection.kill_requested() => {
                     record_data_plane_fallback_chain(&policy_name);
-                    conn_log.finish(cid, false, Some(error.to_string())).await;
+                    conn_log
+                        .finish(cid, false, Some(format_error_chain(&error)))
+                        .await;
                 }
                 Err(error) => {
                     record_data_plane_fallback_chain(&policy_name);
                     if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
                         finish_socks_reject(&mut client, &ctx, &host, policy).await?;
-                        conn_log.finish(cid, false, Some(error.to_string())).await;
+                        conn_log
+                            .finish(cid, false, Some(format_error_chain(&error)))
+                            .await;
                         return Ok(());
                     }
-                    warn!(error = %error, %policy_name, id = cid, "SOCKS5 dial failed");
+                    let detail = format_error_chain(&error);
+                    warn!(error = %detail, %policy_name, id = cid, "SOCKS5 dial failed");
                     socks_reply(&mut client, 0x05).await?;
-                    conn_log.finish(cid, false, Some(error.to_string())).await;
+                    conn_log.finish(cid, false, Some(detail)).await;
                 }
             }
         }

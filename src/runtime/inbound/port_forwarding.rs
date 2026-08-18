@@ -14,7 +14,7 @@ use crate::runtime::inbound::{
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::process::ProcessMetadata;
 use crate::runtime::router::Router;
-use crate::runtime::stats::ConnectionLog;
+use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use anyhow::Result;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -156,7 +156,7 @@ pub(crate) async fn handle_connection(
         .finish(
             id,
             result.is_ok(),
-            result.as_ref().err().map(ToString::to_string),
+            result.as_ref().err().map(format_error_chain),
         )
         .await;
     if !killed {

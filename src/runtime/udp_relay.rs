@@ -21,7 +21,7 @@ use crate::runtime::outbound::tuic::{TuicConfig, TuicUdpConn};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::policy::LeafPolicy;
 use crate::runtime::router::classify_udp_protocol;
-use crate::runtime::stats::ConnectionLog;
+use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use std::borrow::Cow;
@@ -1639,7 +1639,7 @@ pub(crate) async fn open_udp_session(
             let result = connection.run(operation).await;
             let outcome = UdpSessionOutcome {
                 ok: result.is_ok(),
-                error: result.err().map(|error| error.to_string()),
+                error: result.err().as_ref().map(format_error_chain),
             };
             *task_outcome
                 .lock()

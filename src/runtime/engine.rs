@@ -14,7 +14,7 @@ use crate::runtime::control::{
 };
 use crate::runtime::inbound;
 use crate::runtime::listen::{ListenerOverrides, ListenerSecurityConfig};
-use crate::runtime::stats::ConnectionLog;
+use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use crate::runtime::{
     ControlSocketConfig, GatewayConfig, LinuxRouteConfig, LogLevel, ProxyAuth, RuntimeDirectories,
     RuntimeLimits, TproxyConfig, TproxyMode, TunDevice, TunDeviceConfig,
@@ -1541,7 +1541,7 @@ where
         .finish(
             connection_id,
             result.is_ok(),
-            result.as_ref().err().map(|error| error.to_string()),
+            result.as_ref().err().map(format_error_chain),
         )
         .await;
     if rejected {
@@ -1618,7 +1618,7 @@ where
         .finish(
             connection_id,
             result.is_ok(),
-            result.as_ref().err().map(|error| error.to_string()),
+            result.as_ref().err().map(format_error_chain),
         )
         .await;
     if !killed {

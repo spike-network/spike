@@ -11,7 +11,7 @@ use crate::runtime::inbound::{
 };
 use crate::runtime::reject::{RejectDecision, RejectPolicy};
 use crate::runtime::script::ScriptKind;
-use crate::runtime::stats::ConnectionLog;
+use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 #[cfg(test)]
@@ -284,7 +284,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     .finish(
                         cid,
                         result.is_ok(),
-                        result.as_ref().err().map(|error| error.to_string()),
+                        result.as_ref().err().map(format_error_chain),
                     )
                     .await;
                 if !killed {
@@ -322,7 +322,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                         .finish(
                             cid,
                             result.is_ok(),
-                            result.as_ref().err().map(|error| error.to_string()),
+                            result.as_ref().err().map(format_error_chain),
                         )
                         .await;
                     if !killed {
@@ -331,16 +331,21 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 }
                 Err(error) if connection.kill_requested() => {
                     record_data_plane_fallback_chain(&policy_name);
-                    conn_log.finish(cid, false, Some(error.to_string())).await;
+                    conn_log
+                        .finish(cid, false, Some(format_error_chain(&error)))
+                        .await;
                 }
                 Err(error) => {
                     record_data_plane_fallback_chain(&policy_name);
                     if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
                         finish_connect_reject(&mut client, &ctx, &host, policy).await;
-                        conn_log.finish(cid, false, Some(error.to_string())).await;
+                        conn_log
+                            .finish(cid, false, Some(format_error_chain(&error)))
+                            .await;
                         return Ok(());
                     }
-                    warn!(error = %error, %policy_name, id = cid, "CONNECT dial failed");
+                    let detail = format_error_chain(&error);
+                    warn!(error = %detail, %policy_name, id = cid, "CONNECT dial failed");
                     write_error_response(
                         &mut client,
                         502,
@@ -348,10 +353,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                         ctx.general.show_error_page,
                         &host,
                         &policy_name,
-                        &error.to_string(),
+                        &detail,
                     )
                     .await?;
-                    conn_log.finish(cid, false, Some(error.to_string())).await;
+                    conn_log.finish(cid, false, Some(detail)).await;
                 }
             }
             return Ok(());
@@ -489,7 +494,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             .finish(
                                 cid,
                                 result.is_ok(),
-                                result.as_ref().err().map(|error| error.to_string()),
+                                result.as_ref().err().map(format_error_chain),
                             )
                             .await;
                         if !killed {
@@ -505,7 +510,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     Err(error) => {
                         let _ = remote.shutdown().await;
                         let killed = connection.kill_requested();
-                        conn_log.finish(cid, false, Some(error.to_string())).await;
+                        conn_log
+                            .finish(cid, false, Some(format_error_chain(&error)))
+                            .await;
                         if killed {
                             return Ok(());
                         }
@@ -515,17 +522,22 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             }
             Err(error) if connection.kill_requested() => {
                 record_data_plane_fallback_chain(&policy_name);
-                conn_log.finish(cid, false, Some(error.to_string())).await;
+                conn_log
+                    .finish(cid, false, Some(format_error_chain(&error)))
+                    .await;
                 return Ok(());
             }
             Err(error) => {
                 record_data_plane_fallback_chain(&policy_name);
                 if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
                     finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?;
-                    conn_log.finish(cid, false, Some(error.to_string())).await;
+                    conn_log
+                        .finish(cid, false, Some(format_error_chain(&error)))
+                        .await;
                     return Ok(());
                 }
-                warn!(error = %error, %policy_name, id = cid, "HTTP dial failed");
+                let detail = format_error_chain(&error);
+                warn!(error = %detail, %policy_name, id = cid, "HTTP dial failed");
                 write_error_response(
                     &mut client,
                     502,
@@ -533,10 +545,10 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     ctx.general.show_error_page,
                     &host,
                     &policy_name,
-                    &error.to_string(),
+                    &detail,
                 )
                 .await?;
-                conn_log.finish(cid, false, Some(error.to_string())).await;
+                conn_log.finish(cid, false, Some(detail)).await;
                 return Ok(());
             }
         };
