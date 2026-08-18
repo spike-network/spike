@@ -21,11 +21,16 @@ struct CipherCase {
     port: u16,
 }
 
-const CIPHERS: [CipherCase; 6] = [
+const CIPHERS: [CipherCase; 7] = [
     CipherCase {
         method: "aes-128-gcm",
         password: "interop-password",
         port: 8388,
+    },
+    CipherCase {
+        method: "aes-192-gcm",
+        password: "interop-password",
+        port: 8408,
     },
     CipherCase {
         method: "aes-256-gcm",

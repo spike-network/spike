@@ -9,6 +9,12 @@
     },
     {
       "server": "0.0.0.0",
+      "server_port": 8408,
+      "method": "aes-192-gcm",
+      "password": "interop-password"
+    },
+    {
+      "server": "0.0.0.0",
       "server_port": 8389,
       "method": "aes-256-gcm",
       "password": "interop-password"
