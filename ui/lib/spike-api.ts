@@ -12,11 +12,7 @@ import type { ConnectionConfig } from "@/lib/connection";
 // ---------------------------------------------------------------------------
 
 export type SpikeClientErrorKind =
-	| "network"
-	| "timeout"
-	| "unauthorized"
-	| "http"
-	| "invalid-config";
+	"network" | "timeout" | "unauthorized" | "http" | "invalid-config";
 
 export class SpikeClientError extends Error {
 	constructor(
@@ -142,11 +138,7 @@ export interface ControlEvents {
 }
 
 export type ControlGroupTestStatus =
-	| "queued"
-	| "running"
-	| "completed"
-	| "cancelled"
-	| "failed";
+	"queued" | "running" | "completed" | "cancelled" | "failed";
 
 export interface ControlGroupTestResult {
 	member: string;
@@ -329,6 +321,92 @@ export interface ControlDnsFlush {
 	revision: number;
 	cache_entries_removed: number;
 	fake_ip_entries_removed: number;
+}
+
+export interface ControlProfiles {
+	profiles: string[];
+}
+
+export interface ControlProfileCurrent {
+	profile?: string;
+	error?: string;
+}
+
+export interface ControlProfileMutation {
+	ok?: boolean;
+	name?: string;
+	revision?: number;
+	error?: string | null;
+}
+
+export interface ManagedProfileInfo {
+	managed: true;
+	intervalSeconds?: number;
+	strict?: boolean;
+}
+
+export interface ControlInstalledModule {
+	name: string;
+	url: string;
+	enabled: boolean;
+	source: string;
+}
+
+export interface ControlModules {
+	ok?: boolean;
+	enabled: string[];
+	available: string[];
+	modules: ControlInstalledModule[];
+	error?: string;
+}
+
+export interface ControlScript {
+	name: string;
+	type: string;
+	timeout_ms?: number;
+	cronexp?: string | null;
+	event_name?: string | null;
+}
+
+export interface ControlScripts {
+	ok?: boolean;
+	revision?: number;
+	scripts: ControlScript[];
+}
+
+export interface ControlScriptEvaluate {
+	ok?: boolean;
+	name?: string;
+	result?: unknown;
+	error?: string;
+}
+
+export interface ControlDnsCacheEntry {
+	domain: string;
+	address: string;
+	expires?: number | string;
+}
+
+export interface ControlDnsCache {
+	dnsCache: ControlDnsCacheEntry[];
+}
+
+export interface ControlDnsDelay {
+	delay?: number;
+	error?: string;
+}
+
+export interface ControlPolicyProbeResult {
+	policy: string;
+	ok: boolean;
+	latency_ms?: number | null;
+	error?: string | null;
+}
+
+export interface ControlPolicyProbe {
+	ok?: boolean;
+	results: ControlPolicyProbeResult[];
+	error?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -781,6 +859,30 @@ export function routeExplainRequest(body: Record<string, unknown>) {
 		...(userAgent ? { user_agent: userAgent } : {}),
 		...(url ? { url } : {}),
 	};
+}
+
+/** Read hosted-profile identity from a redacted export. Never returns the URL. */
+export function parseManagedProfile(text: string): ManagedProfileInfo | null {
+	for (const raw of text.split(/\r?\n/)) {
+		const line = raw.trim();
+		if (!line.toUpperCase().startsWith("#!MANAGED-CONFIG")) continue;
+		const rest = line.slice("#!MANAGED-CONFIG".length);
+		const interval = /(?:^|[\s,])interval=(\d+)/iu.exec(rest);
+		const strict = /(?:^|[\s,])strict=(true|false|1|0)/iu.exec(rest);
+		return {
+			managed: true,
+			intervalSeconds: interval ? Number(interval[1]) : undefined,
+			strict: strict
+				? ["true", "1"].includes(strict[1].toLowerCase())
+				: undefined,
+		};
+	}
+	return null;
+}
+
+export function profileStem(path: string): string {
+	const file = path.split(/[\\/]/u).filter(Boolean).at(-1) ?? path;
+	return file.replace(/\.conf$/iu, "");
 }
 
 /** Validate a DNS query request; throws the same messages as the BFF. */

@@ -2301,6 +2301,110 @@ td small {
 		transform: translateX(235%);
 	}
 }
+.profile-bar {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	gap: 12px 16px;
+	align-items: center;
+	padding: 16px 18px;
+}
+.profile-bar .eyebrow {
+	margin: 0 0 4px;
+}
+.profile-bar strong {
+	display: inline;
+	margin-right: 8px;
+	font-size: 15px;
+}
+.managed-badge {
+	display: inline-block;
+	padding: 2px 7px;
+	border-radius: 99px;
+	background: #e8f4f1;
+	color: #2b6b62;
+	font-size: 9px;
+	font-weight: 650;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+}
+.profile-bar-actions {
+	display: flex;
+	gap: 8px;
+	align-items: center;
+}
+.profile-bar-actions select {
+	min-width: 160px;
+	height: 35px;
+	padding: 0 10px;
+	border: 1px solid #cfd6d1;
+	border-radius: 4px;
+	background: #fff;
+}
+.profile-bar .diagnostic-feedback {
+	grid-column: 1 / -1;
+	margin: 0;
+}
+.config-stack {
+	padding-top: 26px;
+	display: grid;
+	gap: 14px;
+}
+.profile-export,
+.script-result {
+	margin: 0;
+	padding: 16px 20px 20px;
+	max-height: 280px;
+	overflow: auto;
+	background: #111512;
+	color: #d7e4d8;
+	font-size: 11px;
+	line-height: 1.45;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+.module-url {
+	display: block;
+	color: var(--muted);
+	font-size: 9px;
+}
+.module-actions {
+	display: flex;
+	gap: 6px;
+	justify-content: flex-end;
+}
+.dns-extra-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.policy-probe-list {
+	border: 1px solid #e1e6e2;
+	border-radius: 5px;
+	padding: 10px 12px;
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+	gap: 6px 10px;
+}
+.policy-probe-list legend {
+	padding: 0 4px;
+	font-size: 9px;
+	font-weight: 650;
+}
+.policy-probe-panel {
+	grid-column: 1 / -1;
+}
+.dns-cache-table {
+	margin: 0 16px 16px;
+}
+.diagnostic-form textarea {
+	width: 100%;
+	min-height: 110px;
+	padding: 10px;
+	border: 1px solid #cfd6d1;
+	border-radius: 4px;
+	font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+	font-size: 11px;
+}
 .sr-only {
 	position: absolute;
 	width: 1px;
@@ -2355,7 +2459,7 @@ td small {
 	}
 	.sidebar nav {
 		margin-top: 20px;
-		grid-template-columns: repeat(5, minmax(105px, 1fr));
+		grid-template-columns: repeat(6, minmax(105px, 1fr));
 		overflow-x: auto;
 	}
 	.nav-item {

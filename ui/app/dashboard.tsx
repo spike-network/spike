@@ -15,6 +15,8 @@ import {
 	saveConnection,
 } from "@/lib/connection";
 import {
+	type ControlDnsCache,
+	type ControlDnsDelay,
 	type ControlDnsFlush,
 	type ControlDnsQuery,
 	type ControlGroupTestResult,
@@ -24,19 +26,27 @@ import {
 	type ControlLogEntry,
 	type ControlLogs,
 	type ControlMetrics,
+	type ControlModules,
 	type ControlOutbound,
 	type ControlOutboundMode,
 	type ControlOutboundRequest,
 	type ControlPolicies,
+	type ControlPolicyProbe,
+	type ControlProfileCurrent,
+	type ControlProfileMutation,
+	type ControlProfiles,
 	type ControlProvider,
 	type ControlProviderRefreshResult,
 	type ControlProviders,
 	type ControlRouteContext,
 	type ControlRouteExplanation,
+	type ControlScriptEvaluate,
+	type ControlScripts,
 	type Connection,
 	type Group,
 	type GroupMemberInfo,
 	LEGACY_GROUP_TEST_TIMEOUT_MS,
+	type ManagedProfileInfo,
 	type Overview,
 	type ProviderRefreshStatus,
 	SpikeClientError,
@@ -47,6 +57,8 @@ import {
 	dnsQueryRequest,
 	isLogEntry,
 	loadOverview as loadOverviewFromApi,
+	parseManagedProfile,
+	profileStem,
 	reconnectDelay,
 	routeExplainRequest,
 } from "@/lib/spike-api";
@@ -70,7 +82,8 @@ interface GroupTestActionResponse {
 	results?: ProbeResult[];
 }
 
-type Tab = "overview" | "groups" | "connections" | "diagnostics" | "logs";
+type Tab =
+	"overview" | "groups" | "connections" | "diagnostics" | "config" | "logs";
 type ConnectionPhase = "boot" | "setup" | "connecting" | "connected";
 
 function shortProfile(path: string): string {
@@ -612,9 +625,7 @@ export function Dashboard() {
 					"/spike/metrics.json",
 				);
 				if (cancelled) return;
-				setOverview((current) =>
-					current ? { ...current, metrics } : current,
-				);
+				setOverview((current) => (current ? { ...current, metrics } : current));
 			} catch {
 				// Keep the last snapshot; the next tick retries.
 			}
@@ -1096,6 +1107,12 @@ export function Dashboard() {
 					/>
 					<NavButton
 						index="05"
+						label="Config"
+						active={tab === "config"}
+						onClick={() => setTab("config")}
+					/>
+					<NavButton
+						index="06"
 						label="Runtime logs"
 						active={tab === "logs"}
 						onClick={() => setTab("logs")}
@@ -1131,7 +1148,9 @@ export function Dashboard() {
 								? "Policy groups"
 								: tab === "logs"
 									? "Runtime logs"
-									: tab[0].toUpperCase() + tab.slice(1)}
+									: tab === "config"
+										? "Profile and modules"
+										: tab[0].toUpperCase() + tab.slice(1)}
 						</h1>
 					</div>
 					<div className="top-actions">
@@ -1177,6 +1196,7 @@ export function Dashboard() {
 						connection={connection}
 						onSetOutboundMode={setOutboundMode}
 						onRefreshProviders={refreshProviders}
+						onRuntimeChanged={() => loadOverview(true)}
 					/>
 				) : tab === "groups" ? (
 					<GroupsView
@@ -1198,6 +1218,13 @@ export function Dashboard() {
 				) : tab === "diagnostics" ? (
 					<DiagnosticsView
 						connection={connection}
+						policies={overview.policies}
+						onRuntimeChanged={() => loadOverview(true)}
+					/>
+				) : tab === "config" ? (
+					<ConfigView
+						connection={connection}
+						status={overview.status}
 						onRuntimeChanged={() => loadOverview(true)}
 					/>
 				) : (
@@ -1279,6 +1306,7 @@ function OverviewView({
 	connection,
 	onSetOutboundMode,
 	onRefreshProviders,
+	onRuntimeChanged,
 }: {
 	overview: Overview;
 	busy: string;
@@ -1290,6 +1318,7 @@ function OverviewView({
 	onRefreshProviders: (
 		id?: string,
 	) => Promise<{ ok: boolean; providers?: ExternalProvider[] }>;
+	onRuntimeChanged: () => Promise<void>;
 }) {
 	const { status, connections, metrics } = overview;
 	const successful = connections.recent.filter((item) => item.ok).length;
@@ -1319,7 +1348,11 @@ function OverviewView({
 				overview.groups.groups,
 				overview.outbound?.global_policy,
 			),
-		[overview.policies, overview.groups.groups, overview.outbound?.global_policy],
+		[
+			overview.policies,
+			overview.groups.groups,
+			overview.outbound?.global_policy,
+		],
 	);
 	const maxPolicy = Math.max(1, ...policyCounts.map(([, count]) => count));
 
@@ -1341,6 +1374,12 @@ function OverviewView({
 					<strong>{status.revision ?? "—"}</strong>
 				</div>
 			</section>
+
+			<ProfileBar
+				connection={connection}
+				status={status}
+				onRuntimeChanged={onRuntimeChanged}
+			/>
 
 			<section className="throughput-strip" aria-label="Live throughput">
 				<div>
@@ -1615,7 +1654,10 @@ function OutboundModePanel({
 									(currentMode === choice && !changesGlobalPolicy)
 								}
 								onClick={() =>
-									void onSetMode(choice, choice === "global" ? policy : undefined)
+									void onSetMode(
+										choice,
+										choice === "global" ? policy : undefined,
+									)
 								}
 							>
 								{outboundModeLabel(choice)}
@@ -2816,9 +2858,11 @@ function ConnectionTable({
 
 function DiagnosticsView({
 	connection,
+	policies,
 	onRuntimeChanged,
 }: {
 	connection: ConnectionConfig;
+	policies: ControlPolicies | null;
 	onRuntimeChanged: () => Promise<void>;
 }) {
 	const [routeForm, setRouteForm] = useState({
@@ -2838,9 +2882,21 @@ function DiagnosticsView({
 	const [dnsType, setDnsType] = useState<"A" | "AAAA">("A");
 	const [dnsClientMode, setDnsClientMode] = useState(false);
 	const [dnsResult, setDnsResult] = useState<DnsQueryResult | null>(null);
-	const [dnsBusy, setDnsBusy] = useState<"" | "query" | "flush">("");
+	const [dnsBusy, setDnsBusy] = useState<
+		"" | "query" | "flush" | "cache" | "delay"
+	>("");
 	const [dnsError, setDnsError] = useState("");
 	const [dnsNotice, setDnsNotice] = useState("");
+	const [dnsCache, setDnsCache] = useState<ControlDnsCache | null>(null);
+	const [dnsDelay, setDnsDelay] = useState<ControlDnsDelay | null>(null);
+	const [probeUrl, setProbeUrl] = useState("http://127.0.0.1:9/");
+	const [probeSelected, setProbeSelected] = useState<string[]>([]);
+	const [probeBusy, setProbeBusy] = useState(false);
+	const [probeError, setProbeError] = useState("");
+	const [probeResults, setProbeResults] = useState<ControlPolicyProbe | null>(
+		null,
+	);
+	const policyNames = (policies?.policies ?? []).map((policy) => policy.name);
 
 	const explainRoute = async (event: FormEvent) => {
 		event.preventDefault();
@@ -2967,6 +3023,91 @@ function DiagnosticsView({
 			);
 		} finally {
 			setDnsBusy("");
+		}
+	};
+
+	const dumpDnsCache = async () => {
+		setDnsBusy("cache");
+		setDnsError("");
+		setDnsNotice("");
+		try {
+			const result = await apiFetch<ControlDnsCache>(
+				connection,
+				"/spike/dns/cache",
+			);
+			setDnsCache(result);
+			setDnsNotice(
+				`Loaded ${result.dnsCache?.length ?? 0} cached answers (bounded dump).`,
+			);
+		} catch (requestError) {
+			setDnsCache(null);
+			setDnsError(
+				requestError instanceof Error
+					? requestError.message
+					: "Unable to dump DNS cache",
+			);
+		} finally {
+			setDnsBusy("");
+		}
+	};
+
+	const measureDnsDelay = async () => {
+		setDnsBusy("delay");
+		setDnsError("");
+		setDnsNotice("");
+		try {
+			const result = await apiFetch<ControlDnsDelay>(
+				connection,
+				"/spike/dns/delay",
+				{ method: "POST" },
+			);
+			setDnsDelay(result);
+			if (result.error) {
+				setDnsError(result.error);
+			} else {
+				setDnsNotice(`Resolver delay ${result.delay ?? "—"} ms.`);
+			}
+		} catch (requestError) {
+			setDnsDelay(null);
+			setDnsError(
+				requestError instanceof Error
+					? requestError.message
+					: "Unable to measure DNS delay",
+			);
+		} finally {
+			setDnsBusy("");
+		}
+	};
+
+	const probePolicies = async (event: FormEvent) => {
+		event.preventDefault();
+		if (probeSelected.length === 0) {
+			setProbeError("Select at least one known policy");
+			return;
+		}
+		setProbeBusy(true);
+		setProbeError("");
+		try {
+			const result = await apiFetch<ControlPolicyProbe>(
+				connection,
+				"/spike/policies/test",
+				{
+					method: "POST",
+					body: { policy_names: probeSelected, url: probeUrl },
+					timeoutMs: 60_000,
+				},
+			);
+			setProbeResults(result);
+			if (result.error) setProbeError(result.error);
+		} catch (requestError) {
+			setProbeResults(null);
+			setProbeError(
+				requestError instanceof Error
+					? requestError.message
+					: "Unable to probe policies",
+			);
+		} finally {
+			setProbeBusy(false);
 		}
 	};
 
@@ -3189,20 +3330,148 @@ function DiagnosticsView({
 				{dnsResult && <DnsQueryResultView result={dnsResult} />}
 				<div className="dns-flush-zone">
 					<div>
-						<strong>Flush DNS runtime state</strong>
+						<strong>Cache dump and delay</strong>
 						<p>
-							Clears cached answers and fake-IP mappings for future lookups.
+							Bounded dump of live answers, plus a resolver delay probe. Flush
+							still only clears cache and fake-IP mappings.
 						</p>
 					</div>
-					<button
-						className="button danger"
-						type="button"
-						onClick={() => void flushDns()}
-						disabled={dnsBusy !== ""}
-					>
-						{dnsBusy === "flush" ? "Flushing…" : "Flush DNS cache"}
-					</button>
+					<div className="dns-extra-actions">
+						<button
+							className="button secondary"
+							type="button"
+							onClick={() => void dumpDnsCache()}
+							disabled={dnsBusy !== ""}
+						>
+							{dnsBusy === "cache" ? "Dumping…" : "Dump cache"}
+						</button>
+						<button
+							className="button secondary"
+							type="button"
+							onClick={() => void measureDnsDelay()}
+							disabled={dnsBusy !== ""}
+						>
+							{dnsBusy === "delay"
+								? "Measuring…"
+								: dnsDelay?.delay != null
+									? `Delay ${dnsDelay.delay} ms`
+									: "Measure delay"}
+						</button>
+						<button
+							className="button danger"
+							type="button"
+							onClick={() => void flushDns()}
+							disabled={dnsBusy !== ""}
+						>
+							{dnsBusy === "flush" ? "Flushing…" : "Flush DNS cache"}
+						</button>
+					</div>
 				</div>
+				{dnsCache && (
+					<div className="table-scroll dns-cache-table">
+						<table>
+							<thead>
+								<tr>
+									<th>Domain</th>
+									<th>Address</th>
+									<th>Expires</th>
+								</tr>
+							</thead>
+							<tbody>
+								{(dnsCache.dnsCache ?? []).map((entry, index) => (
+									<tr key={`${entry.domain}-${entry.address}-${index}`}>
+										<td>{entry.domain}</td>
+										<td>{entry.address}</td>
+										<td>{String(entry.expires ?? "—")}</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					</div>
+				)}
+			</section>
+
+			<section className="panel diagnostic-panel policy-probe-panel">
+				<div className="panel-head diagnostic-head">
+					<div>
+						<p className="eyebrow">POLICY PROBE</p>
+						<h2>Test known policies by URL</h2>
+						<p>
+							Probes up to 16 known leaves or groups. Unknown names fail the
+							whole request. This does not change group health.
+						</p>
+					</div>
+				</div>
+				<form className="diagnostic-form" onSubmit={probePolicies}>
+					<label className="wide-field">
+						<span>Probe URL</span>
+						<input
+							value={probeUrl}
+							onChange={(event) => setProbeUrl(event.target.value)}
+							placeholder="http://127.0.0.1:9/"
+							required
+						/>
+					</label>
+					<fieldset className="policy-probe-list">
+						<legend>Policies</legend>
+						{policyNames.length === 0 ? (
+							<p>No policies reported by this core.</p>
+						) : (
+							policyNames.map((name) => (
+								<label key={name} className="diagnostic-check">
+									<input
+										type="checkbox"
+										checked={probeSelected.includes(name)}
+										onChange={(event) => {
+											setProbeSelected((current) =>
+												event.target.checked
+													? [...current, name]
+													: current.filter((item) => item !== name),
+											);
+										}}
+									/>
+									<span>{name}</span>
+								</label>
+							))
+						)}
+					</fieldset>
+					<button className="button primary" disabled={probeBusy}>
+						{probeBusy ? "Probing…" : "Probe selected"}
+					</button>
+				</form>
+				{probeError && (
+					<p className="diagnostic-feedback is-error" role="alert">
+						{probeError}
+					</p>
+				)}
+				{probeResults?.results && (
+					<div className="table-scroll">
+						<table>
+							<thead>
+								<tr>
+									<th>Policy</th>
+									<th>Result</th>
+									<th>Latency</th>
+									<th>Error</th>
+								</tr>
+							</thead>
+							<tbody>
+								{probeResults.results.map((row) => (
+									<tr key={row.policy}>
+										<td>{row.policy}</td>
+										<td className={row.ok ? "ok" : "failed"}>
+											{row.ok ? "ok" : "failed"}
+										</td>
+										<td>
+											{row.latency_ms != null ? `${row.latency_ms} ms` : "—"}
+										</td>
+										<td>{row.error ?? "—"}</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					</div>
+				)}
 			</section>
 		</div>
 	);
@@ -3465,6 +3734,505 @@ function LogsView({
 						</div>
 					)}
 				</div>
+			</section>
+		</div>
+	);
+}
+
+function formatManagedLabel(info: ManagedProfileInfo | null): string | null {
+	if (!info) return null;
+	const parts = ["Managed"];
+	if (info.intervalSeconds != null) {
+		parts.push(`${info.intervalSeconds}s`);
+	}
+	if (info.strict === true) parts.push("strict");
+	if (info.strict === false) parts.push("relaxed");
+	return parts.join(" · ");
+}
+
+function ProfileBar({
+	connection,
+	status,
+	onRuntimeChanged,
+}: {
+	connection: ConnectionConfig;
+	status: StatusResponse;
+	onRuntimeChanged: () => Promise<void>;
+}) {
+	const currentStem = profileStem(status.profile);
+	const [names, setNames] = useState<string[]>([]);
+	const [selected, setSelected] = useState(currentStem);
+
+	useEffect(() => {
+		setSelected(currentStem);
+	}, [currentStem]);
+	const [managed, setManaged] = useState<ManagedProfileInfo | null>(null);
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState("");
+
+	useEffect(() => {
+		let cancelled = false;
+		void (async () => {
+			try {
+				const [list, current] = await Promise.all([
+					apiFetch<ControlProfiles>(connection, "/spike/profiles"),
+					apiFetch<ControlProfileCurrent>(
+						connection,
+						"/spike/profiles/current",
+					),
+				]);
+				if (cancelled) return;
+				setNames(list.profiles ?? []);
+				setManaged(
+					current.profile ? parseManagedProfile(current.profile) : null,
+				);
+			} catch {
+				if (!cancelled) setNames([]);
+			}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	}, [connection, status.profile, status.revision]);
+
+	const switchProfile = async () => {
+		if (!selected || selected === currentStem) return;
+		setBusy(true);
+		setError("");
+		try {
+			const checked = await apiFetch<ControlProfileMutation>(
+				connection,
+				"/spike/profiles/check",
+				{ method: "POST", body: { name: selected } },
+			);
+			if (checked.error) throw new Error(checked.error);
+			const switched = await apiFetch<ControlProfileMutation>(
+				connection,
+				"/spike/profiles/switch",
+				{ method: "POST", body: { name: selected } },
+			);
+			if (switched.error) throw new Error(switched.error);
+			await onRuntimeChanged();
+		} catch (requestError) {
+			setError(
+				requestError instanceof Error
+					? requestError.message
+					: "Unable to switch profile",
+			);
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	const managedLabel = formatManagedLabel(managed);
+
+	return (
+		<section className="panel profile-bar" aria-label="Active profile">
+			<div>
+				<p className="eyebrow">ACTIVE PROFILE</p>
+				<strong>{shortProfile(status.profile)}</strong>
+				{managedLabel && <span className="managed-badge">{managedLabel}</span>}
+			</div>
+			<div className="profile-bar-actions">
+				<select
+					value={names.includes(selected) ? selected : currentStem}
+					onChange={(event) => setSelected(event.target.value)}
+					disabled={busy || names.length === 0}
+				>
+					{(names.length ? names : [currentStem]).map((name) => (
+						<option key={name} value={name}>
+							{name}
+						</option>
+					))}
+				</select>
+				<button
+					className="button primary"
+					type="button"
+					onClick={() => void switchProfile()}
+					disabled={busy || selected === currentStem}
+				>
+					{busy ? "Switching…" : "Switch"}
+				</button>
+			</div>
+			{error && (
+				<p className="diagnostic-feedback is-error" role="alert">
+					{error}
+				</p>
+			)}
+		</section>
+	);
+}
+
+function ConfigView({
+	connection,
+	status,
+	onRuntimeChanged,
+}: {
+	connection: ConnectionConfig;
+	status: StatusResponse;
+	onRuntimeChanged: () => Promise<void>;
+}) {
+	const [exportText, setExportText] = useState("");
+	const [exportError, setExportError] = useState("");
+	const [modules, setModules] = useState<ControlModules | null>(null);
+	const [moduleName, setModuleName] = useState("");
+	const [moduleUrl, setModuleUrl] = useState("");
+	const [moduleBusy, setModuleBusy] = useState("");
+	const [moduleError, setModuleError] = useState("");
+	const [scripts, setScripts] = useState<ControlScripts | null>(null);
+	const [scriptText, setScriptText] = useState(
+		"$done({trigger: $trigger, cron: $cronexp});",
+	);
+	const [mockType, setMockType] = useState("cron");
+	const [scriptResult, setScriptResult] = useState("");
+	const [scriptBusy, setScriptBusy] = useState("");
+	const [scriptError, setScriptError] = useState("");
+
+	useEffect(() => {
+		let cancelled = false;
+		void (async () => {
+			try {
+				const current = await apiFetch<ControlProfileCurrent>(
+					connection,
+					"/spike/profiles/current",
+				);
+				if (!cancelled) setExportText(current.profile ?? "");
+			} catch (error) {
+				if (!cancelled) {
+					setExportError(
+						error instanceof Error ? error.message : "Unable to export profile",
+					);
+				}
+			}
+			try {
+				const result = await apiFetch<ControlModules>(
+					connection,
+					"/spike/modules",
+				);
+				if (!cancelled) {
+					setModules(result);
+					if (result.error) setModuleError(result.error);
+				}
+			} catch (error) {
+				if (!cancelled) {
+					setModuleError(
+						error instanceof Error ? error.message : "Unable to list modules",
+					);
+				}
+			}
+			try {
+				const result = await apiFetch<ControlScripts>(
+					connection,
+					"/spike/scripts",
+				);
+				if (!cancelled) setScripts(result);
+			} catch (error) {
+				if (!cancelled) {
+					setScriptError(
+						error instanceof Error ? error.message : "Unable to list scripts",
+					);
+				}
+			}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	}, [connection, status.revision]);
+
+	const mutateModules = async (
+		body: Record<string, unknown>,
+		label: string,
+	) => {
+		setModuleBusy(label);
+		setModuleError("");
+		try {
+			const result = await apiFetch<ControlModules>(
+				connection,
+				"/spike/modules",
+				{ method: "POST", body, timeoutMs: 30_000 },
+			);
+			setModules(result);
+			if (result.error) setModuleError(result.error);
+			else await onRuntimeChanged();
+		} catch (error) {
+			setModuleError(
+				error instanceof Error ? error.message : "Module update failed",
+			);
+		} finally {
+			setModuleBusy("");
+		}
+	};
+
+	const evaluateScript = async (
+		body: Record<string, unknown>,
+		label: string,
+	) => {
+		setScriptBusy(label);
+		setScriptError("");
+		setScriptResult("");
+		try {
+			const result = await apiFetch<ControlScriptEvaluate>(
+				connection,
+				body.script_name
+					? "/spike/scripts/cron/evaluate"
+					: "/spike/scripts/evaluate",
+				{ method: "POST", body, timeoutMs: 35_000 },
+			);
+			if (result.error) setScriptError(result.error);
+			else setScriptResult(JSON.stringify(result.result ?? result, null, 2));
+		} catch (error) {
+			setScriptError(
+				error instanceof Error ? error.message : "Script evaluation failed",
+			);
+		} finally {
+			setScriptBusy("");
+		}
+	};
+
+	const copyExport = async () => {
+		try {
+			await navigator.clipboard.writeText(exportText);
+		} catch {
+			setExportError("Clipboard is unavailable");
+		}
+	};
+
+	return (
+		<div className="view-stack config-stack">
+			<ProfileBar
+				connection={connection}
+				status={status}
+				onRuntimeChanged={onRuntimeChanged}
+			/>
+
+			<section className="panel diagnostic-panel">
+				<div className="panel-head diagnostic-head">
+					<div>
+						<p className="eyebrow">PROFILE EXPORT</p>
+						<h2>Redacted current document</h2>
+						<p>Secrets stay redacted. Unredacted export is rejected by core.</p>
+					</div>
+					<button
+						className="button secondary"
+						type="button"
+						onClick={() => void copyExport()}
+						disabled={!exportText}
+					>
+						Copy
+					</button>
+				</div>
+				{exportError && (
+					<p className="diagnostic-feedback is-error">{exportError}</p>
+				)}
+				<pre className="profile-export">{exportText || "—"}</pre>
+			</section>
+
+			<section className="panel diagnostic-panel">
+				<div className="panel-head diagnostic-head">
+					<div>
+						<p className="eyebrow">MODULES</p>
+						<h2>Installed overlays</h2>
+						<p>
+							Remote modules live in XDG state. Toggle or uninstall, then the
+							runtime reloads.
+						</p>
+					</div>
+				</div>
+				<form
+					className="diagnostic-form"
+					onSubmit={(event) => {
+						event.preventDefault();
+						void mutateModules({ name: moduleName, url: moduleUrl }, "install");
+					}}
+				>
+					<label>
+						<span>Name</span>
+						<input
+							value={moduleName}
+							onChange={(event) => setModuleName(event.target.value)}
+							required
+						/>
+					</label>
+					<label className="wide-field">
+						<span>HTTPS or loopback URL</span>
+						<input
+							value={moduleUrl}
+							onChange={(event) => setModuleUrl(event.target.value)}
+							placeholder="https://modules.example.test/a.sgmodule"
+							required
+						/>
+					</label>
+					<button className="button primary" disabled={moduleBusy !== ""}>
+						{moduleBusy === "install" ? "Installing…" : "Install"}
+					</button>
+				</form>
+				{moduleError && (
+					<p className="diagnostic-feedback is-error">{moduleError}</p>
+				)}
+				<div className="table-scroll">
+					<table>
+						<thead>
+							<tr>
+								<th>Name</th>
+								<th>Source</th>
+								<th>Enabled</th>
+								<th />
+							</tr>
+						</thead>
+						<tbody>
+							{(modules?.modules ?? []).map((module) => (
+								<tr key={module.name}>
+									<td>
+										{module.name}
+										<small className="module-url">{module.url}</small>
+									</td>
+									<td>{module.source}</td>
+									<td>{module.enabled ? "on" : "off"}</td>
+									<td className="module-actions">
+										<button
+											className="button secondary small"
+											type="button"
+											disabled={moduleBusy !== ""}
+											onClick={() =>
+												void mutateModules(
+													{ [module.name]: !module.enabled },
+													module.name,
+												)
+											}
+										>
+											{module.enabled ? "Disable" : "Enable"}
+										</button>
+										<button
+											className="button danger small"
+											type="button"
+											disabled={moduleBusy !== ""}
+											onClick={() =>
+												void mutateModules(
+													{ uninstall: module.name },
+													module.name,
+												)
+											}
+										>
+											Uninstall
+										</button>
+									</td>
+								</tr>
+							))}
+							{!(modules?.modules ?? []).length && (
+								<tr>
+									<td colSpan={4}>No installed modules.</td>
+								</tr>
+							)}
+						</tbody>
+					</table>
+				</div>
+			</section>
+
+			<section className="panel diagnostic-panel">
+				<div className="panel-head diagnostic-head">
+					<div>
+						<p className="eyebrow">SCRIPTS</p>
+						<h2>Evaluate configured or temporary scripts</h2>
+						<p>
+							Named evaluate and cron-by-name use the current snapshot.
+							Temporary text is not written to disk.
+						</p>
+					</div>
+				</div>
+				<div className="table-scroll">
+					<table>
+						<thead>
+							<tr>
+								<th>Name</th>
+								<th>Type</th>
+								<th>Schedule</th>
+								<th />
+							</tr>
+						</thead>
+						<tbody>
+							{(scripts?.scripts ?? []).map((script) => (
+								<tr key={script.name}>
+									<td>{script.name}</td>
+									<td>{script.type}</td>
+									<td>{script.cronexp ?? script.event_name ?? "—"}</td>
+									<td className="module-actions">
+										<button
+											className="button secondary small"
+											type="button"
+											disabled={scriptBusy !== ""}
+											onClick={() =>
+												void evaluateScript({ name: script.name }, script.name)
+											}
+										>
+											Evaluate
+										</button>
+										{script.type === "cron" && (
+											<button
+												className="button secondary small"
+												type="button"
+												disabled={scriptBusy !== ""}
+												onClick={() =>
+													void evaluateScript(
+														{ script_name: script.name },
+														script.name,
+													)
+												}
+											>
+												Run cron
+											</button>
+										)}
+									</td>
+								</tr>
+							))}
+							{!(scripts?.scripts ?? []).length && (
+								<tr>
+									<td colSpan={4}>No configured scripts.</td>
+								</tr>
+							)}
+						</tbody>
+					</table>
+				</div>
+				<form
+					className="diagnostic-form"
+					onSubmit={(event) => {
+						event.preventDefault();
+						void evaluateScript(
+							{ script_text: scriptText, mock_type: mockType },
+							"text",
+						);
+					}}
+				>
+					<label>
+						<span>mock_type</span>
+						<select
+							value={mockType}
+							onChange={(event) => setMockType(event.target.value)}
+						>
+							<option value="cron">cron</option>
+							<option value="generic">generic</option>
+							<option value="http-request">http-request</option>
+							<option value="http-response">http-response</option>
+							<option value="rule">rule</option>
+							<option value="dns">dns</option>
+							<option value="event">event</option>
+						</select>
+					</label>
+					<label className="wide-field">
+						<span>script_text</span>
+						<textarea
+							value={scriptText}
+							onChange={(event) => setScriptText(event.target.value)}
+							rows={5}
+						/>
+					</label>
+					<button className="button primary" disabled={scriptBusy !== ""}>
+						{scriptBusy === "text" ? "Evaluating…" : "Evaluate text"}
+					</button>
+				</form>
+				{scriptError && (
+					<p className="diagnostic-feedback is-error">{scriptError}</p>
+				)}
+				{scriptResult && <pre className="script-result">{scriptResult}</pre>}
 			</section>
 		</div>
 	);
