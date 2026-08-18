@@ -447,4 +447,41 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
             .unwrap()
             .contains("not a cron script")
     );
+
+    let unknown = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/policies/test", runtime.base_url),
+            serde_json::json!({
+                "policy_names": ["Missing"],
+                "url": "http://example.test/"
+            }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert!(
+        unknown["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown policy")
+    );
+
+    let probed = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/policies/test", runtime.base_url),
+            serde_json::json!({
+                "policy_names": ["DIRECT"],
+                "url": "http://127.0.0.1:9/"
+            }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert_eq!(probed["results"][0]["policy"], "DIRECT");
+    assert_eq!(probed["results"][0]["ok"], false);
+    assert!(probed["results"][0]["error"].as_str().is_some());
 }

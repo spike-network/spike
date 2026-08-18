@@ -892,9 +892,7 @@ impl ControlPlane {
                 };
                 Ok(self.surge_policy_detail(&policy_name).await)
             }
-            ("POST", "/policies/test") => Ok(surge_unsupported_value(
-                "policy URL testing is not mapped yet; use Spike native /spike/group-tests for group probes",
-            )),
+            ("POST", "/policies/test") => self.test_policies_http_api(&body).await,
             ("GET", "/policy_groups") => {
                 let groups = self.list_groups().await;
                 let policy_groups = groups
@@ -2100,6 +2098,60 @@ impl ControlPlane {
         };
         self.events.publish("group.test-completed", &test);
         Ok(test)
+    }
+
+    pub(crate) async fn test_policies_http_api(&self, body: &Value) -> Result<Value> {
+        let Some(names) = body.get("policy_names").and_then(Value::as_array) else {
+            return Ok(control_error_value("policy_names is required"));
+        };
+        let names = names
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        let Some(url) = body.get("url").and_then(Value::as_str) else {
+            return Ok(control_error_value("url is required"));
+        };
+        match self.test_policies(&names, url).await {
+            Ok(results) => Ok(serde_json::json!({
+                "ok": results.iter().all(|result| result.ok),
+                "results": results
+                    .into_iter()
+                    .map(|result| {
+                        serde_json::json!({
+                            "policy": result.member,
+                            "ok": result.ok,
+                            "latency_ms": result.latency_ms,
+                            "error": result.error,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub async fn test_policies(
+        &self,
+        names: &[String],
+        url: &str,
+    ) -> Result<Vec<crate::runtime::ControlGroupTestResult>> {
+        let snap = self.state.load_full();
+        let results = snap
+            .engine
+            .test_policies(names, url, Some(Arc::clone(&snap.dns)))
+            .await?;
+        Ok(results
+            .into_iter()
+            .map(|result| crate::runtime::ControlGroupTestResult {
+                member: result.member,
+                ok: result.ok,
+                latency_ms: result.latency_ms,
+                error: result.error,
+                udp_ok: None,
+                udp_latency_ms: None,
+                udp_error: None,
+            })
+            .collect())
     }
 
     pub async fn query_dns(
@@ -3502,6 +3554,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/ready", get(control_readiness))
         .route("/status", get(control_status))
         .route("/policies", get(control_policies))
+        .route("/policies/test", post(control_policies_test))
         .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/connections", get(control_connections))
         .route("/connections/{id}", delete(control_connection_kill))
@@ -3577,7 +3630,10 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
                 &format!("{prefix}/policies/detail"),
                 get(surge_policy_detail),
             )
-            .route(&format!("{prefix}/policies/test"), post(surge_unsupported))
+            .route(
+                &format!("{prefix}/policies/test"),
+                post(control_policies_test),
+            )
             .route(&format!("{prefix}/policy_groups"), get(spike_policy_groups))
             .route(
                 &format!("{prefix}/policy_groups/test_results"),
@@ -4030,6 +4086,23 @@ async fn control_script_cron_evaluate(
 
 async fn control_outbound(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.outbound())
+}
+
+async fn control_policies_test(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid policy test JSON"),
+    };
+    match state.plane.test_policies_http_api(&request).await {
+        Ok(value) => {
+            if value.get("error").and_then(Value::as_str).is_some() {
+                control_json(StatusCode::BAD_REQUEST, value)
+            } else {
+                control_json(StatusCode::OK, value)
+            }
+        }
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
 }
 
 async fn control_policies(State(state): State<ControlApiState>) -> Response {

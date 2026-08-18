@@ -15,7 +15,7 @@ use crate::runtime::state::{
 use crate::runtime::stats::{ConnectionLog, RuntimeMetrics};
 use crate::runtime::stream::{AnyStream, format_route_chain_from_parts};
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -2235,6 +2235,66 @@ impl PolicyEngine {
             self.finalize_group_test(group.as_ref()).await;
         }
 
+        Ok(results)
+    }
+
+    /// Probe named leaves or groups with an explicit HTTP URL.
+    pub(crate) async fn test_policies(
+        self: &Arc<Self>,
+        names: &[String],
+        url: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<Vec<GroupProbeResult>> {
+        ensure!(!names.is_empty(), "policy_names is required");
+        ensure!(
+            names.len() <= 16,
+            "at most 16 policies can be tested at once"
+        );
+        parse_http_url_ex(url).context("url must be an absolute http or https URL")?;
+        let mut unique = HashSet::new();
+        for name in names {
+            let name = name.trim();
+            ensure!(!name.is_empty(), "policy names must be non-empty");
+            ensure!(
+                unique.insert(name.to_ascii_lowercase()),
+                "duplicate policy `{name}`"
+            );
+            if self.table.find_leaf(name).is_none() && self.table.find_group(name).is_none() {
+                bail!("unknown policy `{name}`");
+            }
+        }
+        let mut results = Vec::with_capacity(names.len());
+        for name in names {
+            let name = name.trim();
+            let probed = timeout(
+                self.table.test_timeout,
+                probe_policy_url(self, name, url, resolver.clone()),
+            )
+            .await;
+            match probed {
+                Ok(Ok(latency_ms)) => results.push(GroupProbeResult {
+                    member: name.to_string(),
+                    ok: true,
+                    latency_ms: Some(latency_ms),
+                    error: None,
+                    udp: None,
+                }),
+                Ok(Err(error)) => results.push(GroupProbeResult {
+                    member: name.to_string(),
+                    ok: false,
+                    latency_ms: None,
+                    error: Some(error.to_string()),
+                    udp: None,
+                }),
+                Err(_) => results.push(GroupProbeResult {
+                    member: name.to_string(),
+                    ok: false,
+                    latency_ms: None,
+                    error: Some("probe timeout".into()),
+                    udp: None,
+                }),
+            }
+        }
         Ok(results)
     }
 
@@ -6245,6 +6305,70 @@ fn choose_random_load_balance_member(
 /// 5. Any HTTP status counts; floor 1 ms.
 ///
 /// See `docs/notes/024-proxy-test-rtt-alignment.md`.
+async fn probe_policy_url(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    test_url: &str,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    if engine
+        .table
+        .find_leaf(policy)
+        .is_some_and(|leaf| leaf.outbound.is_reject())
+    {
+        bail!("reject");
+    }
+    probe_policy_without_group(engine, policy, test_url, resolver).await
+}
+
+async fn probe_policy_without_group(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    test_url: &str,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    let (host, port, path, is_https_url) = parse_http_url_ex(test_url)?;
+    let resolved_addresses = resolver.clone().map_or_else(
+        || ResolvedAddresses::Unresolved,
+        ResolvedAddresses::deferred,
+    );
+    let (mut stream, forward) = if is_https_url {
+        let stream = engine
+            .dial_with_resolution(
+                policy,
+                &host,
+                port,
+                resolved_addresses,
+                resolver.clone(),
+                None,
+            )
+            .await
+            .with_context(|| format!("probe policy `{policy}`"))?;
+        (stream, None)
+    } else {
+        let dial = engine
+            .dial_http_with_resolution(policy, &host, port, resolved_addresses, resolver, None)
+            .await
+            .with_context(|| format!("probe policy `{policy}`"))?;
+        (dial.stream, dial.forward)
+    };
+    let target = if forward.is_some() { test_url } else { &path };
+    let req = build_probe_request(target, &host, forward.as_ref());
+    let round1_start = Instant::now();
+    stream.write_all(req.as_bytes()).await?;
+    let _ = stream.flush().await;
+    let round1_headers = read_http_response_headers(&mut stream).await?;
+    let round1_ms = (round1_start.elapsed().as_millis() as u64).max(1);
+    if !response_allows_connection_reuse(&round1_headers) {
+        return Ok(round1_ms);
+    }
+    let round2_start = Instant::now();
+    stream.write_all(req.as_bytes()).await?;
+    let _ = stream.flush().await;
+    let _ = read_http_response_headers(&mut stream).await?;
+    Ok((round2_start.elapsed().as_millis() as u64).max(1))
+}
+
 async fn probe_policy(
     engine: &Arc<PolicyEngine>,
     group: &GroupDef,
