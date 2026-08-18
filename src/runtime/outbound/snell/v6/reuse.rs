@@ -6,8 +6,12 @@
 //! CONNECT is written on the same stream. The pool is keyed by transport
 //! scope and node identity (`server`/`port`/`psk`/`user_key`/`mode`), not
 //! by the destination host. Callers must consult the pool before dialing
-//! `underlying-proxy`. A stale READY session is dropped and the physical
-//! transport is rebuilt once. Reference: sing-box `sing-snell/internal/reuse`.
+//! `underlying-proxy`, and the reuse scope must include the resolved
+//! underlying member path so a Relay/Smart switch cannot reuse the old
+//! hop. The physical transport's `outbound_route` is stored on the session
+//! and copied onto later logical streams. A stale READY session is dropped
+//! and the physical transport is rebuilt once. Reference: sing-box
+//! `sing-snell/internal/reuse`.
 
 use super::client::{SnellV6Client, build_tcp_reader, parse_reply};
 use super::record::{Reader, Writer};
@@ -112,6 +116,10 @@ pub(crate) struct V6ReuseSession {
     write: tokio::sync::Mutex<Option<tokio::io::WriteHalf<AnyStream>>>,
     reader: tokio::sync::Mutex<Option<Reader>>,
     writer: tokio::sync::Mutex<Option<Writer>>,
+    /// Dial-time hop list copied from the physical transport, including
+    /// `underlying-proxy` members. Later logical CONNECTs reuse this chain
+    /// so logs keep showing the via path after a pool hit.
+    route_chain: Vec<String>,
     state: AtomicU8,
 }
 
@@ -120,6 +128,7 @@ impl V6ReuseSession {
         client: SnellV6Client,
         read: tokio::io::ReadHalf<AnyStream>,
         write: tokio::io::WriteHalf<AnyStream>,
+        route_chain: Vec<String>,
     ) -> Self {
         Self {
             client,
@@ -127,6 +136,7 @@ impl V6ReuseSession {
             write: tokio::sync::Mutex::new(Some(write)),
             reader: tokio::sync::Mutex::new(None),
             writer: tokio::sync::Mutex::new(None),
+            route_chain,
             state: AtomicU8::new(ACTIVE),
         }
     }
@@ -167,8 +177,8 @@ impl V6ReuseConn {
         pending: Vec<u8>,
         reply_read: bool,
     ) -> AnyStream {
-        AnyStream::new(Self {
-            session,
+        let mut stream = AnyStream::new(Self {
+            session: Arc::clone(&session),
             key,
             reply_read,
             read_closed: false,
@@ -180,7 +190,12 @@ impl V6ReuseConn {
             shutdown_future: None,
             pending,
             pending_pos: 0,
-        })
+        });
+        if !session.route_chain.is_empty() {
+            let node = session.route_chain.last().cloned().unwrap_or_default();
+            stream.set_outbound_route(session.route_chain.clone(), node);
+        }
+        stream
     }
 
     /// Return the session to the pool (or close it) after the logical
@@ -394,8 +409,12 @@ async fn open_on_transport(
     port: u16,
 ) -> Result<AnyStream> {
     let key = pool_key(&client, scope, server, server_port);
+    let route_chain = transport
+        .outbound_route()
+        .map(|route| route.policy_chain.clone())
+        .unwrap_or_default();
     let (read, write) = split(transport);
-    let session = Arc::new(V6ReuseSession::new(client, read, write));
+    let session = Arc::new(V6ReuseSession::new(client, read, write, route_chain));
     if let Err(error) = write_request(&session, host, port).await {
         session.close();
         return Err(error);

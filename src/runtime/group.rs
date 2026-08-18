@@ -3775,10 +3775,21 @@ impl PolicyEngine {
         {
             let underlying = leaf.underlying.clone();
             let shadow_tls = leaf.shadow_tls.clone();
+            let server = server.clone();
+            let port = *port;
+            let via_scope = if let Some(und) = underlying.as_deref() {
+                let explained = self.explain_policy(und, &server, "TCP").await;
+                if explained.policy_chain.is_empty() {
+                    und.to_string()
+                } else {
+                    explained.policy_chain.join("::")
+                }
+            } else {
+                "DIRECT".to_string()
+            };
             let reuse_scope = format!(
-                "{:p}:{policy}:{}:shadow={}",
+                "{:p}:{policy}:{via_scope}:shadow={}",
                 Arc::as_ptr(self),
-                underlying.as_deref().unwrap_or("DIRECT"),
                 shadow_tls
                     .as_ref()
                     .map_or(0, |config| config.version().as_u8())
@@ -3788,61 +3799,57 @@ impl PolicyEngine {
                 user_key.as_bytes().to_vec(),
                 *mode,
             );
-            let route_chain = chain.clone();
-            let server = server.clone();
-            let port = *port;
-            return finish_outbound_route(
-                crate::runtime::outbound::snell::v6::reuse::dial_reused(
-                    client,
-                    &reuse_scope,
-                    &server,
-                    port,
-                    target_host,
-                    target_port,
-                    || async {
-                        let transport = if let Some(und) = underlying.as_deref() {
-                            self.dial_inner(
-                                und,
-                                &server,
-                                port,
-                                chain.clone(),
-                                DialContext::unresolved(dial_context.probe_resolver.clone()),
-                            )
-                            .await
-                            .with_context(|| {
-                                format!("underlying-proxy `{und}` to {server}:{port}")
-                            })?
-                        } else {
-                            AnyStream::new(
-                                crate::runtime::outbound::tcp_connect(
-                                    &server,
-                                    port,
-                                    leaf_dial_opts,
-                                )
+            let result = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+                client,
+                &reuse_scope,
+                &server,
+                port,
+                target_host,
+                target_port,
+                || async {
+                    let transport = if let Some(und) = underlying.as_deref() {
+                        self.dial_inner(
+                            und,
+                            &server,
+                            port,
+                            chain.clone(),
+                            DialContext::unresolved(dial_context.probe_resolver.clone()),
+                        )
+                        .await
+                        .with_context(|| format!("underlying-proxy `{und}` to {server}:{port}"))?
+                    } else {
+                        AnyStream::new(
+                            crate::runtime::outbound::tcp_connect(&server, port, leaf_dial_opts)
                                 .await
                                 .with_context(|| format!("snell v6 connect {server}:{port}"))?,
-                            )
-                        };
-                        if let Some(config) = shadow_tls.as_ref() {
-                            crate::runtime::outbound::shadow_tls::wrap(
-                                transport,
-                                &server,
-                                config,
-                                leaf_dial_opts.timeout,
-                            )
-                            .await
-                            .with_context(|| {
-                                format!("ShadowTLS v{} for `{policy}`", config.version().as_u8())
-                            })
-                        } else {
-                            Ok(transport)
-                        }
-                    },
-                )
-                .await,
-                policy,
-                route_chain,
-            );
+                        )
+                    };
+                    if let Some(config) = shadow_tls.as_ref() {
+                        crate::runtime::outbound::shadow_tls::wrap(
+                            transport,
+                            &server,
+                            config,
+                            leaf_dial_opts.timeout,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("ShadowTLS v{} for `{policy}`", config.version().as_u8())
+                        })
+                    } else {
+                        Ok(transport)
+                    }
+                },
+            )
+            .await;
+            let route_chain = match &result {
+                Ok(stream) => stream
+                    .outbound_route()
+                    .map(|route| route.policy_chain.clone())
+                    .filter(|hops| !hops.is_empty())
+                    .unwrap_or_else(|| chain.clone()),
+                Err(_) => chain.clone(),
+            };
+            return finish_outbound_route(result, policy, route_chain);
         }
         // underlying-proxy: first reach the proxy server via another policy.
         let (mut transport, route_chain) = if let Some(und) = &leaf.underlying {
@@ -7908,6 +7915,93 @@ Google = select, Proxy
     }
 
     #[tokio::test]
+    async fn snell_v6_reuse_keeps_via_chain_and_isolates_underlying_members() {
+        use crate::runtime::stream::format_route_chain;
+        use std::sync::atomic::Ordering;
+
+        let (snell_port, snell_task) = start_snell_v6_raw_reuse_listener().await;
+        let (hop_a_port, hop_a_accepts, hop_a_task) = start_repeating_http_connect_proxy().await;
+        let (hop_b_port, hop_b_accepts, hop_b_task) = start_repeating_http_connect_proxy().await;
+        let engine = engine_from_profile(&format!(
+            r#"
+[Proxy]
+HopA = http, 127.0.0.1, {hop_a_port}
+HopB = http, 127.0.0.1, {hop_b_port}
+Neo = snell, 127.0.0.1, {snell_port}, psk=mock-secret, version=6, mode=unsafe-raw, reuse=true, underlying-proxy=Relay
+[Proxy Group]
+Relay = select, HopA, HopB
+Proxy = select, Neo
+"#
+        ));
+        engine.select_member("Proxy", "Neo").await.unwrap();
+        engine.select_member("Relay", "HopA").await.unwrap();
+
+        let mut first = engine
+            .dial("Proxy", "alpha.example.test", 443)
+            .await
+            .unwrap();
+        let first_route = first.outbound_route().unwrap().clone();
+        assert_eq!(first_route.node, "Neo");
+        assert_eq!(
+            format_route_chain(&first_route.policy_chain, &first_route.node),
+            "Proxy -> Neo (via Relay::HopA)"
+        );
+        first.write_all(b"one").await.unwrap();
+        let mut got = [0u8; 3];
+        first.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"one");
+        first.shutdown().await.unwrap();
+        let _ = first.read_to_end(&mut Vec::new()).await;
+        drop(first);
+
+        let mut second = engine.dial("Proxy", "beta.example.test", 80).await.unwrap();
+        let second_route = second.outbound_route().unwrap().clone();
+        assert_eq!(
+            format_route_chain(&second_route.policy_chain, &second_route.node),
+            "Proxy -> Neo (via Relay::HopA)"
+        );
+        second.write_all(b"two").await.unwrap();
+        let mut got = [0u8; 3];
+        second.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"two");
+        second.shutdown().await.unwrap();
+        let _ = second.read_to_end(&mut Vec::new()).await;
+        drop(second);
+        assert_eq!(
+            hop_a_accepts.load(Ordering::SeqCst),
+            1,
+            "pool hit must not open a second underlying CONNECT"
+        );
+        assert_eq!(hop_b_accepts.load(Ordering::SeqCst), 0);
+
+        engine.select_member("Relay", "HopB").await.unwrap();
+        let mut third = engine
+            .dial("Proxy", "gamma.example.test", 443)
+            .await
+            .unwrap();
+        let third_route = third.outbound_route().unwrap().clone();
+        assert_eq!(
+            format_route_chain(&third_route.policy_chain, &third_route.node),
+            "Proxy -> Neo (via Relay::HopB)"
+        );
+        third.write_all(b"tri").await.unwrap();
+        let mut got = [0u8; 3];
+        third.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"tri");
+        drop(third);
+        assert_eq!(hop_b_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hop_a_accepts.load(Ordering::SeqCst),
+            1,
+            "switching Relay must not reuse the previous hop"
+        );
+
+        hop_a_task.abort();
+        hop_b_task.abort();
+        snell_task.abort();
+    }
+
+    #[tokio::test]
     async fn route_explanation_reports_builtin_and_unresolved_paths() {
         let engine = engine_from_profile("");
         let direct = engine.explain_policy("DIRECT", "example.com", "TCP").await;
@@ -7972,6 +8066,106 @@ Balance = load-balance, A, B
                 .await
                 .unwrap();
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+        (port, task)
+    }
+
+    async fn start_repeating_http_connect_proxy() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&accepts);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    loop {
+                        let mut chunk = [0u8; 1024];
+                        let Ok(read) = client.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&chunk[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let Some(authority) = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                    else {
+                        return;
+                    };
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(authority).await else {
+                        return;
+                    };
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (port, accepts, task)
+    }
+
+    async fn start_snell_v6_raw_reuse_listener() -> (u16, tokio::task::JoinHandle<()>) {
+        use crate::runtime::outbound::snell::v6::record::{RawReader, RawWriter};
+        use crate::runtime::outbound::snell::v6::{CMD_CONNECT_V2, REPLY_TUNNEL, REQUEST_VERSION};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (read, write) = tokio::io::split(AnyStream::new(stream));
+                    let mut reader = RawReader::new(read);
+                    let mut writer = RawWriter::new(write);
+                    for _ in 0..8 {
+                        let request = match reader.read_record().await {
+                            Ok(Some(record)) if !record.is_empty() => record,
+                            _ => return,
+                        };
+                        assert_eq!(request.first().copied(), Some(REQUEST_VERSION));
+                        assert_eq!(request.get(1).copied(), Some(CMD_CONNECT_V2));
+                        if writer.write_bytes(&[REPLY_TUNNEL]).await.is_err() {
+                            return;
+                        }
+                        loop {
+                            match reader.read_record().await {
+                                Ok(Some(record)) if record.is_empty() => break,
+                                Ok(Some(record)) => {
+                                    if writer.write_bytes(&record).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                _ => return,
+                            }
+                        }
+                        if writer.write_zero_chunk().await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
         });
         (port, task)
     }

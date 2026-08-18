@@ -1358,4 +1358,136 @@ mod tests {
         assert_eq!(second_server.await.unwrap(), 1);
         crate::runtime::outbound::snell::v6::reuse::clear_scope("stale-scope");
     }
+
+    #[tokio::test]
+    async fn reuse_copies_transport_route_onto_pooled_logical_streams() {
+        let mode = Mode::Default;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode, 2)
+                .await
+                .unwrap()
+        });
+        let hops = vec![
+            "Proxy".into(),
+            "Neo".into(),
+            "Relay".into(),
+            "OIXC".into(),
+            "Fusion".into(),
+        ];
+        let payload: Vec<u8> = (0..64).map(|i| (i % 251) as u8).collect();
+        let stored = hops.clone();
+        let mut conn1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            "route-scope",
+            "snell-v6.example.test",
+            4400,
+            "alpha.example.test",
+            443,
+            || async move {
+                let mut transport = AnyStream::new(a);
+                transport.set_outbound_route(stored, "Fusion".into());
+                Ok(transport)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            conn1
+                .outbound_route()
+                .map(|route| route.policy_chain.clone()),
+            Some(hops.clone())
+        );
+        complete_logical(&mut conn1, &payload).await.unwrap();
+        drop(conn1);
+
+        let mut conn2 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client,
+            "route-scope",
+            "snell-v6.example.test",
+            4400,
+            "beta.example.test",
+            80,
+            || async { panic!("pool hit must not rebuild the physical transport") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            conn2
+                .outbound_route()
+                .map(|route| route.policy_chain.clone()),
+            Some(hops)
+        );
+        complete_logical(&mut conn2, &payload).await.unwrap();
+        drop(conn2);
+        assert_eq!(server.await.unwrap(), 2);
+        crate::runtime::outbound::snell::v6::reuse::clear_scope("route-scope");
+    }
+
+    #[tokio::test]
+    async fn reuse_does_not_share_sessions_across_via_scopes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mode = Mode::Default;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let first_server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode, 1)
+                .await
+                .unwrap()
+        });
+        let builds = std::sync::Arc::new(AtomicUsize::new(0));
+        let payload: Vec<u8> = (0..32).map(|i| (i % 251) as u8).collect();
+        let first_builds = std::sync::Arc::clone(&builds);
+        let mut conn1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            "via:Relay::DMT",
+            "snell-v6.example.test",
+            4400,
+            "alpha.example.test",
+            443,
+            || async move {
+                first_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a))
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn1, &payload).await.unwrap();
+        drop(conn1);
+        assert_eq!(first_server.await.unwrap(), 1);
+
+        let (a2, b2) = tokio::io::duplex(1 << 20);
+        let second_server = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(b2), PSK.as_bytes(), mode, 1)
+                .await
+                .unwrap()
+        });
+        let second_builds = std::sync::Arc::clone(&builds);
+        let mut conn2 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client,
+            "via:Relay::OIXC::Fusion",
+            "snell-v6.example.test",
+            4400,
+            "beta.example.test",
+            80,
+            || async move {
+                second_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a2))
+            },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn2, &payload).await.unwrap();
+        drop(conn2);
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "different via scopes must not share a physical session"
+        );
+        assert_eq!(second_server.await.unwrap(), 1);
+        crate::runtime::outbound::snell::v6::reuse::clear_scope("via:Relay::DMT");
+        crate::runtime::outbound::snell::v6::reuse::clear_scope("via:Relay::OIXC::Fusion");
+    }
 }
