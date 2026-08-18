@@ -17,8 +17,8 @@ export const DEFAULT_BASE_URL = "http://127.0.0.1:6170";
 /**
  * Validate and normalize a user-entered Control API URL. Allows a path
  * prefix (reverse-proxy friendly) but rejects credentials, query strings
- * and fragments; strips trailing slashes so `baseUrl + "/status"` joins
- * cleanly.
+ * and fragments; strips trailing slashes so `baseUrl + "/spike/status"`
+ * joins cleanly.
  */
 export function normalizeBaseUrl(raw: string): string {
 	let url: URL;

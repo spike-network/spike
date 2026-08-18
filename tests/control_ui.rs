@@ -209,13 +209,13 @@ fn ui_shell_and_assets_are_public_but_api_stays_authed() {
     // Control API still requires credentials even with the dashboard on.
     let status = runtime
         .client()
-        .get(format!("{}/status", runtime.base_url))
+        .get(format!("{}/spike/status", runtime.base_url))
         .send()
         .unwrap();
     assert_eq!(status.status(), 401, "API must stay behind auth");
     let status = runtime
         .client()
-        .get(format!("{}/status", runtime.base_url))
+        .get(format!("{}/spike/status", runtime.base_url))
         .header("Authorization", format!("Bearer {CONTROL_PASSWORD}"))
         .send()
         .unwrap();

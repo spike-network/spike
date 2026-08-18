@@ -383,8 +383,26 @@ function timeoutSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
 	return AbortSignal.any(signals);
 }
 
-function nativeApiPath(path: string): string {
-	return path.startsWith("/spike") ? path : `/spike${path}`;
+/** Native Control API lives under `/spike/*`. Compatibility `/v1` is never used. */
+export function nativeApiPath(path: string): string {
+	const separator = path.indexOf("?");
+	const pathname = separator < 0 ? path : path.slice(0, separator);
+	const query = separator < 0 ? "" : path.slice(separator);
+	if (pathname === "/v1" || pathname.startsWith("/v1/")) {
+		throw new SpikeClientError(
+			"embedded UI uses native /spike APIs only",
+			"invalid-config",
+		);
+	}
+	const native =
+		pathname === "/spike" || pathname.startsWith("/spike/")
+			? pathname
+			: `/spike${pathname.startsWith("/") ? pathname : `/${pathname}`}`;
+	return `${native}${query}`;
+}
+
+export function groupSelectPath(group: string): string {
+	return `/spike/groups/${encodeURIComponent(group)}/select`;
 }
 
 export async function apiFetch<T>(
@@ -612,15 +630,15 @@ export async function loadOverview(
 		outbound,
 		policies,
 	] = await Promise.all([
-		apiFetch<StatusResponse>(config, "/status"),
-		apiFetch<GroupsResponse>(config, "/groups"),
-		apiFetch<ConnectionsResponse>(config, "/connections"),
-		optionalProbe<ControlLogs>(config, "/logs?limit=1"),
-		optionalProbe<ControlEvents>(config, "/events?limit=1"),
-		optionalProbe<ControlGroupTestTasks>(config, "/group-tests?limit=1"),
-		optionalProbe<ControlMetrics>(config, "/metrics.json"),
-		optionalProbe<ControlOutbound>(config, "/outbound"),
-		optionalProbe<ControlPolicies>(config, "/policies"),
+		apiFetch<StatusResponse>(config, "/spike/status"),
+		apiFetch<GroupsResponse>(config, "/spike/groups"),
+		apiFetch<ConnectionsResponse>(config, "/spike/connections"),
+		optionalProbe<ControlLogs>(config, "/spike/logs?limit=1"),
+		optionalProbe<ControlEvents>(config, "/spike/events?limit=1"),
+		optionalProbe<ControlGroupTestTasks>(config, "/spike/group-tests?limit=1"),
+		optionalProbe<ControlMetrics>(config, "/spike/metrics.json"),
+		optionalProbe<ControlOutbound>(config, "/spike/outbound"),
+		optionalProbe<ControlPolicies>(config, "/spike/policies"),
 	]);
 	return {
 		fetched_at: new Date().toISOString(),

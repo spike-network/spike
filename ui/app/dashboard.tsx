@@ -43,6 +43,7 @@ import {
 	type StatusResponse,
 	apiFetch,
 	consumeSse,
+	groupSelectPath,
 	dnsQueryRequest,
 	isLogEntry,
 	loadOverview as loadOverviewFromApi,
@@ -398,10 +399,10 @@ export function Dashboard() {
 	const eventSequence = useRef(0);
 	const refreshTimer = useRef<number | null>(null);
 
-	/** Handshake `GET /status`; persists the connection only after success. */
+	/** Handshake `GET /spike/status`; persists the connection only after success. */
 	const connectWith = useCallback(async (candidate: ConnectionConfig) => {
 		try {
-			await apiFetch<StatusResponse>(candidate, "/status");
+			await apiFetch<StatusResponse>(candidate, "/spike/status");
 			saveConnection(candidate);
 			setConnection(candidate);
 			setPhase("connected");
@@ -454,7 +455,7 @@ export function Dashboard() {
 			try {
 				const payload = await apiFetch<ControlLogs>(
 					connection,
-					"/logs?after=0&limit=500",
+					"/spike/logs?after=0&limit=500",
 				);
 				logSequence.current = Math.max(logSequence.current, payload.sequence);
 				const incoming = payload.entries.slice().reverse();
@@ -547,7 +548,10 @@ export function Dashboard() {
 	useEffect(() => {
 		if (phase !== "connected" || !connection) return;
 		let cancelled = false;
-		void apiFetch<ControlGroupTestTasks>(connection, "/group-tests?limit=100")
+		void apiFetch<ControlGroupTestTasks>(
+			connection,
+			"/spike/group-tests?limit=100",
+		)
 			.then((response) => {
 				if (cancelled) return;
 				for (const task of response.tasks.slice().sort((a, b) => a.id - b.id)) {
@@ -605,7 +609,7 @@ export function Dashboard() {
 			try {
 				const metrics = await apiFetch<ControlMetrics>(
 					connection,
-					"/metrics.json",
+					"/spike/metrics.json",
 				);
 				if (cancelled) return;
 				setOverview((current) =>
@@ -642,7 +646,7 @@ export function Dashboard() {
 						setLogStreamState("live");
 						await consumeSse(
 							connection,
-							`/logs/stream?after=${logSequence.current}`,
+							`/spike/logs/stream?after=${logSequence.current}`,
 							controller.signal,
 							(message) => {
 								if (message.event === "log" && isLogEntry(message.data)) {
@@ -696,7 +700,7 @@ export function Dashboard() {
 					try {
 						await consumeSse(
 							connection,
-							`/events/stream?after=${eventSequence.current}`,
+							`/spike/events/stream?after=${eventSequence.current}`,
 							controller.signal,
 							(message) => {
 								if (message.id !== undefined) {
@@ -745,7 +749,7 @@ export function Dashboard() {
 					try {
 						const task = await apiFetch<GroupTestTask>(
 							connection,
-							`/group-tests/${id}`,
+							`/spike/group-tests/${id}`,
 						);
 						if (!stopped) recordGroupTask(task);
 					} catch (pollError) {
@@ -850,9 +854,9 @@ export function Dashboard() {
 	const selectMember = async (group: string, member: string) => {
 		if (!connection) return;
 		const result = await mutate(`select:${group}:${member}`, () =>
-			apiFetch(connection, "/select", {
-				method: "POST",
-				body: { group, member },
+			apiFetch(connection, groupSelectPath(group), {
+				method: "PUT",
+				body: { member },
 			}),
 		);
 		if (result) await loadOverview(true);
@@ -861,7 +865,7 @@ export function Dashboard() {
 	const resumeAutomaticSelection = async (group: string) => {
 		if (!connection) return;
 		const result = await mutate(`auto:${group}`, () =>
-			apiFetch(connection, "/select", { method: "DELETE", body: { group } }),
+			apiFetch(connection, groupSelectPath(group), { method: "DELETE" }),
 		);
 		if (result) await loadOverview(true);
 	};
@@ -875,7 +879,7 @@ export function Dashboard() {
 				try {
 					const task = await apiFetch<GroupTestTask>(
 						connection,
-						"/group-tests",
+						"/spike/group-tests",
 						{ method: "POST", body: taskBody },
 					);
 					return { mode: "async", task } satisfies GroupTestActionResponse;
@@ -888,7 +892,7 @@ export function Dashboard() {
 						const result = await apiFetch<{
 							ok: boolean;
 							results?: ProbeResult[];
-						}>(connection, "/groups/test", {
+						}>(connection, "/spike/groups/test", {
 							method: "POST",
 							body: taskBody,
 							timeoutMs: LEGACY_GROUP_TEST_TIMEOUT_MS,
@@ -923,7 +927,7 @@ export function Dashboard() {
 	const cancelGroupTest = async (task: GroupTestTask) => {
 		if (!connection) return;
 		const result = await mutate<GroupTestTask>(`cancel-test:${task.id}`, () =>
-			apiFetch<GroupTestTask>(connection, `/group-tests/${task.id}`, {
+			apiFetch<GroupTestTask>(connection, `/spike/group-tests/${task.id}`, {
 				method: "DELETE",
 			}),
 		);
@@ -934,7 +938,7 @@ export function Dashboard() {
 		if (!connection) return;
 		if (!window.confirm(`Terminate live connection #${id}?`)) return;
 		const result = await mutate(`kill:${id}`, () =>
-			apiFetch(connection, `/connections/${id}`, { method: "DELETE" }),
+			apiFetch(connection, `/spike/connections/${id}`, { method: "DELETE" }),
 		);
 		if (result) await loadOverview(true);
 	};
@@ -942,7 +946,7 @@ export function Dashboard() {
 	const reloadRuntime = async () => {
 		if (!connection) return;
 		const result = await mutate("reload", () =>
-			apiFetch(connection, "/reload", { method: "POST" }),
+			apiFetch(connection, "/spike/reload", { method: "POST" }),
 		);
 		if (result) await loadOverview();
 	};
@@ -955,7 +959,7 @@ export function Dashboard() {
 		const body: ControlOutboundRequest =
 			mode === "global" ? { mode, policy } : { mode };
 		const result = await mutate<ControlOutbound>(`outbound:${mode}`, () =>
-			apiFetch<ControlOutbound>(connection, "/outbound", {
+			apiFetch<ControlOutbound>(connection, "/spike/outbound", {
 				method: "PUT",
 				body,
 			}),
@@ -975,7 +979,7 @@ export function Dashboard() {
 			() =>
 				apiFetch<ControlProviderRefreshResult>(
 					connection,
-					"/providers/refresh",
+					"/spike/providers/refresh",
 					{ method: "POST", body: id ? { id } : undefined },
 				),
 		);
@@ -1743,7 +1747,10 @@ function ExternalResourcesDialog({
 	const loadProviders = useCallback(async () => {
 		setError("");
 		try {
-			const data = await apiFetch<ControlProviders>(connection, "/providers");
+			const data = await apiFetch<ControlProviders>(
+				connection,
+				"/spike/providers",
+			);
 			setProviders(data.providers);
 			setRefreshing(data.refreshing);
 			setClock(Date.now());
@@ -1808,7 +1815,10 @@ function ExternalResourcesDialog({
 			setClock(Date.now());
 			// Revalidate from GET; stamp again so a stale mtime cannot clobber UI.
 			try {
-				const data = await apiFetch<ControlProviders>(connection, "/providers");
+				const data = await apiFetch<ControlProviders>(
+					connection,
+					"/spike/providers",
+				);
 				setProviders(stampRefreshed(data.providers, id, startedUnix));
 				setRefreshing(data.refreshing);
 				setClock(Date.now());
@@ -2865,7 +2875,7 @@ function DiagnosticsView({
 		try {
 			const result = await apiFetch<RouteExplanation>(
 				connection,
-				"/rules/explain",
+				"/spike/rules/explain",
 				{ method: "POST", body: context },
 			);
 			setRouteResult(result);
@@ -2904,10 +2914,14 @@ function DiagnosticsView({
 			return;
 		}
 		try {
-			const result = await apiFetch<DnsQueryResult>(connection, "/dns/query", {
-				method: "POST",
-				body: request,
-			});
+			const result = await apiFetch<DnsQueryResult>(
+				connection,
+				"/spike/dns/query",
+				{
+					method: "POST",
+					body: request,
+				},
+			);
 			setDnsResult(result);
 		} catch (requestError) {
 			setDnsResult(null);
@@ -2933,9 +2947,13 @@ function DiagnosticsView({
 		setDnsError("");
 		setDnsNotice("");
 		try {
-			const result = await apiFetch<DnsFlushResult>(connection, "/dns/flush", {
-				method: "POST",
-			});
+			const result = await apiFetch<DnsFlushResult>(
+				connection,
+				"/spike/dns/flush",
+				{
+					method: "POST",
+				},
+			);
 			setDnsNotice(
 				`Flushed ${result.cache_entries_removed} cached address entries and ${result.fake_ip_entries_removed} fake-IP mappings at revision ${result.revision}.`,
 			);
