@@ -77,6 +77,12 @@ impl RunningSpike {
             "$httpAPI('GET', '/v1/not-mapped', {}, function(result) { $done(result); });\n",
         )
         .unwrap();
+        let cron_script = dir.join("cron.js");
+        std::fs::write(
+            &cron_script,
+            "$done({trigger: $trigger, cron: $cronexp});\n",
+        )
+        .unwrap();
         let profile = dir.join("profile.conf");
         std::fs::write(
             &profile,
@@ -85,9 +91,11 @@ impl RunningSpike {
                  [Proxy]\nA = http, 127.0.0.1, 8001\nB = http, 127.0.0.1, 8002\n\
                  [Proxy Group]\nSelect = select, A, B, DIRECT\n\
                  [Script]\napi = type=generic,script-path={}\nbad = type=generic,script-path={}\n\
+                 nightly = type=cron,cronexp=\"0 2 * * *\",script-path={}\n\
                  [Rule]\nFINAL,Select\n",
                 script.display(),
-                bad_script.display()
+                bad_script.display(),
+                cron_script.display()
             ),
         )
         .unwrap();
@@ -407,4 +415,36 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     assert_eq!(script_text["ok"], true);
     assert_eq!(script_text["result"]["trigger"], "http-api");
     assert_eq!(script_text["result"]["cron"], "* * * * *");
+
+    let cron = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/scripting/cron/evaluate", runtime.base_url),
+            serde_json::json!({ "script_name": "nightly" }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert_eq!(cron["ok"], true);
+    assert_eq!(cron["name"], "nightly");
+    assert_eq!(cron["result"]["trigger"], "http-api");
+    assert_eq!(cron["result"]["cron"], "0 2 * * *");
+
+    let not_cron = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/scripting/cron/evaluate", runtime.base_url),
+            serde_json::json!({ "script_name": "api" }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert!(
+        not_cron["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a cron script")
+    );
 }

@@ -744,6 +744,45 @@ impl ControlPlane {
         }
     }
 
+    pub(crate) async fn evaluate_cron_script_by_name(&self, body: &Value) -> Result<Value> {
+        let Some(name) = body
+            .get("script_name")
+            .or_else(|| body.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            return Ok(control_error_value("script_name is required"));
+        };
+        let snap = self.current();
+        let Some(script) = snap.scripts.find(name) else {
+            return Ok(control_error_value(format!(
+                "script `{name}` is not defined"
+            )));
+        };
+        if script.kind != crate::runtime::script::ScriptKind::Cron {
+            return Ok(control_error_value(format!(
+                "script `{name}` is not a cron script"
+            )));
+        }
+        match snap
+            .scripts
+            .run_named(
+                name,
+                Some("http-api"),
+                crate::runtime::script::ScriptInput::default(),
+            )
+            .await
+        {
+            Ok(output) => Ok(serde_json::json!({
+                "ok": true,
+                "name": name,
+                "result": output.value,
+            })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
     pub fn outbound(&self) -> crate::runtime::ControlOutbound {
         let snapshot = self.state.load();
         let (mode, global_policy) = snapshot.router.outbound_mode();
@@ -965,9 +1004,7 @@ impl ControlPlane {
                 }))
             }
             ("POST", "/scripting/evaluate") => self.evaluate_http_api_script(&body).await,
-            ("POST", "/scripting/cron/evaluate") => Ok(surge_unsupported_value(
-                "cron script evaluation by name is not mapped yet; use Spike native /spike/scripts/evaluate for configured scripts",
-            )),
+            ("POST", "/scripting/cron/evaluate") => self.evaluate_cron_script_by_name(&body).await,
             ("GET", "/devices") | ("POST", "/devices") | ("GET", "/resources/devices-icon") => {
                 Ok(surge_unsupported_value(
                     "device management is macOS product-surface behavior and is not mapped for the Linux headless runtime",
@@ -3517,6 +3554,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/rules/explain", post(control_route_explain))
         .route("/scripts", get(control_scripts))
         .route("/scripts/evaluate", post(control_script_evaluate))
+        .route("/scripts/cron/evaluate", post(control_script_cron_evaluate))
 }
 
 fn surge_compat_routes() -> AxumRouter<ControlApiState> {
@@ -3590,7 +3628,7 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             )
             .route(
                 &format!("{prefix}/scripting/cron/evaluate"),
-                post(surge_unsupported),
+                post(control_script_cron_evaluate),
             )
             .route(
                 &format!("{prefix}/devices"),
@@ -3959,6 +3997,26 @@ async fn control_script_evaluate(State(state): State<ControlApiState>, body: Byt
         Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid script evaluate JSON"),
     };
     match state.plane.evaluate_http_api_script(&request).await {
+        Ok(value) => {
+            if value.get("error").and_then(Value::as_str).is_some() {
+                control_json(StatusCode::BAD_REQUEST, value)
+            } else {
+                control_json(StatusCode::OK, value)
+            }
+        }
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_script_cron_evaluate(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let request = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid cron evaluate JSON"),
+    };
+    match state.plane.evaluate_cron_script_by_name(&request).await {
         Ok(value) => {
             if value.get("error").and_then(Value::as_str).is_some() {
                 control_json(StatusCode::BAD_REQUEST, value)
