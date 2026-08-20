@@ -1678,6 +1678,20 @@ impl ControlPlane {
         provider_cache_only: bool,
     ) -> Result<crate::runtime::ControlReload> {
         let _reload_guard = self.reload_lock.lock().await;
+        self.reload_snapshot_locked(
+            scheduled_provider_refresh,
+            force_provider_refresh,
+            provider_cache_only,
+        )
+        .await
+    }
+
+    async fn reload_snapshot_locked(
+        &self,
+        scheduled_provider_refresh: bool,
+        force_provider_refresh: bool,
+        provider_cache_only: bool,
+    ) -> Result<crate::runtime::ControlReload> {
         let _device_guard = self.device_lock.lock().await;
         let current = self.state.load_full();
         let revision = current
@@ -2342,6 +2356,7 @@ impl ControlPlane {
     }
 
     pub(crate) async fn switch_named_profile(&self, name: &str) -> Result<Value> {
+        let _reload_guard = self.reload_lock.lock().await;
         self.check_named_profile(name)?;
         let next = self.resolve_named_profile(name)?;
         let previous = self.active_profile_path();
@@ -2352,18 +2367,26 @@ impl ControlPlane {
                 .unwrap_or_else(|error| error.into_inner());
             *guard = next;
         }
-        match self.reload().await {
-            Ok(reload) => Ok(serde_json::json!({
-                "ok": true,
-                "name": name,
-                "revision": reload.revision,
-            })),
+        match self.reload_snapshot_locked(false, false, false).await {
+            Ok(reload) => {
+                self.provider_refresh_notify.notify_one();
+                self.events.publish("runtime.reloaded", &reload);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "name": name.trim(),
+                    "revision": reload.revision,
+                }))
+            }
             Err(error) => {
                 let mut guard = self
                     .active_profile
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 *guard = previous;
+                self.events.publish(
+                    "runtime.reload-failed",
+                    serde_json::json!({ "error": format!("{error:#}") }),
+                );
                 Err(error)
             }
         }

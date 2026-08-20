@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CONTROL_PASSWORD: &str = "control-secret";
@@ -691,4 +692,61 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
         .unwrap(),
     );
     assert_eq!(switched["ok"], true);
+
+    for (name, marker) in [
+        ("race-a", "profile-race-a-marker"),
+        ("race-b", "profile-race-b-marker"),
+    ] {
+        std::fs::write(
+            runtime.dir.join(format!("{name}.conf")),
+            format!("[General]\nloglevel = error\n# {marker}\n[Rule]\nFINAL,DIRECT\n"),
+        )
+        .unwrap();
+    }
+    for _ in 0..12 {
+        let barrier = Arc::new(Barrier::new(3));
+        let handles = ["race-a", "race-b"].map(|name| {
+            let barrier = Arc::clone(&barrier);
+            let url = format!("{}/v1/profiles/switch", runtime.base_url);
+            std::thread::spawn(move || {
+                let client = Client::new();
+                barrier.wait();
+                response_json(
+                    post_json(&client, url, serde_json::json!({ "name": name }))
+                        .header("X-Key", CONTROL_PASSWORD)
+                        .send()
+                        .unwrap(),
+                )
+            })
+        });
+        barrier.wait();
+        let responses = handles.map(|handle| handle.join().unwrap());
+        assert!(responses.iter().all(|response| response["ok"] == true));
+        let latest = responses
+            .iter()
+            .max_by_key(|response| response["revision"].as_u64().unwrap())
+            .unwrap();
+        let current = response_json(
+            client
+                .get(format!(
+                    "{}/v1/profiles/current?sensitive=0",
+                    runtime.base_url
+                ))
+                .header("X-Key", CONTROL_PASSWORD)
+                .send()
+                .unwrap(),
+        );
+        let expected_marker = match latest["name"].as_str().unwrap() {
+            "race-a" => "profile-race-a-marker",
+            "race-b" => "profile-race-b-marker",
+            name => panic!("unexpected switched profile {name}"),
+        };
+        assert!(
+            current["profile"]
+                .as_str()
+                .unwrap()
+                .contains(expected_marker),
+            "latest response {latest} does not match active profile {current}"
+        );
+    }
 }
