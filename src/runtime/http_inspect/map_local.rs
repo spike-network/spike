@@ -121,25 +121,25 @@ impl MapLocalRules {
         self.rules.is_empty()
     }
 
-    pub(crate) fn resolve(&self, url: &str) -> Result<Option<MappedResponse>> {
+    pub(crate) async fn resolve(&self, url: &str) -> Result<Option<MappedResponse>> {
         for rule in &self.rules {
             if !rule.url_pattern.is_match(url) {
                 continue;
             }
-            return Ok(Some(rule.render()?));
+            return Ok(Some(rule.render().await?));
         }
         Ok(None)
     }
 }
 
 impl MapLocalRule {
-    fn render(&self) -> Result<MappedResponse> {
+    async fn render(&self) -> Result<MappedResponse> {
         let (body, default_type) = match &self.data {
             MapLocalData::Text(text) => (text.as_bytes().to_vec(), "text/plain"),
             MapLocalData::TinyGif => (TINY_GIF.to_vec(), "image/gif"),
             MapLocalData::Base64(bytes) => (bytes.clone(), "application/octet-stream"),
             MapLocalData::File(path) => {
-                let bytes = std::fs::read(path).with_context(|| {
+                let bytes = tokio::fs::read(path).await.with_context(|| {
                     format!("Map Local file `{}` is unreadable", path.display())
                 })?;
                 if bytes.len() > MAX_MAP_LOCAL_BYTES {
@@ -346,8 +346,8 @@ fn mime_from_extension(ext: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn text_rule_renders_status_and_default_type() {
+    #[tokio::test]
+    async fn text_rule_renders_status_and_default_type() {
         let rules =
             MapLocalRules {
                 rules: vec![parse_map_local(
@@ -358,6 +358,7 @@ mod tests {
             };
         let mapped = rules
             .resolve("http://mock.example.test/json")
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(mapped.status, 500);
@@ -367,8 +368,8 @@ mod tests {
         assert!(response.contains("Content-Type: text/plain"));
     }
 
-    #[test]
-    fn accepts_remote_file_urls() {
+    #[tokio::test]
+    async fn accepts_remote_file_urls() {
         let rule = parse_map_local(
             r#"^http://mock.example.test/ data-type=file data="https://example.test/a.json""#,
             Path::new("."),
@@ -377,7 +378,7 @@ mod tests {
         assert!(
             matches!(rule.data, MapLocalData::RemoteUrl(ref url) if url == "https://example.test/a.json")
         );
-        let error = rule.render().unwrap_err().to_string();
+        let error = rule.render().await.unwrap_err().to_string();
         assert!(error.contains("was not fetched"), "{error}");
         assert!(!error.contains("example.test/a.json"), "{error}");
     }
@@ -432,6 +433,7 @@ mod tests {
         origin.await.unwrap();
         let mapped = rules
             .resolve("http://mock.example.test/json")
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(mapped.status, 200);
@@ -444,5 +446,36 @@ mod tests {
                     && value == "application/json")
         );
         let _ = std::fs::remove_dir_all(cache_dir);
+    }
+
+    #[tokio::test]
+    async fn reads_local_file_without_blocking_the_runtime_thread() {
+        let path = std::env::temp_dir().join(format!(
+            "spike-map-local-file-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::write(&path, b"mapped").await.unwrap();
+        let rules = MapLocalRules {
+            rules: vec![
+                parse_map_local(
+                    &format!(
+                        r#"^http://mock.example.test/file data-type=file data="{}""#,
+                        path.display()
+                    ),
+                    Path::new("."),
+                )
+                .unwrap(),
+            ],
+        };
+        let mapped = rules
+            .resolve("http://mock.example.test/file")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapped.body, b"mapped");
+        let _ = tokio::fs::remove_file(path).await;
     }
 }

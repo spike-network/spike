@@ -1976,7 +1976,7 @@ async fn write_map_local_response<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(mapped) = ctx.http_inspect.map_local.resolve(url)? else {
+    let Some(mapped) = ctx.http_inspect.map_local.resolve(url).await? else {
         return Ok(false);
     };
     discard_request_body(client, headers).await?;
@@ -2519,7 +2519,7 @@ async fn handle_h2_stream(
             return Err(error);
         }
     }
-    if let Some(mapped) = ctx.http_inspect.map_local.resolve(&request_url)? {
+    if let Some(mapped) = ctx.http_inspect.map_local.resolve(&request_url).await? {
         if request_body.is_none() {
             let _ = drain_h2_body(&mut recv_body).await;
         }
