@@ -37,14 +37,38 @@ const UDP_PRIORITY_BURST: usize = 8;
 const IPV4_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IPV4_FRAGMENT_DATAGRAMS: usize = 256;
 const MAX_IPV4_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IPV4_FRAGMENTS_PER_DATAGRAM: usize = 1024;
+const MAX_IPV4_FRAGMENT_ENTRIES: usize = 65_536;
 const IPV6_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IPV6_FRAGMENT_DATAGRAMS: usize = 256;
 const MAX_IPV6_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IPV6_FRAGMENTS_PER_DATAGRAM: usize = 1024;
+const MAX_IPV6_FRAGMENT_ENTRIES: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TunEgressClass {
     Tcp,
     Udp,
+}
+
+/// Existing fragment ranges are kept non-overlapping, so only the closest
+/// predecessor and successor can intersect a new range.
+fn fragment_overlaps_neighbors(
+    fragments: &BTreeMap<usize, Vec<u8>>,
+    start: usize,
+    end: usize,
+) -> bool {
+    if fragments
+        .range(..=start)
+        .next_back()
+        .is_some_and(|(&offset, fragment)| offset.saturating_add(fragment.len()) > start)
+    {
+        return true;
+    }
+    fragments
+        .range(start..)
+        .next()
+        .is_some_and(|(&offset, _)| offset < end)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +84,7 @@ struct Ipv4FragmentDatagram {
     header: Option<Vec<u8>>,
     fragments: BTreeMap<usize, Vec<u8>>,
     total_payload_len: Option<usize>,
+    contiguous_payload_len: usize,
     buffered_bytes: usize,
 }
 
@@ -70,6 +95,7 @@ impl Ipv4FragmentDatagram {
             header: None,
             fragments: BTreeMap::new(),
             total_payload_len: None,
+            contiguous_payload_len: 0,
             buffered_bytes: 0,
         }
     }
@@ -79,6 +105,7 @@ impl Ipv4FragmentDatagram {
 struct Ipv4FragmentReassembler {
     datagrams: HashMap<Ipv4FragmentKey, Ipv4FragmentDatagram>,
     buffered_bytes: usize,
+    buffered_entries: usize,
 }
 
 impl Ipv4FragmentReassembler {
@@ -97,7 +124,15 @@ impl Ipv4FragmentReassembler {
             .datagrams
             .entry(metadata.key)
             .or_insert_with(|| Ipv4FragmentDatagram::new(now));
+        if datagram.fragments.len() >= MAX_IPV4_FRAGMENTS_PER_DATAGRAM {
+            self.remove(&metadata.key);
+            return Err("IPv4 fragmented datagram has too many fragments");
+        }
         let payload = packet[metadata.header_len..metadata.total_len].to_vec();
+        if payload.is_empty() {
+            self.remove(&metadata.key);
+            return Err("empty IPv4 fragments are not accepted");
+        }
         let payload_end = metadata
             .offset
             .checked_add(payload.len())
@@ -117,10 +152,7 @@ impl Ipv4FragmentReassembler {
             self.remove(&metadata.key);
             return Err("IPv4 fragment exceeds the final datagram length");
         }
-        if datagram.fragments.iter().any(|(&offset, existing)| {
-            let existing_end = offset + existing.len();
-            metadata.offset < existing_end && offset < payload_end
-        }) {
+        if fragment_overlaps_neighbors(&datagram.fragments, metadata.offset, payload_end) {
             self.remove(&metadata.key);
             return Err("overlapping IPv4 fragments are not accepted");
         }
@@ -141,8 +173,10 @@ impl Ipv4FragmentReassembler {
                 .is_some_and(|total| total != payload_end)
                 || datagram
                     .fragments
-                    .iter()
-                    .any(|(&offset, fragment)| offset.saturating_add(fragment.len()) > payload_end)
+                    .last_key_value()
+                    .is_some_and(|(&offset, fragment)| {
+                        offset.saturating_add(fragment.len()) > payload_end
+                    })
             {
                 self.remove(&metadata.key);
                 return Err("conflicting final IPv4 fragment lengths");
@@ -151,22 +185,27 @@ impl Ipv4FragmentReassembler {
         }
         datagram.buffered_bytes += payload.len();
         self.buffered_bytes += payload.len();
+        self.buffered_entries += 1;
         datagram.fragments.insert(metadata.offset, payload);
+        while let Some(fragment_len) = datagram
+            .fragments
+            .get(&datagram.contiguous_payload_len)
+            .map(Vec::len)
+        {
+            datagram.contiguous_payload_len += fragment_len;
+        }
         if self.buffered_bytes > MAX_IPV4_FRAGMENT_BYTES {
             self.remove(&metadata.key);
             return Err("IPv4 fragment reassembly memory limit reached");
         }
+        if self.buffered_entries > MAX_IPV4_FRAGMENT_ENTRIES {
+            self.remove(&metadata.key);
+            return Err("IPv4 fragment reassembly entry limit reached");
+        }
         let complete = datagram.header.is_some()
-            && datagram.total_payload_len.is_some_and(|total| {
-                let mut cursor = 0usize;
-                for (&offset, fragment) in &datagram.fragments {
-                    if offset != cursor {
-                        return false;
-                    }
-                    cursor += fragment.len();
-                }
-                cursor == total
-            });
+            && datagram
+                .total_payload_len
+                .is_some_and(|total| datagram.contiguous_payload_len == total);
         if !complete {
             return Ok(None);
         }
@@ -175,6 +214,9 @@ impl Ipv4FragmentReassembler {
             .remove(&metadata.key)
             .expect("complete fragment datagram must remain present");
         self.buffered_bytes = self.buffered_bytes.saturating_sub(datagram.buffered_bytes);
+        self.buffered_entries = self
+            .buffered_entries
+            .saturating_sub(datagram.fragments.len());
         let mut packet = datagram
             .header
             .take()
@@ -221,6 +263,9 @@ impl Ipv4FragmentReassembler {
     fn remove(&mut self, key: &Ipv4FragmentKey) {
         if let Some(datagram) = self.datagrams.remove(key) {
             self.buffered_bytes = self.buffered_bytes.saturating_sub(datagram.buffered_bytes);
+            self.buffered_entries = self
+                .buffered_entries
+                .saturating_sub(datagram.fragments.len());
         }
     }
 }
@@ -239,6 +284,7 @@ struct Ipv6FragmentDatagram {
     next_header: Option<u8>,
     fragments: BTreeMap<usize, Vec<u8>>,
     total_payload_len: Option<usize>,
+    contiguous_payload_len: usize,
     buffered_bytes: usize,
 }
 
@@ -251,6 +297,7 @@ impl Ipv6FragmentDatagram {
             next_header: None,
             fragments: BTreeMap::new(),
             total_payload_len: None,
+            contiguous_payload_len: 0,
             buffered_bytes: 0,
         }
     }
@@ -260,6 +307,7 @@ impl Ipv6FragmentDatagram {
 struct Ipv6FragmentReassembler {
     datagrams: HashMap<Ipv6FragmentKey, Ipv6FragmentDatagram>,
     buffered_bytes: usize,
+    buffered_entries: usize,
 }
 
 impl Ipv6FragmentReassembler {
@@ -268,6 +316,10 @@ impl Ipv6FragmentReassembler {
         let Some(metadata) = ipv6_fragment_metadata(&packet)? else {
             return Ok(Some(packet));
         };
+        if metadata.fragment_payload_offset == metadata.total_len {
+            self.remove(&metadata.key);
+            return Err("empty IPv6 fragments are not accepted");
+        }
         if metadata.offset == 0 && !metadata.more_fragments {
             return normalize_atomic_ipv6_fragment(packet, &metadata).map(Some);
         }
@@ -280,7 +332,15 @@ impl Ipv6FragmentReassembler {
             .datagrams
             .entry(metadata.key)
             .or_insert_with(|| Ipv6FragmentDatagram::new(now));
+        if datagram.fragments.len() >= MAX_IPV6_FRAGMENTS_PER_DATAGRAM {
+            self.remove(&metadata.key);
+            return Err("IPv6 fragmented datagram has too many fragments");
+        }
         let payload = packet[metadata.fragment_payload_offset..metadata.total_len].to_vec();
+        if payload.is_empty() {
+            self.remove(&metadata.key);
+            return Err("empty IPv6 fragments are not accepted");
+        }
         let payload_end = metadata
             .offset
             .checked_add(payload.len())
@@ -300,10 +360,7 @@ impl Ipv6FragmentReassembler {
             self.remove(&metadata.key);
             return Err("IPv6 fragment exceeds the final datagram length");
         }
-        if datagram.fragments.iter().any(|(&offset, existing)| {
-            let existing_end = offset + existing.len();
-            metadata.offset < existing_end && offset < payload_end
-        }) {
+        if fragment_overlaps_neighbors(&datagram.fragments, metadata.offset, payload_end) {
             self.remove(&metadata.key);
             return Err("overlapping IPv6 fragments are not accepted");
         }
@@ -334,8 +391,10 @@ impl Ipv6FragmentReassembler {
                 .is_some_and(|total| total != payload_end)
                 || datagram
                     .fragments
-                    .iter()
-                    .any(|(&offset, fragment)| offset.saturating_add(fragment.len()) > payload_end)
+                    .last_key_value()
+                    .is_some_and(|(&offset, fragment)| {
+                        offset.saturating_add(fragment.len()) > payload_end
+                    })
             {
                 self.remove(&metadata.key);
                 return Err("conflicting final IPv6 fragment lengths");
@@ -344,22 +403,27 @@ impl Ipv6FragmentReassembler {
         }
         datagram.buffered_bytes += payload.len();
         self.buffered_bytes += payload.len();
+        self.buffered_entries += 1;
         datagram.fragments.insert(metadata.offset, payload);
+        while let Some(fragment_len) = datagram
+            .fragments
+            .get(&datagram.contiguous_payload_len)
+            .map(Vec::len)
+        {
+            datagram.contiguous_payload_len += fragment_len;
+        }
         if self.buffered_bytes > MAX_IPV6_FRAGMENT_BYTES {
             self.remove(&metadata.key);
             return Err("IPv6 fragment reassembly memory limit reached");
         }
+        if self.buffered_entries > MAX_IPV6_FRAGMENT_ENTRIES {
+            self.remove(&metadata.key);
+            return Err("IPv6 fragment reassembly entry limit reached");
+        }
         let complete = datagram.unfragmentable.is_some()
-            && datagram.total_payload_len.is_some_and(|total| {
-                let mut cursor = 0usize;
-                for (&offset, fragment) in &datagram.fragments {
-                    if offset != cursor {
-                        return false;
-                    }
-                    cursor += fragment.len();
-                }
-                cursor == total
-            });
+            && datagram
+                .total_payload_len
+                .is_some_and(|total| datagram.contiguous_payload_len == total);
         if !complete {
             return Ok(None);
         }
@@ -368,6 +432,9 @@ impl Ipv6FragmentReassembler {
             .remove(&metadata.key)
             .expect("complete IPv6 fragment datagram must remain present");
         self.buffered_bytes = self.buffered_bytes.saturating_sub(datagram.buffered_bytes);
+        self.buffered_entries = self
+            .buffered_entries
+            .saturating_sub(datagram.fragments.len());
         let mut packet = datagram
             .unfragmentable
             .take()
@@ -412,6 +479,9 @@ impl Ipv6FragmentReassembler {
     fn remove(&mut self, key: &Ipv6FragmentKey) {
         if let Some(datagram) = self.datagrams.remove(key) {
             self.buffered_bytes = self.buffered_bytes.saturating_sub(datagram.buffered_bytes);
+            self.buffered_entries = self
+                .buffered_entries
+                .saturating_sub(datagram.fragments.len());
         }
     }
 }
@@ -3193,6 +3263,69 @@ mod tests {
     }
 
     #[test]
+    fn bounds_eight_byte_ipv4_fragment_storm_by_datagram_and_global_entries() {
+        fn fragment(identification: u16, offset_units: u16) -> Vec<u8> {
+            let mut packet = vec![0u8; 28];
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+            packet[4..6].copy_from_slice(&identification.to_be_bytes());
+            packet[6..8].copy_from_slice(&(0x2000 | offset_units).to_be_bytes());
+            packet[8] = 64;
+            packet[9] = 17;
+            packet[12..16].copy_from_slice(&Ipv4Addr::new(192, 0, 2, 10).octets());
+            packet[16..20].copy_from_slice(&Ipv4Addr::new(198, 51, 100, 20).octets());
+            packet[20..].fill((offset_units & 0xff) as u8);
+            let checksum = internet_checksum(&[&packet[..20]]);
+            packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+            packet
+        }
+
+        let now = Instant::now();
+        let mut per_datagram = Ipv4FragmentReassembler::default();
+        for offset in 0..MAX_IPV4_FRAGMENTS_PER_DATAGRAM as u16 {
+            assert!(
+                per_datagram
+                    .push(fragment(0x5050, offset), now)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            per_datagram.buffered_entries,
+            MAX_IPV4_FRAGMENTS_PER_DATAGRAM
+        );
+        assert!(
+            per_datagram
+                .push(
+                    fragment(0x5050, MAX_IPV4_FRAGMENTS_PER_DATAGRAM as u16),
+                    now,
+                )
+                .is_err()
+        );
+        assert!(per_datagram.datagrams.is_empty());
+        assert_eq!(per_datagram.buffered_entries, 0);
+        assert_eq!(per_datagram.buffered_bytes, 0);
+
+        const ENTRIES_PER_DATAGRAM: usize = 512;
+        let mut global = Ipv4FragmentReassembler::default();
+        for entry in 0..MAX_IPV4_FRAGMENT_ENTRIES {
+            let identification = u16::try_from(entry / ENTRIES_PER_DATAGRAM).unwrap();
+            let offset = u16::try_from(entry % ENTRIES_PER_DATAGRAM).unwrap();
+            assert!(
+                global
+                    .push(fragment(identification, offset), now)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(global.buffered_entries, MAX_IPV4_FRAGMENT_ENTRIES);
+        let next_identification =
+            u16::try_from(MAX_IPV4_FRAGMENT_ENTRIES / ENTRIES_PER_DATAGRAM).unwrap();
+        assert!(global.push(fragment(next_identification, 0), now).is_err());
+        assert_eq!(global.buffered_entries, MAX_IPV4_FRAGMENT_ENTRIES);
+    }
+
+    #[test]
     fn reassembles_out_of_order_ipv6_udp_fragments_with_extension_header() {
         let original = ipv6_udp_packet(&vec![0x5a; 256]);
         let fragments = fragment_ipv6_packet(&original, 128, 0x1234_5678, true);
@@ -3283,6 +3416,42 @@ mod tests {
         }
         assert_eq!(reassembler.datagrams.len(), MAX_IPV6_FRAGMENT_DATAGRAMS);
         assert!(reassembler.buffered_bytes <= MAX_IPV6_FRAGMENT_BYTES);
+    }
+
+    #[test]
+    fn bounds_eight_byte_ipv6_fragment_storm_per_datagram() {
+        fn fragment(offset_units: u16) -> Vec<u8> {
+            let mut packet = vec![0u8; 56];
+            packet[0] = 0x60;
+            packet[4..6].copy_from_slice(&16u16.to_be_bytes());
+            packet[6] = 44;
+            packet[7] = 64;
+            packet[8..24].copy_from_slice(&"2001:db8:1::10".parse::<Ipv6Addr>().unwrap().octets());
+            packet[24..40].copy_from_slice(&"2001:db8:2::20".parse::<Ipv6Addr>().unwrap().octets());
+            packet[40] = 17;
+            packet[42..44].copy_from_slice(&((offset_units << 3) | 1).to_be_bytes());
+            packet[44..48].copy_from_slice(&0x5050_6060u32.to_be_bytes());
+            packet[48..].fill((offset_units & 0xff) as u8);
+            packet
+        }
+
+        let now = Instant::now();
+        let mut reassembler = Ipv6FragmentReassembler::default();
+        for offset in 0..MAX_IPV6_FRAGMENTS_PER_DATAGRAM as u16 {
+            assert!(reassembler.push(fragment(offset), now).unwrap().is_none());
+        }
+        assert_eq!(
+            reassembler.buffered_entries,
+            MAX_IPV6_FRAGMENTS_PER_DATAGRAM
+        );
+        assert!(
+            reassembler
+                .push(fragment(MAX_IPV6_FRAGMENTS_PER_DATAGRAM as u16), now)
+                .is_err()
+        );
+        assert!(reassembler.datagrams.is_empty());
+        assert_eq!(reassembler.buffered_entries, 0);
+        assert_eq!(reassembler.buffered_bytes, 0);
     }
 
     #[test]
