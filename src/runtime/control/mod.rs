@@ -1291,6 +1291,7 @@ impl ControlPlane {
                 activate_selection_state: false,
                 remote_policy: Some(&current),
                 reuse_geoip: Some(&current.geoip),
+                installed_modules_dir: None,
                 runtime_metrics: &runtime_metrics,
             },
         )
@@ -1727,6 +1728,7 @@ impl ControlPlane {
                 activate_selection_state: false,
                 remote_policy: Some(&current),
                 reuse_geoip: None,
+                installed_modules_dir: None,
                 runtime_metrics: &runtime_metrics,
             },
         )
@@ -1864,7 +1866,11 @@ impl ControlPlane {
         Ok(reload)
     }
 
-    async fn validate_profile_candidate_locked(&self, profile_path: &Path) -> Result<()> {
+    async fn validate_profile_candidate_locked(
+        &self,
+        profile_path: &Path,
+        installed_modules_dir: Option<&Path>,
+    ) -> Result<()> {
         let current = self.state.load_full();
         let revision = current
             .revision
@@ -1898,6 +1904,7 @@ impl ControlPlane {
                 activate_selection_state: false,
                 remote_policy: Some(&current),
                 reuse_geoip: None,
+                installed_modules_dir,
                 runtime_metrics: &runtime_metrics,
             },
         )
@@ -2538,39 +2545,44 @@ impl ControlPlane {
     }
 
     async fn update_modules(&self, body: &Value) -> Result<Value> {
-        let catalog = self.module_catalog()?;
         if let Some(name) = body.get("uninstall").and_then(Value::as_str) {
-            catalog.uninstall(name)?;
-            if let Err(error) = self.reload().await {
-                return Ok(control_error_value(format!("{error:#}")));
-            }
-            return self.list_modules();
+            let name = name.to_owned();
+            return self
+                .commit_module_update(move |catalog| catalog.uninstall(&name))
+                .await;
         }
         if let Some(names) = body.get("uninstall").and_then(Value::as_array) {
-            for name in names {
-                let Some(name) = name.as_str() else {
+            let mut uninstall = Vec::with_capacity(names.len());
+            for value in names {
+                let Some(name) = value.as_str() else {
                     return Ok(control_error_value("uninstall names must be strings"));
                 };
-                catalog.uninstall(name)?;
+                uninstall.push(name.to_owned());
             }
-            if let Err(error) = self.reload().await {
-                return Ok(control_error_value(format!("{error:#}")));
-            }
-            return self.list_modules();
+            return self
+                .commit_module_update(move |catalog| {
+                    for name in uninstall {
+                        catalog.uninstall(&name)?;
+                    }
+                    Ok(())
+                })
+                .await;
         }
         if let Some(url) = body.get("url").and_then(Value::as_str) {
             let Some(name) = body.get("name").and_then(Value::as_str) else {
                 return Ok(control_error_value("name is required to install a module"));
             };
             let text = self.fetch_module_text(url).await?;
-            catalog.install(name, url, text.as_bytes())?;
+            let name = name.to_owned();
+            let url = url.to_owned();
             let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            catalog.set_enabled(name, enabled)?;
-            if let Err(error) = self.reload().await {
-                let _ = catalog.set_enabled(name, false);
-                return Ok(control_error_value(format!("{error:#}")));
-            }
-            return self.list_modules();
+            return self
+                .commit_module_update(move |catalog| {
+                    catalog.install(&name, &url, text.as_bytes())?;
+                    catalog.set_enabled(&name, enabled)?;
+                    Ok(())
+                })
+                .await;
         }
         let mut toggles = Vec::new();
         if let Some(object) = body.as_object() {
@@ -2594,24 +2606,48 @@ impl ControlPlane {
                 "module update requires url+name, uninstall, or name toggles",
             ));
         }
-        let mut previous = Vec::new();
-        for (name, enabled) in &toggles {
-            let before = catalog
-                .list()?
-                .into_iter()
-                .find(|module| module.name == *name)
-                .map(|module| module.enabled);
-            catalog.set_enabled(name, *enabled)?;
-            previous.push((name.clone(), before));
-        }
-        if let Err(error) = self.reload().await {
-            for (name, before) in previous {
-                if let Some(enabled) = before {
-                    let _ = catalog.set_enabled(&name, enabled);
-                }
+        self.commit_module_update(move |catalog| {
+            for (name, enabled) in toggles {
+                catalog.set_enabled(&name, enabled)?;
             }
-            return Ok(control_error_value(format!("{error:#}")));
-        }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn commit_module_update<F>(&self, mutate: F) -> Result<Value>
+    where
+        F: FnOnce(&crate::runtime::modules::ModuleCatalog) -> Result<()>,
+    {
+        let _reload_guard = self.reload_lock.lock().await;
+        let catalog = self.module_catalog()?;
+        let stage = catalog.stage()?;
+        mutate(stage.catalog())?;
+        let profile_path = self.active_profile_path();
+        self.validate_profile_candidate_locked(&profile_path, Some(stage.catalog().root()))
+            .await?;
+        let commit = stage.commit()?;
+        let reload = match self.reload_snapshot_locked(false, false, false).await {
+            Ok(reload) => reload,
+            Err(error) => {
+                let message = format!("{error:#}");
+                if let Err(rollback) = commit.rollback() {
+                    self.events.publish(
+                        "runtime.reload-failed",
+                        serde_json::json!({ "error": message }),
+                    );
+                    bail!("module reload failed: {message}; catalog rollback failed: {rollback:#}");
+                }
+                self.events.publish(
+                    "runtime.reload-failed",
+                    serde_json::json!({ "error": message }),
+                );
+                return Ok(control_error_value(message));
+            }
+        };
+        commit.finish();
+        self.provider_refresh_notify.notify_one();
+        self.events.publish("runtime.reloaded", &reload);
         self.list_modules()
     }
 
@@ -3352,7 +3388,7 @@ impl ControlPlane {
                 crate::profile::ManagedConfig::apply_downloaded_text(&staged, &text)?,
                 "managed profile candidate lost #!MANAGED-CONFIG"
             );
-            self.validate_profile_candidate_locked(&staged).await
+            self.validate_profile_candidate_locked(&staged, None).await
         }
         .await;
         let _ = std::fs::remove_file(&staged);
@@ -3565,6 +3601,7 @@ pub(crate) async fn load_snapshot(
             activate_selection_state: true,
             remote_policy: None,
             reuse_geoip: None,
+            installed_modules_dir: None,
             runtime_metrics,
         },
     )
@@ -3588,6 +3625,7 @@ struct SnapshotLoadOptions<'a> {
     activate_selection_state: bool,
     remote_policy: Option<&'a RuntimeSnapshot>,
     reuse_geoip: Option<&'a Arc<GeoDb>>,
+    installed_modules_dir: Option<&'a Path>,
     runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
 }
 
@@ -3613,7 +3651,10 @@ async fn load_snapshot_at_revision(
             )
         },
     );
-    let installed_dir = directories.state_dir.join("modules");
+    let installed_dir = options
+        .installed_modules_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| directories.state_dir.join("modules"));
     let profile = crate::runtime::provider::remote_include::load_profile_with_cache_mode(
         profile_path,
         &ParseOptions {

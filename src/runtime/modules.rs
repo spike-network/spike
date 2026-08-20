@@ -3,7 +3,8 @@
 use crate::profile::{Entry, Profile, Section, classify_section};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const INDEX_NAME: &str = "index.json";
@@ -32,6 +33,19 @@ pub struct ModuleCatalog {
     root: PathBuf,
 }
 
+pub(crate) struct ModuleCatalogStage {
+    target: ModuleCatalog,
+    candidate: ModuleCatalog,
+}
+
+pub(crate) struct ModuleCatalogCommit {
+    target: ModuleCatalog,
+    previous: ModuleIndex,
+    candidate: ModuleIndex,
+    previous_bodies: BTreeMap<String, Vec<u8>>,
+    active: bool,
+}
+
 impl ModuleCatalog {
     pub fn open(state_root: &Path) -> Result<Self> {
         let root = state_root.join("modules");
@@ -42,6 +56,44 @@ impl ModuleCatalog {
 
     pub fn at(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn stage(&self) -> Result<ModuleCatalogStage> {
+        let parent = self
+            .root
+            .parent()
+            .context("module catalog has no parent directory")?;
+        let stage_root = parent.join(format!(
+            ".modules-stage-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        crate::runtime::directories::ensure_private_directory(&stage_root)
+            .with_context(|| format!("create staged module catalog {}", stage_root.display()))?;
+        let candidate = Self::at(stage_root.clone());
+        let result = (|| -> Result<()> {
+            let index = self.load_index()?;
+            for module in &index.modules {
+                std::fs::copy(
+                    self.root.join(&module.file),
+                    candidate.root.join(&module.file),
+                )
+                .with_context(|| format!("stage module `{}`", module.name))?;
+            }
+            candidate.store_index(&index)
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_dir_all(stage_root);
+            return Err(error);
+        }
+        Ok(ModuleCatalogStage {
+            target: self.clone(),
+            candidate,
+        })
     }
 
     pub fn list(&self) -> Result<Vec<InstalledModule>> {
@@ -72,9 +124,7 @@ impl ModuleCatalog {
         .with_context(|| format!("parse module `{name}`"))?;
         let file = format!("{name}.sgmodule");
         let dest = self.root.join(&file);
-        let staging = self.root.join(format!("{file}.tmp"));
-        std::fs::write(&staging, body).with_context(|| format!("write staged module {file}"))?;
-        std::fs::rename(&staging, &dest).with_context(|| format!("install module {file}"))?;
+        atomic_write(&dest, body).with_context(|| format!("install module {file}"))?;
         let mut index = self.load_index()?;
         let enabled = index
             .modules
@@ -141,7 +191,7 @@ impl ModuleCatalog {
             return Ok(());
         }
         let entries = extras.into_iter().map(|module| {
-            let body = format!("{}.sgmodule", module.name);
+            let body = module.file.clone();
             Entry::Named {
                 name: module.name.clone(),
                 body: body.clone(),
@@ -184,8 +234,151 @@ impl ModuleCatalog {
     fn store_index(&self, index: &ModuleIndex) -> Result<()> {
         let path = self.root.join(INDEX_NAME);
         let text = serde_json::to_string_pretty(index)?;
-        std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))
+        atomic_write(&path, text.as_bytes()).with_context(|| format!("write {}", path.display()))
     }
+}
+
+impl ModuleCatalogStage {
+    pub(crate) fn catalog(&self) -> &ModuleCatalog {
+        &self.candidate
+    }
+
+    pub(crate) fn commit(self) -> Result<ModuleCatalogCommit> {
+        let previous = self.target.load_index()?;
+        let candidate = self.candidate.load_index()?;
+        let previous_bodies = previous
+            .modules
+            .iter()
+            .map(|module| {
+                let body = std::fs::read(self.target.root.join(&module.file))
+                    .with_context(|| format!("backup module `{}`", module.name))?;
+                Ok((module.file.clone(), body))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        for module in &candidate.modules {
+            let source = self.candidate.root.join(&module.file);
+            let destination = self.target.root.join(&module.file);
+            let bytes = std::fs::read(&source)
+                .with_context(|| format!("read staged module `{}`", module.name))?;
+            atomic_write(&destination, &bytes)
+                .with_context(|| format!("commit module `{}`", module.name))?;
+        }
+        if let Err(error) = self.target.store_index(&candidate) {
+            let _ = restore_catalog(&self.target, &previous, &candidate, &previous_bodies);
+            return Err(error);
+        }
+        Ok(ModuleCatalogCommit {
+            target: self.target.clone(),
+            previous,
+            candidate,
+            previous_bodies,
+            active: true,
+        })
+    }
+}
+
+impl Drop for ModuleCatalogStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.candidate.root);
+    }
+}
+
+impl ModuleCatalogCommit {
+    pub(crate) fn rollback(mut self) -> Result<()> {
+        restore_catalog(
+            &self.target,
+            &self.previous,
+            &self.candidate,
+            &self.previous_bodies,
+        )?;
+        self.active = false;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) {
+        remove_unreferenced_files(&self.target, &self.previous, &self.candidate);
+        self.active = false;
+    }
+}
+
+impl Drop for ModuleCatalogCommit {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = restore_catalog(
+                &self.target,
+                &self.previous,
+                &self.candidate,
+                &self.previous_bodies,
+            );
+        }
+    }
+}
+
+fn restore_catalog(
+    catalog: &ModuleCatalog,
+    previous: &ModuleIndex,
+    candidate: &ModuleIndex,
+    previous_bodies: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    for (file, body) in previous_bodies {
+        atomic_write(&catalog.root.join(file), body)
+            .with_context(|| format!("restore module file `{file}`"))?;
+    }
+    catalog.store_index(previous)?;
+    remove_unreferenced_files(catalog, candidate, previous);
+    Ok(())
+}
+
+fn remove_unreferenced_files(
+    catalog: &ModuleCatalog,
+    remove_from: &ModuleIndex,
+    keep_from: &ModuleIndex,
+) {
+    let keep = keep_from
+        .modules
+        .iter()
+        .map(|module| module.file.as_str())
+        .collect::<BTreeSet<_>>();
+    for module in &remove_from.modules {
+        if !keep.contains(module.file.as_str()) {
+            let _ = std::fs::remove_file(catalog.root.join(&module.file));
+        }
+    }
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("module path has no parent directory")?;
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".{}.tmp-{}-{:016x}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("module"),
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let result = (|| -> Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 fn sanitize_module_name(name: &str) -> Result<String> {
@@ -226,7 +419,7 @@ mod tests {
         assert_eq!(installed.name, "Router");
         assert!(!installed.url.contains("secret"));
         assert!(installed.enabled);
-        assert!(dir.join("modules/Router.sgmodule").is_file());
+        assert!(dir.join("modules").join(&installed.file).is_file());
         catalog.set_enabled("Router", false).unwrap();
         assert!(!catalog.list().unwrap()[0].enabled);
         catalog.uninstall("Router").unwrap();
@@ -256,6 +449,55 @@ mod tests {
         catalog.merge_enabled_into_profile(&mut profile).unwrap();
         let names = crate::profile::profile_module_names(&profile).unwrap();
         assert_eq!(names, vec!["Ads".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn staged_catalog_is_invisible_and_rollback_restores_previous_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-modules-transaction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let catalog = ModuleCatalog::open(&dir).unwrap();
+        let original = catalog
+            .install(
+                "Router",
+                "https://modules.example.test/original.sgmodule",
+                b"[Rule]\nDOMAIN,original.example.test,REJECT\n",
+            )
+            .unwrap();
+        let stage = catalog.stage().unwrap();
+        let replacement = stage
+            .catalog()
+            .install(
+                "Router",
+                "https://modules.example.test/replacement.sgmodule",
+                b"[Rule]\nDOMAIN,replacement.example.test,REJECT\n",
+            )
+            .unwrap();
+        assert_eq!(catalog.list().unwrap()[0], original);
+        assert_eq!(replacement.file, original.file);
+        assert_eq!(
+            std::fs::read(catalog.root().join(&original.file)).unwrap(),
+            b"[Rule]\nDOMAIN,original.example.test,REJECT\n"
+        );
+
+        let commit = stage.commit().unwrap();
+        assert_eq!(catalog.list().unwrap()[0], replacement);
+        assert_eq!(
+            std::fs::read(catalog.root().join(&original.file)).unwrap(),
+            b"[Rule]\nDOMAIN,replacement.example.test,REJECT\n"
+        );
+        commit.rollback().unwrap();
+        assert_eq!(catalog.list().unwrap()[0], original);
+        assert_eq!(
+            std::fs::read(catalog.root().join(&original.file)).unwrap(),
+            b"[Rule]\nDOMAIN,original.example.test,REJECT\n"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -402,6 +402,64 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
         "{rules}"
     );
 
+    let invalid_module_url = serve_loopback_text(
+        "[Rule]\nDOMAIN,invalid.example.test,MissingPolicy\n",
+        "invalid.sgmodule",
+    );
+    let rejected = post_json(
+        &client,
+        format!("{}/v1/modules", runtime.base_url),
+        serde_json::json!({
+            "name": "Ads",
+            "url": invalid_module_url
+        }),
+    )
+    .header("X-Key", CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let partial_uninstall = post_json(
+        &client,
+        format!("{}/v1/modules", runtime.base_url),
+        serde_json::json!({ "uninstall": ["Ads", "Missing"] }),
+    )
+    .header("X-Key", CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert_eq!(partial_uninstall.status(), reqwest::StatusCode::BAD_REQUEST);
+    let modules = response_json(
+        client
+            .get(format!("{}/v1/modules", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(modules["modules"][0]["name"], "Ads", "{modules}");
+    let rules = response_json(
+        client
+            .get(format!("{}/v1/rules", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert!(
+        rules["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| rule["rule"] == "DOMAIN,ads.example.test,REJECT"),
+        "{rules}"
+    );
+    assert!(
+        rules["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["rule"] != "DOMAIN,invalid.example.test,MissingPolicy"),
+        "{rules}"
+    );
+
     let disabled = response_json(
         post_json(
             &client,
