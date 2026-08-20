@@ -1864,6 +1864,48 @@ impl ControlPlane {
         Ok(reload)
     }
 
+    async fn validate_profile_candidate_locked(&self, profile_path: &Path) -> Result<()> {
+        let current = self.state.load_full();
+        let revision = current
+            .revision
+            .checked_add(1)
+            .context("runtime revision exhausted")?;
+        let runtime_metrics = self.conn_log.runtime_metrics();
+        let candidate = load_snapshot_at_revision(
+            profile_path,
+            Vec::new(),
+            revision,
+            &self.selection_store,
+            &self.group_runtime_store,
+            &self.fake_ip_store,
+            &self.device_store,
+            &self.directories,
+            SnapshotLoadOptions {
+                gateway_config: self.transparent.gateway_config.as_ref(),
+                listener_security: Some(&self.transparent.reload_config.active_listener_security),
+                candidate_listener_security: Some(
+                    &self.transparent.reload_config.candidate_listener_security,
+                ),
+                mtproto_port: self.transparent.reload_config.effective.mtproto_port,
+                disable_skip_proxy: self.transparent.reload_config.disable_skip_proxy,
+                allow_stale_on_error: true,
+                force_provider_refresh: false,
+                policy_path_cache_only: true,
+                remote_cache_only: false,
+                remote_cache_writes: false,
+                require_complete_policy_paths: false,
+                activate_runtime_state: false,
+                activate_selection_state: false,
+                remote_policy: Some(&current),
+                reuse_geoip: None,
+                runtime_metrics: &runtime_metrics,
+            },
+        )
+        .await?;
+        reload_changes(&current, &candidate, &self.transparent.reload_config)?;
+        Ok(())
+    }
+
     pub(crate) fn provider_refresh_status(&self) -> crate::runtime::ControlProviderRefresh {
         self.provider_refresh_state.snapshot()
     }
@@ -3257,11 +3299,12 @@ pub(crate) async fn run_managed_profile_scheduler(plane: Arc<ControlPlane>) {
 
 impl ControlPlane {
     pub(crate) async fn refresh_managed_profile(&self) -> Result<()> {
-        let snap = self.current();
+        let snap = self.state.load_full();
         let Some(managed) = crate::profile::ManagedConfig::from_profile(&snap.profile)? else {
             return Ok(());
         };
-        let dest = self.active_profile_path();
+        let source_revision = snap.revision;
+        let dest = snap.profile_path.clone();
         let base_dir = dest
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -3285,11 +3328,67 @@ impl ControlPlane {
             &fetch_policy,
         )
         .await?;
-        let still_managed = crate::profile::ManagedConfig::apply_downloaded_text(&dest, &text)?;
-        if !still_managed {
-            tracing::info!("managed profile lost #!MANAGED-CONFIG; treating as a local profile");
+        if !crate::profile::ManagedConfig::validate_downloaded_text(&text)? {
+            tracing::warn!("managed profile download lost #!MANAGED-CONFIG; ignoring update");
+            return Ok(());
         }
-        self.reload().await?;
+
+        let _reload_guard = self.reload_lock.lock().await;
+        let current = self.state.load_full();
+        ensure!(
+            current.revision == source_revision
+                && current.profile_path == dest
+                && self.active_profile_path() == dest,
+            "active profile changed while managed refresh was in progress"
+        );
+
+        let staged = base_dir.join(format!(
+            ".managed-profile-candidate-{}-{:016x}.conf",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let validation = async {
+            ensure!(
+                crate::profile::ManagedConfig::apply_downloaded_text(&staged, &text)?,
+                "managed profile candidate lost #!MANAGED-CONFIG"
+            );
+            self.validate_profile_candidate_locked(&staged).await
+        }
+        .await;
+        let _ = std::fs::remove_file(&staged);
+        validation.context("validate managed profile candidate")?;
+
+        let previous = std::fs::read_to_string(&dest)
+            .with_context(|| format!("read active managed profile {}", dest.display()))?;
+        ensure!(
+            crate::profile::ManagedConfig::apply_downloaded_text(&dest, &text)?,
+            "managed profile candidate lost #!MANAGED-CONFIG"
+        );
+        let reload = match self.reload_snapshot_locked(false, false, false).await {
+            Ok(reload) => reload,
+            Err(error) => {
+                let message = format!("{error:#}");
+                if let Err(rollback) =
+                    crate::profile::ManagedConfig::replace_profile_text(&dest, &previous)
+                {
+                    self.events.publish(
+                        "runtime.reload-failed",
+                        serde_json::json!({ "error": message }),
+                    );
+                    bail!(
+                        "activate managed profile failed: {message}; restoring {} failed: {rollback:#}",
+                        dest.display()
+                    );
+                }
+                self.events.publish(
+                    "runtime.reload-failed",
+                    serde_json::json!({ "error": message }),
+                );
+                return Err(error);
+            }
+        };
+        self.provider_refresh_notify.notify_one();
+        self.events.publish("runtime.reloaded", &reload);
         self.managed_notify.notify_one();
         Ok(())
     }

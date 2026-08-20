@@ -80,6 +80,15 @@ impl ManagedConfig {
     }
 
     pub fn apply_downloaded_text(dest: &std::path::Path, text: &str) -> Result<bool> {
+        if !Self::validate_downloaded_text(text)? {
+            return Ok(false);
+        }
+        Self::replace_profile_text(dest, text)
+            .with_context(|| format!("write managed profile {}", dest.display()))?;
+        Ok(true)
+    }
+
+    pub(crate) fn validate_downloaded_text(text: &str) -> Result<bool> {
         ensure!(!text.trim().is_empty(), "managed profile download is empty");
         ensure!(
             text.len() <= 8 * 1024 * 1024,
@@ -89,9 +98,11 @@ impl ManagedConfig {
             return Ok(false);
         }
         Self::from_profile_text(text)?;
-        atomic_write(dest, text.as_bytes())
-            .with_context(|| format!("write managed profile {}", dest.display()))?;
         Ok(true)
+    }
+
+    pub(crate) fn replace_profile_text(dest: &std::path::Path, text: &str) -> Result<()> {
+        atomic_write(dest, text.as_bytes())
     }
 
     fn from_profile_text(text: &str) -> Result<Self> {
@@ -200,5 +211,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), text);
         assert!(!ManagedConfig::apply_downloaded_text(&dest, "[Rule]\nFINAL,DIRECT\n").unwrap());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validates_downloaded_text_without_touching_disk() {
+        let text = "#!MANAGED-CONFIG https://config.example.test/a.conf interval=120\n\
+                    [Rule]\nFINAL,DIRECT\n";
+        assert!(ManagedConfig::validate_downloaded_text(text).unwrap());
+        assert!(!ManagedConfig::validate_downloaded_text("[Rule]\nFINAL,DIRECT\n").unwrap());
     }
 }
