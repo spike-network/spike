@@ -272,25 +272,39 @@ impl ScriptRuntime {
         input: ScriptInput,
     ) -> Result<ScriptOutput> {
         let timeout = script.timeout;
-        let permit = match tokio::time::timeout(timeout, self.permits.acquire()).await {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => bail!("script runtime closed"),
-            Err(_) => bail!("script `{}` timed out waiting for a session", script.name),
-        };
+        let permit =
+            match tokio::time::timeout(timeout, Arc::clone(&self.permits).acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => bail!("script runtime closed"),
+                Err(_) => bail!("script `{}` timed out waiting for a session", script.name),
+            };
         let runtime = self.clone();
         let script = script.clone();
         let result = tokio::time::timeout(
             timeout,
-            tokio::task::spawn_blocking(move || run_session(runtime, script, input)),
+            spawn_blocking_with_permit(permit, move || run_session(runtime, script, input)),
         )
         .await;
-        drop(permit);
         match result {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => Err(error).context("script worker"),
             Err(_) => bail!("script timed out"),
         }
     }
+}
+
+fn spawn_blocking_with_permit<T, F>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    task: F,
+) -> tokio::task::JoinHandle<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        task()
+    })
 }
 
 fn block_on_script(
@@ -381,7 +395,10 @@ fn run_session(
             let id = job.get("id").and_then(Value::as_u64).unwrap_or(0);
             match kind {
                 "http" => {
-                    let request = parse_http_job(&job, script.timeout)?;
+                    let mut request = parse_http_job(&job, script.timeout)?;
+                    request.timeout = request
+                        .timeout
+                        .min(deadline.saturating_duration_since(Instant::now()));
                     let _permit = runtime
                         .http_permits
                         .try_acquire()
@@ -1329,4 +1346,38 @@ static SESSION: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_request_id() -> String {
     format!("s{:x}", SESSION.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod permit_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn timed_out_blocking_worker_keeps_its_permit_until_exit() {
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = spawn_blocking_with_permit(permit, move || {
+            let _ = started_tx.send(());
+            release_rx.recv().unwrap();
+        });
+        started_rx.await.unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), worker)
+                .await
+                .is_err()
+        );
+        assert_eq!(permits.available_permits(), 0);
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while permits.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 }

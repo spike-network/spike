@@ -6,6 +6,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,7 +49,8 @@ pub(crate) async fn execute(
     dns: Option<&Arc<DnsResolver>>,
     geoip: Option<&Arc<GeoDb>>,
 ) -> ScriptHttpResponse {
-    match execute_inner(request, router, engine, dns, geoip).await {
+    let timeout = request.timeout;
+    match with_request_timeout(timeout, execute_inner(request, router, engine, dns, geoip)).await {
         Ok(response) => response,
         Err(error) => ScriptHttpResponse {
             error: Some(format!("{error:#}")),
@@ -56,6 +58,23 @@ pub(crate) async fn execute(
             headers: Value::Null,
             data: Value::Null,
         },
+    }
+}
+
+async fn with_request_timeout<T, F>(timeout: Duration, future: F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    tokio::time::timeout(timeout, future)
+        .await
+        .context("$httpClient timed out")?
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -216,12 +235,12 @@ async fn exchange(
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .context("$httpClient HTTP handshake")?;
-    tokio::spawn(async move {
+    let _connection = AbortOnDrop(tokio::spawn(async move {
         let _ = connection.await;
-    });
-    let response = tokio::time::timeout(request.timeout, sender.send_request(request_msg))
+    }));
+    let response = sender
+        .send_request(request_msg)
         .await
-        .context("$httpClient timed out")?
         .context("$httpClient response")?;
     let status = response.status().as_u16();
     let header_map = response.headers().clone();
@@ -335,5 +354,47 @@ fn header_value(headers: &Value, name: &str) -> Option<String> {
                 .flatten()
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn request_timeout_covers_a_stalled_future() {
+        let result = with_request_timeout(
+            Duration::from_millis(10),
+            std::future::pending::<Result<()>>(),
+        )
+        .await;
+        assert!(format!("{:#}", result.unwrap_err()).contains("$httpClient timed out"));
+    }
+
+    #[tokio::test]
+    async fn dropping_connection_guard_aborts_driver() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let driver = AbortOnDrop(tokio::spawn(async move {
+            let _signal = DropSignal(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        started_rx.await.unwrap();
+        drop(driver);
+        tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
