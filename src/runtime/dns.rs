@@ -1051,8 +1051,13 @@ impl FakeIpPool {
         now: Instant,
     ) -> Option<FakeIpAllocation> {
         let key = (name.to_string(), family);
-        if let Some(ip) = self.by_name.get(&key) {
-            return Some(FakeIpAllocation::Existing(*ip));
+        if let Some(ip) = self.by_name.get(&key).copied() {
+            if self.expires.get(&key).is_some_and(|expires| *expires > now) {
+                return Some(FakeIpAllocation::Existing(ip));
+            }
+            self.by_name.remove(&key);
+            self.by_ip.remove(&ip);
+            self.expires.remove(&key);
         }
         if self.by_name.len() >= self.capacity {
             self.expire_all(now);
@@ -8522,6 +8527,35 @@ mod tests {
         };
         assert_eq!(pool.lookup_domain(third, later).unwrap(), "three.example");
         assert!(pool.lookup_domain(first, later).is_none());
+    }
+
+    #[test]
+    fn fake_ip_pool_reallocates_expired_same_name_lease() {
+        let now = Instant::now();
+        let lease = Duration::from_secs(60);
+        let mut pool = FakeIpPool::with_limits(2, lease);
+        let first = pool
+            .alloc_at("same.example.test", FakeIpFamily::Ipv4, now)
+            .unwrap();
+        let first = match first {
+            FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+        };
+
+        let later = now + lease + Duration::from_secs(1);
+        let second = pool
+            .alloc_at("same.example.test", FakeIpFamily::Ipv4, later)
+            .unwrap();
+        assert!(matches!(second, FakeIpAllocation::New(_)));
+        let second = match second {
+            FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+        };
+
+        assert_ne!(first, second);
+        assert!(pool.lookup_domain(first, later).is_none());
+        assert_eq!(pool.lookup_domain(second, later), Some("same.example.test"));
+        assert_eq!(pool.by_name.len(), 1);
+        assert_eq!(pool.by_ip.len(), 1);
+        assert_eq!(pool.expires.len(), 1);
     }
 
     #[test]
