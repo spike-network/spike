@@ -74,18 +74,20 @@ impl ScriptStore {
             bail!("persistent store value exceeds {MAX_VALUE_BYTES} bytes");
         }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut next = state.clone();
         match value {
             None => {
-                state.remove(key);
+                next.remove(key);
             }
             Some(value) => {
-                if !state.contains_key(key) && state.len() >= MAX_ENTRIES {
+                if !next.contains_key(key) && next.len() >= MAX_ENTRIES {
                     bail!("persistent store exceeds {MAX_ENTRIES} entries");
                 }
-                state.insert(key.to_string(), value.to_string());
+                next.insert(key.to_string(), value.to_string());
             }
         }
-        persist(&self.path, &state)?;
+        persist(&self.path, &next)?;
+        *state = next;
         Ok(true)
     }
 }
@@ -141,6 +143,38 @@ mod tests {
         assert_eq!(store.read("ok").as_deref(), Some("hello"));
         assert!(store.write("ok", None).unwrap());
         assert_eq!(store.read("ok"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_oversize_persist_does_not_change_memory_or_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-store-transaction-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let value = "x".repeat(MAX_VALUE_BYTES);
+        let mut rejected = false;
+        for index in 0..MAX_ENTRIES {
+            let key = format!("entry-{index}");
+            let before = std::fs::read(&store.path).unwrap_or_default();
+            match store.write(&key, Some(&value)) {
+                Ok(true) => {}
+                Ok(false) => panic!("store unexpectedly rejected a valid key"),
+                Err(error) => {
+                    assert!(format!("{error:#}").contains("would exceed"));
+                    assert_eq!(store.read(&key), None);
+                    assert_eq!(std::fs::read(&store.path).unwrap_or_default(), before);
+                    rejected = true;
+                    break;
+                }
+            }
+        }
+        assert!(rejected, "store never reached its file-size limit");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
