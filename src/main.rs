@@ -838,9 +838,9 @@ enum GroupCmd {
         group: String,
         #[arg(value_name = "MEMBER")]
         member: String,
-        /// Re-evaluate active routes and cancel connections whose policy path changed
+        /// Keep active connections on their existing policy paths
         #[arg(long)]
-        retest_active: bool,
+        keep_active: bool,
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
@@ -851,9 +851,9 @@ enum GroupCmd {
     Auto {
         #[arg(value_name = "GROUP")]
         group: String,
-        /// Re-evaluate active routes and cancel connections whose policy path changed
+        /// Keep active connections on their existing policy paths
         #[arg(long)]
-        retest_active: bool,
+        keep_active: bool,
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
@@ -1667,12 +1667,12 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
         GroupCmd::Select {
             group,
             member,
-            retest_active,
+            keep_active,
             client,
             json,
         } => match client
             .into_client(&directories.runtime_dir)
-            .and_then(|client| client.select_group_with_options(&group, &member, retest_active))
+            .and_then(|client| client.select_group_with_options(&group, &member, !keep_active))
         {
             Ok(selection) => {
                 if json {
@@ -1686,12 +1686,12 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
         },
         GroupCmd::Auto {
             group,
-            retest_active,
+            keep_active,
             client,
             json,
         } => match client
             .into_client(&directories.runtime_dir)
-            .and_then(|client| client.clear_group_selection_with_options(&group, retest_active))
+            .and_then(|client| client.clear_group_selection_with_options(&group, !keep_active))
         {
             Ok(selection) => {
                 if json {

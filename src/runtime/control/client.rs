@@ -1524,7 +1524,7 @@ impl ControlApiClient {
         group: &str,
         member: &str,
     ) -> Result<ControlGroupSelection, ControlClientError> {
-        self.select_group_with_options(group, member, false)
+        self.select_group_with_options(group, member, true)
     }
 
     pub fn select_group_with_options(
@@ -1534,13 +1534,13 @@ impl ControlApiClient {
         retest_active: bool,
     ) -> Result<ControlGroupSelection, ControlClientError> {
         let body = if retest_active {
+            serde_json::json!({ "group": group, "member": member })
+        } else {
             serde_json::json!({
                 "group": group,
                 "member": member,
-                "retest_active": true,
+                "retest_active": false,
             })
-        } else {
-            serde_json::json!({ "group": group, "member": member })
         };
         let selection: ControlGroupSelection = self.post_json_body("select", &body)?;
         validate_group_payload(selection.schema_version, selection.ok, "group selection")?;
@@ -1556,7 +1556,7 @@ impl ControlApiClient {
         &self,
         group: &str,
     ) -> Result<ControlGroupSelection, ControlClientError> {
-        self.clear_group_selection_with_options(group, false)
+        self.clear_group_selection_with_options(group, true)
     }
 
     pub fn clear_group_selection_with_options(
@@ -1565,9 +1565,9 @@ impl ControlApiClient {
         retest_active: bool,
     ) -> Result<ControlGroupSelection, ControlClientError> {
         let body = if retest_active {
-            serde_json::json!({ "group": group, "retest_active": true })
-        } else {
             serde_json::json!({ "group": group })
+        } else {
+            serde_json::json!({ "group": group, "retest_active": false })
         };
         let selection: ControlGroupSelection = self.delete_json_body("select", &body)?;
         validate_group_payload(

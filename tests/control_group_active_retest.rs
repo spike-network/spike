@@ -34,7 +34,7 @@ fn requested_active_retest_requires_server_confirmation() {
         }
         let request = String::from_utf8_lossy(&request);
         assert!(request.starts_with("POST /spike/select HTTP/1.1\r\n"));
-        assert!(request.contains(r#""retest_active":true"#));
+        assert!(!request.contains(r#""retest_active""#));
 
         let body = r#"{"schema_version":1,"ok":true,"revision":1,"group":"G","member":"DIRECT","override_active":false}"#;
         write!(
@@ -48,9 +48,7 @@ fn requested_active_retest_requires_server_confirmation() {
 
     let client =
         ControlApiClient::new(&format!("http://{address}"), None, Duration::from_secs(2)).unwrap();
-    let error = client
-        .select_group_with_options("G", "DIRECT", true)
-        .unwrap_err();
+    let error = client.select_group("G", "DIRECT").unwrap_err();
     assert!(matches!(error, ControlClientError::InvalidGroup(_)));
     assert!(
         error

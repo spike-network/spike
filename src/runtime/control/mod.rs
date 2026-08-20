@@ -1859,7 +1859,7 @@ impl ControlPlane {
         group: &str,
         member: &str,
     ) -> Result<crate::runtime::ControlGroupSelection> {
-        self.select_group_with_options(group, member, false).await
+        self.select_group_with_options(group, member, true).await
     }
 
     pub async fn select_group_with_options(
@@ -4412,7 +4412,7 @@ fn parse_member_body(body: &[u8]) -> Option<String> {
 
 fn parse_retest_active(value: &Value) -> Result<bool, &'static str> {
     match value.get("retest_active") {
-        None => Ok(false),
+        None => Ok(true),
         Some(Value::Bool(retest_active)) => Ok(*retest_active),
         Some(_) => Err("retest_active must be a boolean"),
     }
@@ -5300,7 +5300,7 @@ async fn control_group_select(
             Ok(retest_active) => retest_active,
             Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
         },
-        Err(_) => false,
+        Err(_) => true,
     };
     let member = parse_member_body(&body).or_else(|| {
         query
@@ -5327,7 +5327,7 @@ async fn control_group_clear_selection(
     body: Bytes,
 ) -> Response {
     let retest_active = if body.is_empty() {
-        false
+        true
     } else {
         let value = match parse_json_value(&body) {
             Ok(value) => value,

@@ -723,11 +723,11 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     assert!(selection.starts_with(b"HTTP/1.1 200 OK\r\n"));
     let selection_json: serde_json::Value =
         serde_json::from_slice(response_body(&selection)).unwrap();
-    assert!(selection_json.get("active_retest").is_none());
+    assert!(selection_json["active_retest"].is_object());
     let event = read_until_marker(&mut event_stream, stream_head, b"event: group.selected").await;
     assert!(String::from_utf8_lossy(&event).contains(r#""member":"DIRECT""#));
 
-    let select_retest = br#"{"member":"REJECT","retest_active":true}"#;
+    let select_retest = br#"{"member":"REJECT","retest_active":false}"#;
     let select_retest_request = format!(
         "PUT /spike/groups/G/select HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         select_retest.len(),
@@ -736,9 +736,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     let selection = raw_control_request(api_port, select_retest_request.as_bytes()).await;
     assert!(selection.starts_with(b"HTTP/1.1 200 OK\r\n"));
     let selection: serde_json::Value = serde_json::from_slice(response_body(&selection)).unwrap();
-    assert_eq!(selection["active_retest"]["examined"], 0);
-    assert_eq!(selection["active_retest"]["kill_requested"], 0);
-    assert_eq!(selection["active_retest"]["indeterminate"], false);
+    assert!(selection.get("active_retest").is_none());
 
     let test_body = br#"{"group":"G","member":"REJECT"}"#;
     let start_test = format!(
