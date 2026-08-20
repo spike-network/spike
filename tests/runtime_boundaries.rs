@@ -457,6 +457,42 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
         drop(sockets);
     });
 
+    let limited = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let limited_port = limited.local_addr().unwrap().port();
+    let limited_task = tokio::spawn(async move {
+        let (mut stalled, _) = limited.accept().await.unwrap();
+        let (mut filling, _) = limited.accept().await.unwrap();
+        let stalled_request = read_until_marker(&mut stalled, Vec::new(), b"\r\n\r\n").await;
+        let filling_request = read_until_marker(&mut filling, Vec::new(), b"\r\n\r\n").await;
+        assert!(stalled_request.starts_with(b"GET /limited HTTP/1.1\r\n"));
+        assert!(filling_request.starts_with(b"GET /limited HTTP/1.1\r\n"));
+        stalled
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let body = vec![0x5a; 64 * 1024];
+        filling
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        filling.write_all(&body).await.unwrap();
+
+        let mut stalled_byte = [0_u8; 1];
+        let mut filling_byte = [0_u8; 1];
+        let (stalled_eof, filling_eof) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), stalled.read(&mut stalled_byte)),
+            tokio::time::timeout(Duration::from_secs(5), filling.read(&mut filling_byte)),
+        );
+        assert_eq!(stalled_eof.unwrap().unwrap(), 0);
+        assert_eq!(filling_eof.unwrap().unwrap(), 0);
+    });
+
     let ports = reserve_ports(3);
     let [http_port, socks_port, api_port] = ports.as_slice() else {
         unreachable!();
@@ -514,6 +550,17 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
     let upload = wait_for_throughput_task(api_port, upload["id"].as_u64().unwrap()).await;
     assert_eq!(upload["status"], "completed");
     assert_eq!(upload["bytes"], 64 * 1024);
+
+    let limited_body = format!(
+        r#"{{"direction":"download","policy":"DIRECT","url":"http://127.0.0.1:{limited_port}/limited","concurrency":2,"duration_ms":60000,"byte_limit":65536}}"#
+    );
+    let started = tokio::time::Instant::now();
+    let limited = start_throughput_task(api_port, &limited_body).await;
+    let limited = wait_for_throughput_task(api_port, limited["id"].as_u64().unwrap()).await;
+    assert_eq!(limited["status"], "completed");
+    assert_eq!(limited["bytes"], 64 * 1024);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    limited_task.await.unwrap();
 
     let cancel_body = format!(
         r#"{{"direction":"download","policy":"DIRECT","url":"http://127.0.0.1:{stalled_port}/stall","concurrency":2,"duration_ms":60000,"byte_limit":1048576}}"#

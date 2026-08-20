@@ -335,6 +335,7 @@ impl ThroughputTaskManager {
         let mut errors = Vec::new();
         let mut deadline_reached = false;
         let mut cancelled = false;
+        let mut byte_limit_reached = false;
         while !set.is_empty() {
             tokio::select! {
                 biased;
@@ -357,7 +358,13 @@ impl ThroughputTaskManager {
                     None => break,
                 }
             }
-            if cancelled || deadline_reached {
+            if run.direction == ControlThroughputDirection::Download
+                && bytes.load(Ordering::Relaxed) >= run.byte_limit
+            {
+                byte_limit_reached = true;
+                set.abort_all();
+            }
+            if cancelled || deadline_reached || byte_limit_reached {
                 while set.join_next().await.is_some() {}
                 break;
             }
@@ -510,9 +517,9 @@ async fn run_transfer(transfer: ThroughputTransfer) -> Result<()> {
         .handshake(io)
         .await
         .context("throughput HTTP handshake")?;
-    let connection = tokio::spawn(async move {
+    let _connection = AbortOnDrop(tokio::spawn(async move {
         let _ = connection.await;
-    });
+    }));
     let request = build_request(
         &parsed,
         direction,
@@ -548,8 +555,15 @@ async fn run_transfer(transfer: ThroughputTransfer) -> Result<()> {
             let _ = frame.context("throughput upload response body")?;
         }
     }
-    connection.abort();
     Ok(())
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 fn build_request(
