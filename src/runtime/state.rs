@@ -270,12 +270,11 @@ impl GroupRuntimeStore {
     }
 
     pub(crate) async fn replace(&self, next: PersistedGroupRuntimeState) -> Result<()> {
-        validate_group_runtime_state(&next)?;
         let mut state = self.state.lock().await;
         if *state == next && !self.rewrite_required.load(Ordering::Acquire) {
             return Ok(());
         }
-        write_group_runtime_state(&self.path, &next).await?;
+        let next = write_group_runtime_state(&self.path, next).await?;
         *state = next;
         self.rewrite_required.store(false, Ordering::Release);
         Ok(())
@@ -497,32 +496,38 @@ async fn read_group_runtime_state(path: &Path) -> Result<PersistedGroupRuntimeSt
     Ok(state)
 }
 
-async fn write_group_runtime_state(path: &Path, state: &PersistedGroupRuntimeState) -> Result<()> {
-    validate_group_runtime_state(state)?;
-    let mut groups = state.groups.clone();
-    groups.sort_by(|left, right| left.name.cmp(&right.name));
-    for group in &mut groups {
-        group
-            .members
-            .sort_by(|left, right| left.name.cmp(&right.name));
-        group.smart_sites.sort_by(|left, right| {
-            left.protocol
-                .cmp(&right.protocol)
-                .then_with(|| left.host.cmp(&right.host))
-        });
-    }
-    let mut bytes = serde_json::to_vec_pretty(&GroupRuntimeStateFile {
-        schema_version: GROUP_RUNTIME_STATE_SCHEMA_VERSION,
-        groups,
-    })?;
-    bytes.push(b'\n');
-    if bytes.len() > MAX_GROUP_RUNTIME_STATE_BYTES {
-        bail!("group runtime state exceeds {MAX_GROUP_RUNTIME_STATE_BYTES} bytes");
-    }
+async fn write_group_runtime_state(
+    path: &Path,
+    state: PersistedGroupRuntimeState,
+) -> Result<PersistedGroupRuntimeState> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || write_state_file_sync(&path, &bytes, "group runtime"))
-        .await
-        .context("group runtime state writer task failed")?
+    tokio::task::spawn_blocking(move || {
+        validate_group_runtime_state(&state)?;
+        let mut groups = state.groups.clone();
+        groups.sort_by(|left, right| left.name.cmp(&right.name));
+        for group in &mut groups {
+            group
+                .members
+                .sort_by(|left, right| left.name.cmp(&right.name));
+            group.smart_sites.sort_by(|left, right| {
+                left.protocol
+                    .cmp(&right.protocol)
+                    .then_with(|| left.host.cmp(&right.host))
+            });
+        }
+        let mut bytes = serde_json::to_vec_pretty(&GroupRuntimeStateFile {
+            schema_version: GROUP_RUNTIME_STATE_SCHEMA_VERSION,
+            groups,
+        })?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_GROUP_RUNTIME_STATE_BYTES {
+            bail!("group runtime state exceeds {MAX_GROUP_RUNTIME_STATE_BYTES} bytes");
+        }
+        write_state_file_sync(&path, &bytes, "group runtime")?;
+        Ok(state)
+    })
+    .await
+    .context("group runtime state writer task failed")?
 }
 
 fn validate_group_runtime_state(state: &PersistedGroupRuntimeState) -> Result<()> {

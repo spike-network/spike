@@ -3305,11 +3305,23 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
 }
 
 /// Maintain fixed-schedule Smart probes and coalesce automatic group state writes.
+const GROUP_RUNTIME_PERSIST_INTERVAL: Duration = Duration::from_secs(30);
+
+fn group_runtime_persist_due(
+    persisted: Option<(usize, u64)>,
+    current: (usize, u64),
+    since_last_attempt: Option<Duration>,
+) -> bool {
+    persisted != Some(current)
+        && since_last_attempt.is_none_or(|elapsed| elapsed >= GROUP_RUNTIME_PERSIST_INTERVAL)
+}
+
 pub(crate) async fn run_group_runtime_scheduler(plane: Arc<ControlPlane>) {
     const TICK: Duration = Duration::from_secs(1);
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut persisted = None;
+    let mut last_attempt = None;
     loop {
         interval.tick().await;
         let snapshot = plane.state.load_full();
@@ -3319,15 +3331,21 @@ pub(crate) async fn run_group_runtime_scheduler(plane: Arc<ControlPlane>) {
             .schedule_smart_probes(Some(Arc::clone(&snapshot.dns)))
             .await;
         let revision = snapshot.engine.group_runtime_revision();
-        if persisted == Some((engine_identity, revision)) {
+        let current = (engine_identity, revision);
+        if !group_runtime_persist_due(
+            persisted,
+            current,
+            last_attempt.map(|attempt: tokio::time::Instant| attempt.elapsed()),
+        ) {
             continue;
         }
+        last_attempt = Some(tokio::time::Instant::now());
         match plane
             .group_runtime_store
             .replace(snapshot.engine.group_runtime_state().await)
             .await
         {
-            Ok(()) => persisted = Some((engine_identity, revision)),
+            Ok(()) => persisted = Some(current),
             Err(error) => {
                 warn!(%error, "persist group runtime state failed; keeping in-memory history")
             }
@@ -5924,6 +5942,25 @@ async fn control_not_found() -> Response {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn group_runtime_persistence_honors_minimum_interval() {
+        let unchanged = (1, 7);
+        let previous = Some(unchanged);
+        let changed = (1, 8);
+        assert!(group_runtime_persist_due(None, changed, None));
+        assert!(!group_runtime_persist_due(previous, unchanged, None));
+        assert!(!group_runtime_persist_due(
+            previous,
+            changed,
+            Some(GROUP_RUNTIME_PERSIST_INTERVAL - Duration::from_millis(1)),
+        ));
+        assert!(group_runtime_persist_due(
+            previous,
+            changed,
+            Some(GROUP_RUNTIME_PERSIST_INTERVAL),
+        ));
+    }
 
     fn provider_status(
         enabled: bool,
