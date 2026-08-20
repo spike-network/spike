@@ -1501,7 +1501,7 @@ where
                 }
             };
             let resolved = inbound::outbound_route_snapshot(&remote);
-            inbound::log_outbound_connected(&conn_log, connection_id, resolved).await;
+            inbound::log_outbound_connected(&engine, &conn_log, connection_id, resolved).await;
             info!(
                 peer = %source,
                 %host,

@@ -838,6 +838,9 @@ enum GroupCmd {
         group: String,
         #[arg(value_name = "MEMBER")]
         member: String,
+        /// Re-evaluate active routes and cancel connections whose policy path changed
+        #[arg(long)]
+        retest_active: bool,
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
@@ -848,6 +851,9 @@ enum GroupCmd {
     Auto {
         #[arg(value_name = "GROUP")]
         group: String,
+        /// Re-evaluate active routes and cancel connections whose policy path changed
+        #[arg(long)]
+        retest_active: bool,
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
@@ -1661,11 +1667,12 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
         GroupCmd::Select {
             group,
             member,
+            retest_active,
             client,
             json,
         } => match client
             .into_client(&directories.runtime_dir)
-            .and_then(|client| client.select_group(&group, &member))
+            .and_then(|client| client.select_group_with_options(&group, &member, retest_active))
         {
             Ok(selection) => {
                 if json {
@@ -1679,11 +1686,12 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
         },
         GroupCmd::Auto {
             group,
+            retest_active,
             client,
             json,
         } => match client
             .into_client(&directories.runtime_dir)
-            .and_then(|client| client.clear_group_selection(&group))
+            .and_then(|client| client.clear_group_selection_with_options(&group, retest_active))
         {
             Ok(selection) => {
                 if json {
@@ -2456,6 +2464,17 @@ fn print_control_group_selection(selection: &ControlGroupSelection) {
     println!("group: {}", selection.group);
     println!("selected: {}", selection.member);
     println!("override: {}", selection.override_active);
+    if let Some(retest) = &selection.active_retest {
+        println!(
+            "active retest: examined={} pending={} unaffected={} unchanged={} kill_requested={} indeterminate={}",
+            retest.examined,
+            retest.pending,
+            retest.unaffected,
+            retest.unchanged,
+            retest.kill_requested,
+            retest.indeterminate
+        );
+    }
 }
 
 fn print_control_group_test(test: &ControlGroupTest) {

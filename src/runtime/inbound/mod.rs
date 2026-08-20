@@ -16,9 +16,9 @@ use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::process::ProcessMetadata;
 use crate::runtime::router::{RequestMeta, Router};
-use crate::runtime::stats::ConnectionActivityMarker;
-use crate::runtime::stats::ConnectionLog;
-use crate::runtime::stats::TrackedConnection;
+use crate::runtime::stats::{
+    ConnectionActivityMarker, ConnectionLog, ResolvedRouteIdentity, TrackedConnection,
+};
 use crate::runtime::stream::{AnyStream, format_route_chain};
 use anyhow::Result;
 use arc_swap::ArcSwapOption;
@@ -164,26 +164,38 @@ pub(crate) fn record_data_plane_fallback_chain(policy: &str) {
 }
 
 /// Snapshot dial-time exit leaf/chain (AnyStream is !Sync; call before await).
-pub(crate) fn outbound_route_snapshot(stream: &AnyStream) -> Option<(String, String)> {
+pub(crate) fn outbound_route_snapshot(
+    stream: &AnyStream,
+) -> Option<(ResolvedRouteIdentity, String)> {
     stream.outbound_route().map(|route| {
         let chain = format_route_chain(&route.policy_chain, &route.node);
-        (route.node.clone(), chain)
+        (
+            ResolvedRouteIdentity {
+                policy_chain: route.policy_chain.clone(),
+                node: route.node.clone(),
+            },
+            chain,
+        )
     })
 }
 
 /// Record dial-time exit leaf/chain for mismatch kills and emit debug log.
 pub(crate) async fn log_outbound_connected(
+    engine: &PolicyEngine,
     conn_log: &ConnectionLog,
     connection_id: u64,
-    resolved: Option<(String, String)>,
+    resolved: Option<(ResolvedRouteIdentity, String)>,
 ) {
     // Record `chain` exactly once: tracing's text formatter appends duplicate
     // keys when a span field is updated more than once.
-    if let Some((leaf, chain)) = resolved {
+    if let Some((identity, chain)) = resolved {
         tracing::Span::current().record("chain", tracing::field::display(chain.as_str()));
-        conn_log
-            .set_resolved_route(connection_id, leaf, chain)
-            .await;
+        if let Some(recorded) = conn_log
+            .record_resolved_route(connection_id, identity, chain)
+            .await
+        {
+            engine.retest_pending_active_route(recorded).await;
+        }
     }
     tracing::debug!("outbound connected");
 }

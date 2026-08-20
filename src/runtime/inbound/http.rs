@@ -305,7 +305,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             {
                 Ok(remote) => {
                     let resolved = outbound_route_snapshot(&remote);
-                    log_outbound_connected(&conn_log, cid, resolved).await;
+                    log_outbound_connected(&engine, &conn_log, cid, resolved).await;
                     info!(%peer, %host, port, id = cid, "HTTP CONNECT");
                     let remote = ActivityStream::remote(remote, ctx.activity.clone());
                     let result = connection
@@ -432,7 +432,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         {
             Ok(dial) => {
                 let resolved = outbound_route_snapshot(&dial.stream);
-                log_outbound_connected(&conn_log, cid, resolved).await;
+                log_outbound_connected(&engine, &conn_log, cid, resolved).await;
                 info!(%peer, %method, %host, port, id = cid, "HTTP request");
                 let mut remote = BufferedStream::new(
                     ActivityStream::remote(dial.stream, ctx.activity.clone()),

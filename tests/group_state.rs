@@ -228,8 +228,11 @@ fn manual_selection_survives_reload_restart_and_stale_member_falls_back() {
     assert_eq!(overridden.selected(), "DIRECT");
     let persisted: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
     assert_eq!(persisted["selections"]["Ops"], "DIRECT");
-    let selected = overridden.group(&["select", "Ops", "REJECT"]);
+    let selected = overridden.group(&["select", "Ops", "REJECT", "--retest-active", "--json"]);
     assert!(selected.status.success(), "{}", stderr(&selected));
+    let selected: Value = serde_json::from_slice(&selected.stdout).unwrap();
+    assert!(selected["active_retest"].is_object());
+    assert_eq!(selected["active_retest"]["kill_requested"], 0);
     overridden.stop();
 
     fixture.write_profile(false);
@@ -264,11 +267,13 @@ fn clearing_selection_removes_persisted_state_and_restores_default() {
     assert!(selected.status.success(), "{}", stderr(&selected));
     assert_eq!(runtime.selected(), "REJECT");
 
-    let cleared = runtime.group(&["auto", "Ops", "--json"]);
+    let cleared = runtime.group(&["auto", "Ops", "--retest-active", "--json"]);
     assert!(cleared.status.success(), "{}", stderr(&cleared));
     let cleared: Value = serde_json::from_slice(&cleared.stdout).unwrap();
     assert_eq!(cleared["member"], "DIRECT");
     assert_eq!(cleared["override_active"], false);
+    assert!(cleared["active_retest"].is_object());
+    assert_eq!(cleared["active_retest"]["kill_requested"], 0);
     assert_eq!(runtime.selected(), "DIRECT");
     runtime.stop();
 

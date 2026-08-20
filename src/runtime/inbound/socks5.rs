@@ -150,7 +150,7 @@ where
                             )
                             .await?;
                         let resolved = outbound_route_snapshot(&remote);
-                        log_outbound_connected(&conn_log, cid, resolved).await;
+                        log_outbound_connected(&engine, &conn_log, cid, resolved).await;
                         info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT");
                         let remote = ActivityStream::remote(remote, ctx.activity.clone());
                         relay(PrefixedStream::new(client, hint.into_prefix()), remote).await
@@ -186,7 +186,7 @@ where
             {
                 Ok(remote) => {
                     let resolved = outbound_route_snapshot(&remote);
-                    log_outbound_connected(&conn_log, cid, resolved).await;
+                    log_outbound_connected(&engine, &conn_log, cid, resolved).await;
                     info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT");
                     let remote = ActivityStream::remote(remote, ctx.activity.clone());
                     let result = connection

@@ -1859,6 +1859,15 @@ impl ControlPlane {
         group: &str,
         member: &str,
     ) -> Result<crate::runtime::ControlGroupSelection> {
+        self.select_group_with_options(group, member, false).await
+    }
+
+    pub async fn select_group_with_options(
+        &self,
+        group: &str,
+        member: &str,
+        retest_active: bool,
+    ) -> Result<crate::runtime::ControlGroupSelection> {
         let _selection_guard = self.selection_lock.lock().await;
         let snap = self.state.load_full();
         let (group, member) = snap.engine.canonical_selection(group, member)?;
@@ -1872,6 +1881,19 @@ impl ControlPlane {
             .await
             .context("persist group selection")?;
         snap.engine.select_member(&group, &member).await?;
+        let active_retest = if retest_active {
+            let summary = snap.engine.retest_active_routes_for_group(&group).await?;
+            Some(client::ControlActiveRetest {
+                examined: summary.examined,
+                pending: summary.pending,
+                unaffected: summary.unaffected,
+                unchanged: summary.unchanged,
+                kill_requested: summary.kill_requested,
+                indeterminate: summary.indeterminate > 0,
+            })
+        } else {
+            None
+        };
         let selection = crate::runtime::ControlGroupSelection {
             schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
             ok: true,
@@ -1879,14 +1901,16 @@ impl ControlPlane {
             group,
             member,
             override_active,
+            active_retest,
         };
         self.events.publish("group.selected", &selection);
         Ok(selection)
     }
 
-    pub async fn clear_group_selection(
+    pub async fn clear_group_selection_with_options(
         &self,
         group: &str,
+        retest_active: bool,
     ) -> Result<crate::runtime::ControlGroupSelection> {
         let _selection_guard = self.selection_lock.lock().await;
         let snap = self.state.load_full();
@@ -1913,6 +1937,19 @@ impl ControlPlane {
             .current_selection(&group)
             .await
             .with_context(|| format!("policy group `{group}` has no members"))?;
+        let active_retest = if retest_active {
+            let summary = snap.engine.retest_active_routes_for_group(&group).await?;
+            Some(client::ControlActiveRetest {
+                examined: summary.examined,
+                pending: summary.pending,
+                unaffected: summary.unaffected,
+                unchanged: summary.unchanged,
+                kill_requested: summary.kill_requested,
+                indeterminate: summary.indeterminate > 0,
+            })
+        } else {
+            None
+        };
         let selection = crate::runtime::ControlGroupSelection {
             schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
             ok: true,
@@ -1920,6 +1957,7 @@ impl ControlPlane {
             group,
             member,
             override_active: false,
+            active_retest,
         };
         self.events.publish("group.selection_cleared", &selection);
         Ok(selection)
@@ -4372,6 +4410,14 @@ fn parse_member_body(body: &[u8]) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn parse_retest_active(value: &Value) -> Result<bool, &'static str> {
+    match value.get("retest_active") {
+        None => Ok(false),
+        Some(Value::Bool(retest_active)) => Ok(*retest_active),
+        Some(_) => Err("retest_active must be a boolean"),
+    }
+}
+
 async fn control_root(State(state): State<ControlApiState>) -> Response {
     if state.web_dashboard {
         crate::embedded::ui::serve_index()
@@ -5249,6 +5295,13 @@ async fn control_group_select(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
+    let retest_active = match serde_json::from_slice::<Value>(&body) {
+        Ok(value) => match parse_retest_active(&value) {
+            Ok(retest_active) => retest_active,
+            Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        },
+        Err(_) => false,
+    };
     let member = parse_member_body(&body).or_else(|| {
         query
             .as_deref()
@@ -5258,7 +5311,11 @@ async fn control_group_select(
     let Some(member) = member else {
         return control_error(StatusCode::BAD_REQUEST, "missing member");
     };
-    match state.plane.select_group(&name, &member).await {
+    match state
+        .plane
+        .select_group_with_options(&name, &member, retest_active)
+        .await
+    {
         Ok(selection) => control_json(StatusCode::OK, selection),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
@@ -5267,8 +5324,25 @@ async fn control_group_select(
 async fn control_group_clear_selection(
     State(state): State<ControlApiState>,
     AxumPath(name): AxumPath<String>,
+    body: Bytes,
 ) -> Response {
-    match state.plane.clear_group_selection(&name).await {
+    let retest_active = if body.is_empty() {
+        false
+    } else {
+        let value = match parse_json_value(&body) {
+            Ok(value) => value,
+            Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        };
+        match parse_retest_active(&value) {
+            Ok(retest_active) => retest_active,
+            Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        }
+    };
+    match state
+        .plane
+        .clear_group_selection_with_options(&name, retest_active)
+        .await
+    {
         Ok(selection) => control_json(StatusCode::OK, selection),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
@@ -5785,10 +5859,18 @@ async fn control_select(State(state): State<ControlApiState>, body: Bytes) -> Re
         .get("member")
         .and_then(|value| value.as_str())
         .unwrap_or("");
+    let retest_active = match parse_retest_active(&value) {
+        Ok(retest_active) => retest_active,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
     if group.is_empty() || member.is_empty() {
         return control_error(StatusCode::BAD_REQUEST, "need group and member");
     }
-    match state.plane.select_group(group, member).await {
+    match state
+        .plane
+        .select_group_with_options(group, member, retest_active)
+        .await
+    {
         Ok(selection) => control_json(StatusCode::OK, selection),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
@@ -5803,10 +5885,18 @@ async fn control_clear_select(State(state): State<ControlApiState>, body: Bytes)
         .get("group")
         .and_then(|value| value.as_str())
         .unwrap_or("");
+    let retest_active = match parse_retest_active(&value) {
+        Ok(retest_active) => retest_active,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
     if group.is_empty() {
         return control_error(StatusCode::BAD_REQUEST, "need group");
     }
-    match state.plane.clear_group_selection(group).await {
+    match state
+        .plane
+        .clear_group_selection_with_options(group, retest_active)
+        .await
+    {
         Ok(selection) => control_json(StatusCode::OK, selection),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }

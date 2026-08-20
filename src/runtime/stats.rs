@@ -291,6 +291,8 @@ pub(crate) async fn run_traffic_rate_sampler(metrics: Arc<RuntimeMetrics>) {
 }
 
 pub(crate) const CONNECTION_KILLED_ERROR: &str = "connection killed by control API";
+pub(crate) const CONNECTION_POLICY_CHANGED_ERROR: &str =
+    "connection killed because its policy route changed";
 pub(crate) const CONNECTION_SHUTDOWN_ERROR: &str = "connection closed during shutdown";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -298,6 +300,7 @@ enum ConnectionCancellation {
     #[default]
     None,
     Control,
+    PolicyChanged,
     Shutdown,
 }
 
@@ -417,6 +420,9 @@ impl TrackedConnection {
             reason = wait_for_cancellation(&mut self.cancellation) => {
                 match reason {
                     ConnectionCancellation::Control => bail!(CONNECTION_KILLED_ERROR),
+                    ConnectionCancellation::PolicyChanged => {
+                        bail!(CONNECTION_POLICY_CHANGED_ERROR)
+                    }
                     ConnectionCancellation::Shutdown => bail!(CONNECTION_SHUTDOWN_ERROR),
                     ConnectionCancellation::None => unreachable!("cancellation wait returned none"),
                 }
@@ -439,6 +445,30 @@ async fn wait_for_cancellation(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedRouteIdentity {
+    pub policy_chain: Vec<String>,
+    pub node: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveRouteSnapshot {
+    pub id: u64,
+    pub route: ResolvedRouteIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveRouteRetestBatch {
+    pub routes: Vec<LiveRouteSnapshot>,
+    pub pending: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedResolvedRoute {
+    pub snapshot: LiveRouteSnapshot,
+    pub pending_groups: std::collections::BTreeSet<String>,
+}
+
 #[derive(Debug)]
 struct LiveConn {
     id: u64,
@@ -454,6 +484,10 @@ struct LiveConn {
     resolved_leaf: String,
     /// Formatted route chain captured at dial time for mismatch comparison.
     resolved_chain: String,
+    /// Structured dial-time route identity used for policy mismatch retests.
+    resolved_route: Option<ResolvedRouteIdentity>,
+    /// Group retests that began before this connection completed its dial.
+    pending_route_retests: std::collections::BTreeSet<String>,
     kind: String,
     started: Instant,
     started_unix_ms: u128,
@@ -578,6 +612,8 @@ impl ConnectionLog {
                 policy: policy.clone(),
                 resolved_leaf: String::new(),
                 resolved_chain: String::new(),
+                resolved_route: None,
+                pending_route_retests: std::collections::BTreeSet::new(),
                 kind: kind.to_string(),
                 started: Instant::now(),
                 started_unix_ms,
@@ -688,6 +724,11 @@ impl ConnectionLog {
                     Some(CONNECTION_KILLED_ERROR.to_string()),
                     Some("killed".to_string()),
                 ),
+                ConnectionCancellation::PolicyChanged => (
+                    false,
+                    Some(CONNECTION_POLICY_CHANGED_ERROR.to_string()),
+                    Some("policy_changed".to_string()),
+                ),
                 ConnectionCancellation::Shutdown => (
                     false,
                     Some(CONNECTION_SHUTDOWN_ERROR.to_string()),
@@ -707,7 +748,10 @@ impl ConnectionLog {
                 end_reason,
                 started_unix_ms: connection.started_unix_ms,
                 duration_ms: Some(connection.started.elapsed().as_millis()),
-                kill_requested: connection.cancellation_reason == ConnectionCancellation::Control,
+                kill_requested: matches!(
+                    connection.cancellation_reason,
+                    ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
+                ),
                 upload_bytes: connection.activity.bytes().0,
                 download_bytes: connection.activity.bytes().1,
                 process: connection.process,
@@ -734,18 +778,47 @@ impl ConnectionLog {
         }
     }
 
-    /// Record the dial-time exit leaf and route chain for later mismatch retests.
-    pub(crate) async fn set_resolved_route(
+    /// Start a group route retest under the same lock used to publish a
+    /// completed dial. Unresolved connections remember the group so a late
+    /// route cannot miss the retest.
+    pub(crate) async fn begin_active_route_retest(&self, group: &str) -> ActiveRouteRetestBatch {
+        let mut state = self.state.write().await;
+        let mut routes = Vec::new();
+        let mut pending = 0usize;
+        for connection in state.live.values_mut() {
+            if let Some(route) = connection.resolved_route.clone() {
+                routes.push(LiveRouteSnapshot {
+                    id: connection.id,
+                    route,
+                });
+            } else if connection.pending_route_retests.insert(group.to_string()) {
+                pending = pending.saturating_add(1);
+            }
+        }
+        ActiveRouteRetestBatch { routes, pending }
+    }
+
+    /// Publish a structured route and atomically collect every group retest
+    /// that began while this connection was still dialing.
+    pub(crate) async fn record_resolved_route(
         &self,
         id: u64,
-        resolved_leaf: String,
-        resolved_chain: String,
-    ) {
+        identity: ResolvedRouteIdentity,
+        display_chain: String,
+    ) -> Option<RecordedResolvedRoute> {
         let mut state = self.state.write().await;
-        if let Some(connection) = state.live.get_mut(&id) {
-            connection.resolved_leaf = resolved_leaf;
-            connection.resolved_chain = resolved_chain;
-        }
+        let connection = state.live.get_mut(&id)?;
+        connection.resolved_leaf = identity.node.clone();
+        connection.resolved_chain = display_chain;
+        connection.resolved_route = Some(identity.clone());
+        let pending_groups = std::mem::take(&mut connection.pending_route_retests);
+        Some(RecordedResolvedRoute {
+            snapshot: LiveRouteSnapshot {
+                id,
+                route: identity,
+            },
+            pending_groups,
+        })
     }
 
     /// Record the host the connection actually dialed against, used by policy
@@ -758,19 +831,40 @@ impl ConnectionLog {
     }
 
     pub async fn kill(&self, id: u64) -> KillConnectionStatus {
+        self.request_cancellation(id, ConnectionCancellation::Control)
+            .await
+    }
+
+    pub(crate) async fn kill_for_policy_change(&self, id: u64) -> KillConnectionStatus {
+        self.request_cancellation(id, ConnectionCancellation::PolicyChanged)
+            .await
+    }
+
+    async fn request_cancellation(
+        &self,
+        id: u64,
+        reason: ConnectionCancellation,
+    ) -> KillConnectionStatus {
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.get_mut(&id) {
             if connection.cancellation_reason != ConnectionCancellation::None {
                 return KillConnectionStatus::AlreadyRequested;
             }
-            connection.cancellation_reason = ConnectionCancellation::Control;
-            connection
-                .cancellation
-                .send_replace(ConnectionCancellation::Control);
+            connection.cancellation_reason = reason;
+            connection.cancellation.send_replace(reason);
             state.kill_requests_total = state.kill_requests_total.saturating_add(1);
             state.sequence = state.sequence.saturating_add(1);
             if let Some(events) = &self.events {
-                events.publish("connection.kill-requested", serde_json::json!({ "id": id }));
+                let reason = match reason {
+                    ConnectionCancellation::Control => "control",
+                    ConnectionCancellation::PolicyChanged => "policy_changed",
+                    ConnectionCancellation::Shutdown => "shutdown",
+                    ConnectionCancellation::None => "none",
+                };
+                events.publish(
+                    "connection.kill-requested",
+                    serde_json::json!({ "id": id, "reason": reason }),
+                );
             }
             return KillConnectionStatus::Requested;
         }
@@ -836,7 +930,10 @@ impl ConnectionLog {
                 end_reason: None,
                 started_unix_ms: connection.started_unix_ms,
                 duration_ms: Some(connection.started.elapsed().as_millis()),
-                kill_requested: connection.cancellation_reason == ConnectionCancellation::Control,
+                kill_requested: matches!(
+                    connection.cancellation_reason,
+                    ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
+                ),
                 upload_bytes: connection.activity.bytes().0,
                 download_bytes: connection.activity.bytes().1,
                 process: connection.process.clone(),
@@ -1041,6 +1138,70 @@ mod auth_tests {
         );
         assert_eq!(log.kill(id).await, KillConnectionStatus::AlreadyRequested);
         assert_eq!(log.kill(id + 1).await, KillConnectionStatus::NotFound);
+    }
+
+    #[tokio::test]
+    async fn resolved_route_recorded_before_retest_is_returned_in_batch() {
+        let log = ConnectionLog::new(16);
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "example.test".into(),
+                443,
+                "Foo".into(),
+                "connect",
+            )
+            .await;
+        let id = connection.id();
+        let route = ResolvedRouteIdentity {
+            policy_chain: vec!["Foo".into(), "A".into()],
+            node: "A".into(),
+        };
+
+        let recorded = log
+            .record_resolved_route(id, route.clone(), "Foo -> A".into())
+            .await
+            .unwrap();
+        assert!(recorded.pending_groups.is_empty());
+        let batch = log.begin_active_route_retest("Foo").await;
+        assert_eq!(batch.pending, 0);
+        assert_eq!(batch.routes, vec![LiveRouteSnapshot { id, route }]);
+    }
+
+    #[tokio::test]
+    async fn retest_started_before_route_recording_is_returned_as_pending() {
+        let log = ConnectionLog::new(16);
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "example.test".into(),
+                443,
+                "Foo".into(),
+                "connect",
+            )
+            .await;
+        let id = connection.id();
+
+        let batch = log.begin_active_route_retest("Foo").await;
+        assert!(batch.routes.is_empty());
+        assert_eq!(batch.pending, 1);
+        let duplicate = log.begin_active_route_retest("Foo").await;
+        assert!(duplicate.routes.is_empty());
+        assert_eq!(duplicate.pending, 0);
+
+        let route = ResolvedRouteIdentity {
+            policy_chain: vec!["Foo".into(), "A".into()],
+            node: "A".into(),
+        };
+        let recorded = log
+            .record_resolved_route(id, route.clone(), "Foo -> A".into())
+            .await
+            .unwrap();
+        assert_eq!(recorded.snapshot, LiveRouteSnapshot { id, route });
+        assert_eq!(
+            recorded.pending_groups.into_iter().collect::<Vec<_>>(),
+            vec!["Foo"]
+        );
     }
 
     #[tokio::test]

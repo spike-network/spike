@@ -1320,7 +1320,7 @@ pub async fn handle_connection(
                 }
             };
             let resolved = inbound::outbound_route_snapshot(&remote);
-            inbound::log_outbound_connected(&conn_log, cid, resolved).await;
+            inbound::log_outbound_connected(&engine, &conn_log, cid, resolved).await;
             info!(
                 %peer,
                 target = %target_label,

@@ -131,7 +131,7 @@ pub(crate) async fn handle_connection(
                     return Err(error);
                 }
             };
-            log_outbound_connected(&conn_log, id, outbound_route_snapshot(&remote)).await;
+            log_outbound_connected(&engine, &conn_log, id, outbound_route_snapshot(&remote)).await;
             info!(
                 %peer,
                 host = %config.target_host,

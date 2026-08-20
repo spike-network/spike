@@ -701,6 +701,16 @@ pub struct ControlSmartMember {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlActiveRetest {
+    pub examined: usize,
+    pub pending: usize,
+    pub unaffected: usize,
+    pub unchanged: usize,
+    pub kill_requested: usize,
+    pub indeterminate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlGroupSelection {
     pub schema_version: u32,
     pub ok: bool,
@@ -709,6 +719,8 @@ pub struct ControlGroupSelection {
     pub member: String,
     #[serde(default)]
     pub override_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_retest: Option<ControlActiveRetest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1512,11 +1524,31 @@ impl ControlApiClient {
         group: &str,
         member: &str,
     ) -> Result<ControlGroupSelection, ControlClientError> {
-        let selection: ControlGroupSelection = self.post_json_body(
-            "select",
-            &serde_json::json!({ "group": group, "member": member }),
-        )?;
+        self.select_group_with_options(group, member, false)
+    }
+
+    pub fn select_group_with_options(
+        &self,
+        group: &str,
+        member: &str,
+        retest_active: bool,
+    ) -> Result<ControlGroupSelection, ControlClientError> {
+        let body = if retest_active {
+            serde_json::json!({
+                "group": group,
+                "member": member,
+                "retest_active": true,
+            })
+        } else {
+            serde_json::json!({ "group": group, "member": member })
+        };
+        let selection: ControlGroupSelection = self.post_json_body("select", &body)?;
         validate_group_payload(selection.schema_version, selection.ok, "group selection")?;
+        if retest_active && selection.active_retest.is_none() {
+            return Err(ControlClientError::InvalidGroup(
+                "server did not confirm the requested active-route retest".into(),
+            ));
+        }
         Ok(selection)
     }
 
@@ -1524,8 +1556,20 @@ impl ControlApiClient {
         &self,
         group: &str,
     ) -> Result<ControlGroupSelection, ControlClientError> {
-        let selection: ControlGroupSelection =
-            self.delete_json_body("select", &serde_json::json!({ "group": group }))?;
+        self.clear_group_selection_with_options(group, false)
+    }
+
+    pub fn clear_group_selection_with_options(
+        &self,
+        group: &str,
+        retest_active: bool,
+    ) -> Result<ControlGroupSelection, ControlClientError> {
+        let body = if retest_active {
+            serde_json::json!({ "group": group, "retest_active": true })
+        } else {
+            serde_json::json!({ "group": group })
+        };
+        let selection: ControlGroupSelection = self.delete_json_body("select", &body)?;
         validate_group_payload(
             selection.schema_version,
             selection.ok,
@@ -1534,6 +1578,11 @@ impl ControlApiClient {
         if selection.override_active {
             return Err(ControlClientError::InvalidGroup(
                 "cleared group selection still reports an active override".into(),
+            ));
+        }
+        if retest_active && selection.active_retest.is_none() {
+            return Err(ControlClientError::InvalidGroup(
+                "server did not confirm the requested active-route retest".into(),
             ));
         }
         Ok(selection)

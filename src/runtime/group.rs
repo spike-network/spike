@@ -12,7 +12,9 @@ use crate::runtime::state::{
     PersistedGroupMemberState, PersistedGroupRuntimeState, PersistedGroupState,
     PersistedSmartSiteState,
 };
-use crate::runtime::stats::{ConnectionLog, RuntimeMetrics};
+use crate::runtime::stats::{
+    ConnectionLog, RecordedResolvedRoute, ResolvedRouteIdentity, RuntimeMetrics,
+};
 use crate::runtime::stream::AnyStream;
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail, ensure};
@@ -775,7 +777,49 @@ impl ProbeBatchTestHook {
 }
 
 /// Engine that resolves policies (including groups) at dial time.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ActiveRouteRetestSummary {
+    pub examined: usize,
+    pub pending: usize,
+    pub unaffected: usize,
+    pub unchanged: usize,
+    pub kill_requested: usize,
+    pub indeterminate: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveRouteRetestDecision {
+    Unaffected,
+    Unchanged,
+    Mismatch,
+    Indeterminate,
+}
+
+fn active_route_retest_decision(
+    route: &ResolvedRouteIdentity,
+    group: &str,
+    current_member: Option<&str>,
+) -> ActiveRouteRetestDecision {
+    let Some(group_index) = route
+        .policy_chain
+        .iter()
+        .position(|segment| segment.eq_ignore_ascii_case(group))
+    else {
+        return ActiveRouteRetestDecision::Unaffected;
+    };
+    let Some(actual_member) = route.policy_chain.get(group_index + 1) else {
+        return ActiveRouteRetestDecision::Indeterminate;
+    };
+    let Some(current_member) = current_member else {
+        return ActiveRouteRetestDecision::Indeterminate;
+    };
+    if actual_member.eq_ignore_ascii_case(current_member) {
+        ActiveRouteRetestDecision::Unchanged
+    } else {
+        ActiveRouteRetestDecision::Mismatch
+    }
+}
+
 pub struct PolicyEngine {
     table: PolicyTable,
     state: RwLock<GroupRuntimeState>,
@@ -792,7 +836,7 @@ pub struct PolicyEngine {
     udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour,
     directories: crate::runtime::RuntimeDirectories,
     metrics: Arc<RuntimeMetrics>,
-    /// Optional live connection table for Surge-style mismatch kills on select.
+    /// Optional live connection table used by explicit active-route retests.
     connection_log: StdMutex<Option<Arc<ConnectionLog>>>,
     runtime_router: StdMutex<Option<std::sync::Weak<crate::runtime::router::Router>>>,
     runtime_geoip: StdMutex<Option<std::sync::Weak<crate::runtime::geoip::GeoDb>>>,
@@ -1243,6 +1287,92 @@ impl PolicyEngine {
     pub(crate) fn attach_connection_log(&self, conn_log: Arc<ConnectionLog>) {
         if let Ok(mut slot) = self.connection_log.lock() {
             *slot = Some(conn_log);
+        }
+    }
+
+    async fn active_route_retest_member(&self, group: &GroupDef) -> Option<String> {
+        if let Some(member) = self.manual_override(group).await {
+            return Some(member);
+        }
+        if matches!(group.kind, GroupKind::Select) {
+            return self.current_selection(&group.name).await;
+        }
+        None
+    }
+
+    pub(crate) async fn retest_active_routes_for_group(
+        &self,
+        group: &str,
+    ) -> Result<ActiveRouteRetestSummary> {
+        let Some(group) = self.table.find_group(group) else {
+            anyhow::bail!("unknown policy group `{group}`");
+        };
+        let connection_log = self
+            .connection_log
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| anyhow::anyhow!("runtime connection table is not attached"))?;
+        let current_member = self.active_route_retest_member(group).await;
+        let batch = connection_log.begin_active_route_retest(&group.name).await;
+        let mut summary = ActiveRouteRetestSummary {
+            pending: batch.pending,
+            ..ActiveRouteRetestSummary::default()
+        };
+
+        for snapshot in batch.routes {
+            summary.examined += 1;
+            match active_route_retest_decision(
+                &snapshot.route,
+                &group.name,
+                current_member.as_deref(),
+            ) {
+                ActiveRouteRetestDecision::Unaffected => summary.unaffected += 1,
+                ActiveRouteRetestDecision::Unchanged => summary.unchanged += 1,
+                ActiveRouteRetestDecision::Indeterminate => summary.indeterminate += 1,
+                ActiveRouteRetestDecision::Mismatch => {
+                    if matches!(
+                        connection_log.kill_for_policy_change(snapshot.id).await,
+                        crate::runtime::stats::KillConnectionStatus::Requested
+                    ) {
+                        summary.kill_requested += 1;
+                    } else {
+                        summary.indeterminate += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(summary)
+    }
+
+    pub(crate) async fn retest_pending_active_route(&self, recorded: RecordedResolvedRoute) {
+        let Some(connection_log) = self
+            .connection_log
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+        else {
+            return;
+        };
+        let RecordedResolvedRoute {
+            snapshot,
+            pending_groups,
+        } = recorded;
+        for group_name in pending_groups {
+            let Some(group) = self.table.find_group(&group_name) else {
+                continue;
+            };
+            let Some(current_member) = self.active_route_retest_member(group).await else {
+                continue;
+            };
+            if matches!(
+                active_route_retest_decision(&snapshot.route, &group.name, Some(&current_member),),
+                ActiveRouteRetestDecision::Mismatch
+            ) {
+                let _ = connection_log.kill_for_policy_change(snapshot.id).await;
+                return;
+            }
         }
     }
 
@@ -7714,8 +7844,15 @@ Bar = select, A, B
                 "connect",
             )
             .await;
-        conn_log
-            .set_resolved_route(foo_conn.id(), "A".into(), "Foo -> A".into())
+        let _ = conn_log
+            .record_resolved_route(
+                foo_conn.id(),
+                ResolvedRouteIdentity {
+                    policy_chain: vec!["Foo".to_string(), "A".to_string()],
+                    node: "A".to_string(),
+                },
+                "Foo -> A".to_string(),
+            )
             .await;
         let bar_conn = conn_log
             .start(
@@ -7726,10 +7863,16 @@ Bar = select, A, B
                 "connect",
             )
             .await;
-        conn_log
-            .set_resolved_route(bar_conn.id(), "A".into(), "Bar -> A".into())
+        let _ = conn_log
+            .record_resolved_route(
+                bar_conn.id(),
+                ResolvedRouteIdentity {
+                    policy_chain: vec!["Bar".to_string(), "A".to_string()],
+                    node: "A".to_string(),
+                },
+                "Bar -> A".to_string(),
+            )
             .await;
-
         // Switch only Foo A→B: established tunnels keep their original routes.
         engine.select_member("Foo", "B").await.unwrap();
         assert!(
@@ -7745,6 +7888,114 @@ Bar = select, A, B
             Some("B"),
             "new Foo connections must observe the updated selection"
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_group_retest_only_kills_mismatched_routes() {
+        use crate::runtime::stats::ConnectionLog;
+
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8080
+B = http, 127.0.0.1, 8081
+[Proxy Group]
+Foo = select, A, B
+Bar = select, A, B
+Smart = smart, A, B
+"#,
+        );
+        let conn_log = ConnectionLog::new(16);
+        engine.attach_connection_log(Arc::clone(&conn_log));
+        engine.select_member("Foo", "A").await.unwrap();
+        engine.select_member("Bar", "A").await.unwrap();
+
+        let foo_conn = conn_log
+            .start(
+                "127.0.0.1:1".into(),
+                "x.example".into(),
+                443,
+                "Foo".into(),
+                "connect",
+            )
+            .await;
+        let _ = conn_log
+            .record_resolved_route(
+                foo_conn.id(),
+                ResolvedRouteIdentity {
+                    policy_chain: vec!["Foo".to_string(), "A".to_string()],
+                    node: "A".to_string(),
+                },
+                "Foo -> A".to_string(),
+            )
+            .await;
+        let bar_conn = conn_log
+            .start(
+                "127.0.0.1:2".into(),
+                "y.example".into(),
+                443,
+                "Bar".into(),
+                "connect",
+            )
+            .await;
+        let _ = conn_log
+            .record_resolved_route(
+                bar_conn.id(),
+                ResolvedRouteIdentity {
+                    policy_chain: vec!["Bar".to_string(), "A".to_string()],
+                    node: "A".to_string(),
+                },
+                "Bar -> A".to_string(),
+            )
+            .await;
+        let smart_conn = conn_log
+            .start(
+                "127.0.0.1:3".into(),
+                "z.example".into(),
+                443,
+                "Smart".into(),
+                "connect",
+            )
+            .await;
+        let _ = conn_log
+            .record_resolved_route(
+                smart_conn.id(),
+                ResolvedRouteIdentity {
+                    policy_chain: vec!["Smart".to_string(), "A".to_string()],
+                    node: "A".to_string(),
+                },
+                "Smart -> A".to_string(),
+            )
+            .await;
+
+        engine.select_member("Foo", "B").await.unwrap();
+        assert!(!foo_conn.kill_requested());
+        assert!(!bar_conn.kill_requested());
+        assert!(!smart_conn.kill_requested());
+
+        let smart_summary = engine
+            .retest_active_routes_for_group("Smart")
+            .await
+            .expect("Smart active-route retest");
+        assert_eq!(smart_summary.examined, 3);
+        assert_eq!(smart_summary.unaffected, 2);
+        assert_eq!(smart_summary.indeterminate, 1);
+        assert_eq!(smart_summary.kill_requested, 0);
+        assert!(!smart_conn.kill_requested());
+
+        let summary = engine
+            .retest_active_routes_for_group("foo")
+            .await
+            .expect("explicit active-route retest");
+        assert_eq!(summary.examined, 3);
+        assert_eq!(summary.pending, 0);
+        assert_eq!(summary.unaffected, 2);
+        assert_eq!(summary.unchanged, 0);
+        assert_eq!(summary.kill_requested, 1);
+        assert_eq!(summary.indeterminate, 0);
+        assert!(foo_conn.kill_requested());
+        assert!(!bar_conn.kill_requested());
+        assert!(!smart_conn.kill_requested());
     }
 
     #[tokio::test]
