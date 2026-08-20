@@ -32,6 +32,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, split};
 use tracing::debug;
 
 const POOL_SIZE_PER_KEY: usize = 8;
+const POOLED_OPEN_TIMEOUT: Duration = Duration::from_secs(1);
 const ACTIVE: u8 = 0;
 const READY: u8 = 1;
 const CLOSED: u8 = 2;
@@ -157,6 +158,36 @@ fn take_session(key: &V6PoolKey) -> Option<(Arc<V6ReuseSession>, V6ScopeLease)> 
         let lease = pool.begin_lease(&key.scope);
         (session, lease)
     })
+}
+
+/// Close every other READY session for a key after one pooled open proves the
+/// pool stale. ACTIVE sessions have already been removed by `take_session`, so
+/// concurrent logical connections are never interrupted. Removing the entry
+/// makes concurrent invalidations idempotent.
+fn invalidate_ready_sessions(key: &V6PoolKey) {
+    let mut pool = pool().lock().unwrap();
+    if let Some(sessions) = pool.sessions.remove(key) {
+        for session in sessions {
+            session.close();
+        }
+    }
+    pool.cleanup_scope_epoch(&key.scope);
+}
+
+#[cfg(test)]
+pub(crate) fn ready_session_count(
+    client: &SnellV6Client,
+    scope: &str,
+    server: &str,
+    server_port: u16,
+) -> usize {
+    let key = pool_key(client, scope, server, server_port);
+    pool()
+        .lock()
+        .unwrap()
+        .sessions
+        .get(&key)
+        .map_or(0, Vec::len)
 }
 
 fn begin_scope_lease(scope: &str) -> V6ScopeLease {
@@ -489,7 +520,8 @@ async fn try_open_pooled(
 ) -> Option<AnyStream> {
     let key = pool_key(client, scope, server, server_port);
     let (session, lease) = take_session(&key)?;
-    let opened = tokio::time::timeout(deadline, async {
+    let pooled_deadline = deadline.min(POOLED_OPEN_TIMEOUT);
+    let opened = tokio::time::timeout(pooled_deadline, async {
         write_request(&session, host, port).await?;
         read_reply(&session).await
     })
@@ -498,6 +530,7 @@ async fn try_open_pooled(
         Ok(Ok(pending)) => Some(V6ReuseConn::wrap(session, key, lease, pending, true)),
         Ok(Err(error)) => {
             session.close();
+            invalidate_ready_sessions(&key);
             debug!(
                 error = %format!("{error:#}"),
                 server,
@@ -508,10 +541,11 @@ async fn try_open_pooled(
         }
         Err(_) => {
             session.close();
+            invalidate_ready_sessions(&key);
             debug!(
                 server,
                 server_port,
-                timeout_ms = deadline.as_millis() as u64,
+                timeout_ms = pooled_deadline.as_millis() as u64,
                 "snell v6 reuse session timed out; rebuilding transport"
             );
             None
@@ -659,6 +693,9 @@ impl AsyncRead for V6ReuseConn {
                             self.pending_pos = 0;
                         }
                         None => {
+                            // Physical EOF is not the protocol zero chunk that
+                            // completes one reusable logical connection.
+                            self.session.close();
                             self.read_closed = true;
                             self.release();
                             return Poll::Ready(Ok(()));
@@ -753,6 +790,45 @@ impl Drop for V6ReuseConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn physical_eof_never_returns_session_to_pool() {
+        use crate::runtime::outbound::snell::v6::record::RawReader;
+        use tokio::io::AsyncReadExt as _;
+
+        let scope = "snell-v6-physical-eof";
+        clear_scope(scope);
+        let client = SnellV6Client::new(Vec::new(), Vec::new(), Mode::UnsafeRaw);
+        let key = pool_key(&client, scope, "snell-v6.example.test", 4400);
+        let (stream, peer) = tokio::io::duplex(1024);
+        let (read, write) = split(AnyStream::new(stream));
+        let session = Arc::new(V6ReuseSession::new(client, read, write, Vec::new()));
+        let read = session.read.lock().await.take().unwrap();
+        *session.reader.lock().await = Some(Reader::Raw(RawReader::new(read)));
+        let mut conn = V6ReuseConn {
+            session: Arc::clone(&session),
+            key: key.clone(),
+            lease: Some(begin_scope_lease(scope)),
+            reply_read: true,
+            read_closed: false,
+            write_closed: true,
+            released: false,
+            reply_future: None,
+            read_future: None,
+            write_future: None,
+            shutdown_future: None,
+            pending: Vec::new(),
+            pending_pos: 0,
+        };
+
+        drop(peer);
+        let mut tail = Vec::new();
+        conn.read_to_end(&mut tail).await.unwrap();
+
+        assert_eq!(session.state.load(Ordering::Acquire), CLOSED);
+        assert!(take_session(&key).is_none());
+        clear_scope(scope);
+    }
 
     #[test]
     fn clear_scope_invalidates_active_lease_epoch() {

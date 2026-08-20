@@ -1474,8 +1474,87 @@ mod tests {
         }
     }
 
+    /// Serve two raw-mode logical connections, delaying only the second
+    /// CONNECT reply while keeping the pooled transport healthy.
+    async fn serve_two_raw_with_delayed_second_reply(
+        stream: AnyStream,
+        delay: std::time::Duration,
+    ) {
+        let (read, write) = tokio::io::split(stream);
+        let mut reader = Reader::Raw(RawReader::new(read));
+        let mut writer = Writer::Raw(RawWriter::new(write));
+        for connection in 0..2 {
+            let request = reader.read_record().await.unwrap().unwrap();
+            assert_eq!(request[0], REQUEST_VERSION);
+            assert_eq!(request[1], CMD_CONNECT_V2);
+            if connection == 1 {
+                tokio::time::sleep(delay).await;
+            }
+            writer.write_bytes(&[REPLY_TUNNEL]).await.unwrap();
+            loop {
+                match reader.read_record().await.unwrap() {
+                    Some(record) if record.is_empty() => break,
+                    Some(record) => writer.write_bytes(&record).await.unwrap(),
+                    None => return,
+                }
+            }
+            writer.write_zero_chunk().await.unwrap();
+        }
+    }
+
     #[tokio::test]
-    async fn reuse_unresponsive_session_times_out_and_rebuilds() {
+    async fn reuse_healthy_delayed_reply_within_pool_timeout_stays_reused() {
+        let mode = Mode::UnsafeRaw;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let scope = "healthy-delayed-reuse-scope";
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(serve_two_raw_with_delayed_second_reply(
+            AnyStream::new(b),
+            std::time::Duration::from_millis(500),
+        ));
+        let payload: Vec<u8> = (0..64).map(|i| (i % 251) as u8).collect();
+        let mut conn1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            scope,
+            "snell-v6.example.test",
+            4400,
+            "first.example.test",
+            443,
+            std::time::Duration::from_secs(10),
+            |_| None,
+            || async { Ok(AnyStream::new(a)) },
+        )
+        .await
+        .unwrap();
+        complete_logical(&mut conn1, &payload).await.unwrap();
+        drop(conn1);
+
+        let mut conn2 = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            crate::runtime::outbound::snell::v6::reuse::dial_reused(
+                client,
+                scope,
+                "snell-v6.example.test",
+                4400,
+                "second.example.test",
+                443,
+                std::time::Duration::from_secs(10),
+                |_| None,
+                || async { panic!("healthy delayed pooled session must not rebuild transport") },
+            ),
+        )
+        .await
+        .expect("healthy delayed pooled open exceeded its deadline")
+        .unwrap();
+        complete_logical(&mut conn2, &payload).await.unwrap();
+        drop(conn2);
+
+        server.await.unwrap();
+        crate::runtime::outbound::snell::v6::reuse::clear_scope(scope);
+    }
+
+    #[tokio::test]
+    async fn reuse_unresponsive_session_uses_short_pool_timeout_and_rebuilds() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let mode = Mode::UnsafeRaw;
@@ -1513,7 +1592,7 @@ mod tests {
         });
         let second_builds = std::sync::Arc::clone(&builds);
         let mut conn2 = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
             crate::runtime::outbound::snell::v6::reuse::dial_reused(
                 client,
                 "stall-scope",
@@ -1521,7 +1600,7 @@ mod tests {
                 4400,
                 "second.example.test",
                 80,
-                std::time::Duration::from_millis(200),
+                std::time::Duration::from_secs(10),
                 |_| None,
                 || async move {
                     second_builds.fetch_add(1, Ordering::SeqCst);
@@ -1543,6 +1622,135 @@ mod tests {
         assert_eq!(second_server.await.unwrap(), 1);
         stalled_server.abort();
         crate::runtime::outbound::snell::v6::reuse::clear_scope("stall-scope");
+    }
+
+    #[tokio::test]
+    async fn reuse_failure_clears_other_ready_sessions_for_same_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mode = Mode::UnsafeRaw;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let scope = "multi-stall-scope";
+        let server_name = "snell-v6.example.test";
+        crate::runtime::outbound::snell::v6::reuse::clear_scope(scope);
+        let (a1, b1) = tokio::io::duplex(1 << 20);
+        let (a2, b2) = tokio::io::duplex(1 << 20);
+        let (a3, b3) = tokio::io::duplex(1 << 20);
+        let stalled_servers = [
+            tokio::spawn(serve_one_raw_then_stall(AnyStream::new(b1))),
+            tokio::spawn(serve_one_raw_then_stall(AnyStream::new(b2))),
+            tokio::spawn(serve_one_raw_then_stall(AnyStream::new(b3))),
+        ];
+        let builds = std::sync::Arc::new(AtomicUsize::new(0));
+        let build1 = std::sync::Arc::clone(&builds);
+        let build2 = std::sync::Arc::clone(&builds);
+        let build3 = std::sync::Arc::clone(&builds);
+        let dial1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            scope,
+            server_name,
+            4400,
+            "first.example.test",
+            443,
+            std::time::Duration::from_secs(5),
+            |_| None,
+            || async move {
+                build1.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a1))
+            },
+        );
+        let dial2 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            scope,
+            server_name,
+            4400,
+            "second.example.test",
+            443,
+            std::time::Duration::from_secs(5),
+            |_| None,
+            || async move {
+                build2.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a2))
+            },
+        );
+        let dial3 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            scope,
+            server_name,
+            4400,
+            "third.example.test",
+            443,
+            std::time::Duration::from_secs(5),
+            |_| None,
+            || async move {
+                build3.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(a3))
+            },
+        );
+        let (conn1, conn2, conn3) = tokio::join!(dial1, dial2, dial3);
+        let (mut conn1, mut conn2, mut conn3) = (conn1.unwrap(), conn2.unwrap(), conn3.unwrap());
+        let payload: Vec<u8> = (0..64).map(|i| (i % 251) as u8).collect();
+        let (done1, done2, done3) = tokio::join!(
+            complete_logical(&mut conn1, &payload),
+            complete_logical(&mut conn2, &payload),
+            complete_logical(&mut conn3, &payload),
+        );
+        done1.unwrap();
+        done2.unwrap();
+        done3.unwrap();
+        drop((conn1, conn2, conn3));
+        assert_eq!(
+            crate::runtime::outbound::snell::v6::reuse::ready_session_count(
+                &client,
+                scope,
+                server_name,
+                4400,
+            ),
+            3
+        );
+
+        let (fresh_client, fresh_server) = tokio::io::duplex(1 << 20);
+        let fresh_task = tokio::spawn(async move {
+            serve_reuse_session(AnyStream::new(fresh_server), PSK.as_bytes(), mode, 1)
+                .await
+                .unwrap()
+        });
+        let recovery_builds = std::sync::Arc::clone(&builds);
+        let mut recovered = crate::runtime::outbound::snell::v6::reuse::dial_reused(
+            client.clone(),
+            scope,
+            server_name,
+            4400,
+            "recovery.example.test",
+            443,
+            std::time::Duration::from_millis(200),
+            |_| None,
+            || async move {
+                recovery_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(AnyStream::new(fresh_client))
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            crate::runtime::outbound::snell::v6::reuse::ready_session_count(
+                &client,
+                scope,
+                server_name,
+                4400,
+            ),
+            0,
+            "one failed pooled open must remove every other READY sibling"
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 4);
+        complete_logical(&mut recovered, &payload).await.unwrap();
+        drop(recovered);
+        assert_eq!(fresh_task.await.unwrap(), 1);
+        for server in stalled_servers {
+            server.abort();
+        }
+        crate::runtime::outbound::snell::v6::reuse::clear_scope(scope);
     }
 
     #[tokio::test]
