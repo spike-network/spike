@@ -50,11 +50,76 @@ pub(crate) struct V6PoolKey {
     mode: Mode,
 }
 
-static SESSION_POOL: OnceLock<StdMutex<HashMap<V6PoolKey, Vec<Arc<V6ReuseSession>>>>> =
-    OnceLock::new();
+#[derive(Default)]
+struct V6ReusePool {
+    sessions: HashMap<V6PoolKey, Vec<Arc<V6ReuseSession>>>,
+    scope_epochs: HashMap<String, u64>,
+    active_leases: HashMap<String, usize>,
+}
 
-fn pool() -> &'static StdMutex<HashMap<V6PoolKey, Vec<Arc<V6ReuseSession>>>> {
-    SESSION_POOL.get_or_init(|| StdMutex::new(HashMap::new()))
+impl V6ReusePool {
+    fn begin_lease(&mut self, scope: &str) -> V6ScopeLease {
+        let epoch = *self.scope_epochs.entry(scope.to_string()).or_default();
+        *self.active_leases.entry(scope.to_string()).or_default() += 1;
+        V6ScopeLease {
+            scope: scope.to_string(),
+            epoch,
+            active: true,
+        }
+    }
+
+    /// Finish an active lease and report whether no matching scope clear
+    /// happened while it was active. This runs under the same mutex as
+    /// `clear_scope`, so a release cannot race between the epoch check and
+    /// reinsertion into the READY pool.
+    fn finish_lease(&mut self, lease: &mut V6ScopeLease) -> bool {
+        if !lease.active {
+            return false;
+        }
+        let current = self
+            .scope_epochs
+            .get(&lease.scope)
+            .copied()
+            .unwrap_or_default();
+        if let Some(active) = self.active_leases.get_mut(&lease.scope) {
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                self.active_leases.remove(&lease.scope);
+            }
+        }
+        lease.active = false;
+        let reusable = current == lease.epoch;
+        self.cleanup_scope_epoch(&lease.scope);
+        reusable
+    }
+
+    fn cleanup_scope_epoch(&mut self, scope: &str) {
+        if !self.active_leases.contains_key(scope)
+            && !self.sessions.keys().any(|key| key.scope == scope)
+        {
+            self.scope_epochs.remove(scope);
+        }
+    }
+}
+
+struct V6ScopeLease {
+    scope: String,
+    epoch: u64,
+    active: bool,
+}
+
+impl Drop for V6ScopeLease {
+    fn drop(&mut self) {
+        if self.active {
+            pool().lock().unwrap().finish_lease(self);
+        }
+    }
+}
+
+static SESSION_POOL: OnceLock<StdMutex<V6ReusePool>> = OnceLock::new();
+
+fn pool() -> &'static StdMutex<V6ReusePool> {
+    SESSION_POOL.get_or_init(|| StdMutex::new(V6ReusePool::default()))
 }
 
 fn pool_key(client: &SnellV6Client, scope: &str, server: &str, port: u16) -> V6PoolKey {
@@ -68,46 +133,88 @@ fn pool_key(client: &SnellV6Client, scope: &str, server: &str, port: u16) -> V6P
     }
 }
 
-fn take_session(key: &V6PoolKey) -> Option<Arc<V6ReuseSession>> {
-    let mut map = pool().lock().unwrap();
-    let list = map.entry(key.clone()).or_default();
-    for i in (0..list.len()).rev() {
-        if list[i]
-            .state
-            .compare_exchange(READY, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Some(list.swap_remove(i));
+fn take_session(key: &V6PoolKey) -> Option<(Arc<V6ReuseSession>, V6ScopeLease)> {
+    let mut pool = pool().lock().unwrap();
+    let session = {
+        let list = pool.sessions.entry(key.clone()).or_default();
+        let mut active = None;
+        for i in (0..list.len()).rev() {
+            if list[i]
+                .state
+                .compare_exchange(READY, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                active = Some(list.swap_remove(i));
+                break;
+            }
         }
+        active
+    };
+    if pool.sessions.get(key).is_some_and(Vec::is_empty) {
+        pool.sessions.remove(key);
     }
-    None
+    session.map(|session| {
+        let lease = pool.begin_lease(&key.scope);
+        (session, lease)
+    })
 }
 
-fn store_session(key: V6PoolKey, session: &Arc<V6ReuseSession>) {
-    let mut map = pool().lock().unwrap();
-    let list = map.entry(key).or_default();
-    if list.len() >= POOL_SIZE_PER_KEY {
-        list.remove(0);
+fn begin_scope_lease(scope: &str) -> V6ScopeLease {
+    pool().lock().unwrap().begin_lease(scope)
+}
+
+fn release_session(
+    key: V6PoolKey,
+    session: &Arc<V6ReuseSession>,
+    mut lease: V6ScopeLease,
+    clean: bool,
+) {
+    let mut pool = pool().lock().unwrap();
+    let scope_is_current = pool.finish_lease(&mut lease);
+    if clean && scope_is_current && session.mark_ready() {
+        let list = pool.sessions.entry(key).or_default();
+        if list.len() >= POOL_SIZE_PER_KEY {
+            list.remove(0);
+        }
+        list.push(Arc::clone(session));
+    } else {
+        session.close();
     }
-    list.push(Arc::clone(session));
 }
 
 /// Drop all pooled sessions whose transport scope starts with `prefix`
 /// (policy reload/select). Callers pass an engine-scoped prefix, so this
 /// must match scope prefixes like the other protocol session caches.
 pub(crate) fn clear_scope(prefix: &str) {
-    let mut map = pool().lock().unwrap();
-    let keys: Vec<V6PoolKey> = map
+    let mut pool = pool().lock().unwrap();
+    for (scope, epoch) in &mut pool.scope_epochs {
+        if scope.starts_with(prefix) {
+            *epoch = epoch.wrapping_add(1);
+        }
+    }
+    let keys: Vec<V6PoolKey> = pool
+        .sessions
         .keys()
         .filter(|key| key.scope.starts_with(prefix))
         .cloned()
         .collect();
     for key in keys {
-        let list = map.get_mut(&key).unwrap();
+        let list = pool.sessions.get_mut(&key).unwrap();
         for session in list.drain(..) {
             session.close();
         }
-        map.remove(&key);
+        pool.sessions.remove(&key);
+    }
+    let inactive_scopes = pool
+        .scope_epochs
+        .keys()
+        .filter(|scope| {
+            scope.starts_with(prefix) && !pool.active_leases.contains_key(scope.as_str())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for scope in inactive_scopes {
+        pool.cleanup_scope_epoch(&scope);
     }
 }
 
@@ -163,6 +270,7 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 pub(crate) struct V6ReuseConn {
     session: Arc<V6ReuseSession>,
     key: V6PoolKey,
+    lease: Option<V6ScopeLease>,
     reply_read: bool,
     read_closed: bool,
     write_closed: bool,
@@ -179,12 +287,14 @@ impl V6ReuseConn {
     fn wrap(
         session: Arc<V6ReuseSession>,
         key: V6PoolKey,
+        lease: V6ScopeLease,
         pending: Vec<u8>,
         reply_read: bool,
     ) -> AnyStream {
         let mut stream = AnyStream::new(Self {
             session: Arc::clone(&session),
             key,
+            lease: Some(lease),
             reply_read,
             read_closed: false,
             write_closed: false,
@@ -212,11 +322,11 @@ impl V6ReuseConn {
         self.released = true;
         let session = Arc::clone(&self.session);
         let key = self.key.clone();
-        if self.read_closed && self.write_closed && session.mark_ready() {
-            store_session(key, &session);
-        } else {
+        let Some(lease) = self.lease.take() else {
             session.close();
-        }
+            return;
+        };
+        release_session(key, &session, lease, self.read_closed && self.write_closed);
     }
 
     fn start_reply(&mut self) -> io::Result<()> {
@@ -378,14 +488,14 @@ async fn try_open_pooled(
     deadline: Duration,
 ) -> Option<AnyStream> {
     let key = pool_key(client, scope, server, server_port);
-    let session = take_session(&key)?;
+    let (session, lease) = take_session(&key)?;
     let opened = tokio::time::timeout(deadline, async {
         write_request(&session, host, port).await?;
         read_reply(&session).await
     })
     .await;
     match opened {
-        Ok(Ok(pending)) => Some(V6ReuseConn::wrap(session, key, pending, true)),
+        Ok(Ok(pending)) => Some(V6ReuseConn::wrap(session, key, lease, pending, true)),
         Ok(Err(error)) => {
             session.close();
             debug!(
@@ -414,6 +524,7 @@ async fn try_open_pooled(
 async fn open_on_transport(
     transport: AnyStream,
     client: SnellV6Client,
+    lease: V6ScopeLease,
     scope: &str,
     server: &str,
     server_port: u16,
@@ -433,7 +544,7 @@ async fn open_on_transport(
         session.close();
         return Err(error);
     }
-    Ok(V6ReuseConn::wrap(session, key, Vec::new(), false))
+    Ok(V6ReuseConn::wrap(session, key, lease, Vec::new(), false))
 }
 
 /// Reuse a pooled session when one is READY; otherwise invoke `connect`
@@ -464,6 +575,9 @@ where
     {
         return Ok(conn);
     }
+    // Register before dialing so a selection/reload clear that races an
+    // in-flight transport cannot let the completed session enter the pool.
+    let lease = begin_scope_lease(scope);
     let transport = connect().await.context("snell v6 reuse transport")?;
     let route_chain = transport
         .outbound_route()
@@ -473,6 +587,7 @@ where
     open_on_transport(
         transport,
         client,
+        lease,
         &scope,
         server,
         server_port,
@@ -632,5 +747,27 @@ impl AsyncWrite for V6ReuseConn {
 impl Drop for V6ReuseConn {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_scope_invalidates_active_lease_epoch() {
+        let prefix = "snell-v6-active-clear-regression:";
+        let scope = "snell-v6-active-clear-regression:policy";
+        let mut lease = begin_scope_lease(scope);
+
+        clear_scope(prefix);
+
+        let mut pool = pool().lock().unwrap();
+        assert!(
+            !pool.finish_lease(&mut lease),
+            "a lease active during clear_scope must not return to the pool"
+        );
+        assert!(!pool.active_leases.contains_key(scope));
+        assert!(!pool.scope_epochs.contains_key(scope));
     }
 }
