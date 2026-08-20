@@ -20,6 +20,7 @@ use crate::runtime::udp_relay::{
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -143,6 +144,9 @@ fn retire_session(reapers: &mut JoinSet<()>, session: ManagedSession) {
 /// Datagrams buffered per flow while its session is established off the
 /// manager task. Bounded so a stalled dial cannot grow memory.
 const PENDING_QUEUE_MAX: usize = 16;
+/// Global cap for route-resolution/dial tasks and their pending-flow queues.
+/// Existing sessions continue on their last route while this cap is full.
+const MAX_PENDING_FLOWS: usize = 256;
 /// Safety net for establish tasks that die without reporting (panic):
 /// pending flows older than this are dropped by the maintenance tick.
 const PENDING_FLOW_MAX_AGE: Duration = Duration::from_secs(30);
@@ -387,7 +391,7 @@ fn handle_datagram(
         if !fresh && !pending.contains_key(&flow) {
             // Refresh in the background; the packet below still travels the
             // stale route, which UDP_ROUTE_CACHE_TTL already tolerates.
-            spawn_establish(
+            let _ = spawn_establish(
                 datagram.source,
                 datagram.destination,
                 session.route.protocol,
@@ -426,7 +430,7 @@ fn handle_datagram(
         datagram.payload.clone(),
         pending,
         establishing,
-    );
+    )?;
     pending
         .get_mut(&flow)
         .context("pending TPROXY UDP flow disappeared")?
@@ -448,7 +452,8 @@ fn spawn_establish(
     first_payload: Vec<u8>,
     pending: &mut HashMap<TransparentUdpFlow, PendingFlow>,
     establishing: &mut JoinSet<(TransparentUdpFlow, Result<EstablishOutcome>)>,
-) {
+) -> Result<()> {
+    ensure_establish_capacity(pending.len(), establishing.len())?;
     pending.insert(
         flow,
         PendingFlow {
@@ -459,21 +464,43 @@ fn spawn_establish(
     let conn_log = Arc::clone(conn_log);
     let semaphore = Arc::clone(semaphore);
     establishing.spawn(async move {
-        let outcome = establish_session(
-            source,
-            destination,
-            protocol,
-            snapshot,
-            conn_log,
-            semaphore,
-            idle_timeout,
-            previous,
-            client_scope,
-            first_payload,
+        let outcome = establish_with_timeout(
+            PENDING_FLOW_MAX_AGE,
+            establish_session(
+                source,
+                destination,
+                protocol,
+                snapshot,
+                conn_log,
+                semaphore,
+                idle_timeout,
+                previous,
+                client_scope,
+                first_payload,
+            ),
         )
         .await;
         (flow, outcome)
     });
+    Ok(())
+}
+
+fn ensure_establish_capacity(pending: usize, establishing: usize) -> Result<()> {
+    if pending >= MAX_PENDING_FLOWS || establishing >= MAX_PENDING_FLOWS {
+        bail!("TPROXY UDP pending-flow limit ({MAX_PENDING_FLOWS}) reached");
+    }
+    Ok(())
+}
+
+async fn establish_with_timeout<F>(deadline: Duration, establish: F) -> Result<EstablishOutcome>
+where
+    F: Future<Output = Result<EstablishOutcome>>,
+{
+    tokio::time::timeout(deadline, establish)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("TPROXY UDP flow establishment timed out after {deadline:?}")
+        })?
 }
 
 /// Resolves the route and, when the transport changed, dials the outbound.
@@ -771,6 +798,26 @@ mod tests {
             "a stalled dial must not grow the queue without bound"
         );
         assert_eq!(flow.queued.len(), PENDING_QUEUE_MAX);
+    }
+
+    #[test]
+    fn pending_flow_and_task_counts_share_a_global_limit() {
+        assert!(ensure_establish_capacity(MAX_PENDING_FLOWS - 1, MAX_PENDING_FLOWS - 1).is_ok());
+        assert!(ensure_establish_capacity(MAX_PENDING_FLOWS, 0).is_err());
+        assert!(ensure_establish_capacity(0, MAX_PENDING_FLOWS).is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_flow_establishment_has_a_deadline() {
+        let outcome = establish_with_timeout(
+            Duration::from_millis(1),
+            std::future::pending::<Result<EstablishOutcome>>(),
+        )
+        .await;
+        let Err(error) = outcome else {
+            panic!("stalled establishment unexpectedly completed");
+        };
+        assert!(error.to_string().contains("timed out"), "{error:#}");
     }
 
     #[test]
