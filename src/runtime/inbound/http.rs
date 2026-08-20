@@ -13,7 +13,15 @@ use crate::runtime::reject::{RejectDecision, RejectPolicy};
 use crate::runtime::script::ScriptKind;
 use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use hyper::body::Frame;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::collections::HashSet;
+use std::convert::Infallible;
+use std::future::Future;
+use std::io;
 #[cfg(test)]
 use std::io::Cursor;
 use std::net::SocketAddr;
@@ -22,6 +30,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing::{info, warn};
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_MITM_H2_STREAMS: usize = 32;
+
+type OriginRequestBody = UnsyncBoxBody<Bytes, io::Error>;
 
 struct BufferedStream<S> {
     inner: S,
@@ -2226,6 +2237,19 @@ async fn apply_response_script(
     response: &mut ParsedResponseHead,
     body: Vec<u8>,
 ) -> Result<Vec<u8>> {
+    Ok(
+        apply_response_script_optional(ctx, url, response, Some(body))
+            .await?
+            .unwrap_or_default(),
+    )
+}
+
+async fn apply_response_script_optional(
+    ctx: Option<&InboundCtx>,
+    url: &str,
+    response: &mut ParsedResponseHead,
+    body: Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
     let Some(ctx) = ctx else {
         return Ok(body);
     };
@@ -2233,7 +2257,7 @@ async fn apply_response_script(
         return Ok(body);
     };
     let Some(result) = runtime
-        .run_http_response(url, response.status, &response.pairs(), Some(&body))
+        .run_http_response(url, response.status, &response.pairs(), body.as_deref())
         .await?
     else {
         return Ok(body);
@@ -2253,7 +2277,7 @@ async fn apply_response_script(
     }
     if let Some(body) = result.body {
         response.set_content_length(body.len() as u64);
-        return Ok(body);
+        return Ok(Some(body));
     }
     Ok(body)
 }
@@ -2413,15 +2437,42 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut connection = h2::server::Builder::new()
-        .max_concurrent_streams(32)
+        .max_concurrent_streams(MAX_MITM_H2_STREAMS as u32)
         .handshake::<_, bytes::Bytes>(tls)
         .await
         .context("MITM HTTP/2 handshake")?;
-    while let Some(request) = connection.accept().await {
-        let (request, respond) = request.context("MITM HTTP/2 request")?;
+    serve_mitm_h2_streams(&mut connection, |request, respond| async move {
         if let Err(error) = handle_h2_stream(ctx, engine, request, respond, peer, host, port).await
         {
             warn!(%peer, %host, port, error = %error, "MITM HTTP/2 stream failed");
+        }
+    })
+    .await
+}
+
+async fn serve_mitm_h2_streams<T, H, F>(
+    connection: &mut h2::server::Connection<T, Bytes>,
+    mut handle: H,
+) -> Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+    H: FnMut(http::Request<h2::RecvStream>, h2::server::SendResponse<Bytes>) -> F,
+    F: Future<Output = ()>,
+{
+    let mut streams = futures_util::stream::FuturesUnordered::new();
+    let mut accepting = true;
+    while accepting || !streams.is_empty() {
+        tokio::select! {
+            request = connection.accept(), if accepting && streams.len() < MAX_MITM_H2_STREAMS => {
+                match request {
+                    Some(request) => {
+                        let (request, respond) = request.context("MITM HTTP/2 request")?;
+                        streams.push(handle(request, respond));
+                    }
+                    None => accepting = false,
+                }
+            }
+            Some(()) = streams.next(), if !streams.is_empty() => {}
         }
     }
     Ok(())
@@ -2451,19 +2502,27 @@ async fn handle_h2_stream(
     );
     if let Err(error) = apply_plaintext_rewrites(ctx, &mut request_url, &mut headers) {
         if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
-            send_h2_early(&mut respond, response)?;
+            send_h2_early(&mut respond, response).await?;
             return Ok(());
         }
         return Err(error);
     }
     let script = matching_http_script(ctx, ScriptKind::HttpRequest, &request_url);
-    let script_wants = script.as_ref().is_some_and(|script| script.requires_body);
     let rewrite_wants = ctx
         .http_inspect
         .body
         .wants(BodyDirection::Request, &request_url);
-    let mut request_body = if script_wants || rewrite_wants {
-        let body = drain_h2_body(&mut recv_body).await?;
+    let body_limit = match (
+        script.as_ref().filter(|script| script.requires_body),
+        rewrite_wants,
+    ) {
+        (Some(script), true) => Some(script.max_size.max(MAX_REWRITE_BODY)),
+        (Some(script), false) => Some(script.max_size),
+        (None, true) => Some(MAX_REWRITE_BODY),
+        (None, false) => None,
+    };
+    let mut request_body = if let Some(limit) = body_limit {
+        let body = drain_h2_body_limited(&mut recv_body, limit).await?;
         if let Some(script) = script.as_ref().filter(|script| script.requires_body)
             && body.len() > script.max_size
         {
@@ -2507,13 +2566,14 @@ async fn handle_h2_stream(
                     })
                     .collect::<Vec<_>>(),
                 mapped.body,
-            )?;
+            )
+            .await?;
             return Ok(());
         }
         Ok(None) => {}
         Err(error) => {
             if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
-                send_h2_early(&mut respond, response)?;
+                send_h2_early(&mut respond, response).await?;
                 return Ok(());
             }
             return Err(error);
@@ -2521,16 +2581,18 @@ async fn handle_h2_stream(
     }
     if let Some(mapped) = ctx.http_inspect.map_local.resolve(&request_url).await? {
         if request_body.is_none() {
-            let _ = drain_h2_body(&mut recv_body).await;
+            let _ = discard_h2_body(&mut recv_body).await;
         }
-        send_h2_mapped(&mut respond, &mapped)?;
+        send_h2_mapped(&mut respond, &mapped).await?;
         return Ok(());
     }
-    let body = match request_body {
-        Some(body) => body,
-        None => drain_h2_body(&mut recv_body).await?,
+    if let Some(body) = request_body.as_ref() {
+        headers.set_content_length(body.len() as u64);
+    }
+    let body = match request_body.take() {
+        Some(body) => full_origin_body(body),
+        None => streaming_origin_body(recv_body),
     };
-    headers.set_content_length(body.len() as u64);
     let (dest_host, dest_port, path) = parse_absolute_url(&request_url, headers.upgrade_requested)?;
     let mut meta = base_meta(peer, ctx.in_port, &dest_host, dest_port, "HTTPS");
     meta.url = Some(request_url.clone());
@@ -2564,7 +2626,7 @@ async fn handle_h2_stream(
     )
     .await?;
     let stream = ActivityStream::remote(stream, ctx.activity.clone());
-    let (status, fields, mut response_body) = if negotiated.as_deref() == Some(b"h2") {
+    let (origin_response, _driver) = if negotiated.as_deref() == Some(b"h2") {
         fetch_origin_http2(
             stream, &method, &dest_host, dest_port, &path, &headers, body,
         )
@@ -2575,26 +2637,92 @@ async fn handle_h2_stream(
         )
         .await?
     };
+    let (parts, mut origin_body) = origin_response.into_parts();
+    let status = parts.status.as_u16();
+    let fields = response_fields(&parts.headers);
     let mut response = ParsedResponseHead {
         status_line: format!("HTTP/1.1 {status}"),
         status,
         fields,
-        body: ResponseBodyKind::ContentLength(response_body.len() as u64),
+        body: response_body_kind(&parts.headers),
         upgrade_protocols: Vec::new(),
         connection_tokens: HashSet::new(),
     };
     apply_response_rewrites(Some(ctx), &request_url, &mut response)?;
-    ctx.http_inspect
-        .body
-        .apply(BodyDirection::Response, &request_url, &mut response_body);
-    response_body =
-        apply_response_script(Some(ctx), &request_url, &mut response, response_body).await?;
-    send_h2_response(
-        &mut respond,
-        response.status,
-        &response.fields,
-        response_body,
-    )
+    let encoded = has_non_identity_content_encoding(&response.fields);
+    let content_length = header_content_length(&parts.headers);
+    let response_script = matching_http_script(ctx, ScriptKind::HttpResponse, &request_url);
+    let script_wants = !encoded
+        && response_script
+            .as_ref()
+            .is_some_and(|script| script.requires_body)
+        && content_length.is_none_or(|length| {
+            response_script
+                .as_ref()
+                .is_some_and(|script| length <= script.max_size as u64)
+        });
+    let rewrite_wants = !encoded
+        && ctx
+            .http_inspect
+            .body
+            .wants(BodyDirection::Response, &request_url)
+        && content_length.is_none_or(|length| length <= MAX_REWRITE_BODY as u64);
+
+    if response_script
+        .as_ref()
+        .is_some_and(|script| !script.requires_body)
+        && let Some(body) =
+            apply_response_script_optional(Some(ctx), &request_url, &mut response, None).await?
+    {
+        return send_h2_response(&mut respond, response.status, &response.fields, body).await;
+    }
+
+    let buffer_limit = match (
+        response_script.as_ref().filter(|_| script_wants),
+        rewrite_wants,
+    ) {
+        (Some(script), true) => Some(script.max_size.max(MAX_REWRITE_BODY)),
+        (Some(script), false) => Some(script.max_size),
+        (None, true) => Some(MAX_REWRITE_BODY),
+        (None, false) => None,
+    };
+    if let Some(limit) = buffer_limit {
+        match collect_hyper_body_limited(&mut origin_body, limit).await? {
+            LimitedBody::Complete(mut body) => {
+                if rewrite_wants {
+                    ctx.http_inspect
+                        .body
+                        .apply(BodyDirection::Response, &request_url, &mut body);
+                }
+                if script_wants {
+                    body =
+                        apply_response_script(Some(ctx), &request_url, &mut response, body).await?;
+                } else {
+                    response.set_content_length(body.len() as u64);
+                }
+                send_h2_response(&mut respond, response.status, &response.fields, body).await
+            }
+            LimitedBody::Overflow(prefix) => {
+                send_h2_streaming_response(
+                    &mut respond,
+                    response.status,
+                    &response.fields,
+                    prefix,
+                    &mut origin_body,
+                )
+                .await
+            }
+        }
+    } else {
+        send_h2_streaming_response(
+            &mut respond,
+            response.status,
+            &response.fields,
+            Vec::new(),
+            &mut origin_body,
+        )
+        .await
+    }
 }
 
 async fn fetch_origin_http1<S>(
@@ -2604,47 +2732,25 @@ async fn fetch_origin_http1<S>(
     dest_port: u16,
     path: &str,
     headers: &ParsedRequestHeaders,
-    body: Vec<u8>,
-) -> Result<(u16, Vec<HeaderField>, Vec<u8>)>
+    body: OriginRequestBody,
+) -> Result<(http::Response<hyper::body::Incoming>, AbortOnDrop)>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut remote = BufferedStream::new(stream, &[]);
-    let out = build_origin_request_head(method, path, "HTTP/1.1", dest_host, dest_port, headers);
-    remote.write_all(out.as_bytes()).await?;
-    if !body.is_empty() {
-        remote.write_all(&body).await?;
-    }
-    let response_bytes = remote
-        .read_header_block()
-        .await?
-        .context("origin closed before HTTP/1.1 response headers")?;
-    let response = parse_response_head(&response_bytes, method)?;
-    let response_body = match response.body {
-        ResponseBodyKind::None => Vec::new(),
-        ResponseBodyKind::ContentLength(length) if length <= MAX_REWRITE_BODY as u64 => {
-            let mut body = vec![0u8; usize::try_from(length)?];
-            remote.read_exact(&mut body).await?;
-            body
-        }
-        ResponseBodyKind::ContentLength(length) => {
-            tokio::io::copy(&mut (&mut remote).take(length), &mut tokio::io::sink()).await?;
-            Vec::new()
-        }
-        ResponseBodyKind::Chunked | ResponseBodyKind::UntilEof => {
-            let mut body = Vec::new();
-            tokio::io::copy(
-                &mut (&mut remote).take(MAX_REWRITE_BODY as u64 + 1),
-                &mut body,
-            )
-            .await?;
-            if body.len() > MAX_REWRITE_BODY {
-                body.truncate(MAX_REWRITE_BODY);
-            }
-            body
-        }
-    };
-    Ok((response.status, response.fields, response_body))
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .handshake(TokioIo::new(stream))
+        .await
+        .context("MITM origin HTTP/1.1 handshake")?;
+    let driver = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let request =
+        build_hyper_origin_request(method, dest_host, dest_port, path, headers, body, false)?;
+    let response = sender
+        .send_request(request)
+        .await
+        .context("MITM origin HTTP/1.1 request")?;
+    Ok((response, driver))
 }
 
 async fn fetch_origin_http2<S>(
@@ -2654,18 +2760,63 @@ async fn fetch_origin_http2<S>(
     dest_port: u16,
     path: &str,
     headers: &ParsedRequestHeaders,
-    body: Vec<u8>,
-) -> Result<(u16, Vec<HeaderField>, Vec<u8>)>
+    body: OriginRequestBody,
+) -> Result<(http::Response<hyper::body::Incoming>, AbortOnDrop)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (h2, connection) = h2::client::Builder::new()
-        .handshake::<_, bytes::Bytes>(stream)
-        .await
-        .context("MITM origin HTTP/2 handshake")?;
-    let driver = tokio::spawn(async move {
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .context("MITM origin HTTP/2 handshake")?;
+    let driver = AbortOnDrop(tokio::spawn(async move {
         let _ = connection.await;
+    }));
+    let request =
+        build_hyper_origin_request(method, dest_host, dest_port, path, headers, body, true)?;
+    let response = sender
+        .send_request(request)
+        .await
+        .context("MITM origin HTTP/2 request")?;
+    Ok((response, driver))
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn full_origin_body(body: Vec<u8>) -> OriginRequestBody {
+    Full::new(Bytes::from(body))
+        .map_err(|never: Infallible| match never {})
+        .boxed_unsync()
+}
+
+fn streaming_origin_body(recv: h2::RecvStream) -> OriginRequestBody {
+    let body = stream::try_unfold(recv, |mut recv| async move {
+        let Some(chunk) = recv.data().await.transpose().map_err(io::Error::other)? else {
+            return Ok(None);
+        };
+        recv.flow_control()
+            .release_capacity(chunk.len())
+            .map_err(io::Error::other)?;
+        Ok::<_, io::Error>(Some((Frame::data(chunk), recv)))
     });
+    StreamBody::new(body).boxed_unsync()
+}
+
+fn build_hyper_origin_request(
+    method: &str,
+    dest_host: &str,
+    dest_port: u16,
+    path: &str,
+    headers: &ParsedRequestHeaders,
+    body: OriginRequestBody,
+    http2: bool,
+) -> Result<http::Request<OriginRequestBody>> {
     let authority = if dest_port == 443 {
         dest_host.to_string()
     } else if dest_host.contains(':') {
@@ -2673,9 +2824,15 @@ where
     } else {
         format!("{dest_host}:{dest_port}")
     };
-    let mut builder = http::Request::builder()
-        .method(method)
-        .uri(format!("https://{authority}{path}"));
+    let uri = if http2 {
+        format!("https://{authority}{path}")
+    } else {
+        path.to_string()
+    };
+    let mut builder = http::Request::builder().method(method).uri(uri);
+    if !http2 {
+        builder = builder.header(http::header::HOST, &authority);
+    }
     for field in &headers.fields {
         let name = field.name.to_ascii_lowercase();
         if matches!(
@@ -2686,37 +2843,57 @@ where
                 | "proxy-connection"
                 | "transfer-encoding"
                 | "upgrade"
-                | "content-length"
         ) {
             continue;
         }
         builder = builder.header(field.name.as_str(), field.value.as_str());
     }
-    let request = builder.body(()).context("MITM origin HTTP/2 request")?;
-    let mut h2 = h2.ready().await.context("MITM origin HTTP/2 not ready")?;
-    let (response, mut send_body) = h2
-        .send_request(request, body.is_empty())
-        .context("MITM origin HTTP/2 send request")?;
-    if !body.is_empty() {
-        send_body
-            .send_data(bytes::Bytes::from(body), true)
-            .context("MITM origin HTTP/2 send body")?;
-    }
-    let response = response.await.context("MITM origin HTTP/2 response")?;
-    let status = response.status().as_u16();
-    let fields = response
-        .headers()
+    builder.body(body).context("MITM origin request")
+}
+
+fn response_fields(headers: &http::HeaderMap) -> Vec<HeaderField> {
+    headers
         .iter()
-        .filter(|(name, _)| !name.as_str().starts_with(':'))
         .map(|(name, value)| HeaderField {
             name: name.as_str().to_string(),
             value: String::from_utf8_lossy(value.as_bytes()).into_owned(),
         })
-        .collect();
-    let mut recv = response.into_body();
-    let response_body = drain_h2_body(&mut recv).await?;
-    driver.abort();
-    Ok((status, fields, response_body))
+        .collect()
+}
+
+fn header_content_length(headers: &http::HeaderMap) -> Option<u64> {
+    headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
+fn response_body_kind(headers: &http::HeaderMap) -> ResponseBodyKind {
+    header_content_length(headers)
+        .map(ResponseBodyKind::ContentLength)
+        .unwrap_or(ResponseBodyKind::UntilEof)
+}
+
+enum LimitedBody {
+    Complete(Vec<u8>),
+    Overflow(Vec<u8>),
+}
+
+async fn collect_hyper_body_limited(
+    body: &mut hyper::body::Incoming,
+    limit: usize,
+) -> Result<LimitedBody> {
+    let mut collected = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.context("MITM origin response body")?;
+        if let Some(data) = frame.data_ref() {
+            collected.extend_from_slice(data);
+            if collected.len() > limit {
+                return Ok(LimitedBody::Overflow(collected));
+            }
+        }
+    }
+    Ok(LimitedBody::Complete(collected))
 }
 
 fn h2_request_url(
@@ -2769,12 +2946,12 @@ fn headers_from_http(headers: http::HeaderMap) -> ParsedRequestHeaders {
     parsed
 }
 
-async fn drain_h2_body(recv: &mut h2::RecvStream) -> Result<Vec<u8>> {
+async fn drain_h2_body_limited(recv: &mut h2::RecvStream, limit: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = recv.data().await {
         let chunk = chunk.context("MITM HTTP/2 request body")?;
-        if body.len().saturating_add(chunk.len()) > MAX_REWRITE_BODY {
-            bail!("MITM HTTP/2 request body exceeds {MAX_REWRITE_BODY} bytes");
+        if body.len().saturating_add(chunk.len()) > limit {
+            bail!("MITM HTTP/2 request body exceeds {limit} bytes");
         }
         let released = chunk.len();
         body.extend_from_slice(&chunk);
@@ -2783,7 +2960,17 @@ async fn drain_h2_body(recv: &mut h2::RecvStream) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn send_h2_early(
+async fn discard_h2_body(recv: &mut h2::RecvStream) -> Result<()> {
+    while let Some(chunk) = recv.data().await {
+        let chunk = chunk.context("MITM HTTP/2 request body")?;
+        recv.flow_control()
+            .release_capacity(chunk.len())
+            .context("release MITM HTTP/2 request capacity")?;
+    }
+    Ok(())
+}
+
+async fn send_h2_early(
     respond: &mut h2::server::SendResponse<bytes::Bytes>,
     response: &EarlyHttpResponse,
 ) -> Result<()> {
@@ -2797,10 +2984,10 @@ fn send_h2_early(
             }]
         })
         .unwrap_or_default();
-    send_h2_response(respond, response.status, &fields, Vec::new())
+    send_h2_response(respond, response.status, &fields, Vec::new()).await
 }
 
-fn send_h2_mapped(
+async fn send_h2_mapped(
     respond: &mut h2::server::SendResponse<bytes::Bytes>,
     mapped: &crate::runtime::http_inspect::map_local::MappedResponse,
 ) -> Result<()> {
@@ -2812,15 +2999,28 @@ fn send_h2_mapped(
             value: value.clone(),
         })
         .collect::<Vec<_>>();
-    send_h2_response(respond, mapped.status, &fields, mapped.body.clone())
+    send_h2_response(respond, mapped.status, &fields, mapped.body.clone()).await
 }
 
-fn send_h2_response(
+async fn send_h2_response(
     respond: &mut h2::server::SendResponse<bytes::Bytes>,
     status: u16,
     fields: &[HeaderField],
     body: Vec<u8>,
 ) -> Result<()> {
+    let mut send = start_h2_response(respond, status, fields, body.is_empty())?;
+    if !body.is_empty() {
+        send_h2_bytes(&mut send, Bytes::from(body), true).await?;
+    }
+    Ok(())
+}
+
+fn start_h2_response(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    status: u16,
+    fields: &[HeaderField],
+    end_stream: bool,
+) -> Result<h2::SendStream<Bytes>> {
     let mut builder = http::Response::builder().status(status);
     for field in fields {
         if field.name.eq_ignore_ascii_case("connection")
@@ -2831,13 +3031,60 @@ fn send_h2_response(
         }
         builder = builder.header(field.name.as_str(), field.value.as_str());
     }
-    let end = body.is_empty();
     let response = builder.body(()).context("MITM HTTP/2 response")?;
-    let mut send = respond
-        .send_response(response, end)
-        .context("MITM HTTP/2 send response")?;
-    if !end {
-        send.send_data(bytes::Bytes::from(body), true)
+    respond
+        .send_response(response, end_stream)
+        .context("MITM HTTP/2 send response")
+}
+
+async fn send_h2_streaming_response(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    status: u16,
+    fields: &[HeaderField],
+    prefix: Vec<u8>,
+    body: &mut hyper::body::Incoming,
+) -> Result<()> {
+    let mut send = start_h2_response(respond, status, fields, false)?;
+    if !prefix.is_empty() {
+        send_h2_bytes(&mut send, Bytes::from(prefix), false).await?;
+    }
+    while let Some(frame) = body.frame().await {
+        let frame = frame.context("MITM origin response body")?;
+        if let Some(data) = frame.data_ref() {
+            send_h2_bytes(&mut send, data.clone(), false).await?;
+        } else if let Some(trailers) = frame.trailers_ref() {
+            send.send_trailers(trailers.clone())
+                .context("MITM HTTP/2 send trailers")?;
+            return Ok(());
+        }
+    }
+    send_h2_bytes(&mut send, Bytes::new(), true).await
+}
+
+async fn send_h2_bytes(
+    send: &mut h2::SendStream<Bytes>,
+    mut data: Bytes,
+    end_stream: bool,
+) -> Result<()> {
+    if data.is_empty() {
+        if end_stream {
+            send.send_data(data, true)
+                .context("MITM HTTP/2 finish body")?;
+        }
+        return Ok(());
+    }
+    while !data.is_empty() {
+        send.reserve_capacity(data.len());
+        let capacity = std::future::poll_fn(|context| send.poll_capacity(context))
+            .await
+            .context("MITM HTTP/2 response stream closed")?
+            .context("MITM HTTP/2 response capacity")?;
+        if capacity == 0 {
+            continue;
+        }
+        let chunk = data.split_to(capacity.min(data.len()));
+        let end = end_stream && data.is_empty();
+        send.send_data(chunk, end)
             .context("MITM HTTP/2 send body")?;
     }
     Ok(())
@@ -3038,6 +3285,94 @@ fn unbracket_uri_host(host: &str) -> &str {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn mitm_h2_streams_are_processed_concurrently() {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server_release = Arc::clone(&release);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            serve_mitm_h2_streams(&mut connection, move |request, mut respond| {
+                let release = Arc::clone(&server_release);
+                async move {
+                    if request.uri().path() == "/stall" {
+                        release.notified().await;
+                    }
+                    send_h2_response(&mut respond, 200, &[], b"ok".to_vec())
+                        .await
+                        .unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let stalled = http::Request::get("https://example.test/stall")
+            .body(())
+            .unwrap();
+        let (stalled_response, _) = sender.send_request(stalled, true).unwrap();
+        sender = sender.ready().await.unwrap();
+        let fast = http::Request::get("https://example.test/fast")
+            .body(())
+            .unwrap();
+        let (fast_response, _) = sender.send_request(fast, true).unwrap();
+        let fast_response =
+            tokio::time::timeout(std::time::Duration::from_millis(250), fast_response)
+                .await
+                .expect("fast stream was serialized behind stalled stream")
+                .unwrap();
+        assert_eq!(fast_response.status(), 200);
+        release.notify_one();
+        assert_eq!(stalled_response.await.unwrap().status(), 200);
+        drop(sender);
+        driver.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn h2_response_sends_body_larger_than_rewrite_limit() {
+        let size = MAX_REWRITE_BODY + 64 * 1024;
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            serve_mitm_h2_streams(&mut connection, move |_, mut respond| async move {
+                send_h2_response(&mut respond, 200, &[], vec![0x5a; size])
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = http::Request::get("https://example.test/large")
+            .body(())
+            .unwrap();
+        let (response, _) = sender.send_request(request, true).unwrap();
+        let mut body = response.await.unwrap().into_body();
+        let mut received = 0usize;
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            received += chunk.len();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+        }
+        assert_eq!(received, size);
+        drop(sender);
+        driver.abort();
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn tinygif_reject_writes_a_valid_one_pixel_gif() {
