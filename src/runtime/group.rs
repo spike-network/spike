@@ -13,7 +13,7 @@ use crate::runtime::state::{
     PersistedSmartSiteState,
 };
 use crate::runtime::stats::{ConnectionLog, RuntimeMetrics};
-use crate::runtime::stream::{AnyStream, format_route_chain_from_parts};
+use crate::runtime::stream::AnyStream;
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -28,7 +28,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 // AsyncReadExt used by probe HTTP header reads
 use tokio::sync::{RwLock, watch};
 use tokio::time::timeout;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 /// Global concurrent leaf probes for one group test (flat pool after expand).
 pub(crate) const GROUP_PROBE_CONCURRENCY: usize = 64;
@@ -1590,8 +1590,6 @@ impl PolicyEngine {
         drop(st);
         if changed {
             self.bump_policy_generation(&group);
-            self.retest_active_connection_policy_and_kill_mismatch()
-                .await;
         }
         self.clear_policy_scoped_sessions();
         Ok((group, member))
@@ -1614,86 +1612,9 @@ impl PolicyEngine {
         let changed = self.state.write().await.selected.remove(&group).is_some();
         if changed {
             self.bump_policy_generation(&group);
-            self.retest_active_connection_policy_and_kill_mismatch()
-                .await;
         }
         self.clear_policy_scoped_sessions();
         Ok(group)
-    }
-
-    /// Surge `retestActiveConnectionPolicyAndKillMismatch`: for each live dialed
-    /// connection, re-resolve from its entry policy; kill when the exit path
-    /// no longer matches (e.g. foo A→B kills foo tunnels, keeps bar→A).
-    pub(crate) async fn retest_active_connection_policy_and_kill_mismatch(&self) {
-        let conn_log = self
-            .connection_log
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone());
-        let Some(conn_log) = conn_log else {
-            return;
-        };
-        let snapshots = conn_log.live_route_snapshots().await;
-        if snapshots.is_empty() {
-            return;
-        }
-        let mut killed = 0u32;
-        for snap in snapshots {
-            let protocol = if snap.kind.to_ascii_lowercase().contains("udp") {
-                "UDP"
-            } else {
-                "TCP"
-            };
-            // Re-resolve against the host actually used at dial time.
-            // `snap.host` may carry display-only annotations (e.g. MTProto
-            // `(Telegram DC n …)` labels); host-sensitive decisions (smart
-            // site affinity, load-balance sticky/hash) must be re-evaluated
-            // with the same key the dial used, or retests diverge spuriously.
-            let explanation = self
-                .explain_policy(&snap.entry_policy, &snap.dial_host, protocol)
-                .await;
-            let new_chain = if explanation.policy_chain.is_empty() {
-                continue;
-            } else {
-                format_route_chain_from_parts(
-                    &explanation.policy_chain,
-                    explanation.final_node.as_deref(),
-                    &explanation.underlying_chain,
-                )
-            };
-            let new_leaf = explanation
-                .final_node
-                .clone()
-                .or_else(|| explanation.policy_chain.last().cloned())
-                .unwrap_or_default();
-            let chain_changed = !snap.resolved_chain.is_empty()
-                && !snap.resolved_chain.eq_ignore_ascii_case(&new_chain);
-            let leaf_changed =
-                !new_leaf.is_empty() && !snap.resolved_leaf.eq_ignore_ascii_case(&new_leaf);
-            if !chain_changed && !leaf_changed {
-                continue;
-            }
-            if matches!(
-                conn_log.kill(snap.id).await,
-                crate::runtime::stats::KillConnectionStatus::Requested
-            ) {
-                killed = killed.saturating_add(1);
-                info!(
-                    connection = snap.id,
-                    host = %snap.host,
-                    entry = %snap.entry_policy,
-                    old_policy = %snap.resolved_leaf,
-                    new_policy = %new_leaf,
-                    "kill connection due to policy changed"
-                );
-            }
-        }
-        if killed > 0 {
-            debug!(
-                killed,
-                "retested active connections after policy group decision change"
-            );
-        }
     }
 
     pub async fn current_override(&self, group: &str) -> Option<String> {
@@ -2369,23 +2290,20 @@ impl PolicyEngine {
     async fn finalize_auto_group_selection(&self, group: &GroupDef) -> bool {
         match group.kind {
             GroupKind::UrlTest => {
-                let cleared = self.clear_override_if_unhealthy(group).await;
                 let has_samples = {
                     let state = self.state.read().await;
                     group_has_probe_samples(group, &state)
                 };
-                let winner_changed = if has_samples
+                if has_samples
                     && let Some(winner) = self.url_test_dial_order(group).await.first().cloned()
                 {
                     self.set_url_test_winner(&group.name, &winner).await
                 } else {
                     false
-                };
-                cleared || winner_changed
+                }
             }
-            GroupKind::Fallback => self.clear_override_if_unhealthy(group).await,
+            GroupKind::Fallback => false,
             GroupKind::Smart => {
-                let cleared = self.clear_override_if_unhealthy(group).await;
                 if let Some(winner) = {
                     let state = self.state.read().await;
                     probe_based_winner(group, &state)
@@ -2396,37 +2314,10 @@ impl PolicyEngine {
                 // displayed last-selected member is not a deterministic active
                 // route. A probe changing only that display value must not
                 // invalidate sessions or kill established streams.
-                cleared
+                false
             }
             _ => false,
         }
-    }
-
-    /// Drop a manual override when the overridden member is known-dead after
-    /// this test so automatic selection can take over.
-    async fn clear_override_if_unhealthy(&self, group: &GroupDef) -> bool {
-        if !group.kind.supports_manual_override() {
-            return false;
-        }
-        let state = self.state.read().await;
-        let Some(selected) = state.selected.get(&group.name).cloned() else {
-            return false;
-        };
-        let unhealthy = state
-            .health
-            .get(&health_key(&group.name, &selected))
-            .is_some_and(|health| !health.alive && health.checked_at.is_some());
-        drop(state);
-        if !unhealthy {
-            return false;
-        }
-        let mut state = self.state.write().await;
-        let removed = state.selected.remove(&group.name).is_some();
-        drop(state);
-        if removed {
-            self.bump_policy_generation(&group.name);
-        }
-        removed
     }
 
     /// Synthesize health for group-typed members from each nested group's
@@ -2477,8 +2368,6 @@ impl PolicyEngine {
         drop(state);
         if changed {
             self.bump_policy_generation(group);
-            self.retest_active_connection_policy_and_kill_mismatch()
-                .await;
             self.mark_group_runtime_dirty();
         }
         changed
@@ -7089,7 +6978,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nested_auto_groups_reselect_after_parent_finalize() {
+    async fn nested_auto_groups_keep_manual_override_after_parent_finalize() {
         let engine = engine_from_profile(
             "[Proxy]\n\
              Dead = direct\n\
@@ -7129,21 +7018,27 @@ mod tests {
         let parent = engine.table().find_group("Parent").unwrap().clone();
         engine.finalize_group_test(&parent).await;
 
-        assert_eq!(
-            engine.current_selection("NestedSmart").await.as_deref(),
-            Some("Fast"),
-            "smart should drop the failed override and pick the best probe RTT"
-        );
-        assert_eq!(
-            engine.current_selection("NestedUrl").await.as_deref(),
-            Some("Fast"),
-            "url-test should reselect the lowest RTT after nested parent test"
-        );
-        assert_eq!(
-            engine.current_selection("NestedFallback").await.as_deref(),
-            Some("Fast"),
-            "fallback should clear a dead override so the first alive member wins"
-        );
+        for group in ["NestedSmart", "NestedUrl", "NestedFallback"] {
+            assert_eq!(
+                engine.current_override(group).await.as_deref(),
+                Some("Dead"),
+                "{group} dropped its strict override after a failed probe"
+            );
+            assert_eq!(
+                engine.current_selection(group).await.as_deref(),
+                Some("Dead"),
+                "{group} silently fell back after a failed probe"
+            );
+            let error = engine
+                .dial(group, "127.0.0.1", 1)
+                .await
+                .err()
+                .expect("strict override must fail instead of trying another member");
+            assert!(
+                !error.to_string().is_empty(),
+                "strict override error was empty"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7670,10 +7565,9 @@ Inner = select, Exit
         assert_eq!(explanation.groups.len(), 2);
         assert!(explanation.groups.iter().all(|step| step.stage == "policy"));
         assert_eq!(
-            crate::runtime::stream::format_route_chain_from_parts(
+            crate::runtime::stream::format_route_chain(
                 &explanation.policy_chain,
-                explanation.final_node.as_deref(),
-                &explanation.underlying_chain,
+                explanation.final_node.as_deref().unwrap_or_default(),
             ),
             "Outer -> Inner -> Exit (via Transport::Foundation)"
         );
@@ -7792,7 +7686,7 @@ G = select, Leaf, underlying-proxy=G
     }
 
     #[tokio::test]
-    async fn select_change_kills_only_mismatched_entry_routes() {
+    async fn select_change_keeps_established_entry_routes() {
         use crate::runtime::stats::ConnectionLog;
 
         let engine = engine_from_profile(
@@ -7836,71 +7730,20 @@ Bar = select, A, B
             .set_resolved_route(bar_conn.id(), "A".into(), "Bar -> A".into())
             .await;
 
-        // Switch only Foo A→B: Foo tunnel must die, Bar→A must stay.
+        // Switch only Foo A→B: established tunnels keep their original routes.
         engine.select_member("Foo", "B").await.unwrap();
         assert!(
-            foo_conn.kill_requested(),
-            "Foo→A tunnel should be killed after Foo selects B"
+            !foo_conn.kill_requested(),
+            "Foo→A tunnel must survive after Foo selects B"
         );
         assert!(
             !bar_conn.kill_requested(),
             "Bar→A tunnel must survive when only Foo changes"
         );
-    }
-
-    #[tokio::test]
-    async fn retest_resolves_with_dial_host_not_display_label() {
-        // MTProto connections log an annotated display host (`… (Telegram DC n
-        // …)`); a retest must re-resolve against the bare dial host, otherwise
-        // host-sensitive groups (load-balance sticky/hash, smart site affinity)
-        // would look up a different key and flip the decision.
-        use crate::runtime::stats::ConnectionLog;
-
-        let engine = engine_from_profile(
-            r#"
-[Proxy]
-Neo = http, 127.0.0.1, 8081
-HK = http, 127.0.0.1, 8082
-[Proxy Group]
-Balance = load-balance, Neo, HK, persistent=true
-Other = select, Neo, HK
-"#,
-        );
-        // Seed host affinity the way the dial did: bare dial host `x` -> Neo.
-        // Also seed the annotated display label -> HK so a retest that (wrongly)
-        // re-resolves with the label would flip the exit to HK. Note the key
-        // separator is a literal backslash-zero (same as the runtime's
-        // `format!("{}\\0{}", …)`), not a NUL byte.
-        {
-            let mut state = engine.state.write().await;
-            state.sticky.insert("Balance\\0x".into(), "Neo".into());
-            state.sticky.insert(
-                "Balance\\0[x]:443 (telegram dc 1 static)".into(),
-                "HK".into(),
-            );
-        }
-        let conn_log = ConnectionLog::new(16);
-        engine.attach_connection_log(Arc::clone(&conn_log));
-        let conn = conn_log
-            .start(
-                "127.0.0.1:1".into(),
-                "[x]:443 (Telegram DC 1 Static)".into(),
-                443,
-                "Balance".into(),
-                "mtproto",
-            )
-            .await;
-        conn_log.set_dial_host(conn.id(), "x".into()).await;
-        conn_log
-            .set_resolved_route(conn.id(), "Neo".into(), "Balance -> Neo".into())
-            .await;
-
-        // Unrelated decision change triggers the retest.
-        engine.select_member("Other", "HK").await.unwrap();
-
-        assert!(
-            !conn.kill_requested(),
-            "retest must re-resolve with the dial host (x -> Neo), not the display label"
+        assert_eq!(
+            engine.current_selection("Foo").await.as_deref(),
+            Some("B"),
+            "new Foo connections must observe the updated selection"
         );
     }
 
@@ -7926,10 +7769,9 @@ Google = select, Proxy
 
         let explanation = engine.explain_policy("Google", "google.com", "TCP").await;
         assert_eq!(
-            crate::runtime::stream::format_route_chain_from_parts(
+            crate::runtime::stream::format_route_chain(
                 &explanation.policy_chain,
-                explanation.final_node.as_deref(),
-                &explanation.underlying_chain,
+                explanation.final_node.as_deref().unwrap_or_default(),
             ),
             "Google -> Proxy -> Neo (via Relay::HK::Leaf)"
         );

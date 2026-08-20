@@ -464,21 +464,6 @@ struct LiveConn {
     client: Option<crate::runtime::ControlClientMetadata>,
 }
 
-/// Snapshot of a live connection for policy retest (Surge-style mismatch kill).
-#[derive(Debug, Clone)]
-pub(crate) struct LiveRouteSnapshot {
-    pub id: u64,
-    pub host: String,
-    /// Dial-time target host used for policy re-resolution (see [`LiveConn`]).
-    pub dial_host: String,
-    #[allow(dead_code)] // reserved for future host:port retests
-    pub port: u16,
-    pub entry_policy: String,
-    pub resolved_leaf: String,
-    pub resolved_chain: String,
-    pub kind: String,
-}
-
 #[derive(Debug, Default)]
 struct ConnectionState {
     sequence: u64,
@@ -770,26 +755,6 @@ impl ConnectionLog {
         if let Some(connection) = state.live.get_mut(&id) {
             connection.dial_host = dial_host;
         }
-    }
-
-    /// Live connections that have completed dial (have a resolved leaf).
-    pub(crate) async fn live_route_snapshots(&self) -> Vec<LiveRouteSnapshot> {
-        let state = self.state.read().await;
-        state
-            .live
-            .values()
-            .filter(|connection| !connection.resolved_leaf.is_empty())
-            .map(|connection| LiveRouteSnapshot {
-                id: connection.id,
-                host: connection.host.clone(),
-                dial_host: connection.dial_host.clone(),
-                port: connection.port,
-                entry_policy: connection.policy.clone(),
-                resolved_leaf: connection.resolved_leaf.clone(),
-                resolved_chain: connection.resolved_chain.clone(),
-                kind: connection.kind.clone(),
-            })
-            .collect()
     }
 
     pub async fn kill(&self, id: u64) -> KillConnectionStatus {
