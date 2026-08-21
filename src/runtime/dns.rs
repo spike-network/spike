@@ -5549,9 +5549,35 @@ fn system_resolver_message_blocking(_query: &[u8]) -> Result<Vec<u8>> {
     bail!("system resolver wire queries are unsupported on this platform")
 }
 
+fn udp_bind_address(server: SocketAddr) -> SocketAddr {
+    if server.is_ipv4() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    }
+}
+
+#[cfg(test)]
+mod udp_bind_address_tests {
+    use super::udp_bind_address;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn selects_unspecified_address_for_server_family() {
+        assert_eq!(
+            udp_bind_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53)),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        );
+        assert_eq!(
+            udp_bind_address(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 53)),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        );
+    }
+}
+
 async fn udp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<AddressAnswer> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
-        let sock = UdpSocket::bind("0.0.0.0:0").await?;
+        let sock = UdpSocket::bind(udp_bind_address(server)).await?;
         sock.connect(server).await?;
         sock.send(query).await?;
         let mut buf = [0_u8; 1500];
@@ -5568,12 +5594,7 @@ async fn udp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<Ad
 
 async fn udp_exchange_message(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
-        let bind = if server.is_ipv4() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        };
-        let socket = UdpSocket::bind(bind).await?;
+        let socket = UdpSocket::bind(udp_bind_address(server)).await?;
         socket.connect(server).await?;
         socket.send(query).await?;
         let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
