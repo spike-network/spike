@@ -47,6 +47,8 @@ const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_DNS_CACHE_ENTRIES: usize = 1024;
 const MAX_STATUS_ADDRESSES: usize = 16;
 const MAX_STATUS_PEERS: usize = 256;
+const RUNTIME_STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_RUNTIME_STATUS_CACHE_ENTRIES: usize = 256;
 
 pub(crate) type UnderlyingDial = Arc<
     dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = Result<AnyStream>> + Send + 'static>>
@@ -1471,9 +1473,96 @@ impl AsyncWrite for OwnedTailscaleStream {
 static SESSION_POOL: OnceLock<Mutex<HashMap<PoolKey, Arc<TailscaleSession>>>> = OnceLock::new();
 static SESSION_CONNECT_LOCKS: OnceLock<Mutex<HashMap<PoolKey, Weak<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
+static RUNTIME_STATUS_CACHE: OnceLock<Mutex<RuntimeStatusCache>> = OnceLock::new();
+static RUNTIME_STATUS_QUERY_LOCKS: OnceLock<
+    Mutex<HashMap<RuntimeStatusCacheKey, Weak<tokio::sync::Mutex<()>>>>,
+> = OnceLock::new();
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct RuntimeStatusCacheKey {
+    session: usize,
+    scope: String,
+    config_digest: [u8; 32],
+}
+
+#[derive(Clone)]
+struct CachedRuntimeStatus {
+    status: TailscaleRuntimeStatus,
+    recorded_at: Instant,
+}
+
+#[derive(Default)]
+struct RuntimeStatusCache {
+    entries: HashMap<RuntimeStatusCacheKey, CachedRuntimeStatus>,
+}
+
+impl RuntimeStatusCache {
+    fn get(&mut self, key: &RuntimeStatusCacheKey, now: Instant) -> Option<TailscaleRuntimeStatus> {
+        self.entries
+            .retain(|_, cached| now.duration_since(cached.recorded_at) < RUNTIME_STATUS_CACHE_TTL);
+        self.entries.get(key).map(|cached| cached.status.clone())
+    }
+
+    fn insert(&mut self, key: RuntimeStatusCacheKey, status: TailscaleRuntimeStatus, now: Instant) {
+        self.entries
+            .retain(|_, cached| now.duration_since(cached.recorded_at) < RUNTIME_STATUS_CACHE_TTL);
+        if self.entries.len() >= MAX_RUNTIME_STATUS_CACHE_ENTRIES
+            && !self.entries.contains_key(&key)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, cached)| cached.recorded_at)
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key,
+            CachedRuntimeStatus {
+                status,
+                recorded_at: now,
+            },
+        );
+    }
+}
 
 fn session_pool() -> &'static Mutex<HashMap<PoolKey, Arc<TailscaleSession>>> {
     SESSION_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn runtime_status_query_lock(key: &RuntimeStatusCacheKey) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = RUNTIME_STATUS_QUERY_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key.clone(), Arc::downgrade(&lock));
+    lock
+}
+
+fn cached_runtime_status(
+    key: &RuntimeStatusCacheKey,
+    active_connections: usize,
+) -> Option<TailscaleRuntimeStatus> {
+    let mut status = RUNTIME_STATUS_CACHE
+        .get_or_init(|| Mutex::new(RuntimeStatusCache::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key, Instant::now())?;
+    status.active_connections = active_connections;
+    Some(status)
+}
+
+fn cache_runtime_status(key: RuntimeStatusCacheKey, status: &TailscaleRuntimeStatus) {
+    RUNTIME_STATUS_CACHE
+        .get_or_init(|| Mutex::new(RuntimeStatusCache::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, status.clone(), Instant::now());
 }
 
 fn session_connect_lock(key: &PoolKey) -> Arc<tokio::sync::Mutex<()>> {
@@ -1588,6 +1677,21 @@ pub(crate) async fn runtime_status(
         TailscaleProcessState::Running => report.state = "starting".into(),
     }
 
+    let cache_key = RuntimeStatusCacheKey {
+        session: Arc::as_ptr(&session) as usize,
+        scope: scope.to_string(),
+        config_digest: config.config_digest,
+    };
+    if let Some(status) = cached_runtime_status(&cache_key, report.active_connections) {
+        return status;
+    }
+    let query_lock = runtime_status_query_lock(&cache_key);
+    let _query_guard = query_lock.lock().await;
+    report.active_connections = session.activity.active.load(Ordering::Acquire);
+    if let Some(status) = cached_runtime_status(&cache_key, report.active_connections) {
+        return status;
+    }
+
     match query_daemon_status(
         &session.binaries,
         &session.runtime_socket.path,
@@ -1602,6 +1706,7 @@ pub(crate) async fn runtime_status(
             report.error = Some(bounded_status_text(&format!("{error:#}")));
         }
     }
+    cache_runtime_status(cache_key, &report);
     report
 }
 
@@ -2779,6 +2884,33 @@ mod tests {
         assert!(!debug.contains("mock-auth-key"));
         assert!(!debug.contains("mock-secret"));
         assert!(!debug.contains("nodekey:"));
+    }
+
+    #[test]
+    fn runtime_status_cache_expires_and_stays_bounded() {
+        let mut cache = RuntimeStatusCache::default();
+        let now = Instant::now();
+        let config = parse_config("auth-key = mock-auth-key").unwrap();
+        let status = configured_runtime_status(&config, false);
+        let key = |session| RuntimeStatusCacheKey {
+            session,
+            scope: format!("scope-{session}"),
+            config_digest: config.config_digest,
+        };
+
+        cache.insert(key(0), status.clone(), now);
+        assert_eq!(cache.get(&key(0), now), Some(status.clone()));
+        assert_eq!(cache.get(&key(0), now + RUNTIME_STATUS_CACHE_TTL), None);
+
+        for session in 0..=MAX_RUNTIME_STATUS_CACHE_ENTRIES {
+            cache.insert(key(session), status.clone(), now);
+        }
+        assert_eq!(cache.entries.len(), MAX_RUNTIME_STATUS_CACHE_ENTRIES);
+        assert!(
+            cache
+                .entries
+                .contains_key(&key(MAX_RUNTIME_STATUS_CACHE_ENTRIES))
+        );
     }
 
     #[test]
