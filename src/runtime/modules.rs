@@ -377,11 +377,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .context("module path has no parent directory")?;
     std::fs::create_dir_all(parent)?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("module");
+    let temp_prefix = format!(".{filename}.tmp-");
+    let _ = crate::atomic_file::cleanup_stale_temps(parent, &temp_prefix, "");
     let temp = parent.join(format!(
-        ".{}.tmp-{}-{:016x}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("module"),
+        "{temp_prefix}{}-{:016x}",
         std::process::id(),
         rand::random::<u64>()
     ));

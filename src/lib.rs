@@ -7,6 +7,8 @@
 pub mod profile;
 pub mod runtime;
 
+mod atomic_file;
+
 // Embedded spike-web SPA assets (brotli payloads, no runtime brotli dep).
 mod embedded;
 

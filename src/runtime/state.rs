@@ -797,8 +797,10 @@ fn write_state_file_sync(path: &Path, bytes: &[u8], kind: &str) -> Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .context("selection state filename is not valid UTF-8")?;
+    let temp_prefix = format!(".{filename}.tmp-");
+    let _ = crate::atomic_file::cleanup_stale_temps(parent, &temp_prefix, "");
     let temp = parent.join(format!(
-        ".{filename}.tmp-{}-{:016x}",
+        "{temp_prefix}{}-{:016x}",
         std::process::id(),
         rand::random::<u64>()
     ));

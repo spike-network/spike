@@ -928,8 +928,10 @@ fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .context("cache path has no valid file name")?;
+    let temp_prefix = format!(".{name}.");
+    let _ = crate::atomic_file::cleanup_stale_temps(parent, &temp_prefix, ".tmp");
     let temporary = parent.join(format!(
-        ".{name}.{}.{}.tmp",
+        "{temp_prefix}{}.{}.tmp",
         std::process::id(),
         rand::random::<u64>()
     ));
