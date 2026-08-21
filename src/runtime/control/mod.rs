@@ -1765,9 +1765,36 @@ impl ControlPlane {
             hot_applied: changes.hot_applied,
             restart_required: changes.restart_required,
         };
+        let candidate_gateway = snap.gateway.as_ref();
+        let current_plan = self
+            .transparent
+            .reload_config
+            .candidate_listener_security
+            .plan(&current.profile);
+        let candidate_plan = self
+            .transparent
+            .reload_config
+            .candidate_listener_security
+            .plan(&snap.profile);
+        let current_mtproto_listen = current
+            .mtproto
+            .as_ref()
+            .map(|runtime| runtime.config.listen_addr())
+            .transpose()
+            .context("current MTProto listen address")?;
+        let candidate_mtproto_listen = snap
+            .mtproto
+            .as_ref()
+            .map(|runtime| runtime.config.listen_addr())
+            .transpose()
+            .context("candidate MTProto listen address")?;
+        let candidate_startup = self
+            .transparent
+            .reload_config
+            .candidate_startup(&snap.profile)?;
+        let mut routes_applied = false;
         if let Some(routes) = &self.transparent.routes {
-            let gateway = snap
-                .gateway
+            let gateway = candidate_gateway
                 .as_ref()
                 .context("Linux route reload lost its gateway policy")?;
             routes
@@ -1775,39 +1802,55 @@ impl ControlPlane {
                 .map_err(|_| anyhow::anyhow!("Linux route manager lock is poisoned"))?
                 .reconcile(&snap.profile, gateway.plan())
                 .context("apply reloaded Linux route plan")?;
+            routes_applied = true;
         }
+        let mut tproxy_applied = false;
         if let Some(tproxy) = &self.transparent.tproxy {
-            let gateway = snap
-                .gateway
+            let gateway = candidate_gateway
                 .as_ref()
                 .context("Linux TPROXY reload lost its gateway policy")?;
-            tproxy
+            let result = tproxy
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Linux TPROXY manager lock is poisoned"))?
                 .reconcile(&snap.profile, gateway.plan())
-                .context("apply reloaded Linux TPROXY plan")?;
+                .context("apply reloaded Linux TPROXY plan");
+            if let Err(error) = result {
+                let rollback = self.rollback_reload_network(&current, false, routes_applied);
+                return Err(reload_activation_failure(error, rollback));
+            }
+            tproxy_applied = true;
         }
-        let candidate_plan = self
-            .transparent
-            .reload_config
-            .candidate_listener_security
-            .plan(&snap.profile);
-        let mtproto_listen = snap
-            .mtproto
-            .as_ref()
-            .map(|runtime| runtime.config.listen_addr())
-            .transpose()
-            .context("candidate MTProto listen address")?;
         {
             let mut listeners = self.listeners.lock().await;
-            listeners
+            let result = listeners
                 .reconcile(
                     candidate_plan.data_addrs(),
-                    mtproto_listen,
+                    candidate_mtproto_listen,
                     snap.port_forwarding.iter().cloned().collect(),
                 )
                 .await
-                .context("migrate reusable listeners")?;
+                .context("migrate reusable listeners");
+            if let Err(error) = result {
+                let mut rollback = Vec::new();
+                if let Err(rollback_error) = listeners
+                    .reconcile(
+                        current_plan.data_addrs(),
+                        current_mtproto_listen,
+                        current.port_forwarding.iter().cloned().collect(),
+                    )
+                    .await
+                    .context("restore previous listeners")
+                {
+                    rollback.push(rollback_error);
+                }
+                drop(listeners);
+                rollback.extend(self.rollback_reload_network(
+                    &current,
+                    tproxy_applied,
+                    routes_applied,
+                ));
+                return Err(reload_activation_failure(error, rollback));
+            }
         }
         if self.profile_log_reload
             && let Err(error) = self.log_filter.reload(tracing_subscriber::EnvFilter::new(
@@ -1816,10 +1859,6 @@ impl ControlPlane {
         {
             warn!(%error, "log filter reload failed; keeping the previous filter");
         }
-        let candidate_startup = self
-            .transparent
-            .reload_config
-            .candidate_startup(&snap.profile)?;
         self.transparent
             .reload_config
             .apply_hot_listeners(&candidate_startup);
@@ -1877,6 +1916,44 @@ impl ControlPlane {
             );
         }
         Ok(reload)
+    }
+
+    fn rollback_reload_network(
+        &self,
+        current: &RuntimeSnapshot,
+        tproxy_applied: bool,
+        routes_applied: bool,
+    ) -> Vec<anyhow::Error> {
+        let mut errors = Vec::new();
+        let Some(gateway) = current.gateway.as_ref() else {
+            if tproxy_applied || routes_applied {
+                errors.push(anyhow::anyhow!(
+                    "previous runtime snapshot has no gateway plan"
+                ));
+            }
+            return errors;
+        };
+        if tproxy_applied && let Some(tproxy) = &self.transparent.tproxy {
+            let result = tproxy
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Linux TPROXY manager lock is poisoned"))
+                .and_then(|mut manager| manager.reconcile(&current.profile, gateway.plan()))
+                .context("restore previous Linux TPROXY plan");
+            if let Err(error) = result {
+                errors.push(error);
+            }
+        }
+        if routes_applied && let Some(routes) = &self.transparent.routes {
+            let result = routes
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Linux route manager lock is poisoned"))
+                .and_then(|mut manager| manager.reconcile(&current.profile, gateway.plan()))
+                .context("restore previous Linux route plan");
+            if let Err(error) = result {
+                errors.push(error);
+            }
+        }
+        errors
     }
 
     async fn validate_profile_candidate_locked(
@@ -4498,6 +4575,18 @@ fn control_error_value(error: impl Into<String>) -> Value {
     serde_json::json!({ "ok": false, "error": error.into() })
 }
 
+fn reload_activation_failure(cause: anyhow::Error, rollback: Vec<anyhow::Error>) -> anyhow::Error {
+    if rollback.is_empty() {
+        return cause;
+    }
+    let rollback = rollback
+        .into_iter()
+        .map(|error| format!("{error:#}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    anyhow::anyhow!("{cause:#}; reload activation rollback failed: {rollback}")
+}
+
 fn surge_unsupported_value(error: impl Into<String>) -> Value {
     serde_json::json!({
         "ok": false,
@@ -6232,6 +6321,21 @@ mod tests {
             changed,
             Some(GROUP_RUNTIME_PERSIST_INTERVAL),
         ));
+    }
+
+    #[test]
+    fn reload_activation_error_retains_rollback_failures() {
+        let error = reload_activation_failure(
+            anyhow::anyhow!("listener activation failed"),
+            vec![
+                anyhow::anyhow!("TPROXY restore failed"),
+                anyhow::anyhow!("route restore failed"),
+            ],
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("listener activation failed"));
+        assert!(message.contains("TPROXY restore failed"));
+        assert!(message.contains("route restore failed"));
     }
 
     fn provider_status(
