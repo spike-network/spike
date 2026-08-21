@@ -173,6 +173,7 @@ pub async fn dial_h2_connect_over(
 }
 
 /// Open an RFC 9298 CONNECT-UDP tunnel over a pooled HTTP/2 session.
+#[cfg(feature = "interop-h2-connect")]
 pub async fn dial_h2_connect_udp(
     cfg: &H2ConnectConfig,
     target_host: &str,
