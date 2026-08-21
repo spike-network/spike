@@ -652,6 +652,12 @@ struct ProbeFlight {
     follower_joined: tokio::sync::Notify,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeRouteIdentity {
+    leaf: String,
+    underlying_entry: Option<String>,
+}
+
 impl ProbeFlight {
     fn new() -> Arc<Self> {
         let (outcome, _) = watch::channel(ProbeFlightOutcome::Running);
@@ -5169,17 +5175,23 @@ impl PolicyEngine {
         member: &str,
         snapshot: GroupProbeSnapshot,
     ) {
+        let Ok((route, _)) = self.resolve_probe_leaf(group, member) else {
+            return;
+        };
         let owners = self
             .table
             .groups
             .values()
             .filter(|candidate| {
                 candidate.name.eq_ignore_ascii_case(&group.name)
-                    || candidate
+                    || (candidate
                         .members
                         .iter()
                         .chain(candidate.default_member.iter())
                         .any(|configured| configured.eq_ignore_ascii_case(member))
+                        && self
+                            .resolve_probe_leaf(candidate, member)
+                            .is_ok_and(|(candidate_route, _)| candidate_route == route))
             })
             .map(|candidate| candidate.name.clone())
             .collect::<Vec<_>>();
@@ -5201,17 +5213,23 @@ impl PolicyEngine {
         member: &str,
         snapshot: GroupUdpProbeSnapshot,
     ) {
+        let Ok((route, _)) = self.resolve_probe_leaf(group, member) else {
+            return;
+        };
         let owners = self
             .table
             .groups
             .values()
             .filter(|candidate| {
                 candidate.name.eq_ignore_ascii_case(&group.name)
-                    || candidate
+                    || (candidate
                         .members
                         .iter()
                         .chain(candidate.default_member.iter())
                         .any(|configured| configured.eq_ignore_ascii_case(member))
+                        && self
+                            .resolve_probe_leaf(candidate, member)
+                            .is_ok_and(|(candidate_route, _)| candidate_route == route))
             })
             .map(|candidate| candidate.name.clone())
             .collect::<Vec<_>>();
@@ -5233,19 +5251,8 @@ impl PolicyEngine {
         member: &str,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<u64> {
-        let group_underlying = group
-            .members
-            .iter()
-            .any(|configured| configured.eq_ignore_ascii_case(member))
-            .then_some(group.underlying.as_deref())
-            .flatten();
-        let leaf = match self
-            .concrete_member_with_underlying(member, group_underlying)
-            .map(|(_, leaf)| leaf)
-            .map(Ok)
-            .unwrap_or_else(|| self.resolve_to_leaf(member, 0))
-        {
-            Ok(o) => o,
+        let leaf = match self.resolve_probe_leaf(group, member) {
+            Ok((_, leaf)) => leaf,
             Err(e) => {
                 self.mark_dead(&group.name, member).await;
                 self.fanout_probe_health(&group.name, member, false, None)
@@ -5426,6 +5433,12 @@ impl PolicyEngine {
         alive: bool,
         rtt: Option<u64>,
     ) {
+        let Some(probe_group_def) = self.table.find_group(probe_group) else {
+            return;
+        };
+        let Ok((route, _)) = self.resolve_probe_leaf(probe_group_def, member) else {
+            return;
+        };
         let owners: Vec<String> = self
             .table
             .groups
@@ -5437,6 +5450,9 @@ impl PolicyEngine {
                         .iter()
                         .chain(group.default_member.iter())
                         .any(|configured| configured.eq_ignore_ascii_case(member))
+                    && self
+                        .resolve_probe_leaf(group, member)
+                        .is_ok_and(|(candidate_route, _)| candidate_route == route)
             })
             .map(|group| group.name.clone())
             .collect();
@@ -5449,12 +5465,33 @@ impl PolicyEngine {
         }
     }
 
-    fn resolve_to_leaf(&self, policy: &str, depth: u8) -> Result<LeafPolicy> {
+    fn resolve_probe_leaf(
+        &self,
+        group: &GroupDef,
+        member: &str,
+    ) -> Result<(ProbeRouteIdentity, LeafPolicy)> {
+        let (leaf_name, mut leaf) = self.resolve_to_named_leaf(member, 0)?;
+        if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
+            && let Some(underlying) = &group.underlying
+        {
+            leaf.underlying = Some(underlying.clone());
+        }
+        let identity = ProbeRouteIdentity {
+            leaf: policy_identity_key(&leaf_name),
+            underlying_entry: leaf.underlying.as_deref().map(policy_identity_key),
+        };
+        Ok((identity, leaf))
+    }
+
+    fn resolve_to_named_leaf(&self, policy: &str, depth: u8) -> Result<(String, LeafPolicy)> {
         if depth >= MAX_POLICY_CHAIN_HOPS {
             bail!("too deep resolving `{policy}`");
         }
         if let Some(l) = self.table.find_leaf(policy) {
-            return Ok(l.clone());
+            let name = canonical_policy_name(&self.table, policy)
+                .unwrap_or(policy)
+                .to_string();
+            return Ok((name, l.clone()));
         }
         if let Some(g) = self.table.find_group(policy) {
             let m = g
@@ -5462,7 +5499,7 @@ impl PolicyEngine {
                 .first()
                 .or(g.default_member.as_ref())
                 .context("empty group")?;
-            return self.resolve_to_leaf(m, depth + 1);
+            return self.resolve_to_named_leaf(m, depth + 1);
         }
         bail!("unknown policy `{policy}`");
     }
@@ -7807,6 +7844,32 @@ Outer = select, Inner, underlying-proxy=GroupEntry
             nested_revalidated.leaf.underlying.as_deref(),
             Some("GroupEntry")
         );
+    }
+
+    #[tokio::test]
+    async fn probe_health_isolated_by_effective_underlying_route() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Leaf = http, leaf.example.test, 8080
+EntryA = socks5, entry-a.example.test, 1080
+EntryB = socks5, entry-b.example.test, 1080
+[Proxy Group]
+A = select, Leaf, underlying-proxy=EntryA
+B = select, Leaf, underlying-proxy=EntryB
+C = select, Leaf, underlying-proxy=EntryA
+"#,
+        );
+
+        engine.mark_alive("A", "Leaf", Some(10)).await;
+        engine
+            .fanout_probe_health("A", "Leaf", true, Some(10))
+            .await;
+
+        let state = engine.state.read().await;
+        assert!(state.health.contains_key(&health_key("A", "Leaf")));
+        assert!(state.health.contains_key(&health_key("C", "Leaf")));
+        assert!(!state.health.contains_key(&health_key("B", "Leaf")));
     }
 
     #[tokio::test]
