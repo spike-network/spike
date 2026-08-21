@@ -50,7 +50,7 @@ readonly cases=(
     "trust-tunnel-h3|trust-tunnel|interop-trust-tunnel|interop_trust_tunnel|trust_tunnel_h3_endurance|tcp,long-connection,auth,restart,chained,netem"
     "masque-h3|masque|interop-masque|interop_masque|masque_h3_endurance|tcp,udp,hopping,restart"
     "masque-chained|masque|interop-masque|interop_masque|masque_chained_datagram_endurance|tcp,udp,chained,restart,netem"
-    "trojan|trojan|interop-trojan|interop_trojan|trojan_tls_udp_websocket_auth_and_certificate_interoperate|tcp,udp,long-connection,restart"
+    "trojan|trojan|interop-trojan|interop_trojan|trojan_tcp_udp_endurance|tcp,udp,websocket,chained,long-connection,restart"
     "vmess|vmess|interop-vmess|interop_vmess|vmess_tcp_udp_endurance|tcp,udp,aead,legacy,tls,websocket,restart"
     "hysteria2|hysteria2|interop-hysteria2|interop_hysteria2|hysteria2_quic_endurance|tcp,udp,restart,netem"
     "tuic-v4|tuic|interop-tuic|interop_tuic|tuic_v4_endurance|tcp,udp,restart,netem"

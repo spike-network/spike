@@ -324,6 +324,171 @@ async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
     network.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn trojan_tcp_udp_endurance() {
+    let network = DockerNetwork::start("trojan-endurance", false).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = |name: &str| root.join("testdata/interop").join(name);
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "trojan-endurance-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            fixture("nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let plain = start_trojan_service(
+        &network,
+        "trojan-endurance-tls",
+        fixture("trojan-go.json"),
+        &fixture,
+    );
+    let websocket = start_trojan_service(
+        &network,
+        "trojan-endurance-websocket",
+        fixture("trojan-go-websocket.json"),
+        &fixture,
+    );
+    let underlying = DockerService::start(
+        DockerServiceSpec::new(
+            "trojan-endurance-underlying",
+            interop::reference_image("gost-standard-proxy").unwrap(),
+        )
+        .network(&network)
+        .publish(PublishedPort::tcp(8080))
+        .command(["-L", "http://:8080"]),
+    )
+    .unwrap();
+    plain.wait_for_tcp(443, Duration::from_secs(20)).unwrap();
+    websocket
+        .wait_for_tcp(443, Duration::from_secs(20))
+        .unwrap();
+    underlying
+        .wait_for_tcp(8080, Duration::from_secs(20))
+        .unwrap();
+
+    let udp_echo = UdpEcho::start().await;
+    let processes = [
+        (
+            "TLS",
+            SpikeProcess::start(
+                plain.host_port(PublishedPort::tcp(443)).unwrap(),
+                PASSWORD,
+                true,
+                Transport::Tls,
+            )
+            .await,
+        ),
+        (
+            "WebSocket",
+            SpikeProcess::start(
+                websocket.host_port(PublishedPort::tcp(443)).unwrap(),
+                PASSWORD,
+                true,
+                Transport::WebSocket,
+            )
+            .await,
+        ),
+        (
+            "HTTP underlying",
+            SpikeProcess::start_chained(underlying.host_port(PublishedPort::tcp(8080)).unwrap())
+                .await,
+        ),
+    ];
+
+    let mut long_lived =
+        open_tcp_tunnel(processes[2].1.http_port, "Trojan endurance live stream").await;
+    assert_tcp_keepalive_round_trip(&mut long_lived, "Trojan endurance before idle").await;
+    tokio::time::sleep(Duration::from_secs(interop::soak_idle_seconds())).await;
+    assert_tcp_keepalive_round_trip(&mut long_lived, "Trojan endurance after idle").await;
+    drop(long_lived);
+
+    let iterations = interop::soak_iterations();
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
+    let mut restarts = 0usize;
+    for iteration in 0..iterations {
+        let mut operations = tokio::task::JoinSet::new();
+        for (mode, process) in &processes {
+            let mode = *mode;
+            for operation in 0..concurrency {
+                let http_port = process.http_port;
+                operations.spawn(async move {
+                    assert_tcp_round_trip(
+                        http_port,
+                        &format!("Trojan endurance TCP {mode} {iteration}/{operation}"),
+                    )
+                    .await;
+                });
+                let socks_port = process.socks_port;
+                let echo_port = udp_echo.port;
+                operations.spawn(async move {
+                    assert_udp_round_trip(
+                        socks_port,
+                        echo_port,
+                        &format!("Trojan endurance UDP {mode} {iteration}/{operation}"),
+                    )
+                    .await;
+                });
+            }
+        }
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+
+        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+            restart_service(&plain);
+            restart_service(&websocket);
+            restart_service(&underlying);
+            plain.wait_for_tcp(443, Duration::from_secs(20)).unwrap();
+            websocket
+                .wait_for_tcp(443, Duration::from_secs(20))
+                .unwrap();
+            underlying
+                .wait_for_tcp(8080, Duration::from_secs(20))
+                .unwrap();
+            for (mode, process) in &processes {
+                assert_tcp_round_trip(
+                    process.http_port,
+                    &format!("Trojan endurance TCP {mode} restart recovery"),
+                )
+                .await;
+                assert_udp_round_trip(
+                    process.socks_port,
+                    udp_echo.port,
+                    &format!("Trojan endurance UDP {mode} restart recovery"),
+                )
+                .await;
+            }
+            restarts += 1;
+        }
+    }
+    assert!(restarts > 0 || iterations <= restart_every);
+
+    let process_count = processes.len();
+    drop(processes);
+    drop(udp_echo);
+    let plain_log = std::fs::read_to_string(plain.stop().unwrap()).unwrap();
+    assert!(plain_log.contains("p4gefau1t/trojan-go:v0.10.6@sha256:"));
+    let websocket_log = std::fs::read_to_string(websocket.stop().unwrap()).unwrap();
+    assert!(websocket_log.contains("p4gefau1t/trojan-go:v0.10.6@sha256:"));
+    let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
+    assert!(underlying_log.contains("gogost/gost:3.2.6@sha256:"));
+    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
+    assert!(
+        origin_log.matches("GET / HTTP/1.1").count()
+            >= iterations * process_count * concurrency + 2,
+        "{origin_log}"
+    );
+    network.stop().unwrap();
+}
+
 fn start_trojan_service(
     network: &DockerNetwork,
     name: &str,
