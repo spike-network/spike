@@ -179,12 +179,19 @@ async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
     )
     .unwrap();
 
-    let plain = start_trojan_service(&network, "trojan-tls", fixture("trojan-go.json"), &fixture);
+    let plain = start_trojan_service(
+        &network,
+        "trojan-tls",
+        fixture("trojan-go.json"),
+        &fixture,
+        None,
+    );
     let websocket = start_trojan_service(
         &network,
         "trojan-websocket",
         fixture("trojan-go-websocket.json"),
         &fixture,
+        None,
     );
     let underlying = DockerService::start(
         DockerServiceSpec::new(
@@ -315,25 +322,34 @@ async fn trojan_tcp_udp_endurance() {
         ),
     )
     .unwrap();
+    let plain_host_port = reserve_tcp_port();
     let plain = start_trojan_service(
         &network,
         "trojan-endurance-tls",
         fixture("trojan-go.json"),
         &fixture,
+        Some(plain_host_port),
     );
+    let websocket_host_port = reserve_tcp_port();
     let websocket = start_trojan_service(
         &network,
         "trojan-endurance-websocket",
         fixture("trojan-go-websocket.json"),
         &fixture,
+        Some(websocket_host_port),
     );
+    let underlying_host_port = reserve_tcp_port();
     let underlying = DockerService::start(
         DockerServiceSpec::new(
             "trojan-endurance-underlying",
             interop::reference_image("gost-standard-proxy").unwrap(),
         )
         .network(&network)
-        .publish(PublishedPort::tcp(8080))
+        .publish_host(
+            PublishedPort::tcp(8080),
+            Ipv4Addr::LOCALHOST.to_string(),
+            underlying_host_port,
+        )
         .command(["-L", "http://:8080"]),
     )
     .unwrap();
@@ -460,17 +476,24 @@ fn start_trojan_service(
     name: &str,
     config: PathBuf,
     fixture: &impl Fn(&str) -> PathBuf,
+    host_port: Option<u16>,
 ) -> DockerService {
-    DockerService::start(
-        DockerServiceSpec::new(name, interop::reference_image("trojan-go").unwrap())
-            .network(network)
-            .network_alias(TROJAN_HOST)
-            .publish(PublishedPort::tcp(443))
-            .mount_read_only(config, "/etc/trojan-go/config.json")
-            .mount_read_only(fixture("trojan-server.crt"), "/etc/trojan-go/server.crt")
-            .mount_read_only(fixture("trojan-server.key"), "/etc/trojan-go/server.key"),
-    )
-    .unwrap()
+    let spec = DockerServiceSpec::new(name, interop::reference_image("trojan-go").unwrap())
+        .network(network)
+        .network_alias(TROJAN_HOST)
+        .mount_read_only(config, "/etc/trojan-go/config.json")
+        .mount_read_only(fixture("trojan-server.crt"), "/etc/trojan-go/server.crt")
+        .mount_read_only(fixture("trojan-server.key"), "/etc/trojan-go/server.key");
+    let spec = if let Some(host_port) = host_port {
+        spec.publish_host(
+            PublishedPort::tcp(443),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_port,
+        )
+    } else {
+        spec.publish(PublishedPort::tcp(443))
+    };
+    DockerService::start(spec).unwrap()
 }
 
 fn start_udp_echo(network: &DockerNetwork, name: &str) -> DockerService {
