@@ -3714,19 +3714,17 @@ impl DnsResolver {
         {
             return addresses;
         }
-        if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host) {
-            for server in servers {
-                if let Some(addresses) =
-                    query_endpoint_addresses(*server, &host, self.cfg.ipv6).await
-                {
-                    return addresses;
-                }
-            }
+        if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host)
+            && let Some(addresses) =
+                query_endpoint_address_tier(servers.iter().copied(), &host, self.cfg.ipv6).await
+        {
+            return addresses;
         }
-        for server in &self.cfg.servers {
-            if let Some(addresses) = query_endpoint_addresses(*server, &host, self.cfg.ipv6).await {
-                return addresses;
-            }
+        if let Some(addresses) =
+            query_endpoint_address_tier(self.cfg.servers.iter().copied(), &host, self.cfg.ipv6)
+                .await
+        {
+            return addresses;
         }
         let addresses = tokio::net::lookup_host((host.as_str(), port))
             .await
@@ -3780,6 +3778,71 @@ async fn query_endpoint_addresses(
         .await
         .ok()
         .and_then(|answer| usable_endpoint_addresses(answer.ips, ipv6_enabled))
+}
+
+async fn query_endpoint_address_tier(
+    servers: impl IntoIterator<Item = SocketAddr>,
+    host: &str,
+    ipv6_enabled: bool,
+) -> Option<ResolvedAddresses> {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+
+    let mut attempts = servers
+        .into_iter()
+        .map(|server| query_endpoint_addresses(server, host, ipv6_enabled))
+        .collect::<FuturesUnordered<_>>();
+    while let Some(addresses) = attempts.next().await {
+        if addresses.is_some() {
+            return addresses;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod endpoint_bootstrap_race_tests {
+    use super::query_endpoint_address_tier;
+    use std::{net::IpAddr, time::Duration};
+    use tokio::net::UdpSocket;
+
+    #[tokio::test]
+    async fn same_tier_returns_fast_server_without_waiting_for_silent_peer() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let working = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let working_address = working.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (length, peer) = working.recv_from(&mut query).await.unwrap();
+            let mut response = query[..length].to_vec();
+            response[2] = 0x81;
+            response[3] = 0x80;
+            response[6] = 0;
+            response[7] = 1;
+            response[8..12].fill(0);
+            response
+                .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 9]);
+            working.send_to(&response, peer).await.unwrap();
+        });
+
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(1),
+            query_endpoint_address_tier(
+                [silent.local_addr().unwrap(), working_address],
+                "race.example",
+                false,
+            ),
+        )
+        .await
+        .expect("fast same-tier server must win")
+        .expect("working server returns an address");
+        assert_eq!(
+            resolved.addresses().unwrap(),
+            &["203.0.113.9".parse::<IpAddr>().unwrap()]
+        );
+
+        server.await.unwrap();
+        drop(silent);
+    }
 }
 
 /// Handshakes a DoH connection and returns the reusable request sender.
