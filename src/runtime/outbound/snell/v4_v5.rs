@@ -243,6 +243,7 @@ pub struct SnellConn {
     writer: Option<SnellWriter>,
     read_future: Option<ReadFrameFuture>,
     write_future: Option<WriteFramesFuture>,
+    write_plain: Option<Vec<u8>>,
     r_plain: Vec<u8>,
     r_plain_pos: usize,
     reply_done: bool,
@@ -262,6 +263,7 @@ impl SnellConn {
             writer: Some(SnellWriter::new(write, psk)?),
             read_future: None,
             write_future: None,
+            write_plain: None,
             r_plain: Vec::new(),
             r_plain_pos: 0,
             reply_done: false,
@@ -412,6 +414,13 @@ impl AsyncWrite for SnellConn {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.write_future.is_none() && self.write_plain.is_some() {
+            return Poll::Ready(crate::runtime::outbound::finish_pending_write(
+                &mut self.write_plain,
+                buf,
+                "snell",
+            ));
+        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -420,6 +429,7 @@ impl AsyncWrite for SnellConn {
                 return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
             };
             let payload = buf.to_vec();
+            self.write_plain = Some(payload.clone());
             self.write_future = Some(Box::pin(async move {
                 let len = payload.len();
                 let result = writer
@@ -430,7 +440,14 @@ impl AsyncWrite for SnellConn {
                 (writer, result)
             }));
         }
-        self.poll_write_completion(cx)
+        match self.poll_write_completion(cx) {
+            Poll::Ready(Ok(_)) => Poll::Ready(crate::runtime::outbound::finish_pending_write(
+                &mut self.write_plain,
+                buf,
+                "snell",
+            )),
+            other => other,
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {

@@ -259,6 +259,44 @@ pub(crate) struct PhysicalDialIdentity {
     ecn: EcnMode,
 }
 
+pub(crate) fn finish_pending_write(
+    pending: &mut Option<Vec<u8>>,
+    buf: &[u8],
+    protocol: &str,
+) -> std::io::Result<usize> {
+    let plain = pending
+        .as_ref()
+        .expect("pending plaintext exists for completed write");
+    if !buf.starts_with(plain) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{protocol} write buffer changed while a previous write was pending"),
+        ));
+    }
+    let accepted = plain.len();
+    *pending = None;
+    Ok(accepted)
+}
+
+#[cfg(test)]
+mod pending_write_tests {
+    use super::finish_pending_write;
+
+    #[test]
+    fn completed_pending_write_requires_the_original_plaintext() {
+        let mut pending = Some(b"original".to_vec());
+        let error = finish_pending_write(&mut pending, b"replacement", "test").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(pending.as_deref(), Some(b"original".as_slice()));
+
+        assert_eq!(
+            finish_pending_write(&mut pending, b"original-tail", "test").unwrap(),
+            b"original".len()
+        );
+        assert!(pending.is_none());
+    }
+}
+
 impl Default for DialOptions {
     fn default() -> Self {
         Self {

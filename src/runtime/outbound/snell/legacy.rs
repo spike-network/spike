@@ -38,6 +38,7 @@ pub struct SnellLegacyConn {
     pending_write: Vec<u8>,
     pending_write_pos: usize,
     pending_write_accepted: usize,
+    pending_write_plain: Option<Vec<u8>>,
 }
 
 pub(super) enum LegacyCipher {
@@ -106,6 +107,7 @@ impl SnellLegacyConn {
             pending_write: Vec::new(),
             pending_write_pos: 0,
             pending_write_accepted: 0,
+            pending_write_plain: None,
         })
     }
 
@@ -317,7 +319,12 @@ impl AsyncWrite for SnellLegacyConn {
         match this.poll_flush_pending(cx) {
             Poll::Ready(Ok(())) => {
                 if this.pending_write_accepted != 0 {
-                    return Poll::Ready(Ok(std::mem::take(&mut this.pending_write_accepted)));
+                    this.pending_write_accepted = 0;
+                    return Poll::Ready(crate::runtime::outbound::finish_pending_write(
+                        &mut this.pending_write_plain,
+                        buf,
+                        "snell legacy",
+                    ));
                 }
             }
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -336,6 +343,7 @@ impl AsyncWrite for SnellLegacyConn {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Pending => {
                 this.pending_write_accepted = accepted;
+                this.pending_write_plain = Some(buf[..accepted].to_vec());
                 Poll::Pending
             }
         }

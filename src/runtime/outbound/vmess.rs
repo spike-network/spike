@@ -608,6 +608,7 @@ async fn dial_vmess_legacy_over_cmd(
         read_buf: Vec::new(),
         read_pos: 0,
         pending_frame: None,
+        pending_write_plain: None,
         write_poison: None,
         shutdown_state: LegacyShutdownState::Open,
     }))
@@ -664,6 +665,7 @@ struct VmessStreamLegacy {
     read_buf: Vec<u8>,
     read_pos: usize,
     pending_frame: Option<LegacyPendingFrame>,
+    pending_write_plain: Option<Vec<u8>>,
     write_poison: Option<StoredIoError>,
     shutdown_state: LegacyShutdownState,
 }
@@ -907,14 +909,30 @@ impl AsyncWrite for VmessStreamLegacy {
         if let Some(error) = &this.write_poison {
             return Poll::Ready(Err(error.to_error()));
         }
+        if this.pending_frame.is_none() && this.pending_write_plain.is_some() {
+            return Poll::Ready(crate::runtime::outbound::finish_pending_write(
+                &mut this.pending_write_plain,
+                buf,
+                "vmess legacy",
+            ));
+        }
         if this.pending_frame.is_none() {
             let payload_len = buf.len().min(MAX_LEGACY_BODY_PLAINTEXT);
             this.pending_frame = Some(this.encode_frame(&buf[..payload_len], false));
+            this.pending_write_plain = Some(buf[..payload_len].to_vec());
         }
         match this.poll_pending_frame(cx) {
             Poll::Ready(Ok(Some(frame))) => {
                 debug_assert!(!frame.eof);
-                Poll::Ready(Ok(frame.payload_len))
+                debug_assert_eq!(
+                    this.pending_write_plain.as_ref().map(Vec::len),
+                    Some(frame.payload_len)
+                );
+                Poll::Ready(crate::runtime::outbound::finish_pending_write(
+                    &mut this.pending_write_plain,
+                    buf,
+                    "vmess legacy",
+                ))
             }
             Poll::Ready(Ok(None)) => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),

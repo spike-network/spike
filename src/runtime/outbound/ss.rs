@@ -208,6 +208,7 @@ async fn dial_ss_aead2017_over(
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_accepted: 0,
+        tx_plain: None,
     }))
 }
 
@@ -769,6 +770,7 @@ async fn dial_ss2022_over(
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_accepted: 0,
+        tx_plain: None,
     }))
 }
 
@@ -920,6 +922,8 @@ struct SsStream {
     tx_pos: usize,
     /// Plaintext length accepted by a write that is still flushing ciphertext.
     tx_accepted: usize,
+    /// Plaintext whose ciphertext may already be partially written.
+    tx_plain: Option<Vec<u8>>,
 }
 
 enum SsDecryptor {
@@ -1190,8 +1194,12 @@ impl AsyncWrite for SsStream {
         match self.poll_flush_tx(cx) {
             Poll::Ready(Ok(())) => {
                 if self.tx_accepted != 0 {
-                    let accepted = std::mem::take(&mut self.tx_accepted);
-                    return Poll::Ready(Ok(accepted));
+                    self.tx_accepted = 0;
+                    return Poll::Ready(crate::runtime::outbound::finish_pending_write(
+                        &mut self.tx_plain,
+                        buf,
+                        "shadowsocks",
+                    ));
                 }
             }
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -1223,6 +1231,7 @@ impl AsyncWrite for SsStream {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
             Poll::Pending => {
                 self.tx_accepted = buf.len();
+                self.tx_plain = Some(buf.to_vec());
                 Poll::Pending
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -2351,6 +2360,7 @@ mod tests {
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
+            tx_plain: None,
         };
 
         stream.pump_decrypt().unwrap();
@@ -2400,6 +2410,7 @@ mod tests {
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
+            tx_plain: None,
         };
 
         stream.pump_decrypt().unwrap();
@@ -2422,6 +2433,7 @@ mod tests {
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
+            tx_plain: None,
         };
         let writer = tokio::spawn(async move {
             stream.write_all(b"x").await.unwrap();
@@ -2453,6 +2465,7 @@ mod tests {
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
+            tx_plain: None,
         };
         let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
         let ct = encrypt_chunk(&mut enc, b"payload-bytes", MAX_PAYLOAD).unwrap();
@@ -2485,6 +2498,7 @@ mod tests {
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
+            tx_plain: None,
         };
         let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
         let mut ct = encrypt_chunk(&mut enc, b"first-frame", MAX_PAYLOAD).unwrap();
@@ -2521,6 +2535,7 @@ mod tests {
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
+            tx_plain: None,
         };
         let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
         let mut ct = encrypt_chunk(&mut enc, b"before", MAX_PAYLOAD).unwrap();
@@ -2766,6 +2781,7 @@ pub mod bench {
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
+            tx_plain: None,
         };
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -2796,6 +2812,7 @@ pub mod bench {
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_accepted: 0,
+            tx_plain: None,
         };
         let mut total = 0;
         for chunk in ciphertext.chunks(16 * 1024) {
