@@ -54,7 +54,7 @@ impl FromStr for ProxyAuth {
     }
 }
 
-fn constant_time_eq(expected: &[u8], actual: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(expected: &[u8], actual: &[u8]) -> bool {
     let mut difference = expected.len() ^ actual.len();
     for index in 0..expected.len().max(actual.len()) {
         difference |= usize::from(
@@ -75,6 +75,8 @@ mod tests {
         assert!(auth.verify("alice", "secret:with-colon"));
         assert!(!auth.verify("alice", "wrong"));
         assert!(!auth.verify("other", "secret:with-colon"));
+        assert!(!auth.verify("alice-longer", "secret:with-colon"));
+        assert!(!auth.verify("a", "secret:with-colon"));
     }
 
     #[test]

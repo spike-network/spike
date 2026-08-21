@@ -983,7 +983,7 @@ pub fn api_authorized_value_pub(value: &str, password: &str) -> bool {
 
 /// Validate one HTTP API key value for `X-Key` compatibility.
 pub fn api_key_authorized_value_pub(value: &str, password: &str) -> bool {
-    ct_eq(value.trim().as_bytes(), password.as_bytes())
+    crate::runtime::auth::constant_time_eq(value.trim().as_bytes(), password.as_bytes())
 }
 
 fn api_authorized_value(value: &str, password: &str) -> bool {
@@ -991,7 +991,7 @@ fn api_authorized_value(value: &str, password: &str) -> bool {
         return false;
     };
     if scheme.eq_ignore_ascii_case("bearer") {
-        return ct_eq(credentials.as_bytes(), password.as_bytes());
+        return crate::runtime::auth::constant_time_eq(credentials.as_bytes(), password.as_bytes());
     }
     if !scheme.eq_ignore_ascii_case("basic") {
         return false;
@@ -1002,18 +1002,7 @@ fn api_authorized_value(value: &str, password: &str) -> bool {
     let supplied = decoded
         .split_once(':')
         .map_or(decoded.as_str(), |(_, password)| password);
-    ct_eq(supplied.as_bytes(), password.as_bytes())
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::runtime::auth::constant_time_eq(supplied.as_bytes(), password.as_bytes())
 }
 
 /// Minimal standard base64 decode (no padding required).
