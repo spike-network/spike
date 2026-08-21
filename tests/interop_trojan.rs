@@ -397,11 +397,24 @@ async fn trojan_tcp_udp_endurance() {
     assert_tcp_keepalive_round_trip(&mut long_lived, "Trojan endurance after idle").await;
     drop(long_lived);
 
-    let iterations = interop::soak_iterations();
+    interop::begin_soak_resource_baseline().await;
+
+    let configured_iterations = interop::soak_iterations();
+    let workload_deadline =
+        interop::soak_duration().map(|duration| tokio::time::Instant::now() + duration);
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
     let mut restarts = 0usize;
-    for iteration in 0..iterations {
+    let mut iterations = 0usize;
+    loop {
+        if iterations > 0
+            && workload_deadline
+                .map(|deadline| tokio::time::Instant::now() >= deadline)
+                .unwrap_or(iterations >= configured_iterations)
+        {
+            break;
+        }
+        let iteration = iterations;
         let mut operations = tokio::task::JoinSet::new();
         for (mode, process) in &processes {
             let mode = *mode;
@@ -428,8 +441,12 @@ async fn trojan_tcp_udp_endurance() {
         while let Some(result) = operations.join_next().await {
             result.unwrap();
         }
+        iterations += 1;
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        let has_more_work = workload_deadline
+            .map(|deadline| tokio::time::Instant::now() < deadline)
+            .unwrap_or(iterations < configured_iterations);
+        if iterations.is_multiple_of(restart_every) && has_more_work {
             restart_service(&plain);
             restart_service(&websocket);
             restart_service(&underlying);
@@ -451,6 +468,8 @@ async fn trojan_tcp_udp_endurance() {
         }
     }
     assert!(restarts > 0 || iterations <= restart_every);
+
+    interop::finish_soak_resource_window().await;
 
     let process_count = processes.len();
     drop(processes);

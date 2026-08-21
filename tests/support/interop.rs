@@ -125,6 +125,35 @@ pub fn soak_idle_seconds() -> u64 {
     u64_from_env("SPIKE_INTEROP_IDLE_SECONDS", 2)
 }
 
+/// Minimum time that a stability workload keeps the same runtime processes alive.
+pub fn soak_duration() -> Option<Duration> {
+    let seconds = u64_from_env("SPIKE_INTEROP_SOAK_DURATION_SECONDS", 0);
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
+/// Record and hold the idle baseline window used by the Linux resource sampler.
+pub async fn begin_soak_resource_baseline() {
+    let Ok(marker) = std::env::var("SPIKE_INTEROP_SOAK_BASELINE_MARKER") else {
+        return;
+    };
+    std::fs::write(&marker, b"baseline\n").unwrap();
+    tokio::time::sleep(soak_settle_duration()).await;
+    std::fs::remove_file(marker).unwrap();
+}
+
+/// Record and hold the final idle window before runtime processes are stopped.
+pub async fn finish_soak_resource_window() {
+    let Ok(marker) = std::env::var("SPIKE_INTEROP_SOAK_FINAL_MARKER") else {
+        return;
+    };
+    std::fs::write(marker, b"final\n").unwrap();
+    tokio::time::sleep(soak_settle_duration()).await;
+}
+
+fn soak_settle_duration() -> Duration {
+    Duration::from_secs(u64_from_env("SPIKE_INTEROP_SOAK_SETTLE_SECONDS", 10))
+}
+
 fn usize_from_env(variable: &str, default: usize) -> usize {
     std::env::var(variable)
         .ok()

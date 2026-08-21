@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly schema_version="2"
+readonly schema_version="3"
 readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
 readonly rounds="${SPIKE_SOAK_ROUNDS:-1}"
 readonly duration_seconds="${SPIKE_SOAK_DURATION_SECONDS:-0}"
@@ -14,6 +14,7 @@ readonly long_connection_seconds="${SPIKE_SOAK_LONG_CONNECTION_SECONDS:-${case_d
 readonly restart_interval_seconds="${SPIKE_SOAK_RESTART_INTERVAL_SECONDS:-60}"
 readonly restart_every="${SPIKE_SOAK_RESTART_EVERY:-10}"
 readonly sample_interval_seconds="${SPIKE_SOAK_SAMPLE_INTERVAL_SECONDS:-2}"
+readonly settle_seconds="${SPIKE_SOAK_SETTLE_SECONDS:-10}"
 readonly netem_delay_ms="${SPIKE_SOAK_NETEM_DELAY_MS:-0}"
 readonly netem_loss_percent="${SPIKE_SOAK_NETEM_LOSS_PERCENT:-0}"
 readonly idle_seconds="${SPIKE_SOAK_IDLE_SECONDS:-30}"
@@ -30,9 +31,9 @@ protocols="${SPIKE_SOAK_PROTOCOLS:-all}"
 protocols="${protocols//[[:space:]]/}"
 readonly protocols
 
-readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tworkload_iterations\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\trestart_every\tsample_interval_seconds\tnetem_delay_ms\tnetem_loss_percent\tprotocols\tstability_gate\tmax_final_fd_growth\tmax_final_rss_growth_kib\tmax_final_task_growth'
-readonly result_header=$'schema_version\tcampaign_id\tround\tsuite\tfamily\tworkloads\tstatus\texit_code\tstarted_at_utc\tfinished_at_utc\tduration_seconds\tsample_count\tinitial_fd_count\tfinal_fd_count\tpeak_fd_count\tinitial_rss_kib\tfinal_rss_kib\tpeak_rss_kib\tinitial_os_task_count\tfinal_os_task_count\tpeak_os_task_count\tlog_path'
-readonly sample_header=$'schema_version\tcampaign_id\tround\tsuite\tobserved_at_utc\tpid\tfd_count\trss_kib\tos_task_count'
+readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tworkload_iterations\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\trestart_every\tsample_interval_seconds\tsettle_seconds\tcargo_profile\tnetem_delay_ms\tnetem_loss_percent\tprotocols\tstability_gate\tmax_final_fd_growth\tmax_final_rss_growth_kib\tmax_final_task_growth'
+readonly result_header=$'schema_version\tcampaign_id\tround\tsuite\tfamily\tworkloads\tstatus\texit_code\tstarted_at_utc\tfinished_at_utc\tduration_seconds\tsample_count\tbaseline_sample_count\tfinal_sample_count\tprocess_count\tinitial_fd_count\tfinal_fd_count\tpeak_fd_count\tinitial_rss_kib\tfinal_rss_kib\tpeak_rss_kib\tinitial_os_task_count\tfinal_os_task_count\tpeak_os_task_count\tlog_path'
+readonly sample_header=$'schema_version\tcampaign_id\tround\tsuite\tobserved_at_utc\tpid\tfd_count\trss_kib\tos_task_count\tphase'
 readonly case_header=$'suite\tfamily\tfeature\ttest_target\texact_test\tworkloads'
 
 # suite|family|feature|test target|exact test name|workloads
@@ -159,6 +160,7 @@ validate_configuration() {
     require_positive_integer SPIKE_SOAK_RESTART_INTERVAL_SECONDS "${restart_interval_seconds}"
     require_positive_integer SPIKE_SOAK_RESTART_EVERY "${restart_every}"
     require_positive_integer SPIKE_SOAK_SAMPLE_INTERVAL_SECONDS "${sample_interval_seconds}"
+    require_positive_integer SPIKE_SOAK_SETTLE_SECONDS "${settle_seconds}"
     require_non_negative_integer SPIKE_SOAK_NETEM_DELAY_MS "${netem_delay_ms}"
     require_percentage SPIKE_SOAK_NETEM_LOSS_PERCENT "${netem_loss_percent}"
     require_positive_integer SPIKE_SOAK_IDLE_SECONDS "${idle_seconds}"
@@ -189,9 +191,14 @@ validate_configuration() {
                 'SPIKE_SOAK_STABILITY_GATE requires SPIKE_SOAK_DURATION_SECONDS >= 3600' >&2
             exit 2
         fi
-        if ((runner_concurrency != 1)); then
+        if ((case_timeout_seconds <= duration_seconds)); then
             printf '%s\n' \
-                'SPIKE_SOAK_STABILITY_GATE requires SPIKE_SOAK_RUNNER_CONCURRENCY=1' >&2
+                'SPIKE_SOAK_STABILITY_GATE requires SPIKE_SOAK_CASE_TIMEOUT_SECONDS to exceed SPIKE_SOAK_DURATION_SECONDS' >&2
+            exit 2
+        fi
+        if ((settle_seconds < sample_interval_seconds * 2)); then
+            printf '%s\n' \
+                'SPIKE_SOAK_STABILITY_GATE requires a settle window of at least two sample intervals' >&2
             exit 2
         fi
     fi
@@ -369,23 +376,34 @@ sample_processes() {
     local stop_file="$3"
     local round="$4"
     local suite="$5"
+    local baseline_marker="$6"
+    local final_marker="$7"
     local pid
     local observed_at
     local fd_count
     local rss_kib
     local task_count
+    local phase
 
     printf '%s\n' "${sample_header}" >"${output}"
     while [[ ! -e "${stop_file}" ]]; do
         observed_at="$(date -u +%FT%TZ)"
+        phase="workload"
+        if [[ -e "${baseline_marker}" ]]; then
+            phase="baseline"
+        fi
+        if [[ -e "${final_marker}" ]]; then
+            phase="final"
+        fi
         while IFS= read -r pid; do
             [[ -d "/proc/${pid}" ]] || continue
             fd_count="$(find "/proc/${pid}/fd" -mindepth 1 -maxdepth 1 -print 2>/dev/null | wc -l | tr -d ' ')"
             rss_kib="$(awk '/^VmRSS:/ { print $2; found = 1 } END { if (!found) print 0 }' "/proc/${pid}/status" 2>/dev/null || printf '0\n')"
             task_count="$(find "/proc/${pid}/task" -mindepth 1 -maxdepth 1 -print 2>/dev/null | wc -l | tr -d ' ')"
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
                 "${schema_version}" "${campaign_id}" "${round}" "${suite}" \
-                "${observed_at}" "${pid}" "${fd_count}" "${rss_kib}" "${task_count}" >>"${output}"
+                "${observed_at}" "${pid}" "${fd_count}" "${rss_kib}" "${task_count}" \
+                "${phase}" >>"${output}"
         done < <(descendant_spike_pids "${root_pid}")
         sleep "${sample_interval_seconds}"
     done
@@ -461,6 +479,8 @@ run_case() (
     local applied_netem="${case_dir}/netem-interfaces.txt"
     local netem_errors="${case_dir}/netem-errors.log"
     local resource_gate_log="${case_dir}/resource-gate.log"
+    local baseline_marker="${case_dir}/baseline-window"
+    local final_marker="${case_dir}/final-window"
     local test_pid=""
     local sampler_pid=""
     local netem_pid=""
@@ -473,6 +493,10 @@ run_case() (
     local result_status
     local sample_stats
     local sample_count
+    local baseline_sample_count
+    local final_sample_count
+    local process_count
+    local pid_mismatch
     local initial_fd
     local final_fd
     local peak_fd
@@ -484,7 +508,7 @@ run_case() (
     local peak_tasks
 
     mkdir -p "${case_dir}/services"
-    rm -f "${stop_file}"
+    rm -f "${stop_file}" "${baseline_marker}" "${final_marker}"
     printf '%s\n' "${run_id}" >>"${active_run_ids}"
 
     case_cleanup() {
@@ -510,13 +534,16 @@ run_case() (
 
     export SPIKE_INTEROP_LOG_DIR="${case_dir}/services"
     export SPIKE_INTEROP_RUN_ID="${run_id}"
-    export SPIKE_INTEROP_SOAK_DURATION_SECONDS="${case_duration_seconds}"
+    export SPIKE_INTEROP_SOAK_DURATION_SECONDS="${effective_case_duration_seconds}"
     export SPIKE_INTEROP_SOAK_CONCURRENCY="${workload_concurrency}"
     export SPIKE_INTEROP_SOAK_ITERATIONS="${workload_iterations}"
     export SPIKE_INTEROP_SOAK_LONG_CONNECTION_SECONDS="${long_connection_seconds}"
     export SPIKE_INTEROP_SOAK_RESTART_INTERVAL_SECONDS="${restart_interval_seconds}"
     export SPIKE_INTEROP_SOAK_RESTART_EVERY="${restart_every}"
     export SPIKE_INTEROP_IDLE_SECONDS="${idle_seconds}"
+    export SPIKE_INTEROP_SOAK_SETTLE_SECONDS="${settle_seconds}"
+    export SPIKE_INTEROP_SOAK_BASELINE_MARKER="${baseline_marker}"
+    export SPIKE_INTEROP_SOAK_FINAL_MARKER="${final_marker}"
 
     printf '\n[%s] round=%d suite=%s workloads=%s\n' \
         "$(date -u +%FT%TZ)" "${round}" "${suite}" "${workloads}"
@@ -525,13 +552,15 @@ run_case() (
 
     timeout --signal=TERM --kill-after=30s "${case_timeout_seconds}s" \
         "${cargo_command[@]}" test \
+        "${cargo_profile_args[@]}" \
         --manifest-path "${manifest}" \
         --features "${feature}" \
         --test "${test_target}" \
         "${test_name}" \
         -- --ignored --exact --nocapture >"${case_dir}/test.log" 2>&1 &
     test_pid=$!
-    sample_processes "${test_pid}" "${samples}" "${stop_file}" "${round}" "${suite}" &
+    sample_processes "${test_pid}" "${samples}" "${stop_file}" "${round}" "${suite}" \
+        "${baseline_marker}" "${final_marker}" &
     sampler_pid=$!
     if ((netem_delay_ms > 0)) || [[ "${netem_loss_percent}" != "0" ]]; then
         netem_controller "${run_id}" "${applied_netem}" "${netem_errors}" "${stop_file}" &
@@ -575,6 +604,16 @@ run_case() (
             tasks[$5] += $9
             if (first == "" || $5 < first) first = $5
             if (last == "" || $5 > last) last = $5
+            if ($10 == "baseline") {
+                baseline_observed[$5] = 1
+                baseline_pid[$6] = 1
+                if (baseline_last == "" || $5 > baseline_last) baseline_last = $5
+            }
+            if ($10 == "final") {
+                final_observed[$5] = 1
+                final_pid[$6] = 1
+                if (final_last == "" || $5 > final_last) final_last = $5
+            }
         }
         END {
             for (timestamp in observed) {
@@ -583,18 +622,33 @@ run_case() (
                 if (rss[timestamp] > peak_rss) peak_rss = rss[timestamp]
                 if (tasks[timestamp] > peak_tasks) peak_tasks = tasks[timestamp]
             }
-            printf "%d %d %d %d %d %d %d %d %d %d", \
-                count, fd[first], fd[last], peak_fd, rss[first], rss[last], peak_rss, \
-                tasks[first], tasks[last], peak_tasks
+            for (timestamp in baseline_observed) baseline_count++
+            for (timestamp in final_observed) final_count++
+            for (pid in baseline_pid) {
+                process_count++
+                if (!(pid in final_pid)) pid_mismatch = 1
+            }
+            for (pid in final_pid) {
+                if (!(pid in baseline_pid)) pid_mismatch = 1
+            }
+            initial = baseline_last == "" ? first : baseline_last
+            final = final_last == "" ? last : final_last
+            printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %d", \
+                count, baseline_count, final_count, process_count, pid_mismatch, \
+                fd[initial], fd[final], peak_fd, rss[initial], rss[final], peak_rss, \
+                tasks[initial], tasks[final], peak_tasks
         }
     ' "${samples}")"
-    read -r sample_count initial_fd final_fd peak_fd initial_rss final_rss peak_rss \
+    read -r sample_count baseline_sample_count final_sample_count process_count pid_mismatch \
+        initial_fd final_fd peak_fd initial_rss final_rss peak_rss \
         initial_tasks final_tasks peak_tasks <<<"${sample_stats}"
     if ((stability_gate == 1 && status == 0)); then
         : >"${resource_gate_log}"
-        if ((sample_count < 2)); then
-            printf 'resource gate requires at least 2 process samples, got %d\n' \
-                "${sample_count}" >>"${resource_gate_log}"
+        if ((baseline_sample_count < 2 || final_sample_count < 2 || process_count == 0 || pid_mismatch != 0)); then
+            printf 'resource gate requires matching process sets and at least 2 baseline/final samples (baseline=%d final=%d processes=%d pid_mismatch=%d)\n' \
+                "${baseline_sample_count}" "${final_sample_count}" "${process_count}" \
+                "${pid_mismatch}" >>"${resource_gate_log}"
+            cat "${resource_gate_log}" >>"${case_dir}/test.log"
             status=125
             result_status="infrastructure_error"
         else
@@ -621,11 +675,12 @@ run_case() (
         fi
     fi
     printf '%s\n' "${result_header}" >"${case_dir}/result.tsv"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "${schema_version}" "${campaign_id}" "${round}" "${suite}" "${family}" \
         "${workloads}" "${result_status}" "${status}" "${case_started_at}" \
-        "${case_finished_at}" "${case_duration}" "${sample_count}" "${initial_fd}" \
-        "${final_fd}" "${peak_fd}" "${initial_rss}" "${final_rss}" "${peak_rss}" \
+        "${case_finished_at}" "${case_duration}" "${sample_count}" \
+        "${baseline_sample_count}" "${final_sample_count}" "${process_count}" \
+        "${initial_fd}" "${final_fd}" "${peak_fd}" "${initial_rss}" "${final_rss}" "${peak_rss}" \
         "${initial_tasks}" "${final_tasks}" "${peak_tasks}" "${case_dir}/test.log" \
         >>"${case_dir}/result.tsv"
 )
@@ -694,6 +749,19 @@ if [[ "${command}" == "validate" ]]; then
     exit 0
 fi
 
+effective_case_duration_seconds="${case_duration_seconds}"
+if ((stability_gate == 1 && duration_seconds > effective_case_duration_seconds)); then
+    effective_case_duration_seconds="${duration_seconds}"
+fi
+readonly effective_case_duration_seconds
+if ((stability_gate == 1)); then
+    readonly cargo_profile="release"
+    cargo_profile_args=(--release)
+else
+    readonly cargo_profile="dev"
+    cargo_profile_args=()
+fi
+
 started_at="$(date +%s)"
 readonly started_at
 readonly deadline=$((started_at + duration_seconds))
@@ -705,12 +773,12 @@ mkdir -p "${campaign_dir}"
 : >"${active_run_ids}"
 
 printf '%s\n' "${campaign_header}" >"${campaign_dir}/campaign.tsv"
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${schema_version}" "${campaign_id}" "$(date -u +%FT%TZ)" "${rounds}" \
     "${duration_seconds}" "${runner_concurrency}" "${workload_concurrency}" \
-    "${workload_iterations}" "${case_duration_seconds}" "${long_connection_seconds}" \
+    "${workload_iterations}" "${effective_case_duration_seconds}" "${long_connection_seconds}" \
     "${restart_interval_seconds}" "${restart_every}" "${sample_interval_seconds}" \
-    "${netem_delay_ms}" "${netem_loss_percent}" \
+    "${settle_seconds}" "${cargo_profile}" "${netem_delay_ms}" "${netem_loss_percent}" \
     "${protocols}" "${stability_gate}" "${max_final_fd_growth}" \
     "${max_final_rss_growth_kib}" "${max_final_task_growth}" \
     >>"${campaign_dir}/campaign.tsv"
