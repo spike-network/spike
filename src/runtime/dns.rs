@@ -957,8 +957,51 @@ struct CacheEntry {
     last_access: AtomicU64,
 }
 
+#[derive(Default)]
+struct CacheEvictionIndex {
+    oldest: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String)>>,
+}
+
+impl CacheEvictionIndex {
+    fn record(
+        &mut self,
+        cache: &HashMap<String, CacheEntry>,
+        host: &str,
+        access: u64,
+        max_entries: usize,
+    ) {
+        self.oldest
+            .push(std::cmp::Reverse((access, host.to_string())));
+        if self.oldest.len() > max_entries.saturating_mul(4).max(1) {
+            self.oldest = cache
+                .iter()
+                .map(|(name, entry)| {
+                    std::cmp::Reverse((entry.last_access.load(Ordering::Relaxed), name.clone()))
+                })
+                .collect();
+        }
+    }
+
+    fn evict_oldest(&mut self, cache: &mut HashMap<String, CacheEntry>) {
+        while let Some(std::cmp::Reverse((access, host))) = self.oldest.pop() {
+            let current = cache
+                .get(&host)
+                .map(|entry| entry.last_access.load(Ordering::Relaxed));
+            if current == Some(access) {
+                cache.remove(&host);
+                return;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.oldest.clear();
+    }
+}
+
 fn insert_cache_entry(
     cache: &mut HashMap<String, CacheEntry>,
+    eviction: &mut CacheEvictionIndex,
     host: String,
     entry: CacheEntry,
     max_entries: usize,
@@ -966,16 +1009,13 @@ fn insert_cache_entry(
     if max_entries == 0 {
         return;
     }
-    if !cache.contains_key(&host)
-        && cache.len() >= max_entries
-        && let Some(oldest) = cache
-            .iter()
-            .min_by_key(|(_, cached)| cached.last_access.load(Ordering::Relaxed))
-            .map(|(name, _)| name.clone())
-    {
-        cache.remove(&oldest);
+    if !cache.contains_key(&host) && cache.len() >= max_entries {
+        eviction.evict_oldest(cache);
     }
+    let access = entry.last_access.load(Ordering::Relaxed);
+    let indexed_host = host.clone();
     cache.insert(host, entry);
+    eviction.record(cache, &indexed_host, access, max_entries);
 }
 
 /// Fake-IP pool state (198.18.0.0/15 style).
@@ -1319,6 +1359,7 @@ pub struct DnsResolver {
     weak_self: Weak<DnsResolver>,
     cfg: DnsConfig,
     cache: RwLock<HashMap<String, CacheEntry>>,
+    cache_eviction: std::sync::Mutex<CacheEvictionIndex>,
     cache_clock: AtomicU64,
     cache_resolver_id: u64,
     cache_epoch: AtomicU64,
@@ -1484,6 +1525,7 @@ impl DnsResolver {
             weak_self: weak_self.clone(),
             cfg,
             cache: RwLock::new(HashMap::new()),
+            cache_eviction: std::sync::Mutex::new(CacheEvictionIndex::default()),
             cache_clock: AtomicU64::new(1),
             cache_resolver_id: NEXT_DNS_RESOLVER_ID.fetch_add(1, Ordering::Relaxed),
             cache_epoch: AtomicU64::new(1),
@@ -2053,6 +2095,10 @@ impl DnsResolver {
             let mut cache = self.cache.write().await;
             let removed = cache.len();
             cache.clear();
+            self.cache_eviction
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
             self.cache_epoch.fetch_add(1, Ordering::Release);
             removed
         };
@@ -2075,6 +2121,10 @@ impl DnsResolver {
             let mut cache = self.cache.write().await;
             let removed = cache.len();
             cache.clear();
+            self.cache_eviction
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
             self.cache_epoch.fetch_add(1, Ordering::Release);
             removed
         };
@@ -2211,10 +2261,12 @@ impl DnsResolver {
             // may finish, but cannot repopulate the cleared cache afterwards.
             let epoch = self.cache_epoch.load(Ordering::Acquire);
             if let Some(entry) = cache.get(&original_host) {
-                entry.last_access.store(
-                    self.cache_clock.fetch_add(1, Ordering::Relaxed),
-                    Ordering::Relaxed,
-                );
+                let access = self.cache_clock.fetch_add(1, Ordering::Relaxed);
+                entry.last_access.store(access, Ordering::Relaxed);
+                self.cache_eviction
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .record(&cache, &original_host, access, MAX_DNS_CACHE_ENTRIES);
                 let now = Instant::now();
                 if entry.expires > now {
                     record_dns_step(&mut steps, trace, "cache", "hit", started);
@@ -2458,8 +2510,13 @@ impl DnsResolver {
         }
         let now = Instant::now();
         let ttl = ttl.unwrap_or(DEFAULT_TTL);
+        let mut eviction = self
+            .cache_eviction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         insert_cache_entry(
             &mut cache,
+            &mut eviction,
             host,
             CacheEntry {
                 ips,
@@ -8988,9 +9045,11 @@ mod tests {
     fn dns_cache_evicts_least_recently_used_entries() {
         let now = Instant::now();
         let mut cache = HashMap::new();
+        let mut eviction = CacheEvictionIndex::default();
         for (name, seconds, access) in [("one", 10, 1), ("two", 20, 2)] {
             insert_cache_entry(
                 &mut cache,
+                &mut eviction,
                 name.to_string(),
                 CacheEntry {
                     ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
@@ -9000,14 +9059,19 @@ mod tests {
                 2,
             );
         }
-        cache["one"].last_access.store(3, Ordering::Relaxed);
+        for access in 3..100 {
+            cache["one"].last_access.store(access, Ordering::Relaxed);
+            eviction.record(&cache, "one", access, 2);
+        }
+        assert!(eviction.oldest.len() <= 8);
         insert_cache_entry(
             &mut cache,
+            &mut eviction,
             "three".into(),
             CacheEntry {
                 ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
                 expires: now + Duration::from_secs(30),
-                last_access: AtomicU64::new(4),
+                last_access: AtomicU64::new(100),
             },
             2,
         );
