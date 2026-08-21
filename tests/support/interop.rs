@@ -603,6 +603,13 @@ impl DockerService {
             let host_port = service.resolve_host_port(port)?;
             service.ports.insert(port, host_port);
         }
+        for (port, address, _) in spec.host_ports {
+            if service.ports.contains_key(&port) {
+                continue;
+            }
+            let host_port = service.resolve_host_port_at(port, &address)?;
+            service.ports.insert(port, host_port);
+        }
         Ok(service)
     }
 
