@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly schema_version="1"
+readonly schema_version="2"
 readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
 readonly rounds="${SPIKE_SOAK_ROUNDS:-1}"
 readonly duration_seconds="${SPIKE_SOAK_DURATION_SECONDS:-0}"
@@ -19,6 +19,10 @@ readonly netem_loss_percent="${SPIKE_SOAK_NETEM_LOSS_PERCENT:-0}"
 readonly idle_seconds="${SPIKE_SOAK_IDLE_SECONDS:-30}"
 readonly hop_cycles="${SPIKE_SOAK_HOP_CYCLES:-30}"
 readonly tcp_idle_timeout_seconds="${SPIKE_SOAK_TCP_IDLE_TIMEOUT_SECONDS:-$((idle_seconds + 60))}"
+readonly stability_gate="${SPIKE_SOAK_STABILITY_GATE:-0}"
+readonly max_final_fd_growth="${SPIKE_SOAK_MAX_FINAL_FD_GROWTH:-16}"
+readonly max_final_rss_growth_kib="${SPIKE_SOAK_MAX_FINAL_RSS_GROWTH_KIB:-65536}"
+readonly max_final_task_growth="${SPIKE_SOAK_MAX_FINAL_TASK_GROWTH:-8}"
 readonly log_root="${SPIKE_SOAK_LOG_DIR:-target/interop-soak}"
 readonly toolchain="${SPIKE_SOAK_TOOLCHAIN:-}"
 readonly command="${1:-run}"
@@ -26,7 +30,7 @@ protocols="${SPIKE_SOAK_PROTOCOLS:-all}"
 protocols="${protocols//[[:space:]]/}"
 readonly protocols
 
-readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tworkload_iterations\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\trestart_every\tsample_interval_seconds\tnetem_delay_ms\tnetem_loss_percent\tprotocols'
+readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tworkload_iterations\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\trestart_every\tsample_interval_seconds\tnetem_delay_ms\tnetem_loss_percent\tprotocols\tstability_gate\tmax_final_fd_growth\tmax_final_rss_growth_kib\tmax_final_task_growth'
 readonly result_header=$'schema_version\tcampaign_id\tround\tsuite\tfamily\tworkloads\tstatus\texit_code\tstarted_at_utc\tfinished_at_utc\tduration_seconds\tsample_count\tinitial_fd_count\tfinal_fd_count\tpeak_fd_count\tinitial_rss_kib\tfinal_rss_kib\tpeak_rss_kib\tinitial_os_task_count\tfinal_os_task_count\tpeak_os_task_count\tlog_path'
 readonly sample_header=$'schema_version\tcampaign_id\tround\tsuite\tobserved_at_utc\tpid\tfd_count\trss_kib\tos_task_count'
 readonly case_header=$'suite\tfamily\tfeature\ttest_target\texact_test\tworkloads'
@@ -101,6 +105,15 @@ require_percentage() {
     fi
 }
 
+require_binary_flag() {
+    local name="$1"
+    local value="$2"
+    if [[ "${value}" != "0" && "${value}" != "1" ]]; then
+        printf '%s must be 0 or 1, got %q\n' "${name}" "${value}" >&2
+        exit 2
+    fi
+}
+
 selected() {
     local suite="$1"
     local family="$2"
@@ -151,6 +164,10 @@ validate_configuration() {
     require_positive_integer SPIKE_SOAK_IDLE_SECONDS "${idle_seconds}"
     require_positive_integer SPIKE_SOAK_HOP_CYCLES "${hop_cycles}"
     require_positive_integer SPIKE_SOAK_TCP_IDLE_TIMEOUT_SECONDS "${tcp_idle_timeout_seconds}"
+    require_binary_flag SPIKE_SOAK_STABILITY_GATE "${stability_gate}"
+    require_non_negative_integer SPIKE_SOAK_MAX_FINAL_FD_GROWTH "${max_final_fd_growth}"
+    require_non_negative_integer SPIKE_SOAK_MAX_FINAL_RSS_GROWTH_KIB "${max_final_rss_growth_kib}"
+    require_non_negative_integer SPIKE_SOAK_MAX_FINAL_TASK_GROWTH "${max_final_task_growth}"
     if ((case_timeout_seconds <= case_duration_seconds)); then
         printf '%s\n' \
             'SPIKE_SOAK_CASE_TIMEOUT_SECONDS must exceed SPIKE_SOAK_CASE_DURATION_SECONDS' >&2
@@ -165,6 +182,18 @@ validate_configuration() {
         printf '%s\n' \
             'fixed SPIKE_INTEROP_HOST_* ports cannot be used with concurrent suite runners' >&2
         exit 2
+    fi
+    if ((stability_gate == 1)); then
+        if ((duration_seconds < 3600)); then
+            printf '%s\n' \
+                'SPIKE_SOAK_STABILITY_GATE requires SPIKE_SOAK_DURATION_SECONDS >= 3600' >&2
+            exit 2
+        fi
+        if ((runner_concurrency != 1)); then
+            printf '%s\n' \
+                'SPIKE_SOAK_STABILITY_GATE requires SPIKE_SOAK_RUNNER_CONCURRENCY=1' >&2
+            exit 2
+        fi
     fi
 
     for entry in "${cases[@]}"; do
@@ -431,6 +460,7 @@ run_case() (
     local samples="${case_dir}/samples.tsv"
     local applied_netem="${case_dir}/netem-interfaces.txt"
     local netem_errors="${case_dir}/netem-errors.log"
+    local resource_gate_log="${case_dir}/resource-gate.log"
     local test_pid=""
     local sampler_pid=""
     local netem_pid=""
@@ -560,6 +590,36 @@ run_case() (
     ' "${samples}")"
     read -r sample_count initial_fd final_fd peak_fd initial_rss final_rss peak_rss \
         initial_tasks final_tasks peak_tasks <<<"${sample_stats}"
+    if ((stability_gate == 1 && status == 0)); then
+        : >"${resource_gate_log}"
+        if ((sample_count < 2)); then
+            printf 'resource gate requires at least 2 process samples, got %d\n' \
+                "${sample_count}" >>"${resource_gate_log}"
+            status=125
+            result_status="infrastructure_error"
+        else
+            if ((final_fd > initial_fd + max_final_fd_growth)); then
+                printf 'final FD growth %d exceeds limit %d (%d -> %d)\n' \
+                    "$((final_fd - initial_fd))" "${max_final_fd_growth}" \
+                    "${initial_fd}" "${final_fd}" >>"${resource_gate_log}"
+            fi
+            if ((final_rss > initial_rss + max_final_rss_growth_kib)); then
+                printf 'final RSS growth %d KiB exceeds limit %d KiB (%d -> %d)\n' \
+                    "$((final_rss - initial_rss))" "${max_final_rss_growth_kib}" \
+                    "${initial_rss}" "${final_rss}" >>"${resource_gate_log}"
+            fi
+            if ((final_tasks > initial_tasks + max_final_task_growth)); then
+                printf 'final OS task growth %d exceeds limit %d (%d -> %d)\n' \
+                    "$((final_tasks - initial_tasks))" "${max_final_task_growth}" \
+                    "${initial_tasks}" "${final_tasks}" >>"${resource_gate_log}"
+            fi
+            if [[ -s "${resource_gate_log}" ]]; then
+                cat "${resource_gate_log}" >>"${case_dir}/test.log"
+                status=126
+                result_status="resource_regression"
+            fi
+        fi
+    fi
     printf '%s\n' "${result_header}" >"${case_dir}/result.tsv"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "${schema_version}" "${campaign_id}" "${round}" "${suite}" "${family}" \
@@ -645,13 +705,15 @@ mkdir -p "${campaign_dir}"
 : >"${active_run_ids}"
 
 printf '%s\n' "${campaign_header}" >"${campaign_dir}/campaign.tsv"
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${schema_version}" "${campaign_id}" "$(date -u +%FT%TZ)" "${rounds}" \
     "${duration_seconds}" "${runner_concurrency}" "${workload_concurrency}" \
     "${workload_iterations}" "${case_duration_seconds}" "${long_connection_seconds}" \
     "${restart_interval_seconds}" "${restart_every}" "${sample_interval_seconds}" \
     "${netem_delay_ms}" "${netem_loss_percent}" \
-    "${protocols}" >>"${campaign_dir}/campaign.tsv"
+    "${protocols}" "${stability_gate}" "${max_final_fd_growth}" \
+    "${max_final_rss_growth_kib}" "${max_final_task_growth}" \
+    >>"${campaign_dir}/campaign.tsv"
 print_cases >"${campaign_dir}/cases.tsv"
 
 export SPIKE_INTEROP_ALLOW_PULL="${SPIKE_INTEROP_ALLOW_PULL:-1}"
