@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
 pub(crate) const MAX_PEEK_BYTES: usize = 16 * 1024;
 pub(crate) const PEEK_TIMEOUT: Duration = Duration::from_millis(250);
@@ -114,6 +114,7 @@ where
     S: AsyncRead + Unpin,
 {
     let mut prefix = Vec::with_capacity(512);
+    let deadline = Instant::now() + PEEK_TIMEOUT;
     loop {
         match classify_prefix(&prefix) {
             Classify::Done => return hint_from_prefix(prefix),
@@ -127,7 +128,7 @@ where
         if remaining == 0 {
             return hint_from_prefix(prefix);
         }
-        let read = match timeout(PEEK_TIMEOUT, stream.read(&mut bytes[..remaining.min(1024)])).await
+        let read = match timeout_at(deadline, stream.read(&mut bytes[..remaining.min(1024)])).await
         {
             Ok(Ok(0)) | Err(_) => return hint_from_prefix(prefix),
             Ok(Ok(read)) => read,
@@ -420,5 +421,32 @@ mod tests {
             .unwrap();
         let hint = peek_inspect_hint(&mut client).await;
         assert_eq!(hint.prefix(), &[TLS_HANDSHAKE, 0x03, 0x01]);
+    }
+
+    #[tokio::test]
+    async fn partial_reads_do_not_extend_the_peek_deadline() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            for byte in [TLS_HANDSHAKE, 0x03, 0x01, 0x00, 0x0a] {
+                if server.write_all(&[byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+
+        let hint = tokio::time::timeout(
+            PEEK_TIMEOUT + Duration::from_millis(100),
+            peek_inspect_hint(&mut client),
+        )
+        .await
+        .expect("partial progress must not restart the peek timeout");
+        assert!(
+            hint.prefix().len() <= 3,
+            "peek exceeded its absolute deadline"
+        );
+
+        writer.abort();
+        let _ = writer.await;
     }
 }
