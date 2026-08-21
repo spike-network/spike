@@ -327,23 +327,8 @@ impl Drop for ExternalProcess {
     }
 }
 
-fn terminate_child(mut child: Child, process_group_id: Option<i32>) {
-    #[cfg(unix)]
-    if let Some(process_group_id) = process_group_id {
-        // The child remains owned and unreaped here, so its PID/PGID cannot be
-        // reused while the negative-PID group signal is issued.
-        unsafe {
-            libc::kill(-process_group_id, libc::SIGKILL);
-        }
-    }
-    let _ = child.start_kill();
-    for _ in 0..100 {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    let _ = child.try_wait();
+fn terminate_child(child: Child, process_group_id: Option<i32>) {
+    crate::runtime::outbound::terminate_child_in_background(child, process_group_id);
 }
 
 struct OwnedExternalStream {

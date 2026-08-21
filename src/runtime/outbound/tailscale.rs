@@ -1427,19 +1427,8 @@ impl Drop for TailscaleSession {
     }
 }
 
-fn terminate_child(mut child: Child) {
-    let _ = child.start_kill();
-    reap_child(child);
-}
-
-fn reap_child(mut child: Child) {
-    for _ in 0..100 {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    let _ = child.try_wait();
+fn terminate_child(child: Child) {
+    crate::runtime::outbound::terminate_child_in_background(child, None);
 }
 
 struct OwnedTailscaleStream {

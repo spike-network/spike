@@ -278,6 +278,60 @@ pub(crate) fn finish_pending_write(
     Ok(accepted)
 }
 
+pub(crate) fn terminate_child_in_background(
+    mut child: tokio::process::Child,
+    process_group_id: Option<i32>,
+) {
+    #[cfg(unix)]
+    if let Some(process_group_id) = process_group_id {
+        // The child remains owned until the reaper observes its exit, so the
+        // PID/PGID cannot be reused before this group signal is issued.
+        unsafe {
+            libc::kill(-process_group_id, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = process_group_id;
+    let _ = child.start_kill();
+
+    match child_reaper().try_send(child) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(child))
+        | Err(std::sync::mpsc::TrySendError::Disconnected(child)) => {
+            let _ = std::thread::Builder::new()
+                .name("spike-child-reaper-overflow".into())
+                .spawn(move || reap_child_blocking(child));
+        }
+    }
+}
+
+fn child_reaper() -> &'static std::sync::mpsc::SyncSender<tokio::process::Child> {
+    static REAPER: std::sync::OnceLock<std::sync::mpsc::SyncSender<tokio::process::Child>> =
+        std::sync::OnceLock::new();
+    REAPER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(128);
+        std::thread::Builder::new()
+            .name("spike-child-reaper".into())
+            .spawn(move || {
+                while let Ok(child) = receiver.recv() {
+                    reap_child_blocking(child);
+                }
+            })
+            .expect("spawn child reaper thread");
+        sender
+    })
+}
+
+fn reap_child_blocking(mut child: tokio::process::Child) {
+    for _ in 0..100 {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    let _ = child.try_wait();
+}
+
 #[cfg(test)]
 mod pending_write_tests {
     use super::finish_pending_write;
@@ -294,6 +348,27 @@ mod pending_write_tests {
             b"original".len()
         );
         assert!(pending.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_termination_is_handed_off_without_waiting() {
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 10"])
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let started = std::time::Instant::now();
+        super::terminate_child_in_background(child, None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("child reaper did not collect process {pid}");
     }
 }
 
