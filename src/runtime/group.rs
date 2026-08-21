@@ -1747,7 +1747,6 @@ impl PolicyEngine {
         if changed {
             self.bump_policy_generation(&group);
         }
-        self.clear_policy_scoped_sessions();
         Ok((group, member))
     }
 
@@ -1769,7 +1768,6 @@ impl PolicyEngine {
         if changed {
             self.bump_policy_generation(&group);
         }
-        self.clear_policy_scoped_sessions();
         Ok(group)
     }
 
@@ -2407,8 +2405,6 @@ impl PolicyEngine {
         state.last_eval.insert(group.name.clone(), Instant::now());
         drop(state);
 
-        let mut route_changed = false;
-
         // Children first so every group-typed member has an effective health
         // sample before its parent performs automatic selection.
         let nested = {
@@ -2417,10 +2413,8 @@ impl PolicyEngine {
         };
         for nested_group in nested {
             self.sync_group_member_health(&nested_group).await;
-            if is_auto_group_kind(nested_group.kind)
-                && self.finalize_auto_group_selection(&nested_group).await
-            {
-                route_changed = true;
+            if is_auto_group_kind(nested_group.kind) {
+                self.finalize_auto_group_selection(&nested_group).await;
             }
             if is_auto_group_kind(nested_group.kind) {
                 self.state
@@ -2431,13 +2425,8 @@ impl PolicyEngine {
             }
         }
         self.sync_group_member_health(group).await;
-        if self.finalize_auto_group_selection(group).await {
-            route_changed = true;
-        }
+        self.finalize_auto_group_selection(group).await;
 
-        if route_changed {
-            self.clear_policy_scoped_sessions();
-        }
         self.mark_group_runtime_dirty();
     }
 
@@ -8807,6 +8796,37 @@ Adaptive = smart, A, B
             Some("B")
         );
         assert_eq!(engine.policy_generation("Adaptive"), Some(generation));
+    }
+
+    #[tokio::test]
+    async fn manual_selection_invalidates_only_changed_policy_generation() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Foo = select, A, B
+Bar = select, A, B
+"#,
+        );
+        let foo = engine.policy_generation("Foo").unwrap();
+        let bar = engine.policy_generation("Bar").unwrap();
+
+        engine.select_member("Foo", "B").await.unwrap();
+        let selected = engine.policy_generation("Foo").unwrap();
+        assert!(selected > foo);
+        assert_eq!(engine.policy_generation("Bar"), Some(bar));
+
+        engine.select_member("Foo", "B").await.unwrap();
+        assert_eq!(engine.policy_generation("Foo"), Some(selected));
+
+        engine.clear_member_selection("Foo").await.unwrap();
+        let cleared = engine.policy_generation("Foo").unwrap();
+        assert!(cleared > selected);
+        engine.clear_member_selection("Foo").await.unwrap();
+        assert_eq!(engine.policy_generation("Foo"), Some(cleared));
+        assert_eq!(engine.policy_generation("Bar"), Some(bar));
     }
 
     #[test]
