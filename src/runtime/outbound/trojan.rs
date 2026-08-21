@@ -393,9 +393,15 @@ pub async fn write_udp_packet(
     port: u16,
     payload: &[u8],
 ) -> Result<()> {
+    let payload_len = u16::try_from(payload.len()).map_err(|_| {
+        anyhow::anyhow!(
+            "trojan-udp payload exceeds the {}-byte wire limit",
+            u16::MAX
+        )
+    })?;
     let mut pkt = Vec::with_capacity(64 + payload.len());
     append_socks_addr(&mut pkt, host, port)?;
-    pkt.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&payload_len.to_be_bytes());
     pkt.extend_from_slice(b"\r\n");
     pkt.extend_from_slice(payload);
     stream.write_all(&pkt).await?;
@@ -922,6 +928,57 @@ mod tests {
         assert_eq!(host, "a");
         assert_eq!(port, 53);
         assert_eq!(decoded, payload);
+    }
+
+    #[tokio::test]
+    async fn udp_frame_rejects_payload_larger_than_the_wire_length() {
+        let mut sink = tokio::io::sink();
+        let payload = vec![0x5a; usize::from(u16::MAX) + 1];
+
+        let error = write_udp_packet(&mut sink, "origin.test", 53, &payload)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("payload exceeds"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn udp_frames_survive_fragmented_io_for_each_address_type() {
+        for host in ["192.0.2.1", "origin.test", "2001:db8::1"] {
+            let (mut writer, mut reader) = tokio::io::duplex(1);
+            let host = host.to_string();
+            let expected_host = host.clone();
+            let payload = b"fragmented trojan udp frame".to_vec();
+            let expected_payload = payload.clone();
+            let write =
+                tokio::spawn(
+                    async move { write_udp_packet(&mut writer, &host, 5353, &payload).await },
+                );
+
+            let (decoded_host, decoded_port, decoded_payload) =
+                read_udp_packet(&mut reader).await.unwrap();
+            write.await.unwrap().unwrap();
+
+            assert_eq!(decoded_host, expected_host);
+            assert_eq!(decoded_port, 5353);
+            assert_eq!(decoded_payload, expected_payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_frame_rejects_malformed_and_truncated_inputs() {
+        let mut unknown_address = &[0x7f][..];
+        let error = read_udp_packet(&mut unknown_address).await.unwrap_err();
+        assert!(error.to_string().contains("bad atyp"), "{error:#}");
+
+        let mut bad_crlf = &[0x03, 0x01, b'a', 0x00, 0x35, 0x00, 0x01, b'\n', b'\r', 0x5a][..];
+        let error = read_udp_packet(&mut bad_crlf).await.unwrap_err();
+        assert!(error.to_string().contains("bad crlf"), "{error:#}");
+
+        let mut truncated_payload =
+            &[0x03, 0x01, b'a', 0x00, 0x35, 0x00, 0x02, b'\r', b'\n', 0x5a][..];
+        let error = read_udp_packet(&mut truncated_payload).await.unwrap_err();
+        assert!(error.to_string().contains("payload"), "{error:#}");
     }
 
     #[test]
