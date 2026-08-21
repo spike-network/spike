@@ -476,6 +476,77 @@ struct SmartSiteRecord {
     recorded_at: Instant,
 }
 
+const MAX_STICKY_AFFINITIES: usize = 10_000;
+
+#[derive(Debug)]
+struct StickyAffinity {
+    member: String,
+    last_access: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct StickyEvictionIndex {
+    oldest: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String)>>,
+}
+
+impl StickyEvictionIndex {
+    fn record(
+        &mut self,
+        sticky: &HashMap<String, StickyAffinity>,
+        key: &str,
+        access: u64,
+        max_entries: usize,
+    ) {
+        self.oldest
+            .push(std::cmp::Reverse((access, key.to_string())));
+        if self.oldest.len() > max_entries.saturating_mul(4).max(1) {
+            self.oldest = sticky
+                .iter()
+                .map(|(key, affinity)| {
+                    std::cmp::Reverse((affinity.last_access.load(Ordering::Relaxed), key.clone()))
+                })
+                .collect();
+        }
+    }
+
+    fn evict_oldest(&mut self, sticky: &mut HashMap<String, StickyAffinity>) {
+        while let Some(std::cmp::Reverse((access, key))) = self.oldest.pop() {
+            let current = sticky
+                .get(&key)
+                .map(|affinity| affinity.last_access.load(Ordering::Relaxed));
+            if current == Some(access) {
+                sticky.remove(&key);
+                return;
+            }
+        }
+    }
+}
+
+fn insert_sticky_affinity(
+    sticky: &mut HashMap<String, StickyAffinity>,
+    eviction: &mut StickyEvictionIndex,
+    key: String,
+    member: String,
+    access: u64,
+    max_entries: usize,
+) {
+    if max_entries == 0 {
+        return;
+    }
+    if !sticky.contains_key(&key) && sticky.len() >= max_entries {
+        eviction.evict_oldest(sticky);
+    }
+    let indexed_key = key.clone();
+    sticky.insert(
+        key,
+        StickyAffinity {
+            member,
+            last_access: AtomicU64::new(access),
+        },
+    );
+    eviction.record(sticky, &indexed_key, access, max_entries);
+}
+
 #[derive(Debug, Default)]
 struct GroupRuntimeState {
     /// select: currently chosen member
@@ -487,7 +558,7 @@ struct GroupRuntimeState {
     /// url-test: current winner
     url_test_winner: HashMap<String, String>,
     /// load-balance sticky host -> member
-    sticky: HashMap<String, String>,
+    sticky: HashMap<String, StickyAffinity>,
     /// Smart-group per-(group, protocol, hostname) affinity and feedback.
     smart_sites: HashMap<String, SmartSiteRecord>,
     /// Smart destination keys ordered by feedback time for bounded eviction.
@@ -842,6 +913,8 @@ pub struct PolicyEngine {
     group_dependents: HashMap<String, Vec<String>>,
     underlying_dependents: HashMap<String, Vec<String>>,
     group_runtime_revision: AtomicU64,
+    sticky_clock: AtomicU64,
+    sticky_eviction: StdMutex<StickyEvictionIndex>,
     dial_opts: outbound::DialOptions,
     udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour,
     directories: crate::runtime::RuntimeDirectories,
@@ -914,6 +987,8 @@ impl PolicyEngine {
             group_dependents,
             underlying_dependents,
             group_runtime_revision: AtomicU64::new(0),
+            sticky_clock: AtomicU64::new(1),
+            sticky_eviction: StdMutex::new(StickyEvictionIndex::default()),
             dial_opts,
             udp_policy_not_supported_behaviour,
             directories,
@@ -1650,6 +1725,11 @@ impl PolicyEngine {
                 .is_none_or(|(group, _)| !automatic_keys.contains(&policy_identity_key(group)))
         });
         state.sticky.clear();
+        self.sticky_eviction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .oldest
+            .clear();
         drop(state);
 
         for group in automatic_groups {
@@ -2108,12 +2188,12 @@ impl PolicyEngine {
                 if group.persistent {
                     let sticky_key =
                         format!("{}\\0{}", group.name, target_host.to_ascii_lowercase());
-                    if let Some(member) = state.sticky.get(&sticky_key)
+                    if let Some(affinity) = state.sticky.get(&sticky_key)
                         && pool
                             .iter()
-                            .any(|candidate| candidate.eq_ignore_ascii_case(member))
+                            .any(|candidate| candidate.eq_ignore_ascii_case(&affinity.member))
                     {
-                        return Ok((member.clone(), "existing_host_affinity"));
+                        return Ok((affinity.member.clone(), "existing_host_affinity"));
                     }
                     let index = fnv_hash(target_host) as usize % pool.len();
                     return Ok((pool[index].clone(), "host_hash_preview"));
@@ -4862,20 +4942,37 @@ impl PolicyEngine {
         if group.persistent {
             let sticky_key = format!("{}\\0{}", group.name, host.to_ascii_lowercase());
             let st = self.state.read().await;
-            if let Some(m) = st.sticky.get(&sticky_key)
-                && pool.iter().any(|p| p.eq_ignore_ascii_case(m))
+            if let Some(affinity) = st.sticky.get(&sticky_key)
+                && pool
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(&affinity.member))
             {
-                return Ok(m.clone());
+                let access = self.sticky_clock.fetch_add(1, Ordering::Relaxed);
+                affinity.last_access.store(access, Ordering::Relaxed);
+                self.sticky_eviction
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .record(&st.sticky, &sticky_key, access, MAX_STICKY_AFFINITIES);
+                return Ok(affinity.member.clone());
             }
             drop(st);
             // hash host into pool
             let idx = fnv_hash(host) as usize % pool.len();
             let chosen = pool[idx].clone();
             let mut st = self.state.write().await;
-            if st.sticky.len() > 10_000 {
-                st.sticky.clear();
-            }
-            st.sticky.insert(sticky_key, chosen.clone());
+            let access = self.sticky_clock.fetch_add(1, Ordering::Relaxed);
+            let mut eviction = self
+                .sticky_eviction
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            insert_sticky_affinity(
+                &mut st.sticky,
+                &mut eviction,
+                sticky_key,
+                chosen.clone(),
+                access,
+                MAX_STICKY_AFFINITIES,
+            );
             return Ok(chosen);
         }
         Ok(
@@ -8807,6 +8904,31 @@ Balance = load-balance, A, B
         assert_eq!(health.smart_score(1.0), Some(600.0));
         assert_eq!(health.smart_score(0.5), Some(300.0));
         assert_eq!(MemberHealth::default().smart_score(1.0), None);
+    }
+
+    #[test]
+    fn sticky_affinity_evicts_only_the_least_recent_entry() {
+        let mut sticky = HashMap::new();
+        let mut eviction = StickyEvictionIndex::default();
+        insert_sticky_affinity(&mut sticky, &mut eviction, "first".into(), "A".into(), 1, 2);
+        insert_sticky_affinity(
+            &mut sticky,
+            &mut eviction,
+            "second".into(),
+            "B".into(),
+            2,
+            2,
+        );
+        sticky["first"].last_access.store(3, Ordering::Relaxed);
+        eviction.record(&sticky, "first", 3, 2);
+
+        insert_sticky_affinity(&mut sticky, &mut eviction, "third".into(), "C".into(), 4, 2);
+
+        assert_eq!(sticky.len(), 2);
+        assert_eq!(sticky["first"].member, "A");
+        assert!(!sticky.contains_key("second"));
+        assert_eq!(sticky["third"].member, "C");
+        assert!(eviction.oldest.len() <= 8);
     }
 
     #[test]
