@@ -1211,6 +1211,8 @@ pub(crate) struct DnsMetricsSnapshot {
     pub fake_ip_entries: usize,
 }
 
+const MAX_DISTINCT_UPSTREAM_FLIGHTS: usize = 256;
+
 struct RealResolution {
     ips: Vec<IpAddr>,
     source: &'static str,
@@ -1327,6 +1329,9 @@ pub struct DnsResolver {
     fake_store: Option<Arc<FakeIpStore>>,
     /// In-flight upstream resolutions keyed by name, for singleflight.
     inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightEntry>>>,
+    /// Bounds distinct upstream leaders before they enter the inflight map or
+    /// open transport resources. Same-name followers do not consume permits.
+    inflight_permits: Arc<tokio::sync::Semaphore>,
     /// Monotonic ids handed to singleflight flights for entry comparison.
     flight_ids: AtomicU64,
     http: arc_swap::ArcSwap<reqwest::Client>,
@@ -1341,6 +1346,41 @@ pub struct DnsResolver {
     /// candidate.
     bootstrap_addresses: std::sync::Mutex<HashMap<(String, u16), ResolvedAddresses>>,
     outbound: Option<EncryptedDnsOutbound>,
+}
+
+#[cfg(test)]
+mod inflight_limit_tests {
+    use super::{DnsConfig, DnsResolver, MAX_DISTINCT_UPSTREAM_FLIGHTS};
+    use std::{sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn capacity_waiters_do_not_enter_the_inflight_map() {
+        let resolver = DnsResolver::new(DnsConfig::default());
+        let permits = Arc::clone(&resolver.inflight_permits)
+            .acquire_many_owned(MAX_DISTINCT_UPSTREAM_FLIGHTS as u32)
+            .await
+            .expect("semaphore remains open");
+        let task = tokio::spawn({
+            let resolver = Arc::clone(&resolver);
+            async move {
+                resolver
+                    .resolve_upstream_singleflight("bounded.example")
+                    .await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!task.is_finished());
+        assert!(resolver.inflight.lock().await.is_empty());
+
+        task.abort();
+        let _ = task.await;
+        drop(permits);
+        assert_eq!(
+            resolver.inflight_permits.available_permits(),
+            MAX_DISTINCT_UPSTREAM_FLIGHTS
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -1453,6 +1493,7 @@ impl DnsResolver {
             fake: RwLock::new(FakeIpPool::new()),
             fake_store,
             inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            inflight_permits: Arc::new(tokio::sync::Semaphore::new(MAX_DISTINCT_UPSTREAM_FLIGHTS)),
             flight_ids: AtomicU64::new(0),
             http: arc_swap::ArcSwap::from_pointee(http),
             tcp_pool: PlainTcpPool::default(),
@@ -2437,10 +2478,23 @@ impl DnsResolver {
             Lead(
                 tokio::sync::watch::Sender<Option<Arc<UpstreamOutcome>>>,
                 u64,
+                tokio::sync::OwnedSemaphorePermit,
             ),
             Join(InflightSlot),
         }
-        let role = {
+        let existing = self
+            .inflight
+            .lock()
+            .await
+            .get(host)
+            .map(|entry| entry.slot.clone());
+        let role = if let Some(slot) = existing {
+            Role::Join(slot)
+        } else {
+            let permit = Arc::clone(&self.inflight_permits)
+                .acquire_owned()
+                .await
+                .expect("DNS inflight semaphore remains open");
             let mut inflight = self.inflight.lock().await;
             if let Some(entry) = inflight.get(host) {
                 Role::Join(entry.slot.clone())
@@ -2448,11 +2502,11 @@ impl DnsResolver {
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 let id = self.flight_ids.fetch_add(1, Ordering::Relaxed) + 1;
                 inflight.insert(host.to_string(), InflightEntry { slot: receiver, id });
-                Role::Lead(sender, id)
+                Role::Lead(sender, id, permit)
             }
         };
         match role {
-            Role::Lead(sender, id) => {
+            Role::Lead(sender, id, _permit) => {
                 // Cancellation path only: if the leading future is dropped
                 // mid-chain the guard removes the stale entry (id-checked so
                 // it never evicts a successor flight). On completion the
