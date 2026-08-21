@@ -3033,6 +3033,28 @@ impl DnsResolver {
             self.route_encrypted_endpoint_unresolved(host, port, "DOH", Some(url.as_str()))?;
         let generation = self.policy_generation_of(&lookup.policy);
         let key = format!("doh:{url}");
+        if let Some(sender) = self
+            .outbound_dns_pool
+            .share_doh(&key, &lookup.policy, generation)
+        {
+            let attempt = async {
+                let request = build_doh_request(url, DohHttpProtocol::Http2, query)?;
+                send_doh_request(sender, request).await
+            };
+            match tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, attempt).await {
+                Ok(Ok((_sender, response))) => return parse_doh_body(response).await,
+                Ok(Err(error)) => {
+                    self.outbound_dns_pool
+                        .discard_doh(&key, &lookup.policy, generation);
+                    debug!(%error, "shared DoH HTTP/2 request failed; redialing");
+                }
+                Err(_) => {
+                    self.outbound_dns_pool
+                        .discard_doh(&key, &lookup.policy, generation);
+                    debug!("shared DoH HTTP/2 request stalled; redialing");
+                }
+            }
+        }
         if let Some(OutboundDnsConn::Doh(sender)) =
             self.outbound_dns_pool
                 .take(&key, &lookup.policy, generation)
@@ -3907,6 +3929,13 @@ impl DohSender {
             Self::Http2(_) => DohHttpProtocol::Http2,
         }
     }
+
+    fn shared_clone(&self) -> Option<Self> {
+        match self {
+            Self::Http1(_) => None,
+            Self::Http2(sender) => Some(Self::Http2(sender.clone())),
+        }
+    }
 }
 
 async fn wrap_doh_tls(
@@ -4428,6 +4457,54 @@ impl OutboundDnsConnPool {
         None
     }
 
+    fn share_doh(&self, key: &str, policy: &str, generation: u64) -> Option<DohSender> {
+        let mut pool = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (shared, empty) = {
+            let list = pool.get_mut(key)?;
+            list.retain(|entry| {
+                entry.last_used.elapsed() < DNS_STREAM_IDLE_MAX
+                    && entry.policy == policy
+                    && entry.generation == generation
+            });
+            let shared = list.iter_mut().rev().find_map(|entry| match &entry.conn {
+                OutboundDnsConn::Doh(sender) if !sender.is_closed() => {
+                    let shared = sender.shared_clone()?;
+                    entry.last_used = Instant::now();
+                    Some(shared)
+                }
+                _ => None,
+            });
+            (shared, list.is_empty())
+        };
+        if empty {
+            pool.remove(key);
+        }
+        shared
+    }
+
+    fn discard_doh(&self, key: &str, policy: &str, generation: u64) {
+        let mut pool = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let empty = if let Some(list) = pool.get_mut(key) {
+            list.retain(|entry| {
+                !matches!(entry.conn, OutboundDnsConn::Doh(_))
+                    || entry.policy != policy
+                    || entry.generation != generation
+            });
+            list.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            pool.remove(key);
+        }
+    }
+
     fn put(&self, key: String, conn: OutboundDnsConn, policy: String, generation: u64) {
         let mut pool = self
             .connections
@@ -4446,6 +4523,58 @@ impl OutboundDnsConnPool {
                 generation,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod outbound_doh_pool_tests {
+    use super::{DohSender, OutboundDnsConn, OutboundDnsConnPool};
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::{Response, service::service_fn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::convert::Infallible;
+
+    #[tokio::test]
+    async fn h2_sender_stays_in_pool_while_queries_share_clones() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let service = service_fn(|_| async {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_io), service)
+                .await;
+        });
+        let (sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client_io))
+                .await
+                .expect("HTTP/2 handshake succeeds");
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let pool = OutboundDnsConnPool::default();
+        pool.put(
+            "doh:test".to_string(),
+            OutboundDnsConn::Doh(DohSender::Http2(sender)),
+            "Proxy".to_string(),
+            7,
+        );
+
+        assert!(pool.share_doh("doh:test", "Proxy", 7).is_some());
+        assert!(pool.share_doh("doh:test", "Proxy", 7).is_some());
+        assert_eq!(
+            pool.connections
+                .lock()
+                .expect("pool lock")
+                .get("doh:test")
+                .map(Vec::len),
+            Some(1)
+        );
+
+        drop(pool);
+        driver.abort();
+        server.abort();
     }
 }
 
