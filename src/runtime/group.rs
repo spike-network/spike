@@ -851,6 +851,20 @@ pub struct PolicyEngine {
     runtime_geoip: StdMutex<Option<std::sync::Weak<crate::runtime::geoip::GeoDb>>>,
 }
 
+async fn with_dial_deadline<T>(
+    timeout: Duration,
+    policy: &str,
+    target_host: &str,
+    target_port: u16,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(timeout, future).await.map_err(|_| {
+        anyhow::anyhow!(
+            "dial `{policy}` to {target_host}:{target_port} timed out after {timeout:?}"
+        )
+    })?
+}
+
 impl PolicyEngine {
     pub fn new(table: PolicyTable) -> Arc<Self> {
         Self::with_dial_opts(table, outbound::DialOptions::default())
@@ -2581,8 +2595,12 @@ impl PolicyEngine {
         probe_resolver: Option<Arc<DnsResolver>>,
     ) -> Result<AnyStream> {
         let started = Instant::now();
-        let result = self
-            .dial_leaf_impl(
+        let result = with_dial_deadline(
+            self.dial_opts.timeout,
+            "<script-descriptor>",
+            target_host,
+            target_port,
+            self.dial_leaf_impl(
                 "<script-descriptor>",
                 leaf,
                 target_host,
@@ -2594,8 +2612,9 @@ impl PolicyEngine {
                     proxy_target: None,
                     group_underlying: None,
                 },
-            )
-            .await;
+            ),
+        )
+        .await;
         self.metrics.observe_outbound_connect(started.elapsed());
         result
     }
@@ -2610,8 +2629,12 @@ impl PolicyEngine {
         proxy_target: Option<IpAddr>,
     ) -> Result<AnyStream> {
         let started = Instant::now();
-        let result = self
-            .dial_inner(
+        let result = with_dial_deadline(
+            self.dial_opts.timeout,
+            policy,
+            target_host,
+            target_port,
+            self.dial_inner(
                 policy,
                 target_host,
                 target_port,
@@ -2622,8 +2645,9 @@ impl PolicyEngine {
                     proxy_target,
                     group_underlying: None,
                 },
-            )
-            .await;
+            ),
+        )
+        .await;
         self.metrics.observe_outbound_connect(started.elapsed());
         result
     }
@@ -2659,8 +2683,12 @@ impl PolicyEngine {
         proxy_target: Option<IpAddr>,
     ) -> Result<HttpDial> {
         let started = Instant::now();
-        let result = self
-            .dial_http_inner(
+        let result = with_dial_deadline(
+            self.dial_opts.timeout,
+            policy,
+            target_host,
+            target_port,
+            self.dial_http_inner(
                 policy,
                 target_host,
                 target_port,
@@ -2671,8 +2699,9 @@ impl PolicyEngine {
                     proxy_target,
                     group_underlying: None,
                 },
-            )
-            .await;
+            ),
+        )
+        .await;
         self.metrics.observe_outbound_connect(started.elapsed());
         result
     }
@@ -7407,6 +7436,22 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dial_deadline_caps_the_complete_operation() {
+        let error = with_dial_deadline(
+            Duration::from_millis(10),
+            "Proxy",
+            "example.test",
+            443,
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("dial `Proxy` to example.test:443 timed out"));
     }
 
     #[tokio::test]
