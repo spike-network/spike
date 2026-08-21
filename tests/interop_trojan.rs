@@ -5,7 +5,7 @@ mod interop;
 
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -101,7 +101,7 @@ impl SpikeProcess {
             underlying_port,
         );
         let tcp_idle_timeout = interop::tcp_idle_timeout_seconds();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",
@@ -162,7 +162,7 @@ impl Drop for SpikeProcess {
 #[ignore = "requires Docker; run only in the dedicated Trojan interop job"]
 async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
     let network = DockerNetwork::start("trojan", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let fixture = |name: &str| root.join("testdata/interop").join(name);
 
     let origin = DockerService::start(
@@ -307,7 +307,7 @@ async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
 #[ignore = "requires Docker; run only through the opt-in endurance runner"]
 async fn trojan_tcp_udp_endurance() {
     let network = DockerNetwork::start("trojan-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let fixture = |name: &str| root.join("testdata/interop").join(name);
     let origin = DockerService::start(
         DockerServiceSpec::new(

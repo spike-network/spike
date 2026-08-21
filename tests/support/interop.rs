@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -200,7 +200,7 @@ fn host_bind_port(variable: &str) -> u16 {
 }
 
 fn load_image_manifest() -> Result<ImageManifest> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/interop/images.json");
+    let path = manifest_dir().join("testdata/interop/images.json");
     let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     let manifest: ImageManifest =
         serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
@@ -210,6 +210,18 @@ fn load_image_manifest() -> Result<ImageManifest> {
         manifest.schema_version
     );
     Ok(manifest)
+}
+
+pub fn manifest_dir() -> PathBuf {
+    std::env::var_os("SPIKE_INTEROP_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}
+
+pub fn spike_binary() -> PathBuf {
+    std::env::var_os("SPIKE_INTEROP_SPIKE_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_spike")))
 }
 
 fn validate_digest_reference(reference: &str) -> Result<()> {
@@ -1006,7 +1018,7 @@ fn interop_run_id() -> String {
 fn interop_log_dir() -> PathBuf {
     std::env::var_os("SPIKE_INTEROP_LOG_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/interop-logs"))
+        .unwrap_or_else(|| manifest_dir().join("target/interop-logs"))
 }
 
 fn sanitize_name(value: &str) -> String {

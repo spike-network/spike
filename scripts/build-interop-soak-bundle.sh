@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly target="${SPIKE_SOAK_BUILD_TARGET:-x86_64-unknown-linux-gnu}"
+readonly output="${1:-target/interop-soak-bundle/${target}}"
+readonly features="${SPIKE_SOAK_BUILD_FEATURES:-interop-trojan,interop-anytls}"
+readonly tests_csv="${SPIKE_SOAK_BUILD_TESTS:-interop_trojan,interop_anytls}"
+readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
+readonly builder_image="${SPIKE_SOAK_BUILDER_IMAGE:-spike-soak-builder:rust-1.97.1-node-26}"
+readonly build_root="target/interop-soak-build/${target}"
+
+for command_name in docker jq install cp git; do
+    if ! command -v "${command_name}" >/dev/null 2>&1; then
+        printf 'required command is unavailable: %s\n' "${command_name}" >&2
+        exit 2
+    fi
+done
+
+IFS=',' read -r -a test_targets <<<"${tests_csv}"
+if ((${#test_targets[@]} == 0)); then
+    printf '%s\n' 'SPIKE_SOAK_BUILD_TESTS selected no test targets' >&2
+    exit 2
+fi
+
+artifact_log="$(mktemp -t spike-soak-artifacts.XXXXXX)"
+trap 'rm -f "${artifact_log}"' EXIT
+if ! docker image inspect "${builder_image}" >/dev/null 2>&1; then
+    docker build --platform linux/amd64 --tag "${builder_image}" - <<'EOF'
+FROM node:26-bookworm
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain 1.97.1
+ENV PATH="/root/.cargo/bin:${PATH}"
+EOF
+fi
+
+mkdir -p "${build_root}"
+readonly source_root="$(pwd -P)"
+readonly build_root_absolute="${source_root}/${build_root}"
+build_args=(
+    build
+    --release
+    --manifest-path "${manifest}"
+    --features "${features}"
+    --bin spike
+    --message-format json-render-diagnostics
+)
+for test_target in "${test_targets[@]}"; do
+    [[ -n "${test_target}" ]] || continue
+    build_args+=(--test "${test_target}")
+done
+docker run --rm --platform linux/amd64 \
+    --volume "${source_root}:/source:ro" \
+    --volume "${build_root_absolute}:/build" \
+    --env CARGO_HOME=/build/cargo-home \
+    --env CARGO_TARGET_DIR=/build/target \
+    --env npm_config_cache=/build/npm-cache \
+    "${builder_image}" \
+    bash -lc '
+        rm -rf /workspace
+        mkdir -p /workspace
+        tar -C /source \
+            --exclude=.git \
+            --exclude=target \
+            --exclude=ui/dist \
+            --exclude=ui/node_modules \
+            -cf - . | tar -C /workspace -xf -
+        cd /workspace
+        exec cargo "$@"
+    ' bash "${build_args[@]}" >"${artifact_log}"
+
+if [[ -e "${output}" && ! -f "${output}/.spike-soak-bundle" ]]; then
+    printf 'refusing to replace directory not owned by the bundle builder: %s\n' \
+        "${output}" >&2
+    exit 2
+fi
+rm -rf "${output}"
+mkdir -p "${output}/testdata"
+for artifact in spike "${test_targets[@]}"; do
+    executable="$(
+        jq -r --arg name "${artifact}" \
+            'select(.reason == "compiler-artifact" and .target.name == $name and .executable != null) | .executable' \
+            "${artifact_log}" | tail -n 1
+    )"
+    executable="${executable/#\/build\//${build_root_absolute}/}"
+    if [[ -z "${executable}" || ! -x "${executable}" ]]; then
+        printf 'Cargo did not produce executable artifact %s\n' "${artifact}" >&2
+        exit 1
+    fi
+    install -m 0755 "${executable}" "${output}/${artifact}"
+done
+install -m 0755 scripts/interop-soak.sh "${output}/interop-soak.sh"
+cp -R testdata/interop "${output}/testdata/interop"
+touch "${output}/.spike-soak-bundle"
+printf 'commit\ttarget\tfeatures\ttests\n%s\t%s\t%s\t%s\n' \
+    "$(git rev-parse HEAD)" "${target}" "${features}" "${tests_csv}" \
+    >"${output}/bundle.tsv"
+printf 'Linux soak bundle: %s\n' "${output}"

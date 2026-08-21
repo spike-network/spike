@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly schema_version="4"
+readonly schema_version="5"
 readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
 readonly rounds="${SPIKE_SOAK_ROUNDS:-1}"
 readonly duration_seconds="${SPIKE_SOAK_DURATION_SECONDS:-0}"
@@ -34,12 +34,18 @@ readonly max_final_rss_growth_kib="${SPIKE_SOAK_MAX_FINAL_RSS_GROWTH_KIB:-65536}
 readonly max_final_task_growth="${SPIKE_SOAK_MAX_FINAL_TASK_GROWTH:-8}"
 readonly log_root="${SPIKE_SOAK_LOG_DIR:-target/interop-soak}"
 readonly toolchain="${SPIKE_SOAK_TOOLCHAIN:-}"
+readonly prebuilt_dir="${SPIKE_SOAK_PREBUILT_DIR:-}"
+if [[ -n "${prebuilt_dir}" ]]; then
+    readonly execution_mode="prebuilt"
+else
+    readonly execution_mode="cargo"
+fi
 readonly command="${1:-run}"
 protocols="${SPIKE_SOAK_PROTOCOLS:-all}"
 protocols="${protocols//[[:space:]]/}"
 readonly protocols
 
-readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tworkload_iterations\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\trestart_every\tsample_interval_seconds\tsettle_seconds\twarmup_seconds\tcargo_profile\tnetem_delay_ms\tnetem_loss_percent\tprotocols\tstability_gate\tmax_final_fd_growth\tmax_final_rss_growth_kib\tmax_final_task_growth'
+readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tworkload_iterations\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\trestart_every\tsample_interval_seconds\tsettle_seconds\twarmup_seconds\tcargo_profile\texecution_mode\tnetem_delay_ms\tnetem_loss_percent\tprotocols\tstability_gate\tmax_final_fd_growth\tmax_final_rss_growth_kib\tmax_final_task_growth'
 readonly result_header=$'schema_version\tcampaign_id\tround\tsuite\tfamily\tworkloads\tstatus\texit_code\tstarted_at_utc\tfinished_at_utc\tduration_seconds\tsample_count\tbaseline_sample_count\tfinal_sample_count\tprocess_count\tinitial_fd_count\tfinal_fd_count\tpeak_fd_count\tinitial_rss_kib\tfinal_rss_kib\tpeak_rss_kib\tinitial_os_task_count\tfinal_os_task_count\tpeak_os_task_count\tlog_path'
 readonly sample_header=$'schema_version\tcampaign_id\tround\tsuite\tobserved_at_utc\tpid\tfd_count\trss_kib\tos_task_count\tphase'
 readonly case_header=$'suite\tfamily\tfeature\ttest_target\texact_test\tworkloads'
@@ -155,7 +161,10 @@ validate_configuration() {
     local entry
     local suite
     local family
-    local _
+    local test_target
+    local _feature
+    local _test_name
+    local _workloads
 
     require_positive_integer SPIKE_SOAK_ROUNDS "${rounds}"
     require_non_negative_integer SPIKE_SOAK_DURATION_SECONDS "${duration_seconds}"
@@ -179,6 +188,22 @@ validate_configuration() {
     require_non_negative_integer SPIKE_SOAK_MAX_FINAL_FD_GROWTH "${max_final_fd_growth}"
     require_non_negative_integer SPIKE_SOAK_MAX_FINAL_RSS_GROWTH_KIB "${max_final_rss_growth_kib}"
     require_non_negative_integer SPIKE_SOAK_MAX_FINAL_TASK_GROWTH "${max_final_task_growth}"
+    if [[ -n "${prebuilt_dir}" ]]; then
+        if [[ "${prebuilt_dir}" != /* ]]; then
+            printf '%s\n' 'SPIKE_SOAK_PREBUILT_DIR must be an absolute path' >&2
+            exit 2
+        fi
+        if [[ ! -x "${prebuilt_dir}/spike" ]]; then
+            printf 'prebuilt Spike binary is missing or not executable: %s/spike\n' \
+                "${prebuilt_dir}" >&2
+            exit 2
+        fi
+        if [[ ! -f "${prebuilt_dir}/testdata/interop/images.json" ]]; then
+            printf 'prebuilt interop fixture inventory is missing: %s/testdata/interop/images.json\n' \
+                "${prebuilt_dir}" >&2
+            exit 2
+        fi
+    fi
     if ((case_timeout_seconds <= case_duration_seconds)); then
         printf '%s\n' \
             'SPIKE_SOAK_CASE_TIMEOUT_SECONDS must exceed SPIKE_SOAK_CASE_DURATION_SECONDS' >&2
@@ -218,9 +243,14 @@ validate_configuration() {
     fi
 
     for entry in "${cases[@]}"; do
-        IFS='|' read -r suite family _ <<<"${entry}"
+        IFS='|' read -r suite family _feature test_target _test_name _workloads <<<"${entry}"
         if selected "${suite}" "${family}"; then
             selected_count=$((selected_count + 1))
+            if [[ -n "${prebuilt_dir}" && ! -x "${prebuilt_dir}/${test_target}" ]]; then
+                printf 'prebuilt test binary is missing or not executable: %s/%s\n' \
+                    "${prebuilt_dir}" "${test_target}" >&2
+                exit 2
+            fi
         fi
     done
     if ((selected_count == 0)); then
@@ -231,14 +261,19 @@ validate_configuration() {
 
 require_commands() {
     local command_name
-    for command_name in cargo docker timeout ps awk date find wc tr sleep tail; do
+    for command_name in docker timeout ps awk date find wc tr sleep tail; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
             printf 'required command is unavailable: %s\n' "${command_name}" >&2
             exit 2
         fi
     done
 
-    if [[ ! -f "${manifest}" ]]; then
+    if [[ -z "${prebuilt_dir}" ]] && ! command -v cargo >/dev/null 2>&1; then
+        printf '%s\n' 'required command is unavailable: cargo' >&2
+        exit 2
+    fi
+
+    if [[ -z "${prebuilt_dir}" && ! -f "${manifest}" ]]; then
         printf 'manifest does not exist: %s\n' "${manifest}" >&2
         exit 2
     fi
@@ -573,6 +608,7 @@ run_case() (
     local initial_tasks
     local final_tasks
     local peak_tasks
+    local test_command=()
 
     mkdir -p "${case_dir}/services"
     rm -f "${stop_file}" "${baseline_marker}" "${final_marker}"
@@ -612,20 +648,41 @@ run_case() (
     export SPIKE_INTEROP_SOAK_WARMUP_SECONDS="${warmup_seconds}"
     export SPIKE_INTEROP_SOAK_BASELINE_MARKER="${baseline_marker}"
     export SPIKE_INTEROP_SOAK_FINAL_MARKER="${final_marker}"
+    if [[ -n "${prebuilt_dir}" ]]; then
+        export SPIKE_INTEROP_SPIKE_BINARY="${prebuilt_dir}/spike"
+        export SPIKE_INTEROP_MANIFEST_DIR="${prebuilt_dir}"
+    fi
 
     printf '\n[%s] round=%d suite=%s workloads=%s\n' \
         "$(date -u +%FT%TZ)" "${round}" "${suite}" "${workloads}"
     case_started_at="$(date -u +%FT%TZ)"
     case_started_epoch="$(date +%s)"
 
+    if [[ -n "${prebuilt_dir}" ]]; then
+        test_command=(
+            "${prebuilt_dir}/${test_target}"
+            "${test_name}"
+            --ignored
+            --exact
+            --nocapture
+        )
+    else
+        test_command=(
+            "${cargo_command[@]}"
+            test
+            "${cargo_profile_args[@]}"
+            --manifest-path "${manifest}"
+            --features "${feature}"
+            --test "${test_target}"
+            "${test_name}"
+            --
+            --ignored
+            --exact
+            --nocapture
+        )
+    fi
     timeout --signal=TERM --kill-after=30s "${case_timeout_seconds}s" \
-        "${cargo_command[@]}" test \
-        "${cargo_profile_args[@]}" \
-        --manifest-path "${manifest}" \
-        --features "${feature}" \
-        --test "${test_target}" \
-        "${test_name}" \
-        -- --ignored --exact --nocapture >"${case_dir}/test.log" 2>&1 &
+        "${test_command[@]}" >"${case_dir}/test.log" 2>&1 &
     test_pid=$!
     sample_processes "${test_pid}" "${samples}" "${stop_file}" "${round}" "${suite}" \
         "${baseline_marker}" "${final_marker}" &
@@ -841,13 +898,13 @@ mkdir -p "${campaign_dir}"
 : >"${active_run_ids}"
 
 printf '%s\n' "${campaign_header}" >"${campaign_dir}/campaign.tsv"
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${schema_version}" "${campaign_id}" "$(date -u +%FT%TZ)" "${rounds}" \
     "${duration_seconds}" "${runner_concurrency}" "${workload_concurrency}" \
     "${workload_iterations}" "${effective_case_duration_seconds}" "${long_connection_seconds}" \
     "${restart_interval_seconds}" "${restart_every}" "${sample_interval_seconds}" \
-    "${settle_seconds}" "${warmup_seconds}" "${cargo_profile}" "${netem_delay_ms}" \
-    "${netem_loss_percent}" \
+    "${settle_seconds}" "${warmup_seconds}" "${cargo_profile}" "${execution_mode}" \
+    "${netem_delay_ms}" "${netem_loss_percent}" \
     "${protocols}" "${stability_gate}" "${max_final_fd_growth}" \
     "${max_final_rss_growth_kib}" "${max_final_task_growth}" \
     >>"${campaign_dir}/campaign.tsv"

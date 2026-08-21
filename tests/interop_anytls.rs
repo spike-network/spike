@@ -5,7 +5,7 @@ mod interop;
 
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -61,7 +61,7 @@ impl SpikeProcess {
         let http_port = reserve_tcp_port();
         let socks_port = reserve_tcp_port();
         let tcp_idle_timeout = interop::tcp_idle_timeout_seconds();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",
@@ -150,7 +150,7 @@ impl Drop for SpikeProcess {
 #[ignore = "requires Docker; run only in the dedicated AnyTLS interop job"]
 async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
     let network = DockerNetwork::start("anytls", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let echo = UdpEcho::start().await;
 
     let origin = DockerService::start(
@@ -347,7 +347,7 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
 #[ignore = "requires Docker; run only through the opt-in endurance runner"]
 async fn anytls_mux_uot_endurance() {
     let network = DockerNetwork::start("anytls-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "anytls-endurance-origin",
