@@ -16,6 +16,7 @@ const TROJAN_HOST: &str = "trojan.test";
 const HOST_ECHO_NAME: &str = "host.test";
 const PASSWORD: &str = "interop-password";
 const WRONG_PASSWORD: &str = "wrong-password";
+const UDP_ECHO_PORT: u16 = 7777;
 const CONCURRENT_TCP_STREAMS: usize = 16;
 const CONCURRENT_UDP_STREAMS: usize = 8;
 
@@ -157,35 +158,6 @@ impl Drop for SpikeProcess {
     }
 }
 
-struct UdpEcho {
-    port: u16,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl UdpEcho {
-    async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
-            .await
-            .unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 65_535];
-            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
-                if socket.send_to(&buf[..len], peer).await.is_err() {
-                    break;
-                }
-            }
-        });
-        Self { port, task }
-    }
-}
-
-impl Drop for UdpEcho {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker; run only in the dedicated Trojan interop job"]
 async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
@@ -232,12 +204,12 @@ async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
         .wait_for_tcp(8080, Duration::from_secs(20))
         .unwrap();
 
-    let udp_echo = UdpEcho::start().await;
+    let udp_echo = start_udp_echo(&network, "trojan-udp-echo");
     for (transport, service) in [(Transport::Tls, &plain), (Transport::WebSocket, &websocket)] {
         let server_port = service.host_port(PublishedPort::tcp(443)).unwrap();
         let spike = SpikeProcess::start(server_port, PASSWORD, true, transport).await;
         assert_tcp_round_trip(spike.http_port, transport.label()).await;
-        assert_udp_round_trip(spike.socks_port, udp_echo.port, transport.label()).await;
+        assert_udp_round_trip(spike.socks_port, UDP_ECHO_PORT, transport.label()).await;
     }
 
     let plain_port = plain.host_port(PublishedPort::tcp(443)).unwrap();
@@ -270,11 +242,10 @@ async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
     let mut udp_tasks = tokio::task::JoinSet::new();
     for index in 0..CONCURRENT_UDP_STREAMS {
         let socks_port = resilient.socks_port;
-        let echo_port = udp_echo.port;
         udp_tasks.spawn(async move {
             assert_udp_round_trip(
                 socks_port,
-                echo_port,
+                UDP_ECHO_PORT,
                 &format!("concurrent Trojan UDP {index}"),
             )
             .await;
@@ -297,12 +268,13 @@ async fn trojan_tls_udp_websocket_auth_and_certificate_interoperate() {
     assert_tcp_round_trip(resilient.http_port, "Trojan after server restart").await;
     assert_udp_round_trip(
         resilient.socks_port,
-        udp_echo.port,
+        UDP_ECHO_PORT,
         "Trojan UDP after server restart",
     )
     .await;
     drop(resilient);
-    drop(udp_echo);
+    let udp_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(udp_log.contains("nicolaka/netshoot:v0.14@sha256:"));
 
     let plain_log = std::fs::read_to_string(plain.stop().unwrap()).unwrap();
     assert!(
@@ -373,7 +345,7 @@ async fn trojan_tcp_udp_endurance() {
         .wait_for_tcp(8080, Duration::from_secs(20))
         .unwrap();
 
-    let udp_echo = UdpEcho::start().await;
+    let udp_echo = start_udp_echo(&network, "trojan-endurance-udp");
     let processes = [
         (
             "TLS",
@@ -427,11 +399,10 @@ async fn trojan_tcp_udp_endurance() {
                     .await;
                 });
                 let socks_port = process.socks_port;
-                let echo_port = udp_echo.port;
                 operations.spawn(async move {
                     assert_udp_round_trip(
                         socks_port,
-                        echo_port,
+                        UDP_ECHO_PORT,
                         &format!("Trojan endurance UDP {mode} {iteration}/{operation}"),
                     )
                     .await;
@@ -446,13 +417,7 @@ async fn trojan_tcp_udp_endurance() {
             restart_service(&plain);
             restart_service(&websocket);
             restart_service(&underlying);
-            plain.wait_for_tcp(443, Duration::from_secs(20)).unwrap();
-            websocket
-                .wait_for_tcp(443, Duration::from_secs(20))
-                .unwrap();
-            underlying
-                .wait_for_tcp(8080, Duration::from_secs(20))
-                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
             for (mode, process) in &processes {
                 assert_tcp_round_trip(
                     process.http_port,
@@ -461,7 +426,7 @@ async fn trojan_tcp_udp_endurance() {
                 .await;
                 assert_udp_round_trip(
                     process.socks_port,
-                    udp_echo.port,
+                    UDP_ECHO_PORT,
                     &format!("Trojan endurance UDP {mode} restart recovery"),
                 )
                 .await;
@@ -473,7 +438,8 @@ async fn trojan_tcp_udp_endurance() {
 
     let process_count = processes.len();
     drop(processes);
-    drop(udp_echo);
+    let udp_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(udp_log.contains("nicolaka/netshoot:v0.14@sha256:"));
     let plain_log = std::fs::read_to_string(plain.stop().unwrap()).unwrap();
     assert!(plain_log.contains("p4gefau1t/trojan-go:v0.10.6@sha256:"));
     let websocket_log = std::fs::read_to_string(websocket.stop().unwrap()).unwrap();
@@ -499,11 +465,24 @@ fn start_trojan_service(
         DockerServiceSpec::new(name, interop::reference_image("trojan-go").unwrap())
             .network(network)
             .network_alias(TROJAN_HOST)
-            .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
             .publish(PublishedPort::tcp(443))
             .mount_read_only(config, "/etc/trojan-go/config.json")
             .mount_read_only(fixture("trojan-server.crt"), "/etc/trojan-go/server.crt")
             .mount_read_only(fixture("trojan-server.key"), "/etc/trojan-go/server.key"),
+    )
+    .unwrap()
+}
+
+fn start_udp_echo(network: &DockerNetwork, name: &str) -> DockerService {
+    DockerService::start(
+        DockerServiceSpec::new(name, interop::reference_image("netshoot").unwrap())
+            .network(network)
+            .network_alias(HOST_ECHO_NAME)
+            .command([
+                "socat",
+                "UDP4-RECVFROM:7777,fork,reuseaddr",
+                "EXEC:/bin/cat",
+            ]),
     )
     .unwrap()
 }
