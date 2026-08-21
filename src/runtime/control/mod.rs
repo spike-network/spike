@@ -267,10 +267,7 @@ pub struct ControlPlane {
     pub profile_path: PathBuf,
     active_profile: StdMutex<PathBuf>,
     directories: crate::runtime::RuntimeDirectories,
-    selection_store: Arc<SelectionStore>,
-    group_runtime_store: Arc<GroupRuntimeStore>,
-    fake_ip_store: Arc<FakeIpStore>,
-    device_store: Arc<DeviceStore>,
+    stores: ArcSwap<RuntimeStores>,
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
     throughput_tests: Arc<ThroughputTaskManager>,
@@ -301,6 +298,7 @@ pub struct ControlPlane {
 
 #[derive(Clone)]
 pub(crate) struct RuntimeStores {
+    profile: PathBuf,
     selection: Arc<SelectionStore>,
     group_runtime: Arc<GroupRuntimeStore>,
     fake_ip: Arc<FakeIpStore>,
@@ -316,6 +314,7 @@ impl RuntimeStores {
             DeviceStore::open(profile, state_root)
         );
         Self {
+            profile: profile.to_path_buf(),
             selection,
             group_runtime,
             fake_ip,
@@ -362,10 +361,7 @@ impl ControlPlane {
             profile_path: profile_path.clone(),
             active_profile: StdMutex::new(profile_path),
             directories,
-            selection_store: stores.selection,
-            group_runtime_store: stores.group_runtime,
-            fake_ip_store: stores.fake_ip,
-            device_store: stores.device,
+            stores: ArcSwap::from_pointee(stores),
             events,
             group_tests,
             throughput_tests,
@@ -390,6 +386,10 @@ impl ControlPlane {
             script_control_plane: StdMutex::new(None),
             managed_notify: tokio::sync::Notify::new(),
         }
+    }
+
+    fn current_stores(&self) -> Arc<RuntimeStores> {
+        self.stores.load_full()
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -443,7 +443,9 @@ impl ControlPlane {
 
     pub(crate) async fn flush_group_runtime_state(&self) -> Result<()> {
         let snapshot = self.state.load_full();
-        self.group_runtime_store
+        let stores = self.current_stores();
+        stores
+            .group_runtime
             .replace(snapshot.engine.group_runtime_state().await)
             .await
     }
@@ -509,10 +511,11 @@ impl ControlPlane {
             .context("invalid device MAC address")?;
         crate::profile::validate_device_name(name)?;
         let snapshot = self.state.load_full();
-        let mut overrides = self.device_store.snapshot().await;
+        let stores = self.current_stores();
+        let mut overrides = stores.device.snapshot().await;
         overrides.insert(mac_address.clone(), name.to_string());
         snapshot.devices.validate_overrides(&overrides)?;
-        self.device_store.replace(overrides.clone()).await?;
+        stores.device.replace(overrides.clone()).await?;
         snapshot.devices.replace_overrides(&overrides)?;
         self.events.publish(
             "device.override-changed",
@@ -532,10 +535,11 @@ impl ControlPlane {
         let mac_address = crate::profile::normalize_mac_address(mac_address)
             .context("invalid device MAC address")?;
         let snapshot = self.state.load_full();
-        let mut overrides = self.device_store.snapshot().await;
+        let stores = self.current_stores();
+        let mut overrides = stores.device.snapshot().await;
         overrides.remove(&mac_address);
         snapshot.devices.validate_overrides(&overrides)?;
-        self.device_store.replace(overrides.clone()).await?;
+        stores.device.replace(overrides.clone()).await?;
         snapshot.devices.replace_overrides(&overrides)?;
         self.events.publish(
             "device.override-changed",
@@ -1264,14 +1268,15 @@ impl ControlPlane {
         };
         let runtime_metrics = self.conn_log.runtime_metrics();
         let profile_path = self.active_profile_path();
+        let stores = self.current_stores();
         let candidate = load_snapshot_at_revision(
             &profile_path,
             Vec::new(),
             revision,
-            &self.selection_store,
-            &self.group_runtime_store,
-            &self.fake_ip_store,
-            &self.device_store,
+            &stores.selection,
+            &stores.group_runtime,
+            &stores.fake_ip,
+            &stores.device,
             &self.directories,
             SnapshotLoadOptions {
                 gateway_config: self.transparent.gateway_config.as_ref(),
@@ -1701,14 +1706,20 @@ impl ControlPlane {
             .context("runtime revision exhausted")?;
         let runtime_metrics = self.conn_log.runtime_metrics();
         let profile_path = self.active_profile_path();
+        let current_stores = self.current_stores();
+        let candidate_stores = if current_stores.profile == profile_path {
+            current_stores
+        } else {
+            Arc::new(RuntimeStores::open(&profile_path, &self.directories.state_dir).await)
+        };
         let snap = load_snapshot_at_revision(
             &profile_path,
             Vec::new(),
             revision,
-            &self.selection_store,
-            &self.group_runtime_store,
-            &self.fake_ip_store,
-            &self.device_store,
+            &candidate_stores.selection,
+            &candidate_stores.group_runtime,
+            &candidate_stores.fake_ip,
+            &candidate_stores.device,
             &self.directories,
             SnapshotLoadOptions {
                 gateway_config: self.transparent.gateway_config.as_ref(),
@@ -1836,11 +1847,13 @@ impl ControlPlane {
                 );
             }
             let selection_warnings =
-                apply_group_selections(&snap.engine, &self.selection_store, Vec::new()).await;
+                apply_group_selections(&snap.engine, &candidate_stores.selection, Vec::new()).await;
             snap.engine
                 .attach_connection_log(Arc::clone(&self.conn_log));
             bind_script_runtime(&snap, &self.events, self.script_control_plane());
-            (self.state.swap(snap), selection_warnings)
+            let previous = self.state.swap(snap);
+            self.stores.store(Arc::clone(&candidate_stores));
+            (previous, selection_warnings)
         };
         // Abort previous hijack listeners so :53 can re-bind.
         prev.hijack.abort();
@@ -1877,14 +1890,15 @@ impl ControlPlane {
             .checked_add(1)
             .context("runtime revision exhausted")?;
         let runtime_metrics = self.conn_log.runtime_metrics();
+        let stores = self.current_stores();
         let candidate = load_snapshot_at_revision(
             profile_path,
             Vec::new(),
             revision,
-            &self.selection_store,
-            &self.group_runtime_store,
-            &self.fake_ip_store,
-            &self.device_store,
+            &stores.selection,
+            &stores.group_runtime,
+            &stores.fake_ip,
+            &stores.device,
             &self.directories,
             SnapshotLoadOptions {
                 gateway_config: self.transparent.gateway_config.as_ref(),
@@ -1939,7 +1953,9 @@ impl ControlPlane {
             .table()
             .find_group(&group)
             .is_some_and(|group| group.kind.supports_manual_override());
-        self.selection_store
+        let stores = self.current_stores();
+        stores
+            .selection
             .set(group.clone(), member.clone())
             .await
             .context("persist group selection")?;
@@ -1990,7 +2006,9 @@ impl ControlPlane {
             );
         }
         let group = definition.name.clone();
-        self.selection_store
+        let stores = self.current_stores();
+        stores
+            .selection
             .remove(&group)
             .await
             .context("persist cleared group selection")?;
@@ -3536,8 +3554,9 @@ pub(crate) async fn run_group_runtime_scheduler(plane: Arc<ControlPlane>) {
             continue;
         }
         last_attempt = Some(tokio::time::Instant::now());
-        match plane
-            .group_runtime_store
+        let stores = plane.current_stores();
+        match stores
+            .group_runtime
             .replace(snapshot.engine.group_runtime_state().await)
             .await
         {

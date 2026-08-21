@@ -694,7 +694,10 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
 
     std::fs::write(
         runtime.dir.join("alt.conf"),
-        "[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n",
+        "[General]\nloglevel = error\n\
+         [Proxy]\nA = http, 127.0.0.1, 8001\nB = http, 127.0.0.1, 8002\n\
+         [Proxy Group]\nSelect = select, A, B, DIRECT\n\
+         [Rule]\nFINAL,Select\n",
     )
     .unwrap();
     let profiles = response_json(
@@ -750,6 +753,38 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
         .unwrap(),
     );
     assert_eq!(switched["ok"], true);
+    let alt_selected = response_json(
+        client
+            .get(format!(
+                "{}/v1/policy_groups/select?group_name=Select&x-key={CONTROL_PASSWORD}",
+                runtime.base_url
+            ))
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(alt_selected, serde_json::json!({ "policy": "A" }));
+
+    let switched_back = response_json(
+        post_json(
+            &client,
+            format!("{}/v1/profiles/switch", runtime.base_url),
+            serde_json::json!({ "name": "profile" }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert_eq!(switched_back["ok"], true);
+    let original_selected = response_json(
+        client
+            .get(format!(
+                "{}/v1/policy_groups/select?group_name=Select&x-key={CONTROL_PASSWORD}",
+                runtime.base_url
+            ))
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(original_selected, serde_json::json!({ "policy": "B" }));
 
     for (name, marker) in [
         ("race-a", "profile-race-a-marker"),
