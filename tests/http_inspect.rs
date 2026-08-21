@@ -280,6 +280,45 @@ async fn body_rewrite_replaces_plaintext_response() {
 }
 
 #[tokio::test]
+async fn body_rewrite_skips_informational_responses() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0; 4096];
+        let _ = socket.read(&mut buf).await;
+        let body = "see the documents";
+        let response = format!(
+            "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n\
+             HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+    });
+    let spike = start_spike(format!(
+        "[General]\nloglevel = error\n\
+         [Body Rewrite]\nhttp-response ^http://127.0.0.1:{}/ documents records\n\
+         [Rule]\nFINAL,DIRECT\n",
+        origin.port()
+    ))
+    .await;
+    let mut client = TcpStream::connect(spike.address).await.unwrap();
+    let request = format!(
+        "GET http://127.0.0.1:{}/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        origin.port(),
+        origin.port()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    origin_task.await.unwrap();
+    assert!(response.contains("HTTP/1.1 103 Early Hints"), "{response}");
+    assert!(response.contains("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.contains("see the records"), "{response}");
+}
+
+#[tokio::test]
 async fn jq_body_rewrite_selects_json_field() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let origin = listener.local_addr().unwrap();

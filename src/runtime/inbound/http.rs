@@ -926,6 +926,16 @@ where
             .await?
             .context("remote closed before HTTP response headers")?;
         let mut response = parse_response_head(&response_bytes, request_method)?;
+        if (100..200).contains(&response.status) && response.status != 101 {
+            informational += 1;
+            if informational > 16 {
+                bail!("too many informational HTTP responses");
+            }
+            client
+                .write_all(build_downstream_response_head(&response, None).as_bytes())
+                .await?;
+            continue;
+        }
         apply_response_rewrites(ctx, request_url.unwrap_or(""), &mut response)?;
         let response_script = ctx.and_then(|ctx| {
             matching_http_script(ctx, ScriptKind::HttpResponse, request_url.unwrap_or(""))
@@ -957,17 +967,6 @@ where
             client.write_all(&rewritten).await?;
             return Ok(HttpResponseOutcome::Complete { keep_alive });
         }
-        if (100..200).contains(&response.status) && response.status != 101 {
-            informational += 1;
-            if informational > 16 {
-                bail!("too many informational HTTP responses");
-            }
-            client
-                .write_all(build_downstream_response_head(&response, None).as_bytes())
-                .await?;
-            continue;
-        }
-
         if response.status == 101 {
             validate_upgrade_response(&response, request_headers)?;
             client
