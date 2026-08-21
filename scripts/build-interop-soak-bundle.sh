@@ -54,6 +54,7 @@ docker run --rm --platform linux/amd64 \
     --env CARGO_HOME=/build/cargo-home \
     --env CARGO_TARGET_DIR=/build/target \
     --env npm_config_cache=/build/npm-cache \
+    --env "SPIKE_BUILD_GIT_COMMIT=$(git rev-parse --short=8 HEAD)" \
     "${builder_image}" \
     bash -lc '
         rm -rf /workspace
