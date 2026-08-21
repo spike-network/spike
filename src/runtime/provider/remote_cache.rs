@@ -7,16 +7,57 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 use tracing::{debug, info, warn};
 
 const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct RemoteFetchFlightKey {
+    cache_path: PathBuf,
+    resource_kind: String,
+    timeout: Duration,
+    user_agent: String,
+    max_bytes: usize,
+    cache_writes: bool,
+    policy_engine: Option<usize>,
+}
+
+enum SharedRemoteFetch {
+    Success(Arc<Vec<u8>>),
+    Failure(Arc<str>),
+}
+
+struct RemoteFetchFlight {
+    result: tokio::sync::OnceCell<SharedRemoteFetch>,
+}
+
+static REMOTE_FETCH_FLIGHTS: OnceLock<
+    Mutex<HashMap<RemoteFetchFlightKey, Weak<RemoteFetchFlight>>>,
+> = OnceLock::new();
+
+fn remote_fetch_flight(key: &RemoteFetchFlightKey) -> Arc<RemoteFetchFlight> {
+    let mut flights = REMOTE_FETCH_FLIGHTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    flights.retain(|_, flight| flight.strong_count() > 0);
+    if let Some(flight) = flights.get(key).and_then(Weak::upgrade) {
+        return flight;
+    }
+    let flight = Arc::new(RemoteFetchFlight {
+        result: tokio::sync::OnceCell::new(),
+    });
+    flights.insert(key.clone(), Arc::downgrade(&flight));
+    flight
+}
 
 /// Network path used by Spike-owned remote resource requests.
 ///
@@ -274,16 +315,42 @@ async fn fetch_url_cached(
     }
 
     info!(url = %safe_url, resource = resource_kind, route_mode = fetch_policy.mode(), "fetching remote resource");
-    match fetch_remote_bytes(parsed_url, resource_kind, opts, fetch_policy).await {
-        Ok(bytes) => {
-            if cache_writable
-                && let Err(error) = write_cache_atomic_async(&cache_path, &bytes).await
-            {
-                warn!(error = %error, path = %cache_path.display(), "failed to replace remote cache");
+    let flight_key = RemoteFetchFlightKey {
+        cache_path: cache_path.clone(),
+        resource_kind: resource_kind.to_string(),
+        timeout: opts.timeout,
+        user_agent: opts.user_agent.clone(),
+        max_bytes: opts.max_bytes,
+        cache_writes: cache_writable,
+        policy_engine: fetch_policy
+            .routing
+            .as_ref()
+            .map(|routing| Arc::as_ptr(&routing.engine) as usize),
+    };
+    let flight = remote_fetch_flight(&flight_key);
+    let shared = flight
+        .result
+        .get_or_init(|| async {
+            match fetch_remote_bytes(parsed_url, resource_kind, opts, fetch_policy).await {
+                Ok(bytes) => {
+                    if cache_writable
+                        && let Err(error) = write_cache_atomic_async(&cache_path, &bytes).await
+                    {
+                        warn!(error = %error, path = %cache_path.display(), "failed to replace remote cache");
+                    }
+                    SharedRemoteFetch::Success(Arc::new(bytes))
+                }
+                Err(error) => SharedRemoteFetch::Failure(Arc::from(format!("{error:#}"))),
             }
+        })
+        .await;
+    match shared {
+        SharedRemoteFetch::Success(bytes) => {
+            let bytes = bytes.as_ref().clone();
             Ok((bytes, cache_path))
         }
-        Err(fetch_error) => {
+        SharedRemoteFetch::Failure(fetch_error) => {
+            let fetch_error = anyhow::anyhow!(fetch_error.to_string());
             if !opts.allow_stale_on_error {
                 return Err(fetch_error);
             }
@@ -1499,5 +1566,25 @@ mod tests {
         write_cache_atomic(&path, b"new").unwrap();
         assert_eq!(read_bounded_text(&path, 3, true).unwrap(), "new");
         assert!(read_bounded_text(&path, 2, true).is_err());
+    }
+
+    #[test]
+    fn identical_remote_fetches_share_one_live_flight() {
+        let key = RemoteFetchFlightKey {
+            cache_path: PathBuf::from("/tmp/spike-example-cache"),
+            resource_kind: "ruleset".into(),
+            timeout: Duration::from_secs(1),
+            user_agent: "spike-test".into(),
+            max_bytes: 1024,
+            cache_writes: true,
+            policy_engine: None,
+        };
+        let first = remote_fetch_flight(&key);
+        let second = remote_fetch_flight(&key);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let mut different = key.clone();
+        different.max_bytes += 1;
+        assert!(!Arc::ptr_eq(&first, &remote_fetch_flight(&different)));
     }
 }
