@@ -936,17 +936,12 @@ impl ControlPlane {
                 let Some(group_name) = http_api_param(&body, &query, "group_name") else {
                     return Ok(control_error_value("group_name is required"));
                 };
-                let groups = self.list_groups().await;
-                let Some(group) = groups
-                    .groups
-                    .into_iter()
-                    .find(|group| group.name == group_name)
-                else {
+                let Some(selected) = self.selected_group_member(&group_name).await else {
                     return Ok(control_error_value(format!(
                         "group `{group_name}` was not found"
                     )));
                 };
-                Ok(serde_json::json!({ "policy": group.selected }))
+                Ok(serde_json::json!({ "policy": selected }))
             }
             ("POST", "/policy_groups/select") => {
                 let group = body.get("group_name").and_then(Value::as_str).unwrap_or("");
@@ -2205,6 +2200,12 @@ impl ControlPlane {
             revision: snap.revision,
             groups: out,
         }
+    }
+
+    async fn selected_group_member(&self, group: &str) -> Option<String> {
+        let snap = self.state.load_full();
+        let group = snap.engine.table().find_group(group)?;
+        snap.engine.current_selection(&group.name).await
     }
 
     pub async fn list_policies(&self) -> crate::runtime::ControlPolicies {
@@ -6041,21 +6042,13 @@ async fn spike_policy_group_select(
     let Some(group_name) = query_param(&query, "group_name") else {
         return control_error(StatusCode::BAD_REQUEST, "group_name is required");
     };
-    let groups = state.plane.list_groups().await;
-    let Some(group) = groups
-        .groups
-        .into_iter()
-        .find(|group| group.name == group_name)
-    else {
+    let Some(selected) = state.plane.selected_group_member(group_name).await else {
         return control_error(
             StatusCode::NOT_FOUND,
             format!("group `{group_name}` was not found"),
         );
     };
-    control_json(
-        StatusCode::OK,
-        serde_json::json!({ "policy": group.selected }),
-    )
+    control_json(StatusCode::OK, serde_json::json!({ "policy": selected }))
 }
 
 async fn spike_policy_group_select_set(
