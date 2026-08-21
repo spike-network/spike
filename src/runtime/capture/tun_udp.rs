@@ -2,9 +2,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::runtime::capture::tun_tcp::{TunPacketSink, TunUdpDatagram, TunUdpFlow, TunUdpIo};
-use crate::runtime::capture::udp_session_table::{
-    CLOSED_SESSION_PRUNE_INTERVAL, prune_closed_sessions, retire_closed_flow,
-};
+use crate::runtime::capture::udp_session_table::{prune_closed_sessions, retire_closed_flow};
 use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
@@ -18,12 +16,16 @@ use crate::runtime::udp_relay::{
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 const UDP_SESSION_QUEUE_SIZE: usize = 256;
+const PENDING_QUEUE_MAX: usize = 16;
+const MAX_PENDING_FLOWS: usize = 256;
+const PENDING_FLOW_MAX_AGE: Duration = Duration::from_secs(30);
 enum ManagerCommand {
     StopAccepting(oneshot::Sender<()>),
     Shutdown,
@@ -124,6 +126,12 @@ struct ManagedSession {
     replies: JoinHandle<()>,
 }
 
+struct FlowMessage {
+    datagram: TunUdpDatagram,
+    snapshot: Arc<RuntimeSnapshot>,
+    client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+}
+
 impl ManagedSession {
     fn is_closed(&self) -> bool {
         self.outbound.is_closed()
@@ -173,11 +181,10 @@ async fn run_manager(
         mut incoming,
         packet_sink,
     } = io;
-    let mut sessions = HashMap::<TunUdpFlow, ManagedSession>::new();
+    let mut flows = HashMap::<TunUdpFlow, mpsc::Sender<FlowMessage>>::new();
+    let mut workers = JoinSet::<(TunUdpFlow, Result<()>)>::new();
     let mut reapers = JoinSet::new();
     let dns_permits = Arc::new(Semaphore::new(crate::runtime::dns::MAX_HIJACK_INFLIGHT));
-    let mut maintenance = tokio::time::interval(CLOSED_SESSION_PRUNE_INTERVAL);
-    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
     tracing::info!("Linux TUN UDP session manager started");
 
@@ -193,12 +200,25 @@ async fn run_manager(
                     Some(ManagerCommand::Shutdown) | None => break Ok(()),
                 }
             }
-            _ = maintenance.tick(), if !sessions.is_empty() => {
-                prune_closed_sessions(
-                    &mut sessions,
-                    ManagedSession::is_closed,
-                    |session| retire_session(&mut reapers, session),
-                );
+            completed = workers.join_next(), if !workers.is_empty() => {
+                match completed {
+                    Some(Ok((flow, Ok(())))) => {
+                        flows.remove(&flow);
+                    }
+                    Some(Ok((flow, Err(error)))) => {
+                        flows.remove(&flow);
+                        tracing::debug!(
+                            source = %flow.source,
+                            destination = %flow.destination,
+                            %error,
+                            "TUN UDP flow worker stopped"
+                        );
+                    }
+                    Some(Err(error)) => {
+                        tracing::debug!(%error, "TUN UDP flow worker failed");
+                    }
+                    None => {}
+                }
             }
             datagram = incoming.recv(), if accepting => {
                 let Some(datagram) = datagram else {
@@ -261,18 +281,46 @@ async fn run_manager(
                     });
                     continue;
                 }
-                if let Err(error) = handle_datagram(
+                let flow = datagram.flow;
+                let sender = match flows.get(&flow) {
+                    Some(sender) => sender.clone(),
+                    None => {
+                        if let Err(error) = ensure_flow_capacity(flows.len(), workers.len()) {
+                            tracing::debug!(%error, "dropping TUN UDP datagram");
+                            continue;
+                        }
+                        let (sender, receiver) = mpsc::channel(PENDING_QUEUE_MAX);
+                        let worker_conn_log = Arc::clone(&conn_log);
+                        let worker_semaphore = Arc::clone(&semaphore);
+                        let worker_sink = packet_sink.clone();
+                        workers.spawn(async move {
+                            let result = run_flow_worker(
+                                receiver,
+                                worker_conn_log,
+                                worker_semaphore,
+                                idle_timeout,
+                                worker_sink,
+                            )
+                            .await;
+                            (flow, result)
+                        });
+                        flows.insert(flow, sender.clone());
+                        sender
+                    }
+                };
+                if let Err(error) = sender.try_send(FlowMessage {
                     datagram,
                     snapshot,
-                    &conn_log,
-                    &semaphore,
-                    idle_timeout,
-                    &packet_sink,
-                    &mut sessions,
-                    &mut reapers,
                     client_scope,
-                ).await {
-                    tracing::debug!(error = %error, "dropping TUN UDP datagram");
+                }) {
+                    if matches!(error, mpsc::error::TrySendError::Closed(_)) {
+                        flows.remove(&flow);
+                    }
+                    tracing::debug!(
+                        source = %flow.source,
+                        destination = %flow.destination,
+                        "dropping TUN UDP datagram: flow queue is unavailable"
+                    );
                 }
             }
             completed = reapers.join_next(), if !reapers.is_empty() => {
@@ -283,8 +331,11 @@ async fn run_manager(
         }
     };
 
-    for (_, session) in sessions.drain() {
-        retire_session(&mut reapers, session);
+    flows.clear();
+    while let Some(result) = workers.join_next().await {
+        if let Ok((_, Err(error))) = result {
+            tracing::debug!(%error, "TUN UDP flow worker failed during shutdown");
+        }
     }
     while let Some(result) = reapers.join_next().await {
         if let Err(error) = result {
@@ -292,6 +343,97 @@ async fn run_manager(
         }
     }
     tracing::info!("Linux TUN UDP session manager stopped");
+    outcome
+}
+
+fn ensure_flow_capacity(flows: usize, workers: usize) -> Result<()> {
+    if flows >= MAX_PENDING_FLOWS || workers >= MAX_PENDING_FLOWS {
+        anyhow::bail!("TUN UDP pending-flow limit ({MAX_PENDING_FLOWS}) reached");
+    }
+    Ok(())
+}
+
+async fn flow_operation_with_timeout<F, T>(deadline: Duration, operation: F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    tokio::time::timeout(deadline, operation)
+        .await
+        .map_err(|_| anyhow::anyhow!("TUN UDP flow operation timed out after {deadline:?}"))?
+}
+
+#[cfg(test)]
+mod flow_worker_tests {
+    use super::*;
+
+    #[test]
+    fn pending_tun_udp_flows_are_globally_bounded() {
+        assert!(ensure_flow_capacity(MAX_PENDING_FLOWS - 1, MAX_PENDING_FLOWS - 1).is_ok());
+        assert!(ensure_flow_capacity(MAX_PENDING_FLOWS, 0).is_err());
+        assert!(ensure_flow_capacity(0, MAX_PENDING_FLOWS).is_err());
+    }
+
+    #[tokio::test]
+    async fn tun_udp_flow_operations_have_a_deadline() {
+        let result = flow_operation_with_timeout(
+            Duration::from_millis(1),
+            std::future::pending::<Result<()>>(),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
+}
+
+async fn run_flow_worker(
+    mut messages: mpsc::Receiver<FlowMessage>,
+    conn_log: Arc<ConnectionLog>,
+    semaphore: Arc<Semaphore>,
+    idle_timeout: Duration,
+    packet_sink: TunPacketSink,
+) -> Result<()> {
+    let mut sessions = HashMap::<TunUdpFlow, ManagedSession>::new();
+    let mut reapers = JoinSet::new();
+
+    let outcome = loop {
+        tokio::select! {
+            message = messages.recv() => {
+                let Some(message) = message else { break Ok(()); };
+                if let Err(error) = flow_operation_with_timeout(
+                    PENDING_FLOW_MAX_AGE,
+                    handle_datagram(
+                        message.datagram,
+                        message.snapshot,
+                        &conn_log,
+                        &semaphore,
+                        idle_timeout,
+                        &packet_sink,
+                        &mut sessions,
+                        &mut reapers,
+                        message.client_scope,
+                    ),
+                ).await {
+                    tracing::debug!(%error, "dropping TUN UDP datagram");
+                }
+            }
+            completed = reapers.join_next(), if !reapers.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    tracing::debug!(%error, "TUN UDP session reaper failed");
+                }
+            }
+            _ = tokio::time::sleep(idle_timeout) => {
+                if messages.is_empty() { break Ok(()); }
+            }
+        }
+    };
+
+    for (_, session) in sessions.drain() {
+        retire_session(&mut reapers, session);
+    }
+    while let Some(result) = reapers.join_next().await {
+        if let Err(error) = result {
+            tracing::debug!(%error, "TUN UDP session reaper failed during flow shutdown");
+        }
+    }
     outcome
 }
 
@@ -539,21 +681,7 @@ async fn handle_datagram(
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("connection limit reached for TUN UDP flow"))?;
         let (reply_tx, mut reply_rx) = mpsc::channel::<UdpSessionPacket>(UDP_SESSION_QUEUE_SIZE);
-        let flow = datagram.flow;
-        let sink = packet_sink.clone();
-        let replies = tokio::spawn(async move {
-            while let Some((_host, _port, payload)) = reply_rx.recv().await {
-                if let Err(error) = sink.send_udp_reply(flow, &payload).await {
-                    tracing::debug!(
-                        source = %flow.source,
-                        destination = %flow.destination,
-                        error = %error,
-                        "dropping TUN UDP reply"
-                    );
-                }
-            }
-        });
-        let outbound = match open_udp_session(
+        let outbound = open_udp_session(
             UdpReplySink::Channel(reply_tx),
             UdpSessionLog {
                 peer: datagram.flow.source.to_string(),
@@ -579,14 +707,21 @@ async fn handle_datagram(
             snapshot.engine.dial_options(),
             Some(permit),
         )
-        .await
-        {
-            Ok(outbound) => outbound,
-            Err(error) => {
-                replies.abort();
-                return Err(error);
+        .await?;
+        let flow = datagram.flow;
+        let sink = packet_sink.clone();
+        let replies = tokio::spawn(async move {
+            while let Some((_host, _port, payload)) = reply_rx.recv().await {
+                if let Err(error) = sink.send_udp_reply(flow, &payload).await {
+                    tracing::debug!(
+                        source = %flow.source,
+                        destination = %flow.destination,
+                        error = %error,
+                        "dropping TUN UDP reply"
+                    );
+                }
             }
-        };
+        });
         sessions.insert(
             datagram.flow,
             ManagedSession {
