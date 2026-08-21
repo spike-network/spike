@@ -255,25 +255,32 @@ impl ModuleCatalogStage {
                 Ok((module.file.clone(), body))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        for module in &candidate.modules {
-            let source = self.candidate.root.join(&module.file);
-            let destination = self.target.root.join(&module.file);
-            let bytes = std::fs::read(&source)
-                .with_context(|| format!("read staged module `{}`", module.name))?;
-            atomic_write(&destination, &bytes)
-                .with_context(|| format!("commit module `{}`", module.name))?;
-        }
-        if let Err(error) = self.target.store_index(&candidate) {
-            let _ = restore_catalog(&self.target, &previous, &candidate, &previous_bodies);
-            return Err(error);
-        }
-        Ok(ModuleCatalogCommit {
+        let commit = ModuleCatalogCommit {
             target: self.target.clone(),
             previous,
             candidate,
             previous_bodies,
             active: true,
-        })
+        };
+        let result = (|| -> Result<()> {
+            for module in &commit.candidate.modules {
+                let source = self.candidate.root.join(&module.file);
+                let destination = commit.target.root.join(&module.file);
+                let bytes = std::fs::read(&source)
+                    .with_context(|| format!("read staged module `{}`", module.name))?;
+                atomic_write(&destination, &bytes)
+                    .with_context(|| format!("commit module `{}`", module.name))?;
+            }
+            commit.target.store_index(&commit.candidate)
+        })();
+        if let Err(error) = result {
+            let message = format!("{error:#}");
+            if let Err(rollback) = commit.rollback() {
+                bail!("module catalog commit failed: {message}; rollback failed: {rollback:#}");
+            }
+            return Err(error);
+        }
+        Ok(commit)
     }
 }
 
@@ -346,7 +353,26 @@ fn remove_unreferenced_files(
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ATOMIC_WRITE_FAILURE: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(test)]
+    ATOMIC_WRITE_FAILURE.with(|failure| -> Result<()> {
+        let Some(remaining) = failure.get() else {
+            return Ok(());
+        };
+        if remaining == 0 {
+            failure.set(None);
+            bail!("injected module atomic write failure");
+        }
+        failure.set(Some(remaining - 1));
+        Ok(())
+    })?;
     let parent = path
         .parent()
         .context("module path has no parent directory")?;
@@ -498,6 +524,58 @@ mod tests {
             std::fs::read(catalog.root().join(&original.file)).unwrap(),
             b"[Rule]\nDOMAIN,original.example.test,REJECT\n"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn staged_commit_failure_restores_every_previous_body() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-modules-partial-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let catalog = ModuleCatalog::open(&dir).unwrap();
+        for name in ["First", "Second"] {
+            catalog
+                .install(
+                    name,
+                    &format!("https://modules.example.test/{name}.sgmodule"),
+                    format!("[Rule]\nDOMAIN,{name}.old.example.test,REJECT\n").as_bytes(),
+                )
+                .unwrap();
+        }
+        let previous = catalog.list().unwrap();
+        let previous_bodies = previous
+            .iter()
+            .map(|module| {
+                (
+                    module.file.clone(),
+                    std::fs::read(catalog.root().join(&module.file)).unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let stage = catalog.stage().unwrap();
+        for name in ["First", "Second"] {
+            stage
+                .catalog()
+                .install(
+                    name,
+                    &format!("https://modules.example.test/{name}-new.sgmodule"),
+                    format!("[Rule]\nDOMAIN,{name}.new.example.test,REJECT\n").as_bytes(),
+                )
+                .unwrap();
+        }
+
+        ATOMIC_WRITE_FAILURE.with(|failure| failure.set(Some(1)));
+        assert!(stage.commit().is_err());
+
+        assert_eq!(catalog.list().unwrap(), previous);
+        for (file, body) in previous_bodies {
+            assert_eq!(std::fs::read(catalog.root().join(file)).unwrap(), body);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }
