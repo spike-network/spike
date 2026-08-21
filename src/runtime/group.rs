@@ -652,7 +652,7 @@ struct ProbeFlight {
     follower_joined: tokio::sync::Notify,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ProbeRouteIdentity {
     leaf: String,
     underlying_entry: Option<String>,
@@ -833,6 +833,7 @@ pub struct PolicyEngine {
     state: RwLock<GroupRuntimeState>,
     probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
     probe_permits: tokio::sync::Semaphore,
+    probe_owners: std::sync::OnceLock<HashMap<(String, ProbeRouteIdentity), Vec<String>>>,
     empty_group_warnings: StdMutex<HashSet<String>>,
     cyclic_group_warnings: StdMutex<HashSet<String>>,
     #[cfg(test)]
@@ -904,6 +905,7 @@ impl PolicyEngine {
             state: RwLock::new(GroupRuntimeState::default()),
             probe_flights: StdMutex::new(HashMap::new()),
             probe_permits: tokio::sync::Semaphore::new(GROUP_PROBE_CONCURRENCY),
+            probe_owners: std::sync::OnceLock::new(),
             empty_group_warnings: StdMutex::new(HashSet::new()),
             cyclic_group_warnings: StdMutex::new(HashSet::new()),
             #[cfg(test)]
@@ -5237,23 +5239,13 @@ impl PolicyEngine {
         let Ok((route, _)) = self.resolve_probe_leaf(group, member) else {
             return;
         };
-        let owners = self
-            .table
-            .groups
-            .values()
-            .filter(|candidate| {
-                candidate.name.eq_ignore_ascii_case(&group.name)
-                    || (candidate
-                        .members
-                        .iter()
-                        .chain(candidate.default_member.iter())
-                        .any(|configured| configured.eq_ignore_ascii_case(member))
-                        && self
-                            .resolve_probe_leaf(candidate, member)
-                            .is_ok_and(|(candidate_route, _)| candidate_route == route))
-            })
-            .map(|candidate| candidate.name.clone())
-            .collect::<Vec<_>>();
+        let mut owners = self.probe_owner_names(member, &route);
+        if !owners
+            .iter()
+            .any(|owner| owner.eq_ignore_ascii_case(&group.name))
+        {
+            owners.push(group.name.clone());
+        }
         let mut state = self.state.write().await;
         for owner in owners {
             state
@@ -5275,23 +5267,13 @@ impl PolicyEngine {
         let Ok((route, _)) = self.resolve_probe_leaf(group, member) else {
             return;
         };
-        let owners = self
-            .table
-            .groups
-            .values()
-            .filter(|candidate| {
-                candidate.name.eq_ignore_ascii_case(&group.name)
-                    || (candidate
-                        .members
-                        .iter()
-                        .chain(candidate.default_member.iter())
-                        .any(|configured| configured.eq_ignore_ascii_case(member))
-                        && self
-                            .resolve_probe_leaf(candidate, member)
-                            .is_ok_and(|(candidate_route, _)| candidate_route == route))
-            })
-            .map(|candidate| candidate.name.clone())
-            .collect::<Vec<_>>();
+        let mut owners = self.probe_owner_names(member, &route);
+        if !owners
+            .iter()
+            .any(|owner| owner.eq_ignore_ascii_case(&group.name))
+        {
+            owners.push(group.name.clone());
+        }
         let mut state = self.state.write().await;
         for owner in owners {
             state
@@ -5498,30 +5480,74 @@ impl PolicyEngine {
         let Ok((route, _)) = self.resolve_probe_leaf(probe_group_def, member) else {
             return;
         };
-        let owners: Vec<String> = self
-            .table
-            .groups
-            .values()
-            .filter(|group| {
-                !group.name.eq_ignore_ascii_case(probe_group)
-                    && group
-                        .members
-                        .iter()
-                        .chain(group.default_member.iter())
-                        .any(|configured| configured.eq_ignore_ascii_case(member))
-                    && self
-                        .resolve_probe_leaf(group, member)
-                        .is_ok_and(|(candidate_route, _)| candidate_route == route)
-            })
-            .map(|group| group.name.clone())
-            .collect();
-        for owner in owners {
+        let owners = self
+            .probe_owner_names(member, &route)
+            .into_iter()
+            .filter(|owner| !owner.eq_ignore_ascii_case(probe_group))
+            .collect::<Vec<_>>();
+        if owners.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut changed = Vec::new();
+        let mut state = self.state.write().await;
+        for owner in &owners {
+            let health = state.health.entry(health_key(owner, member)).or_default();
+            let route_changed = health.alive != alive;
+            health.alive = alive;
+            health.checked_at = Some(now);
             if alive {
-                self.mark_alive(&owner, member, rtt).await;
+                health.fail_streak = 0;
+                if let Some(rtt) = rtt {
+                    health.rtt_ms = Some(rtt);
+                    if self
+                        .table
+                        .find_group(owner)
+                        .is_some_and(|group| group.kind == GroupKind::Smart)
+                    {
+                        health.first_data_delay_ms =
+                            Some(ewma(health.first_data_delay_ms, rtt.max(1) as f64, 0.2));
+                    }
+                }
             } else {
-                self.mark_dead(&owner, member).await;
+                health.fail_streak = health.fail_streak.saturating_add(1);
+            }
+            if route_changed {
+                changed.push(owner.clone());
             }
         }
+        drop(state);
+        self.mark_group_runtime_dirty();
+        for owner in changed {
+            self.bump_policy_generation(&owner);
+        }
+    }
+
+    fn probe_owner_names(&self, member: &str, route: &ProbeRouteIdentity) -> Vec<String> {
+        self.probe_owners
+            .get_or_init(|| {
+                let mut owners = HashMap::<(String, ProbeRouteIdentity), Vec<String>>::new();
+                for group in self.table.groups.values() {
+                    let mut seen = HashSet::new();
+                    for member in group.members.iter().chain(group.default_member.iter()) {
+                        let member_key = policy_identity_key(member);
+                        if !seen.insert(member_key.clone()) {
+                            continue;
+                        }
+                        let Ok((route, _)) = self.resolve_probe_leaf(group, member) else {
+                            continue;
+                        };
+                        owners
+                            .entry((member_key, route))
+                            .or_default()
+                            .push(group.name.clone());
+                    }
+                }
+                owners
+            })
+            .get(&(policy_identity_key(member), route.clone()))
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn resolve_probe_leaf(
