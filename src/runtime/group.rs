@@ -1791,6 +1791,32 @@ impl PolicyEngine {
             .map(|generation| generation.load(Ordering::Acquire))
     }
 
+    /// Stable pool identity for a concrete policy transport and its resolved
+    /// underlying entry. Generations make a selection change invalidate future
+    /// lookups without racing an in-flight dial into the new route's scope.
+    pub(crate) fn reusable_transport_scope(
+        self: &Arc<Self>,
+        policy: &str,
+        underlying: Option<&str>,
+    ) -> String {
+        let policy = policy_identity_key(policy);
+        let policy_generation = self.policy_generation_by_key(&policy).unwrap_or(0);
+        let underlying = underlying.map(policy_identity_key);
+        let underlying_generation = underlying
+            .as_deref()
+            .and_then(|policy| self.policy_generation_by_key(policy))
+            .unwrap_or(0);
+        let underlying = underlying.as_deref().unwrap_or("direct");
+        format!(
+            "{:p}:p={}:{}@{policy_generation}:u={}:{}@{underlying_generation}",
+            Arc::as_ptr(self),
+            policy.len(),
+            policy,
+            underlying.len(),
+            underlying,
+        )
+    }
+
     pub(crate) fn canonical_selection(
         &self,
         group: &str,
@@ -3606,7 +3632,7 @@ impl PolicyEngine {
                 )
                 .await
                 .with_context(|| format!("datagram underlying-proxy `{underlying}` to {server}"))?;
-                let reuse_scope = format!("{:p}:{policy}:{underlying}", Arc::as_ptr(self));
+                let reuse_scope = self.reusable_transport_scope(policy, Some(underlying.as_str()));
                 return finish_outbound_route(
                     outbound::dial_with_datagram(
                         &leaf.outbound,
@@ -3626,9 +3652,8 @@ impl PolicyEngine {
             let underlying = leaf.underlying.clone();
             let shadow_tls = leaf.shadow_tls.clone();
             let transport_scope = format!(
-                "{:p}:{policy}:{}:shadow={}",
-                Arc::as_ptr(self),
-                underlying.as_deref().unwrap_or("DIRECT"),
+                "{}:shadow={}",
+                self.reusable_transport_scope(policy, underlying.as_deref()),
                 shadow_tls
                     .as_ref()
                     .map_or(0, |config| config.version().as_u8())
@@ -3695,11 +3720,7 @@ impl PolicyEngine {
                 .as_deref()
                 .filter(|policy| !policy.eq_ignore_ascii_case("DIRECT"))
                 .map(str::to_string);
-            let scope = format!(
-                "{:p}:{policy}:{}",
-                Arc::as_ptr(self),
-                underlying.as_deref().unwrap_or("DIRECT")
-            );
+            let scope = self.reusable_transport_scope(policy, underlying.as_deref());
             let route_chain = chain.clone();
             let config = Arc::clone(config);
             let session = crate::runtime::outbound::wireguard::session_reused(
@@ -3763,11 +3784,7 @@ impl PolicyEngine {
                 .as_deref()
                 .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
                 .map(str::to_string);
-            let scope = format!(
-                "{:p}:{policy}:{}",
-                Arc::as_ptr(self),
-                underlying.as_deref().unwrap_or("DIRECT")
-            );
+            let scope = self.reusable_transport_scope(policy, underlying.as_deref());
             let underlying_dial = underlying.map(|underlying| {
                 let engine = Arc::downgrade(self);
                 let chain = chain.clone();
@@ -3851,9 +3868,8 @@ impl PolicyEngine {
             let underlying = leaf.underlying.clone();
             let shadow_tls = leaf.shadow_tls.clone();
             let transport_scope = format!(
-                "{:p}:{policy}:{}:shadow={}",
-                Arc::as_ptr(self),
-                underlying.as_deref().unwrap_or("DIRECT"),
+                "{}:shadow={}",
+                self.reusable_transport_scope(policy, underlying.as_deref()),
                 shadow_tls
                     .as_ref()
                     .map_or(0, |config| config.version().as_u8())
@@ -4104,7 +4120,7 @@ impl PolicyEngine {
                 target_port,
                 leaf_dial_opts,
                 dial_context.target_addresses,
-                &format!("{:p}:", Arc::as_ptr(self)),
+                &self.reusable_transport_scope(policy, leaf.underlying.as_deref()),
             )
             .await,
             policy,
@@ -8993,6 +9009,34 @@ Bar = select, A, B
         engine.clear_member_selection("Foo").await.unwrap();
         assert_eq!(engine.policy_generation("Foo"), Some(cleared));
         assert_eq!(engine.policy_generation("Bar"), Some(bar));
+    }
+
+    #[tokio::test]
+    async fn reusable_transport_scope_tracks_only_its_underlying_generation() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Leaf = http, 127.0.0.1, 8001
+A = http, 127.0.0.1, 8002
+B = http, 127.0.0.1, 8003
+[Proxy Group]
+Relay = select, A, B
+Other = select, A, B
+"#,
+        );
+        let initial = engine.reusable_transport_scope("Leaf", Some("Relay"));
+
+        engine.select_member("Other", "B").await.unwrap();
+        assert_eq!(
+            engine.reusable_transport_scope("Leaf", Some("Relay")),
+            initial
+        );
+
+        engine.select_member("Relay", "B").await.unwrap();
+        assert_ne!(
+            engine.reusable_transport_scope("Leaf", Some("Relay")),
+            initial
+        );
     }
 
     #[tokio::test]

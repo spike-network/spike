@@ -2166,7 +2166,7 @@ async fn open_leaf_datagram(
                 port: *port,
                 chain,
                 probe_resolver: resolvers.probe.clone(),
-                reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
+                reuse_scope: engine.reusable_transport_scope(leaf_name, Some(underlying)),
                 datagram: None,
             }),
             Outbound::Snell {
@@ -2196,7 +2196,7 @@ async fn open_leaf_datagram(
                     port: udp_port.unwrap_or(*port),
                     chain,
                     probe_resolver: resolvers.probe.clone(),
-                    reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
+                    reuse_scope: engine.reusable_transport_scope(leaf_name, Some(underlying)),
                     datagram: Some(datagram),
                 })
             }
@@ -2218,7 +2218,7 @@ async fn open_leaf_datagram(
                 port: udp_port.unwrap_or(*port),
                 chain,
                 probe_resolver: resolvers.probe.clone(),
-                reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
+                reuse_scope: engine.reusable_transport_scope(leaf_name, Some(underlying)),
                 datagram: None,
             }),
             Outbound::Vmess { server, port, .. }
@@ -2231,7 +2231,7 @@ async fn open_leaf_datagram(
                     port: *port,
                     chain,
                     probe_resolver: resolvers.probe.clone(),
-                    reuse_scope: format!("{:p}:{leaf_name}:{underlying}", Arc::as_ptr(engine)),
+                    reuse_scope: engine.reusable_transport_scope(leaf_name, Some(underlying)),
                     datagram: None,
                 })
             }
@@ -2250,7 +2250,7 @@ async fn open_leaf_datagram(
         outbound: leaf.outbound,
         shadow_tls: leaf.shadow_tls,
         underlying: prepared,
-        reuse_scope: format!("{:p}:{leaf_name}", Arc::as_ptr(engine)),
+        reuse_scope: engine.reusable_transport_scope(leaf_name, leaf.underlying.as_deref()),
         idle_timeout,
         opts,
         resolver: resolvers.target,
