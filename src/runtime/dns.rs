@@ -2871,7 +2871,7 @@ impl DnsResolver {
             EncryptedUpstream::Doh { url } => {
                 let safe_url = redact_dns_endpoint(url);
                 let http = self.http.load_full();
-                let resp = http
+                let mut resp = http
                     .post(url)
                     .header("content-type", "application/dns-message")
                     .header("accept", "application/dns-message")
@@ -2882,8 +2882,17 @@ impl DnsResolver {
                 if !resp.status().is_success() {
                     bail!("DoH status {}", resp.status());
                 }
-                let bytes = resp.bytes().await?;
-                Ok(bytes.to_vec())
+                if resp
+                    .content_length()
+                    .is_some_and(|length| length > MAX_DNS_MESSAGE_SIZE as u64)
+                {
+                    bail!("dns-over-https response exceeds wire message limit");
+                }
+                let mut body = Vec::new();
+                while let Some(chunk) = resp.chunk().await? {
+                    append_dns_response_chunk(&mut body, &chunk)?;
+                }
+                Ok(body)
             }
             EncryptedUpstream::Doh3 { url } => {
                 tokio::time::timeout(QUERY_TIMEOUT, self.doh3_exchange_direct(url, query))
@@ -5607,6 +5616,35 @@ async fn udp_exchange_message(server: SocketAddr, query: &[u8]) -> Result<Vec<u8
     })
     .await
     .with_context(|| format!("DNS query to {server} timed out"))?
+}
+
+fn append_dns_response_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+    let next_len = body
+        .len()
+        .checked_add(chunk.len())
+        .context("dns-over-https response length overflow")?;
+    if next_len > MAX_DNS_MESSAGE_SIZE {
+        bail!("dns-over-https response exceeds wire message limit");
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+#[cfg(test)]
+mod doh_body_limit_tests {
+    use super::{MAX_DNS_MESSAGE_SIZE, append_dns_response_chunk};
+
+    #[test]
+    fn accepts_wire_limit_and_rejects_oversized_chunked_body() {
+        let mut body = vec![0_u8; MAX_DNS_MESSAGE_SIZE - 1];
+        append_dns_response_chunk(&mut body, &[1]).expect("wire-size response must be accepted");
+        assert_eq!(body.len(), MAX_DNS_MESSAGE_SIZE);
+
+        let error = append_dns_response_chunk(&mut body, &[2])
+            .expect_err("oversized response must be rejected");
+        assert!(error.to_string().contains("exceeds wire message limit"));
+        assert_eq!(body.len(), MAX_DNS_MESSAGE_SIZE);
+    }
 }
 
 async fn tcp_exchange(server: SocketAddr, query: &[u8], qtype: u16) -> Result<AddressAnswer> {
