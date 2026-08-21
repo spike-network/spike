@@ -211,10 +211,13 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             write_empty_response(&mut client, 400, "Bad Request").await?;
             return Ok(());
         }
+        let original_request_body = headers.body;
+        let mut original_request_body_consumed = !original_request_body.has_body();
         let mut request_body = None;
         if !method.eq_ignore_ascii_case("CONNECT") {
             request_body =
                 take_rewritten_request_body(&ctx, &target, &mut client, &mut headers).await?;
+            original_request_body_consumed |= request_body.is_some();
             match apply_request_script(&ctx, &method, &mut target, &mut headers, &mut request_body)
                 .await
             {
@@ -481,6 +484,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             &mut client,
                             &mut remote,
                             &headers,
+                            original_request_body,
+                            original_request_body_consumed,
                             request_body.as_deref(),
                         )
                         .await?;
@@ -2002,7 +2007,17 @@ async fn discard_request_body<S>(
 where
     S: AsyncRead + Unpin,
 {
-    match headers.body {
+    discard_request_body_kind(client, headers.body).await
+}
+
+async fn discard_request_body_kind<S>(
+    client: &mut BufferedStream<S>,
+    body: RequestBodyKind,
+) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    match body {
         RequestBodyKind::None | RequestBodyKind::ContentLength(0) => {}
         RequestBodyKind::ContentLength(length) => {
             tokio::io::copy(&mut (&mut *client).take(length), &mut tokio::io::sink()).await?;
@@ -2090,6 +2105,8 @@ async fn write_or_forward_request_body<R, S>(
     client: &mut BufferedStream<S>,
     remote: &mut BufferedStream<R>,
     headers: &ParsedRequestHeaders,
+    original_body: RequestBodyKind,
+    original_body_consumed: bool,
     rewritten: Option<&[u8]>,
 ) -> Result<()>
 where
@@ -2097,6 +2114,9 @@ where
     S: AsyncRead + Unpin,
 {
     if let Some(body) = rewritten {
+        if !original_body_consumed {
+            discard_request_body_kind(client, original_body).await?;
+        }
         remote.write_all(body).await?;
         ctx.activity.add_upload_bytes(body.len());
         return Ok(());
@@ -3176,8 +3196,11 @@ where
             }
             return Err(error);
         }
+        let original_request_body = headers.body;
         let mut request_body =
             take_rewritten_request_body(ctx, &request_url, &mut client, &mut headers).await?;
+        let original_request_body_consumed =
+            request_body.is_some() || !original_request_body.has_body();
         match apply_request_script(
             ctx,
             &method,
@@ -3247,6 +3270,8 @@ where
             &mut client,
             &mut remote,
             &headers,
+            original_request_body,
+            original_request_body_consumed,
             request_body.as_deref(),
         )
         .await?;
@@ -3887,6 +3912,26 @@ mod tests {
 
         assert_eq!(forwarded, b"4\r\nWiki\r\n0\r\nX-Test: yes\r\n\r\n");
         assert_eq!(client.buffered, b"GET /second HTTP/1.1\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn replacement_body_drain_preserves_the_next_request() {
+        for (body, initial) in [
+            (
+                RequestBodyKind::ContentLength(3),
+                b"abcGET /second HTTP/1.1\r\n\r\n".as_slice(),
+            ),
+            (
+                RequestBodyKind::Chunked,
+                b"3\r\nabc\r\n0\r\n\r\nGET /second HTTP/1.1\r\n\r\n".as_slice(),
+            ),
+        ] {
+            let mut client = BufferedStream::new(Cursor::new(Vec::<u8>::new()), initial);
+
+            discard_request_body_kind(&mut client, body).await.unwrap();
+
+            assert_eq!(client.buffered, b"GET /second HTTP/1.1\r\n\r\n");
+        }
     }
 
     async fn forwarded_response(
