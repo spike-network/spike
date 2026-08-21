@@ -243,9 +243,10 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     let selected = response_json(
         client
             .get(format!(
-                "{}/v1/policy_groups/select?group_name=Select&x-key={CONTROL_PASSWORD}",
+                "{}/v1/policy_groups/select?group_name=Select",
                 runtime.base_url
             ))
+            .header("X-Key", CONTROL_PASSWORD)
             .send()
             .unwrap(),
     );
@@ -265,10 +266,8 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
 
     let feature = response_json(
         client
-            .get(format!(
-                "{}/v1/features/scripting?x-key={CONTROL_PASSWORD}",
-                runtime.base_url
-            ))
+            .get(format!("{}/v1/features/scripting", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
             .send()
             .unwrap(),
     );
@@ -287,9 +286,10 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     let detail = response_json(
         client
             .get(format!(
-                "{}/v1/policies/detail?policy_name=A&x-key={CONTROL_PASSWORD}",
+                "{}/v1/policies/detail?policy_name=A",
                 runtime.base_url
             ))
+            .header("X-Key", CONTROL_PASSWORD)
             .send()
             .unwrap(),
     );
@@ -756,9 +756,10 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     let alt_selected = response_json(
         client
             .get(format!(
-                "{}/v1/policy_groups/select?group_name=Select&x-key={CONTROL_PASSWORD}",
+                "{}/v1/policy_groups/select?group_name=Select",
                 runtime.base_url
             ))
+            .header("X-Key", CONTROL_PASSWORD)
             .send()
             .unwrap(),
     );
@@ -778,9 +779,10 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     let original_selected = response_json(
         client
             .get(format!(
-                "{}/v1/policy_groups/select?group_name=Select&x-key={CONTROL_PASSWORD}",
+                "{}/v1/policy_groups/select?group_name=Select",
                 runtime.base_url
             ))
+            .header("X-Key", CONTROL_PASSWORD)
             .send()
             .unwrap(),
     );
