@@ -979,8 +979,12 @@ impl ControlPlane {
                     .unwrap_or_else(|_| control_error_value("failed to encode reload response"))),
                 Err(error) => Ok(control_error_value(format!("{error:#}"))),
             },
-            ("POST", "/dns/flush") => Ok(serde_json::to_value(self.flush_dns().await)
-                .unwrap_or_else(|_| control_error_value("failed to encode DNS flush response"))),
+            ("POST", "/dns/flush") => match self.flush_dns().await {
+                Ok(flushed) => Ok(serde_json::to_value(flushed).unwrap_or_else(|_| {
+                    control_error_value("failed to encode DNS flush response")
+                })),
+                Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            },
             ("GET", "/dns") => Ok(self.surge_dns_cache().await),
             ("POST", "/test/dns_delay") => Ok(self.surge_dns_delay().await),
             ("GET", "/modules") => Ok(self.surge_modules()),
@@ -2381,9 +2385,9 @@ impl ControlPlane {
         })
     }
 
-    pub async fn flush_dns(&self) -> crate::runtime::ControlDnsFlush {
+    pub async fn flush_dns(&self) -> Result<crate::runtime::ControlDnsFlush> {
         let snap = self.state.load_full();
-        let result = snap.dns.flush().await;
+        let result = snap.dns.flush().await?;
         let flushed = crate::runtime::ControlDnsFlush {
             schema_version: crate::runtime::CONTROL_DNS_SCHEMA_VERSION,
             ok: true,
@@ -2392,7 +2396,7 @@ impl ControlPlane {
             fake_ip_entries_removed: result.fake_ip_entries_removed,
         };
         self.events.publish("dns.flushed", &flushed);
-        flushed
+        Ok(flushed)
     }
 
     pub(crate) async fn surge_dns_cache(&self) -> Value {
@@ -5474,7 +5478,10 @@ async fn control_modules_update(State(state): State<ControlApiState>, body: Byte
 }
 
 async fn control_dns_flush(State(state): State<ControlApiState>) -> Response {
-    control_json(StatusCode::OK, state.plane.flush_dns().await)
+    match state.plane.flush_dns().await {
+        Ok(flushed) => control_json(StatusCode::OK, flushed),
+        Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+    }
 }
 
 async fn control_reload(State(state): State<ControlApiState>) -> Response {

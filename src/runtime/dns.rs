@@ -2007,7 +2007,7 @@ impl DnsResolver {
         Some(address)
     }
 
-    pub(crate) async fn flush(&self) -> DnsFlushResult {
+    pub(crate) async fn flush(&self) -> Result<DnsFlushResult> {
         let cache_entries_removed = {
             let mut cache = self.cache.write().await;
             let removed = cache.len();
@@ -2016,15 +2016,16 @@ impl DnsResolver {
             removed
         };
         let fake_ip_entries_removed = self.fake.write().await.clear();
-        if let Some(store) = &self.fake_store
-            && let Err(error) = store.clear().await
-        {
-            warn!(error = %error, "clear persisted fake-IP state failed");
+        if let Some(store) = &self.fake_store {
+            store
+                .clear()
+                .await
+                .context("clear persisted fake-IP state")?;
         }
-        DnsFlushResult {
+        Ok(DnsFlushResult {
             cache_entries_removed,
             fake_ip_entries_removed,
-        }
+        })
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -8847,7 +8848,7 @@ mod tests {
             Some("fake.test")
         );
 
-        let flushed = resolver.flush().await;
+        let flushed = resolver.flush().await.expect("flush succeeds");
         assert_eq!(flushed.cache_entries_removed, 1);
         assert_eq!(flushed.fake_ip_entries_removed, 1);
         assert!(resolver.fake_ip_domain(fake).await.is_none());
@@ -8965,8 +8966,51 @@ mod tests {
             restored.fake_ip_domain(allocated[0]).await.as_deref(),
             Some("persisted.example")
         );
-        assert_eq!(restored.flush().await.fake_ip_entries_removed, 2);
+        assert_eq!(
+            restored
+                .flush()
+                .await
+                .expect("flush succeeds")
+                .fake_ip_entries_removed,
+            2
+        );
         assert!(store.snapshot().await.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ip_flush_reports_persistent_state_removal_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-fake-ip-flush-failure-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let profile = root.join("profile.conf");
+        let state_root = root.join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let store = FakeIpStore::open(&profile, &state_root).await;
+        std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+        std::fs::create_dir(&store.path).unwrap();
+        let resolver = DnsResolver::new_inner_persistent(
+            DnsConfig {
+                read_etc_hosts: false,
+                fake_ip_enabled: true,
+                ..Default::default()
+            },
+            None,
+            Arc::clone(&store),
+        )
+        .await;
+
+        let error = match resolver.flush().await {
+            Ok(_) => panic!("persistent removal failure must be visible"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("clear persisted fake-IP state"));
+
+        drop(resolver);
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -9191,7 +9235,7 @@ mod tests {
         };
 
         query_seen_rx.await.unwrap();
-        resolver.flush().await;
+        resolver.flush().await.expect("flush succeeds");
         assert_ne!(resolver.cache_token(), old_token);
         release_tx.send(()).unwrap();
         assert_eq!(

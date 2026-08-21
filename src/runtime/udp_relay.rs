@@ -6856,7 +6856,7 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
             .unwrap();
         assert!(Arc::ptr_eq(&first, &still_cached));
 
-        resolver.flush().await;
+        resolver.flush().await.expect("DNS flush succeeds");
         let recovered = cache
             .resolve(
                 Some(resolver.as_ref()),
@@ -6899,7 +6899,7 @@ B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true
         assert_eq!(&*first, &["192.0.2.10:53".parse().unwrap()]);
         assert!(cache.entries.is_empty());
 
-        resolver.flush().await;
+        resolver.flush().await.expect("DNS flush succeeds");
         let second = cache
             .resolve(
                 Some(resolver.as_ref()),
