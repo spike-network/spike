@@ -370,6 +370,59 @@ descendant_spike_pids() {
     '
 }
 
+descendant_process_pids() {
+    local root_pid="$1"
+    ps -eo pid=,ppid= | awk -v root="${root_pid}" '
+        {
+            pid[NR] = $1
+            parent[NR] = $2
+        }
+        END {
+            descendant[root] = 1
+            for (pass = 0; pass <= NR; pass++) {
+                for (row = 1; row <= NR; row++) {
+                    if (descendant[parent[row]]) {
+                        descendant[pid[row]] = 1
+                    }
+                }
+            }
+            for (row = 1; row <= NR; row++) {
+                if (descendant[pid[row]]) {
+                    print pid[row]
+                }
+            }
+        }
+    '
+}
+
+terminate_job_tree() {
+    local root_pid="$1"
+    local pid
+    local alive
+    local process_ids=()
+
+    while IFS= read -r pid; do
+        [[ -n "${pid}" ]] && process_ids+=("${pid}")
+    done < <(descendant_process_pids "${root_pid}")
+    for pid in "${process_ids[@]}"; do
+        kill -TERM "${pid}" >/dev/null 2>&1 || true
+    done
+    for _ in {1..50}; do
+        alive=0
+        for pid in "${process_ids[@]}"; do
+            if kill -0 "${pid}" >/dev/null 2>&1; then
+                alive=1
+                break
+            fi
+        done
+        ((alive == 0)) && return
+        sleep 0.1
+    done
+    for pid in "${process_ids[@]}"; do
+        kill -KILL "${pid}" >/dev/null 2>&1 || true
+    done
+}
+
 sample_processes() {
     local root_pid="$1"
     local output="$2"
@@ -709,7 +762,7 @@ cleanup_campaign() {
     local seen=""
     for pid in "${running_jobs[@]:-}"; do
         if [[ -n "${pid}" ]] && kill -0 "${pid}" >/dev/null 2>&1; then
-            kill "${pid}" >/dev/null 2>&1 || true
+            terminate_job_tree "${pid}"
         fi
     done
     wait_for_all_jobs
