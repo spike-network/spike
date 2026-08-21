@@ -2338,39 +2338,57 @@ impl PolicyEngine {
                 bail!("unknown policy `{name}`");
             }
         }
-        let mut results = Vec::with_capacity(names.len());
-        for name in names {
-            let name = name.trim();
-            let probed = timeout(
-                self.table.test_timeout,
-                probe_policy_url(self, name, url, resolver.clone()),
-            )
+        use futures_util::{StreamExt, stream};
+
+        let work = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (index, name.trim().to_string()))
+            .collect::<Vec<_>>();
+        let mut results = stream::iter(work)
+            .map(|(index, name)| {
+                let resolver = resolver.clone();
+                async move {
+                    let probed = timeout(self.table.test_timeout, async {
+                        let _permit = self
+                            .probe_permits
+                            .acquire()
+                            .await
+                            .expect("group probe semaphore closed");
+                        probe_policy_url(self, &name, url, resolver).await
+                    })
+                    .await;
+                    let result = match probed {
+                        Ok(Ok(latency_ms)) => GroupProbeResult {
+                            member: name.clone(),
+                            ok: true,
+                            latency_ms: Some(latency_ms),
+                            error: None,
+                            udp: None,
+                        },
+                        Ok(Err(error)) => GroupProbeResult {
+                            member: name.clone(),
+                            ok: false,
+                            latency_ms: None,
+                            error: Some(error.to_string()),
+                            udp: None,
+                        },
+                        Err(_) => GroupProbeResult {
+                            member: name,
+                            ok: false,
+                            latency_ms: None,
+                            error: Some("probe timeout".into()),
+                            udp: None,
+                        },
+                    };
+                    (index, result)
+                }
+            })
+            .buffer_unordered(names.len())
+            .collect::<Vec<_>>()
             .await;
-            match probed {
-                Ok(Ok(latency_ms)) => results.push(GroupProbeResult {
-                    member: name.to_string(),
-                    ok: true,
-                    latency_ms: Some(latency_ms),
-                    error: None,
-                    udp: None,
-                }),
-                Ok(Err(error)) => results.push(GroupProbeResult {
-                    member: name.to_string(),
-                    ok: false,
-                    latency_ms: None,
-                    error: Some(error.to_string()),
-                    udp: None,
-                }),
-                Err(_) => results.push(GroupProbeResult {
-                    member: name.to_string(),
-                    ok: false,
-                    latency_ms: None,
-                    error: Some("probe timeout".into()),
-                    udp: None,
-                }),
-            }
-        }
-        Ok(results)
+        results.sort_unstable_by_key(|(index, _)| *index);
+        Ok(results.into_iter().map(|(_, result)| result).collect())
     }
 
     /// Expand group-typed members to effective leaf probe targets.
@@ -8827,6 +8845,68 @@ Bar = select, A, B
         engine.clear_member_selection("Foo").await.unwrap();
         assert_eq!(engine.policy_generation("Foo"), Some(cleared));
         assert_eq!(engine.policy_generation("Bar"), Some(bar));
+    }
+
+    #[tokio::test]
+    async fn explicit_policy_tests_run_concurrently_and_preserve_order() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let server = tokio::spawn(async move {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let barrier = Arc::clone(&barrier);
+                handlers.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    let mut buffered = Vec::new();
+                    for _ in 0..2 {
+                        loop {
+                            let mut chunk = [0_u8; 1024];
+                            let length = stream.read(&mut chunk).await.unwrap();
+                            assert!(length > 0, "probe connection closed before request");
+                            buffered.extend_from_slice(&chunk[..length]);
+                            if buffered.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        stream
+                            .write_all(
+                                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                            )
+                            .await
+                            .unwrap();
+                        buffered.clear();
+                    }
+                }));
+            }
+            for handler in handlers {
+                handler.await.unwrap();
+            }
+        });
+        let engine =
+            engine_from_profile("[Proxy Group]\nFirst = select, DIRECT\nSecond = select, DIRECT\n");
+        let names = vec!["First".to_string(), "Second".to_string()];
+        let url = format!("http://{address}/probe");
+
+        let results = tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.test_policies(&names, &url, None),
+        )
+        .await
+        .expect("policy probes must overlap")
+        .unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.member.as_str())
+                .collect::<Vec<_>>(),
+            ["First", "Second"]
+        );
+        assert!(results.iter().all(|result| result.ok));
+        server.await.unwrap();
     }
 
     #[test]
