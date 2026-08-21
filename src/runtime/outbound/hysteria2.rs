@@ -577,10 +577,43 @@ struct ObfsUdp {
     inner: Arc<dyn quinn::AsyncUdpSocket>,
     psk: Vec<u8>,
     gecko: bool,
-    write_q: std::sync::Mutex<VecDeque<(SocketAddr, Vec<u8>)>>,
+    write_q: std::sync::Mutex<VecDeque<QueuedObfsTransmit>>,
     write_buf: std::sync::Mutex<Vec<u8>>,
     reasm: std::sync::Mutex<GeckoReassembler>,
     ready: std::sync::Mutex<VecDeque<(Vec<u8>, quinn::udp::RecvMeta)>>,
+}
+
+struct QueuedObfsTransmit {
+    destination: SocketAddr,
+    ecn: Option<quinn::udp::EcnCodepoint>,
+    src_ip: Option<std::net::IpAddr>,
+    wire: Vec<u8>,
+}
+
+fn finish_accepted_obfs_flush(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod obfs_write_tests {
+    use super::finish_accepted_obfs_flush;
+
+    #[test]
+    fn accepted_obfs_datagram_absorbs_would_block() {
+        let would_block = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        finish_accepted_obfs_flush(Err(would_block)).unwrap();
+
+        let broken_pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            finish_accepted_obfs_flush(Err(broken_pipe))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
 }
 
 impl std::fmt::Debug for ObfsUdp {
@@ -592,11 +625,7 @@ impl std::fmt::Debug for ObfsUdp {
 }
 
 impl ObfsUdp {
-    fn flush_write_q(
-        &self,
-        ecn: Option<quinn::udp::EcnCodepoint>,
-        src_ip: Option<std::net::IpAddr>,
-    ) -> std::io::Result<()> {
+    fn flush_write_q(&self) -> std::io::Result<()> {
         loop {
             let next = {
                 let mut q = self
@@ -605,20 +634,20 @@ impl ObfsUdp {
                     .map_err(|_| std::io::Error::other("obfs q lock"))?;
                 q.pop_front()
             };
-            let Some((dest, wire)) = next else {
+            let Some(next) = next else {
                 break;
             };
             let mut guard = self
                 .write_buf
                 .lock()
                 .map_err(|_| std::io::Error::other("obfs write lock"))?;
-            *guard = wire;
+            *guard = next.wire;
             let t = quinn::udp::Transmit {
-                destination: dest,
-                ecn,
+                destination: next.destination,
+                ecn: next.ecn,
                 contents: guard.as_slice(),
                 segment_size: None,
-                src_ip,
+                src_ip: next.src_ip,
             };
             match self.inner.try_send(&t) {
                 Ok(()) => {}
@@ -627,7 +656,12 @@ impl ObfsUdp {
                         .write_q
                         .lock()
                         .map_err(|_| std::io::Error::other("obfs q lock"))?;
-                    q.push_front((dest, guard.clone()));
+                    q.push_front(QueuedObfsTransmit {
+                        destination: next.destination,
+                        ecn: next.ecn,
+                        src_ip: next.src_ip,
+                        wire: guard.clone(),
+                    });
                     return Err(e);
                 }
                 Err(e) => return Err(e),
@@ -643,7 +677,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
-        self.flush_write_q(transmit.ecn, transmit.src_ip)?;
+        self.flush_write_q()?;
 
         let plains: Vec<Vec<u8>> = if self.gecko {
             gecko::fragment(
@@ -656,46 +690,23 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
             vec![transmit.contents.to_vec()]
         };
 
-        let mut first = true;
+        let mut queued = VecDeque::with_capacity(plains.len());
         for plain in plains {
             let wire = crate::runtime::outbound::salamander::obfuscate(&self.psk, &plain)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            if first {
-                first = false;
-                let mut guard = self
-                    .write_buf
-                    .lock()
-                    .map_err(|_| std::io::Error::other("obfs write lock"))?;
-                *guard = wire;
-                let t = quinn::udp::Transmit {
-                    destination: transmit.destination,
-                    ecn: transmit.ecn,
-                    contents: guard.as_slice(),
-                    segment_size: None,
-                    src_ip: transmit.src_ip,
-                };
-                match self.inner.try_send(&t) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        let mut q = self
-                            .write_q
-                            .lock()
-                            .map_err(|_| std::io::Error::other("obfs q lock"))?;
-                        q.push_back((transmit.destination, guard.clone()));
-                        return Err(e);
-                    }
-                    Err(e) => return Err(e),
-                }
-            } else {
-                let mut q = self
-                    .write_q
-                    .lock()
-                    .map_err(|_| std::io::Error::other("obfs q lock"))?;
-                q.push_back((transmit.destination, wire));
-            }
+            queued.push_back(QueuedObfsTransmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                src_ip: transmit.src_ip,
+                wire,
+            });
         }
-        let _ = self.flush_write_q(transmit.ecn, transmit.src_ip);
-        Ok(())
+        self.write_q
+            .lock()
+            .map_err(|_| std::io::Error::other("obfs q lock"))?
+            .append(&mut queued);
+
+        finish_accepted_obfs_flush(self.flush_write_q())
     }
 
     fn poll_recv(
