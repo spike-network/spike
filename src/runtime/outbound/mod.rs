@@ -248,6 +248,17 @@ pub struct DialOptions {
     pub ecn: EcnMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PhysicalDialIdentity {
+    ipv6: bool,
+    read_etc_hosts: bool,
+    interface: Option<InterfaceBinding>,
+    ip_version: IpVersion,
+    tfo: bool,
+    tos: Option<u8>,
+    ecn: EcnMode,
+}
+
 impl Default for DialOptions {
     fn default() -> Self {
         Self {
@@ -264,6 +275,18 @@ impl Default for DialOptions {
 }
 
 impl DialOptions {
+    pub(crate) fn physical_identity(self) -> PhysicalDialIdentity {
+        PhysicalDialIdentity {
+            ipv6: self.ipv6,
+            read_etc_hosts: self.read_etc_hosts,
+            interface: self.interface,
+            ip_version: self.ip_version,
+            tfo: self.tfo,
+            tos: self.tos,
+            ecn: self.ecn,
+        }
+    }
+
     pub fn with_interface(mut self, interface: Option<InterfaceBinding>) -> Self {
         self.interface = interface;
         self
@@ -1813,6 +1836,7 @@ pub async fn dial_with_transport(
                     alpn,
                     server_cert_verify_name.as_deref(),
                     client_identity.as_deref(),
+                    reuse_scope,
                     *reuse,
                     target_host,
                     target_port,
@@ -1905,6 +1929,7 @@ pub async fn dial_with_transport(
                     &cfg,
                     target_host,
                     target_port,
+                    reuse_scope,
                     opts,
                 )
                 .await

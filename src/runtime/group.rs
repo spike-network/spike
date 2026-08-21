@@ -1574,6 +1574,7 @@ impl PolicyEngine {
     fn clear_policy_scoped_sessions(&self) {
         let prefix = format!("{:p}:", self);
         crate::runtime::outbound::anytls::clear_reused_transport_scopes(&prefix);
+        crate::runtime::outbound::h2_connect::clear_session_scopes(&prefix);
         crate::runtime::outbound::snell::v6::reuse::clear_scope(&prefix);
         crate::runtime::outbound::hysteria2::clear_session_scopes(&prefix);
         crate::runtime::outbound::tuic::clear_session_scopes(&prefix);

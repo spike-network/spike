@@ -132,16 +132,17 @@ pub async fn dial_h2_connect(
     cfg: &H2ConnectConfig,
     target_host: &str,
     target_port: u16,
+    reuse_scope: &str,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let (session, reservation) = get_or_create_session(cfg, opts).await?;
+    let (session, reservation) = get_or_create_session(cfg, opts, reuse_scope).await?;
     match session
         .open_tunnel(target_host, target_port, reservation)
         .await
     {
         Ok(tunnel) => Ok(tunnel),
         Err(error) if !session.alive() => {
-            let (replacement, reservation) = get_or_create_session(cfg, opts).await?;
+            let (replacement, reservation) = get_or_create_session(cfg, opts, reuse_scope).await?;
             replacement
                 .open_tunnel(target_host, target_port, reservation)
                 .await
@@ -178,14 +179,24 @@ pub async fn dial_h2_connect_udp(
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<H2ConnectUdp> {
-    let (session, reservation) = get_or_create_session(cfg, opts).await?;
+    dial_h2_connect_udp_scoped(cfg, target_host, target_port, "direct", opts).await
+}
+
+pub(crate) async fn dial_h2_connect_udp_scoped(
+    cfg: &H2ConnectConfig,
+    target_host: &str,
+    target_port: u16,
+    reuse_scope: &str,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<H2ConnectUdp> {
+    let (session, reservation) = get_or_create_session(cfg, opts, reuse_scope).await?;
     match session
         .open_udp_tunnel(target_host, target_port, reservation)
         .await
     {
         Ok(tunnel) => Ok(tunnel),
         Err(error) if !session.alive() => {
-            let (replacement, reservation) = get_or_create_session(cfg, opts).await?;
+            let (replacement, reservation) = get_or_create_session(cfg, opts, reuse_scope).await?;
             replacement
                 .open_udp_tunnel(target_host, target_port, reservation)
                 .await
@@ -215,6 +226,7 @@ pub async fn dial_h2_connect_udp_over(
 
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 struct PoolKey {
+    reuse_scope: String,
     server: String,
     port: u16,
     sni: String,
@@ -224,6 +236,8 @@ struct PoolKey {
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: Vec<String>,
     client_identity: Option<[u8; 32]>,
+    server_cert_verify_name: Option<String>,
+    physical_dial: crate::runtime::outbound::PhysicalDialIdentity,
     headers: String,
     trust: bool,
     max_streams: usize,
@@ -277,12 +291,13 @@ fn pooled_session_with_capacity(
     None
 }
 
-async fn get_or_create_session(
+fn pool_key(
     cfg: &H2ConnectConfig,
     opts: crate::runtime::outbound::DialOptions,
-) -> Result<(Arc<H2Session>, H2StreamReservation)> {
-    let max_streams = cfg.max_streams.max(1);
-    let key = PoolKey {
+    reuse_scope: &str,
+) -> PoolKey {
+    PoolKey {
+        reuse_scope: reuse_scope.to_string(),
         server: cfg.server.clone(),
         port: cfg.port,
         sni: cfg.sni.clone().unwrap_or_else(|| cfg.server.clone()),
@@ -295,10 +310,21 @@ async fn get_or_create_session(
             .client_identity
             .as_deref()
             .map(crate::runtime::outbound::trojan::TlsClientIdentity::cache_key),
+        server_cert_verify_name: cfg.server_cert_verify_name.clone(),
+        physical_dial: opts.physical_identity(),
         headers: cfg.headers.clone().unwrap_or_default(),
         trust: cfg.trust_tunnel,
-        max_streams,
-    };
+        max_streams: cfg.max_streams.max(1),
+    }
+}
+
+async fn get_or_create_session(
+    cfg: &H2ConnectConfig,
+    opts: crate::runtime::outbound::DialOptions,
+    reuse_scope: &str,
+) -> Result<(Arc<H2Session>, H2StreamReservation)> {
+    let max_streams = cfg.max_streams.max(1);
+    let key = pool_key(cfg, opts, reuse_scope);
 
     if let Some(session) = pooled_session_with_capacity(&key, max_streams) {
         return Ok(session);
@@ -331,6 +357,13 @@ async fn get_or_create_session(
         });
     }
     Ok((session, reservation))
+}
+
+pub(crate) fn clear_session_scopes(prefix: &str) {
+    pool()
+        .lock()
+        .unwrap()
+        .retain(|key, _| !key.reuse_scope.starts_with(prefix));
 }
 
 struct H2Session {
@@ -796,6 +829,39 @@ mod tests {
         assert_eq!(
             endpoint_authority("[2001:db8::1]", 443),
             "[2001:db8::1]:443"
+        );
+    }
+
+    #[test]
+    fn pool_identity_includes_scope_verify_name_and_physical_dial() {
+        let mut config = H2ConnectConfig {
+            server: "proxy.example.test".into(),
+            port: 443,
+            username: None,
+            password: None,
+            sni: None,
+            skip_cert_verify: false,
+            server_cert_fingerprint_sha256: None,
+            alpn: vec!["h2".into()],
+            client_identity: None,
+            server_cert_verify_name: Some("verify-a.example.test".into()),
+            headers: None,
+            max_streams: 3,
+            trust_tunnel: false,
+        };
+        let options = crate::runtime::outbound::DialOptions::default();
+        let base = pool_key(&config, options, "engine-a:generation-1");
+        assert_ne!(base, pool_key(&config, options, "engine-a:generation-2"));
+
+        config.server_cert_verify_name = Some("verify-b.example.test".into());
+        assert_ne!(base, pool_key(&config, options, "engine-a:generation-1"));
+
+        let mut different_dial = options;
+        different_dial.tos = Some(32);
+        config.server_cert_verify_name = Some("verify-a.example.test".into());
+        assert_ne!(
+            base,
+            pool_key(&config, different_dial, "engine-a:generation-1")
         );
     }
 

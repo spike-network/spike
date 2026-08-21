@@ -2499,7 +2499,16 @@ async fn run_outbound_session(
                 max_streams,
                 trust_tunnel,
             };
-            session_h2_connect_udp(reply_sink, cfg, transport, opts, rx, idle_timeout).await
+            session_h2_connect_udp(
+                reply_sink,
+                cfg,
+                transport,
+                reuse_scope,
+                opts,
+                rx,
+                idle_timeout,
+            )
+            .await
         }
         Outbound::Masque {
             server,
@@ -2992,6 +3001,7 @@ async fn session_anytls(
             alpn,
             verify_name,
             client_identity,
+            &reuse_scope,
             reuse,
             opts,
         )
@@ -3200,6 +3210,7 @@ async fn session_h2_connect_udp(
     reply_sink: UdpReplySink,
     config: crate::runtime::outbound::h2_connect::H2ConnectConfig,
     transport: Option<StreamUnderlying>,
+    reuse_scope: String,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
@@ -3226,15 +3237,18 @@ async fn session_h2_connect_udp(
                         let (sender, flow_rx) = mpsc::channel(64);
                         let flow_key = key.clone();
                         let flow_config = config.clone();
-                        let flow_transport = transport.clone();
+                        let dial = H2ConnectUdpFlowDial {
+                            transport: transport.clone(),
+                            reuse_scope: reuse_scope.clone(),
+                            opts,
+                        };
                         let replies = flow_reply_tx.clone();
                         flows.spawn(async move {
                             let result = h2_connect_udp_flow(
                                 &flow_config,
                                 flow_key.0.as_str(),
                                 flow_key.1,
-                                flow_transport,
-                                opts,
+                                dial,
                                 flow_rx,
                                 replies,
                             )
@@ -3282,16 +3296,21 @@ async fn session_h2_connect_udp(
     result
 }
 
+struct H2ConnectUdpFlowDial {
+    transport: Option<StreamUnderlying>,
+    reuse_scope: String,
+    opts: DialOptions,
+}
+
 async fn h2_connect_udp_flow(
     config: &crate::runtime::outbound::h2_connect::H2ConnectConfig,
     host: &str,
     port: u16,
-    transport: Option<StreamUnderlying>,
-    opts: DialOptions,
+    dial: H2ConnectUdpFlowDial,
     mut rx: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<UdpSessionPacket>,
 ) -> Result<()> {
-    let tunnel = match transport {
+    let tunnel = match dial.transport {
         Some(transport) => {
             let stream = transport.dial().await?;
             crate::runtime::outbound::h2_connect::dial_h2_connect_udp_over(
@@ -3300,8 +3319,14 @@ async fn h2_connect_udp_flow(
             .await?
         }
         None => {
-            crate::runtime::outbound::h2_connect::dial_h2_connect_udp(config, host, port, opts)
-                .await?
+            crate::runtime::outbound::h2_connect::dial_h2_connect_udp_scoped(
+                config,
+                host,
+                port,
+                &dial.reuse_scope,
+                dial.opts,
+            )
+            .await?
         }
     };
     let (mut writer, mut reader) = tunnel.split();

@@ -67,13 +67,14 @@ pub async fn dial_anytls(
     alpn: &[String],
     verify_name: Option<&str>,
     client_identity: Option<&TlsClientIdentity>,
+    transport_scope: &str,
     reuse: bool,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
     let key = PoolKey {
-        transport_scope: "direct".to_string(),
+        transport_scope: transport_scope.to_string(),
         server: server.to_string(),
         port,
         password: password.to_string(),
@@ -83,6 +84,7 @@ pub async fn dial_anytls(
         alpn: alpn.to_vec(),
         verify_name: verify_name.map(str::to_string),
         client_identity: client_identity.cloned().map(Arc::new),
+        physical_dial: Some(opts.physical_identity()),
     };
 
     let (session, reservation) = if reuse {
@@ -129,11 +131,12 @@ pub(crate) async fn dial_anytls_udp(
     alpn: &[String],
     verify_name: Option<&str>,
     client_identity: Option<&TlsClientIdentity>,
+    transport_scope: &str,
     reuse: bool,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
     let key = PoolKey {
-        transport_scope: "direct".to_string(),
+        transport_scope: transport_scope.to_string(),
         server: server.to_string(),
         port,
         password: password.to_string(),
@@ -143,6 +146,7 @@ pub(crate) async fn dial_anytls_udp(
         alpn: alpn.to_vec(),
         verify_name: verify_name.map(str::to_string),
         client_identity: client_identity.cloned().map(Arc::new),
+        physical_dial: Some(opts.physical_identity()),
     };
 
     let (session, reservation) = if reuse {
@@ -230,6 +234,7 @@ where
         alpn: alpn.to_vec(),
         verify_name: verify_name.map(str::to_string),
         client_identity: client_identity.cloned().map(Arc::new),
+        physical_dial: None,
     };
     let (session, reservation) = get_or_create_raw_session(key, password, connect).await?;
     Ok(AnyStream::new(
@@ -270,6 +275,7 @@ where
         alpn: alpn.to_vec(),
         verify_name: verify_name.map(str::to_string),
         client_identity: client_identity.cloned().map(Arc::new),
+        physical_dial: None,
     };
     let (session, reservation) = get_or_create_raw_session(key, password, connect).await?;
     Ok(AnyStream::new(session.open_uot_stream(reservation).await?))
@@ -291,6 +297,7 @@ struct PoolKey {
     alpn: Vec<String>,
     verify_name: Option<String>,
     client_identity: Option<Arc<TlsClientIdentity>>,
+    physical_dial: Option<crate::runtime::outbound::PhysicalDialIdentity>,
 }
 
 struct PooledSession {
@@ -1254,6 +1261,38 @@ pub(crate) async fn read_uot_datagram(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    fn direct_pool_key(
+        transport_scope: &str,
+        options: crate::runtime::outbound::DialOptions,
+    ) -> PoolKey {
+        PoolKey {
+            transport_scope: transport_scope.into(),
+            server: "proxy.example.test".into(),
+            port: 443,
+            password: "mock-secret".into(),
+            sni: None,
+            skip_cert_verify: false,
+            server_cert_fingerprint_sha256: None,
+            alpn: vec!["h2".into()],
+            verify_name: Some("proxy.example.test".into()),
+            client_identity: None,
+            physical_dial: Some(options.physical_identity()),
+        }
+    }
+
+    #[test]
+    fn direct_pool_identity_includes_scope_and_physical_dial() {
+        let options = crate::runtime::outbound::DialOptions::default();
+        let base = direct_pool_key("engine-a:generation-1", options);
+        assert_ne!(base, direct_pool_key("engine-a:generation-2", options));
+        let mut different_dial = options;
+        different_dial.tfo = true;
+        assert_ne!(
+            base,
+            direct_pool_key("engine-a:generation-1", different_dial)
+        );
+    }
 
     /// v2-like server: SYNACK only after SocksAddr (first PSH), matching anytls-go.
     async fn run_fake_anytls_server(mut stream: tokio::io::DuplexStream) {
