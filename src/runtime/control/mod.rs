@@ -1173,7 +1173,7 @@ impl ControlPlane {
                     rules.push(serde_json::json!({
                         "line": line,
                         "file": file.as_ref().map(|path| path.display().to_string()),
-                        "rule": value,
+                        "rule": Self::redact_control_rule(value),
                     }));
                 }
             }
@@ -1182,6 +1182,39 @@ impl ControlPlane {
             "rules": rules,
             "rule_count": snap.router.rule_count(),
         })
+    }
+
+    fn redact_control_rule(value: &str) -> String {
+        let Ok(fields) = crate::profile::split_rule_csv(value) else {
+            return "<invalid-rule>".to_string();
+        };
+        fields
+            .into_iter()
+            .map(|field| {
+                let (unquoted, quote) = match field.as_bytes() {
+                    [b'"', .., b'"'] if field.len() >= 2 => (&field[1..field.len() - 1], Some('"')),
+                    [b'\'', .., b'\''] if field.len() >= 2 => {
+                        (&field[1..field.len() - 1], Some('\''))
+                    }
+                    _ => (field, None),
+                };
+                let (prefix, candidate) = unquoted
+                    .split_once('=')
+                    .filter(|(_, value)| {
+                        crate::runtime::provider::remote_cache::looks_like_url(value)
+                    })
+                    .map_or((None, unquoted), |(key, value)| (Some(key), value));
+                if !crate::runtime::provider::remote_cache::looks_like_url(candidate) {
+                    return field.to_string();
+                }
+                let redacted = crate::runtime::provider::remote_cache::redact_remote_url(candidate);
+                let redacted = prefix.map_or(redacted.clone(), |key| format!("{key}={redacted}"));
+                quote.map_or(redacted.clone(), |quote| {
+                    format!("{quote}{redacted}{quote}")
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     async fn surge_traffic(&self) -> Value {
@@ -6411,6 +6444,26 @@ mod tests {
             status: "ready".into(),
             last_updated_unix: Some(updated),
             update_interval_seconds: provider.update_interval_seconds,
+        }
+    }
+
+    #[test]
+    fn rules_api_redacts_remote_fields_without_hiding_rule_structure() {
+        let redacted = ControlPlane::redact_control_rule(
+            "RULE-SET,\"https://mock-user:mock-pass@rules.example.test/private,list?token=mock-secret#fragment\",Proxy",
+        );
+
+        assert!(redacted.starts_with("RULE-SET,"));
+        assert!(redacted.ends_with(",Proxy"));
+        assert!(redacted.contains("rules.example.test/REDACTED?REDACTED"));
+        for secret in [
+            "mock-user",
+            "mock-pass",
+            "private,list",
+            "mock-secret",
+            "fragment",
+        ] {
+            assert!(!redacted.contains(secret));
         }
     }
 
