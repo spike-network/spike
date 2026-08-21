@@ -426,9 +426,6 @@ pub async fn read_udp_packet(
     if &crlf != b"\r\n" {
         bail!("trojan-udp bad crlf");
     }
-    if plen > 65535 {
-        bail!("trojan-udp payload too large");
-    }
     let mut data = vec![0u8; plen];
     if plen > 0 {
         stream
@@ -909,6 +906,22 @@ mod tests {
         assert_eq!(&udp[56..59], b"\r\n\x03");
         assert!(connect.ends_with(b"\x00P\r\n"));
         assert!(udp.ends_with(b"\x00\x00\r\n"));
+    }
+
+    #[tokio::test]
+    async fn udp_frame_accepts_the_maximum_wire_payload_length() {
+        let payload = vec![0x5a; usize::from(u16::MAX)];
+        let mut frame = vec![0x03, 0x01, b'a', 0x00, 0x35];
+        frame.extend_from_slice(&u16::MAX.to_be_bytes());
+        frame.extend_from_slice(b"\r\n");
+        frame.extend_from_slice(&payload);
+        let (mut writer, mut reader) = tokio::io::duplex(frame.len());
+        writer.write_all(&frame).await.unwrap();
+
+        let (host, port, decoded) = read_udp_packet(&mut reader).await.unwrap();
+        assert_eq!(host, "a");
+        assert_eq!(port, 53);
+        assert_eq!(decoded, payload);
     }
 
     #[test]
